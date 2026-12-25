@@ -31,9 +31,9 @@ const dangerIcons: Record<DangerLevel, typeof Shield> = {
 };
 
 const dangerIconColor: Record<DangerLevel, string> = {
-    safe: 'text-blue-400',
-    medium: 'text-yellow-400',
-    high: 'text-red-400',
+    safe: 'text-blue-600 dark:text-blue-400',
+    medium: 'text-yellow-700 dark:text-yellow-400',
+    high: 'text-red-600 dark:text-red-400',
 };
 
 /** Extract the main argument to show inline (usually path or command) */
@@ -142,14 +142,14 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                 {/* Tool info row */}
                 <div className="flex items-center gap-2 mb-1.5">
                     <DangerIcon size={14} className={dangerIconColor[dangerLevel]} />
-                    <span className="font-mono text-gray-200 font-medium text-xs">{label}</span>
+                    <span className="font-mono text-gray-800 dark:text-gray-200 font-medium text-xs">{label}</span>
                     {mainArg && (
-                        <span className="text-purple-300/80 font-mono text-xs truncate max-w-[200px]">
+                        <span className="text-purple-700 dark:text-purple-300/80 font-mono text-xs truncate max-w-[200px]">
                             &lsaquo; {mainArg}
                         </span>
                     )}
                     {nonAtomicReplace && (
-                        <span className="text-yellow-400 text-[11px] flex items-center gap-1">
+                        <span className="text-yellow-800 dark:text-yellow-400 text-[11px] flex items-center gap-1">
                             {'\u26A0'} {t('ai.toolApproval.nonAtomicReplace') || 'Non-atomic replace: the file is briefly missing'}
                         </span>
                     )}
@@ -158,7 +158,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                     {Object.keys(toolCall.args).length > 1 && isPending && (
                         <button
                             onClick={() => setExpanded(!expanded)}
-                            className="text-gray-500 hover:text-gray-300 p-0.5"
+                            className="text-gray-600 hover:text-gray-800 dark:text-gray-500 dark:hover:text-gray-300 p-0.5"
                             aria-expanded={expanded}
                             aria-label={t('ai.toolApproval.toggleDetails') || 'Toggle details'}
                         >
@@ -169,75 +169,78 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
 
                 {/* Diff preview for edit tools */}
                 {isEditTool && diffLoading && (
-                    <div className="py-1.5 text-[11px] text-gray-500 flex items-center gap-1">
+                    <div className="py-1.5 text-[11px] text-gray-600 dark:text-gray-400 flex items-center gap-1">
                         <Loader2 size={10} className="animate-spin" />
                         {t('ai.tool.loadingDiff') || 'Loading diff preview...'}
                     </div>
                 )}
-                {isEditTool && diffData && isPending && (
-                    <DiffPreview
-                        originalContent={diffData.original}
-                        modifiedContent={diffData.modified}
-                        fileName={String(toolCall.args.path || '')}
-                        showActions={false}
-                    />
-                )}
                 {isEditTool && diffError && (
-                    <div className="py-1 text-[11px] text-yellow-400">
+                    <div className="py-1 text-[11px] text-yellow-800 dark:text-yellow-400">
                         {t('ai.tool.previewUnavailable') || 'Preview unavailable:'} {diffError}
                     </div>
                 )}
 
-                {isPatchTool && isPending && (
-                    <CodingPatchReview
-                        patchText={patchText}
-                        workspaceRoot={workspaceRoot}
-                        dryRun={patchDryRun}
-                        mode="approval"
-                    />
-                )}
+                {/* The previews are made for a dark ground: they keep one in the light themes. */}
+                <div className="rounded-lg bg-gray-900 dark:bg-transparent">
+                    {isEditTool && diffData && isPending && (
+                        <DiffPreview
+                            originalContent={diffData.original}
+                            modifiedContent={diffData.modified}
+                            fileName={String(toolCall.args.path || '')}
+                            showActions={false}
+                        />
+                    )}
+                    {isPatchTool && isPending && (
+                        <CodingPatchReview
+                            patchText={patchText}
+                            workspaceRoot={workspaceRoot}
+                            dryRun={patchDryRun}
+                            mode="approval"
+                        />
+                    )}
 
-                {isCheckpointRestoreTool && isPending && (
-                    <CodingCheckpointRestoreReview
-                        checkpointId={restoreCheckpointId}
-                        paths={restorePaths}
-                        dryRun={restoreDryRun}
-                        mode="approval"
-                    />
-                )}
+                    {isCheckpointRestoreTool && isPending && (
+                        <CodingCheckpointRestoreReview
+                            checkpointId={restoreCheckpointId}
+                            paths={restorePaths}
+                            dryRun={restoreDryRun}
+                            mode="approval"
+                        />
+                    )}
 
-                {isGitMutationTool && isPending && (
-                    <CodingGitApprovalPreview
-                        toolName={toolCall.toolName}
-                        workspaceRoot={workspaceRoot}
-                        paths={gitPaths}
-                        dryRun={gitDryRun}
-                        commitMessage={gitCommitMessage}
-                    />
-                )}
+                    {isGitMutationTool && isPending && (
+                        <CodingGitApprovalPreview
+                            toolName={toolCall.toolName}
+                            workspaceRoot={workspaceRoot}
+                            paths={gitPaths}
+                            dryRun={gitDryRun}
+                            commitMessage={gitCommitMessage}
+                        />
+                    )}
 
-                {isRunCheckTool && isPending && (
-                    <CodingChecksApprovalPreview
-                        workspaceRoot={workspaceRoot}
-                        check={runCheckName}
-                        filter={runCheckFilter}
-                        timeoutSecs={runCheckTimeout}
-                    />
-                )}
+                    {isRunCheckTool && isPending && (
+                        <CodingChecksApprovalPreview
+                            workspaceRoot={workspaceRoot}
+                            check={runCheckName}
+                            filter={runCheckFilter}
+                            timeoutSecs={runCheckTimeout}
+                        />
+                    )}
 
-                {isVerifyTool && isPending && (
-                    <CodingVerifyApprovalPreview
-                        workspaceRoot={workspaceRoot}
-                        checks={verifyChecks}
-                        continueOnFailure={verifyContinueOnFailure}
-                    />
-                )}
+                    {isVerifyTool && isPending && (
+                        <CodingVerifyApprovalPreview
+                            workspaceRoot={workspaceRoot}
+                            checks={verifyChecks}
+                            continueOnFailure={verifyContinueOnFailure}
+                        />
+                    )}
+                </div>
 
                 {/* Validation errors/warnings */}
                 {toolCall.validation && !toolCall.validation.valid && (
                     <div className="py-1 text-[11px]">
                         {toolCall.validation.errors.map((err, i) => (
-                            <div key={`err-${i}`} className="text-red-400 flex items-center gap-1">
+                            <div key={`err-${i}`} className="text-red-700 dark:text-red-400 flex items-center gap-1">
                                 <span>{'\u2715'}</span> {err}
                             </div>
                         ))}
@@ -246,7 +249,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                 {toolCall.validation && toolCall.validation.warnings.length > 0 && (
                     <div className="py-1 text-[11px]">
                         {toolCall.validation.warnings.map((warn, i) => (
-                            <div key={`warn-${i}`} className="text-yellow-400 flex items-center gap-1">
+                            <div key={`warn-${i}`} className="text-yellow-800 dark:text-yellow-400 flex items-center gap-1">
                                 <span>{'\u26A0'}</span> {warn}
                             </div>
                         ))}
@@ -258,8 +261,8 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                     <div className="font-mono text-[11px] border-t border-gray-700/30 pt-1.5 mt-1">
                         {Object.entries(toolCall.args).map(([key, value]) => (
                             <div key={key} className="flex gap-1 py-0.5">
-                                <span className="text-gray-500">{key}:</span>
-                                <span className="text-gray-300 break-all">{String(value as string)}</span>
+                                <span className="text-gray-600 dark:text-gray-400">{key}:</span>
+                                <span className="text-gray-800 dark:text-gray-300 break-all">{String(value as string)}</span>
                             </div>
                         ))}
                     </div>
@@ -278,7 +281,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                                         isDisabled
                                             ? 'opacity-50 cursor-not-allowed bg-gray-600 text-gray-400'
                                             : dangerLevel === 'high'
-                                                ? 'bg-red-600/80 hover:bg-red-500 text-white'
+                                                ? 'bg-red-600 hover:bg-red-700 dark:bg-red-600/80 dark:hover:bg-red-500 text-white'
                                                 : 'tool-approval-allow'
                                     }`}
                                     aria-label={dangerLevel === 'high' ? t('ai.toolApproval.confirmDangerous') || 'Confirm dangerous action' : t('ai.toolApproval.allowExecution') || 'Allow tool execution'}
@@ -314,7 +317,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                             </div>
                             <button
                                 onClick={onReject}
-                                className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-gray-700/60 hover:bg-gray-600/80 text-gray-400 hover:text-gray-200 transition-colors"
+                                className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-gray-200 hover:bg-gray-300 text-gray-700 dark:bg-gray-700/60 dark:hover:bg-gray-600/80 dark:text-gray-400 dark:hover:text-gray-200 transition-colors"
                                 aria-label={t('ai.toolApproval.rejectExecution') || 'Reject tool execution'}
                             >
                                 <X size={12} />
@@ -322,17 +325,17 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                         </>
                     )}
                     {isExecuting && (
-                        <span className="flex items-center gap-1.5 text-xs text-yellow-400">
+                        <span className="flex items-center gap-1.5 text-xs text-yellow-800 dark:text-yellow-400">
                             <Loader2 size={12} className="animate-spin" /> {t('ai.tool.running') || 'Running...'}
                         </span>
                     )}
                     {isCompleted && (
-                        <span className="flex items-center gap-1.5 text-xs text-green-400">
+                        <span className="flex items-center gap-1.5 text-xs text-green-800 dark:text-green-400">
                             <Check size={12} /> {t('ai.tool.done') || 'Done'}
                         </span>
                     )}
                     {isError && (
-                        <span className="text-xs text-red-400 truncate max-w-[250px]">
+                        <span className="text-xs text-red-700 dark:text-red-400 truncate max-w-[250px]">
                             {t('ai.tool.failed') || 'Failed'}{toolCall.error ? `: ${toolCall.error}` : ''}
                         </span>
                     )}
@@ -345,7 +348,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
 
                 {/* Result display */}
                 {toolCall.result != null && (
-                    <div className="text-[11px] text-gray-400 max-h-20 overflow-auto border-t border-gray-700/30 pt-1 mt-1.5">
+                    <div className="text-[11px] text-gray-700 dark:text-gray-400 max-h-20 overflow-auto border-t border-gray-700/30 pt-1 mt-1.5">
                         <pre className="whitespace-pre-wrap">{typeof toolCall.result === 'string' ? toolCall.result : JSON.stringify(toolCall.result as Record<string, unknown>, null, 2)}</pre>
                     </div>
                 )}

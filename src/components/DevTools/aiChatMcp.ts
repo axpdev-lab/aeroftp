@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { ToolDeniedError } from './aiChatToolOutcome';
 import type { McpServerSnapshot, McpTransport } from './aiChatToolRegistry';
 
 /** One server as `mcp_client_tool_snapshots` reports it. Untrusted discovery data. */
@@ -99,7 +100,7 @@ export async function runMcpTool(invoke: Invoke, context: McpToolCallContext): P
             skipNativeDialog: context.skipNativeDialog,
             turnId: context.turnId,
         });
-        if (!grant.approved || !grant.grantId) throw new Error(context.notApproved);
+        if (!grant.approved || !grant.grantId) throw new ToolDeniedError(context.notApproved);
         context.assertCurrent();
         return invoke('mcp_client_tool_call', { call: { ...call, approvalGrantId: grant.grantId }, turnId: context.turnId });
     });

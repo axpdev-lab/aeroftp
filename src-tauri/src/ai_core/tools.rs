@@ -1978,12 +1978,9 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
                 "type": "object",
                 "properties": {
                     "server": {"type": "string"},
-                    "operation": {"type": "string"},
+                    "operation": {"type": "string", "enum": ["ls", "cat", "stat", "find", "df"]},
                     "path": {"type": "string"},
                     "pattern": {"type": "string"},
-                    "local_path": {"type": "string"},
-                    "remote_path": {"type": "string"},
-                    "destination": {"type": "string"},
                 },
                 "required": ["server", "operation"],
             }),
@@ -2755,6 +2752,39 @@ mod tests {
             .collect()
     }
 
+    /// The schema offered `put`, `rm` and `mv` to the model, and the backend
+    /// refuses them: every step that believed it failed in front of the user.
+    #[tokio::test]
+    async fn server_exec_offers_only_what_it_accepts() {
+        // Saved under this exact name, or the call stops before the operation.
+        let ctx = MockCtx {
+            creds: SavedServers(vec![saved("srv_1", "s")]),
+            ..mock_ctx(Surfaces::MCP)
+        };
+        let offered = schema_enum("server_exec", "/properties/operation/enum");
+        assert_eq!(offered, ["ls", "cat", "stat", "find", "df"]);
+        let run = |operation: String| {
+            let args = json!({"server": "s", "operation": operation, "path": "/a", "pattern": "*"});
+            let ctx = &ctx;
+            async move { dispatch_tool(ctx, "server_exec", &args).await.unwrap_err() }
+        };
+        for operation in offered {
+            // Accepted: it gets as far as the backend this context does not have.
+            let error = run(operation.clone()).await;
+            assert!(
+                error.to_string().contains("mock: no remote backend"),
+                "{operation}: {error}"
+            );
+        }
+        for operation in ["get", "put", "mkdir", "rm", "mv"] {
+            let error = run(operation.to_string()).await;
+            assert!(
+                matches!(&error, ToolError::InvalidArgs { reason, .. } if reason.contains("is mutative")),
+                "{operation}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn coding_schema_enums_track_catalogs() {
         // The advertised tool surface must stay derived from the curated
@@ -2884,7 +2914,7 @@ mod tests {
     struct MockCtx {
         surface: Surfaces,
         sink: NoopSink,
-        creds: MockCreds,
+        creds: SavedServers,
         cancel: Option<tokio_util::sync::CancellationToken>,
     }
 
@@ -3155,26 +3185,6 @@ mod tests {
         .is_some());
     }
 
-    struct MockCreds;
-
-    impl CredentialProvider for MockCreds {
-        fn list_servers(&self) -> Result<Vec<crate::ai_core::ServerProfile>, String> {
-            Ok(Vec::new())
-        }
-        fn get_credentials(
-            &self,
-            _server_id: &str,
-        ) -> Result<crate::ai_core::ServerCredentials, String> {
-            Err("mock: no credentials".into())
-        }
-        fn get_extra_options(
-            &self,
-            _server_id: &str,
-        ) -> Result<std::collections::HashMap<String, String>, String> {
-            Ok(std::collections::HashMap::new())
-        }
-    }
-
     #[async_trait::async_trait]
     impl ToolCtx for MockCtx {
         fn event_sink(&self) -> &dyn EventSink {
@@ -3226,8 +3236,80 @@ mod tests {
         MockCtx {
             surface,
             sink: NoopSink,
-            creds: MockCreds,
+            creds: SavedServers(Vec::new()),
             cancel: None,
+        }
+    }
+
+    /// `*.{ts,tsx}` was turned into a regex that does not compile, and the
+    /// filter was then dropped without a word: every file was searched.
+    #[tokio::test]
+    async fn a_glob_filter_is_honoured_or_refused_never_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one.ts", "two.TSX", "three.rs", "four.tsx.bak"] {
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let ctx = mock_ctx(Surfaces::GUI);
+        let run = |tool: &'static str, glob: &'static str| {
+            let args =
+                json!({"path": dir.path().to_string_lossy(), "pattern": "needle", "glob": glob});
+            let ctx = &ctx;
+            async move {
+                dispatch_tool(ctx, tool, &args)
+                    .await
+                    .map(|out| out.to_string())
+            }
+        };
+        let kept = |out: &str| {
+            ["one.ts", "two.TSX", "three.rs", "four.tsx.bak"]
+                .into_iter()
+                .filter(|name| out.contains(name))
+                .collect::<Vec<_>>()
+        };
+        for tool in ["local_grep", "local_tree"] {
+            let all = run(tool, "*").await.unwrap();
+            assert_eq!(kept(&all).len(), 4, "setup, {tool}: {all}");
+            let braces = run(tool, "*.{ts,tsx}").await.unwrap();
+            assert_eq!(kept(&braces), ["one.ts", "two.TSX"], "{tool}: {braces}");
+            let plain = run(tool, "*.rs").await.unwrap();
+            assert_eq!(kept(&plain), ["three.rs"], "{tool}: {plain}");
+            let error = run(tool, "*.{ts,tsx").await.unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid glob '*.{ts,tsx'"),
+                "{tool}: {error}"
+            );
+        }
+    }
+
+    /// `?` was one byte, so it did not match `é`, and a capital with an accent
+    /// was another letter.
+    #[tokio::test]
+    async fn a_glob_filter_reads_characters_not_bytes() {
+        const NAMES: [&str; 5] = ["é.txt", "élan.md", "Ж.log", "a.txt", "[x].cfg"];
+        const CASES: [(&str, &[&str]); 7] = [
+            ("*", &NAMES),
+            ("?.txt", &["é.txt", "a.txt"]),
+            ("É*", &["é.txt", "élan.md"]),
+            ("[à-ü]*.md", &["élan.md"]),
+            ("[!a-z]*.txt", &["é.txt"]),
+            ("{ж,z}.log", &["Ж.log"]),
+            ("[[]x[]].*", &["[x].cfg"]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for name in NAMES {
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let ctx = mock_ctx(Surfaces::GUI);
+        for tool in ["local_grep", "local_tree"] {
+            for (glob, want) in CASES {
+                let args = json!({"path": dir.path().to_string_lossy(), "pattern": "needle", "glob": glob});
+                let out = dispatch_tool(&ctx, tool, &args).await.unwrap().to_string();
+                let kept: Vec<_> = NAMES
+                    .into_iter()
+                    .filter(|name| out.contains(name))
+                    .collect();
+                assert_eq!(kept, want, "{tool} {glob}: {out}");
+            }
         }
     }
 

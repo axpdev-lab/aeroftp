@@ -101,7 +101,10 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
     const codingDiagnostics = getCodingDiagnosticsFromResultData(message.toolResultData);
     const codingSearch = getCodingSearchFromResultData(message.toolResultData);
     const renderedContent = codingPlan ? extractedCodingPlan.content : message.content;
-    const isLong = isAssistant && renderedContent.length > 500;
+    // What a tool returned can be a whole file, so it opens on request. An answer
+    // of the model, the one that carries its name, is what the user asked for. One
+    // that shows a tool's output in its place carries the name of the tool as well.
+    const isLong = isAssistant && (!message.modelInfo || !!message.toolName) && renderedContent.length > 500;
     return (
         <div
             data-message-id={message.id}
@@ -111,6 +114,13 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                 className={`max-w-[85%] rounded-lg px-4 py-2 text-sm select-text ${message.role === 'user' ? ct.userMsg : ct.assistantMsg
                     }`}
             >
+                {/* The tool whose output this is */}
+                {message.toolName && (
+                    <div className="flex items-center gap-1 mb-1 text-xs text-purple-400/70">
+                        <Wrench size={11} />
+                        <span>{getToolLabel(message.toolName, t)}</span>
+                    </div>
+                )}
                 {/* Image thumbnails for vision messages */}
                 {message.images && message.images.length > 0 && (
                     <div className="flex gap-1.5 mb-2 flex-wrap">
@@ -123,10 +133,8 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                 {message.thinking && (
                     <ThinkingBlock
                         content={message.thinking}
-                        isComplete={!!message.thinkingDuration}
+                        isComplete={message.thinkingDuration !== undefined || !isStreamingRow}
                         duration={message.thinkingDuration}
-                        thinkingTokens={message.tokenInfo?.outputTokens}
-                        responseTokens={message.tokenInfo?.inputTokens}
                     />
                 )}
                 {message.webSearchUsed && (
@@ -221,12 +229,6 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                         >
                             {isCopied ? <Check size={10} className="text-green-400" /> : <Copy size={10} />}
                         </button>
-                    )}
-                    {message.toolName && (
-                        <span className="flex items-center gap-1 text-purple-400/70">
-                            <Wrench size={9} />
-                            <span>{getToolLabel(message.toolName, t)}</span>
-                        </span>
                     )}
                     {isAssistant && (
                         <button

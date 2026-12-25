@@ -726,6 +726,12 @@ impl ProviderState {
         Ok(())
     }
 
+    /// Whether a connection is open that its owner no longer holds: every
+    /// operation on it is refused until the user reconnects.
+    pub(crate) fn gui_owner_is_refused(&self) -> bool {
+        self.validate_gui_owner().is_err()
+    }
+
     /// Give the live connection back to the account that opened it, once that
     /// account has unlocked the same vault again. The GUI target advances, so
     /// whatever carries the target it read before the lock stays refused: a
@@ -37639,6 +37645,341 @@ pub(crate) mod owner_after_unlock_tests {
             *state.gui_owner_context.lock().unwrap(),
             Some((GuiOwnerSource::Provider, _))
         ));
+    }
+}
+
+/// Requested 267: an account that changed its own password lost the open
+/// connection until it reconnected. It keeps it, with what runs on it, and a
+/// connection refused for another reason stays refused.
+#[cfg(test)]
+mod password_change_tests {
+    use super::isolated_account_fixture::in_isolated_child;
+    use super::owner_after_unlock_tests::{connected, epoch, open_first_account, root, MASTER};
+    use super::*;
+    use crate::ai_core::runner::worker_credentials::VaultWorkerCredentialSource;
+    use crate::ai_tool_owner::{ensure_turn_account, run_on_turn_target};
+    use crate::credential_store::CredentialStore;
+    use crate::sync_owner::GuiOwnerContext;
+    use crate::user_partitions as partitions;
+    use serde_json::json;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn accepts(state: &ProviderState, epoch: u64) -> bool {
+        runtime().block_on(async { state.pin_gui_target(Some(epoch)).await.is_ok() })
+    }
+
+    /// The body of the command, with `meanwhile` before it writes.
+    fn change(
+        state: &ProviderState,
+        conn: &rusqlite::Connection,
+        user: i64,
+        (old, new): (Option<&str>, Option<&str>),
+        meanwhile: impl FnOnce() + 'static,
+    ) -> Result<bool, String> {
+        partitions::WHILE_KEYS_ARE_DERIVED.set(Some(Box::new(meanwhile)));
+        let store = CredentialStore::from_cache().unwrap();
+        let changed = partitions::change_own_passphrase(&store, conn, user, old, new, Some(state));
+        assert!(
+            partitions::WHILE_KEYS_ARE_DERIVED.take().is_none(),
+            "setup, the change stopped before it wrote"
+        );
+        changed
+    }
+
+    fn protected(conn: &mut rusqlite::Connection) -> i64 {
+        let user = partitions::create_user(conn, &root(), "P", None, None, Some("p-pass-1"))
+            .unwrap()
+            .id;
+        partitions::unlock_user(conn, &root(), user, Some("p-pass-1")).unwrap();
+        user
+    }
+
+    /// The first password, another one and its removal: a transfer and an
+    /// AeroAgent turn of before go on, on the target they started with.
+    #[test]
+    fn a_password_change_keeps_the_connection_and_what_runs_on_it() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             a_password_change_keeps_the_connection_and_what_runs_on_it",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = connected();
+        let target = epoch(&state);
+        assert!(accepts(&state, target), "setup, the connection is accepted");
+        let owner = GuiOwnerContext::capture().unwrap();
+        let cloud_cycle = partitions::gui_account_snapshot().unwrap();
+        let turn = state.gui_connection_owner().account.unwrap();
+        let worker = VaultWorkerCredentialSource::for_the_account_of_now().unwrap();
+        let mut wrong = Vec::new();
+        for (step, passwords) in [
+            ("the first password", (None, Some("pass-one"))),
+            ("another password", (Some("pass-one"), Some("pass-two"))),
+            ("no password", (Some("pass-two"), None)),
+        ] {
+            let before = partitions::gui_account_snapshot().unwrap();
+            let changed = runtime().block_on(async {
+                // A transfer already running holds its pin across the change.
+                let _transfer = state.pin_gui_target(Some(target)).await.unwrap();
+                change(&state, &conn, user, passwords, || {})
+            });
+            assert_eq!(changed, Ok(false), "{step}");
+            assert!(
+                before != partitions::gui_account_snapshot().unwrap(),
+                "setup, {step} moves the account's snapshot"
+            );
+            let mut check = |what: &str, holds: bool| {
+                if !holds {
+                    wrong.push(format!("{step}: {what}"));
+                }
+            };
+            check("the next file of a transfer", accepts(&state, target));
+            check("the target moved", epoch(&state) == target);
+            check("a connect under way", owner.validate().is_ok());
+            check(
+                "an AeroCloud cycle",
+                crate::cloud_provider_factory::account_unchanged(&cloud_cycle).is_ok(),
+            );
+            let args = json!({"path": "/a"});
+            let tool = run_on_turn_target(&state, "remote_upload", &args, Some(target), async {
+                Ok(())
+            });
+            check("the next tool of a turn", runtime().block_on(tool).is_ok());
+            let saved = json!({"server": "s"});
+            check(
+                "a tool on a saved server",
+                ensure_turn_account("remote_read", &saved, Some(&turn)).is_ok(),
+            );
+            check(
+                "an approval of the turn",
+                partitions::unlocked_selection_key().unwrap().as_deref() == Some(turn.as_str()),
+            );
+            check("a delegated run", worker.account_holds());
+            check("what a model is told", state.gui_connection_owner().holds);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The account read from another thread with the new password written and
+    /// the session not yet following it: the connection opened on it and the
+    /// AeroCloud cycle begun on it go on after the change.
+    #[test]
+    fn an_account_read_half_way_through_the_change_is_not_refused_after_it() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             an_account_read_half_way_through_the_change_is_not_refused_after_it",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = connected();
+        let mut wrong = Vec::new();
+        for (step, passwords) in [
+            ("the first password", (None, Some("pass-one"))),
+            ("another password", (Some("pass-one"), Some("pass-two"))),
+            ("no password", (Some("pass-two"), None)),
+        ] {
+            let (captured, answer) = std::sync::mpsc::channel();
+            partitions::BEFORE_THE_SESSION_FOLLOWS.set(Some(Box::new(move || {
+                let (started, reading) = std::sync::mpsc::channel();
+                let (done, finished) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    let cycle = partitions::gui_account_snapshot();
+                    let owner = GuiOwnerContext::capture();
+                    let _ = captured.send((cycle, owner));
+                    let _ = done.send(());
+                });
+                reading.recv().unwrap();
+                // A read that does not wait for the change ends in this time.
+                // One that waits ends after it: the change goes on.
+                let _ = finished.recv_timeout(std::time::Duration::from_secs(1));
+            })));
+            assert_eq!(
+                change(&state, &conn, user, passwords, || {}),
+                Ok(false),
+                "{step}"
+            );
+            assert!(
+                partitions::BEFORE_THE_SESSION_FOLLOWS.take().is_none(),
+                "setup, {step} was not read half way"
+            );
+            let (cycle, owner) = answer
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the account was not read");
+            let cycle = cycle.expect("read the account of the cycle");
+            if let Err(error) = crate::cloud_provider_factory::account_unchanged(&cycle) {
+                wrong.push(format!("{step}, an AeroCloud cycle: {error}"));
+            }
+            if let Err(error) = owner.and_then(|owner| owner.validate()) {
+                wrong.push(format!("{step}, a connection: {error}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The change is part of what an unlock recognizes: a connection of before
+    /// a first password comes back after the next lock, as any other.
+    #[test]
+    fn a_lock_after_the_change_still_gives_the_connection_back() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             a_lock_after_the_change_still_gives_the_connection_back",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = connected();
+        let before = epoch(&state);
+        let first = (None, Some("pass-one"));
+        assert_eq!(change(&state, &conn, user, first, || {}), Ok(false));
+        CredentialStore::lock();
+        assert!(!accepts(&state, before), "refused while it is locked");
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!accepts(&state, before), "refused until it is renewed");
+        assert!(state.renew_gui_owner_after_unlock());
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// The app locked and unlocked while the keys were derived: the password
+    /// changes, and the connection waits for its own renewal.
+    #[test]
+    fn a_lock_during_the_change_leaves_the_connection_refused() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             a_lock_during_the_change_leaves_the_connection_refused",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = connected();
+        assert!(accepts(&state, epoch(&state)), "setup, it is accepted");
+        let changed = change(&state, &conn, user, (None, Some("pass-one")), || {
+            CredentialStore::lock();
+            CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        });
+        assert_eq!(changed, Ok(true), "the page is told to reconnect");
+        assert!(!accepts(&state, epoch(&state)));
+        partitions::unlock_user(&conn, &root(), user, Some("pass-one")).unwrap();
+    }
+
+    /// The account locked meanwhile: the change does not open it again.
+    #[test]
+    fn an_account_locked_during_the_change_stays_locked() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             an_account_locked_during_the_change_stays_locked",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, _) = open_first_account();
+        let user = protected(&mut conn);
+        let state = connected();
+        assert!(accepts(&state, epoch(&state)), "setup, it is accepted");
+        let passwords = (Some("p-pass-1"), Some("p-pass-2"));
+        let changed = change(
+            &state,
+            &conn,
+            user,
+            passwords,
+            partitions::clear_user_session,
+        );
+        assert_eq!(changed, Err("NOT_ACTIVE_USER".to_string()));
+        assert_eq!(partitions::unlocked_selection_key(), Ok(None));
+        assert!(!accepts(&state, epoch(&state)));
+        partitions::unlock_user(&conn, &root(), user, Some("p-pass-1")).unwrap();
+    }
+
+    #[test]
+    fn a_switch_away_and_back_during_the_change_leaves_the_connection_refused() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             a_switch_away_and_back_during_the_change_leaves_the_connection_refused",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, first) = open_first_account();
+        let second = partitions::create_user(&mut conn, &root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        partitions::set_active_user(&conn, first).unwrap();
+        let state = connected();
+        assert!(accepts(&state, epoch(&state)), "setup, it is accepted");
+        let changed = change(&state, &conn, first, (None, Some("pass-one")), move || {
+            let elsewhere = partitions::open_or_init_cli().unwrap();
+            partitions::set_active_user(&elsewhere, second).unwrap();
+            partitions::set_active_user(&elsewhere, first).unwrap();
+        });
+        assert_eq!(changed, Ok(true), "the page is told to reconnect");
+        assert!(!accepts(&state, epoch(&state)));
+        assert!(!state.renew_gui_owner_after_unlock());
+    }
+
+    #[test]
+    fn a_connection_replaced_during_the_change_does_not_get_the_old_target_back() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             a_connection_replaced_during_the_change_does_not_get_the_old_target_back",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = Arc::new(connected());
+        let old = epoch(&state);
+        assert!(accepts(&state, old), "setup, it is accepted");
+        let replaced = state.clone();
+        let changed = change(&state, &conn, user, (None, Some("pass-one")), move || {
+            replaced.advance_gui_target();
+            let newer = GuiOwnerContext::capture().unwrap();
+            *replaced.gui_owner_context.lock().unwrap() = Some((GuiOwnerSource::Provider, newer));
+        });
+        assert_eq!(changed, Ok(false), "the new connection is the account's");
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, old), "what was meant for the old one");
+    }
+
+    /// An admin reset gives the account another key: the connection is not its
+    /// own any more, and the change does not write the old key over the new.
+    #[test]
+    fn an_admin_reset_during_the_change_is_kept_and_refuses_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             an_admin_reset_during_the_change_is_kept_and_refuses_the_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, admin) = open_first_account();
+        let user = protected(&mut conn);
+        let state = connected();
+        assert!(accepts(&state, epoch(&state)), "setup, it is accepted");
+        let passwords = (Some("p-pass-1"), Some("p-pass-2"));
+        let changed = change(&state, &conn, user, passwords, move || {
+            let mut elsewhere = partitions::open_or_init_cli().unwrap();
+            partitions::unlock_user(&elsewhere, &root(), admin, None).unwrap();
+            partitions::admin_reset_user_passphrase(&mut elsewhere, &root(), user, Some("reset-1"))
+                .unwrap();
+            partitions::unlock_user(&elsewhere, &root(), user, Some("reset-1")).unwrap();
+        });
+        assert_eq!(changed, Err("WRONG_PASSPHRASE".to_string()));
+        assert!(!accepts(&state, epoch(&state)));
+        partitions::unlock_user(&conn, &root(), user, Some("reset-1")).unwrap();
+        assert!(!state.renew_gui_owner_after_unlock());
     }
 }
 

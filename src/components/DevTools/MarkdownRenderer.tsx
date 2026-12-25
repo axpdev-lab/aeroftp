@@ -348,7 +348,8 @@ function useMarkdownComponents(editorFilePath?: string, editorFileName?: string,
                             {lang}
                         </div>
                     )}
-                    <pre className="bg-gray-900 rounded p-3 pt-6 overflow-x-auto text-xs leading-relaxed">
+                    {/* Dark in every theme, so its text is light in every theme too. */}
+                    <pre className="bg-gray-900 text-gray-100 rounded p-3 pt-6 overflow-x-auto text-xs leading-relaxed">
                         <code
                             className={lang ? `language-${lang}` : undefined}
                             dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(highlighted) }}

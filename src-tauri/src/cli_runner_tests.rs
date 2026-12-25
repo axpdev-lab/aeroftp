@@ -17,6 +17,8 @@ fn config(base_url: String) -> AgentConfig {
         approve_level: 0,
         max_steps: 3,
         plan_only: false,
+        max_tokens: 4096,
+        context_tokens: None,
         token_limit: None,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
     }
@@ -204,6 +206,50 @@ async fn cli_agent_sends_the_api_key_trimmed() {
         head.to_ascii_lowercase()
             .contains("authorization: bearer local-fixture\r\n"),
         "{head}"
+    );
+}
+
+/// Every reply of the agent was cut at 4096 tokens, whatever the model allows.
+/// The limit asked for is the one of the model, less the prompt when both do
+/// not fit in the context window.
+#[tokio::test]
+async fn cli_agent_asks_for_the_max_tokens_of_the_model() {
+    let ask = |context_tokens: Option<u32>| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config(format!("http://{}", listener.local_addr().unwrap()));
+        cfg.max_tokens = 100_000;
+        cfg.context_tokens = context_tokens;
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let done = json!({"choices":[{"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]});
+            respond(
+                &mut socket,
+                "200 OK",
+                &format!("data: {done}\n\ndata: [DONE]\n\n"),
+            )
+            .await;
+            request
+        };
+        let prompt = "x".repeat(90_000);
+        let mut messages =
+            vec![serde_json::from_value(json!({"role":"user","content":prompt})).unwrap()];
+        let (result, request) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .expect("setup: the agent run did not end");
+        assert_eq!(result.unwrap(), "ok", "setup: the fixture answered");
+        ["max_tokens", "max_completion_tokens"]
+            .iter()
+            .find_map(|field| request[*field].as_u64())
+            .expect("the request has no limit")
+    };
+    assert_eq!(ask(None).await, 100_000, "the limit of the model");
+    let beside_the_prompt = ask(Some(100_000)).await;
+    assert!(
+        (4096..=70_000).contains(&beside_the_prompt),
+        "no room left for the prompt: {beside_the_prompt}"
     );
 }
 

@@ -1771,6 +1771,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                     <span className="text-xs text-gray-500">{t('ai.settings.tokens')}</span>
                                 </div>
                                 <p className="text-xs text-gray-500 mt-2">{t('ai.settings.maxResponseHelp')}</p>
+                                <p className="text-xs text-gray-500 mt-1">{t('ai.settings.maxResponseOrder')}</p>
                             </div>
 
                             {/* Thinking Budget */}

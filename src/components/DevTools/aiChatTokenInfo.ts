@@ -99,3 +99,20 @@ export function computeTokenInfo(
         cacheReadTokens,
     };
 }
+
+type TokenInfo = NonNullable<Message['tokenInfo']>;
+
+/** Two requests of one turn as one count. A field neither of them reported stays
+ *  out, so the breakdown does not show a cache the provider never mentioned. */
+export function addTokenInfo(a: TokenInfo | undefined, b: TokenInfo | undefined): TokenInfo | undefined {
+    if (!a || !b) return a ?? b;
+    const sum = (x: number | undefined, y: number | undefined) =>
+        (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+    return {
+        inputTokens: sum(a.inputTokens, b.inputTokens),
+        outputTokens: sum(a.outputTokens, b.outputTokens),
+        totalTokens: sum(a.totalTokens, b.totalTokens),
+        cacheCreationTokens: sum(a.cacheCreationTokens, b.cacheCreationTokens),
+        cacheReadTokens: sum(a.cacheReadTokens, b.cacheReadTokens),
+    };
+}

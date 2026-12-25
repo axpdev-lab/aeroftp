@@ -852,5 +852,29 @@
     "input": "{\"u\":\"https://s3.example.test/b/o?X-Amz-Expires=60\\u0026X-Amz-Signature=abcdef0123\"}",
     "expected": "{\"u\":\"https://s3.example.test/b/o?X-Amz-Expires=60\\u0026X-Amz-Signature=***REDACTED***\"}",
     "group": "signed-url"
+  },
+  {
+    "name": "api key: a plain sk key",
+    "input": "Incorrect API key provided: sk-FIXTUREfixture0123456789.",
+    "expected": "Incorrect API key provided: sk-***REDACTED***.",
+    "group": "api-key"
+  },
+  {
+    "name": "api key: nvidia",
+    "input": "Incorrect API key provided: nvapi-FIXTUREfixture0123456789.",
+    "expected": "Incorrect API key provided: nvapi-***REDACTED***.",
+    "group": "api-key"
+  },
+  {
+    "name": "api key: xai",
+    "input": "Incorrect API key provided: xai-FIXTUREfixture0123456789.",
+    "expected": "Incorrect API key provided: xai-***REDACTED***.",
+    "group": "api-key"
+  },
+  {
+    "name": "api key: a word that only ends like one is left",
+    "input": "cannot open task-list-of-the-whole-project.md",
+    "expected": "cannot open task-list-of-the-whole-project.md",
+    "group": "api-key"
   }
 ]
