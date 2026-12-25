@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Trash2, RotateCcw, AlertTriangle, X, RefreshCw, Loader2, CheckSquare, Square } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
-import { useGuardedClose } from '../hooks/useGuardedClose';
+import { isLockScreenShown, useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
 import { TrashError } from './Trash/TrashError';
@@ -53,13 +53,15 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
-  const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose });
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
   // A confirmation is about the selection it opened on: a selection that
   // changes under it closes it, so a yes never acts on other rows.
   useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
   const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
+  const confirming = pendingDeleteConfirm || pendingEmptyConfirm;
+  // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
+  // The hook takes Escape, so the app-wide shortcut leaves the panels behind alone.
+  const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose, escape: true, escapeSuspended: confirming });
 
   const loadTrash = useCallback(async () => {
     setLoading(true);
@@ -82,16 +84,16 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
   // Escape dismisses the innermost surface: an open confirmation first, the
   // manager only when none is pending (Discussion #1527).
   useEffect(() => {
+    if (!confirming) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (pendingDeleteConfirm) { setPendingDeleteConfirm(false); return; }
-      if (pendingEmptyConfirm) { setPendingEmptyConfirm(false); return; }
-      guarded.requestClose();
+      if (e.key !== 'Escape' || e.defaultPrevented || isLockScreenShown()) return;
+      e.preventDefault();
+      setPendingDeleteConfirm(false);
+      setPendingEmptyConfirm(false);
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [guarded.requestClose, pendingDeleteConfirm, pendingEmptyConfirm]);
-
+  }, [confirming]);
 
   const keyed = useMemo(() => items.map((item, index) => ({ key: trashKey(item, index), item })), [items]);
 

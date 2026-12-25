@@ -39,3 +39,21 @@ it('keeps a pinned column at the right edge and gives every extra column its wid
     await act(async () => root.unmount());
     host.remove();
 });
+
+// The S3 trash gives its columns a width class only, `w-40` for the buttons:
+// a width set on the `<col>` would win over it and cut the column to 120px.
+it('leaves the width of an extra column without one to its class', async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(h(TrashTable, {
+        rows: [],
+        extraColumns: [{ key: 'actions', header: 'Actions', className: 'w-40', render: () => null }],
+    })));
+    const cols = [...host.querySelectorAll('col')];
+    expect(cols.slice(-2)[0].style.width).toBe('');
+    expect([...host.querySelectorAll('th')].slice(-2)[0].className).toContain('w-40');
+    await act(async () => root.unmount());
+    host.remove();
+});

@@ -13,6 +13,7 @@ vi.mock('../hooks/useHumanizedLog', () => ({
     useHumanizedLog: () => ({ logRaw: vi.fn(() => 'log-1'), updateEntry: vi.fn() }),
 }));
 
+import { isEscapeClaimed } from '../hooks/useGuardedClose';
 import { DosyaTrashManager } from './DosyaTrashManager';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -135,20 +136,54 @@ describe('the Dosya trash manager', () => {
         expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
     });
 
-    it('says why a delete failed and keeps the list in view', async () => {
-        tauri.invoke.mockImplementation((cmd: string) => (cmd === 'dosya_permanently_delete_trash'
-            ? Promise.reject('refused by the server')
-            : Promise.resolve(cmd === 'dosya_list_trash' ? TRASH : undefined)));
+    // Two rows selected, the first purged and the second refused: the list is
+    // read again, so the row that is gone leaves it.
+    it('says why a delete failed and shows what is still in the trash', async () => {
+        let left = TRASH;
+        tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
+            if (cmd === 'dosya_list_trash') return Promise.resolve(left);
+            if (cmd !== 'dosya_permanently_delete_trash') return Promise.resolve(undefined);
+            if (args?.id === 'file_2') return Promise.reject('refused by the server');
+            left = left.filter(item => item.metadata.id !== args?.id);
+            return Promise.resolve(undefined);
+        });
         await selectSecondRow();
+        act(() => { rows()[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
         click(button('contextMenu.permanentDelete'));
         await flush();
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
         await flush();
         await flush();
+        expect(sent('dosya_permanently_delete_trash').map(args => args.id)).toEqual(['file_1', 'file_2']);
         expect(host.textContent).toContain('refused by the server');
-        expect(rows()).toHaveLength(2);
-        // Read again: another item of the selection may be gone already.
-        expect(sent('dosya_list_trash')).toHaveLength(2);
+        expect(rows().map(row => row.getAttribute('data-file-name'))).toEqual(['file:file_2']);
+    });
+
+    // The app-wide shortcut yields while a modal claims Escape; unclaimed, the
+    // same press also cleared the file selection behind this window.
+    it('claims Escape while open and closes the confirmation before itself', async () => {
+        const onClose = vi.fn();
+        const escape = () => {
+            const press = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+            act(() => { window.dispatchEvent(press); });
+            return press.defaultPrevented;
+        };
+        const confirmation = () => host.querySelector('[aria-label="contextMenu.emptyTrash"]');
+        expect(isEscapeClaimed()).toBe(false);
+        act(() => root.render(<DosyaTrashManager onClose={onClose} />));
+        await flush();
+        expect(isEscapeClaimed()).toBe(true);
+        click(button('contextMenu.emptyTrash'));
+        // Named after its action for a screen reader.
+        expect(confirmation()?.getAttribute('role')).toBe('dialog');
+        expect(isEscapeClaimed()).toBe(true);
+        expect(escape()).toBe(true);
+        expect(confirmation()).toBeNull();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(escape()).toBe(true);
+        expect(onClose).toHaveBeenCalledTimes(1);
+        act(() => root.render(null));
+        expect(isEscapeClaimed()).toBe(false);
     });
 
     it('empties the trash of the items it shows, by id', async () => {

@@ -49,7 +49,7 @@ export function TrashConfirmDialog({ message, confirmLabel, onCancel, onConfirm,
   };
 
   return (
-    <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={e => { e.stopPropagation(); onCancel(); }} onKeyDown={holdFocus}>
+    <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" aria-label={confirmLabel} onClick={e => { e.stopPropagation(); onCancel(); }} onKeyDown={holdFocus}>
       <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
         <div className="text-gray-900 dark:text-gray-100 mb-4">{message}</div>
         <div className="flex justify-end gap-2">

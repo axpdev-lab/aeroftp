@@ -40,7 +40,8 @@ export interface TrashExtraColumn {
     header: React.ReactNode;
     /** Width/alignment classes for both the header and the cells. */
     className?: string;
-    /** Width in pixels (the table has a fixed layout); 120 when omitted. */
+    /** Width in pixels. When omitted, the width class of `className` decides
+     *  (the table has a fixed layout), except for a pinned column: 120. */
     width?: number;
     /** Keep the column in view at the right edge while the others scroll
      *  under it: for the row's buttons, which must never be out of reach. */
@@ -87,6 +88,10 @@ const DEFAULT_EXTRA_WIDTH = 120;
 const MANAGER_WIDTH = 40;
 
 const extraWidth = (column: TrashExtraColumn): number => column.width ?? DEFAULT_EXTRA_WIDTH;
+
+/** An inline width on the `<col>` would win over the column's own class. */
+const extraColStyle = (column: TrashExtraColumn): React.CSSProperties | undefined =>
+    column.width !== undefined || column.pinned ? { width: `${extraWidth(column)}px` } : undefined;
 
 const PINNED_HEADER = 'sticky bg-gray-50 dark:bg-gray-800';
 const PINNED_CELL = 'sticky bg-white dark:bg-gray-800 group-hover:bg-gray-100 dark:group-hover:bg-gray-700';
@@ -211,7 +216,7 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                 <colgroup>
                     {selectable && <col style={{ width: '32px' }} />}
                     {visibleColumns.map((column) => <col key={column.id} style={{ width: `${liveWidths[column.id]}px` }} />)}
-                    {extraColumns.map((column) => <col key={column.key} style={{ width: `${extraWidth(column)}px` }} />)}
+                    {extraColumns.map((column) => <col key={column.key} style={extraColStyle(column)} />)}
                     <col style={{ width: `${MANAGER_WIDTH}px` }} />
                 </colgroup>
                 <thead className="sticky top-0 z-10 bg-gray-50 dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
