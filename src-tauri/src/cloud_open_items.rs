@@ -64,7 +64,7 @@ impl OpenItems {
 
 /// The file of the setup `config` is in: another setup on the same folders has
 /// another file, and never reads this one.
-fn file_of(config: &CloudConfig) -> Result<PathBuf, String> {
+pub(crate) fn file_of(config: &CloudConfig) -> Result<PathBuf, String> {
     // The quick-pass tests run cycles without a data root of their own.
     #[cfg(test)]
     crate::portable::test_data_root_override().ok_or("a test without its own data root")?;

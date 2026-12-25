@@ -7973,11 +7973,10 @@ fn a_conflict_left_open_is_recorded_until_a_full_cycle_no_longer_finds_it() {
             let open = crate::cloud_open_items::load(&config).conflicts;
             let expected: &[&str] = if conflicts == 1 { &["doc.txt"] } else { &[] };
             assert!(open.iter().eq(expected), "{step}: {open:?}");
+            // This pair's file alone: tests that run meanwhile write theirs here.
+            let file = crate::cloud_open_items::file_of(&config).unwrap();
+            assert_eq!(file.exists(), conflicts == 1, "{step}: its file");
         }
-        let files = std::fs::read_dir(crate::sync::sync_index_dir().unwrap()).unwrap();
-        let left =
-            files.filter(|f| f.as_ref().unwrap().path().extension() == Some("open".as_ref()));
-        assert_eq!(left.count(), 0, "nothing open leaves no file");
     });
 }
 
