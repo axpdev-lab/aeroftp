@@ -20045,7 +20045,9 @@ mod tests {
     #[tokio::test]
     async fn a_replace_by_transfer_that_was_stored_deletes_its_source() {
         const PARTS: &str = "\"0f343b0931126a20f133d67c2b018a3b-3\"";
-        let cases: [(&str, &'static [(&'static str, i64)], usize); 3] = [
+        /// The ETag and the age in seconds of each answer.
+        type Found = &'static [(&'static str, i64)];
+        let cases: [(&str, Found, usize); 3] = [
             // An old date: only the ETag proves this one.
             ("the same ETag", &[(HELLO_ETAG, 86400)], 1),
             ("in parts", &[(PARTS, 0)], 1),
