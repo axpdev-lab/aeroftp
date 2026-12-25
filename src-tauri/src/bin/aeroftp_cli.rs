@@ -17313,7 +17313,8 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                     }
                 }
                 // The profile is one of the active account's list.
-                if let Err(e) = ftp_client_gui_lib::cloud_account::bind_to_active(None, &mut config)
+                if let Err(e) =
+                    ftp_client_gui_lib::cloud_account::bind_to_active(store.as_ref(), &mut config)
                 {
                     print_error(format, &e, 5);
                     return 5;
@@ -90799,6 +90800,18 @@ mod tests {
                 "`{token}` is advertised in the --direction error but the parser rejects it"
             );
         }
+    }
+
+    /// `aerocloud set --profile` binds the profile with the vault it found it
+    /// in: the account that became active meanwhile is not given the profile
+    /// of the one before.
+    #[test]
+    fn aerocloud_set_binds_the_profile_with_the_open_vault() {
+        let source = include_str!("aeroftp_cli.rs");
+        let start = source.find("async fn cmd_aerocloud(").unwrap();
+        let end = source.find("async fn cmd_aerocloud_pair(").unwrap();
+        let set: String = source[start..end].split_whitespace().collect();
+        assert!(set.contains("cloud_account::bind_to_active(store.as_ref(),&mutconfig)"));
     }
 
     #[test]
