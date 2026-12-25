@@ -7698,22 +7698,24 @@ impl S3Provider {
         parts: &[(u32, String)],
         begun: Option<(u64, std::time::Instant)>,
     ) -> Result<Option<String>, S3DeltaError> {
+        let marks = (
+            Arc::clone(&self.finish_in_flight),
+            Arc::clone(&self.finish_dispatched),
+        );
+        let refused = move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            marks.0.store(false, SeqCst);
+            if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                flag.store(false, SeqCst);
+            }
+        };
+        let on_refusal = refused.clone();
         let ended: Result<Option<String>, S3DeltaError> = async {
             let on_send = || self.set_finish_in_flight(true);
-            let marks = (
-                Arc::clone(&self.finish_in_flight),
-                Arc::clone(&self.finish_dispatched),
-            );
-            let refused = move || {
-                use std::sync::atomic::Ordering::SeqCst;
-                marks.0.store(false, SeqCst);
-                if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    flag.store(false, SeqCst);
-                }
-            };
             let end =
                 self.complete_multipart_upload_answered(key, upload_id, parts, Some(&on_send));
-            let (accepted, why) = match super::http_retry::telling_refusals(refused, end).await? {
+            let (accepted, why) = match super::http_retry::telling_refusals(on_refusal, end).await?
+            {
                 PartsDone::Confirmed(etag) => return Ok(etag),
                 PartsDone::Accepted(why) => (begun, why),
                 PartsDone::Unconfirmed(why) => (None, why),
@@ -7723,8 +7725,12 @@ impl S3Provider {
             Ok(None)
         }
         .await;
-        if !matches!(&ended, Err(S3DeltaError::Provider(e)) if super::was_applied(e)) {
-            self.set_finish_in_flight(false);
+        match &ended {
+            Ok(_) => self.set_finish_in_flight(false),
+            Err(S3DeltaError::Provider(e)) if super::was_applied(e) => {}
+            // Refused for good: the batch executor learns it now too, not
+            // after what the caller cleans up before it answers.
+            Err(_) => refused(),
         }
         ended
     }
@@ -25298,6 +25304,30 @@ mod tests {
         }
         assert_eq!(aborts.load(SeqCst), 1, "{:?}", log.lock().unwrap());
         assert!(!provider.finish_was_in_flight());
+    }
+
+    /// The queue is told that an end was refused for good as soon as that is
+    /// known, before anything is cleaned up: a Stop during the clean-up is a
+    /// cancellation. An end with no known outcome stays marked.
+    #[tokio::test]
+    async fn a_refused_end_is_not_on_its_way_while_it_is_cleaned_up() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const REFUSED: &str = "<Error><Code>InvalidPart</Code></Error>";
+        for (ending, pending) in [
+            (Ending::Answer(400, REFUSED), false),
+            (Ending::Answer(504, "<html>late</html>"), true),
+        ] {
+            let (mut provider, _aborts, _log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let queue = Arc::new(AtomicBool::new(false));
+            provider.set_finish_dispatch_signal(Some(Arc::clone(&queue)));
+            let parts = [(1, "\"part\"".to_string())];
+            let ended = provider
+                .complete_multipart_upload_internal("small", "up", &parts, None)
+                .await;
+            assert!(ended.is_err(), "{ending:?}");
+            assert_eq!(queue.load(SeqCst), pending, "{ending:?}");
+            assert_eq!(provider.finish_was_in_flight(), pending, "{ending:?}");
+        }
     }
 
     /// The same Stop in the queue, whose executor holds the upload: it is told
