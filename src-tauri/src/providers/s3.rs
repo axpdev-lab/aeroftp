@@ -6823,14 +6823,7 @@ impl S3Provider {
         if self.force_fastly {
             return super::s3_vendor_limits::FASTLY_LIMITS;
         }
-        let mut limits = S3VendorLimits::for_endpoint(self.config.endpoint.as_deref());
-        // The Telnyx preset signs with the account API key on any endpoint,
-        // also on one the table does not know: the key is a secret there too.
-        if self.config.secret_access_key.expose_secret() == super::TELNYX_PLACEHOLDER_SECRET {
-            limits.access_key_is_secret = true;
-            limits.presigned_urls = false;
-        }
-        limits
+        S3VendorLimits::for_endpoint(self.config.endpoint.as_deref())
     }
 
     /// Effective part size, using override if set. Capped on the low end
@@ -21740,43 +21733,45 @@ mod tests {
         }
     }
 
-    /// The preset decides that the API key signs, whatever the endpoint. On
-    /// one that is not a Telnyx host the key stays out of links and errors.
+    /// A Telnyx profile with an address that is not Telnyx's never gets a
+    /// provider, so its API key reaches no request, link or error. The same
+    /// address with another preset connects and makes links, also when its
+    /// secret is the text that Telnyx profiles sign with.
     #[tokio::test]
     async fn the_telnyx_preset_on_another_endpoint_keeps_its_key_secret() {
-        for (preset, secret) in [("telnyx", true), ("custom-s3", false)] {
-            let config = S3Config::from_provider_config(&super::super::ProviderConfig {
+        let config = |preset: &str, secret: &str| {
+            S3Config::from_provider_config(&super::super::ProviderConfig {
                 name: "test".to_string(),
                 provider_type: ProviderType::S3,
                 host: "https://gateway.example.com".to_string(),
                 port: None,
                 username: Some("label".to_string()),
-                password: Some("KEY0123456789SECRET".to_string()),
+                password: Some(secret.to_string()),
                 initial_path: None,
                 extra: std::collections::HashMap::from([
                     ("bucket".to_string(), "b".to_string()),
                     ("provider_id".to_string(), preset.to_string()),
                 ]),
             })
-            .unwrap();
-            let signer = if secret {
-                "KEY0123456789SECRET"
-            } else {
-                "label"
-            };
-            assert_eq!(config.access_key_id, signer);
-            let mut provider = S3Provider::new(config).unwrap();
-            provider.connected = true;
-            let link = provider
-                .create_share_link("/a.txt", ShareLinkOptions::default())
-                .await;
-            assert_eq!(link.is_err(), secret, "{preset}");
-            assert_eq!(provider.supports_share_links(), !secret, "{preset}");
-            let shown = provider.reply_text(&format!(
-                "<Error><Code>InvalidAccessKeyId</Code><Message>{signer} is unknown</Message></Error>"
-            ));
-            assert_eq!(!shown.contains(signer), secret, "{preset}: {shown}");
+        };
+        match config("telnyx", "KEY0123456789SECRET") {
+            Err(ProviderError::InvalidConfig(message)) => {
+                assert!(message.contains("telnyxcloudstorage.com"), "{message}");
+                assert!(!message.contains("KEY0123456789SECRET"), "{message}");
+            }
+            Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+            Ok(_) => panic!("a Telnyx profile was accepted on another address"),
         }
+
+        let custom = config("custom-s3", super::super::TELNYX_PLACEHOLDER_SECRET).unwrap();
+        assert_eq!(custom.access_key_id, "label");
+        let mut provider = S3Provider::new(custom).unwrap();
+        provider.connected = true;
+        assert!(provider.supports_share_links());
+        let link = provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await;
+        assert!(link.is_ok(), "{:?}", link.err());
     }
 
     /// Telnyx's access key id is the account API key: an error that echoes
