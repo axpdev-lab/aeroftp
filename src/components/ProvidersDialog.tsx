@@ -91,7 +91,7 @@ const SHARE_LINK_DETAILS: Record<string, (t: TranslationFunction) => string> = {
   'amazon-s3': (t) => t('providers.shareLinkDetails.presigned'),
 };
 
-type SectionId = 'oauth' | 'media' | 's3' | 'webdav' | 'swift' | 'other';
+type SectionId = 'oauth' | 'media' | 's3' | 'webdav' | 'sftp' | 'swift' | 'other';
 
 // Section headers of the table.
 const SECTION_LABELS: Record<SectionId, (t: TranslationFunction) => string> = {
@@ -99,6 +99,7 @@ const SECTION_LABELS: Record<SectionId, (t: TranslationFunction) => string> = {
   media: (t) => t('providers.sectionMedia'),
   s3: (t) => t('providers.tabS3'),
   webdav: (t) => t('providers.tabWebDAV'),
+  sftp: () => 'SFTP',
   swift: () => 'Swift',
   other: (t) => t('providers.sectionOther'),
 };
@@ -319,7 +320,9 @@ const ALL_PROVIDERS: ProviderFeatures[] = [
   { name: 'mail.com (WebDAV)', logoId: 'mailcom',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
-  { name: 'Hetzner Storage Box', logoId: 'hetzner',
+
+  // ── SFTP ──
+  { name: 'Hetzner Storage Box', logoId: 'hetzner', section: 'sftp',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
   { name: 'Dosya (SFTP)', logoId: 'dosya',

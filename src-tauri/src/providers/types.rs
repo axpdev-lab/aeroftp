@@ -1637,7 +1637,7 @@ mod webdav_config_tests {
 }
 
 /// S3-specific configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Config {
     /// S3-compatible endpoint URL (empty for AWS S3)
     pub endpoint: Option<String>,
@@ -1717,6 +1717,60 @@ pub struct S3Config {
     /// `rclone serve s3`, which answers from its own cache and sends uploads
     /// on to Filen afterwards, so a benchmark measures the bridge, not Filen.
     pub filen_desktop_bridge: bool,
+}
+
+/// The access key id is redacted next to the secret ones: a Telnyx profile
+/// signs with its account API key there. Every field is named, so a new one
+/// does not compile until it is placed here.
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            endpoint,
+            region,
+            access_key_id: _,
+            secret_access_key,
+            session_token,
+            role_arn,
+            role_external_id,
+            role_session_name,
+            role_duration_seconds,
+            role_mfa_serial,
+            role_mfa_token_code,
+            bucket,
+            prefix,
+            path_style,
+            storage_class,
+            sse_mode,
+            sse_kms_key_id,
+            verify_cert,
+            allow_cleartext_endpoint,
+            skip_dir_markers,
+            filen_desktop_bridge,
+        } = self;
+        f.debug_struct("S3Config")
+            .field("endpoint", endpoint)
+            .field("region", region)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", secret_access_key)
+            .field("session_token", session_token)
+            .field("role_arn", role_arn)
+            .field("role_external_id", role_external_id)
+            .field("role_session_name", role_session_name)
+            .field("role_duration_seconds", role_duration_seconds)
+            .field("role_mfa_serial", role_mfa_serial)
+            .field("role_mfa_token_code", role_mfa_token_code)
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("path_style", path_style)
+            .field("storage_class", storage_class)
+            .field("sse_mode", sse_mode)
+            .field("sse_kms_key_id", sse_kms_key_id)
+            .field("verify_cert", verify_cert)
+            .field("allow_cleartext_endpoint", allow_cleartext_endpoint)
+            .field("skip_dir_markers", skip_dir_markers)
+            .field("filen_desktop_bridge", filen_desktop_bridge)
+            .finish()
+    }
 }
 
 /// Which MEGA S4 zone an endpoint host belongs to.
@@ -4334,6 +4388,32 @@ mod s3_config_assume_role_tests {
             extra,
         };
         S3Config::from_provider_config(&config).unwrap()
+    }
+
+    /// A Telnyx profile signs with its account API key as the access key id.
+    #[test]
+    fn a_debug_print_of_the_config_never_shows_its_keys() {
+        let config = ProviderConfig {
+            name: "test".to_string(),
+            provider_type: ProviderType::S3,
+            host: String::new(),
+            port: None,
+            username: Some("telnyx-0123456789ab".to_string()),
+            password: Some("KEY0199abcdef".to_string()),
+            initial_path: None,
+            extra: [
+                ("bucket", "data"),
+                ("endpoint", "https://us-central-1.telnyxcloudstorage.com"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        };
+        let config = S3Config::from_provider_config(&config).unwrap();
+        assert_eq!(config.access_key_id, "KEY0199abcdef");
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("KEY0199abcdef"), "{shown}");
+        assert!(shown.contains("data"), "{shown}");
     }
 
     #[test]

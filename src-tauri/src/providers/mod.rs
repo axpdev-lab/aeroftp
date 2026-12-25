@@ -2654,6 +2654,10 @@ pub struct TransferOptimizationHints {
     /// means the specification limit. The DAG grows the part size to stay
     /// within it, as the legacy upload path does.
     pub multipart_max_parts: Option<u64>,
+    /// Largest part an S3 upload may take when the DAG rounds the part size up
+    /// to the delta grid of the file, which a later delta upload needs. `None`
+    /// means the parts follow no grid.
+    pub multipart_delta_part_max: Option<u64>,
     pub supports_resume_download: bool,
     pub supports_resume_upload: bool,
     pub supports_range_download: bool,
@@ -2689,6 +2693,7 @@ impl Default for TransferOptimizationHints {
             multipart_part_size: 0,
             multipart_max_parallel: 1,
             multipart_max_parts: None,
+            multipart_delta_part_max: None,
             supports_resume_download: false,
             supports_resume_upload: false,
             supports_range_download: false,

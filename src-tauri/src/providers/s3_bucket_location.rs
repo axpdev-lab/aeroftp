@@ -203,10 +203,19 @@ impl S3Provider {
 
     /// The message for a bucket that answered "not found": on a region-bound
     /// service, when the bucket exists in another region, it names that region.
+    /// The region is an extra here too: a lookup that stalls past
+    /// [`REGION_LOOKUP_LIMIT`] leaves the plain message.
     pub(super) async fn bucket_not_found_message(&self) -> String {
+        self.bucket_not_found_message_within(REGION_LOOKUP_LIMIT)
+            .await
+    }
+
+    async fn bucket_not_found_message_within(&self, limit: std::time::Duration) -> String {
         let bucket = &self.config.bucket;
         if endpoint_binds_bucket_region(&self.endpoint()) {
-            if let Ok(Some(found)) = self.bucket_region(bucket).await {
+            if let Ok(Ok(Some(found))) =
+                tokio::time::timeout(limit, self.bucket_region(bucket)).await
+            {
                 if !found.eq_ignore_ascii_case(&self.config.region) {
                     return bucket_in_other_region_message(bucket, &self.config.region, &found);
                 }
@@ -375,6 +384,35 @@ mod tests {
         .await
         .expect("the stalled lookup is given up");
         assert_eq!(regions, vec![Some("eu-central-1".to_string()), None]);
+    }
+
+    /// A Telnyx host made to answer from the loopback service: the "not found"
+    /// names the other region, and a lookup that never answers leaves the
+    /// plain message instead of holding the connect.
+    #[tokio::test]
+    async fn a_stalled_location_leaves_the_plain_not_found() {
+        let (endpoint, _) = spawn_location_server("eu-central-1").await;
+        let address: std::net::SocketAddr = endpoint.trim_start_matches("http://").parse().unwrap();
+        let host = "us-central-1.telnyxcloudstorage.com";
+        let mut provider =
+            super::super::tests::make_provider(Some(&format!("http://{host}:{}", address.port())));
+        provider.client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, address)
+            .build()
+            .unwrap();
+        let limit = std::time::Duration::from_secs(2);
+        let elsewhere = provider.bucket_not_found_message_within(limit).await;
+        assert!(elsewhere.contains("it is in eu-central-1"), "{elsewhere}");
+
+        provider.config.bucket = "stalled".to_string();
+        let plain = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            provider.bucket_not_found_message_within(limit),
+        )
+        .await
+        .expect("the stalled lookup is given up");
+        assert_eq!(plain, "Bucket 'stalled' not found");
     }
 
     #[tokio::test]

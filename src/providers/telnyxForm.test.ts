@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { transformWithOxc } from 'vite';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
@@ -47,6 +48,51 @@ describe('Telnyx form asks only the API key', () => {
         // No key typed, or two values that do not look like one: nothing is written.
         await expect(telnyxFormCredentials('telnyx-b80026d579eb', ' ')).resolves.toBeNull();
         await expect(telnyxFormCredentials('mine', 'dummy')).resolves.toBeNull();
+    });
+});
+
+describe('saving a Telnyx key before its label arrived', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('waits for the digest and saves the label of the key in the form', async () => {
+        // The part of `saveToServers` that decides what is written, as it is in
+        // the form: the previous key's label is still in `username`.
+        const from = connectionScreen.indexOf('const telnyxCredentials = ');
+        const to = connectionScreen.indexOf('// MTP save requires a fingerprint', from);
+        expect(from).toBeGreaterThan(-1);
+        expect(to).toBeGreaterThan(from);
+        const { code: body } = await transformWithOxc(
+            `async function save() { ${connectionScreen.slice(from, to)} return { username: normalizedParams.username, password: passwordToSave }; }`,
+            'save.ts',
+        );
+        const save = new Function(
+            'telnyxKeyOnly', 'telnyxFormCredentials', 'connectionParams', 'protocol', 'connectionProfileDefaults',
+            `${body}\nreturn save();`,
+        );
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        let release = () => {};
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (algorithm, data) => {
+            await held;
+            return digest(algorithm, data);
+        });
+        const params = { username: 'telnyx-000000000000', password: 'KEY123', server: 's', port: 443, providerId: 'telnyx' };
+        let saved: { username: string; password: string } | undefined;
+        const saving = save(true, telnyxFormCredentials, params, 's3', () => ({}))
+            .then((written: { username: string; password: string }) => { saved = written; });
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        expect(saved).toBeUndefined();
+        release();
+        await saving;
+        expect(saved).toEqual({ username: 'telnyx-b80026d579eb', password: 'KEY123' });
+        // The other presets save what the form holds, with no digest at all.
+        await expect(save(false, telnyxFormCredentials, params, 's3', () => ({})))
+            .resolves.toEqual({ username: 'telnyx-000000000000', password: 'KEY123' });
+    });
+
+    it('stores that key, on an edit and on a new profile', () => {
+        expect(connectionScreen).toContain('await tryStoreCredential(`server_${editingProfileId}`, passwordToSave, credentials.write)');
+        expect(connectionScreen).toMatch(/tryStoreCredential\(`server_\$\{newId\}`, passwordToSave, credentials\.write\);\s+const filenKeyStored = await stashFilenApiKey\(newId/);
     });
 });
 

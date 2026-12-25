@@ -209,6 +209,9 @@ pub const RCLONE_SESSION_SHARED: &str = "rclone's saved session was imported and
 /// [`RCLONE_SESSION_SHARED`] for a configuration template.
 pub const TEMPLATE_SESSION_SHARED: &str = "the saved session in the template was imported and is now shared with the external configuration: the first of the two to refresh it keeps it, the other signs in again";
 
+/// What an rclone import says of a Dosya WebDAV remote that names no workspace.
+const DOSYA_WORKSPACE_MISSING: &str = "Dosya needs your workspace in the address: edit the imported profile to https://api.dosya.dev/webdav/<workspace id or name>/All/";
+
 /// Appends the notes about credentials left out to the warning the profile
 /// already carries.
 fn with_credential_notes(mut mapped: MappedProfile, notes: Vec<String>) -> MappedProfile {
@@ -1633,9 +1636,6 @@ fn map_remote(
                 );
             }
 
-            let no_workspace = provider_id == "dosya-webdav"
-                && crate::providers::webdav::names_no_dosya_workspace(&url, None);
-
             Ok(MappedProfile {
                 protocol: "webdav".to_string(),
                 provider_id: Some(provider_id.to_string()),
@@ -1652,11 +1652,7 @@ fn map_remote(
                 oauth_token: None,
                 jotta_refresh: None,
                 proton_session: None,
-                credential_warning: no_workspace.then(|| {
-                    "Dosya needs your workspace in the address: edit the imported profile to \
-                     https://api.dosya.dev/webdav/<workspace id or name>/All/"
-                        .to_string()
-                }),
+                credential_warning: None,
             })
         }
 
@@ -3291,6 +3287,57 @@ fn check_rclone_expansion(
     Ok(())
 }
 
+/// The endpoint an rclone export writes for an S3 profile, in precedence order:
+///   1. explicit `options.endpoint`
+///   2. the profile host field (Storj S3 gateway, Cloudflare R2 via the legacy
+///      URL field, generic S3 remotes embed the endpoint URL directly in the
+///      host)
+///   3. the provider-registry preset (Google Cloud Storage, FileLu S5, ...).
+///      Without this last fallback, registry-default presets exported with no
+///      endpoint at all and rclone silently fell back to the AWS auto-region
+///      host `<bucket>.s3.auto.amazonaws.com`, which is unreachable (observed
+///      on Google S3-interop: `dial 127.0.0.1:443`). Mirrors the connect
+///      path's `apply_s3_profile_defaults`.
+///
+/// The Telnyx export gate (`bridge_shared::telnyx_export_credentials`) reads
+/// it too, so the address it clears is the one written next to the key.
+pub(crate) fn s3_export_endpoint(
+    provider_id: &str,
+    host: &str,
+    options: Option<&serde_json::Value>,
+) -> Option<String> {
+    let explicit = options
+        .and_then(|opts| opts.get("endpoint"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(endpoint) = explicit {
+        return Some(endpoint.to_string());
+    }
+    let host = host.trim();
+    // Amazon's host on a service preset is no endpoint, as the connection
+    // reads it.
+    if !host.is_empty()
+        && !(host == "s3.amazonaws.com"
+            && crate::connection_manifest::s3_preset_needs_endpoint(provider_id))
+    {
+        return Some(host.to_string());
+    }
+    let mut probe: HashMap<String, String> = HashMap::new();
+    if let Some(opts) = options.and_then(|v| v.as_object()) {
+        for (k, v) in opts {
+            // A blank region is no region: it must not reach the preset
+            // template, which would build an endpoint with an empty label.
+            if k == "region" && v.as_str().is_some_and(|r| r.trim().is_empty()) {
+                continue;
+            }
+            crate::profile_loader::insert_profile_option(&mut probe, k, v);
+        }
+    }
+    // Host already tried above: resolve the preset only.
+    crate::profile_loader::apply_s3_profile_defaults(&mut probe, Some(provider_id), "")
+}
+
 /// Import all supported remotes from an rclone.conf file.
 /// Whether `name` is one the export generates for an alias of `base` opening
 /// `path`: `<base>-path` for a start folder, `<base>-<bucket>` for a pinned
@@ -3986,6 +4033,20 @@ fn import_parsed_sections(
                         });
                     }
                 }
+                // Read here and not in `map_remote`: an alias or a crypt can name
+                // the workspace in its folder, which is the start folder by now.
+                let no_workspace = mapped.provider_id.as_deref() == Some("dosya-webdav")
+                    && app_section.get("url").is_some_and(|url| {
+                        crate::providers::webdav::names_no_dosya_workspace(
+                            url.trim(),
+                            mapped.initial_path.as_deref(),
+                        )
+                    });
+                let mapped = if no_workspace {
+                    with_credential_notes(mapped, vec![DOSYA_WORKSPACE_MISSING.to_string()])
+                } else {
+                    mapped
+                };
                 if let Some(reason) = &mapped.credential_warning {
                     let clean_reason = reason.clone();
                     let safe_log_name =
@@ -6258,7 +6319,6 @@ pub fn export_rclone(
                     body.push_str(&format!("secret_access_key = {}\n", ini_value(pw)));
                 }
                 let mut pinned_bucket: Option<String> = None;
-                let mut endpoint_from_opts: Option<String> = None;
                 let mut verify_cert_off = false;
                 let mut region_written = false;
                 let mut path_style_option: Option<bool> = None;
@@ -6297,69 +6357,13 @@ pub fn export_rclone(
                                 }
                             })
                         });
-                    if let Some(endpoint) = opts
-                        .get("endpoint")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        endpoint_from_opts = Some(endpoint.to_string());
-                    }
                     if let Some(b) = s3_pinned_bucket(options) {
                         pinned_bucket = Some(b.to_string());
                     }
                     verify_cert_off = profile_verify_cert_off(Some(opts));
                 }
 
-                // Resolve the effective endpoint in precedence order:
-                //   1. explicit `options.endpoint`
-                //   2. the profile host field (Storj S3 gateway, Cloudflare R2
-                //      via the legacy URL field, generic S3 remotes embed the
-                //      endpoint URL directly in the host)
-                //   3. the provider-registry preset (Google Cloud Storage,
-                //      FileLu S5, ...). Without this last fallback, registry-
-                //      default presets exported with no endpoint at all and
-                //      rclone silently fell back to the AWS auto-region host
-                //      `<bucket>.s3.auto.amazonaws.com`, which is unreachable
-                //      (observed on Google S3-interop: `dial 127.0.0.1:443`).
-                //      Mirrors the connect path's apply_s3_profile_defaults.
-                let resolved_endpoint = endpoint_from_opts
-                    .or_else(|| {
-                        let h = server.host.trim();
-                        // Amazon's host on a service preset is no endpoint,
-                        // as the connection reads it.
-                        if h.is_empty()
-                            || (h == "s3.amazonaws.com"
-                                && crate::connection_manifest::s3_preset_needs_endpoint(
-                                    provider_id,
-                                ))
-                        {
-                            None
-                        } else {
-                            Some(h.to_string())
-                        }
-                    })
-                    .or_else(|| {
-                        let mut probe: HashMap<String, String> = HashMap::new();
-                        if let Some(opts) = options.and_then(|v| v.as_object()) {
-                            for (k, v) in opts {
-                                // A blank region is no region: it must not
-                                // reach the preset template, which would build
-                                // an endpoint with an empty label.
-                                if k == "region" && v.as_str().is_some_and(|r| r.trim().is_empty())
-                                {
-                                    continue;
-                                }
-                                crate::profile_loader::insert_profile_option(&mut probe, k, v);
-                            }
-                        }
-                        // Host already tried above: resolve the preset only.
-                        crate::profile_loader::apply_s3_profile_defaults(
-                            &mut probe,
-                            Some(provider_id),
-                            "",
-                        )
-                    });
+                let resolved_endpoint = s3_export_endpoint(provider_id, &server.host, options);
 
                 // A service preset with no endpoint anywhere: rclone would
                 // send this service's key to Amazon. The connection refuses
@@ -10890,6 +10894,39 @@ region = pl-waw
                 .iter()
                 .any(|w| w.reason.contains("/webdav/<workspace id or name>/All/"));
             assert_eq!(said, warned, "{url}");
+        }
+    }
+
+    /// An alias, or the start folder of our own export (`<name>-path`, folded
+    /// back), can name the workspace the address leaves out: then nothing is
+    /// missing. One that names none keeps the warning.
+    #[test]
+    fn a_dosya_workspace_named_by_an_alias_is_not_missing() {
+        let base = "[dosya]\ntype = webdav\nvendor = other\n\
+                    url = https://api.dosya.dev/webdav/\nuser = a\n";
+        let ours = "# Generated by AeroFTP 4.2.9\n";
+        for (head, alias, target, warned) in [
+            ("", "work", "dosya:ws_1/All", vec!["dosya"]),
+            ("", "work", "dosya:mount", vec!["dosya", "work"]),
+            (ours, "dosya-path", "dosya:ws_1/All", vec![]),
+            (ours, "dosya-path", "dosya:mount", vec!["dosya"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("in.conf");
+            std::fs::write(
+                &path,
+                format!("{head}{base}\n[{alias}]\ntype = alias\nremote = {target}\n"),
+            )
+            .unwrap();
+            let result = import_rclone(&path).unwrap();
+            let mut said: Vec<&str> = result
+                .warnings
+                .iter()
+                .filter(|w| w.reason.contains(DOSYA_WORKSPACE_MISSING))
+                .map(|w| w.name.as_str())
+                .collect();
+            said.sort_unstable();
+            assert_eq!(said, warned, "{head:?} {target}");
         }
     }
 

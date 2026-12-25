@@ -44,6 +44,14 @@ describe('s3OffersShareLinks', () => {
         expect(s3OffersShareLinks('custom-s3', 'https://notdosya.dev/s3')).toBe(true);
     });
 
+    it('reads the address of a Custom S3 profile from its endpoint option too', () => {
+        for (const server of ['', null, 's3.example.com']) {
+            expect(s3OffersShareLinks('custom-s3', server, 'https://us-central-1.telnyxcloudstorage.com')).toBe(false);
+            expect(s3OffersShareLinks('custom-s3', server, 'https://api.dosya.dev./s3')).toBe(false);
+            expect(s3OffersShareLinks('custom-s3', server, 'https://s3.example.com')).toBe(true);
+        }
+    });
+
     it('keeps the link everywhere else, including a host that only looks like Telnyx', () => {
         for (const [id, server] of [
             ['amazon-s3', 'https://s3.amazonaws.com'],
@@ -58,7 +66,7 @@ describe('s3OffersShareLinks', () => {
 
     it('is checked by the file menu for every S3 connection', () => {
         expect(appSource).toMatch(
-            /const hasNativeShareLink = currentProtocol && supportsNativeShareLink\(currentProtocol\)\s*&& \(currentProtocol !== 's3' \|\| s3OffersShareLinks\(liveConnectionParams\.providerId, liveConnectionParams\.server\)\)/,
+            /const hasNativeShareLink = currentProtocol && supportsNativeShareLink\(currentProtocol\)\s*&& \(currentProtocol !== 's3' \|\| s3OffersShareLinks\(liveConnectionParams\.providerId, liveConnectionParams\.server, liveConnectionParams\.options\?\.endpoint\)\)/,
         );
     });
 });

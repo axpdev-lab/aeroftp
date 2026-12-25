@@ -135,8 +135,10 @@ fn s3_host_map() -> &'static [(S3HostEntry, Vec<regex::Regex>)] {
 /// table: the host equals one of its domains or ends with `.` + domain, or
 /// matches one of its host patterns. Never a substring, so a bucket named
 /// after another vendor stays with the host's vendor and a lookalike matches
-/// nothing (#1506 Requested 173).
+/// nothing (#1506 Requested 173). The trailing dot of a fully qualified name
+/// is not part of the host.
 fn s3_provider_for_host(host: &str) -> Option<&'static str> {
+    let host = host.trim_end_matches('.');
     s3_host_map().iter().find_map(|(entry, patterns)| {
         let by_domain = entry.domains.iter().any(|domain| {
             host == domain
@@ -165,7 +167,7 @@ pub(crate) fn map_s3_provider_from_endpoint(endpoint: &str) -> &'static str {
     if h.is_empty() {
         return "amazon-s3";
     }
-    let host = h.split(':').next().unwrap_or("");
+    let host = h.split(':').next().unwrap_or("").trim_end_matches('.');
     if let Some(provider_id) = s3_provider_for_host(host) {
         return provider_id;
     }
@@ -2179,17 +2181,20 @@ pub fn normalize_telnyx_import(server: &mut crate::profile_export::ServerProfile
     move_telnyx_key_into_credential(&mut server.username, &mut server.credential)
 }
 
+/// [`is_telnyx_s3_profile`] of a saved or imported profile in its JSON shape.
+pub fn is_telnyx_s3_record(profile: &serde_json::Value) -> bool {
+    let text = |key: &str| profile.get(key).and_then(serde_json::Value::as_str);
+    is_telnyx_s3_profile(
+        text("providerId"),
+        text("protocol"),
+        [text("host"), endpoint_option(profile.get("options"))],
+    )
+}
+
 /// [`normalize_telnyx_import`] for an import record in its camelCase JSON
 /// shape (`username`, `credential`, `providerId`, `protocol`).
 pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
-    let is_telnyx = is_telnyx_s3_profile(
-        server.get("providerId").and_then(serde_json::Value::as_str),
-        server.get("protocol").and_then(serde_json::Value::as_str),
-        [
-            server.get("host").and_then(serde_json::Value::as_str),
-            endpoint_option(server.get("options")),
-        ],
-    );
+    let is_telnyx = is_telnyx_s3_record(server);
     let Some(object) = server.as_object_mut().filter(|_| is_telnyx) else {
         return false;
     };
@@ -2239,15 +2244,16 @@ pub fn telnyx_export_credentials(
         return None;
     }
     // As a connection does, the key goes only next to a Telnyx address: the
-    // endpoint option, else the host, else the preset's own.
-    let address = [endpoint_option(entry.get("options")), field("host")]
-        .into_iter()
-        .flatten()
-        .find(|address| !address.trim().is_empty());
+    // one the export writes. The preset's own is built from the stored region,
+    // and one with a `/` in it (`evil.example/`) moves the host.
+    let address = crate::rclone_import::s3_export_endpoint(
+        crate::connection_manifest::canonical_preset_id(field("providerId").unwrap_or("custom-s3")),
+        field("host").unwrap_or_default(),
+        entry.get("options"),
+    );
     let include_credentials = include_credentials
-        && (address.is_none()
-            || crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(address)
-                .access_key_is_secret);
+        && crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(address.as_deref())
+            .access_key_is_secret;
     // The placeholder alone, as an export without credentials leaves it, is no
     // key.
     let api_key = telnyx_api_key(field("username").unwrap_or_default(), vault_secret)
@@ -3389,6 +3395,11 @@ mod tests {
                 "host": "eu-central-1.telnyxcloudstorage.com"}),
             serde_json::json!({"username": "KEY123", "protocol": "s3",
                 "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}}),
+            // The same hosts as fully qualified names.
+            serde_json::json!({"username": "KEY123", "protocol": "s3", "providerId": "custom-s3",
+                "host": "eu-central-1.telnyxcloudstorage.com."}),
+            serde_json::json!({"username": "KEY123", "protocol": "s3",
+                "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com.:443/"}}),
         ] {
             assert_eq!(shown(profile.clone()), label, "{profile}");
         }

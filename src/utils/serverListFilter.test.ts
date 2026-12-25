@@ -323,6 +323,7 @@ describe('deriveProviderId GMX, mail.com and Dosya WebDAV host boundary', () => 
     it('maps only the /webdav path of the shared api.dosya.dev host', () => {
         expect(deriveProviderId(dav('https://api.dosya.dev/webdav/ws_123/'))).toBe('dosya-webdav');
         expect(deriveProviderId(dav('https://api.dosya.dev/webdav/'))).toBe('dosya-webdav');
+        expect(deriveProviderId(dav('https://api.dosya.dev./webdav/ws_123/'))).toBe('dosya-webdav');
         // The same host without the /webdav path is not the WebDAV preset.
         expect(deriveProviderId(dav('https://api.dosya.dev'))).not.toBe('dosya-webdav');
         expect(deriveProviderId(dav('https://api.dosya.dev/s3'))).not.toBe('dosya-webdav');

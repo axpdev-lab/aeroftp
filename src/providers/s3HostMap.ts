@@ -21,7 +21,8 @@ const S3_HOST_ENTRIES: readonly (S3HostEntry & { patterns: RegExp[] })[] = (s3Ho
 /** The S3 preset a bare endpoint host belongs to, on a domain boundary, or
  *  undefined. */
 export function s3ProviderForHost(host: string): string | undefined {
-    const h = host.toLowerCase();
+    // The trailing dot of a fully qualified name is not part of the host.
+    const h = host.toLowerCase().replace(/\.+$/, '');
     for (const entry of S3_HOST_ENTRIES) {
         if (entry.domains.some(domain => h === domain || h.endsWith('.' + domain))) return entry.providerId;
         if (entry.patterns.some(pattern => pattern.test(h))) return entry.providerId;

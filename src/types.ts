@@ -423,10 +423,13 @@ export const shownConnectionUsername = (
 /**
  * Whether the S3 file menu offers "Share Link". Not on Telnyx (see above), nor
  * on Dosya, whose gateway serves no presigned URL: the backend refuses both.
+ * A Custom S3 profile names the address as its server or in `options.endpoint`.
  */
-export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
+export const s3OffersShareLinks = (
+  providerId?: string | null, server?: string | null, endpoint?: string | null,
+): boolean =>
   !['telnyx', 'dosya-s3'].includes(canonicalPresetId(providerId) ?? '')
-  && !isTelnyxEndpoint(server) && !isOnDomain(server, 'dosya.dev');
+  && ![server, endpoint].some(address => isTelnyxEndpoint(address) || isOnDomain(address, 'dosya.dev'));
 
 /**
  * What the Telnyx form writes when the key or the preset changes, or null for

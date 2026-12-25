@@ -93,6 +93,11 @@ pub struct TransferCapabilities {
     /// shaping profile grow the part size instead of exceeding it.
     #[serde(default)]
     pub max_multipart_parts: Option<u64>,
+    /// Largest part a multipart upload may take when its part size is rounded
+    /// up to the S3 delta grid of the file, from the provider's
+    /// `multipart_delta_part_max` hint. `None` rounds nothing.
+    #[serde(default)]
+    pub multipart_delta_part_max: Option<u64>,
 }
 
 impl Default for TransferCapabilities {
@@ -122,6 +127,7 @@ impl Default for TransferCapabilities {
             multipart_threshold: u64::MAX,
             multipart_streaming_body: false,
             max_multipart_parts: None,
+            multipart_delta_part_max: None,
         }
     }
 }
@@ -174,6 +180,7 @@ impl TransferCapabilities {
             // `supports_multipart` (the filen-s3 CreateMultipartUpload hazard).
             multipart_threshold: hints.multipart_threshold,
             max_multipart_parts: hints.multipart_max_parts,
+            multipart_delta_part_max: hints.multipart_delta_part_max,
             ..Self::default()
         };
 

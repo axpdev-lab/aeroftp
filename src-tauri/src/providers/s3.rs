@@ -6724,10 +6724,10 @@ impl S3Provider {
     /// part boundaries (`s3_baseline_hasher_ignores_upload_chunk_boundaries`),
     /// so the override is still honoured verbatim where it already worked.
     ///
-    /// Above roughly 80 GB the grid grows past `DELTA_PART_SIZE` and the DAG
-    /// builder grows the chunk on its own to keep the part count legal, so
-    /// alignment there is not this function's to promise. That case is a
-    /// declared limit, not an oversight.
+    /// Above roughly 80 GB the grid grows past `DELTA_PART_SIZE`, and a file
+    /// that needs more parts than the vendor allows gets larger ones. The size
+    /// of the file decides both, so the DAG builder does that alignment, up to
+    /// the `multipart_delta_part_max` it is given.
     fn dag_aligned_part_size(&self) -> usize {
         let grid = super::s3_delta_plan::DELTA_PART_SIZE as usize;
         let part = self.effective_part_size();
@@ -10523,6 +10523,13 @@ impl StorageProvider for S3Provider {
             multipart_max_parts: (limits.max_parts
                 < super::s3_vendor_limits::S3_SPEC_LIMITS.max_parts)
                 .then_some(limits.max_parts),
+            multipart_delta_part_max: supports_multipart.then_some(
+                limits
+                    .max_request_body
+                    .map_or(super::s3_delta_plan::S3_PART_MAX, |ceiling| {
+                        ceiling.min(super::s3_delta_plan::S3_PART_MAX)
+                    }),
+            ),
             multipart_threshold: if supports_multipart {
                 self.multipart_threshold() as u64
             } else {
@@ -12926,7 +12933,7 @@ fn is_dosya_host(endpoint: &str) -> bool {
         .filter(|url| url.has_host())
         .or_else(|| url::Url::parse(&format!("https://{endpoint}")).ok())
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| host == "api.dosya.dev")
+        .is_some_and(|host| host.trim_end_matches('.') == "api.dosya.dev")
 }
 
 /// The Dosya S3 gateway answers success to every DELETE of a folder and
@@ -21091,6 +21098,18 @@ mod tests {
             "DAG part {dag_part} under the 100 MB gateway ceiling"
         );
         assert_eq!(dag_part % super::super::s3_delta_plan::DELTA_PART_SIZE, 0);
+        // How far the DAG may grow a part to keep it on the delta grid.
+        for (provider, max) in [
+            (&scaleway, super::super::s3_delta_plan::S3_PART_MAX),
+            (&dosya, 95 * mib),
+        ] {
+            assert_eq!(
+                provider
+                    .transfer_optimization_hints()
+                    .multipart_delta_part_max,
+                Some(max)
+            );
+        }
 
         let telnyx_eu = make_provider(Some("https://eu-central-1.telnyxcloudstorage.com"));
         assert_eq!(telnyx_eu.multipart_threshold(), usize::MAX);

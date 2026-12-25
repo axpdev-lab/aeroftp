@@ -50784,6 +50784,21 @@ struct CliCatalogCompany {
     protocols: Vec<CliCatalogMethod>,
 }
 
+impl CliCatalogCompany {
+    /// The tier of one of its methods: `free`, `card` (a free allowance behind
+    /// a card-gated signup) or `paid`. As in the list by company, `--free`
+    /// takes the first two and `--paid` only the last.
+    fn method_tier(&self, method: &CliCatalogMethod) -> &'static str {
+        if !method.paid {
+            "free"
+        } else if self.free_requires_card {
+            "card"
+        } else {
+            "paid"
+        }
+    }
+}
+
 fn load_cli_catalog() -> Result<Vec<CliCatalogCompany>, serde_json::Error> {
     serde_json::from_str(CLI_CATALOG_JSON)
 }
@@ -50905,10 +50920,8 @@ fn cmd_catalog(
                         continue;
                     }
                 }
-                if free_only && m.paid {
-                    continue;
-                }
-                if paid_only && !m.paid {
+                let is_paid = c.method_tier(m) == "paid";
+                if (free_only && is_paid) || (paid_only && !is_paid) {
                     continue;
                 }
                 if !method_matches(c, m) {
@@ -50939,6 +50952,7 @@ fn cmd_catalog(
                             "category": m.category,
                             "note": m.note,
                             "freeGb": c.free_gb,
+                            "freeRequiresCard": c.free_requires_card,
                             "regions": c.regions,
                         })
                     })
@@ -50964,7 +50978,7 @@ fn cmd_catalog(
                         truncate_display(&c.company, 24),
                         truncate_display(&m.label, 8),
                         truncate_display(m.provider_id.as_deref().unwrap_or("-"), 24),
-                        if m.paid { "paid" } else { "free" },
+                        c.method_tier(m),
                         m.category,
                     );
                 }
@@ -50977,7 +50991,7 @@ fn cmd_catalog(
     // One row per company (default). A free allowance via a card-gated signup
     // (free_requires_card) still counts as "has free", so it stays out of --paid.
     let company_has_free =
-        |c: &CliCatalogCompany| c.free_requires_card || c.protocols.iter().any(|m| !m.paid);
+        |c: &CliCatalogCompany| c.protocols.iter().any(|m| c.method_tier(m) != "paid");
     let mut companies: Vec<&CliCatalogCompany> = catalog
         .iter()
         .filter(|c| {
@@ -91245,6 +91259,25 @@ mod tests {
         assert!(
             render_section_actions(&profiles_section_verbs("\u{2665}")).contains("Fav\u{2665}(F)")
         );
+    }
+
+    /// A free allowance behind a card is neither hidden from `--free` nor
+    /// listed by `--paid`, by method as by company.
+    #[test]
+    fn a_card_gated_allowance_has_its_own_method_tier() {
+        let catalog = load_cli_catalog().expect("embedded catalog parses");
+        for (company, tier) in [
+            ("STRG", "card"),
+            ("Edge Storage", "card"),
+            ("Telnyx", "free"),
+            ("Scaleway", "paid"),
+        ] {
+            let found = catalog.iter().find(|c| c.company == company).unwrap();
+            assert!(!found.protocols.is_empty(), "{company}");
+            for method in &found.protocols {
+                assert_eq!(found.method_tier(method), tier, "{company}");
+            }
+        }
     }
 
     #[test]

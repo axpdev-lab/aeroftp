@@ -1097,15 +1097,16 @@ fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInf
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
 /// to an empty account. The start folder counts when it names the workspace,
-/// and may repeat the `/webdav/` of the address.
+/// and may repeat the `/webdav/` of the address. A route outside `/webdav`
+/// (the bare host with the start folder `/ws_1/All`) names none either.
 pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
-    if !url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("api.dosya.dev"))
-    {
+    if !url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("api.dosya.dev")
+    }) {
         return false;
     }
     let names_none = |path: &str| {
@@ -1118,7 +1119,16 @@ pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
     let start_names_none = names_none(start)
         || (url.path().trim_matches('/').eq_ignore_ascii_case("webdav")
             && start.trim().trim_matches('/').eq_ignore_ascii_case("mount"));
-    names_none(url.path()) && start_names_none
+    let first = |path: &str| {
+        path.split('/')
+            .map(str::trim)
+            .find(|step| !step.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let outside_webdav = first(url.path())
+        .or_else(|| first(start))
+        .is_some_and(|step| step != "webdav");
+    outside_webdav || (names_none(url.path()) && start_names_none)
 }
 
 /// Pure boundary check used by `cd()` and `cd_up()`.
@@ -9181,6 +9191,11 @@ mod tests {
             ("https://api.dosya.dev", Some("/webdav/")),
             ("https://api.dosya.dev/webdav/mount/", None),
             ("https://api.dosya.dev/webdav/", Some("/mount")),
+            ("https://api.dosya.dev./webdav/", None),
+            // The request would go to `/ws_1/All`, outside the gateway.
+            ("https://api.dosya.dev", Some("/ws_1/All")),
+            ("https://api.dosya.dev/ws_1/All/", None),
+            ("https://api.dosya.dev/s3", None),
         ] {
             assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
         }
@@ -9189,6 +9204,7 @@ mod tests {
             ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
             ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
             ("https://api.dosya.dev", Some("/webdav/ws_1/All")),
+            ("https://api.dosya.dev./webdav/ws_1/All/", None),
             ("https://dav.example.com/webdav/", None),
         ] {
             assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");

@@ -1428,6 +1428,13 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // same for a manual connect, #128 item E).
         window.dispatchEvent(new CustomEvent('aeroftp-cancel-totp-autoretry'));
 
+        // The effect above labels the key when its digest arrives, which can be
+        // after this click: the label and the key saved are the ones of the key
+        // in the form now.
+        const telnyxCredentials = protocol === 's3' && telnyxKeyOnly
+            ? await telnyxFormCredentials(connectionParams.username, connectionParams.password)
+            : null;
+        const passwordToSave = telnyxCredentials?.password ?? connectionParams.password;
         const normalizedParams = protocol === 'mtp'
             ? {
                 ...connectionParams,
@@ -1442,7 +1449,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 ...connectionParams,
                 server: connectionParams.server || connectionProfileDefaults(protocol, connectionParams.providerId).server,
                 port: connectionParams.port || connectionProfileDefaults(protocol, connectionParams.providerId).port,
-                username: connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
+                username: telnyxCredentials?.username || connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
                 providerId: connectionParams.providerId || connectionProfileDefaults(protocol, connectionParams.providerId).providerId,
             };
 
@@ -1507,7 +1514,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 }
                 if (switched.kind === 'switched') protonInitialPath = switched.initialPath;
             }
-            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, passwordToSave, credentials.write);
             const prevProfile = existingServers.find((s) => s.id === editingProfileId);
             const filenKeyStored = await stashFilenApiKey(editingProfileId, optionsToSave, prevProfile?.hasStoredFilenApiKey, credentials.write);
             // #389: `server_<id>` holds the password of the profile's active mode
@@ -1550,7 +1557,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                         username: protocol === 'mtp' ? '' : normalizedParams.username,
                         hasStoredCredential: protocol === 'mtp'
                             ? false
-                            : (credentialStored || (s.hasStoredCredential && !connectionParams.password && !passwordExplicitlyCleared)),
+                            : (credentialStored || (s.hasStoredCredential && !passwordToSave && !passwordExplicitlyCleared)),
                         hasStoredFilenApiKey: filenKeyStored,
                         protocol: protocol as ProviderType,
                         options: protocol === 'mtp' ? undefined : optionsToSave,
@@ -1608,7 +1615,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             }
         } else if (saveConnection) {
             const newId = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
-            const credentialStored = await tryStoreCredential(`server_${newId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${newId}`, passwordToSave, credentials.write);
             const filenKeyStored = await stashFilenApiKey(newId, optionsToSave, undefined, credentials.write);
             const newName = connectionName || normalizedParams.server || protocol;
             const duplicate = findDuplicateProfile(

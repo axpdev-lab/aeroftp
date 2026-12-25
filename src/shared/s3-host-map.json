@@ -74,6 +74,8 @@
     { "host": "my-bucket.s3.eu-central-1.strg.net", "providerId": "strg" },
     { "host": "us-central-1.telnyxcloudstorage.com", "providerId": "telnyx" },
     { "host": "eu-central-1.telnyxcloudstorage.com", "providerId": "telnyx" },
+    { "host": "eu-central-1.telnyxcloudstorage.com.", "providerId": "telnyx" },
+    { "host": "s3.us-east-1.amazonaws.com.", "providerId": "amazon-s3" },
     { "host": "storage.edge.network", "providerId": "edge-storage" },
     { "host": "u3.altare.global", "providerId": "altare-u3" },
     { "host": "t3.storage.dev", "providerId": "tigris" },

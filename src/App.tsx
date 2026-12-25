@@ -18808,7 +18808,7 @@ const App: React.FC = () => {
 
     // Add native Share Link for providers that support it (OAuth + S3 pre-signed URLs + MEGA)
     const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol)
-      && (currentProtocol !== 's3' || s3OffersShareLinks(liveConnectionParams.providerId, liveConnectionParams.server))
+      && (currentProtocol !== 's3' || s3OffersShareLinks(liveConnectionParams.providerId, liveConnectionParams.server, liveConnectionParams.options?.endpoint))
       && (!file.is_dir || sharesFoldersByLink(currentProtocol));
     if (hasNativeShareLink) {
       // Resolve share link icon from provider logo map (supports S3/WebDAV sub-providers)
