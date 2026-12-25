@@ -132,6 +132,13 @@ export function estimateTokens(text: string): number {
     return Math.ceil(text.length / 4);
 }
 
+/**
+ * Said to the model beside the history of `buildMessageWindow`, which keeps the
+ * output of an earlier turn's tools as text of the assistant, without the call.
+ * Claude took that for output it had made up, and told the user so.
+ */
+export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date.';
+
 // Build a context-aware message window within a token budget
 export function buildMessageWindow(
     allMessages: Message[],

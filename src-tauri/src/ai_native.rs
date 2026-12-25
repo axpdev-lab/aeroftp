@@ -683,9 +683,27 @@ pub(crate) fn gemini_turn(
     (Some(calls), turn)
 }
 
+/// The Anthropic beta that adds `thinking.block_binding`, refused without it.
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Whether the messages hold thinking that goes back to Claude.
+fn sends_thinking_back(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        })
+}
+
 pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value, AIError> {
     validate_history(request)?;
     let messages = anthropic_messages(request)?;
+    let thinking_back = sends_thinking_back(&messages);
     let system = request
         .messages
         .iter()
@@ -694,6 +712,12 @@ pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value,
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut body = json!({"model":request.model,"messages":messages,"max_tokens":request.max_tokens.unwrap_or(4096),"stream":stream,"thinking":{"type":"adaptive","display":"summarized"}});
+    if thinking_back {
+        // Claude ties its thinking to the tools of the request that produced it,
+        // and answers 400 when it comes back under another list. `tool_search`
+        // loads tools in the middle of a turn, so the older thinking is left out.
+        body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior":"drop_block"});
+    }
     if !system.is_empty() {
         body["system"] =
             json!([{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}]);
@@ -870,6 +894,9 @@ fn post(
             builder,
             request.api_key.as_ref().ok_or(AIError::MissingApiKey)?,
         );
+        if body["thinking"].get("block_binding").is_some() {
+            builder = builder.header("anthropic-beta", THINKING_BINDING_BETA);
+        }
     } else if let Some(key) = &request.api_key {
         builder = builder.bearer_auth(key);
     }

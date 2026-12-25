@@ -412,6 +412,23 @@ describe('the output of a tool', () => {
         expect(host.textContent).toContain('ai.showMore');
     });
 
+    it('is said to be real when the next message sends it again as text', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+        const before = conversations.messages;
+        conversations.messages = [];
+        await render();
+        await send('list');
+        expect(seen()).not.toContain('Earlier turns are replayed as plain text');
+        conversations.messages = chat.said.map(message => ({ timestamp: new Date(), ...message })) as typeof before;
+        await render();
+        await send('and now?');
+        conversations.messages = before;
+        const { messages } = sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<{ role: string; content: string }> };
+        expect(messages[0].content).toContain('AeroFTP ran that tool and its output is real');
+        expect(messages.some(message => message.role === 'assistant' && message.content.includes('only.txt'))).toBe(true);
+    });
+
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
 
     it.each([

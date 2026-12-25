@@ -239,6 +239,50 @@ fn anthropic_parallel_results_follow_unchanged_thinking_and_tool_blocks() {
     }
 }
 
+/// Claude ties its thinking to the tools it was produced with and refuses it
+/// under another list, and `tool_search` adds tools in the middle of a turn.
+/// The request asks for that thinking to be left out instead of refused.
+#[tokio::test]
+async fn anthropic_thinking_sent_back_does_not_block_a_turn_that_loads_tools() {
+    let mut req = request("anthropic", "claude-opus-5-6");
+    req.api_key = Some("fixture".into());
+    let client = reqwest::Client::new();
+    let beta = |req: &AIRequest, body: &Value| {
+        let sent = post(&client, req, body).unwrap().build().unwrap();
+        sent.headers()
+            .get("anthropic-beta")
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+
+    // Nothing to check in a request that sends no thinking back.
+    let body = anthropic_body(&req, true).unwrap();
+    assert!(body["thinking"].get("block_binding").is_none());
+    assert_eq!(beta(&req, &body), None);
+
+    for kind in ["thinking", "redacted_thinking"] {
+        let mut req = req.clone();
+        let payload = json!([
+            {"type":kind,"thinking":"","signature":"signed","data":"opaque"},
+            {"type":"tool_use","id":"a","name":"inspect","input":{}}
+        ]);
+        req.messages.push(assistant(&req, payload.clone()));
+        req.messages.push(result("a", "loaded"));
+        for stream in [false, true] {
+            let body = anthropic_body(&req, stream).unwrap();
+            assert_eq!(body["messages"][1]["content"], payload);
+            assert_eq!(
+                body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+                "drop_block"
+            );
+            // The setting without its header is refused.
+            assert_eq!(
+                beta(&req, &body).as_deref(),
+                Some("thinking-binding-controls-2026-08-01")
+            );
+        }
+    }
+}
+
 #[test]
 fn responses_replay_two_turns_including_encrypted_reasoning_and_phase() {
     let mut req = request("openai", "gpt-6-astra");

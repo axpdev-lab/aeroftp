@@ -23,7 +23,7 @@ import { sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
-import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
+import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, EARLIER_TURNS_GUIDE, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { contextWindowForReply, fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
@@ -2685,7 +2685,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 const systemPrompt = buildSystemPrompt(settings, contextBlock, activeModel.providerType, budgetMode, activeModel.modelName, {
                     selectedTools: exposure.tools(),
                     promptProfile,
-                }) + '\n\n' + TOOL_EXPOSURE_GUIDE;
+                }) + '\n\n' + TOOL_EXPOSURE_GUIDE + (ownMessages.length > 0 ? '\n\n' + EARLIER_TURNS_GUIDE : '');
 
                 // Build message history (images only on the current user message)
                 const currentUserMsg: Record<string, unknown> = {
