@@ -291,12 +291,15 @@ describe('the Max Tokens of a request', () => {
     });
 });
 
-describe('the calls of a local model', () => {
+describe.each([
+    ['a local model', 'ollama'],
+    ['an OpenAI-compatible provider', 'custom'],
+])('the calls of %s', (_, type) => {
     const edits = ['/a', '/b'].map(path => ({ id: `ollama_remote_edit_${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
-    /** An answer as the backend gives it for Ollama, with its turn. */
+    /** An answer as the backend gives it, with its turn. */
     const answer = (calls: typeof edits | ReturnType<typeof asksFor>['tool_calls']) => (request: Record<string, unknown>) => ({
         content: '', model: 'm', tool_calls: calls,
-        native_turn: { provider: 'ollama', model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
+        native_turn: { provider: type, model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
     });
     const messages = () => (sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<Record<string, unknown>> }).messages;
     const press = async (label: string) => {
@@ -307,7 +310,7 @@ describe('the calls of a local model', () => {
     };
     beforeEach(() => {
         const settings = JSON.parse(backend.settings);
-        settings.providers[0].type = 'ollama';
+        settings.providers[0].type = type;
         backend.settings = JSON.stringify(settings);
         backend.tool = async args => ({ success: true, original: 'x', modified: 'y', message: `edited ${(args.args as { path?: string }).path}` });
     });
@@ -324,6 +327,19 @@ describe('the calls of a local model', () => {
         expect(results[0].content).toContain('edited /a');
         expect(results[1].content).toContain('edited /b');
         expect(JSON.stringify(messages().slice(-3)[0].native_turn)).toContain('both files');
+    });
+
+    it('leave none without a result in the next question, when the user refused one', async () => {
+        backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(edits)];
+        await send('edit');
+        await press('ai.toolApproval.approveThis');
+        const asked = sent('ai_chat').length;
+        await press('ai.toolApproval.reject');
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_edit')).toHaveLength(1);
+        expect(sent('ai_chat'), 'a refusal ends the turn').toHaveLength(asked);
+        await send('and now?');
+        expect(sent('ai_chat')).toHaveLength(asked + 1);
+        expect(messages().some(message => message.tool_calls_echo || message.role === 'tool')).toBe(false);
     });
 
     it('are the only ones that run once there is one', async () => {

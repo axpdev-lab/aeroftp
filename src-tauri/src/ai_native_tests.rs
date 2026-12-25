@@ -1416,3 +1416,86 @@ fn sampling_values_go_out_as_the_user_wrote_them() {
     assert_eq!(body["temperature"].to_string(), "0.3");
     assert_eq!(body["top_p"].to_string(), "0.4");
 }
+
+/// The providers behind the plain Chat Completions readers got their results
+/// back as text, without the calls: a model then repeated one, and read only
+/// the last of the results approved one by one.
+#[tokio::test]
+async fn the_calls_of_a_chat_answer_go_back_as_they_came() {
+    let signature = json!({"google":{"thought_signature":"opaque"}});
+    let calls = json!([
+        {"index":0,"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"a\"}"}},
+        {"index":1,"type":"function","function":{"name":"inspect","arguments":"{}"},"extra_content":signature},
+        {"index":2,"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"c\"}"}},
+    ]);
+    let pieces = [
+        json!({"choices":[{"delta":{"role":"assistant","reasoning_content":"both ","reasoning":"both "}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":"files","reasoning":"files","content":"Look"}}]}),
+        json!({"choices":[{"delta":{"content":"ing","tool_calls":calls}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+    .map(|piece| format!("data: {piece}\n\n"))
+    .concat();
+    let whole = json!({"choices":[{"message":{"role":"assistant","content":"Looking",
+        "reasoning_content":"both files","tool_calls":calls},"finish_reason":"tool_calls"}]});
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("{pieces}data: [DONE]\n\n")),
+        (true, pieces),
+    ] {
+        // A Neon host is saved bare, and its requests are built on its `/v1`.
+        let mut req = request("neon", "m");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base.replace("/v1", "");
+        let (calls, turn) = if streamed {
+            let sink = Sink::default();
+            crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "chat-turn")
+                .await
+                .unwrap();
+            let last = sink.0.lock().unwrap().last().unwrap().clone();
+            (last.tool_calls.unwrap(), last.native_turn)
+        } else {
+            let answer = crate::ai::call_ai(req.clone()).await.unwrap();
+            (answer.tool_calls.unwrap(), answer.native_turn)
+        };
+        server.await.unwrap();
+        let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids[0], "own");
+        assert_ne!(ids[1], ids[2]);
+        for made in &ids[1..] {
+            assert!(made.len() == 9 && made.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+
+        let (base, server) = one_shot_server("200 OK", "application/json", whole.to_string()).await;
+        req.base_url = base.replace("/v1", "");
+        let mut turn = turn.expect("the turn of the calls");
+        turn.endpoint = base;
+        let mut message: crate::ai::ChatMessage =
+            serde_json::from_value(json!({"role":"assistant","content":"Looking"})).unwrap();
+        message.native_turn = Some(turn);
+        req.messages.push(message);
+        req.messages
+            .extend(ids.iter().map(|id| result(id, "contents")));
+        if streamed {
+            // Only what it sends matters here.
+            let _ =
+                crate::ai_stream::ai_chat_stream_with_sink(&Sink::default(), req.clone(), "back")
+                    .await;
+        } else {
+            crate::ai::call_ai(req.clone()).await.unwrap();
+        }
+        let sent = server.await.unwrap().1;
+        assert_eq!(
+            sent["messages"][1],
+            json!({"role":"assistant","content":"Looking","reasoning_content":"both files","tool_calls":[
+                {"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"a\"}"}},
+                {"id":ids[1],"type":"function","function":{"name":"inspect","arguments":"{}"},"extra_content":signature},
+                {"id":ids[2],"type":"function","function":{"name":"inspect","arguments":"{\"path\":\"c\"}"}},
+            ]})
+        );
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(sent["messages"][index + 2]["tool_call_id"], *id);
+        }
+    }
+}

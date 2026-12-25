@@ -573,6 +573,8 @@ pub async fn ai_chat_stream_with_sink(
 ) -> Result<(), String> {
     crate::ai::validate_provider_endpoint(&request.provider_type, &request.base_url)
         .map_err(|e| e.to_string())?;
+    let mut request = request;
+    request.base_url = crate::ai::provider_base_url(&request.provider_type, &request.base_url);
     crate::ai_native::validate_history(&request).map_err(|e| e.to_string())?;
     // Register a cancellation flag for this stream
     let cancel = Arc::new(AtomicBool::new(false));
@@ -586,8 +588,6 @@ pub async fn ai_chat_stream_with_sink(
     };
 
     // Clamp top_p to [0.0, 1.0], top_k to [1, 500], and thinking_budget to [0, 128000]
-    let mut request = request;
-    request.base_url = crate::ai::provider_base_url(&request.provider_type, &request.base_url);
     request.top_p = request.top_p.map(|v| v.clamp(0.0, 1.0));
     request.top_k = request.top_k.map(|v| v.clamp(1, 500));
     request.thinking_budget = request.thinking_budget.map(|v| v.clamp(0, 128_000));
@@ -1025,6 +1025,7 @@ async fn stream_openai(
     let mut done_emitted = false;
     let mut ended = false;
     let mut had_reasoning = false;
+    let mut turn = crate::ai_native::ChatTurn::default();
     let mut stream_input_tokens: Option<u32> = None;
     let mut stream_output_tokens: Option<u32> = None;
 
@@ -1076,11 +1077,11 @@ async fn stream_openai(
                             },
                         );
                     }
-                    let tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
+                    let mut tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
                     sink.emit_stream_chunk(
                         stream_id,
                         &StreamChunk {
-                            native_turn: None,
+                            native_turn: turn.finish(request, tool_calls.as_mut()),
                             content: String::new(),
                             done: true,
                             tool_calls,
@@ -1101,6 +1102,7 @@ async fn stream_openai(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                    turn.add(&parsed["choices"][0]["delta"]);
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -1188,6 +1190,7 @@ async fn stream_openai(
         } else if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                turn.add(&parsed["choices"][0]["delta"]);
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(
@@ -1233,13 +1236,14 @@ async fn stream_openai(
                 },
             );
         }
+        let mut tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
-                native_turn: None,
+                native_turn: turn.finish(request, tool_calls.as_mut()),
                 content: String::new(),
                 done: true,
-                tool_calls: finished_calls(&accumulated_tool_calls, cancel)?,
+                tool_calls,
                 input_tokens: stream_input_tokens,
                 output_tokens: stream_output_tokens,
                 thinking: None,

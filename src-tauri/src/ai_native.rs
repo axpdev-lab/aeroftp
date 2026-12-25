@@ -633,6 +633,67 @@ pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError
     Ok(messages)
 }
 
+/// A Chat Completions answer, whole or in pieces. What has to go back with its
+/// calls stays beside them: DeepSeek and Kimi refuse a call that comes back
+/// without the thinking before it, Gemini one without its signature.
+#[derive(Default)]
+pub(crate) struct ChatTurn {
+    content: String,
+    thinking: Option<(&'static str, String)>,
+    signatures: std::collections::BTreeMap<u64, Value>,
+}
+
+impl ChatTurn {
+    pub(crate) fn add(&mut self, message: &Value) {
+        self.content += message["content"].as_str().unwrap_or_default();
+        for field in ["reasoning_content", "reasoning"] {
+            if let Some(text) = message[field].as_str().filter(|text| !text.is_empty()) {
+                // A server can write the same thinking under both names.
+                let (name, thinking) = self.thinking.get_or_insert((field, String::new()));
+                if *name == field {
+                    thinking.push_str(text);
+                }
+            }
+        }
+        let calls = message["tool_calls"].as_array();
+        for (position, call) in (0..).zip(calls.into_iter().flatten()) {
+            if !call["extra_content"].is_null() {
+                let index = call["index"].as_u64().unwrap_or(position);
+                self.signatures.insert(index, call["extra_content"].clone());
+            }
+        }
+    }
+
+    /// The turn `calls` belong to; nothing without calls. A call the server gave
+    /// no id of its own gets one here: nine letters and digits, the only form
+    /// Mistral takes.
+    pub(crate) fn finish(
+        &self,
+        request: &AIRequest,
+        calls: Option<&mut Vec<AIToolCall>>,
+    ) -> Option<NativeTurn> {
+        let calls = calls.filter(|calls| !calls.is_empty())?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut echoes = Vec::new();
+        for (index, call) in (0..).zip(calls.iter_mut()) {
+            if call.id.is_empty() || ids.contains(&call.id) {
+                call.id = uuid::Uuid::new_v4().simple().to_string()[..9].to_owned();
+            }
+            ids.insert(call.id.clone());
+            let mut echo = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}});
+            if let Some(signature) = self.signatures.get(&index) {
+                echo["extra_content"] = signature.clone();
+            }
+            echoes.push(echo);
+        }
+        let mut message = json!({"role":"assistant","content":self.content,"tool_calls":echoes});
+        if let Some((field, thinking)) = &self.thinking {
+            message[*field] = json!(thinking);
+        }
+        capture(request, message)
+    }
+}
+
 /// An Ollama answer, whole or in pieces. What the model wrote, thought and
 /// called goes back to it as it was, beside the results.
 #[derive(Default)]

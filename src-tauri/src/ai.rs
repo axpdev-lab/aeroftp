@@ -896,6 +896,7 @@ mod openai_compat {
 
     #[derive(Deserialize)]
     pub struct OpenAIToolCallResponse {
+        #[serde(default)]
         pub id: String,
         pub function: OpenAIFunctionCallResponse,
     }
@@ -1114,7 +1115,7 @@ mod openai_compat {
             .ok_or_else(|| AIError::InvalidResponse("No choices in response".to_string()))?;
 
         // Parse native tool calls if present
-        let tool_calls = choice
+        let mut tool_calls = choice
             .message
             .tool_calls
             .map(|calls| {
@@ -1132,9 +1133,12 @@ mod openai_compat {
             })
             .transpose()
             .map_err(AIError::InvalidResponse)?;
+        let mut turn = crate::ai_native::ChatTurn::default();
+        let whole: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        turn.add(&whole["choices"][0]["message"]);
 
         Ok(AIResponse {
-            native_turn: None,
+            native_turn: turn.finish(request, tool_calls.as_mut()),
             content: choice.message.content.unwrap_or_default(),
             model: request.model.clone(),
             tokens_used: openai_response.usage.as_ref().and_then(|u| u.total_tokens),
