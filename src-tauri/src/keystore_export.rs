@@ -3411,8 +3411,7 @@ fn import_keystore_with_store(
                     // kept only until this one is known to be good.
                     let is_partition = name.as_str() == "user_partitions.db";
                     let kept = if is_partition {
-                        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-                        cfg.join(format!("{name}.pre-import-{stamp}.bak"))
+                        free_backup_path(cfg, name, chrono::Utc::now())
                     } else {
                         staging.path().join(format!("{name}.before"))
                     };
@@ -3435,6 +3434,10 @@ fn import_keystore_with_store(
                         Ok(before) => {
                             if is_partition {
                                 partition_before = Some(before);
+                            } else {
+                                // The only copy of what was there.
+                                keep_staging |=
+                                    matches!(before, crate::sqlite_publish::Before::Damaged(_));
                             }
                             sqlite_dbs_restored += 1;
                             if let Some((rekey, reset)) = prepared_partition {
@@ -3836,6 +3839,19 @@ fn import_keystore_with_store(
         security_reset_failed,
         security_reset_quarantine,
     })
+}
+
+/// A name beside `name` for what it held before an import, not in use: two
+/// imports can fall in the same second, and the first copy is not to be lost.
+fn free_backup_path(cfg: &Path, name: &str, now: chrono::DateTime<chrono::Utc>) -> PathBuf {
+    let stem = format!("{name}.pre-import-{}", now.format("%Y%m%dT%H%M%SZ"));
+    let mut path = cfg.join(format!("{stem}.bak"));
+    let mut n = 2;
+    while path.symlink_metadata().is_ok() {
+        path = cfg.join(format!("{stem}-{n}.bak"));
+        n += 1;
+    }
+    path
 }
 
 /// Put the partition the import replaced back the way it was, after a
@@ -6196,6 +6212,56 @@ mod tests {
                 .collect();
             assert!(left.is_empty(), "{left:?}");
         }
+    }
+
+    /// A damaged database is replaced, and its bytes stay in the user's folder:
+    /// nothing else holds them. Nothing stays beside one that was whole.
+    #[test]
+    fn a_damaged_database_an_import_replaces_is_kept() {
+        for damaged in [true, false] {
+            let _guard = crate::user_partitions::test_lock();
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
+            let (store, cfg, backup) = machine_with_open_databases(dir.path());
+            let live = cfg.join("ai_chat.db");
+            if damaged {
+                std::fs::write(&live, [0x5a; 9000]).unwrap();
+            }
+            let result = import_open(&store, &cfg, &backup);
+            assert_eq!(result.sqlite_dbs_failed, Vec::<String>::new());
+            assert_eq!(result.sqlite_dbs_restored, SQLITE_DBS.len() as u32);
+            let kept: Vec<_> = std::fs::read_dir(&cfg)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with(".aeroftp-sqlite-restore-")
+                })
+                .map(|folder| std::fs::read(folder.join("ai_chat.db.before")).unwrap())
+                .collect();
+            let expected = if damaged {
+                vec![vec![0x5a; 9000]]
+            } else {
+                Vec::new()
+            };
+            assert!(kept == expected, "damaged {damaged}: {} kept", kept.len());
+        }
+    }
+
+    #[test]
+    fn two_imports_in_one_second_keep_both_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let path = free_backup_path(dir.path(), "user_partitions.db", now);
+            assert!(!path.exists(), "{} is in use", path.display());
+            std::fs::write(&path, b"copy").unwrap();
+            names.insert(path);
+        }
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|path| path.extension().unwrap() == "bak"));
     }
 
     /// The chat search joins a full-text index to its messages by row id: an
