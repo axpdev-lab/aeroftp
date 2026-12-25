@@ -1667,6 +1667,9 @@ impl DosyaProvider {
         if let Some(refusal) = trash_id_refusal(id, is_folder) {
             return Err(ProviderError::InvalidPath(refusal));
         }
+        if is_folder {
+            self.refuse_restore_under_trashed(id).await?;
+        }
         let route = if is_folder { "folders" } else { "files" };
         // A write: sent again on a refusal (429), never on a 5xx, which may
         // follow a restore that went through (docs/HTTP-RETRY-SAFETY.md).
@@ -1691,8 +1694,8 @@ impl DosyaProvider {
             );
         }
         Self::expect_ok(resp, id).await?;
-        // A restored folder lands at its old place or at the root, renamed on
-        // a collision: what the cache holds may no longer be true.
+        // A restored folder may be renamed on a collision, or land at the root
+        // when its parent is gone: the cache may no longer be true.
         self.paths.clear();
         Ok(())
     }
@@ -1705,6 +1708,46 @@ impl DosyaProvider {
         is_folder: bool,
     ) -> Result<(), ProviderError> {
         self.purge_trashed(id, is_folder, None).await
+    }
+
+    /// What `GET /folders/<id>` says of a folder, live or in the trash.
+    async fn folder_detail(&self, id: &str) -> Result<serde_json::Value, ProviderError> {
+        let path = format!("/folders/{}", urlencoding::encode(id));
+        let resp = self.send(Method::GET, &path, None, true, true).await?;
+        let reply: serde_json::Value = Self::json(resp, id).await?;
+        Ok(reply.get("folder").cloned().unwrap_or_default())
+    }
+
+    /// Refuse to restore a folder while the one it was in is in the trash:
+    /// Dosya refuses that for a file, but puts a folder in the root and
+    /// answers 200. A parent that is gone (404) holds nothing back.
+    async fn refuse_restore_under_trashed(&self, id: &str) -> Result<(), ProviderError> {
+        let unknown = || {
+            ProviderError::Other(format!(
+                "Dosya does not say whether the folder that held '{id}' is in the trash, so nothing was restored"
+            ))
+        };
+        let folder = self.folder_detail(id).await?;
+        let parent = match folder.get("parent_id") {
+            Some(serde_json::Value::Null) => return Ok(()),
+            Some(serde_json::Value::String(p)) if p.is_empty() => return Ok(()),
+            Some(serde_json::Value::String(p)) => p,
+            _ => return Err(unknown()),
+        };
+        let parent = match self.folder_detail(parent).await {
+            Err(ProviderError::NotFound(_)) => return Ok(()),
+            answer => answer?,
+        };
+        match trash_state(Some(&parent)) {
+            TrashState::Live => Ok(()),
+            TrashState::Unknown => Err(unknown()),
+            TrashState::Trashed => {
+                let name = parent.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                Err(ProviderError::Other(format!(
+                    "The folder that held it ('{name}') is still in the Dosya trash, on its own or inside another folder: restore that folder first"
+                )))
+            }
+        }
     }
 
     /// Whether the trash lists the file `id`. `name` narrows the search to a
@@ -5123,6 +5166,8 @@ mod tests {
         };
         let deleted_at = deleted.then_some(1_700_000_200);
         let key = if route == "files" { "file" } else { "folder" };
+        let row = fs.folders.iter().find(|f| f.id == id);
+        let (name, parent) = row.map(|f| (&f.name, &f.parent)).unzip();
         if fs.bare_item_state {
             return reply(200, serde_json::json!({ "ok": true, key: { "id": id } }));
         }
@@ -5133,7 +5178,7 @@ mod tests {
         reply(
             200,
             serde_json::json!({ "ok": true, key: { "id": id, "deleted_at": deleted_at,
-            "is_deleted": u8::from(deleted) } }),
+            "is_deleted": u8::from(deleted), "name": name, "parent_id": parent } }),
         )
     }
 
@@ -5170,8 +5215,12 @@ mod tests {
                 );
             }
             fs.files[i].deleted = false;
-        } else if let Some(f) = fs.folders.iter_mut().find(|f| f.id == id) {
-            f.deleted = false;
+        } else if let Some(i) = fs.folders.iter().position(|f| f.id == id) {
+            // As Dosya: with no live folder to go back to, the root.
+            let parent = fs.folders[i].parent.clone();
+            let home = parent.filter(|p| fs.folders.iter().any(|f| f.id == *p && !f.deleted));
+            fs.folders[i].parent = home;
+            fs.folders[i].deleted = false;
         }
         reply(200, serde_json::json!({ "ok": true }))
     }
@@ -6221,6 +6270,52 @@ mod tests {
             matches!(refused, Err(ProviderError::Other(ref m)) if m.contains("Restore the folder first")),
             "{refused:?}"
         );
+    }
+
+    /// A folder goes back where it was, or to the root when that place is
+    /// gone for good. While the folder above it is in the trash, or cannot be
+    /// read, nothing is restored: Dosya would put it in the root.
+    #[tokio::test]
+    async fn a_folder_is_not_restored_to_the_root_while_its_parent_is_in_the_trash() {
+        for case in ["live", "gone", "trashed", "unreadable", "unstated"] {
+            let (state, mut provider) = connected().await;
+            let docs = add_folder(&state, "docs", None);
+            let inner = add_folder(&state, "inner", Some(&docs));
+            provider.rmdir_recursive("/docs/inner").await.unwrap();
+            {
+                let mut fs = state.lock().unwrap();
+                match case {
+                    "gone" => fs.folders.retain(|f| f.id != docs),
+                    "trashed" => fs.folders[0].deleted = true,
+                    "unreadable" => {
+                        let read = format!("GET /api/folders/{docs}");
+                        fs.on_request = Some(Arc::new(move |line, fs| {
+                            if line == read {
+                                fs.unavailable = 1;
+                            }
+                        }));
+                    }
+                    "unstated" => fs.bare_item_state = true,
+                    _ => {}
+                }
+            }
+            let restored = provider.restore_from_trash(&inner, true).await;
+            let fs = state.lock().unwrap();
+            let folder = fs.folders.iter().find(|f| f.id == inner).unwrap();
+            let sent = fs.log.contains(&format!("PUT /api/folders/{inner}"));
+            if matches!(case, "live" | "gone") {
+                assert!(restored.is_ok(), "{case}: {restored:?}");
+                let home = (case == "live").then_some(docs);
+                assert!(!folder.deleted && folder.parent == home, "{case}");
+                continue;
+            }
+            let said = restored.expect_err(case).to_string();
+            assert!(folder.deleted && !sent, "{case}: {:?}", fs.log);
+            if case == "trashed" {
+                assert!(said.contains("('docs')"), "{said}");
+                assert!(said.contains("restore that folder first"), "{said}");
+            }
+        }
     }
 
     /// Dosya answers 404 for a trashed file and for one that is gone: only a
