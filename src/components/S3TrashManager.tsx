@@ -215,7 +215,9 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       {
         key: 'actions',
         header: t('versions.actions') || 'Actions',
-        className: 'w-40 text-right',
+        className: 'text-right',
+        width: 240,
+        pinned: true,
         render: (row: TrashRow) => {
           const item = byRowId.get(row.id);
           if (!item) return null;

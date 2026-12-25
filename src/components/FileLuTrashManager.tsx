@@ -169,7 +169,8 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       {
         key: 'actions',
         header: '',
-        className: 'w-16',
+        width: 72,
+        pinned: true,
         render: (row: TrashRow) => (
           <span className="flex gap-1.5">
             <button
