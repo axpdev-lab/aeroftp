@@ -32,6 +32,8 @@ struct Remote {
     uncertain: HashSet<String>,
     /// Names the bulk hands back without touching them.
     refused: HashSet<String>,
+    /// Names whose download ends in an error, in the bulk or alone.
+    broken: HashSet<String>,
     /// A local file rewritten while the bulk sends it.
     edited_while_sent: Option<PathBuf>,
     edited_mtime: Option<i64>,
@@ -162,6 +164,9 @@ impl BulkMemory {
                     let bytes = std::fs::read(&item.local_path).unwrap();
                     remote.files.insert(item.remote_path.clone(), bytes);
                 } else {
+                    if remote.broken.contains(name) {
+                        return BulkTransferOutcome::Failed(broken_download());
+                    }
                     let bytes = remote.files[&item.remote_path].clone();
                     if let Some(path) = remote.saved_during_download.remove(&item.remote_path) {
                         std::fs::write(path, "saved during the download").unwrap();
@@ -243,6 +248,12 @@ impl StorageProvider for BulkMemory {
     ) -> Result<(), ProviderError> {
         let mut remote = self.remote();
         remote.singles.push(format!("down {remote_path}"));
+        if remote
+            .broken
+            .contains(remote_path.rsplit('/').next().unwrap_or_default())
+        {
+            return Err(broken_download());
+        }
         let bytes = remote.files[remote_path].clone();
         if let Some(path) = remote.saved_during_download.remove(remote_path) {
             std::fs::write(path, "saved during the download").unwrap();
@@ -325,6 +336,12 @@ impl StorageProvider for BulkMemory {
     ) -> Result<Vec<BulkTransferOutcome>, ProviderError> {
         Ok(self.bulk(items, false))
     }
+}
+
+const BROKEN: &str = "the connection was closed";
+
+fn broken_download() -> ProviderError {
+    ProviderError::Other(BROKEN.into())
 }
 
 fn config(local: &Path) -> CloudConfig {
@@ -615,7 +632,7 @@ async fn a_download_keeps_the_files_of_a_folder_swapped_after_the_first_look() {
         let twin = Twin::of(local.path().join("docs"), elsewhere.path());
         let twin = Mutex::new(Some(twin));
         let mut svc = CloudService::new();
-        svc.after_local_archive = Some(Arc::new(move || {
+        svc.before_download_check = Some(Arc::new(move || {
             if let Some(twin) = twin.lock().unwrap().take() {
                 twin.swap();
             }
@@ -705,10 +722,10 @@ async fn a_folder_between_uploads_keeps_its_place() {
     );
 }
 
-/// Downloads of a run keep the copy each one replaces first, as on the
-/// single-file path, and give each local file the remote's time.
+/// Downloads of a run keep the copy each one replaces, as on the single-file
+/// path, and give each local file the remote's time.
 #[tokio::test]
-async fn downloads_keep_the_replaced_copy_first_and_take_the_remote_time() {
+async fn downloads_keep_the_replaced_copy_and_take_the_remote_time() {
     let local = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(local.path().join("docs")).unwrap();
     std::fs::write(local.path().join("docs/f0.txt"), b"old local copy").unwrap();
@@ -762,6 +779,160 @@ async fn downloads_keep_the_replaced_copy_first_and_take_the_remote_time() {
     assert_eq!(svc.landed.lock().unwrap().len(), 3);
 }
 
+/// What `.aeroversions` holds, by content.
+fn kept_versions(local: &Path) -> Vec<String> {
+    walkdir::WalkDir::new(local.join(".aeroversions"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect()
+}
+
+/// The ways a file comes down: in the bulk, handed back by it, on its own.
+/// Whether the provider has a bulk, and whether it hands the files back.
+const DOWNLOAD_PATHS: [(bool, bool); 3] = [(true, false), (true, true), (false, false)];
+
+/// A download that fails in every cycle, or brings only the beginning of the
+/// file, replaces nothing: each cycle left a whole copy of the local file in
+/// `.aeroversions`, until the disk was full.
+#[tokio::test]
+async fn a_download_that_replaces_nothing_keeps_no_copy() {
+    let names = ["a.txt", "b.txt"].map(String::from);
+    for (bulk, handed_back) in DOWNLOAD_PATHS {
+        for cut in [false, true] {
+            let case = format!("bulk: {bulk}, handed back: {handed_back}, cut: {cut}");
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = BulkMemory::new(bulk);
+            let here = if cut {
+                "from the server, and the rest of it"
+            } else {
+                "old"
+            };
+            let rows = ["docs/a.txt", "docs/b.txt"]
+                .map(|rel| changed_on_the_server(&provider, local.path(), rel, Some(here)));
+            if handed_back {
+                provider.remote().refused = names.clone().into();
+            }
+            if !cut {
+                provider.remote().broken = names.clone().into();
+            }
+            let config = config(local.path());
+            for round in 1..=2 {
+                let (_, outcomes) = cycle(&mut provider, &config, &rows).await;
+                for outcome in &outcomes {
+                    if cut {
+                        assert_eq!(outcome, &Ok(SyncAction::Skip), "{case}");
+                    } else {
+                        assert!(
+                            outcome.as_ref().is_err_and(|e| e.contains(BROKEN)),
+                            "{case}: {outcome:?}"
+                        );
+                    }
+                }
+                assert_eq!(kept_versions(local.path()).len(), 0, "{case}: {round}");
+            }
+            for name in &names {
+                let content = std::fs::read_to_string(local.path().join("docs").join(name));
+                assert_eq!(content.unwrap(), here, "{case}");
+            }
+        }
+    }
+}
+
+/// A finished download keeps one copy of each file it replaces.
+#[tokio::test]
+async fn a_finished_download_keeps_the_copy_it_replaces_once() {
+    for (bulk, handed_back) in DOWNLOAD_PATHS {
+        let case = format!("bulk: {bulk}, handed back: {handed_back}");
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(bulk);
+        let rows = [("docs/a.txt", Some("old")), ("docs/b.txt", None)]
+            .map(|(rel, here)| changed_on_the_server(&provider, local.path(), rel, here));
+        if handed_back {
+            provider.remote().refused = ["a.txt", "b.txt"].map(String::from).into();
+        }
+        let (_, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+        for (row, outcome) in rows.iter().zip(&outcomes) {
+            assert_eq!(outcome, &Ok(SyncAction::Download), "{case}");
+            let here = std::fs::read_to_string(local.path().join(&row.relative_path));
+            assert_eq!(here.unwrap(), "from the server", "{case}");
+        }
+        assert_eq!(kept_versions(local.path()), ["old"], "{case}");
+    }
+}
+
+/// A file saved here while the one its download replaces is archived is kept:
+/// the last look at the destination comes after the archive.
+#[tokio::test]
+async fn a_file_saved_while_it_is_archived_is_not_replaced() {
+    for (bulk, handed_back) in DOWNLOAD_PATHS {
+        let case = format!("bulk: {bulk}, handed back: {handed_back}");
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(bulk);
+        let rows = ["docs/a.txt", "docs/b.txt"]
+            .map(|rel| changed_on_the_server(&provider, local.path(), rel, Some("old")));
+        if handed_back {
+            provider.remote().refused = ["a.txt", "b.txt"].map(String::from).into();
+        }
+        let files = rows
+            .each_ref()
+            .map(|row| local.path().join(&row.relative_path));
+        let saved = files.clone();
+        let mut svc = CloudService::new();
+        svc.after_local_archive = Some(Arc::new(move || {
+            for file in &saved {
+                std::fs::write(file, "saved during the archive").unwrap();
+            }
+        }));
+        let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
+        for (file, outcome) in files.iter().zip(&outcomes) {
+            assert_eq!(outcome, &Ok(SyncAction::Skip), "{case}");
+            let here = std::fs::read_to_string(file).unwrap();
+            assert_eq!(here, "saved during the archive", "{case}");
+        }
+        // The first file was archived as it was before the save.
+        assert_eq!(kept_versions(local.path()), ["old"], "{case}");
+    }
+}
+
+/// A finished download that cannot take its place, in every cycle, does not
+/// leave a copy each time either: the file it did not replace is still there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_that_cannot_take_its_place_keeps_no_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    if !a_folder_can_be_closed() {
+        return;
+    }
+    for (bulk, handed_back) in DOWNLOAD_PATHS {
+        let case = format!("bulk: {bulk}, handed back: {handed_back}");
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(bulk);
+        let rows = ["docs/a.txt", "docs/b.txt"]
+            .map(|rel| changed_on_the_server(&provider, local.path(), rel, Some("old")));
+        if handed_back {
+            provider.remote().refused = ["a.txt", "b.txt"].map(String::from).into();
+        }
+        let folder = local.path().join("docs");
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for round in 1..=2 {
+            let mut svc = CloudService::new();
+            let read_only = folder.clone();
+            svc.after_local_archive = Some(Arc::new(move || mode(&read_only, 0o555)));
+            let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
+            mode(&folder, 0o755);
+            assert!(outcomes.iter().all(Result::is_err), "{case}: {outcomes:?}");
+            for name in ["a.txt", "b.txt"] {
+                assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"old", "{case}");
+            }
+            assert_eq!(kept_versions(local.path()).len(), 0, "{case}: {round}");
+        }
+    }
+}
+
 /// What was written at a destination after the scan is kept: an edited file,
 /// and one created where the scan saw none. The rest of the run goes through
 /// the bulk, and with nothing left no bulk is started.
@@ -794,7 +965,7 @@ async fn a_bulk_download_keeps_what_was_written_here_after_the_scan() {
         ];
         let mut svc = CloudService::new();
         let files = written.clone();
-        svc.after_local_archive = Some(Arc::new(move || {
+        svc.before_download_check = Some(Arc::new(move || {
             for file in &files {
                 std::fs::write(file, "written after the scan").unwrap();
             }
@@ -1053,7 +1224,7 @@ async fn a_bulk_download_reports_a_scanned_file_it_cannot_look_at() {
     };
     let mut svc = CloudService::new();
     let closed = folder.clone();
-    svc.after_local_archive = Some(Arc::new(move || mode(&closed, 0o000)));
+    svc.before_download_check = Some(Arc::new(move || mode(&closed, 0o000)));
     let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
     mode(&folder, 0o755);
     for outcome in &outcomes {

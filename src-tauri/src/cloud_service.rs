@@ -152,6 +152,22 @@ fn set_aside_as_conflict(local_path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// Archive to `.aeroversions/` the file a finished download is about to replace,
+/// and return the copy. Best-effort: a failed archive is logged, not fatal.
+fn archive_before_replacing(config: &CloudConfig, local_path: &Path) -> Option<PathBuf> {
+    let versioning = crate::sync_versioning::SyncVersioning::new(
+        &config.local_folder,
+        config.versioning_strategy.clone(),
+    );
+    if !versioning.is_enabled() || !local_path.exists() {
+        return None;
+    }
+    versioning
+        .archive(local_path)
+        .inspect_err(|e| tracing::warn!("Versioning archive failed: {}", e))
+        .ok()
+}
+
 /// Archive a local file to `.aeroversions/` before a sync deletes it, mirroring
 /// the archive-before-overwrite path. Without this, a delete propagated from a
 /// remote-side disappearance (`SyncAction::DeleteLocal`) was permanent, while an
@@ -589,10 +605,13 @@ pub struct CloudService {
     keepboth_restored: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Runs between the archiving of a local file and its deletion or the
-    /// download that replaces it.
+    /// Runs between the archiving of a local file and its deletion or its
+    /// replacement by a finished download.
     #[cfg(test)]
     after_local_archive: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs before the last look at a destination ahead of its download.
+    #[cfg(test)]
+    before_download_check: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs between the read of the index and the save of its takeover.
     #[cfg(test)]
     before_takeover: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -857,6 +876,8 @@ impl CloudService {
             before_keepboth_rename: None,
             #[cfg(test)]
             after_local_archive: None,
+            #[cfg(test)]
+            before_download_check: None,
             #[cfg(test)]
             before_takeover: None,
             #[cfg(test)]
@@ -2070,6 +2091,10 @@ impl CloudService {
     /// beginning of ([`Self::server_won_as_newer`]), is kept, and the row withheld:
     /// the next cycle decides with a new scan. One-way Update asks for a
     /// review, as for any destination changed after the scan.
+    ///
+    /// The file replaced is archived here, once the download has succeeded: one
+    /// that fails in every cycle would leave a whole copy each time. Archiving a
+    /// large file takes time, so the move looks at the destination after it.
     fn place_download(
         &self,
         config: &CloudConfig,
@@ -2084,6 +2109,15 @@ impl CloudService {
         );
         let only_its_beginning = Self::server_won_as_newer(config, row)
             && crate::providers::seen_local::is_only_its_beginning(staged, local_path);
+        let archived = if !only_its_beginning && before.is_still_at(local_path) {
+            archive_before_replacing(config, local_path)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.after_local_archive {
+            hook();
+        }
         let placed = if only_its_beginning {
             Ok(false)
         } else {
@@ -2091,6 +2125,10 @@ impl CloudService {
         };
         if !matches!(placed, Ok(true)) {
             let _ = std::fs::remove_file(staged);
+            // The same file is still there: its copy would only pile up.
+            if let Some(copy) = archived.filter(|_| before.is_still_at(local_path)) {
+                let _ = std::fs::remove_file(copy);
+            }
         }
         if placed.map_err(|e| format!("Download failed: {e}"))? {
             self.note_local_mutation();
@@ -6662,19 +6700,6 @@ impl CloudService {
                     {
                         return Ok(SyncAction::Skip);
                     }
-                    // Archive existing file before overwrite (versioning)
-                    if local_path.exists() {
-                        let versioning = crate::sync_versioning::SyncVersioning::new(
-                            &config.local_folder,
-                            config.versioning_strategy.clone(),
-                        );
-                        if versioning.is_enabled() {
-                            if let Err(e) = versioning.archive(&local_path) {
-                                tracing::warn!("Versioning archive failed: {}", e);
-                            }
-                        }
-                    }
-
                     // Ensure parent directory exists
                     if let Some(parent) = local_path.parent() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -6687,10 +6712,10 @@ impl CloudService {
                     }
 
                     #[cfg(test)]
-                    if let Some(hook) = &self.after_local_archive {
+                    if let Some(hook) = &self.before_download_check {
                         hook();
                     }
-                    // Read last: archiving a large file takes time.
+                    // Read last, right before the download.
                     if !self.download_may_replace(config, comparison, &local_path)? {
                         return Ok(SyncAction::Skip);
                     }
@@ -22128,7 +22153,7 @@ pub(crate) mod baseline_tests {
                 let mut svc = CloudService::new();
                 if written {
                     let file = here.clone();
-                    svc.after_local_archive = Some(Arc::new(move || {
+                    svc.before_download_check = Some(Arc::new(move || {
                         std::fs::write(&file, "written after the scan").unwrap();
                     }));
                 }
@@ -22580,7 +22605,7 @@ pub(crate) mod baseline_tests {
                 if during {
                     provider.on_before_download = Some(save);
                 } else {
-                    svc.after_local_archive = Some(save);
+                    svc.before_download_check = Some(save);
                 }
                 svc.init(config.clone()).await;
                 let first = svc
@@ -22958,8 +22983,10 @@ pub(crate) mod baseline_tests {
                     };
                     if closed_before_the_archive {
                         close();
-                    } else {
+                    } else if deletes {
                         svc.after_local_archive = Some(Arc::new(close));
+                    } else {
+                        svc.before_download_check = Some(Arc::new(close));
                     }
                     let done = svc
                         .process_comparison_with_provider(

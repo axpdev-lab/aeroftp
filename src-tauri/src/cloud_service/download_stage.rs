@@ -73,6 +73,11 @@ impl Destination {
         }
     }
 
+    /// Whether `path` still holds this. One that cannot be looked at does not.
+    pub(super) fn is_still_at(&self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|now| self.is_kept_by(&now))
+    }
+
     /// Whether the destination is the same in `now`, a later look at it.
     fn is_kept_by(&self, now: &Self) -> bool {
         match (self, now) {
