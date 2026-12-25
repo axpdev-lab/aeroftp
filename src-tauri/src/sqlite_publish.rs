@@ -460,8 +460,10 @@ fn empty(live: &Path) -> Result<(), String> {
         .map_err(|e| CopyError::new("Read the page size", e));
     let emptied = read.and_then(|size| copy_pages(&blank(Some(size))?, &mut target, live, None));
     match emptied {
-        Err(CopyError::Damaged(_)) => take_as_empty(&target)
-            .and_then(|()| copy_pages(&blank(log_page_size(live)?)?, &mut target, live, None)),
+        Err(CopyError::Damaged(_)) => take_as_empty(&target).and_then(|()| {
+            let size = log_page_size(live).map_err(CopyError::Other)?;
+            copy_pages(&blank(size)?, &mut target, live, None)
+        }),
         other => other,
     }
     .map_err(CopyError::into_text)
