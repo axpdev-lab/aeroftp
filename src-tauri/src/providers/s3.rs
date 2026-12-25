@@ -11785,9 +11785,9 @@ impl S3Provider {
         // Parse <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
         let mut tags = HashMap::new();
         let mut reader = Reader::from_str(&body);
-        // No trim_text: tag keys/values may contain XML entities whose
-        // surrounding whitespace is significant; fragments accumulate and
-        // are trimmed once at element end.
+        // No trim_text, and no trim at the end either: a tag's key and value
+        // are exact, spaces included, and a rename writes them again before
+        // it deletes the source.
         reader.config_mut().trim_text(false);
         let mut buf = Vec::new();
         let mut current_key: Option<String> = None;
@@ -11808,6 +11808,10 @@ impl S3Provider {
                     }
                     _ => {}
                 },
+                // `<Value/>` is an empty value, as `<Value></Value>` is.
+                Ok(Event::Empty(ref e)) if e.name().as_ref() == "Value" => {
+                    current_value = Some(String::new());
+                }
                 Ok(Event::Text(ref e)) => {
                     let text = e.as_ref();
                     // Skip indentation-only fragments, but preserve
@@ -19718,6 +19722,7 @@ mod tests {
     struct ScriptedRequest {
         line: String,
         headers: HashMap<String, String>,
+        body: String,
     }
 
     /// A path-style S3 double for `test-bucket` that answers each request,
@@ -19745,10 +19750,13 @@ mod tests {
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
                         .collect();
-                    let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+                    let sent = axum::body::to_bytes(req.into_body(), 1 << 20)
+                        .await
+                        .unwrap_or_default();
                     seen.lock().unwrap().push(ScriptedRequest {
                         line: line.clone(),
                         headers,
+                        body: String::from_utf8_lossy(&sent).into_owned(),
                     });
                     let (status, headers, body) = answer(&line);
                     let mut response = axum::http::Response::builder().status(status);
@@ -19817,6 +19825,47 @@ mod tests {
                 .any(|r| r.line.starts_with("PUT dst.bin?tagging")),
             "{log:?}"
         );
+    }
+
+    /// A rename deletes its source after the copy, so every tag arrives as it
+    /// was: spaces at the ends kept, an empty value (`<Value/>`) kept empty.
+    #[tokio::test]
+    async fn a_rename_by_transfer_keeps_each_tag_exactly() {
+        let (mut provider, log) = scripted_s3(|line| match line {
+            "HEAD src.md" | "GET src.md" => (
+                200,
+                vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("x-amz-tagging-count", "2"),
+                ],
+                if line.starts_with("GET") { "hello" } else { "" },
+            ),
+            "GET src.md?tagging=" => (
+                200,
+                vec![],
+                "<Tagging>\n <TagSet>\n <Tag><Key> team </Key><Value> a &amp; b </Value></Tag>\n \
+                 <Tag><Key>empty</Key><Value/></Tag>\n </TagSet></Tagging>",
+            ),
+            "HEAD dst.md" => (200, vec![("content-length", "5"), ("etag", "\"x\"")], ""),
+            _ => (200, vec![], ""),
+        })
+        .await;
+        provider
+            .copy_by_transfer("/src.md", "/dst.md", 5, &NoopServerCopyObserver)
+            .await
+            .expect("copy");
+        let log = log.lock().unwrap().clone();
+        let written = log
+            .iter()
+            .find(|r| r.line.starts_with("PUT dst.md?tagging"))
+            .unwrap_or_else(|| panic!("no tags written: {log:?}"));
+        for tag in [
+            "<Tag><Key> team </Key><Value> a &amp; b </Value></Tag>",
+            "<Tag><Key>empty</Key><Value></Value></Tag>",
+        ] {
+            assert!(written.body.contains(tag), "{tag}: {}", written.body);
+        }
     }
 
     /// Review A2: `stat` strips the quotes of an ETag, so a source copied by
