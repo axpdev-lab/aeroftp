@@ -395,26 +395,48 @@ pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     })
 }
 
-/// The pause AeroCloud is in ([`CloudConfig::pause`]), for a command to read
-/// when it starts. A configuration that cannot be read does not say so.
-pub fn current_pause() -> Option<String> {
-    crate::cloud_config::load_cloud_config_strict()
-        .ok()
-        .and_then(|now| now.pause())
+/// The pauses of AeroCloud when a command started: the one it was in
+/// ([`CloudConfig::pause`]), and the last one, whose id a Resume leaves.
+#[derive(Debug, Clone, Default)]
+pub struct PauseAtStart {
+    current: Option<String>,
+    last_id: Option<String>,
 }
 
-/// Whether AeroCloud was paused after a command started. One started during a
-/// pause was asked for all the same, and goes on under that one: only another
-/// pause, after a Resume, stops it.
-fn paused_since(at_start: Option<&str>) -> bool {
-    current_pause().is_some_and(|now| at_start != Some(now.as_str()))
+impl PauseAtStart {
+    fn of(config: &CloudConfig) -> Self {
+        PauseAtStart {
+            current: config.pause(),
+            last_id: config.pause_id.clone(),
+        }
+    }
+}
+
+/// [`PauseAtStart`] for a command to read when it starts. A configuration that
+/// cannot be read has none.
+pub fn current_pause() -> PauseAtStart {
+    crate::cloud_config::load_cloud_config_strict()
+        .map(|now| PauseAtStart::of(&now))
+        .unwrap_or_default()
+}
+
+/// Whether AeroCloud was paused after a command started, also when a Resume
+/// has already ended that pause. One started during a pause was asked for all
+/// the same, and goes on under that one and after its Resume: only another
+/// pause stops it.
+fn paused_since(at_start: &PauseAtStart) -> bool {
+    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| {
+        now.pause()
+            .is_some_and(|pause| at_start.current.as_ref() != Some(&pause))
+            || (now.pause_id.is_some() && now.pause_id != at_start.last_id)
+    })
 }
 
 /// The stop of a command that syncs AeroCloud: the app can pause it, turn it
 /// off, or set it up on other folders, meanwhile ([`main_setup_is_on`]).
 pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopSignal {
-    let pause = running.pause();
-    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(pause.as_deref()))
+    let pause = PauseAtStart::of(&running);
+    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(&pause))
 }
 
 /// The stop of a command that syncs the pair `started`
@@ -422,9 +444,9 @@ pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopS
 /// started, which can be many pairs before this one.
 pub fn stop_with_pair(
     started: CloudPathPair,
-    pause: Option<String>,
+    pause: PauseAtStart,
 ) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(pause.as_deref()))
+    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(&pause))
 }
 
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit
@@ -683,6 +705,57 @@ pub fn new_cloud_path_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that reads the pause between two steps can miss it whole: a
+    /// pause that a Resume ended meanwhile stops it too. The pause it started
+    /// under, or one that ended before it started, does not.
+    #[test]
+    fn a_pause_that_ended_meanwhile_stops_a_command() {
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let set = |edit: fn(&mut CloudConfig)| {
+                crate::cloud_config::with_cloud_config_mut(|stored| {
+                    edit(stored);
+                    Ok(stored.clone())
+                })
+                .unwrap()
+            };
+            let pause: fn(&mut CloudConfig) = CloudConfig::start_pause;
+            let resume: fn(&mut CloudConfig) = |stored| stored.paused = false;
+            let main = set(|stored| {
+                stored.enabled = true;
+                stored.setup_id = Some("one".to_string());
+            });
+            let pair = CloudPathPair::from_legacy(&main);
+            with_cloud_pairs_mut(|stored| {
+                stored.pairs = vec![pair.clone()];
+                Ok(())
+            })
+            .unwrap();
+            let started = |main: CloudConfig| {
+                [
+                    stop_with_main_setup(main),
+                    stop_with_pair(pair.clone(), current_pause()),
+                ]
+            };
+            let stops =
+                |signals: &[crate::cloud_service::StopSignal; 2]| [signals[0](), signals[1]()];
+
+            let never_paused = started(main);
+            assert_eq!(stops(&never_paused), [false; 2]);
+            set(pause);
+            let during = started(crate::cloud_config::load_cloud_config());
+            assert_eq!(stops(&during), [false; 2], "it was asked for all the same");
+            let after = started(set(resume));
+            assert_eq!(stops(&never_paused), [true; 2], "a pause already ended");
+            assert_eq!(stops(&during), [false; 2], "its own pause ended");
+            assert_eq!(stops(&after), [false; 2], "paused before it started");
+
+            set(pause);
+            set(resume);
+            assert_eq!(stops(&during), [true; 2], "another pause already ended");
+            assert_eq!(stops(&after), [true; 2]);
+        });
+    }
 
     /// A `cloud_pairs.json` that exists but does not parse is an error on
     /// the write path: the mutator reports it and the file bytes stay
