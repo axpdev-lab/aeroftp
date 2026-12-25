@@ -5811,8 +5811,9 @@ mod tests {
         refuse_start: bool,
         /// Answer the finish with this status instead of closing the session.
         finish_status: Option<u16>,
-        /// Answer the first finish 429, as kDrive's rate limit does.
-        finish_429_once: bool,
+        /// Answer the first finish 429, as kDrive's rate limit does, with this
+        /// `Retry-After`.
+        finish_429_once: Option<&'static str>,
         /// Refuse every cancel with a 400 that is not the gone-session one.
         refuse_cancel: bool,
         /// Acknowledge a chunk with `data: {}`, no hash.
@@ -6051,10 +6052,10 @@ mod tests {
                             }
                             let finishes =
                                 log.requests.iter().filter(|r| r.ends_with("/finish")).count();
-                            if double.finish_429_once && finishes == 1 {
+                            if let Some(wait) = double.finish_429_once.filter(|_| finishes == 1) {
                                 return (
                                     axum::http::StatusCode::TOO_MANY_REQUESTS,
-                                    [("retry-after", "0")],
+                                    [("retry-after", wait)],
                                     r#"{"result":"error","error":{"code":"too_many_requests"}}"#,
                                 )
                                     .into_response();
@@ -7512,7 +7513,7 @@ mod tests {
     #[tokio::test]
     async fn a_finish_kdrive_rate_limits_is_sent_again() {
         let double = SessionDouble {
-            finish_429_once: true,
+            finish_429_once: Some("0"),
             ..SessionDouble::default()
         };
         let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
@@ -7527,7 +7528,8 @@ mod tests {
     async fn a_stop_while_a_refused_finish_waits_cancels_the_session() {
         use std::sync::atomic::Ordering::SeqCst;
         let (provider, log) = provider_on_kdrive_sessions(SessionDouble {
-            finish_429_once: true,
+            // Long enough for the stop to land in the wait.
+            finish_429_once: Some("20"),
             ..Default::default()
         })
         .await;

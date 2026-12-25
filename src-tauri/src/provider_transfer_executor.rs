@@ -5374,6 +5374,7 @@ mod tests {
             provider.upload_script = Some(UploadScript {
                 cancel_after_commit: (when == "stop").then(|| cancel.clone()),
                 stall_after_commit: when == "timeout",
+                disconnected: when == "prepare",
                 cancel_during_prepare: (when == "prepare").then(|| cancel.clone()),
                 finish_in_flight: true,
                 ends_with_a_finish: true,

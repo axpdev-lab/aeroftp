@@ -80,7 +80,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
@@ -1593,6 +1593,9 @@ pub async fn execute_single_file_dag_with(
     // The executor only surfaces a stringified `DagExecutionError`; the typed
     // provider error is stashed here so the caller keeps exact error semantics.
     let first_error: Arc<StdMutex<Option<ProviderError>>> = Arc::new(StdMutex::new(None));
+    // Whether the provider was asked to upload the file whole, so that its
+    // finish mark speaks of this upload.
+    let whole_upload_started = Arc::new(AtomicBool::new(false));
     // DAG-P2-07: byte totals the transfer nodes attest at their success
     // points, folded into the metrics snapshot by SingleFileMetricsObserver
     // below. `bytes_total` is the logical (user-visible) total;
@@ -1758,6 +1761,7 @@ pub async fn execute_single_file_dag_with(
         let modified = modified.clone();
         let progress_slot = Arc::clone(&progress_slot);
         let first_error = Arc::clone(&first_error);
+        let whole_upload_started = Arc::clone(&whole_upload_started);
         let report_size = Arc::clone(&report_size);
         let carried_time = Arc::new(std::sync::Mutex::new(None::<String>));
         let multipart_state = multipart_state.clone();
@@ -1773,6 +1777,7 @@ pub async fn execute_single_file_dag_with(
             let modified = modified.clone();
             let progress_slot = Arc::clone(&progress_slot);
             let first_error = Arc::clone(&first_error);
+            let whole_upload_started = Arc::clone(&whole_upload_started);
             let report_size = Arc::clone(&report_size);
             let carried_time = Arc::clone(&carried_time);
             let multipart_state = multipart_state.clone();
@@ -1842,6 +1847,7 @@ pub async fn execute_single_file_dag_with(
                             );
                         };
                         p.forget_finish();
+                        whole_upload_started.store(true, Ordering::SeqCst);
                         let ul = p.upload(&local, &remote, cb);
                         let res = match &cancel_token {
                             Some(tok) => tokio::select! {
@@ -2403,6 +2409,14 @@ pub async fn execute_single_file_dag_with(
                 .expect("first-error slot poisoned")
                 .take();
             if outcome.is_err() {
+                // The graph cancel drops the upload node before it can say that
+                // its finish was already sent: ask the provider.
+                if failure.is_none() && whole_upload_started.load(Ordering::SeqCst) {
+                    let guard = provider.lock().await;
+                    if guard.as_ref().is_some_and(|p| p.finish_was_in_flight()) {
+                        failure = Some(stopped_while_finishing());
+                    }
+                }
                 if let Some(checkpoint) = durable_checkpoint.as_ref() {
                     // A transfer that will not be resumed aborts its session instead,
                     // and drops the record only once the provider confirmed the abort:
