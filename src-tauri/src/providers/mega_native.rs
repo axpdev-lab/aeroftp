@@ -672,11 +672,6 @@ impl MegaApiClient {
                 mega_code
             );
             if let Some(code) = mega_code {
-                // MEGA's -13 is EINCOMPLETE, not a session rejection. On a 402
-                // it must not clear a saved session; -15 remains ESID.
-                if code == -13 {
-                    return Err(mega_402_error(challenges_answered));
-                }
                 return Err(map_mega_error_code(code));
             }
             // Like the SDK, PoW is only for an empty-body challenge. A body is
@@ -4302,26 +4297,37 @@ mod tests {
     async fn a_refused_sign_in_says_what_to_correct() {
         use crate::providers::StorageProvider;
 
-        for (prelogin, login, code, kind, words) in [
+        // MEGA sends a code with a 200 or with a 402.
+        let cases = [
             (-9, 0, None, "AuthenticationFailed", "email or password"),
+            (-13, 0, None, "AuthenticationFailed", "not complete"),
             (2, -9, None, "AuthenticationFailed", "email or password"),
             (2, -5, Some("123456"), "AuthenticationFailed", "2FA code"),
             (2, -5, None, "ServerError", "failed permanently"),
             (2, -6, None, "ServerError", "too many attempts"),
             (2, -13, None, "AuthenticationFailed", "not complete"),
             (2, -16, None, "PermissionDenied", "blocked"),
-        ] {
+        ];
+        for (status, (prelogin, login, code, kind, words)) in [200, 402]
+            .into_iter()
+            .flat_map(|status| cases.map(|case| (status, case)))
+        {
+            let refusal = axum::http::StatusCode::from_u16(status).unwrap();
             let app = axum::Router::new().fallback(axum::routing::post(
                 move |axum::Json(body): axum::Json<serde_json::Value>| async move {
                     let command = &body[0];
-                    axum::Json(if command["a"] != "us0" {
+                    if command["a"] != "us0" {
                         assert_eq!(command["mfa"].as_str(), code);
-                        json!([login])
+                        (refusal, axum::Json(json!([login])))
                     } else if prelogin < 0 {
-                        json!([prelogin])
+                        (refusal, axum::Json(json!([prelogin])))
                     } else {
-                        json!([{ "v": prelogin, "s": "AAAAAAAAAAAAAAAAAAAAAA" }])
-                    })
+                        let salt = "AAAAAAAAAAAAAAAAAAAAAA";
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!([{ "v": prelogin, "s": salt }])),
+                        )
+                    }
                 },
             ));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4342,7 +4348,7 @@ mod tests {
             server.abort();
             assert!(
                 format!("{err:?}").starts_with(kind) && err.to_string().contains(words),
-                "{prelogin} {login} {code:?}: {err:?}"
+                "{status}: {prelogin} {login} {code:?}: {err:?}"
             );
         }
     }
