@@ -55,6 +55,25 @@ pub(super) fn manages_upload_retries_for(provider: super::ProviderType) -> bool 
     )
 }
 
+tokio::task_local! {
+    static ON_REFUSAL: Box<dyn Fn() + Send + Sync>;
+}
+
+/// Run `send`, calling `refused` each time a retry loop here is about to wait
+/// because the server refused the request (429) or was never reached. Whoever
+/// marks a request as sent when it is built takes the mark back: a Stop during
+/// the wait leaves nothing the server may still act on.
+pub(super) async fn telling_refusals<T>(
+    refused: impl Fn() + Send + Sync + 'static,
+    send: impl std::future::Future<Output = T>,
+) -> T {
+    ON_REFUSAL.scope(Box::new(refused), send).await
+}
+
+fn tell_refusal() {
+    let _ = ON_REFUSAL.try_with(|refused| refused());
+}
+
 /// Configuration for HTTP retry behavior
 #[derive(Debug, Clone)]
 pub struct HttpRetryConfig {
@@ -303,6 +322,7 @@ where
                 calculate_delay(attempt, config)
             }
         };
+        tell_refusal();
         if super::copy_stop::stopped_during(delay).await {
             if let Some(refusal) = refused.take() {
                 return super::copy_stop::keep_refusal(refusal);
@@ -415,6 +435,7 @@ where
                         retry = attempt + 1,
                         "Retrying an upload after HTTP 429"
                     );
+                    tell_refusal();
                     if super::copy_stop::in_copy() {
                         if super::copy_stop::stopped_during(delay).await {
                             return super::copy_stop::keep_refusal(Ok(response))
@@ -437,6 +458,7 @@ where
                         retry = attempt + 1,
                         "Retrying a connection refusal before the upload was sent"
                     );
+                    tell_refusal();
                     if super::copy_stop::stopped_during(calculate_delay(attempt, config)).await {
                         return super::copy_stop::keep_refusal(Err(error)).map_err(on_transport);
                     }

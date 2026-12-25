@@ -2533,7 +2533,7 @@ impl DosyaProvider {
         }
         drop(rest);
         source
-            .ensure_handle_unchanged(&file.lock().await, what)
+            .ensure_handle_unchanged(&*file.lock().await, what)
             .await?;
         source.ensure_unchanged(what).await?;
 
@@ -3181,6 +3181,10 @@ impl StorageProvider for DosyaProvider {
 
     fn finish_was_in_flight(&self) -> bool {
         self.finish.is_up()
+    }
+
+    fn forget_finish(&mut self) {
+        self.finish.lower();
     }
 
     fn abort_after_finish_is_unsafe(&self) -> bool {

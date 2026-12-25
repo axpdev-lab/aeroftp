@@ -2141,10 +2141,8 @@ impl ProviderUploadExecutor {
                     fallback_reason: None,
                 });
             }));
-        // An upload clears the finish state of the one before it when it starts.
-        let mut started = false;
+        provider.forget_finish();
         let upload_fut = tokio::time::timeout(Duration::from_secs(eff_timeout), async {
-            started = true;
             if self.no_clobber {
                 provider
                     .upload_if_absent(&local_path, &remote_path, progress)
@@ -2165,7 +2163,7 @@ impl ProviderUploadExecutor {
         };
         match outcome {
             Err(UploadAttemptFailure::Cancelled | UploadAttemptFailure::TimedOut(_))
-                if started && provider.finish_was_in_flight() =>
+                if provider.finish_was_in_flight() =>
             {
                 Err(UploadAttemptFailure::Unconfirmed)
             }
@@ -3819,7 +3817,10 @@ mod tests {
         cancel_during_prepare: Option<CancellationToken>,
         cancel_after_commit: Option<CancellationToken>,
         managed: bool,
+        /// The finish mark of the provider, left up by the upload before.
         finish_in_flight: bool,
+        /// Whether what this upload commits is its finish, which raises it.
+        ends_with_a_finish: bool,
     }
 
     /// What the fake's `stat` does when it has no scripted ranges.
@@ -4039,6 +4040,7 @@ mod tests {
                     script.disconnected = false;
                 }
                 script.committed += 1;
+                script.finish_in_flight |= script.ends_with_a_finish;
                 if let Some(cancel) = &script.cancel_after_commit {
                     cancel.cancel();
                     std::future::pending::<()>().await;
@@ -4056,6 +4058,11 @@ mod tests {
             self.upload_script
                 .as_ref()
                 .is_some_and(|script| script.finish_in_flight)
+        }
+        fn forget_finish(&mut self) {
+            if let Some(script) = &mut self.upload_script {
+                script.finish_in_flight = false;
+            }
         }
         fn supports_upload_if_absent(&self) -> bool {
             true
@@ -5354,19 +5361,22 @@ mod tests {
 
     /// A Stop or a timeout after the provider asked the server to end the
     /// upload: the file may be there, so it is neither cancelled nor a plain
-    /// timeout. A Stop before the upload starts is a cancellation, whatever the
-    /// upload before it left behind.
+    /// timeout. A Stop before the upload starts, or while its provider prepares
+    /// the file as an overlay does, is a cancellation, whatever the upload
+    /// before it left behind.
     #[tokio::test(start_paused = true)]
     async fn a_whole_upload_stopped_while_it_ends_is_unconfirmed() {
         use crate::transfer_domain::TransferFailureKind;
-        for when in ["stop", "timeout", "before"] {
+        for when in ["stop", "timeout", "before", "prepare"] {
             let dir = tempfile::tempdir().unwrap();
             let cancel = CancellationToken::new();
             let mut provider = FlakyDownloadProvider::fail_first(0);
             provider.upload_script = Some(UploadScript {
                 cancel_after_commit: (when == "stop").then(|| cancel.clone()),
                 stall_after_commit: when == "timeout",
+                cancel_during_prepare: (when == "prepare").then(|| cancel.clone()),
                 finish_in_flight: true,
+                ends_with_a_finish: true,
                 ..UploadScript::default()
             });
             let executor = retry_upload_executor(cancel.clone());
@@ -5385,11 +5395,11 @@ mod tests {
             let TransferOutcome::Failed(failure) = outcome else {
                 panic!("{when}: {outcome:?}");
             };
-            assert_eq!(
-                failure.kind,
-                TransferFailureKind::SessionUnconfirmed,
-                "{when}: {failure:?}"
-            );
+            let expected = match when {
+                "prepare" => TransferFailureKind::Cancelled,
+                _ => TransferFailureKind::SessionUnconfirmed,
+            };
+            assert_eq!(failure.kind, expected, "{when}: {failure:?}");
             assert!(!failure.retryable, "{when}");
             assert_eq!(provider.upload_calls, 1, "{when}");
         }

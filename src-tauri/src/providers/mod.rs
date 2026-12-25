@@ -3841,6 +3841,12 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Forget the finish of the upload before. The caller of an upload that
+    /// reads [`Self::finish_was_in_flight`] calls it first: an overlay reads and
+    /// encrypts the file before its provider begins, and a Stop meanwhile must
+    /// not be told that this upload may be stored.
+    fn forget_finish(&mut self) {}
+
     /// Whether a multipart session must be left alone once
     /// `complete_multipart_upload` has been dispatched: the abort could undo a
     /// stored file (kDrive), or the file may be there already, and a plain

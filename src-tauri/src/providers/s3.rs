@@ -1800,7 +1800,8 @@ fn names_parts(etag: &str) -> bool {
 
 /// Whether the HEAD of a destination shows the object the upload of `parts`
 /// made. The ETag S3 makes of these parts says so, and that of other parts
-/// says it is another object. Any other ETag proves nothing: the size and the
+/// says it is another object. Any other ETag, or that of an encrypted object
+/// whose ETag is not made of MD5s, proves nothing: the size and the
 /// date then count only with `accepted`, the size of the object and when its
 /// upload was opened, given when the server took the completion. Without that,
 /// another client may have written an object of the same size meanwhile.
@@ -1814,7 +1815,7 @@ fn shows_the_parts(
         if now.eq_ignore_ascii_case(&made) {
             return true;
         }
-        if names_parts(now) {
+        if names_parts(now) && !response_declares_opaque_etag(destination) {
             return false;
         }
     }
@@ -4467,6 +4468,7 @@ impl S3Provider {
             .map_err(ProviderError::IoError)?;
         let total_size = file_meta.len();
         let key = remote_path.trim_start_matches('/');
+        self.forget_filelu_folder(key);
 
         // UPLOAD-02: Use streaming multipart upload for files larger than 5MB.
         // Reads chunks from disk instead of buffering entire file in RAM.
@@ -7681,7 +7683,8 @@ impl S3Provider {
     /// end is the upload done, or an error that says it is unconfirmed
     /// ([`super::was_applied`]). The caller aborts the upload after any other
     /// error, and leaves it alone after that one. `finish_in_flight` stays
-    /// raised from the send to that end, and after an unconfirmed one.
+    /// raised from the send to that end, and after an unconfirmed one; it is
+    /// down while a refused request waits to be sent again.
     async fn complete_multipart_upload_internal(
         &self,
         key: &str,
@@ -7691,10 +7694,20 @@ impl S3Provider {
     ) -> Result<Option<String>, S3DeltaError> {
         let ended: Result<Option<String>, S3DeltaError> = async {
             let on_send = || self.set_finish_in_flight(true);
-            let (accepted, why) = match self
-                .complete_multipart_upload_answered(key, upload_id, parts, Some(&on_send))
-                .await?
-            {
+            let marks = (
+                Arc::clone(&self.finish_in_flight),
+                Arc::clone(&self.finish_dispatched),
+            );
+            let refused = move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                marks.0.store(false, SeqCst);
+                if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    flag.store(false, SeqCst);
+                }
+            };
+            let end =
+                self.complete_multipart_upload_answered(key, upload_id, parts, Some(&on_send));
+            let (accepted, why) = match super::http_retry::telling_refusals(refused, end).await? {
                 PartsDone::Confirmed(etag) => return Ok(etag),
                 PartsDone::Accepted(why) => (begun, why),
                 PartsDone::Unconfirmed(why) => (None, why),
@@ -9097,6 +9110,15 @@ impl S3Provider {
             );
     }
 
+    /// Forget that `key` was a folder (`filelu_emptied`): it is gone, or this
+    /// session wrote a file there.
+    fn forget_filelu_folder(&self, key: &str) {
+        self.filelu_emptied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key.trim_matches('/'));
+    }
+
     /// Whether an empty object `name` on FileLu is the marker of a folder.
     /// Once the last file of a folder is deleted, nothing tells a marker
     /// without the directory type from an empty file, except that this session
@@ -9118,7 +9140,10 @@ impl S3Provider {
     async fn delete_filelu_marker(&mut self, name: &str) -> Result<(), ProviderError> {
         let headers = match self.stat_with_headers(&format!("/{name}")).await {
             Ok((_, headers)) if names_zero_length(&headers) => headers,
-            Ok(_) | Err(ProviderError::NotFound(_)) => return Ok(()),
+            Ok(_) | Err(ProviderError::NotFound(_)) => {
+                self.forget_filelu_folder(name);
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         let shown = listed_key_text(name, &self.sent_secrets());
@@ -9136,10 +9161,7 @@ impl S3Provider {
             | StatusCode::NOT_FOUND
             // Written since: a file now, as when the HEAD finds bytes.
             | StatusCode::PRECONDITION_FAILED => {
-                self.filelu_emptied
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(name);
+                self.forget_filelu_folder(name);
                 self.note_filelu_delete(name);
                 Ok(())
             }
@@ -11465,6 +11487,10 @@ impl StorageProvider for S3Provider {
     fn finish_was_in_flight(&self) -> bool {
         self.finish_in_flight
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn forget_finish(&mut self) {
+        self.set_finish_in_flight(false);
     }
 
     fn abort_after_finish_is_unsafe(&self) -> bool {
@@ -24362,6 +24388,31 @@ mod tests {
         assert_eq!(filelu_names(&objects), Vec::<String>::new());
     }
 
+    /// An empty file this session uploads at the name of a folder it emptied
+    /// is a file: a removal of the folder of that name leaves it, whether the
+    /// marker of the folder was removed before or was never there.
+    #[tokio::test]
+    async fn a_filelu_folder_name_taken_by_an_empty_file_is_a_file() {
+        for removed_first in [true, false] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble::default(),
+                &[("docs/a.txt", FILELU_PLAIN, b"a")],
+            )
+            .await;
+            provider.delete("/docs/a.txt").await.unwrap();
+            if removed_first {
+                provider.rmdir("/docs").await.unwrap();
+            }
+            let empty = tempfile::NamedTempFile::new().unwrap();
+            let path = empty.path().to_str().unwrap();
+            provider.upload(path, "/docs", None).await.unwrap();
+            let _ = provider.rmdir("/docs").await;
+            let _ = provider.rmdir_recursive("/docs").await;
+            server.abort();
+            assert_eq!(filelu_names(&objects), ["docs"], "{removed_first}");
+        }
+    }
+
     /// Another client writes a file at the name of a folder's marker after it
     /// was read as empty: the delete is for the empty object, so where the
     /// server checks it the file stays. Where it refuses the check the marker
@@ -24890,6 +24941,9 @@ mod tests {
         OfTheseParts,
         /// Four bytes written now, with the ETag of the parts of another upload.
         OfOtherParts,
+        /// The same on a bucket with a key of its own, whose ETags have that
+        /// form and are made of nothing that can be compared.
+        Encrypted,
     }
 
     /// An S3 double for uploads of the four bytes `data` in one part, whose
@@ -24933,15 +24987,23 @@ mod tests {
                         }
                         "HEAD" => {
                             let modified = match shown {
-                                Shown::New | Shown::OfOtherParts => {
+                                Shown::New | Shown::OfOtherParts | Shown::Encrypted => {
                                     Utc::now().to_rfc2822().replace("+0000", "GMT")
                                 }
                                 _ => "Sun, 20 Dec 2026 09:59:00 GMT".to_string(),
                             };
                             let etag = match shown {
                                 Shown::OfTheseParts => "\"2068bfdec27f4616282c1124300f0ae6-1\"",
-                                Shown::OfOtherParts => "\"0cc175b9c0f1b6a831c399e269772661-1\"",
+                                Shown::OfOtherParts | Shown::Encrypted => {
+                                    "\"0cc175b9c0f1b6a831c399e269772661-1\""
+                                }
                                 _ => "\"x-1\"",
+                            };
+                            let reply = match shown {
+                                Shown::Encrypted => {
+                                    reply.header("x-amz-server-side-encryption", "aws:kms")
+                                }
+                                _ => reply,
                             };
                             return reply
                                 .header("content-length", 4u64)
@@ -25005,6 +25067,8 @@ mod tests {
             (Ending::Answer(200, ""), Shown::OfTheseParts, "done"),
             (Ending::Answer(200, ""), Shown::Old, "unconfirmed"),
             (Ending::Answer(200, ""), Shown::OfOtherParts, "unconfirmed"),
+            (Ending::Answer(200, ""), Shown::Encrypted, "done"),
+            (Ending::Silence, Shown::Encrypted, "unconfirmed"),
             (
                 Ending::Answer(200, "<html>ok</html>"),
                 Shown::Nothing,
@@ -25144,6 +25208,46 @@ mod tests {
                 .unwrap();
             assert!(!provider.finish_was_in_flight(), "{ending:?}: next upload");
         }
+    }
+
+    /// The end of an upload that the server refuses (429) is sent again after a
+    /// wait. A Stop during it finds nothing on its way: the upload is aborted,
+    /// and neither the session nor the queue takes it for one that may be there.
+    #[tokio::test]
+    async fn a_stop_while_a_refused_end_waits_aborts_the_upload() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (mut provider, aborts, log) =
+            logged_ending_uploads(Ending::Answer(429, ""), Shown::Nothing).await;
+        let queue = Arc::new(AtomicBool::new(false));
+        provider.set_finish_dispatch_signal(Some(Arc::clone(&queue)));
+        let mark = Arc::clone(&provider.finish_in_flight);
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"data").unwrap();
+        let path = local.path().to_str().unwrap();
+        let asked = |log: &[String]| log.iter().any(|r| r.starts_with("POST uploadId"));
+        let refused = async {
+            while !asked(&log.lock().unwrap()) || mark.load(SeqCst) || queue.load(SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = refused => {}
+            ended = provider.upload_multipart_streaming("small", path, 4, None, None) => {
+                panic!("over before the Stop: {ended:?}")
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                panic!("the refused end still counts as sent: {:?}", log.lock().unwrap())
+            }
+        }
+        // The abort is spawned when the upload is dropped.
+        let mut waited = 0;
+        while aborts.load(SeqCst) == 0 && waited < 100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert_eq!(aborts.load(SeqCst), 1, "{:?}", log.lock().unwrap());
+        assert!(!provider.finish_was_in_flight());
     }
 
     /// The same Stop in the queue, whose executor holds the upload: it is told

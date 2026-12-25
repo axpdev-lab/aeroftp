@@ -1841,13 +1841,8 @@ pub async fn execute_single_file_dag_with(
                                 FailureScope::File,
                             );
                         };
-                        // An upload clears the finish state of the one before it
-                        // when it starts.
-                        let mut started = false;
-                        let ul = async {
-                            started = true;
-                            p.upload(&local, &remote, cb).await
-                        };
+                        p.forget_finish();
+                        let ul = p.upload(&local, &remote, cb);
                         let res = match &cancel_token {
                             Some(tok) => tokio::select! {
                                 biased;
@@ -1861,7 +1856,7 @@ pub async fn execute_single_file_dag_with(
                         let stopped = cancel_token.as_ref().is_some_and(|t| t.is_cancelled());
                         let res = match res {
                             Err(e) if crate::providers::was_applied(&e) => Err(e),
-                            Err(_) if stopped && started && p.finish_was_in_flight() => {
+                            Err(_) if stopped && p.finish_was_in_flight() => {
                                 Err(stopped_while_finishing())
                             }
                             res => res,
@@ -3021,10 +3016,11 @@ mod tests {
     }
 
     /// The same Stop when the provider uploads the file whole and splits it
-    /// itself. A Stop before the upload starts stays a plain cancel.
+    /// itself. A Stop while the file is still prepared, as an overlay does, is
+    /// a plain cancel, whatever the upload before it left behind.
     #[tokio::test]
     async fn a_stop_while_a_whole_upload_ends_is_unconfirmed() {
-        for before in [false, true] {
+        for finishing in [true, false] {
             let dir = tempfile::tempdir().expect("tempdir");
             let local = dir.path().join("source.bin");
             std::fs::write(&local, b"0123456789").expect("write source");
@@ -3033,10 +3029,8 @@ mod tests {
                 Arc::new(StdMutex::new(false)),
                 Arc::new(StdMutex::new(false)),
             );
-            mock.cancel_during_upload_finish = Some(token.clone());
-            if before {
-                token.cancel();
-            }
+            mock.cancel_during_upload = Some((token.clone(), finishing));
+            mock.finish_in_flight = true;
             let built = TransferDagBuilder::shaped_file(
                 TransferDirection::Upload,
                 &TransferCapabilities::default(),
@@ -3061,8 +3055,8 @@ mod tests {
             .expect_err("stopped");
             assert_eq!(
                 crate::providers::was_applied(&stopped),
-                !before,
-                "stopped before: {before}: {stopped}"
+                finishing,
+                "stopped while finishing: {finishing}: {stopped}"
             );
         }
     }
@@ -5043,9 +5037,10 @@ mod tests {
         /// before it returns, so "the cancel lands while a part is in flight"
         /// is a fact of the call order rather than a wall-clock race.
         cancel_during_part: Option<CancellationToken>,
-        /// Cancelled from inside `upload`, which then never returns: its own
-        /// finish has been sent.
-        cancel_during_upload_finish: Option<CancellationToken>,
+        /// Cancelled from inside `upload`, which then never returns, and
+        /// whether its own finish has been sent.
+        cancel_during_upload: Option<(CancellationToken, bool)>,
+        finish_in_flight: bool,
         /// How many times this provider opened a session. A resumed handle
         /// must not increment it.
         begin_calls: Arc<AtomicU64>,
@@ -5073,7 +5068,8 @@ mod tests {
                 multipart_part_started: Arc::new(AtomicU64::new(0)),
                 multipart_failing_parts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
                 cancel_during_part: None,
-                cancel_during_upload_finish: None,
+                cancel_during_upload: None,
+                finish_in_flight: false,
                 begin_calls: Arc::new(AtomicU64::new(0)),
                 complete_error: None,
                 complete_calls: Arc::new(AtomicU64::new(0)),
@@ -5201,7 +5197,8 @@ mod tests {
             _remote: &str,
             cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
-            if let Some(token) = &self.cancel_during_upload_finish {
+            if let Some((token, finishing)) = &self.cancel_during_upload {
+                self.finish_in_flight |= *finishing;
                 token.cancel();
                 std::future::pending::<()>().await;
             }
@@ -5215,7 +5212,10 @@ mod tests {
             Ok(())
         }
         fn finish_was_in_flight(&self) -> bool {
-            self.cancel_during_upload_finish.is_some()
+            self.finish_in_flight
+        }
+        fn forget_finish(&mut self) {
+            self.finish_in_flight = false;
         }
         async fn begin_multipart_upload(
             &mut self,

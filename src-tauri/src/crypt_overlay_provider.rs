@@ -1670,6 +1670,10 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.finish_was_in_flight()
     }
 
+    fn forget_finish(&mut self) {
+        self.inner.forget_finish();
+    }
+
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         self.list_counting(path).await.map(|(out, _, _)| out)
     }

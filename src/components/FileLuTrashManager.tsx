@@ -203,6 +203,9 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       <div
         {...modalDrag.panelProps}
         className="relative w-full max-w-xl mx-4 rounded-lg shadow-2xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 animate-scale-in"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('filelu.trashTitle')}
       >
 
         {/* Header (drag handle) */}

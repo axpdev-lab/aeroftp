@@ -42345,6 +42345,8 @@ async fn cmd_put(
         match planned {
             Err(e) => (provider, Err(e)),
             Ok(plan) => {
+                // The mark read after a stop is of this upload, not of one before.
+                provider.forget_finish();
                 let (provider, res) = match plan.action {
                     UploadAction::Resume { offset, proof } => {
                         let res = run_until_interrupted(

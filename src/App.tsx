@@ -1711,6 +1711,20 @@ const App: React.FC = () => {
   // Same session and backend connection generation binding for the Dosya trash.
   const [dosyaTrashOwner, setDosyaTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const dosyaTrashOpenSeqRef = useRef(0);
+  // A trash window lists and empties the connection it was opened on. It goes
+  // when that one is no longer on screen: its Empty button would act on the
+  // trash of the account that took over. Ctrl+L, a link, a dropped connection
+  // or a lock change it without a click outside the window.
+  const trashWindowOpen = showZohoTrash || showJottaTrash || showMegaTrash || showGDriveTrash || showBoxTrash
+    || showDropboxTrash || showOneDriveTrash || showFileLuTrash || showKoofrTrash || showInternxtTrash
+    || showB2Hidden || showOpenDriveTrash || showYandexTrash || showPCloudTrash || showS3Trash
+    || showKDriveTrash || showDosyaTrash || showAzureTrash || showNextcloudTrash;
+  useEffect(() => {
+    [setShowZohoTrash, setShowJottaTrash, setShowMegaTrash, setShowGDriveTrash, setShowBoxTrash,
+      setShowDropboxTrash, setShowOneDriveTrash, setShowFileLuTrash, setShowKoofrTrash, setShowInternxtTrash,
+      setShowB2Hidden, setShowOpenDriveTrash, setShowYandexTrash, setShowPCloudTrash, setShowS3Trash,
+      setShowKDriveTrash, setShowDosyaTrash, setShowAzureTrash, setShowNextcloudTrash].forEach(show => show(false));
+  }, [activeSessionId, cloudConnectionOwner, isConnected, isAppLocked, accountLockState]);
   const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
@@ -3571,8 +3585,9 @@ const App: React.FC = () => {
     return applyPanelSelection(target, names, mode);
   };
 
-  // Keyboard Shortcuts
-  useKeyboardShortcuts({
+  // Keyboard Shortcuts. Off under a trash window, which can leave the focus on
+  // the panel behind it: Delete or F2 would act on the files it covers.
+  useKeyboardShortcuts(trashWindowOpen ? {} : {
     'F1': () => setShowShortcutsDialog(v => !v),
     'Ctrl+,': () => setShowSettingsPanel(true),
     'Ctrl+Shift+P': () => setShowCommandPalette(v => !v),
@@ -21501,7 +21516,7 @@ const App: React.FC = () => {
     // drives them. Everything else (confirm/input/host-key/2FA/overwrite/
     // vault/locked overlay) still blocks agent control.
     blocked: !!confirmDialog || !!inputDialog || hostKeyDialog.visible || !!twoFactorPrompt?.open ||
-      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools,
+      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools || trashWindowOpen,
     view: showSettingsPanel || showVaultPanel ? 'other' : showConnectionScreen ? 'servers' : 'files',
     connected: isConnected,
     activeSessionId,
@@ -24650,7 +24665,11 @@ const App: React.FC = () => {
                       }
                       return handler ? (
                         <button
-                          onClick={handler}
+                          onClick={() => {
+                            // During a switch the backend still holds the other connection.
+                            if (backendServesLiveTab()) handler();
+                            else notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          }}
                           className="flex-shrink-0 p-1.5 rounded text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
                           title={t('contextMenu.viewTrash')}
                         >

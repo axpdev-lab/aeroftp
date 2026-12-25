@@ -1429,6 +1429,11 @@ impl StorageProvider for KDriveProvider {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn forget_finish(&mut self) {
+        self.finish_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn abort_after_finish_is_unsafe(&self) -> bool {
         true
     }
@@ -3032,7 +3037,19 @@ impl KDriveProvider {
         }
         let finish_in_flight = std::sync::Arc::clone(&self.finish_in_flight);
         let batch_finish_dispatched = std::sync::Arc::clone(&self.batch_finish_dispatched);
-        let sent = super::http_retry::send_rebuilt_on_connect_failure(
+        let marks = (
+            std::sync::Arc::clone(&self.finish_in_flight),
+            std::sync::Arc::clone(&self.batch_finish_dispatched),
+        );
+        // A refused finish waits to be sent again: nothing is on its way then.
+        let refused = move || {
+            marks.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let config = HttpRetryConfig::default();
+        let send = super::http_retry::send_rebuilt_on_connect_failure(
             || {
                 // Runs AFTER `tpslimit::maybe_acquire().await`, right before
                 // the HTTP finish request is dispatched on the wire.
@@ -3052,10 +3069,10 @@ impl KDriveProvider {
                         .body(Vec::new()),
                 )
             },
-            &HttpRetryConfig::default(),
+            &config,
             |e| e,
-        )
-        .await;
+        );
+        let sent = super::http_retry::telling_refusals(refused, send).await;
         let resp = match sent {
             Ok(resp) => resp,
             Err(e) => {
@@ -7502,6 +7519,38 @@ mod tests {
         result.expect("a 429, then the finish");
         assert_eq!(finishes(&log), 2);
         assert!(!cancelled(&log));
+    }
+
+    /// While a refused finish waits to be sent again nothing is on its way: a
+    /// stop there cancels the session, and is not told as unconfirmed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_while_a_refused_finish_waits_cancels_the_session() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            finish_429_once: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let path = file.path().to_str().unwrap().to_string();
+        let mut upload_provider = provider.clone();
+        let upload =
+            tokio::spawn(async move { upload_provider.upload(&path, "/big.bin", None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while finishes(&log) == 0 || provider.finish_in_flight.load(SeqCst) {
+                assert!(finishes(&log) < 2, "sent again before the stop");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a refused finish no longer counts as sent");
+        upload.abort();
+        let _ = upload.await;
+        // `disconnect` waits for the cancel the dropped upload sends.
+        provider.clone().disconnect().await.expect("disconnect");
+        assert_eq!(finishes(&log), 1);
+        assert!(cancelled(&log), "{:?}", requests(&log));
+        assert!(!provider.finish_was_in_flight());
     }
 
     /// The finish cancels a session it refuses, and the transfer graph then
