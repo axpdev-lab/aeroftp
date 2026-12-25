@@ -39,6 +39,23 @@ pub(crate) fn tool_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
+/// The arguments a tool can run with. Arguments that were cut are an error: a
+/// call that ran without them would act on its defaults.
+pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
+    // Some servers encode the object twice, and write `null` when there is none.
+    let parsed = match tool_arguments(raw) {
+        Some(Value::String(inner)) => tool_arguments(&inner),
+        parsed => parsed,
+    };
+    match parsed {
+        Some(Value::Null) => Ok(json!({})),
+        Some(arguments) if arguments.is_object() => Ok(arguments),
+        _ => Err(format!(
+            "The call to {tool} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps."
+        )),
+    }
+}
+
 fn tool_name(block: &Value) -> String {
     block["name"].as_str().unwrap_or("a tool").to_owned()
 }
@@ -873,22 +890,11 @@ impl StreamState {
                     }
                 }
                 "message_stop" => {
-                    let cut_tool = self.cut_tool.clone().or_else(|| {
-                        let open = self.open_blocks.iter();
-                        open.filter_map(|index| self.blocks.get(index))
-                            .find(|block| block["type"] == "tool_use")
-                            .map(tool_name)
-                    });
-                    match cut_tool {
-                        Some(tool) if self.reason.as_deref() == Some("max_tokens") => {
-                            return Err(format!(
-                                "The reply reached its token limit while it was writing the call to {tool}, so the call was not run. Raise Max Response Length in the AI settings, or ask for smaller steps."
-                            ));
-                        }
-                        Some(_) if self.open_blocks.is_empty() => {
-                            return Err("Invalid streamed tool JSON".into());
-                        }
-                        _ => {}
+                    if let Some(error) = self.cut_by_the_limit() {
+                        return Err(error);
+                    }
+                    if self.cut_tool.is_some() && self.open_blocks.is_empty() {
+                        return Err("Invalid streamed tool JSON".into());
                     }
                     if !self.open_blocks.is_empty() || self.reason.is_none() {
                         return Err("Incomplete Anthropic message".into());
@@ -917,6 +923,22 @@ impl StreamState {
             }
         }
         Ok((text, thinking))
+    }
+
+    /// What to say when the token limit fell in the middle of a tool call.
+    fn cut_by_the_limit(&self) -> Option<String> {
+        if self.reason.as_deref() != Some("max_tokens") {
+            return None;
+        }
+        let tool = self.cut_tool.clone().or_else(|| {
+            let open = self.open_blocks.iter();
+            open.filter_map(|index| self.blocks.get(index))
+                .find(|block| block["type"] == "tool_use")
+                .map(tool_name)
+        })?;
+        Some(format!(
+            "The reply reached its token limit while it was writing the call to {tool}, so the call was not run. Raise Max Response Length in the AI settings, or ask for smaller steps."
+        ))
     }
 
     /// The connection closed without a terminal marker. Some Chat servers end
@@ -1038,6 +1060,10 @@ pub(crate) async fn stream(
             break;
         }
         if ended {
+            // The limit is the reason even when the last event never came.
+            if let Some(error) = state.cut_by_the_limit() {
+                return Err(error.into());
+            }
             state.end_of_stream(anthropic);
             break;
         }

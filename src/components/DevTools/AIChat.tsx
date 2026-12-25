@@ -2886,7 +2886,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
                         const failure = streamFailure(chunk);
                         if (failure !== null) {
-                            streamProduced = true;
                             failStream(failure);
                             return;
                         }

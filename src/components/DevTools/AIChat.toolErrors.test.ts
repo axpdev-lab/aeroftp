@@ -300,12 +300,43 @@ describe('a streamed answer that breaks off', () => {
         ['with the text that had arrived', [{ content: 'half ' }, { content: 'a reply' }, last], `half a reply\n\n${SAID}`],
         ['when only the thinking had arrived', [{ content: '', thinking: 'hm' }, last], SAID],
         ['when the command fails before its last chunk is read', [{ content: 'half' }], `half\n\n${SAID}`],
+        ['and does not run the call it was writing', [{ content: 'half' }, { ...last, tool_calls: [{ id: 'c', name: 'remote_list', arguments: '{"path": "/a' }] }], `half\n\n${SAID}`],
     ])('says so once, %s', async (_, chunks, shown) => {
         backend.stream = chunks;
         await send('talk');
         expect(chat.said.slice(-1)[0].content).toBe(shown);
         expect(sent('ai_chat_stream')).toHaveLength(1);
         expect(sent('execute_ai_tool').filter(call => call.args?.toolName !== 'rag_index')).toHaveLength(0);
+    });
+});
+
+describe('the second model of a route', () => {
+    const DOWN = 'HTTP 503 Service Unavailable';
+    const last = { content: `Error: ${DOWN}`, done: true };
+    beforeEach(async () => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        settings.models.push({ ...settings.models[0], id: 'second', name: 'second-model', displayName: 'Second', isDefault: false, supportsStreaming: false });
+        settings.autoRouting = { enabled: true, rules: [{ taskType: 'general', preferredModelId: 'm', fallbackModelId: 'second' }] };
+        backend.settings = JSON.stringify(settings);
+        backend.streamError = DOWN;
+        // The route answers only when no model is picked: the page picks one, and Auto drops it.
+        const click = (label: string) => act(async () => [...host.querySelectorAll('button')].find(button => button.textContent!.includes(label))!.click());
+        await click('Fixture');
+        await settle();
+        await click('ai.autoSmartRouting');
+    });
+    afterEach(() => { backend.streamError = undefined; });
+
+    it.each([
+        ['answers when only the error had arrived', [last], 1],
+        ['answers when the thinking had arrived too', [{ content: '', thinking: 'hm' }, last], 1],
+        ['stays out of an answer already begun', [{ content: 'half' }, last], 0],
+    ])('%s', async (_, chunks, answers) => {
+        backend.stream = chunks;
+        await send('talk');
+        expect(sent('ai_chat_stream')).toHaveLength(1);
+        expect(sent('ai_chat')).toHaveLength(answers);
     });
 });
 

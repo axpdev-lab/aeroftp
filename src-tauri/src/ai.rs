@@ -1210,16 +1210,24 @@ mod openai_compat {
             .ok_or_else(|| AIError::InvalidResponse("No choices in response".to_string()))?;
 
         // Parse native tool calls if present
-        let tool_calls = choice.message.tool_calls.map(|tcs| {
-            tcs.into_iter()
-                .map(|tc| AIToolCall {
-                    id: tc.id,
-                    name: tc.function.name,
-                    arguments: serde_json::from_str(&tc.function.arguments)
-                        .unwrap_or(serde_json::json!({})),
-                })
-                .collect()
-        });
+        let tool_calls = choice
+            .message
+            .tool_calls
+            .map(|calls| {
+                calls
+                    .into_iter()
+                    .map(|call| {
+                        let (name, raw) = (call.function.name, call.function.arguments);
+                        crate::ai_native::whole_arguments(&name, &raw).map(|arguments| AIToolCall {
+                            id: call.id,
+                            name,
+                            arguments,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(AIError::InvalidResponse)?;
 
         Ok(AIResponse {
             native_turn: None,

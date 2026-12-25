@@ -121,9 +121,13 @@ mod reply_end_tests {
         fn emit_app_control(&self, _: &str, _: &serde_json::Value) {}
     }
 
-    /// The outcome and the chunks of a reply whose body is `body`, after which
-    /// the server closes the connection.
-    async fn reply(provider: &str, body: &str) -> (Result<(), String>, Vec<StreamChunk>) {
+    /// A request to `model`, and the server that answers it with `body` and
+    /// closes the connection.
+    async fn asked(
+        provider: &str,
+        model: &str,
+        body: &str,
+    ) -> (AIRequest, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let answer = format!(
@@ -150,14 +154,30 @@ mod reply_end_tests {
                 }
             }
             socket.write_all(answer.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
+            // The reader may have left already, when it refuses the reply.
+            let _ = socket.shutdown().await;
         });
         let request: AIRequest = serde_json::from_value(serde_json::json!({
-            "provider_type": provider, "model": "fixture", "api_key": "fixture-key",
+            "provider_type": provider, "model": model, "api_key": "fixture-key",
             "base_url": format!("http://{address}"),
             "messages": [{"role": "user", "content": "hello"}],
         }))
         .unwrap();
+        (request, server)
+    }
+
+    /// The outcome and the chunks of a reply whose body is `body`, after which
+    /// the server closes the connection.
+    async fn reply(provider: &str, body: &str) -> (Result<(), String>, Vec<StreamChunk>) {
+        reply_of(provider, "fixture", body).await
+    }
+
+    async fn reply_of(
+        provider: &str,
+        model: &str,
+        body: &str,
+    ) -> (Result<(), String>, Vec<StreamChunk>) {
+        let (request, server) = asked(provider, model, body).await;
         let sink = Chunks::default();
         let id = format!("reply-end-test-{}", uuid::Uuid::new_v4());
         let result = ai_chat_stream_with_sink(&sink, request, &id).await;
@@ -168,7 +188,7 @@ mod reply_end_tests {
     const CUT: &str = "The connection closed before the reply was complete";
 
     /// The text of a reply in each format, then what its provider ends it with.
-    const FORMATS: [(&str, &str, &str); 6] = [
+    const FORMATS: [(&str, &str, &str); 8] = [
         (
             "custom",
             "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n",
@@ -189,6 +209,17 @@ mod reply_end_tests {
             "anthropic",
             "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
             "data: {\"type\":\"message_stop\"}\n",
+        ),
+        // The reason alone, and the same without a last newline.
+        (
+            "anthropic",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n",
+        ),
+        (
+            "anthropic",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}",
         ),
         (
             "google",
@@ -227,16 +258,154 @@ mod reply_end_tests {
         }
     }
 
-    /// Its arguments did not parse, and the call ran with none.
+    /// A call in the format of `provider`, its arguments as the server wrote
+    /// them, and the end of a reply that asks for a tool.
+    fn call(provider: &str, arguments: &str, end: &str) -> String {
+        let events = if provider == "anthropic" {
+            vec![
+                serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "c", "name": "local_list", "input": {}}}),
+                serde_json::json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+            ]
+        } else {
+            vec![
+                serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "local_list", "arguments": arguments}}]}}]}),
+            ]
+        };
+        let events: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n"))
+            .collect();
+        format!("{events}{end}")
+    }
+
+    /// Its arguments did not parse, and the call ran with none: a list or a
+    /// delete of whatever the tool takes by itself.
     #[tokio::test]
     async fn a_tool_call_that_breaks_off_is_not_run() {
-        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"local_list\",\"arguments\":\"{\\\"path\\\": \\\"/a\"}}]}}]}\n";
-        let (result, chunks) = reply("custom", call).await;
+        let broken = "{\"path\": \"/a";
+        let (result, chunks) = reply("custom", &call("custom", broken, "")).await;
         assert_eq!(result, Err(CUT.to_string()));
         assert!(chunks.iter().all(|chunk| chunk.tool_calls.is_none()));
-        let (result, chunks) = reply("custom", &format!("{call}data: [DONE]\n")).await;
-        assert_eq!(result, Ok(()));
-        assert!(chunks.iter().any(|chunk| chunk.tool_calls.is_some()));
+
+        // The two ways each reader ends a reply: its last event, and the close.
+        for (provider, end) in [
+            ("custom", "data: [DONE]\n"),
+            (
+                "custom",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n",
+            ),
+            ("anthropic", "data: {\"type\":\"message_stop\"}\n"),
+            (
+                "anthropic",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n",
+            ),
+        ] {
+            let (result, chunks) = reply(provider, &call(provider, broken, end)).await;
+            let error = result.expect_err(end);
+            assert!(
+                error.contains("local_list") && error.contains("not run"),
+                "{end}: {error}"
+            );
+            assert!(
+                chunks.iter().all(|chunk| chunk.tool_calls.is_none()),
+                "{end}"
+            );
+            assert_eq!(chunks.iter().filter(|chunk| chunk.done).count(), 1, "{end}");
+
+            // Whole ones run, and a tool that takes nothing can say so in its way.
+            for (arguments, want) in [
+                ("{\"path\": \"/a\"}", serde_json::json!({"path": "/a"})),
+                (
+                    "\"{\\\"path\\\": \\\"/a\\\"}\"",
+                    serde_json::json!({"path": "/a"}),
+                ),
+                ("", serde_json::json!({})),
+                ("null", serde_json::json!({})),
+            ] {
+                let (result, chunks) = reply(provider, &call(provider, arguments, end)).await;
+                assert_eq!(result, Ok(()), "{end}: {arguments}");
+                let ran = chunks.iter().find_map(|chunk| chunk.tool_calls.as_ref());
+                assert_eq!(ran.expect(end)[0].arguments, want, "{end}: {arguments}");
+            }
+        }
+    }
+
+    /// The same for a reply that comes in one piece.
+    #[tokio::test]
+    async fn a_whole_reply_with_a_broken_call_does_not_run_it() {
+        for (arguments, runs) in [("{\"path\": \"/a", false), ("{\"path\": \"/a\"}", true)] {
+            let body = serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "local_list", "arguments": arguments}}
+            ]}, "finish_reason": "tool_calls"}]});
+            let (request, server) = asked("custom", "fixture", &body.to_string()).await;
+            let result = crate::ai::call_ai(request).await;
+            server.await.unwrap();
+            match result {
+                Ok(reply) => {
+                    assert!(runs, "{arguments}");
+                    let calls = reply.tool_calls.expect("the call");
+                    assert_eq!(calls[0].arguments, serde_json::json!({"path": "/a"}));
+                }
+                Err(error) => {
+                    assert!(!runs, "{error}");
+                    assert!(error.to_string().contains("local_list"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_the_user_stopped_runs_no_tool() {
+        let calls = [PartialToolCall {
+            name: "local_list".into(),
+            arguments: "{\"path\": \"/a".into(),
+            ..Default::default()
+        }];
+        let stopped = finished_calls(&calls, &AtomicBool::new(true));
+        assert!(stopped.expect("not an error").is_none());
+        assert!(finished_calls(&calls, &AtomicBool::new(false)).is_err());
+    }
+
+    /// The error was sent as the text of a reply that had ended well, with the
+    /// calls it had begun.
+    #[tokio::test]
+    async fn a_reply_too_long_to_read_is_an_error() {
+        for (provider, text, _) in FORMATS {
+            let body = format!("{text}{}", "x".repeat(MAX_BUFFER_SIZE + 1));
+            let (result, chunks) = reply(provider, &body).await;
+            let error = result.expect_err(provider);
+            assert!(error.contains("exceeded 50MB limit"), "{provider}: {error}");
+            let last = chunks.last().unwrap();
+            assert_eq!(last.content, format!("Error: {error}"), "{provider}");
+            assert_eq!(
+                chunks.iter().filter(|chunk| chunk.done).count(),
+                1,
+                "{provider}"
+            );
+        }
+    }
+
+    /// The limit fell in a call and the connection closed before `message_stop`:
+    /// the error said only that the reply was not complete.
+    #[tokio::test]
+    async fn a_call_cut_by_the_limit_says_so_without_the_last_event() {
+        let end = |reason: &str| {
+            format!(
+                "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}}}}\n"
+            )
+        };
+        let cut = call("anthropic", "{\"path\": \"/a", &end("max_tokens"));
+        let (result, chunks) = reply_of("anthropic", "claude-opus-5-5", &cut).await;
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("token limit") && error.contains("local_list"),
+            "{error}"
+        );
+        assert!(chunks.iter().all(|chunk| chunk.tool_calls.is_none()));
+        // Another reason is not blamed on the limit.
+        let other = call("anthropic", "{\"path\": \"/a", &end("tool_use"));
+        let (result, _) = reply_of("anthropic", "claude-opus-5-5", &other).await;
+        assert!(!result.unwrap_err().contains("token limit"));
     }
 
     #[test]
@@ -252,8 +421,9 @@ mod reply_end_tests {
     }
 }
 
-/// Maximum SSE buffer size (50 MB) to prevent unbounded memory growth
-const MAX_BUFFER_SIZE: usize = 50 * 1024 * 1024;
+/// Maximum SSE buffer size (50 MB) to prevent unbounded memory growth. The tests
+/// reach it with one megabyte.
+const MAX_BUFFER_SIZE: usize = if cfg!(test) { 1 } else { 50 } * 1024 * 1024;
 
 /// Polls the cancel flag every 200ms. Resolves when cancellation is requested.
 /// Used inside `tokio::select!` so that a stuck `stream.next().await` does not
@@ -544,6 +714,28 @@ fn reply_end(
     Err("The connection closed before the reply was complete".into())
 }
 
+/// The calls of a finished reply. One whose arguments are not whole stops them
+/// all, and a reply the user stopped runs none.
+fn finished_calls(
+    calls: &[PartialToolCall],
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<AIToolCall>>, String> {
+    if calls.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    calls
+        .iter()
+        .map(|call| {
+            Ok(AIToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: crate::ai_native::whole_arguments(&call.name, &call.arguments)?,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 // OpenAI-compatible SSE streaming (OpenAI, xAI, OpenRouter, Custom)
 async fn stream_openai(
     client: &Client,
@@ -773,23 +965,7 @@ async fn stream_openai(
             }
         }
         if buffer.len() > MAX_BUFFER_SIZE {
-            sink.emit_stream_chunk(
-                stream_id,
-                &StreamChunk {
-                    native_turn: None,
-                    content: "\n\n[Error: Stream buffer exceeded 50MB limit]".to_string(),
-                    done: true,
-                    tool_calls: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    thinking: None,
-                    thinking_done: None,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                },
-            );
-            ended = true;
-            break;
+            return Err("Stream buffer exceeded 50MB limit".into());
         }
 
         while let Some(line_end) = buffer.find('\n') {
@@ -816,21 +992,7 @@ async fn stream_openai(
                             },
                         );
                     }
-                    let tool_calls = if accumulated_tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            accumulated_tool_calls
-                                .iter()
-                                .map(|tc| AIToolCall {
-                                    id: tc.id.clone(),
-                                    name: tc.name.clone(),
-                                    arguments: serde_json::from_str(&tc.arguments)
-                                        .unwrap_or(serde_json::json!({})),
-                                })
-                                .collect(),
-                        )
-                    };
+                    let tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
                     sink.emit_stream_chunk(
                         stream_id,
                         &StreamChunk {
@@ -993,21 +1155,7 @@ async fn stream_openai(
                 native_turn: None,
                 content: String::new(),
                 done: true,
-                tool_calls: if accumulated_tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(
-                        accumulated_tool_calls
-                            .iter()
-                            .map(|tc| AIToolCall {
-                                id: tc.id.clone(),
-                                name: tc.name.clone(),
-                                arguments: serde_json::from_str(&tc.arguments)
-                                    .unwrap_or(serde_json::json!({})),
-                            })
-                            .collect(),
-                    )
-                },
+                tool_calls: finished_calls(&accumulated_tool_calls, cancel)?,
                 input_tokens: stream_input_tokens,
                 output_tokens: stream_output_tokens,
                 thinking: None,
@@ -1171,23 +1319,7 @@ async fn stream_anthropic(
             }
         }
         if buffer.len() > MAX_BUFFER_SIZE {
-            sink.emit_stream_chunk(
-                stream_id,
-                &StreamChunk {
-                    native_turn: None,
-                    content: "\n\n[Error: Stream buffer exceeded 50MB limit]".to_string(),
-                    done: true,
-                    tool_calls: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    thinking: None,
-                    thinking_done: None,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                },
-            );
-            ended = true;
-            break;
+            return Err("Stream buffer exceeded 50MB limit".into());
         }
 
         while let Some(line_end) = buffer.find('\n') {
@@ -1340,21 +1472,7 @@ async fn stream_anthropic(
                             }
                         }
                         "message_stop" => {
-                            let tc = if tool_calls.is_empty() {
-                                None
-                            } else {
-                                Some(
-                                    tool_calls
-                                        .iter()
-                                        .map(|t| AIToolCall {
-                                            id: t.id.clone(),
-                                            name: t.name.clone(),
-                                            arguments: serde_json::from_str(&t.arguments)
-                                                .unwrap_or(serde_json::json!({})),
-                                        })
-                                        .collect(),
-                                )
-                            };
+                            let tc = finished_calls(&tool_calls, cancel)?;
                             sink.emit_stream_chunk(
                                 stream_id,
                                 &StreamChunk {
@@ -1386,9 +1504,9 @@ async fn stream_anthropic(
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
                 let event_type = event["type"].as_str().unwrap_or("");
-                if event_type == "message_stop" {
-                    ended = true;
-                }
+                ended |= event_type == "message_stop"
+                    || (event_type == "message_delta"
+                        && says_finished(&event["delta"]["stop_reason"]));
                 // Emit final text delta if present
                 if event_type == "content_block_delta" {
                     if let Some(text) = event["delta"]["text"].as_str() {
@@ -1435,21 +1553,7 @@ async fn stream_anthropic(
                 },
             );
         }
-        let tc = if tool_calls.is_empty() {
-            None
-        } else {
-            Some(
-                tool_calls
-                    .iter()
-                    .map(|t| AIToolCall {
-                        id: t.id.clone(),
-                        name: t.name.clone(),
-                        arguments: serde_json::from_str(&t.arguments)
-                            .unwrap_or(serde_json::json!({})),
-                    })
-                    .collect(),
-            )
-        };
+        let tc = finished_calls(&tool_calls, cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
@@ -1598,23 +1702,7 @@ async fn stream_gemini(
             }
         }
         if buffer.len() > MAX_BUFFER_SIZE {
-            sink.emit_stream_chunk(
-                stream_id,
-                &StreamChunk {
-                    native_turn: None,
-                    content: "\n\n[Error: Stream buffer exceeded 50MB limit]".to_string(),
-                    done: true,
-                    tool_calls: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    thinking: None,
-                    thinking_done: None,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                },
-            );
-            ended = true;
-            break;
+            return Err("Stream buffer exceeded 50MB limit".into());
         }
 
         while let Some(line_end) = buffer.find('\n') {
@@ -1969,23 +2057,7 @@ async fn stream_ollama(
             }
         }
         if buffer.len() > MAX_BUFFER_SIZE {
-            sink.emit_stream_chunk(
-                stream_id,
-                &StreamChunk {
-                    native_turn: None,
-                    content: "\n\n[Error: Stream buffer exceeded 50MB limit]".to_string(),
-                    done: true,
-                    tool_calls: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    thinking: None,
-                    thinking_done: None,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                },
-            );
-            done_emitted = true;
-            break;
+            return Err("Stream buffer exceeded 50MB limit".into());
         }
 
         while let Some(line_end) = buffer.find('\n') {
