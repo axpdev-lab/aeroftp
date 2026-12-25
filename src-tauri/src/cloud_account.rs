@@ -384,13 +384,27 @@ pub fn bind_to_active(
     Ok(())
 }
 
-/// [`bind_to_active`] for a pair whose profile was just chosen, by name.
+/// Whether the edit of `pair`, read as `read`, chose its server. The page
+/// sends the id with the name, which other servers may have too. An id left
+/// under another name is of the server before, and goes.
+pub(crate) fn server_chosen(read: &CloudPathPair, pair: &mut CloudPathPair) -> bool {
+    if pair.server_profile_id.is_some() && pair.server_profile_id != read.server_profile_id {
+        return true;
+    }
+    let renamed = pair.server_profile != read.server_profile;
+    if renamed {
+        pair.server_profile_id = None;
+    }
+    renamed
+}
+
+/// [`bind_to_active`] for a pair whose profile was just chosen: by the id it
+/// carries, else by name.
 pub fn bind_pair_to_active(
     store: Option<&CredentialStore>,
     pair: &mut CloudPathPair,
 ) -> Result<(), String> {
     let mut config = pair.to_cloud_config();
-    config.server_profile_id = None;
     bind_to_active(store, &mut config)?;
     pair.account = config.account;
     pair.server_profile_id = config.server_profile_id;
@@ -634,8 +648,9 @@ pub(crate) async fn claim_pairs_turned_on(
     };
     let stored = off_async_worker(cloud_pairs::load_cloud_pairs_config_strict)?;
     for pair in draft.pairs.iter_mut().filter(|pair| pair.enabled) {
+        // One given another server by the same edit is bound to that one.
         let was = stored.pairs.iter().find(|was| {
-            was.id == pair.id && !was.enabled && was.server_profile == pair.server_profile
+            was.id == pair.id && !was.enabled && !server_chosen(was, &mut pair.clone())
         });
         if let Some(was) = was {
             if let Some(bound) = claim_pair_turned_on(&store, was).await? {
@@ -1289,6 +1304,59 @@ pub(crate) mod tests {
             assert_eq!(moved.server_profile_id.as_deref(), Some("srv_mine"));
             assert_eq!(moved.protocol_type, "sftp");
             assert_ne!(moved.setup_id, added.setup_id);
+        });
+    }
+
+    /// Two servers of one account, and one of another, have the same name: a
+    /// pair is of the one that was chosen, when it is added, when it gets
+    /// another, and when the same edit turns it on. A draft that chose none
+    /// keeps the server recorded since it was read.
+    #[test]
+    fn a_pair_is_of_the_server_chosen_among_servers_of_one_name() {
+        with_isolated_index(async {
+            let mut bench = Bench::new().await;
+            let ports = (bench.first_server.port, bench.second_server.port);
+            let two = [("srv_a", "nas", ports.0), ("srv_c", "nas", ports.1)];
+            bench.saves(bench.first, &two);
+            let mut pair = CloudPathPair::from_legacy(&bench.old_config(Some("srv_c")));
+            pair.id = "p1".to_string();
+            crate::add_cloud_pair_blocking(pair).unwrap();
+            assert_eq!(stored_pair().server_profile_id.as_deref(), Some("srv_c"));
+
+            for (user, id) in [(bench.first, "srv_a"), (bench.second, "srv_b")] {
+                bench.activate(user);
+                let before = stored_pair();
+                let read_as = cloud_pairs::load_cloud_pairs_config();
+                let mut draft = read_as.clone();
+                draft.pairs[0].server_profile_id = Some(id.to_string());
+                crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+                let moved = stored_pair();
+                assert_eq!(moved.server_profile_id.as_deref(), Some(id));
+                assert_eq!(moved.account, bench.key(user), "{id}");
+                assert_ne!(moved.setup_id, before.setup_id, "{id}: a new setup");
+            }
+
+            bench.activate(bench.first);
+            let mut off = old_pair(&bench, "p1");
+            off.enabled = false;
+            save_pairs(vec![off]);
+            let read_as = cloud_pairs::load_cloud_pairs_config();
+            let mut draft = read_as.clone();
+            draft.pairs[0].enabled = true;
+            draft.pairs[0].server_profile_id = Some("srv_c".to_string());
+            let draft = claim_pairs_turned_on(draft).await.unwrap();
+            crate::save_cloud_pairs_config_cmd_blocking(draft, read_as.clone()).unwrap();
+            let on = stored_pair();
+            assert!(on.enabled);
+            assert_eq!(on.server_profile_id.as_deref(), Some("srv_c"));
+
+            let mut stale = read_as.clone();
+            stale.pairs[0].name = "renamed".to_string();
+            crate::save_cloud_pairs_config_cmd_blocking(stale, read_as).unwrap();
+            let kept = stored_pair();
+            assert_eq!(kept.name, "renamed");
+            assert_eq!(kept.server_profile_id, on.server_profile_id);
+            assert_eq!(kept.account, on.account);
         });
     }
 

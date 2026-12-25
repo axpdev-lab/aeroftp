@@ -95,7 +95,7 @@ export function rebaseDraft(draft: CloudPathPair[], sent: CloudPathPair[], store
             const typed = (mine as unknown as Record<string, unknown>)[key];
             if (!same(typed, (asSent as unknown as Record<string, unknown>)[key])) merged[key] = typed;
         }
-        const target = (p: CloudPathPair) => [p.server_profile, p.local_path, p.protocol_type, p.connection_params];
+        const target = (p: CloudPathPair) => [p.server_profile, p.server_profile_id ?? null, p.local_path, p.protocol_type, p.connection_params];
         if (!same(target(mine), target(asSent))) merged.remote_path = mine.remote_path;
         return merged as unknown as CloudPathPair;
     });
@@ -296,16 +296,26 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
         updatePairField(pairId, 'sync_direction', dir);
     };
 
-    const handleProfileChange = (pairId: string, profile: string) => {
-        updatePairField(pairId, 'server_profile', profile);
+    // The saved server is chosen by its id: two may have the same name.
+    const handleProfileChange = (pairId: string, serverId: string) => {
+        const server = savedServers.find((s: any) => s.id === serverId);
+        updatePairField(pairId, 'server_profile', server ? server.name || server.host : '');
+        updatePairField(pairId, 'server_profile_id', server?.id ?? null);
         // FIX-1: also capture the real protocol from the saved server so the
         // pair is persisted with correct protocol_type (not default 'ftp').
         // Worker will still defensively resolve, but this makes stored data correct.
-        const server = savedServers.find((s: any) => (s.name || s.host) === profile);
         if (server && server.protocol) {
             updatePairField(pairId, 'protocol_type', server.protocol);
         }
     };
+
+    // The saved server a pair shows as chosen. A pair with an id shows that
+    // one; one saved before ids were stored shows the server of its name, once
+    // its account is known. Any other shows its own name apart from the list,
+    // so that a server of the same name can still be chosen.
+    const chosenServer = (pair: CloudPathPair) => savedServers.find((s: any) => pair.server_profile_id
+        ? s.id === pair.server_profile_id
+        : Boolean(pair.account) && (s.name || s.host) === pair.server_profile);
 
     const handleVersioningChange = (pairId: string, val: VersioningSelectValue) => {
         const strat = fromVersioningSelectValue(val);
@@ -450,6 +460,7 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
                         pairs.map((pair, idx) => {
                             const vSel = toVersioningSelectValue(pair.versioning_strategy);
                             const excludeText = (pair.exclude_patterns || []).join('\n');
+                            const server = chosenServer(pair);
                             return (
                                 <div
                                     key={pair.id}
@@ -513,13 +524,16 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
                                         <div>
                                             <label className="block text-[10px] text-gray-500 mb-0.5">{t('cloud.serverProfile') || 'Server Profile'}</label>
                                             <select
-                                                value={pair.server_profile}
+                                                value={server?.id ?? pair.server_profile}
                                                 onChange={e => handleProfileChange(pair.id, e.target.value)}
                                                 className="w-full text-xs bg-gray-100 dark:bg-gray-700 rounded px-2 py-1"
                                             >
                                                 <option value="">{t('cloud.selectServer') || 'Select saved server...'}</option>
+                                                {!server && pair.server_profile && (
+                                                    <option value={pair.server_profile}>{pair.server_profile}</option>
+                                                )}
                                                 {savedServers.map(s => (
-                                                    <option key={s.id || s.name} value={s.name || s.host}>{s.name || s.host}</option>
+                                                    <option key={s.id} value={s.id}>{s.name || s.host}</option>
                                                 ))}
                                             </select>
                                         </div>

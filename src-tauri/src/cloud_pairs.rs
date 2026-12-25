@@ -551,7 +551,11 @@ pub fn pairs_save(
         ) else {
             continue;
         };
-        let moved = target(read) != target(pair);
+        let moved = target(read) != target(pair)
+            || crate::cloud_account::differ(
+                read.server_profile_id.as_deref(),
+                pair.server_profile_id.as_deref(),
+            );
         if moved {
             pair.last_sync = None;
         }
@@ -560,12 +564,14 @@ pub fn pairs_save(
         // pair whose account was not known, brings its own: for the server and
         // the folder it was read with.
         if read.server_profile == pair.server_profile {
-            if pair.account == read.account {
+            let chosen = pair.server_profile_id.is_some()
+                && pair.server_profile_id != read.server_profile_id;
+            if pair.account == read.account && !chosen {
                 pair.server_profile_id = now.server_profile_id.clone();
                 pair.account = now.account.clone();
             } else if now.account != read.account
                 || now.server_profile_id != read.server_profile_id
-                || now.remote_path != read.remote_path
+                || (!moved && now.remote_path != read.remote_path)
             {
                 return Err(LIST_CHANGED.to_string());
             }

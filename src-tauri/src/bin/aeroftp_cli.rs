@@ -17156,6 +17156,27 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     }
 }
 
+/// The saved profile `--profile` names in `profiles`: by its id, else by its
+/// name when no other profile has it. `None`: it names no saved profile.
+fn aerocloud_profile_named<'a>(
+    profiles: &'a [serde_json::Value],
+    wanted: &str,
+) -> Result<Option<&'a serde_json::Value>, String> {
+    let is = |p: &serde_json::Value, key: &str| p.get(key).and_then(|v| v.as_str()) == Some(wanted);
+    if let Some(by_id) = profiles.iter().find(|p| is(p, "id")) {
+        return Ok(Some(by_id));
+    }
+    let named: Vec<&serde_json::Value> = profiles.iter().filter(|p| is(p, "name")).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        shared => Err(format!(
+            "{} saved profiles are named '{wanted}': pass the profile id to --profile",
+            shared.len()
+        )),
+    }
+}
+
 /// Dispatcher for `aeroftp aerocloud ...`. `show`/`status`/`set`/`enable`/
 /// `disable` are pure config-file operations (no vault needed); `sync` connects
 /// and requires the vault open.
@@ -17272,31 +17293,15 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                     if let Ok(profiles) =
                         ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(store)
                     {
-                        let field = |p: &serde_json::Value, key: &str| {
-                            p.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                        };
-                        let by_id = profiles
-                            .iter()
-                            .find(|p| field(p, "id").as_deref() == Some(profile.as_str()));
-                        let by_name: Vec<&serde_json::Value> = profiles
-                            .iter()
-                            .filter(|p| field(p, "name").as_deref() == Some(profile.as_str()))
-                            .collect();
-                        let chosen = match (by_id, by_name.as_slice()) {
-                            (Some(p), _) => Some(p),
-                            (None, [p]) => Some(*p),
-                            (None, []) => None,
-                            (None, shared) => {
-                                print_error(
-                                    format,
-                                    &format!(
-                                        "{} saved profiles are named '{profile}': pass the profile id to --profile",
-                                        shared.len()
-                                    ),
-                                    5,
-                                );
+                        let chosen = match aerocloud_profile_named(&profiles, profile) {
+                            Ok(chosen) => chosen,
+                            Err(e) => {
+                                print_error(format, &e, 5);
                                 return 5;
                             }
+                        };
+                        let field = |p: &serde_json::Value, key: &str| {
+                            p.get(key).and_then(|v| v.as_str()).map(str::to_string)
                         };
                         if let Some(p) = chosen {
                             config.server_profile = field(p, "name").unwrap_or_default();
@@ -17521,6 +17526,24 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             // connect, the worker, `pair sync` and the placement check alike.
             // So the lookup never asks for a secret.
             let store = open_vault_without_asking(cli).ok();
+            let profiles = store.as_ref().and_then(|store| {
+                ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(store).ok()
+            });
+            match aerocloud_profile_named(profiles.as_deref().unwrap_or_default(), profile) {
+                Ok(Some(chosen)) => {
+                    let field = |key: &str| {
+                        let value = chosen.get(key).and_then(|v| v.as_str());
+                        value.map(str::to_string)
+                    };
+                    new_pair.server_profile = field("name").unwrap_or_default();
+                    new_pair.server_profile_id = field("id");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    print_error(format, &e, 5);
+                    return 5;
+                }
+            }
             // The account is known without the vault, the profile's id is not.
             if let Err(e) = ftp_client_gui_lib::cloud_account::bind_pair_to_active(
                 store.as_ref(),
@@ -90776,6 +90799,21 @@ mod tests {
                 "`{token}` is advertised in the --direction error but the parser rejects it"
             );
         }
+    }
+
+    #[test]
+    fn an_aerocloud_profile_is_named_by_its_id_or_by_a_name_no_other_has() {
+        let profiles = [("a", "nas"), ("b", "nas"), ("c", "mine"), ("nas-2", "b")]
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name}));
+        let id = |wanted: &str| {
+            aerocloud_profile_named(&profiles, wanted)
+                .map(|p| p.map(|p| p["id"].as_str().unwrap().to_string()))
+        };
+        assert_eq!(id("b"), Ok(Some("b".to_string())), "an id before a name");
+        assert_eq!(id("mine"), Ok(Some("c".to_string())));
+        assert_eq!(id("gone"), Ok(None));
+        let shared = id("nas").unwrap_err();
+        assert!(shared.contains("pass the profile id"), "{shared}");
     }
 
     #[test]

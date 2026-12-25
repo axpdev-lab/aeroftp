@@ -223,12 +223,38 @@ describe('CloudPairsEditor saves', () => {
         await React.act(async () => (host.querySelector('button[title="cloud.disable"]') as HTMLButtonElement).click());
         const profile = Array.from(host.querySelectorAll('select')).find(select => select.value === 'nas')!;
         await React.act(async () => {
-            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(profile, 'other');
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(profile, 'srv_other');
             profile.dispatchEvent(new Event('change', { bubbles: true }));
         });
         await React.act(async () => release());
         expect(values()).toContain('docs');
         expect(values()).not.toContain('/home/a/docs');
+    });
+
+    // Two saved servers have one name: the choice is saved with the id, and
+    // can be made again. A pair whose account is not known shows none of them
+    // as chosen, so the one of its own name can be.
+    it('saves the server chosen among servers of one name by its id', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.profiles.mockImplementation(async () => [
+            { id: 'srv_a', name: 'nas', host: 'a.example', port: 21, username: 'u', protocol: 'ftp' },
+            { id: 'srv_b', name: 'nas', host: 'b.example', port: 22, username: 'u', protocol: 'sftp' },
+        ]);
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_pairs_config' ? { pairs: [READ], parallel_pairs: false } : undefined);
+        await open();
+        const server = () => host.querySelectorAll('select')[0];
+        const choose = (id: string) => React.act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(server(), id);
+            server().dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(server().value).toBe('nas');
+        await choose('srv_a');
+        await choose('srv_b');
+        expect(server().value).toBe('srv_b');
+        const save = Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'common.save')!;
+        await React.act(async () => save.click());
+        const [, args] = mocks.invoke.mock.calls.find(([command]) => command === 'save_cloud_pairs_config_cmd')!;
+        expect(args.config.pairs[0]).toMatchObject({ server_profile: 'nas', server_profile_id: 'srv_b', protocol_type: 'sftp' });
     });
 
     it('rolls back only the toggle when its save fails, keeping a field typed meanwhile', async () => {

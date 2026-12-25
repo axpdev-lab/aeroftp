@@ -27894,7 +27894,7 @@ fn save_cloud_pairs_config_cmd_blocking(
     for pair in &mut config.pairs {
         // A pair added, or given another profile, is the active account's.
         let read = read_as.pairs.iter().find(|read| read.id == pair.id);
-        if read.is_none_or(|read| read.server_profile != pair.server_profile) {
+        if read.is_none_or(|read| cloud_account::server_chosen(read, pair)) {
             cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
         }
     }
