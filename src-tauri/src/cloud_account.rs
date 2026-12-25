@@ -306,8 +306,12 @@ pub(crate) fn shows_as_paused() -> bool {
 /// where there is one answer. Only the account is written: the entry is the
 /// same setup, and keeps its sync index.
 pub fn record_known_accounts(store: &CredentialStore) -> Result<(), String> {
-    let missing =
-        |config: &CloudConfig| config.account.is_none() && !config.server_profile.is_empty();
+    // One set up before profiles were named has its connection instead.
+    let set_up = |config: &CloudConfig| {
+        let params = config.connection_params.as_object();
+        !config.server_profile.is_empty() || params.is_some_and(|params| !params.is_empty())
+    };
+    let missing = |config: &CloudConfig| config.account.is_none() && set_up(config);
     let config = cloud_config::load_cloud_config_strict()?;
     let pairs = cloud_pairs::load_cloud_pairs_config_strict()?;
     if !missing(&config) && !pairs.pairs.iter().any(|p| missing(&p.to_cloud_config())) {
@@ -483,8 +487,9 @@ async fn receipts_are_of_our_server(
 
 /// `entry`, whose account is not known, as the active account's own: with its
 /// id there, and a new setup, because the index it had may be of another
-/// server. `None` when the active account has no such profile, or when the
-/// receipts of the entry are not all of that profile's server. An entry
+/// server. `None` when the active account has no such profile, and the entry
+/// does not connect without one, or when the receipts of the entry are not all
+/// of the server the active account reaches with it. An entry
 /// without receipts is taken only with `chosen`: the user pointed at it.
 async fn claim(
     store: &CredentialStore,
@@ -494,7 +499,9 @@ async fn claim(
     let bound = off_async_worker(|| {
         let mut bound = entry.clone();
         bound.account = None;
-        if crate::cloud_provider_factory::aerocloud_profile_id(store, &bound)?.is_none() {
+        if crate::cloud_provider_factory::aerocloud_profile_id(store, &bound)?.is_none()
+            && !crate::cloud_provider_factory::carries_its_own_app(&bound)
+        {
             return Ok(None);
         }
         bind_to_active(Some(store), &mut bound)?;
@@ -1178,6 +1185,61 @@ pub(crate) mod tests {
                 assert_eq!(bench.standing(&config), Standing::Active);
                 assert!(!shows_as_paused());
             }
+        });
+    }
+
+    /// The old setup wizard saved the OAuth app in the entry and named no
+    /// profile, or one that is not saved. Such an entry is recorded while the
+    /// computer has one account. With two nobody takes it by itself, and the
+    /// account that turns it off and on again has it.
+    #[test]
+    fn an_entry_with_its_own_app_has_an_account_too() {
+        with_isolated_index(async {
+            let mut bench = Bench::new().await;
+            let of_the_wizard = |name: &str| {
+                let mut pair = old_pair(&bench, "p1");
+                pair.server_profile = name.to_string();
+                pair.protocol_type = "googledrive".to_string();
+                pair.connection_params =
+                    serde_json::json!({"client_id": "app", "client_secret": "of the user"});
+                pair
+            };
+            let pairs = ["", "My Drive"].map(of_the_wizard);
+            for pair in &pairs {
+                let name = &pair.server_profile;
+                save_pairs(vec![pair.clone()]);
+                let before = pairs_file();
+                record_known_accounts(&bench.store).unwrap();
+                assert_eq!(resume_for_active().await, unconfirmed(), "'{name}'");
+                assert_eq!(pairs_file(), before, "'{name}': never a guess");
+
+                set_pair_enabled("p1", false, None).unwrap();
+                let off = stored_pair();
+                let bound = claim_pair_turned_on(&bench.store, &off).await;
+                let bound = bound.unwrap_or_else(|e| panic!("'{name}': {e}"));
+                let claimed = bound.as_ref().map(|bound| (&off, bound));
+                assert_eq!(set_pair_enabled("p1", true, claimed), Ok(true));
+                let on = stored_pair();
+                assert_eq!(on.account, bench.key(bench.first), "'{name}'");
+                assert_ne!(on.setup_id.as_deref(), Some("setup-1"), "a new setup");
+                assert_eq!(bench.standing(&on.to_cloud_config()), Standing::Active);
+            }
+
+            user_partitions::delete_user(&mut bench.conn, bench.second)
+                .expect("setup: one account is left");
+            for pair in pairs {
+                save(&pair.to_cloud_config());
+                save_pairs(vec![pair]);
+                record_known_accounts(&bench.store).unwrap();
+                let only = bench.key(bench.first);
+                assert_eq!(cloud_config::load_cloud_config().account, only);
+                assert_eq!(stored_pair().account, only);
+                assert_eq!(stored_pair().setup_id.as_deref(), Some("setup-1"));
+            }
+            save(&CloudConfig::default());
+            record_known_accounts(&bench.store).unwrap();
+            let none = cloud_config::load_cloud_config();
+            assert_eq!(none.account, None, "AeroCloud was never set up");
         });
     }
 
