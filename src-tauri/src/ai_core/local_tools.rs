@@ -585,15 +585,53 @@ pub(crate) fn get_str(args: &Value, key: &str) -> Result<String, ToolError> {
 /// The `glob` of a tool, matched against the name of each file: `*.rs`,
 /// `*.{ts,tsx}`, `[ab]?.txt`. A pattern that cannot be read is refused: a tool
 /// that ignored it would answer for every file as if it had filtered them.
-fn file_name_filter(glob: Option<&str>) -> Result<Option<globset::GlobMatcher>, ToolError> {
-    glob.map(|glob| {
-        globset::GlobBuilder::new(glob)
-            .case_insensitive(true)
-            .build()
-            .map(|built| built.compile_matcher())
-            .map_err(|error| ToolError::Exec(format!("Invalid glob '{glob}': {}", error.kind())))
-    })
-    .transpose()
+fn file_name_filter(glob: Option<&str>) -> Result<Option<regex::Regex>, ToolError> {
+    let Some(glob) = glob else {
+        return Ok(None);
+    };
+    let refused = |why: String| ToolError::Exec(format!("Invalid glob '{glob}': {why}"));
+    let built = globset::GlobBuilder::new(glob)
+        .case_insensitive(true)
+        .build()
+        .map_err(|error| refused(error.kind().to_string()))?;
+    regex::RegexBuilder::new(&regex_of_characters(built.regex()))
+        .dot_matches_new_line(true)
+        .build()
+        .map(Some)
+        .map_err(|error| refused(error.to_string()))
+}
+
+/// The regex of a glob, which globset writes for bytes: there `?` is one byte of
+/// `é`, and its capital is another name. This is the same regex for characters,
+/// with every `\xNN` byte put back in the character it was taken from.
+fn regex_of_characters(of_bytes: &str) -> String {
+    let source = of_bytes.strip_prefix("(?-u)").unwrap_or(of_bytes);
+    let mut rest = source.as_bytes();
+    let mut characters = Vec::with_capacity(rest.len());
+    while let [first, tail @ ..] = rest {
+        let byte = match rest {
+            [b'\\', b'x', high, low, ..] => std::str::from_utf8(&[*high, *low])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            _ => None,
+        };
+        rest = match (byte, first, tail) {
+            (Some(byte), ..) => {
+                characters.push(byte);
+                &rest[4..]
+            }
+            // An escaped character stays whole: `\\x41` is a backslash, then text.
+            (None, b'\\', [escaped, after @ ..]) => {
+                characters.extend([b'\\', *escaped]);
+                after
+            }
+            _ => {
+                characters.push(*first);
+                tail
+            }
+        };
+    }
+    String::from_utf8(characters).unwrap_or_else(|_| of_bytes.to_string())
 }
 
 pub(crate) fn get_str_opt(args: &Value, key: &str) -> Option<String> {
@@ -2043,7 +2081,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         depth: usize,
         max_depth: usize,
         show_hidden: bool,
-        name_filter: &Option<globset::GlobMatcher>,
+        name_filter: &Option<regex::Regex>,
         lines: &mut Vec<String>,
         file_count: &mut u32,
         dir_count: &mut u32,

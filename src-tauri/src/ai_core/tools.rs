@@ -3281,6 +3281,38 @@ mod tests {
         }
     }
 
+    /// `?` was one byte, so it did not match `é`, and a capital with an accent
+    /// was another letter.
+    #[tokio::test]
+    async fn a_glob_filter_reads_characters_not_bytes() {
+        const NAMES: [&str; 5] = ["é.txt", "élan.md", "Ж.log", "a.txt", "[x].cfg"];
+        const CASES: [(&str, &[&str]); 7] = [
+            ("*", &NAMES),
+            ("?.txt", &["é.txt", "a.txt"]),
+            ("É*", &["é.txt", "élan.md"]),
+            ("[à-ü]*.md", &["élan.md"]),
+            ("[!a-z]*.txt", &["é.txt"]),
+            ("{ж,z}.log", &["Ж.log"]),
+            ("[[]x[]].*", &["[x].cfg"]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for name in NAMES {
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let ctx = mock_ctx(Surfaces::GUI);
+        for tool in ["local_grep", "local_tree"] {
+            for (glob, want) in CASES {
+                let args = json!({"path": dir.path().to_string_lossy(), "pattern": "needle", "glob": glob});
+                let out = dispatch_tool(&ctx, tool, &args).await.unwrap().to_string();
+                let kept: Vec<_> = NAMES
+                    .into_iter()
+                    .filter(|name| out.contains(name))
+                    .collect();
+                assert_eq!(kept, want, "{tool} {glob}: {out}");
+            }
+        }
+    }
+
     /// A scratch tree for the read-error tests: `a.txt`, a directory the
     /// current user cannot read at all (`locked/`, mode 000) and one it can
     /// list but not enter (`sealed/`, mode 0400, where every stat fails), each
