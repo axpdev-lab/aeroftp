@@ -1882,3 +1882,117 @@ async fn arguments_written_as_an_object_reach_the_tool() {
         );
     }
 }
+
+/// Two calls in pieces of their own, neither with its place, were one: the
+/// second tool ran with the arguments of the first.
+#[tokio::test]
+async fn a_call_without_a_place_does_not_take_the_arguments_of_another() {
+    let call = |id: &str, name: &str, arguments: Value| json!({"id":id,"signed":id,"function":{"name":name,"arguments":arguments}});
+    let stream = |deltas: &[Value]| {
+        let pieces = deltas.iter().map(|calls| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let (x, y) = (json!("{\"path\":\"/x\"}"), json!("{\"path\":\"/y\"}"));
+    let one = call("one", "inspect", x.clone());
+    let unsaid = json!({"id":"two","signed":"two","function":{"name":"other"}});
+    let two = |arguments: &Value| call("two", "other", arguments.clone());
+    let half = json!({"function":{"arguments":"{\"path\":"}});
+    let rest = json!({"function":{"arguments":"\"/y\"}"}});
+
+    let (none, of_y) = (json!({}), json!({"path":"/y"}));
+    let both = |second: &Value| {
+        vec![
+            ("one", "inspect", json!({"path":"/x"})),
+            ("two", "other", second.clone()),
+        ]
+    };
+    let mut three = both(&of_y);
+    three.push(("three", "last", json!({})));
+    let third = call("three", "last", json!(""));
+    let cases = [
+        // The second call, whole or in pieces, with arguments or without.
+        (vec![json!([one]), json!([two(&y)])], both(&of_y)),
+        (
+            vec![
+                json!([one]),
+                json!([two(&json!(""))]),
+                json!([half]),
+                json!([rest]),
+            ],
+            both(&of_y),
+        ),
+        (vec![json!([one]), json!([two(&json!(""))])], both(&none)),
+        (vec![json!([one]), json!([two(&Value::Null)])], both(&none)),
+        (vec![json!([one]), json!([two(&json!({}))])], both(&none)),
+        (vec![json!([one]), json!([unsaid])], both(&none)),
+        // The same tool twice.
+        (
+            vec![json!([one]), json!([call("two", "inspect", y.clone())])],
+            vec![
+                ("one", "inspect", json!({"path":"/x"})),
+                ("two", "inspect", of_y.clone()),
+            ],
+        ),
+        // They stay in the order they came.
+        (vec![json!([one]), json!([two(&y), third])], three.clone()),
+        (vec![json!([one]), json!([two(&y)]), json!([third])], three),
+        // Said again at the end, none of them runs twice.
+        (
+            vec![
+                json!([one]),
+                json!([two(&y)]),
+                json!([one]),
+                json!([two(&y)]),
+            ],
+            both(&of_y),
+        ),
+        (vec![json!([one, two(&y)]), json!([two(&y)])], both(&of_y)),
+        // A server can give every piece of one call another id.
+        (
+            vec![
+                json!([call("a", "inspect", json!(""))]),
+                json!([call("b", "inspect", json!("{\"path\":"))]),
+                json!([call("c", "inspect", json!("\"/x\"}"))]),
+                json!([call("d", "inspect", json!(""))]),
+                json!([{"id":"e","signed":"e","function":{"arguments":""}}]),
+            ],
+            vec![("e", "inspect", json!({"path":"/x"}))],
+        ),
+    ];
+    for (deltas, want) in cases {
+        let reply = stream(&deltas);
+        let (calls, message) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.id.as_str(), call.name.as_str(), call.arguments.clone()))
+            .collect();
+        assert_eq!(ran, want, "{reply}");
+        // What goes back is what ran, each call with its own fields.
+        let back: Vec<_> = want
+            .iter()
+            .map(|(id, name, arguments)| {
+                json!({"id":id,"type":"function","signed":id,
+                    "function":{"name":name,"arguments":arguments.to_string()}})
+            })
+            .collect();
+        assert_eq!(message["tool_calls"], json!(back), "{reply}");
+    }
+
+    // One call, with arguments that do not make one: a place the server says is
+    // the place of the call, a call without an id cannot be told from its next
+    // piece, and an empty object can open a call.
+    let placed = [&one, &two(&y)].map(|call| {
+        let mut call = call.clone();
+        call["index"] = json!(0);
+        call
+    });
+    let nameless = json!({"function":{"name":"inspect","arguments":x}});
+    let opened = call("one", "inspect", json!("{}"));
+    for pieces in [placed, [nameless, two(&y)], [opened, two(&y)]] {
+        let reply = stream(&pieces.map(|call| json!([call])));
+        chat_turn(true, reply.clone()).await.expect_err(&reply);
+    }
+}

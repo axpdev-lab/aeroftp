@@ -861,6 +861,65 @@ fn finished_calls<'a>(
         .map(Some)
 }
 
+/// Whether a piece without a place starts another call than `kept`: it has an id
+/// and a name of its own, and `kept` has all its arguments. The id alone does
+/// not say it, because a server can give every piece of one call another; nor
+/// does the same name again with nothing else, which can be the last piece.
+fn starts_another_call(kept: &PartialToolCall, piece: &serde_json::Value) -> bool {
+    let id = piece["id"].as_str().unwrap_or_default();
+    let name = piece["function"]["name"].as_str().unwrap_or_default();
+    if id.is_empty() || name.is_empty() || kept.id.is_empty() || id == kept.id {
+        return false;
+    }
+    let sent = crate::ai_native::arguments_text(name, "", &piece["function"]["arguments"]);
+    if name == kept.name && sent.is_ok_and(|text| text.trim().is_empty()) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Map<_, serde_json::Value>>(&kept.arguments)
+        .is_ok_and(|fields| !fields.is_empty())
+}
+
+/// Writes in each piece without a place the place of its call: the one it has in
+/// the piece, unless another call is there already. `moved` keeps the places
+/// given instead, for the pieces that follow.
+fn place_calls(
+    calls: &BTreeMap<u64, PartialToolCall>,
+    moved: &mut BTreeMap<u64, u64>,
+    parsed: &mut serde_json::Value,
+) {
+    let pieces = parsed
+        .pointer_mut("/choices/0/delta/tool_calls")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten();
+    for (position, piece) in (0..).zip(pieces) {
+        if piece["index"].is_u64() || crate::ai_native::empty_call(piece) {
+            continue;
+        }
+        let mut place = moved.get(&position).copied().unwrap_or(position);
+        let taken = match calls.get(&place) {
+            Some(kept) => starts_another_call(kept, piece),
+            // After a call that was given a place, in the order they come.
+            None => !moved.is_empty(),
+        };
+        if taken {
+            let known = calls
+                .iter()
+                .find(|(_, call)| !call.id.is_empty() && piece["id"] == call.id.as_str());
+            // Past the places servers write, so none is taken twice.
+            let last = calls.keys().chain(moved.values()).max().copied();
+            place = match known {
+                Some((place, _)) => *place,
+                None => last.unwrap_or(0).max(u32::MAX.into()).saturating_add(1),
+            };
+            moved.insert(position, place);
+        }
+        if let Some(fields) = piece.as_object_mut() {
+            fields.insert("index".into(), place.into());
+        }
+    }
+}
+
 /// Adds a piece of a Chat Completions reply to the calls it belongs to. A reply
 /// the user stopped runs none, so what is wrong in its calls is no error.
 fn add_calls(
@@ -1092,6 +1151,7 @@ async fn stream_openai(
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
     let mut accumulated_tool_calls = BTreeMap::new();
+    let mut moved_calls = BTreeMap::new();
     let mut done_emitted = false;
     let mut ended = false;
     let mut had_reasoning = false;
@@ -1170,8 +1230,9 @@ async fn stream_openai(
             }
 
             if let Some(data) = line.strip_prefix("data: ") {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                    place_calls(&accumulated_tool_calls, &mut moved_calls, &mut parsed);
                     turn.add_delta(&parsed["choices"][0]["delta"]);
                     add_calls(
                         &mut accumulated_tool_calls,
@@ -1245,8 +1306,9 @@ async fn stream_openai(
         if line == "data: [DONE]" {
             ended = true;
         } else if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                place_calls(&accumulated_tool_calls, &mut moved_calls, &mut parsed);
                 turn.add_delta(&parsed["choices"][0]["delta"]);
                 add_calls(
                     &mut accumulated_tool_calls,
