@@ -803,6 +803,9 @@ export function formatProviderError(
         friendlyMsg = rawErr.replace(/\s*[\--]\s*\{[\s\S]*\}/, '').trim() || rawErr;
     }
 
+    // String(error) starts with "Error: ", which the reply below writes already.
+    friendlyMsg = friendlyMsg.replace(/^(?:Error: )+/, '');
+
     // Sanitize file paths
     friendlyMsg = friendlyMsg.replace(/\/[\w\/./-]+/g, '[path]').replace(/\\[\w\\.\\-]+/g, '[path]');
 
@@ -837,6 +840,9 @@ export function formatProviderError(
         hint = t('ai.errorAuth');
     } else if (errLower.includes('quota') || errLower.includes('rate limit')) {
         hint = t('ai.errorRateLimit');
+    } else if (errLower.includes('stream timeout after')) {
+        // Our own limit (aiChatStreamTimeout.ts), not the connection.
+        hint = `${t('ai.streamingTimeout.title')}: ${t('ai.streamingTimeout.hint')}`;
     } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection') || errLower.includes('stream ended before')) {
         hint = t('ai.errorNetwork');
     } else if (errLower.includes('unavailable') || errLower.includes('503')) {
