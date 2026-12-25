@@ -2756,7 +2756,11 @@ mod tests {
     /// refuses them: every step that believed it failed in front of the user.
     #[tokio::test]
     async fn server_exec_offers_only_what_it_accepts() {
-        let ctx = mock_ctx(Surfaces::MCP);
+        // Saved under this exact name, or the call stops before the operation.
+        let ctx = MockCtx {
+            creds: SavedServers(vec![saved("srv_1", "s")]),
+            ..mock_ctx(Surfaces::MCP)
+        };
         let offered = schema_enum("server_exec", "/properties/operation/enum");
         assert_eq!(offered, ["ls", "cat", "stat", "find", "df"]);
         let run = |operation: String| {
@@ -2768,14 +2772,14 @@ mod tests {
             // Accepted: it gets as far as the backend this context does not have.
             let error = run(operation.clone()).await;
             assert!(
-                error.to_string().contains("mock: no"),
+                error.to_string().contains("mock: no remote backend"),
                 "{operation}: {error}"
             );
         }
         for operation in ["get", "put", "mkdir", "rm", "mv"] {
             let error = run(operation.to_string()).await;
             assert!(
-                matches!(error, ToolError::InvalidArgs { .. }),
+                matches!(&error, ToolError::InvalidArgs { reason, .. } if reason.contains("is mutative")),
                 "{operation}: {error}"
             );
         }
@@ -2910,7 +2914,7 @@ mod tests {
     struct MockCtx {
         surface: Surfaces,
         sink: NoopSink,
-        creds: MockCreds,
+        creds: SavedServers,
         cancel: Option<tokio_util::sync::CancellationToken>,
     }
 
@@ -3181,26 +3185,6 @@ mod tests {
         .is_some());
     }
 
-    struct MockCreds;
-
-    impl CredentialProvider for MockCreds {
-        fn list_servers(&self) -> Result<Vec<crate::ai_core::ServerProfile>, String> {
-            Ok(Vec::new())
-        }
-        fn get_credentials(
-            &self,
-            _server_id: &str,
-        ) -> Result<crate::ai_core::ServerCredentials, String> {
-            Err("mock: no credentials".into())
-        }
-        fn get_extra_options(
-            &self,
-            _server_id: &str,
-        ) -> Result<std::collections::HashMap<String, String>, String> {
-            Ok(std::collections::HashMap::new())
-        }
-    }
-
     #[async_trait::async_trait]
     impl ToolCtx for MockCtx {
         fn event_sink(&self) -> &dyn EventSink {
@@ -3252,7 +3236,7 @@ mod tests {
         MockCtx {
             surface,
             sink: NoopSink,
-            creds: MockCreds,
+            creds: SavedServers(Vec::new()),
             cancel: None,
         }
     }
