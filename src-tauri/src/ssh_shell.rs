@@ -890,7 +890,7 @@ mod tests {
             // A terminal whose key fails connects again with its password.
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                let (config, answers) = (config.clone(), answers.clone());
+                let config = config.clone();
                 tokio::spawn(async move {
                     if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
                         let _ = running.await;
