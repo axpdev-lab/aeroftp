@@ -287,6 +287,15 @@ fn enabled_entries() -> Vec<CloudConfig> {
         .collect()
 }
 
+/// Whether anything AeroCloud syncs belongs to the active account.
+pub(crate) fn syncs_for_active() -> bool {
+    CredentialStore::from_cache().is_some_and(|store| {
+        enabled_entries()
+            .iter()
+            .any(|entry| waits_as(&store, entry) == Standing::Active)
+    })
+}
+
 /// Whether AeroCloud shows as paused for want of its account: nothing it
 /// syncs belongs to the active account, or the account of something is not
 /// known and Resume settles it. Nothing is said while the vault is locked.
@@ -1012,8 +1021,14 @@ pub(crate) mod tests {
                 bench.activate(user);
                 assert_eq!(resume_for_active().await, unconfirmed(), "two servers");
             }
+            assert!(!syncs_for_active(), "nothing goes on without it");
             save_receipts(&config, &[&of_first]);
             bench.activate(bench.first);
+            let mut known = old_pair(&bench, "p2");
+            known.account = bench.key(bench.first);
+            save_pairs(vec![pair.clone(), known]);
+            assert!(syncs_for_active(), "the other pair goes on");
+            save_pairs(vec![pair.clone()]);
             let refuse = &bench.first_server.control.reject_connections;
             refuse.store(true, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(resume_for_active().await, unconfirmed(), "no login");

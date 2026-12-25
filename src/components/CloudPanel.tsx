@@ -743,7 +743,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const updated = await invoke<CloudConfig>('resume_aerocloud');
             if (asked !== configIdentity.current) return;
             replaceConfig(updated);
-            setStatus({ type: 'idle', last_sync: config?.last_sync || undefined });
+            // Still paused: a folder waits on for its account.
+            setStatus(updated.paused ? { type: 'paused' } : { type: 'idle', last_sync: config?.last_sync || undefined });
             logger.debug('Sync resumed');
         } catch (error) {
             console.error('Failed to resume sync:', error);
