@@ -60,7 +60,8 @@ pub trait WorkerCredentialSource: Send + Sync {
 
 /// The vault, for the account that started the run. Each read checks it again:
 /// a run ends at the next one after a lock or a change of account, and an
-/// unlock does not start it again.
+/// unlock does not start it again. A change of the account's password does not
+/// end it.
 pub struct VaultWorkerCredentialSource {
     owner: crate::sync_owner::GuiOwnerContext,
 }
@@ -70,6 +71,11 @@ impl VaultWorkerCredentialSource {
         Ok(Self {
             owner: crate::sync_owner::GuiOwnerContext::capture()?,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_holds(&self) -> bool {
+        self.vault().is_ok()
     }
 
     fn vault(&self) -> Result<crate::credential_store::CredentialStore, String> {

@@ -52,6 +52,7 @@ pub mod aerovault_v3;
 pub mod agent_memory_db;
 pub mod ai;
 pub mod ai_core;
+pub mod ai_max_tokens;
 mod ai_model_catalog;
 pub mod ai_native;
 pub mod ai_stream;
@@ -1332,6 +1333,9 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+#[cfg(windows)]
+mod cloud_filter_packaged;
+pub mod cloud_filter_packaged_policy;
 pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
@@ -2733,7 +2737,11 @@ async fn run_exit_teardown() -> Result<bool, String> {
 fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
-        if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
+        if crate::windows_packaging::is_packaged() {
+            if let Err(e) = crate::cloud_filter_packaged::disconnect_all_packaged_roots() {
+                warn!("Cloud Filter packaged disconnect on exit: {}", e);
+            }
+        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
@@ -27815,6 +27823,171 @@ fn as_shown(mut config: CloudConfig) -> CloudConfig {
     config
 }
 
+/// Serializes AeroCloud root-move saves (`save_cloud_config_cmd`) against
+/// `disable_aerocloud` without holding any config file lock across async
+/// worker waits or CFAPI restore operations (Contract C).
+static CLOUD_LIFECYCLE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Hooks injected into [`execute_packaged_root_move_save`] so both production
+/// and cross-platform async orchestration tests run the exact same state machine.
+struct PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover, FRestart> {
+    load_strict: FLoad,
+    /// Stops the worker, and says whether it owes a restart
+    /// ([`StoppedWorker::restart`]), also when the stop is refused.
+    stop_worker: FStop,
+    restore_old_root: FRestore,
+    commit_save: FCommit,
+    recover_still_valid_root: FRecover,
+    /// Starts the worker again after a move that failed.
+    restart_after_refusal: FRestart,
+}
+
+/// How long a move of the root waits for a "Sync now" to end, as long as the
+/// stop of the background worker waits for that one.
+const SYNC_END_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Orchestrates a packaged (MSIX) AeroCloud settings save when moving or
+/// disabling an active sync root, strictly validating the current on-disk
+/// config before touching the worker or filesystem, completing old-root
+/// restore BEFORE committing the new config, and recovering from the still-
+/// valid on-disk config if the commit fails after restore (Contract C). A move
+/// that fails once the worker was asked to stop starts it again, for any error.
+async fn execute_packaged_root_move_save<
+    FLoad,
+    FStop,
+    FStopFut,
+    FRestore,
+    FRestoreFut,
+    FCommit,
+    FCommitFut,
+    FRecover,
+    FRecoverFut,
+    FRestart,
+>(
+    config: CloudConfig,
+    read_as: CloudConfig,
+    is_packaged: bool,
+    ops: PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover, FRestart>,
+) -> Result<(CloudConfig, bool), String>
+where
+    FLoad: Fn() -> Result<CloudConfig, String>,
+    FStop: FnOnce() -> FStopFut,
+    FStopFut: std::future::Future<Output = (Result<String, String>, Option<u64>)>,
+    FRestore: FnOnce(std::path::PathBuf) -> FRestoreFut,
+    FRestoreFut: std::future::Future<Output = Result<(), String>>,
+    FCommit: FnOnce(CloudConfig, CloudConfig) -> FCommitFut,
+    FCommitFut: std::future::Future<Output = Result<CloudConfig, String>>,
+    FRecover: FnOnce(CloudConfig, bool) -> FRecoverFut,
+    FRecoverFut: std::future::Future<Output = Result<(), String>>,
+    FRestart: FnOnce(u64),
+{
+    let PackagedRootMoveOps {
+        load_strict,
+        stop_worker,
+        restore_old_root,
+        commit_save,
+        recover_still_valid_root,
+        restart_after_refusal,
+    } = ops;
+    if !is_packaged {
+        let saved = commit_save(config, read_as).await?;
+        return Ok((saved, false));
+    }
+
+    // Step 1: Strictly read on-disk config and pre-validate the edit BEFORE
+    // touching the worker or filesystem. Stale/obsolete edits fail immediately
+    // with zero side effects.
+    let stored = load_strict()?;
+    let proposed = cloud_config::settings_save(&stored, &read_as, config.clone())?;
+    let retiring_old_root = stored.enabled
+        && (!proposed.enabled
+            || !crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                &stored.local_folder,
+                &proposed.local_folder,
+            ));
+
+    if !retiring_old_root {
+        let saved = commit_save(config, read_as).await?;
+        return Ok((saved, false));
+    }
+
+    // Step 2: Suspend worker (outside any config file lock) and fully restore
+    // + unregister the ACTUAL on-disk old root BEFORE committing the new path.
+    let (stopped, owed) = stop_worker().await;
+    let moving = async {
+        stopped?;
+        let was_running = owed.is_some();
+        let effective_old_root = stored.local_folder.clone();
+        // A "Sync now" runs outside the worker. The stop above tells it to end
+        // too, but not before the file it is on.
+        let no_sync = CloudSyncGuard::acquire_within(SYNC_END_WAIT).await.ok_or(
+            "A sync is still running; folder change not saved. Try again when it has ended",
+        )?;
+        if let Err(restore_err) = restore_old_root(effective_old_root).await {
+            drop(no_sync);
+            // Old config is still intact on disk. Re-activate if worker was running
+            // so the user can retry cleanly or click Disable on the intact root,
+            // surfacing any reload or reactivation error alongside `restore_err`.
+            let mut msg = format!(
+                "Previous Cloud Filter sync root restore failed; folder change not saved: {restore_err}"
+            );
+            if was_running {
+                match load_strict() {
+                    Ok(still_valid) if still_valid.enabled => {
+                        if let Err(recover_err) = recover_still_valid_root(still_valid, true).await
+                        {
+                            msg.push_str(&format!(
+                                "; failed to reactivate previous sync root: {recover_err}"
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(reload_err) => {
+                        msg.push_str(&format!(
+                            "; failed to reload previous cloud config for recovery: {reload_err}"
+                        ));
+                    }
+                }
+            }
+            return Err(msg);
+        }
+
+        // Step 3: Commit the new config under the config file lock (which again
+        // validates against any concurrent external edit).
+        let committed = commit_save(config, read_as).await;
+        drop(no_sync);
+        match committed {
+            Ok(saved) => Ok((saved, was_running)),
+            Err(save_err) => {
+                // Save failed AFTER old-root restore succeeded: recover directly
+                // from the still-valid on-disk config (do not rely on WinRT root
+                // enumeration since the old registration was already removed) and
+                // surface any reactivation error together with the save error.
+                match load_strict() {
+                    Ok(still_valid) if still_valid.enabled => {
+                        if let Err(recover_err) =
+                            recover_still_valid_root(still_valid, was_running).await
+                        {
+                            return Err(format!(
+                                "{save_err}; failed to reactivate previous sync root: {recover_err}"
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(reload_err) => {
+                        return Err(format!(
+                            "{save_err}; failed to reload previous cloud config for recovery: {reload_err}"
+                        ));
+                    }
+                }
+                Err(save_err)
+            }
+        }
+    };
+    close_or_restart_background_sync(owed, moving, restart_after_refusal).await
+}
+
 /// Saves the settings edited from `read_as`, the configuration the settings
 /// view read, and returns the configuration saved ([`cloud_config::settings_save`]).
 #[tauri::command]
@@ -27823,20 +27996,92 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     let old_local_folder = read_as.local_folder.clone();
-    let saved =
-        tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
-            .await
-            .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
-    // A root change while enabled moves the Cloud Filter sync root (tracker
-    // #237): the old root is deregistered only if verified as ours; the new
-    // one is registered by the next start_background_sync.
-    if saved.enabled && saved.local_folder != old_local_folder {
-        #[cfg(windows)]
+    let app_for_stop = app.clone();
+    let app_for_recover = app.clone();
+    let app_for_restart = app.clone();
+
+    let (saved, was_running_before_move) = execute_packaged_root_move_save(
+        config,
+        read_as,
+        crate::windows_packaging::is_packaged(),
+        PackagedRootMoveOps {
+            load_strict: cloud_config::load_cloud_config_strict,
+            // Always asked, also when no worker runs: one that is still ending
+            // its last transfer refuses the move.
+            stop_worker: move || stop_background_sync_noting_epoch(app_for_stop),
+            restore_old_root: |old_root: std::path::PathBuf| async move {
+                #[cfg(windows)]
+                {
+                    tokio::task::spawn_blocking(move || {
+                        cloud_filter_packaged::disable_and_unregister_packaged_root(&old_root)
+                    })
+                    .await
+                    .map_err(|e| format!("packaged sync root restore task failed: {e}"))??;
+                }
+                #[cfg(not(windows))]
+                let _ = old_root;
+                Ok(())
+            },
+            commit_save: |cfg: CloudConfig, base: CloudConfig| async move {
+                tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(cfg, base))
+                    .await
+                    .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))
+            },
+            recover_still_valid_root: move |still_valid: CloudConfig, restart_worker: bool| async move {
+                if restart_worker && !still_valid.paused {
+                    do_start_background_sync_unlocked(app_for_recover)
+                        .await
+                        .map(|_| ())
+                } else {
+                    #[cfg(windows)]
+                    {
+                        let folder = still_valid.local_folder.clone();
+                        let pid = still_valid.server_profile_id.clone();
+                        let pname = still_valid.server_profile.clone();
+                        tokio::task::spawn_blocking(move || {
+                            cloud_filter_packaged::register_and_connect_root(
+                                &folder,
+                                pid.as_deref(),
+                                &pname,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("packaged root recovery task failed: {e}"))??;
+                    }
+                    #[cfg(not(windows))]
+                    let _ = (still_valid, app_for_recover);
+                    Ok(())
+                }
+            },
+            restart_after_refusal: move |epoch| {
+                restart_background_sync_after_refusal(app_for_restart, epoch)
+            },
+        },
+    )
+    .await?;
+
+    // Unpackaged Windows keeps its legacy root-move deregistration unchanged.
+    #[cfg(windows)]
+    if !crate::windows_packaging::is_packaged()
+        && saved.enabled
+        && saved.local_folder != old_local_folder
+    {
         let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
-        #[cfg(not(windows))]
-        let _ = &old_local_folder;
     }
+    #[cfg(not(windows))]
+    let _ = &old_local_folder;
+
+    // If a running packaged worker was suspended to restore the previous root
+    // and the saved config remains enabled and unpaused, restart it on the new
+    // root right away while still holding CLOUD_LIFECYCLE_LOCK.
+    if was_running_before_move && saved.enabled && !saved.paused {
+        if let Err(e) = do_start_background_sync_unlocked(app.clone()).await {
+            warn!("Failed to restart background sync on moved root: {e}");
+        }
+    }
+
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -28725,6 +28970,7 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
 /// The auto-start effect in the frontend respects this flag on next launch.
 #[tauri::command]
 async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     // Always advance the stop epoch and stop any running or still-draining
     // worker (even when BACKGROUND_SYNC_RUNNING is already false after a
     // refused quit), so pending refused-quit recovery cannot race with pause
@@ -28813,8 +29059,9 @@ where
 #[tauri::command]
 async fn resume_aerocloud(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    _state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     let paused_by_user = tokio::task::spawn_blocking(cloud_config::load_cloud_config_strict)
         .await
         .unwrap_or_else(|err| Err(format!("resume_aerocloud task failed: {err}")))?
@@ -28843,7 +29090,7 @@ async fn resume_aerocloud(
             // sync_on_startup off the worker waits for a trigger before its
             // first cycle, so nothing else would repaint it.
             tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-            match start_background_sync(app.clone(), state).await {
+            match do_start_background_sync_unlocked(app.clone()).await {
                 Ok(msg) => Ok(msg),
                 Err(e) => {
                     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
@@ -28890,45 +29137,73 @@ fn end_setup() -> Result<(), String> {
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
+/// Removes from Explorer the Cloud Filter roots of `local_folder` that this
+/// install registered (tracker #237): a root outlives its process, and Disable
+/// must not leave an orphan behind. Only roots verified as ours are removed.
+#[cfg(windows)]
+async fn release_cloud_filter_roots(local_folder: std::path::PathBuf) -> Result<(), String> {
+    let failed = |e: String| format!("Cloud Filter cleanup failed, AeroCloud not disabled: {e}");
+    let _ = sync_badge::stop_badge_server().await;
+    let extra = vec![local_folder.clone()];
+    let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+    // On heal error the sidecar may not have been written: resetting the
+    // config now could lose the last persisted reference to a root whose
+    // deregistration failed, making a retry impossible. Refuse to disable
+    // before unregistering the packaged root so no partial disable occurs.
+    if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+        let e = heal.unwrap_err();
+        warn!("Cloud Filter heal on Disable failed: {}", e);
+        return Err(failed(e));
+    }
+    if crate::windows_packaging::is_packaged() {
+        tokio::task::spawn_blocking(move || {
+            cloud_filter_packaged::disable_and_unregister_packaged_root(&local_folder)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|e| {
+            warn!("Packaged Cloud Filter disable failed: {}", e);
+            failed(e)
+        })?;
+    }
+    Ok(())
+}
+
+/// Runs `closing`, all that a Disable or a move of the root does once the worker
+/// is stopped. When it fails, for any reason, the worker starts again with
+/// `restart`, if `stopped` says it owes one. One place for every error, so a step
+/// added to `closing` cannot leave AeroCloud on and stopped.
+async fn close_or_restart_background_sync<T>(
+    stopped: Option<u64>,
+    closing: impl std::future::Future<Output = Result<T, String>>,
+    restart: impl FnOnce(u64),
+) -> Result<T, String> {
+    let closed = closing.await;
+    if let (Err(_), Some(epoch)) = (&closed, stopped) {
+        restart(epoch);
+    }
+    closed
+}
+
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
 /// defaults. Re-enabling requires going through the setup wizard again. When it
 /// is refused, AeroCloud goes on as it was: the worker this stopped starts again
 /// as soon as it can ([`restart_background_sync_after_refusal`]), without
-/// holding back the answer.
+/// holding back the answer, and registers its root again. The roots go first: a
+/// setup closed over a root that stays would leave it without an owner.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
     let (_, stopped) = stop_background_sync_noting_epoch(app.clone()).await;
-    let refused = |reason: String| {
-        if let Some(epoch) = stopped {
-            restart_background_sync_after_refusal(app.clone(), epoch);
-        }
-        reason
+    let closing = async {
+        #[cfg(windows)]
+        release_cloud_filter_roots(previous.local_folder.clone()).await?;
+        end_setup()
     };
-
-    // Deregister the Cloud Filter roots this install registered (tracker
-    // #237): a root outlives its process, and Disable must not leave an
-    // orphan behind. Only roots verified as ours are removed.
-    #[cfg(windows)]
-    {
-        let _ = sync_badge::stop_badge_server().await;
-        let extra = vec![previous.local_folder.clone()];
-        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
-        // On heal error the sidecar may not have been written: resetting the
-        // config now could lose the last persisted reference to a root whose
-        // deregistration failed, making a retry impossible. Refuse to disable.
-        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
-            let e = heal.unwrap_err();
-            warn!("Cloud Filter heal on Disable failed: {}", e);
-            return Err(refused(format!(
-                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
-                e
-            )));
-        }
-    }
-
-    end_setup().map_err(refused)?;
+    let restart = |epoch| restart_background_sync_after_refusal(app.clone(), epoch);
+    close_or_restart_background_sync(stopped, closing, restart).await?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     emit_stop_status(&app, "disabled", "AeroCloud disabled");
@@ -29178,6 +29453,153 @@ fn get_default_cloud_folder_blocking() -> String {
     default_config.local_folder.to_string_lossy().to_string()
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryBackupNoticeDto {
+    original_path: String,
+    backup_path: String,
+}
+
+/// Return all unacknowledged durable recovery backup notices persisted in SQLite.
+/// Reading notices never deletes them; removal requires explicit UI acknowledgement.
+#[tauri::command]
+async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBackupNoticeDto>, String>
+{
+    tokio::task::spawn_blocking(|| {
+        crate::sync::list_all_pending_recovery_backup_notices().map(|rows| {
+            rows.into_iter()
+                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                    original_path,
+                    backup_path,
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| format!("list_pending_cloud_recovery_backup_notices task failed: {e}"))?
+}
+
+/// Explicitly acknowledge recovery backup notices after the UI has recorded them
+/// in the user-visible activity log, returning the exact identities confirmed
+/// as `acked = 1` in SQLite (including rows already acknowledged, while omitting
+/// absent/unpersisted fallback notices so the UI can retry them once persisted).
+#[tauri::command]
+async fn ack_cloud_recovery_backup_notices(
+    notices: Vec<RecoveryBackupNoticeDto>,
+) -> Result<Vec<RecoveryBackupNoticeDto>, String> {
+    let pairs: Vec<(String, String)> = notices
+        .into_iter()
+        .map(|n| (n.original_path, n.backup_path))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        crate::sync::ack_recovery_backup_notices_confirmed(&pairs).map(|rows| {
+            rows.into_iter()
+                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                    original_path,
+                    backup_path,
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| format!("ack_cloud_recovery_backup_notices task failed: {e}"))?
+}
+
+/// Invalidate sibling enabled pairs sharing the same local sync root after a
+/// packaged (MSIX) background cycle where at least one primary pair actually
+/// mutated local files (`Download`, `KeepBoth`, or `DeleteLocal`).
+///
+/// Unpackaged builds (`is_packaged == false`) return `false` without mutating
+/// the ledger so MSI/NSIS/portable scheduling stays untouched.
+///
+/// Each element in `primary_runs` is `(placed_key, ran_full_scan, wrote_local_files)`.
+/// Every pair `idx` is evaluated against every OTHER mutating run `other_idx != idx`:
+/// if another pair mutated local files and `idx` did not complete a full scan
+/// *after* `other_idx` (`!ran_full_scan || idx < other_idx`), `idx` is queued
+/// for reconciliation (including when `idx` itself ran an incremental pass that
+/// mutated another path). When no pair mutates local files, zero invalidations
+/// occur (no scan loops).
+fn reconcile_shared_root_local_mutations(
+    is_packaged: bool,
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    primary_runs: &[(String, bool, bool)],
+) -> bool {
+    if !is_packaged || primary_runs.len() <= 1 {
+        return false;
+    }
+    if !primary_runs.iter().any(|(_, _, wrote_local)| *wrote_local) {
+        return false;
+    }
+    let mut invalidated_any = false;
+    for (idx, (placed_key, ran_full_scan, _)) in primary_runs.iter().enumerate() {
+        let missed_other_mutation =
+            primary_runs
+                .iter()
+                .enumerate()
+                .any(|(other_idx, (_, _, other_wrote))| {
+                    *other_wrote && other_idx != idx && (!*ran_full_scan || idx < other_idx)
+                });
+        if missed_other_mutation {
+            ledger.request_full_scan(
+                placed_key,
+                "another enabled pair on the same sync root modified local files",
+            );
+            invalidated_any = true;
+        }
+    }
+    invalidated_any
+}
+
+/// On a shared packaged sync root (`primary_pair_count > 1`), withhold per-file
+/// `IN_SYNC` certification whenever the root's final outcome is not `Synced`
+/// (covering current-cycle sibling invalidations, prior ledger reconciliation
+/// debt, proof divergences, conflicts, and errors). Single-pair roots keep
+/// their per-file verified entries intact.
+fn finalize_packaged_scope_for_shared_root(
+    scope: &mut crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot,
+    primary_pair_count: usize,
+) {
+    if primary_pair_count > 1
+        && scope.root_outcome != crate::cloud_filter_packaged_policy::RootBadgeOutcome::Synced
+    {
+        scope.verified_entries.clear();
+    }
+}
+
+/// Invalidate enabled sibling pairs sharing `local_folder` when packaged
+/// (MSIX) manual `Sync Now` actually mutated local files (`Download`,
+/// `KeepBoth`, or `DeleteLocal`). Unpackaged builds return `false` without
+/// mutating the ledger.
+fn invalidate_shared_root_siblings_for_manual_sync(
+    is_packaged: bool,
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    local_folder: &std::path::Path,
+    mutator_key: &str,
+    enabled_configs: &[cloud_config::CloudConfig],
+) -> bool {
+    if !is_packaged {
+        return false;
+    }
+    let mut invalidated_any = false;
+    for other in enabled_configs {
+        if !crate::cloud_filter_packaged_policy::packaged_paths_equal(
+            &other.local_folder,
+            local_folder,
+        ) {
+            continue;
+        }
+        let other_key = cloud_scan_schedule::pair_key(other);
+        if other_key != mutator_key {
+            ledger.request_full_scan(
+                &other_key,
+                "manual Sync Now modified local files on a shared sync root",
+            );
+            invalidated_any = true;
+        }
+    }
+    invalidated_any
+}
+
 #[tauri::command]
 async fn trigger_cloud_sync(
     app: AppHandle,
@@ -29214,14 +29636,20 @@ async fn trigger_cloud_sync(
     if let Some(ref s) = store {
         cloud_provider_factory::apply_saved_profile_protocol(s, &mut cfg);
     }
-    // "Sync now" is a full scan, which `sync_one_config` records for the
-    // background scheduler under the key of the folder it opened.
-    let result =
-        cloud_service::sync_one_config(cfg, store.as_ref(), Some(app.clone()), false, Some(stop))
-            .await;
+    // "Sync now" is a full scan, which `sync_one_config_detailed` records for
+    // the background scheduler under the key of the folder it opened.
+    let outcome = cloud_service::sync_one_config_detailed(
+        cfg.clone(),
+        store.as_ref(),
+        Some(app.clone()),
+        false,
+        Some(stop),
+    )
+    .await;
 
-    match result {
-        Ok(result) => {
+    match outcome {
+        Ok(outcome) => {
+            let result = outcome.result;
             // Update global last sync timestamp so watcher cooldown applies
             LAST_SYNC_EPOCH.store(
                 std::time::SystemTime::now()
@@ -29230,7 +29658,29 @@ async fn trigger_cloud_sync(
                     .as_secs(),
                 Ordering::SeqCst,
             );
-            let summary = format!(
+            if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
+                let enabled_cfgs = enabled_cloud_configs();
+                let invalidated = {
+                    let mut guard = cloud_scan_schedule::ledger();
+                    invalidate_shared_root_siblings_for_manual_sync(
+                        true,
+                        &mut guard,
+                        &cfg.local_folder,
+                        &outcome.scheduler_key,
+                        &enabled_cfgs,
+                    )
+                };
+                if invalidated {
+                    let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+                        &cfg.local_folder,
+                        sync_badge::SyncBadgeState::New,
+                        Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
+                        None,
+                    )
+                    .await;
+                }
+            }
+            let base_summary = format!(
                 "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
                 result.uploaded,
                 result.downloaded,
@@ -29238,6 +29688,20 @@ async fn trigger_cloud_sync(
                 result.skipped,
                 result.errors.len()
             );
+            let summary = if outcome.preserved_backups.is_empty() {
+                base_summary
+            } else {
+                let pairs_text = outcome
+                    .preserved_backups
+                    .iter()
+                    .map(|(orig, bak)| format!("{orig} -> {bak}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{base_summary} (recovered with {} preserved backup(s): {pairs_text})",
+                    outcome.preserved_backups.len()
+                )
+            };
             info!("{}", summary);
             if !result.errors.is_empty() {
                 for err in &result.errors {
@@ -29286,6 +29750,19 @@ impl CloudSyncGuard {
             SYNC_RUNS.fetch_add(1, Ordering::SeqCst);
             Some(CloudSyncGuard(()))
         }
+    }
+
+    /// [`Self::acquire`], waiting up to `wait` for the sync that runs to end.
+    async fn acquire_within(wait: std::time::Duration) -> Option<Self> {
+        let free = async {
+            loop {
+                if let Some(guard) = Self::acquire() {
+                    return guard;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(wait, free).await.ok()
     }
 }
 
@@ -29340,7 +29817,13 @@ static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 fn note_background_sync_stop() -> u64 {
-    BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+    let stop_epoch = BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    // Advance the packaged badge stop-epoch barrier immediately when stop,
+    // pause, disable, root move, or quit claims the epoch (BEFORE awaiting
+    // worker drain), so a draining worker from an older epoch can never
+    // publish `Synced` or apply `IN_SYNC` during the drain window.
+    sync_badge::invalidate_packaged_badge_state_for_stop(stop_epoch);
+    stop_epoch
 }
 
 /// Whether AeroCloud was stopped (Stop, Pause, Disable) after this call, for a
@@ -29529,6 +30012,68 @@ fn mark_scheduled_tick_done() {
     }
 }
 
+fn build_cloud_sync_status_payload(
+    result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
+    status: &str,
+) -> serde_json::Value {
+    let base_message = format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded);
+    if preserved_backups.is_empty() {
+        serde_json::json!({
+            "status": status,
+            "message": base_message
+        })
+    } else {
+        let items: Vec<serde_json::Value> = preserved_backups
+            .iter()
+            .map(|(orig, bak)| {
+                serde_json::json!({
+                    "originalPath": orig,
+                    "backupPath": bak
+                })
+            })
+            .collect();
+        let summary = preserved_backups
+            .iter()
+            .map(|(orig, bak)| format!("{orig} -> {bak}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        serde_json::json!({
+            "status": status,
+            "message": format!(
+                "{base_message} (recovered with {} preserved backup(s): {summary})",
+                preserved_backups.len()
+            ),
+            "preservedBackups": items
+        })
+    }
+}
+
+fn build_cloud_sync_complete_payload(
+    result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
+) -> serde_json::Value {
+    let mut payload = serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({}));
+    if !preserved_backups.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            obj.insert(
+                "preserved_backups".to_string(),
+                serde_json::Value::Array(items),
+            );
+        }
+    }
+    payload
+}
+
 /// The `cloud-sync-status` a cycle ends with, and its tray icon. A pause or a
 /// Disable that came while it ran is on file and stays on screen, and a stopped
 /// worker is not `active`.
@@ -29631,12 +30176,17 @@ fn stop_ended_event() -> (serde_json::Value, Option<tray_badge::TrayBadgeState>)
 
 /// Report a visible background cycle: log, badges, tray, events. `stopped`:
 /// the worker was asked to stop while it ran.
+/// Returns `true` when packaged CFAPI badge commit detected a version/USN
+/// divergence and requires follow-up reconciliation.
 async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
+    worker_epoch: u64,
+    pre_cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
     stopped: bool,
-) {
+) -> bool {
     if !result.errors.is_empty() {
         warn!(
             "Background sync had errors ({}): first={:?}",
@@ -29661,18 +30211,59 @@ async fn finish_background_cycle(
         Ordering::SeqCst,
     );
 
+    let mut needs_badge_reconciliation = false;
     // Badge / tray use the (last) legacy config's local for now (Q4 full fanout later)
     {
         let local_folder = std::path::Path::new(&config.local_folder);
-        sync_badge::update_directory_state(
-            local_folder,
-            if result.errors.is_empty() {
-                sync_badge::SyncBadgeState::Synced
+        if crate::windows_packaging::is_packaged() {
+            if let Some(scope) = pre_cycle_scope {
+                use crate::cloud_filter_packaged_policy::RootBadgeOutcome;
+                let badge_state = match scope.root_outcome {
+                    RootBadgeOutcome::Synced => Some(sync_badge::SyncBadgeState::Synced),
+                    RootBadgeOutcome::Pending => Some(sync_badge::SyncBadgeState::New),
+                    RootBadgeOutcome::Conflict => Some(sync_badge::SyncBadgeState::Conflict),
+                    RootBadgeOutcome::Error => Some(sync_badge::SyncBadgeState::Error),
+                    RootBadgeOutcome::Unchanged => None,
+                };
+                if let Some(badge_state) = badge_state {
+                    let outcome = sync_badge::update_directory_state_with_scope_for_epoch(
+                        local_folder,
+                        badge_state,
+                        Some(worker_epoch),
+                        Some(scope),
+                    )
+                    .await;
+                    if outcome == sync_badge::PackagedBadgeCommitOutcome::NeedsReconciliation {
+                        needs_badge_reconciliation = true;
+                    }
+                }
             } else {
-                sync_badge::SyncBadgeState::Error
-            },
-        )
-        .await;
+                // Without a verified scope snapshot, never promote packaged
+                // files/root to Synced; only report non-Synced error/pending.
+                let fallback_state = if result.errors.is_empty() {
+                    sync_badge::SyncBadgeState::New
+                } else {
+                    sync_badge::SyncBadgeState::Error
+                };
+                let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+                    local_folder,
+                    fallback_state,
+                    Some(worker_epoch),
+                    None,
+                )
+                .await;
+            }
+        } else {
+            sync_badge::update_directory_state(
+                local_folder,
+                if result.errors.is_empty() {
+                    sync_badge::SyncBadgeState::Synced
+                } else {
+                    sync_badge::SyncBadgeState::Error
+                },
+            )
+            .await;
+        }
     }
 
     report_cycle_end(|| {
@@ -29682,15 +30273,27 @@ async fn finish_background_cycle(
         let (status, badge) = cycle_end_status(stopped, !result.errors.is_empty());
         tray_badge::update_tray_badge(app, badge);
 
-        let _ = app.emit(
-            "cloud-sync-status",
-            serde_json::json!({
-                "status": status,
-                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
-            }),
-        );
-        let _ = app.emit("cloud_sync_complete", result);
+        let status_payload = build_cloud_sync_status_payload(result, preserved_backups, status);
+        let _ = app.emit("cloud-sync-status", &status_payload);
+        if !preserved_backups.is_empty() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "cloud-sync-recovery-backup",
+                serde_json::json!({ "preservedBackups": items }),
+            );
+        }
+        let complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        let _ = app.emit("cloud_sync_complete", &complete_payload);
     });
+    needs_badge_reconciliation
 }
 
 /// Show AeroCloud as paused while it waits for its account, and as idle once
@@ -29748,9 +30351,54 @@ enum PairRun {
 /// while a cycle runs wait in the backlog; none is dropped.
 ///
 /// Creates its own provider connection per cycle to avoid conflicts with main UI.
+#[cfg(test)]
 async fn background_sync_worker(app: Option<AppHandle>) {
+    let worker_epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+    background_sync_worker_for_epoch(app, worker_epoch).await;
+}
+
+/// Shared full-scan reconciliation recorder used by both `PairRun::Full` and
+/// `PairRun::Incremental` fallback (`report.ran_full_scan == true`), ensuring
+/// identical reconciliation and retry rules on both paths (Contract B).
+fn record_full_scan_report_in_ledger(
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    report: &cloud_service::PairCycleReport,
+    started: std::time::Instant,
+    completed: std::time::Instant,
+    packaged: bool,
+) {
+    let has_errors = !report.result.errors.is_empty();
+    let has_conflicts = report.result.conflicts > 0;
+    let has_failed_paths = !report.failed_paths.is_empty();
+    let fully_reconciled = !has_errors
+        && !has_conflicts
+        && !has_failed_paths
+        && !report.has_pending_reconciliation
+        && !report.needs_retry_full_scan;
+    // Off the Store build, a scan without errors answers the request that asked
+    // for it, as complete as it can be: one that can never read everything
+    // would otherwise be asked for again without end.
+    let needs_retry = has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
+    let has_policy_or_non_auth_pending = report.has_pending_reconciliation && !needs_retry;
+    ledger.record_full_scan_reconciliation(
+        &report.placed_key,
+        started,
+        completed,
+        fully_reconciled,
+        needs_retry,
+        packaged,
+        has_policy_or_non_auth_pending,
+        has_conflicts,
+    );
+    if report.needs_retry_full_scan {
+        ledger.hold_full_scan_after_incomplete(&report.placed_key, completed);
+    }
+}
+
+async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: u64) {
     use cloud_scan_schedule::{choose_pair_job, ledger, pair_key, PairJob};
     use cloud_service::{IncrementalPrep, REMOTE_WORK_LIMIT};
+    ledger().forget_retry_waits();
 
     info!("Background sync worker started (Phase 3A+ engine)");
     let stop_token = background_sync_cancel_token();
@@ -30001,7 +30649,13 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 // wrote) needs no connection and no visible cycle.
                 let mut runs: Vec<(cloud_config::CloudConfig, PairRun)> = Vec::new();
                 let mut prep_errors: Vec<String> = Vec::new();
+                let mut root_prep_errors = false;
+                let mut root_prep_pending = false;
                 for (cfg, job) in jobs {
+                    let is_primary_root = crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                        &cfg.local_folder,
+                        &config.local_folder,
+                    );
                     let key = pair_key(&cfg);
                     let run = match job {
                         PairJob::FullScan => PairRun::Full,
@@ -30025,11 +30679,17 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                     hints,
                                 ) {
                                     Err(e) => {
+                                        if is_primary_root {
+                                            root_prep_errors = true;
+                                        }
                                         prep_errors.push(e);
                                         PairRun::Settled
                                     }
                                     Ok(IncrementalPrep::Settled { full_scan_wanted }) => {
                                         if let Some(reason) = full_scan_wanted {
+                                            if is_primary_root {
+                                                root_prep_pending = true;
+                                            }
                                             ledger().request_full_scan(&key, &reason);
                                         }
                                         PairRun::Settled
@@ -30040,6 +30700,9 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                         } else {
                                             // The scan the floor still holds back
                                             // covers these changes when it runs.
+                                            if is_primary_root {
+                                                root_prep_pending = true;
+                                            }
                                             ledger().request_full_scan(&key, &reason);
                                             PairRun::Settled
                                         }
@@ -30055,6 +30718,9 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                             PairRun::Full
                                         } else {
                                             if let Some(reason) = full_scan_wanted {
+                                                if is_primary_root {
+                                                    root_prep_pending = true;
+                                                }
                                                 ledger().request_full_scan(&key, &reason);
                                             }
                                             PairRun::Incremental {
@@ -30071,17 +30737,75 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                     runs.push((cfg, run));
                 }
 
+                let root_participated = root_prep_errors
+                    || root_prep_pending
+                    || runs.iter().any(|(cfg, run)| {
+                        crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                            &cfg.local_folder,
+                            &config.local_folder,
+                        ) && matches!(run, PairRun::Full | PairRun::Incremental { .. })
+                    });
+                let mut root_has_errors = root_prep_errors;
+                let mut root_has_conflicts = false;
+                let mut root_has_pending_work = root_prep_pending;
+                let mut root_verified_accumulator =
+                    crate::cloud_filter_packaged_policy::PackagedRootVerifiedEntryAccumulator::default(
+                    );
+
+                // Real engine activity (tray/UI events) stays separate from
+                // packaged badge-only pending notifications on pure deferred passes.
                 let visible = !prep_errors.is_empty()
                     || runs
                         .iter()
                         .any(|(_, run)| matches!(run, PairRun::Full | PairRun::Incremental { .. }));
+                let packaged_badge_visible =
+                    crate::windows_packaging::is_packaged() && (visible || root_prep_pending);
                 let mut retry_paths: Vec<std::path::PathBuf> = Vec::new();
                 let mut agg = empty_sync_result();
+                let mut agg_preserved_backups: Vec<(String, String)> = Vec::new();
                 agg.errors.extend(prep_errors);
                 // The ledger key each run's writes belong to: the config the
                 // connection opened, which a `~/...` folder placed during
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
+                // Per-primary-root run summary: `(placed_key, ran_full_scan, wrote_local_files)`.
+                let mut primary_run_summaries: Vec<(String, bool, bool)> = Vec::new();
+
+                // Capture every active pair's exclusion rule set governing
+                // `config.local_folder` so multi-pair rules are evaluated
+                // independently (`Skip > WalkOnly > Include`). `verified_entries`
+                // holds ONLY explicitly verified entries with version proofs;
+                // an empty list NEVER authorizes a tree walk.
+                let mut pre_cycle_scope = if packaged_badge_visible {
+                    let rule_sets: Vec<
+                        crate::cloud_filter_packaged_policy::PackagedExclusionRuleSet,
+                    > = runs
+                        .iter()
+                        .filter(|(cfg, _)| {
+                            crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                                &cfg.local_folder,
+                                &config.local_folder,
+                            )
+                        })
+                        .map(|(cfg, _)| {
+                            crate::cloud_filter_packaged_policy::PackagedExclusionRuleSet {
+                                excluded_folders: cfg.excluded_folders.clone(),
+                                exclude_patterns: cfg.exclude_patterns.clone(),
+                            }
+                        })
+                        .collect();
+                    Some(
+                        crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot {
+                            rule_sets,
+                            aeroignore_snapshots: Vec::new(),
+                            verified_entries: Vec::new(),
+                            root_outcome:
+                                crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged,
+                        },
+                    )
+                } else {
+                    None
+                };
 
                 if visible {
                     let trigger_label = if startup {
@@ -30107,7 +30831,18 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             }),
                         );
                     }
-                    {
+                    if crate::windows_packaging::is_packaged() {
+                        if root_participated {
+                            let local_folder = std::path::Path::new(&config.local_folder);
+                            let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+                                local_folder,
+                                sync_badge::SyncBadgeState::Syncing,
+                                Some(worker_epoch),
+                                None,
+                            )
+                            .await;
+                        }
+                    } else {
                         let local_folder = std::path::Path::new(&config.local_folder);
                         sync_badge::update_directory_state(
                             local_folder,
@@ -30147,27 +30882,38 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                 Some(stop.clone()),
                             )
                             .await;
-                            // A full scan answers the floor whatever its outcome:
-                            // it is the traversal the floor spaces out, recorded
-                            // under the key of the config it opened. Keep any
-                            // pending watcher-gap reconciliation armed with retry
-                            // backoff if the scan failed to connect or reported
-                            // errors so gap edits still sync once connectivity
-                            // returns without a second watcher event (7Abf1K).
-                            let scan_key = match &outcome {
-                                Ok(report) => report.placed_key.as_str(),
-                                Err(e) => e.placed_key.as_str(),
-                            };
-                            let scan_succeeded = outcome
-                                .as_ref()
-                                .is_ok_and(|report| report.result.errors.is_empty());
-                            ledger().record_full_scan_attempt(scan_key, started, scan_succeeded);
-                            // A scan that failed read nothing: the pair's changes
-                            // stay in the backlog, for the next pass to try.
-                            *run = if outcome.is_ok() {
-                                PairRun::Full
-                            } else {
-                                PairRun::Idle
+                            // Unified full-scan reconciliation contract (Contract B).
+                            let completed = tokio::time::Instant::now().into_std();
+                            match &outcome {
+                                Ok(report) => {
+                                    let mut guard = ledger();
+                                    record_full_scan_report_in_ledger(
+                                        &mut guard,
+                                        report,
+                                        started,
+                                        completed,
+                                        crate::windows_packaging::is_packaged(),
+                                    );
+                                }
+                                Err(e) => {
+                                    ledger().record_full_scan_reconciliation(
+                                        &e.placed_key,
+                                        started,
+                                        completed,
+                                        false,
+                                        true,
+                                        crate::windows_packaging::is_packaged(),
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
+                            // A scan that failed read nothing, and one that could
+                            // not read everything may have missed them: the pair's
+                            // changes stay in the backlog, for the next pass.
+                            *run = match &outcome {
+                                Ok(report) if !report.needs_retry_full_scan => PairRun::Full,
+                                _ => PairRun::Idle,
                             };
                             Some(outcome)
                         }
@@ -30198,7 +30944,17 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                         }
                                     }
                                     if report.ran_full_scan {
-                                        ledger().record_full_scan(&report.placed_key, started);
+                                        {
+                                            let completed = tokio::time::Instant::now().into_std();
+                                            let mut guard = ledger();
+                                            record_full_scan_report_in_ledger(
+                                                &mut guard,
+                                                report,
+                                                started,
+                                                completed,
+                                                crate::windows_packaging::is_packaged(),
+                                            );
+                                        }
                                         *run = PairRun::Full;
                                     }
                                 }
@@ -30226,15 +30982,89 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             None
                         }
                     };
-                    cycle_keys.push(match &outcome {
+                    let placed_key_for_run = match &outcome {
                         Some(Ok(report)) => report.placed_key.clone(),
                         Some(Err(e)) => e.placed_key.clone(),
                         None => key.clone(),
-                    });
+                    };
+                    let is_primary_root_pair =
+                        crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                            &cfg.local_folder,
+                            &config.local_folder,
+                        );
+                    if is_primary_root_pair {
+                        let (completed_clean_full_scan, wrote_local_files) = match &outcome {
+                            Some(Ok(report)) => (
+                                report.ran_full_scan
+                                    && report.result.errors.is_empty()
+                                    && !report.has_pending_reconciliation
+                                    && !report.needs_retry_full_scan
+                                    && report.failed_paths.is_empty(),
+                                report.wrote_local_files,
+                            ),
+                            _ => (false, false),
+                        };
+                        primary_run_summaries.push((
+                            placed_key_for_run.clone(),
+                            completed_clean_full_scan,
+                            wrote_local_files,
+                        ));
+                    }
+                    cycle_keys.push(placed_key_for_run);
                     match outcome {
                         Some(Ok(report)) => {
                             if let Some(traits) = report.traits {
                                 ledger().learn(&report.placed_key, traits);
+                            }
+                            if !report.ran_full_scan {
+                                if report.result.conflicts > 0 {
+                                    ledger().note_unresolved_conflicts(&report.placed_key);
+                                }
+                                if crate::windows_packaging::is_packaged() {
+                                    if report.needs_retry_full_scan {
+                                        ledger().request_full_scan(
+                                            &report.placed_key,
+                                            "incremental cycle left unverified renames or deferred paths",
+                                        );
+                                    } else if report.has_pending_reconciliation {
+                                        ledger().note_awaiting_reconciliation(&report.placed_key);
+                                    }
+                                }
+                            }
+                            if crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                                &cfg.local_folder,
+                                &config.local_folder,
+                            ) {
+                                if !report.result.errors.is_empty() {
+                                    root_has_errors = true;
+                                }
+                                if report.result.conflicts > 0 {
+                                    root_has_conflicts = true;
+                                }
+                                if report.has_pending_reconciliation
+                                    || report.needs_retry_full_scan
+                                    || !report.failed_paths.is_empty()
+                                {
+                                    root_has_pending_work = true;
+                                }
+                                if let Some(scope) = pre_cycle_scope.as_mut() {
+                                    for raw in report.aeroignore_snapshots {
+                                        if !scope.aeroignore_snapshots.contains(&raw) {
+                                            scope.aeroignore_snapshots.push(raw);
+                                        }
+                                    }
+                                    if root_verified_accumulator.merge_pair_entries(
+                                        &report.placed_key,
+                                        report.verified_entries,
+                                    ) {
+                                        root_has_pending_work = true;
+                                    }
+                                }
+                            }
+                            for backup_entry in report.preserved_backups {
+                                if !agg_preserved_backups.contains(&backup_entry) {
+                                    agg_preserved_backups.push(backup_entry);
+                                }
                             }
                             let r = report.result;
                             agg.uploaded += r.uploaded;
@@ -30248,6 +31078,12 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             agg.file_details.extend(r.file_details);
                         }
                         Some(Err(e)) => {
+                            if crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                                &cfg.local_folder,
+                                &config.local_folder,
+                            ) {
+                                root_has_errors = true;
+                            }
                             if let Some(traits) = e.traits {
                                 ledger().learn(&e.placed_key, traits);
                             }
@@ -30272,13 +31108,130 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                         (key.clone(), cfg.local_folder.as_path(), covered)
                     })
                     .collect();
+                let primary_pair_keys: Vec<String> = runs
+                    .iter()
+                    .zip(&cycle_keys)
+                    .filter(|((cfg, _), _)| {
+                        crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                            &cfg.local_folder,
+                            &config.local_folder,
+                        )
+                    })
+                    .map(|(_, placed_key)| placed_key.clone())
+                    .collect();
+                if crate::windows_packaging::is_packaged() {
+                    let mut guard = ledger();
+                    if reconcile_shared_root_local_mutations(
+                        true,
+                        &mut guard,
+                        &primary_run_summaries,
+                    ) {
+                        root_has_pending_work = true;
+                    }
+                }
+                if let Some(scope) = pre_cycle_scope.as_mut() {
+                    if root_verified_accumulator.has_diverged_paths() {
+                        root_has_pending_work = true;
+                        let mut guard = ledger();
+                        for superseded_key in root_verified_accumulator.superseded_pair_keys() {
+                            guard.request_full_scan(
+                                &superseded_key,
+                                "another enabled pair on the same sync root changed a verified file",
+                            );
+                        }
+                    }
+                    scope.verified_entries = root_verified_accumulator.into_verified_entries();
+                    if retry_paths
+                        .iter()
+                        .any(|path| path.starts_with(&config.local_folder))
+                    {
+                        root_has_pending_work = true;
+                    }
+                    {
+                        let ledger = ledger();
+                        for placed_key in &primary_pair_keys {
+                            if ledger.has_unreconciled_badge_state(placed_key) {
+                                root_has_pending_work = true;
+                            }
+                            if ledger.has_unresolved_conflicts(placed_key) {
+                                root_has_conflicts = true;
+                            }
+                        }
+                    }
+                    scope.root_outcome =
+                        crate::cloud_filter_packaged_policy::resolve_root_badge_outcome(
+                            root_participated,
+                            root_has_errors,
+                            root_has_conflicts,
+                            root_has_pending_work,
+                        );
+                    finalize_packaged_scope_for_shared_root(scope, primary_pair_keys.len());
+                }
+
                 backlog.settle(&roots, std_now);
                 backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
                     let stopped = stop_token.is_cancelled();
-                    finish_background_cycle(app.as_ref(), &config, &agg, stopped).await;
+                    let needs_reconcile = finish_background_cycle(
+                        app.as_ref(),
+                        &config,
+                        &agg,
+                        &agg_preserved_backups,
+                        worker_epoch,
+                        pre_cycle_scope,
+                        stopped,
+                    )
+                    .await;
+                    if needs_reconcile {
+                        let now = tokio::time::Instant::now().into_std();
+                        let mut guard = ledger();
+                        for placed_key in &primary_pair_keys {
+                            guard.request_full_scan_with_backoff(
+                                placed_key,
+                                "packaged Explorer badge verification diverged at commit",
+                                now,
+                            );
+                        }
+                    } else {
+                        let mut guard = ledger();
+                        for placed_key in &primary_pair_keys {
+                            guard.note_badges_held(placed_key);
+                        }
+                    }
                     last_sync_completed = tokio::time::Instant::now();
+                } else if packaged_badge_visible {
+                    // Pure deferred pass (e.g. primary root held back by floor
+                    // with no active runs): publish ONLY the packaged Pending
+                    // badge with an empty verified list, without emitting fake
+                    // sync completion events or tray spinners (Group 8).
+                    if let Some(scope) = pre_cycle_scope {
+                        let badge_state = match scope.root_outcome {
+                            crate::cloud_filter_packaged_policy::RootBadgeOutcome::Pending => {
+                                Some(sync_badge::SyncBadgeState::New)
+                            }
+                            crate::cloud_filter_packaged_policy::RootBadgeOutcome::Conflict => {
+                                Some(sync_badge::SyncBadgeState::Conflict)
+                            }
+                            crate::cloud_filter_packaged_policy::RootBadgeOutcome::Error => {
+                                Some(sync_badge::SyncBadgeState::Error)
+                            }
+                            crate::cloud_filter_packaged_policy::RootBadgeOutcome::Synced
+                            | crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged => {
+                                None
+                            }
+                        };
+                        if let Some(badge_state) = badge_state {
+                            let local_folder = std::path::Path::new(&config.local_folder);
+                            let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+                                local_folder,
+                                badge_state,
+                                Some(worker_epoch),
+                                Some(scope),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }
@@ -30455,13 +31408,13 @@ where
 /// concurrent start or superseded recovery never touches either (7AOzF5,
 /// 7AUFnH, 7AWzX_). Returns the admitted stop epoch so callers can skip stale
 /// `active` status emits if a Pause/Stop superseded this start (7AWzX4).
-async fn admit_background_sync_worker_for_epoch_with_exiting_typed<F>(
+async fn admit_background_sync_worker_for_epoch_with_exiting_typed_epoch<F>(
     exiting: &std::sync::atomic::AtomicBool,
     expected_epoch: Option<u64>,
     spawn: F,
 ) -> Result<u64, SyncRestartError>
 where
-    F: FnOnce() -> tokio::task::JoinHandle<()>,
+    F: FnOnce(u64) -> tokio::task::JoinHandle<()>,
 {
     let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
     if exiting.load(Ordering::SeqCst) {
@@ -30486,8 +31439,25 @@ where
     let admitted_epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
     reset_background_sync_cancel_token();
     BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
-    guard.handle = Some(spawn());
+    guard.handle = Some(spawn(admitted_epoch));
     Ok(admitted_epoch)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker_for_epoch_with_exiting_typed<F>(
+    exiting: &std::sync::atomic::AtomicBool,
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, SyncRestartError>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch_with_exiting_typed_epoch(
+        exiting,
+        expected_epoch,
+        move |_| spawn(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -30518,13 +31488,50 @@ where
     admit_background_sync_worker_for_epoch(None, spawn).await
 }
 
+/// Propagate a packaged badge `NeedsReconciliation` outcome (such as a
+/// post-register replay divergence) to every enabled pair governing `root`,
+/// arming a full-scan request with backoff.
+fn request_reconciliation_for_root_pairs(
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    root: &std::path::Path,
+    configs: &[cloud_config::CloudConfig],
+    now: std::time::Instant,
+    reason: &str,
+) -> usize {
+    let mut armed = 0usize;
+    for cfg in configs {
+        if crate::cloud_filter_packaged_policy::packaged_paths_equal(&cfg.local_folder, root) {
+            let key = cloud_scan_schedule::pair_key(cfg);
+            ledger.request_full_scan_with_backoff(&key, reason, now);
+            armed += 1;
+        }
+    }
+    armed
+}
+
 async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
     do_start_background_sync_for_epoch_typed(app, None)
         .await
         .map_err(SyncRestartError::into_string)
 }
 
+/// Internal start helper for callers that ALREADY hold `CLOUD_LIFECYCLE_LOCK`
+/// (`save_cloud_config_cmd`, `resume_aerocloud`) to prevent self-deadlock.
+async fn do_start_background_sync_unlocked(app: AppHandle) -> Result<String, String> {
+    do_start_background_sync_for_epoch_typed_unlocked(app, None)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
 async fn do_start_background_sync_for_epoch_typed(
+    app: AppHandle,
+    expected_epoch: Option<u64>,
+) -> Result<String, SyncRestartError> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+    do_start_background_sync_for_epoch_typed_unlocked(app, expected_epoch).await
+}
+
+async fn do_start_background_sync_for_epoch_typed_unlocked(
     app: AppHandle,
     expected_epoch: Option<u64>,
 ) -> Result<String, SyncRestartError> {
@@ -30559,12 +31566,12 @@ async fn do_start_background_sync_for_epoch_typed(
     // stop_background_sync can await a clean exit. The admission decision,
     // epoch check (for a recovery after a refusal), cancel-token reset, and flag
     // write happen inside the same locked section.
-    let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
+    let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed_epoch(
         &EXITING,
         expected_epoch,
-        move || {
+        move |worker_epoch| {
             tokio::spawn(async move {
-                background_sync_worker(Some(app_clone)).await;
+                background_sync_worker_for_epoch(Some(app_clone), worker_epoch).await;
             })
         },
     )
@@ -30577,9 +31584,56 @@ async fn do_start_background_sync_for_epoch_typed(
         warn!("Badge server failed to start (non-fatal): {}", e);
     }
 
-    // Register sync root so files in local folder show green badge
+    // Register sync root so files in local folder show Explorer badges.
+    // In packaged (MSIX) mode guard against a concurrent Stop/Pause so a late
+    // registration cannot leave a connected provider after the worker stopped.
     let local_folder = std::path::PathBuf::from(&config.local_folder);
-    sync_badge::register_sync_root(local_folder).await;
+    if crate::windows_packaging::is_packaged() {
+        if crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
+            admitted_epoch,
+            BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+        ) {
+            let replay_outcome = sync_badge::register_sync_root_for_epoch(
+                local_folder.clone(),
+                admitted_epoch,
+                move || {
+                    crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
+                        admitted_epoch,
+                        BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                        BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+                    )
+                },
+            )
+            .await;
+            if replay_outcome == sync_badge::PackagedBadgeCommitOutcome::NeedsReconciliation {
+                let configs = enabled_cloud_configs();
+                let mut guard = cloud_scan_schedule::ledger();
+                let _ = request_reconciliation_for_root_pairs(
+                    &mut guard,
+                    &local_folder,
+                    &configs,
+                    std::time::Instant::now(),
+                    "packaged post-register badge replay diverged",
+                );
+            }
+            if crate::cloud_filter_packaged_policy::should_disconnect_after_late_packaged_registration(
+                admitted_epoch,
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            ) {
+                sync_badge::disconnect_packaged_sync_roots_for_stale_epoch(admitted_epoch, || {
+                    (
+                        BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                        BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+                    )
+                })
+                .await;
+            }
+        }
+    } else {
+        sync_badge::register_sync_root(local_folder).await;
+    }
 
     // Emit status only if no Pause/Stop superseded this start while the badge
     // server and sync root were starting (7AWzX4).
@@ -30776,18 +31830,23 @@ enum StopWorkerState {
     StillDraining,
 }
 
+/// What a stop of the background sync worker left behind.
+struct StoppedWorker {
+    state: StopWorkerState,
+    /// The epoch of this stop.
+    epoch: u64,
+    /// The same epoch when the worker was running before the stop, or when a
+    /// recovery the stop cancels still owed its restart: for a caller that may
+    /// have to start it again (`disable_aerocloud`).
+    restart: Option<u64>,
+}
+
 /// Core stop transition shared by `stop_background_sync`, `pause_aerocloud`,
 /// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
 /// cannot claim restart ownership (7AWzX9), and waits for any active drain
 /// instead of returning `NotRunning` (7AWzX_).
-///
-/// Also returns the epoch of this stop when the worker was running before it, or
-/// when a recovery this stop cancels still owed its restart: for a caller that
-/// may have to start it again (`disable_aerocloud`).
-async fn stop_background_sync_worker(
-    timeout: std::time::Duration,
-) -> (StopWorkerState, Option<u64>) {
-    let (should_wait, stopped) = {
+async fn stop_background_sync_worker(timeout: std::time::Duration) -> StoppedWorker {
+    let (should_wait, epoch, restart) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
         // Read before the epoch moves: the recovery gives up when it sees that.
         let owed = *restart_owed();
@@ -30800,6 +31859,7 @@ async fn stop_background_sync_worker(
         }
         (
             was_running || has_worker,
+            epoch,
             (was_running || owed == Some(epoch - 1)).then_some(epoch),
         )
     };
@@ -30810,12 +31870,16 @@ async fn stop_background_sync_worker(
     } else {
         StopWorkerState::StillDraining
     };
-    (state, stopped)
+    StoppedWorker {
+        state,
+        epoch,
+        restart,
+    }
 }
 
 #[cfg(test)]
 async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    stop_background_sync_worker(timeout).await.0
+    stop_background_sync_worker(timeout).await.state
 }
 
 #[tauri::command]
@@ -30823,23 +31887,39 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     stop_background_sync_noting_epoch(app).await.0
 }
 
-/// [`stop_background_sync`], with the epoch that
-/// [`stop_background_sync_worker`] returns.
+/// [`stop_background_sync`], with [`StoppedWorker::restart`].
 async fn stop_background_sync_noting_epoch(
     app: AppHandle,
 ) -> (Result<String, String>, Option<u64>) {
     // Await the worker with a bounded grace window. Only emit `idle` when the
     // worker actually exited; if it is still running past the timeout, keep
     // the handle tracked so the quit guard still refuses exit until it drains.
-    let (worker_state, stopped) =
-        stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
+    let StoppedWorker {
+        state: worker_state,
+        epoch: stop_epoch,
+        restart: stopped,
+    } = stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
+        sync_badge::disconnect_packaged_sync_roots_for_stop(stop_epoch, || {
+            (
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            )
+        })
+        .await;
         return (Ok("Background sync not running".to_string()), stopped);
     }
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
+    sync_badge::disconnect_packaged_sync_roots_for_stop(stop_epoch, || {
+        (
+            BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+        )
+    })
+    .await;
 
     if worker_state == StopWorkerState::StillDraining {
         return (
@@ -30869,7 +31949,7 @@ async fn stop_background_sync_noting_epoch(
 mod background_sync_quit_guard_tests {
     use super::*;
 
-    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    pub(crate) static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
@@ -30897,12 +31977,29 @@ mod background_sync_quit_guard_tests {
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
     }
 
-    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    /// The state the app starts from: no worker, no restart owed, no stop since
+    /// the last one a test asked for. The barrier of the badges only goes up,
+    /// so the count does not start again from 0.
     async fn as_at_startup() {
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        let stops = sync_badge::current_packaged_stop_epoch_barrier();
+        BACKGROUND_SYNC_STOP_EPOCH.store(stops, Ordering::SeqCst);
         *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
         *restart_owed() = None;
+    }
+
+    /// The badges of a worker started after a stop are published, whatever the
+    /// tests before this one did.
+    #[tokio::test]
+    async fn a_worker_started_after_a_stop_publishes_its_badges() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        note_background_sync_stop();
+        note_background_sync_stop();
+        as_at_startup().await;
+        let epoch = note_background_sync_stop();
+        let root = format!("c:/test/after-a-stop-{}", uuid::Uuid::new_v4().simple());
+        let seq = sync_badge::record_packaged_badge_publication_seq(&root, Some(epoch));
+        assert_eq!(seq, 1);
     }
 
     /// Run a worker whose last transfer ends when the returned handle is notified.
@@ -30942,8 +32039,15 @@ mod background_sync_quit_guard_tests {
         exiting: &'static AtomicBool,
         active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
     ) -> Option<tokio::task::JoinHandle<bool>> {
-        let (_, stopped) = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
-        stopped.map(|epoch| recover_with_an_idle_worker(exiting, active, epoch))
+        let stop = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
+        let mut recovery = None;
+        let closing = async { Err::<(), _>("refused".to_string()) };
+        let refused = close_or_restart_background_sync(stop.restart, closing, |epoch| {
+            recovery = Some(recover_with_an_idle_worker(exiting, active, epoch));
+        })
+        .await;
+        assert_eq!(refused, Err("refused".to_string()));
+        recovery
     }
 
     /// Whether a recovery restarted the worker, once it has ended.
@@ -30976,6 +32080,224 @@ mod background_sync_quit_guard_tests {
         transfer.notify_one();
         assert!(restarted(recovery).await, "sync stayed stopped");
         assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    /// `stop_background_sync_noting_epoch`, on the worker alone.
+    async fn stop_for_a_move(
+        timeout: std::time::Duration,
+    ) -> (Result<String, String>, Option<u64>) {
+        let stop = stop_background_sync_worker(timeout).await;
+        let answer = match stop.state {
+            StopWorkerState::StillDraining => Err("Background sync is still stopping".to_string()),
+            _ => Ok("Stopped".to_string()),
+        };
+        (answer, stop.restart)
+    }
+
+    /// Moves the packaged root from `/old` to `/new` with the real stop. The
+    /// second value is the restart the failed move asked for.
+    async fn move_the_root(
+        timeout: std::time::Duration,
+        restored: Result<(), String>,
+    ) -> (
+        Result<(CloudConfig, bool), String>,
+        Option<tokio::task::JoinHandle<bool>>,
+    ) {
+        let folder = |folder: &str| CloudConfig {
+            enabled: true,
+            local_folder: folder.into(),
+            ..CloudConfig::default()
+        };
+        let mut recovery = None;
+        let moved = execute_packaged_root_move_save(
+            folder("/new"),
+            folder("/old"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: || Ok(folder("/old")),
+                stop_worker: || stop_for_a_move(timeout),
+                restore_old_root: |_| async { restored },
+                commit_save: |config, _| async { Ok(config) },
+                recover_still_valid_root: |_, _| async { Err("not registered".to_string()) },
+                restart_after_refusal: |epoch| {
+                    recovery = Some(recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, epoch));
+                },
+            },
+        )
+        .await;
+        (moved, recovery)
+    }
+
+    /// The stop of a move gives up on a transfer that takes too long, but the
+    /// worker was told to stop all the same: it must start again once it ends.
+    #[tokio::test]
+    async fn a_root_move_refused_by_a_long_transfer_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let (moved, recovery) = move_the_root(std::time::Duration::from_millis(30), Ok(())).await;
+        assert!(moved.unwrap_err().contains("still stopping"));
+        transfer.notify_one();
+        assert!(restarted(recovery).await);
+        assert_eq!(*restart_owed(), None);
+        stop_what_runs().await;
+    }
+
+    /// A "Sync now" still on a file keeps the old root as it is: the move is
+    /// refused before the root is touched, and nothing is saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_move_does_not_touch_the_root_under_a_running_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let sync_now = CloudSyncGuard::acquire().expect("setup: no sync runs");
+        let touched = Err("the old root was touched".to_string());
+        let (moved, _) = move_the_root(std::time::Duration::from_secs(5), touched).await;
+        drop(sync_now);
+        let refusal = moved.unwrap_err();
+        assert!(refusal.contains("still running"), "{refusal}");
+    }
+
+    /// One that ends in time only delays the move, which leaves the way free
+    /// for the next sync.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_move_waits_for_a_sync_that_ends() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let sync_now = CloudSyncGuard::acquire().expect("setup: no sync runs");
+        let ended = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            drop(sync_now);
+        });
+        let (moved, _) = move_the_root(std::time::Duration::from_secs(5), Ok(())).await;
+        assert!(ended.is_finished(), "moved while the sync was running");
+        assert!(moved.is_ok(), "{moved:?}");
+        assert!(CloudSyncGuard::acquire().is_some(), "the way is free again");
+    }
+
+    /// The old root is not given back and its recovery fails too: AeroCloud is
+    /// still on, so the worker still starts again.
+    #[tokio::test]
+    async fn a_root_move_whose_recovery_fails_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        worker_with_a_transfer().await.notify_one();
+        let locked = Err("desktop.ini locked".to_string());
+        let (moved, recovery) = move_the_root(std::time::Duration::from_secs(5), locked).await;
+        assert!(moved.unwrap_err().contains("desktop.ini locked"));
+        assert!(restarted(recovery).await);
+        stop_what_runs().await;
+    }
+
+    /// A refused Disable still owes a restart when the root is moved. The stop
+    /// of the move cancels that recovery, so the move takes the restart over,
+    /// though no worker runs at that moment.
+    #[tokio::test]
+    async fn a_root_move_takes_over_the_restart_a_refused_disable_owes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let owed_by_the_disable = refused_disable().await;
+        assert!(owed_by_the_disable.is_some());
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        transfer.notify_one();
+        let (moved, recovery) = move_the_root(std::time::Duration::from_secs(5), Ok(())).await;
+        let (_, restart_on_the_new_root) = moved.unwrap();
+        assert!(restart_on_the_new_root);
+        assert!(recovery.is_none());
+        assert!(!restarted(owed_by_the_disable).await);
+        stop_what_runs().await;
+    }
+
+    /// Disable has more than one step that can refuse: the Explorer roots, then
+    /// the setup. Whichever does, the worker starts again; when none does, it
+    /// stays stopped and owes nothing.
+    #[tokio::test]
+    async fn a_disable_refused_at_any_step_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        for refused_step in [Some(1), Some(2), None] {
+            as_at_startup().await;
+            worker_with_a_transfer().await.notify_one();
+            let stop = stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
+            let step = |n| match refused_step {
+                Some(step) if step == n => Err(format!("step {n} refused")),
+                _ => Ok(()),
+            };
+            let mut recovery = None;
+            let closing = async {
+                step(1)?;
+                step(2)
+            };
+            let closed = close_or_restart_background_sync(stop.restart, closing, |epoch| {
+                recovery = Some(recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, epoch));
+            })
+            .await;
+            let refusal = refused_step.map(|n| format!("step {n} refused"));
+            assert_eq!(closed.err(), refusal);
+            assert_eq!(
+                restarted(recovery).await,
+                refused_step.is_some(),
+                "refused step: {refused_step:?}"
+            );
+            assert_eq!(*restart_owed(), None);
+            stop_what_runs().await;
+        }
+    }
+
+    /// Disable takes the Explorer root away before the step that can still
+    /// refuse, so the start after the refusal must be allowed to register it
+    /// again, and the start from before the Disable must not. The registration
+    /// itself is Windows code.
+    #[tokio::test]
+    async fn the_start_after_a_refused_disable_may_register_the_root_again() {
+        use crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration;
+        let may_register = |admitted_epoch| {
+            should_proceed_with_packaged_registration(
+                admitted_epoch,
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            )
+        };
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let before = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+        worker_with_a_transfer().await.notify_one();
+        assert!(may_register(before));
+        let admitted = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stop = stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
+        assert!(!may_register(stop.epoch), "nothing runs during the Disable");
+        let mut recovery = None;
+        let closing = async { Err::<(), _>("refused".to_string()) };
+        let refused = close_or_restart_background_sync(stop.restart, closing, |epoch| {
+            let admitted = admitted.clone();
+            let start = move || {
+                let admitted = admitted.clone();
+                async move {
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &EXITING,
+                        Some(epoch),
+                        || {
+                            let stop = background_sync_cancel_token();
+                            tokio::spawn(async move { stop.cancelled().await })
+                        },
+                    )
+                    .await
+                    .map(|epoch| *admitted.lock().unwrap() = Some(epoch))
+                }
+            };
+            recovery = Some(spawn_background_sync_recovery(
+                &EXITING,
+                &EXIT_ACTIVE,
+                epoch,
+                start,
+            ));
+        })
+        .await;
+        assert!(refused.is_err());
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        let after = admitted.lock().unwrap().expect("a start was admitted");
+        assert!(may_register(after), "the root would stay unregistered");
+        assert!(!may_register(before), "a start from before the Disable");
         stop_what_runs().await;
     }
 
@@ -33495,7 +34817,7 @@ mod background_sync_quit_guard_tests {
             );
 
             let state = stop_background_sync_worker(Duration::from_secs(60)).await;
-            assert_eq!(state.0, StopWorkerState::Stopped);
+            assert_eq!(state.state, StopWorkerState::Stopped);
             as_at_startup().await;
             LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
         });
@@ -33577,7 +34899,7 @@ mod background_sync_quit_guard_tests {
                     ftp.control.release_upload_reply.notify_one();
                 }
             );
-            assert_eq!(state.0, StopWorkerState::Stopped, "{after_the_stop}");
+            assert_eq!(state.state, StopWorkerState::Stopped, "{after_the_stop}");
             match after_the_stop {
                 "pause" => cloud_config::with_cloud_config_mut(|c| {
                     c.paused = true;
@@ -33719,12 +35041,12 @@ mod background_sync_quit_guard_tests {
             let result = empty_sync_result();
             let first = CloudSyncGuard::acquire().expect("setup: no other sync");
             let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
-            finish_background_cycle(None, &config, &result, true).await;
+            finish_background_cycle(None, &config, &result, &[], 0, None, true).await;
             assert!(!a_later_run_reported(stopped_run), "its own end");
             drop(first);
             let second = CloudSyncGuard::acquire().expect("setup: free again");
             assert!(!a_later_run_reported(stopped_run), "still running");
-            finish_background_cycle(None, &config, &result, false).await;
+            finish_background_cycle(None, &config, &result, &[], 0, None, false).await;
             drop(second);
             assert!(a_later_run_reported(stopped_run), "a newer end is lost");
         });
@@ -34299,6 +35621,1174 @@ mod background_sync_quit_guard_tests {
         let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok::<(), String>(()) }).await;
         assert!(PREPARED_QUIT.lock().await.is_none());
         assert!(CloudSyncGuard::acquire().is_some());
+    }
+
+    /// Group 3 (Contract C) regression: moving an active packaged AeroCloud
+    /// root validates the current on-disk config first, restores the ACTUAL
+    /// old root before committing the new path, keeps the old config intact on
+    /// blocked restore so retry works, recovers from the still-valid config if
+    /// commit fails after restore (surfacing any reactivation error), and
+    /// serializes concurrent folder moves with Disable via CLOUD_LIFECYCLE_LOCK.
+    #[tokio::test]
+    async fn packaged_root_move_save_recovers_on_restore_or_commit_failure_and_rejects_stale_edit()
+    {
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        let make_cfg = |folder: &str| CloudConfig {
+            enabled: true,
+            local_folder: PathBuf::from(folder),
+            remote_folder: "/remote".to_string(),
+            server_profile: "srv".to_string(),
+            ..CloudConfig::default()
+        };
+
+        // 1. Blocked restore -> returns Err, old config untouched, commit NOT called;
+        //    retry succeeds once restore unblocks.
+        let stored1 = Arc::new(std::sync::Mutex::new(make_cfg("/old/root")));
+        let commits1 = Arc::new(AtomicUsize::new(0));
+        let restored_roots1 = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let reactivations1 = Arc::new(AtomicUsize::new(0));
+        let s1 = Arc::clone(&stored1);
+        let c1 = Arc::clone(&commits1);
+        let r1 = Arc::clone(&restored_roots1);
+        let ra1 = Arc::clone(&reactivations1);
+        let err = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: move || Ok(s1.lock().unwrap().clone()),
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
+                restore_old_root: move |old_root: PathBuf| {
+                    let r = Arc::clone(&r1);
+                    async move {
+                        r.lock().unwrap().push(old_root);
+                        Err("desktop.ini locked by another process".to_string())
+                    }
+                },
+                commit_save: move |cfg: CloudConfig, _read_as: CloudConfig| {
+                    let c = Arc::clone(&c1);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(cfg)
+                    }
+                },
+                recover_still_valid_root: move |_cfg: CloudConfig, _restart: bool| {
+                    let ra = Arc::clone(&ra1);
+                    async move {
+                        ra.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("desktop.ini locked"), "{err}");
+        assert_eq!(commits1.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            stored1.lock().unwrap().local_folder,
+            PathBuf::from("/old/root")
+        );
+        assert_eq!(
+            *restored_roots1.lock().unwrap(),
+            vec![PathBuf::from("/old/root")]
+        );
+        assert_eq!(reactivations1.load(Ordering::SeqCst), 1);
+
+        // Retry after lock releases -> restores old root then commits new path.
+        let s1b = Arc::clone(&stored1);
+        let s1c = Arc::clone(&stored1);
+        let (saved, was_running) = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: move || Ok(s1b.lock().unwrap().clone()),
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
+                restore_old_root: |_old: PathBuf| async { Ok(()) },
+                commit_save: move |cfg: CloudConfig, _read_as: CloudConfig| {
+                    let s = Arc::clone(&s1c);
+                    async move {
+                        *s.lock().unwrap() = cfg.clone();
+                        Ok(cfg)
+                    }
+                },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await
+        .expect("retry succeeds once restore unblocks");
+        assert!(was_running);
+        assert_eq!(saved.local_folder, PathBuf::from("/new/root"));
+
+        // 2. Save fails AFTER restore succeeded -> recovers from still-valid
+        //    on-disk config AND surfaces reactivation error if recovery fails too.
+        let s2 = Arc::new(std::sync::Mutex::new(make_cfg("/old/root")));
+        let recovered_folder = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let rf = Arc::clone(&recovered_folder);
+        let s2a = Arc::clone(&s2);
+        let err2 = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: move || Ok(s2a.lock().unwrap().clone()),
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
+                restore_old_root: |_old: PathBuf| async { Ok(()) },
+                commit_save: |_cfg: CloudConfig, _read_as: CloudConfig| async {
+                    Err("disk full during config write".to_string())
+                },
+                recover_still_valid_root: move |still_valid: CloudConfig, _restart: bool| {
+                    let rf = Arc::clone(&rf);
+                    async move {
+                        *rf.lock().unwrap() = Some(still_valid.local_folder);
+                        Err("WinRT reactivate failed".to_string())
+                    }
+                },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *recovered_folder.lock().unwrap(),
+            Some(PathBuf::from("/old/root"))
+        );
+        assert!(err2.contains("disk full during config write"), "{err2}");
+        assert!(err2.contains("WinRT reactivate failed"), "{err2}");
+
+        // 2b. N11 regression: restore_old_root failure MUST append secondary
+        //     reload failure and secondary reactivation failure to restore_err.
+        let err_reload = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    move || {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(make_cfg("/old/root"))
+                        } else {
+                            Err("config file corrupted during reload".to_string())
+                        }
+                    }
+                },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
+                restore_old_root: |_old: PathBuf| async {
+                    Err("desktop.ini locked during restore".to_string())
+                },
+                commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reload.contains("desktop.ini locked during restore"),
+            "{err_reload}"
+        );
+        assert!(
+            err_reload.contains("config file corrupted during reload"),
+            "{err_reload}"
+        );
+
+        let err_reactivate = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: || Ok(make_cfg("/old/root")),
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
+                restore_old_root: |_old: PathBuf| async {
+                    Err("placeholder revert denied".to_string())
+                },
+                commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async {
+                    Err("worker restart failed after restore error".to_string())
+                },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reactivate.contains("placeholder revert denied"),
+            "{err_reactivate}"
+        );
+        assert!(
+            err_reactivate.contains("worker restart failed after restore error"),
+            "{err_reactivate}"
+        );
+
+        // 2c. N2 + R3-5 regression: exercise the REAL stop of the worker
+        //     through `execute_packaged_root_move_save` when `BACKGROUND_SYNC_RUNNING`
+        //     is false (e.g. after a prior timed-out stop) while an unfinished
+        //     draining worker handle is still held. The move MUST be refused
+        //     and `restore_old_root` MUST NOT be called.
+        {
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                guard.handle = Some(tokio::spawn(async move {
+                    let _ = rx.await;
+                }));
+                guard.drain_origin = Some(DrainOrigin::UserStop);
+            }
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+            let restores_drain = Arc::new(AtomicUsize::new(0));
+            let restores_drain_c = Arc::clone(&restores_drain);
+            let commits_drain = Arc::new(AtomicUsize::new(0));
+            let commits_drain_c = Arc::clone(&commits_drain);
+            let move_err = execute_packaged_root_move_save(
+                make_cfg("/new/root"),
+                make_cfg("/old/root"),
+                true,
+                PackagedRootMoveOps {
+                    load_strict: || Ok(make_cfg("/old/root")),
+                    stop_worker: move || async move {
+                        stop_for_a_move(std::time::Duration::from_millis(30)).await
+                    },
+                    restore_old_root: move |_old: PathBuf| {
+                        let rs = Arc::clone(&restores_drain_c);
+                        async move {
+                            rs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                    commit_save: move |cfg: CloudConfig, _base: CloudConfig| {
+                        let cm = Arc::clone(&commits_drain_c);
+                        async move {
+                            cm.fetch_add(1, Ordering::SeqCst);
+                            Ok(cfg)
+                        }
+                    },
+                    recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                    restart_after_refusal: |_| {},
+                },
+            )
+            .await
+            .expect_err("false running flag with unfinished worker handle must refuse root move");
+            assert!(
+                move_err.contains("still stopping"),
+                "unexpected error from root-move stop adapter: {move_err}"
+            );
+            assert_eq!(
+                restores_drain.load(Ordering::SeqCst),
+                0,
+                "restore_old_root must NEVER run while a draining worker is still unfinished"
+            );
+            assert_eq!(commits_drain.load(Ordering::SeqCst), 0);
+
+            // Clean up retained task handle so subsequent tests start clean.
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if let Some(handle) = guard.handle.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            guard.drain_origin = None;
+        }
+
+        // 3. Stale/obsolete `read_as` fails BEFORE stopping worker or touching filesystem.
+        let stops3 = Arc::new(AtomicUsize::new(0));
+        let restores3 = Arc::new(AtomicUsize::new(0));
+        let st3 = Arc::clone(&stops3);
+        let rs3 = Arc::clone(&restores3);
+        let mut stale_read_as = make_cfg("/old/root");
+        stale_read_as.sync_interval_secs = 999;
+        let mut on_disk_newer = make_cfg("/actual/on-disk");
+        on_disk_newer.sync_interval_secs = 123;
+        let mut edited = make_cfg("/new/root");
+        edited.sync_interval_secs = 456;
+        let stale_err = execute_packaged_root_move_save(
+            edited,
+            stale_read_as,
+            true,
+            PackagedRootMoveOps {
+                load_strict: move || Ok(on_disk_newer.clone()),
+                stop_worker: move || {
+                    let st = Arc::clone(&st3);
+                    async move {
+                        st.fetch_add(1, Ordering::SeqCst);
+                        (Ok(String::new()), Some(1))
+                    }
+                },
+                restore_old_root: move |_old: PathBuf| {
+                    let rs = Arc::clone(&rs3);
+                    async move {
+                        rs.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+                commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
+            },
+        )
+        .await;
+        assert!(stale_err.is_err(), "stale edit must be rejected");
+        assert_eq!(stops3.load(Ordering::SeqCst), 0);
+        assert_eq!(restores3.load(Ordering::SeqCst), 0);
+
+        // 4. Lifecycle lock serializes concurrent root move and Disable.
+        let lock_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+        let entered = Arc::new(AtomicBool::new(false));
+        let ent_c = Arc::clone(&entered);
+        let waiter = tokio::spawn(async move {
+            let _g = CLOUD_LIFECYCLE_LOCK.lock().await;
+            ent_c.store(true, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "concurrent Disable must wait while root move holds CLOUD_LIFECYCLE_LOCK"
+        );
+        drop(lock_guard);
+        waiter.await.unwrap();
+        assert!(entered.load(Ordering::SeqCst));
+    }
+
+    /// Group 9 (Contract D) + N7 regression: packaged badge publication gate
+    /// rejects stale out-of-order `Synced` while a newer `Pending` is queued,
+    /// allows retrying a failed event, skips duplicates of completed events,
+    /// and retains a monotonic stop-epoch barrier so a draining worker
+    /// publishing an old epoch immediately after Stop (before any new worker
+    /// publication) is rejected.
+    #[tokio::test]
+    async fn packaged_badge_gate_enforces_sequence_epoch_and_stop_invalidation() {
+        use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        let root = format!("c:/test/packaged-gate-{}", uuid::Uuid::new_v4().simple());
+        let unseen_root = format!(
+            "c:/test/packaged-gate-unseen-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        // Advance through `note_background_sync_stop` so the global
+        // BACKGROUND_SYNC_STOP_EPOCH and packaged badge barrier stay in lockstep.
+        let old_epoch = note_background_sync_stop();
+
+        // Worker old_epoch publishes seq=1 (Synced) then seq=2 (Pending) before
+        // seq=1 executes on the blocking pool.
+        let seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
+        let seq2 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+
+        // seq=1 arrives first while last_applied == 0 -> MUST be suppressed!
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq1, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::SupersededByNewerPublication
+        );
+        // seq=2 applies; if it fails (not marked applied), retry still applies!
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::Apply
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::Apply
+        );
+        // Once seq=2 succeeds, a duplicate replay is skipped.
+        sync_badge::mark_packaged_badge_applied(&root, seq2, Some(old_epoch));
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::AlreadyApplied
+        );
+
+        // Stop advances epoch to stop_epoch -> invalidates old_epoch state AND
+        // retains the stop-epoch barrier immediately.
+        let stop_epoch = note_background_sync_stop();
+        assert!(stop_epoch > old_epoch);
+        assert!(sync_badge::current_packaged_stop_epoch_barrier() >= stop_epoch);
+        // N7: IMMEDIATELY after Stop (BEFORE any new worker publication), a
+        // draining worker publishing old_epoch MUST be rejected on BOTH a
+        // previously seen root and a root that had not published yet!
+        assert_eq!(
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch)),
+            0,
+            "draining worker must not recreate gate with pre-stop epoch"
+        );
+        assert_eq!(
+            sync_badge::record_packaged_badge_publication_seq(&unseen_root, Some(old_epoch)),
+            0,
+            "stop-epoch barrier must also block pre-stop epoch on first publication"
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::StaleEpoch,
+            "pre-stop connection still holding old_epoch must be blocked before disconnect"
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(stop_epoch)),
+            PackagedBadgeUpdateDecision::StaleEpoch
+        );
+
+        // New worker at stop_epoch publishes fresh seq=1 -> old worker trying
+        // to publish late still gets seq=0 and cannot overwrite stop_epoch.
+        let new_seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(stop_epoch));
+        assert_eq!(new_seq1, 1);
+        assert_eq!(
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch)),
+            0
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(
+                &root,
+                new_seq1,
+                Some(stop_epoch),
+                Some(stop_epoch)
+            ),
+            PackagedBadgeUpdateDecision::Apply
+        );
+    }
+
+    /// N7 live-drain regression: Stop must advance the packaged badge
+    /// stop-epoch barrier BEFORE awaiting the draining worker (up to 5s), so a
+    /// worker that is still draining cannot publish `Synced` or pass the badge
+    /// gate for `IN_SYNC` during the drain window before disconnect runs.
+    #[tokio::test]
+    async fn stop_advances_packaged_badge_barrier_before_worker_drain_completes() {
+        use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let root = format!(
+            "c:/test/packaged-drain-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let unseen_root = format!(
+            "c:/test/packaged-drain-unseen-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let worker_epoch = note_background_sync_stop();
+        let cancel_token = reset_background_sync_cancel_token();
+
+        // Confirm pre-stop publication works normally for `worker_epoch`.
+        let seq_before =
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(worker_epoch));
+        assert_eq!(seq_before, 1);
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(
+                &root,
+                seq_before,
+                Some(worker_epoch),
+                Some(worker_epoch)
+            ),
+            PackagedBadgeUpdateDecision::Apply
+        );
+
+        let (entered_drain_tx, entered_drain_rx) =
+            tokio::sync::oneshot::channel::<(u64, u64, PackagedBadgeUpdateDecision)>();
+        let (release_worker_tx, release_worker_rx) = tokio::sync::oneshot::channel::<()>();
+        let root_c = root.clone();
+        let unseen_c = unseen_root.clone();
+
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            guard.handle = Some(tokio::spawn(async move {
+                // Wait until Stop cancels waits and begins draining us.
+                cancel_token.cancelled().await;
+                // Attempt to publish a new `Synced` badge and apply the prior
+                // queued badge WHILE Stop is still waiting for us to drain!
+                let seq_existing =
+                    sync_badge::record_packaged_badge_publication_seq(&root_c, Some(worker_epoch));
+                let seq_unseen = sync_badge::record_packaged_badge_publication_seq(
+                    &unseen_c,
+                    Some(worker_epoch),
+                );
+                let gate_decision = sync_badge::check_packaged_badge_gate(
+                    &root_c,
+                    seq_before,
+                    Some(worker_epoch),
+                    Some(worker_epoch),
+                );
+                let _ = entered_drain_tx.send((seq_existing, seq_unseen, gate_decision));
+                let _ = release_worker_rx.await;
+            }));
+        }
+
+        let stop_task = tokio::spawn(async {
+            stop_background_sync_worker(std::time::Duration::from_secs(5)).await
+        });
+
+        let (seq_existing, seq_unseen, gate_decision) = entered_drain_rx
+            .await
+            .expect("worker must observe cancellation during Stop drain");
+
+        // Stop MUST still be waiting for the draining worker right now, yet
+        // the barrier has ALREADY rejected every publication from worker_epoch!
+        assert!(
+            !stop_task.is_finished(),
+            "Stop must still be awaiting the draining worker"
+        );
+        assert!(
+            sync_badge::current_packaged_stop_epoch_barrier() > worker_epoch,
+            "stop-epoch barrier must advance before worker drain completes"
+        );
+        assert_eq!(
+            seq_existing, 0,
+            "draining worker must be rejected from publishing on existing root during drain"
+        );
+        assert_eq!(
+            seq_unseen, 0,
+            "draining worker must be rejected from publishing on unseen root during drain"
+        );
+        assert_eq!(
+            gate_decision,
+            PackagedBadgeUpdateDecision::StaleEpoch,
+            "queued pre-stop badge must be blocked during drain before IN_SYNC is applied"
+        );
+
+        let _ = release_worker_tx.send(());
+        let stop = stop_task.await.unwrap();
+        assert_eq!(stop.state, StopWorkerState::Stopped);
+        assert!(stop.epoch > worker_epoch);
+        assert!(sync_badge::current_packaged_stop_epoch_barrier() >= stop.epoch);
+    }
+
+    /// R3-4 regression: `invalidate_packaged_badge_state_for_stop` and
+    /// `run_serialized_packaged_badge_commit` share `PACKAGED_BADGE_COMMIT_LOCK`
+    /// so:
+    /// 1. If a commit is paused inside its write phase after admission,
+    ///    concurrent Stop invalidation MUST wait until that commit completes
+    ///    (never completing mid-write while `IN_SYNC` is still being applied).
+    /// 2. Any subsequent commit with the pre-stop epoch MUST skip without
+    ///    invoking `write_fn`, while a commit at the current epoch still runs.
+    #[tokio::test]
+    async fn stop_invalidation_serializes_with_in_flight_packaged_badge_commit() {
+        use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
+        use crate::sync_badge::PackagedBadgeSerializedCommit;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        let root = format!(
+            "c:/test/packaged-commit-serialize-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let old_epoch = note_background_sync_stop();
+        let seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
+        assert_eq!(seq1, 1);
+
+        let (entered_write_tx, entered_write_rx) = std::sync::mpsc::channel::<()>();
+        let (release_write_tx, release_write_rx) = std::sync::mpsc::channel::<()>();
+        let root_c = root.clone();
+        let commit_thread = std::thread::spawn(move || {
+            sync_badge::run_serialized_packaged_badge_commit(
+                &root_c,
+                seq1,
+                Some(old_epoch),
+                Some(old_epoch),
+                |_| true,
+                || -> Result<&'static str, String> {
+                    let _ = entered_write_tx.send(());
+                    let _ = release_write_rx.recv();
+                    Ok("wrote")
+                },
+            )
+        });
+
+        // Wait until the commit passed gate admission and entered its write phase.
+        entered_write_rx.recv().unwrap();
+
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel::<u64>();
+        let stop_thread = std::thread::spawn(move || {
+            let stop_epoch = note_background_sync_stop();
+            let _ = stop_done_tx.send(stop_epoch);
+        });
+
+        // While the admitted commit is still inside its write critical section,
+        // Stop invalidation MUST stay serialized behind PACKAGED_BADGE_COMMIT_LOCK.
+        assert!(
+            stop_done_rx
+                .recv_timeout(std::time::Duration::from_millis(60))
+                .is_err(),
+            "Stop invalidation must not complete while an admitted badge commit is mid-write"
+        );
+
+        // Release the in-flight commit; Stop invalidation now completes cleanly.
+        let _ = release_write_tx.send(());
+        assert_eq!(
+            commit_thread.join().unwrap().unwrap(),
+            PackagedBadgeSerializedCommit::Committed("wrote")
+        );
+        let stop_epoch = stop_done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Stop invalidation must complete once the in-flight commit finishes");
+        stop_thread.join().unwrap();
+        assert!(stop_epoch > old_epoch);
+
+        // After Stop invalidation completed, an older-epoch commit MUST NOT run
+        // `write_fn` and must return Skipped(StaleEpoch).
+        let stale_write_called = Arc::new(AtomicBool::new(false));
+        let stale_flag = Arc::clone(&stale_write_called);
+        let stale_res = sync_badge::run_serialized_packaged_badge_commit(
+            &root,
+            seq1,
+            Some(old_epoch),
+            Some(old_epoch),
+            |_| true,
+            || -> Result<(), String> {
+                stale_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stale_res,
+            PackagedBadgeSerializedCommit::Skipped(PackagedBadgeUpdateDecision::StaleEpoch)
+        );
+        assert!(
+            !stale_write_called.load(Ordering::SeqCst),
+            "stale pre-stop commit must never execute IN_SYNC write after invalidation"
+        );
+
+        // Ordinary current-epoch commits still succeed normally.
+        let new_seq = sync_badge::record_packaged_badge_publication_seq(&root, Some(stop_epoch));
+        assert_eq!(new_seq, 1);
+        let fresh_res = sync_badge::run_serialized_packaged_badge_commit(
+            &root,
+            new_seq,
+            Some(stop_epoch),
+            Some(stop_epoch),
+            |_| true,
+            || -> Result<&'static str, String> { Ok("fresh-wrote") },
+        )
+        .unwrap();
+        assert_eq!(
+            fresh_res,
+            PackagedBadgeSerializedCommit::Committed("fresh-wrote")
+        );
+    }
+
+    /// R3-7 notification propagation regression: `build_cloud_sync_status_payload`
+    /// and `build_cloud_sync_complete_payload` surface exact `(originalPath, backupPath)`
+    /// mappings to the visible frontend status and completion notifications.
+    #[test]
+    fn preserved_backup_recovery_propagates_to_visible_sync_notifications() {
+        let mut res = empty_sync_result();
+        res.downloaded = 2;
+        let backups = vec![
+            (
+                "a_first.txt".to_string(),
+                "/cloud/.aeroftp_bak_first.aerotmp".to_string(),
+            ),
+            (
+                "z_second.txt".to_string(),
+                "/cloud/.aeroftp_bak_second.aerotmp".to_string(),
+            ),
+        ];
+
+        let status = build_cloud_sync_status_payload(&res, &backups, "active");
+        let msg = status["message"].as_str().unwrap();
+        assert!(msg.contains("a_first.txt -> /cloud/.aeroftp_bak_first.aerotmp"));
+        assert!(msg.contains("z_second.txt -> /cloud/.aeroftp_bak_second.aerotmp"));
+        let status_list = status["preservedBackups"].as_array().unwrap();
+        assert_eq!(status_list.len(), 2);
+        assert_eq!(status_list[0]["originalPath"], "a_first.txt");
+        assert_eq!(
+            status_list[0]["backupPath"],
+            "/cloud/.aeroftp_bak_first.aerotmp"
+        );
+        assert_eq!(status_list[1]["originalPath"], "z_second.txt");
+        assert_eq!(
+            status_list[1]["backupPath"],
+            "/cloud/.aeroftp_bak_second.aerotmp"
+        );
+
+        let complete = build_cloud_sync_complete_payload(&res, &backups);
+        let complete_list = complete["preserved_backups"].as_array().unwrap();
+        assert_eq!(complete_list.len(), 2);
+        assert_eq!(complete_list[0]["originalPath"], "a_first.txt");
+        assert_eq!(complete_list[1]["originalPath"], "z_second.txt");
+
+        // Ordinary cycles with no recovered backups keep clean payloads.
+        let clean_status = build_cloud_sync_status_payload(&res, &[], "active");
+        assert!(clean_status.get("preservedBackups").is_none());
+        let clean_complete = build_cloud_sync_complete_payload(&res, &[]);
+        assert!(clean_complete.get("preserved_backups").is_none());
+    }
+
+    /// P1 finding 4 + P2 finding 5 regressions:
+    /// - `CLOUD_LIFECYCLE_LOCK` serializes Start/Resume against an in-progress
+    ///   packaged root move while allowing the internal unlocked restart helper
+    ///   inside `save_cloud_config_cmd` to run without deadlock.
+    /// - Post-register replay `NeedsReconciliation` propagates full-scan
+    ///   requests with `FAILED_SCAN_RETRY_BACKOFF` to every pair on that root
+    ///   without disturbing pairs on unrelated roots.
+    #[tokio::test]
+    async fn lifecycle_lock_serializes_start_and_replay_reconciliation_arms_backoff() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        // The move takes the sync guard, which the tests of this module share.
+        let _serial = TEST_SERIALIZE.lock().await;
+        // 1. Holding CLOUD_LIFECYCLE_LOCK during a root move blocks a concurrent
+        //    Start/Resume until the move finishes and commits the new root.
+        let root_move_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+        let start_entered = Arc::new(AtomicBool::new(false));
+        let start_entered_c = Arc::clone(&start_entered);
+        let concurrent_start = tokio::spawn(async move {
+            let _guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+            start_entered_c.store(true, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !start_entered.load(Ordering::SeqCst),
+            "Start/Resume must wait while root move holds CLOUD_LIFECYCLE_LOCK"
+        );
+        // Internal unlocked restart helper does NOT re-acquire CLOUD_LIFECYCLE_LOCK.
+        let unlocked_ran = Arc::new(AtomicBool::new(false));
+        let unlocked_ran_c = Arc::clone(&unlocked_ran);
+        let _ = execute_packaged_root_move_save(
+            CloudConfig {
+                enabled: true,
+                local_folder: std::path::PathBuf::from("/new/root"),
+                ..CloudConfig::default()
+            },
+            CloudConfig {
+                enabled: true,
+                local_folder: std::path::PathBuf::from("/old/root"),
+                ..CloudConfig::default()
+            },
+            true,
+            PackagedRootMoveOps {
+                load_strict: || {
+                    Ok(CloudConfig {
+                        enabled: true,
+                        local_folder: std::path::PathBuf::from("/old/root"),
+                        ..CloudConfig::default()
+                    })
+                },
+                stop_worker: || async { (Ok("stopped".to_string()), Some(1)) },
+                restore_old_root: |_old: std::path::PathBuf| async { Ok(()) },
+                commit_save: |_cfg: CloudConfig, _base: CloudConfig| async {
+                    Err("simulated commit failure".to_string())
+                },
+                recover_still_valid_root: move |_cfg: CloudConfig, _restart: bool| {
+                    let ran = Arc::clone(&unlocked_ran_c);
+                    async move {
+                        ran.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+                restart_after_refusal: |_epoch: u64| {},
+            },
+        )
+        .await;
+        assert!(
+            unlocked_ran.load(Ordering::SeqCst),
+            "internal recovery inside CLOUD_LIFECYCLE_LOCK must complete without deadlock"
+        );
+        drop(root_move_guard);
+        concurrent_start.await.unwrap();
+        assert!(start_entered.load(Ordering::SeqCst));
+
+        // 2. Post-register replay NeedsReconciliation arms pending + backoff
+        //    for EVERY pair on that root while leaving other roots untouched.
+        let mut ledger = cloud_scan_schedule::ScanLedger::default();
+        let t0 = Instant::now();
+        let p1 = CloudConfig {
+            enabled: true,
+            server_profile: "srv-a".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\AeroCloud"),
+            remote_folder: "/a".to_string(),
+            ..CloudConfig::default()
+        };
+        let p2 = CloudConfig {
+            enabled: true,
+            server_profile: "srv-b".to_string(),
+            local_folder: std::path::PathBuf::from(r"c:\users\alice\aerocloud\"),
+            remote_folder: "/b".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_other = CloudConfig {
+            enabled: true,
+            server_profile: "srv-c".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\OtherRoot"),
+            remote_folder: "/c".to_string(),
+            ..CloudConfig::default()
+        };
+        let configs = vec![p1.clone(), p2.clone(), p_other.clone()];
+        let armed = request_reconciliation_for_root_pairs(
+            &mut ledger,
+            Path::new(r"\\?\C:\Users\Alice\AeroCloud"),
+            &configs,
+            t0,
+            "packaged post-register badge replay diverged",
+        );
+        assert_eq!(armed, 2);
+
+        let k1 = cloud_scan_schedule::pair_key(&p1);
+        let k2 = cloud_scan_schedule::pair_key(&p2);
+        let k_other = cloud_scan_schedule::pair_key(&p_other);
+
+        assert!(ledger.has_pending_full_scan(&k1));
+        assert!(ledger.has_pending_full_scan(&k2));
+        assert!(!ledger.has_pending_full_scan(&k_other));
+        // Respects retry backoff before running.
+        assert!(!ledger.pending_full_scan_due(&k1, t0 + Duration::from_secs(5)));
+        assert!(!ledger.pending_full_scan_due(&k2, t0 + Duration::from_secs(5)));
+        assert!(
+            ledger.pending_full_scan_due(&k1, t0 + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF)
+        );
+        assert!(
+            ledger.pending_full_scan_due(&k2, t0 + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF)
+        );
+    }
+
+    /// Round 4 (R4-4): shared-root local mutations (`Download`, `KeepBoth`,
+    /// `DeleteLocal`) invalidate idle/unreconciled sibling pairs in both
+    /// background cycles and manual `Sync Now`, without creating permanent
+    /// scan ping-pong once the sibling reconciles via upload/delete-remote.
+    #[test]
+    fn shared_root_local_mutations_invalidate_idle_and_prior_siblings_without_loops_and_on_sync_now(
+    ) {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+        use std::time::{Duration, Instant};
+
+        let mut ledger = cloud_scan_schedule::ScanLedger::default();
+        let t0 = Instant::now();
+        let p_a = CloudConfig {
+            enabled: true,
+            server_profile: "srv-a".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\SharedRoot"),
+            remote_folder: "/a".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_b = CloudConfig {
+            enabled: true,
+            server_profile: "srv-b".to_string(),
+            local_folder: std::path::PathBuf::from(r"c:\users\alice\sharedroot\"),
+            remote_folder: "/b".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_other = CloudConfig {
+            enabled: true,
+            server_profile: "srv-other".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\OtherRoot"),
+            remote_folder: "/other".to_string(),
+            ..CloudConfig::default()
+        };
+        let k_a = cloud_scan_schedule::pair_key(&p_a);
+        let k_b = cloud_scan_schedule::pair_key(&p_b);
+        let k_other = cloud_scan_schedule::pair_key(&p_other);
+
+        // 1. Pair A writes locally (Download or DeleteLocal) while Pair B is Idle.
+        let invalidated = reconcile_shared_root_local_mutations(
+            true,
+            &mut ledger,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        );
+        assert!(invalidated, "idle sibling must be invalidated");
+        assert!(ledger.has_pending_full_scan(&k_b));
+        assert!(!ledger.has_pending_full_scan(&k_a));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, invalidated),
+            RootBadgeOutcome::Pending,
+            "shared root must remain Pending until idle sibling reconciles"
+        );
+
+        // 2. Follow-up cycle: Pair B runs full scan and only uploads/deletes remotely
+        //    (`wrote_local_files = false`) -> no re-invalidation (zero scan loop), root Synced.
+        ledger.record_full_scan_reconciliation(
+            &k_b,
+            t0,
+            t0 + Duration::from_secs(1),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let loop_invalidated = reconcile_shared_root_local_mutations(
+            true,
+            &mut ledger,
+            &[(k_a.clone(), false, false), (k_b.clone(), true, false)],
+        );
+        assert!(
+            !loop_invalidated,
+            "reconciling sibling with upload/delete-remote must not trigger a scan loop"
+        );
+        assert!(!ledger.has_pending_full_scan(&k_a));
+        assert!(!ledger.has_pending_full_scan(&k_b));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, loop_invalidated),
+            RootBadgeOutcome::Synced
+        );
+
+        // 3. Ordering inside one cycle:
+        //    - Pair B ran Full BEFORE Pair A mutated -> Pair B must be invalidated.
+        let mut l_prior = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_prior,
+            &[(k_b.clone(), true, false), (k_a.clone(), true, true)],
+        ));
+        assert!(l_prior.has_pending_full_scan(&k_b));
+
+        //    - Pair B ran only Incremental (pre-mutation plan) AFTER Pair A mutated -> invalidated.
+        let mut l_inc = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_inc,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        ));
+        assert!(l_inc.has_pending_full_scan(&k_b));
+
+        //    - Pair B ran Full AFTER Pair A mutated and did not write locally -> already reconciled.
+        let mut l_post = cloud_scan_schedule::ScanLedger::default();
+        assert!(!reconcile_shared_root_local_mutations(
+            true,
+            &mut l_post,
+            &[(k_a.clone(), true, true), (k_b.clone(), true, false)],
+        ));
+        assert!(!l_post.has_pending_full_scan(&k_b));
+
+        // 4. Manual Sync Now mutating local files invalidates sibling on the same
+        //    canonical root and leaves mutator + other roots untouched.
+        let mut l_manual = cloud_scan_schedule::ScanLedger::default();
+        let all_enabled = vec![p_a.clone(), p_b.clone(), p_other.clone()];
+        assert!(invalidate_shared_root_siblings_for_manual_sync(
+            true,
+            &mut l_manual,
+            &p_a.local_folder,
+            &k_a,
+            &all_enabled,
+        ));
+        assert!(l_manual.has_pending_full_scan(&k_b));
+        assert!(!l_manual.has_pending_full_scan(&k_a));
+        assert!(!l_manual.has_pending_full_scan(&k_other));
+
+        // 5. Unpackaged builds (MSI/NSIS/portable, `is_packaged == false`) must
+        //    NEVER mutate the ledger in either background cycles or manual Sync Now.
+        let mut l_unpackaged = cloud_scan_schedule::ScanLedger::default();
+        assert!(!reconcile_shared_root_local_mutations(
+            false,
+            &mut l_unpackaged,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        ));
+        assert!(!invalidate_shared_root_siblings_for_manual_sync(
+            false,
+            &mut l_unpackaged,
+            &p_a.local_folder,
+            &k_a,
+            &all_enabled,
+        ));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_a));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_b));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_other));
+    }
+
+    /// A folder that never reads in full (past the entry cap, or with a remote
+    /// subfolder that does not list) answers the request on a normal build and
+    /// does not scan forever; the Store build keeps asking, further apart each
+    /// time. Either way the next full scan waits, so that the pass over the
+    /// changes the scan may have missed comes first.
+    #[test]
+    fn an_incomplete_scan_without_errors_does_not_scan_forever() {
+        let report = cloud_service::PairCycleReport {
+            result: cloud_service::SyncOperationResult {
+                uploaded: 0,
+                downloaded: 0,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            },
+            ran_full_scan: true,
+            traits: None,
+            failed_paths: Vec::new(),
+            placed_key: "p".to_string(),
+            aeroignore_snapshots: Vec::new(),
+            verified_entries: Vec::new(),
+            has_pending_reconciliation: true,
+            needs_retry_full_scan: true,
+            preserved_backups: Vec::new(),
+            wrote_local_files: false,
+        };
+        let now = std::time::Instant::now();
+        let soon = now + std::time::Duration::from_secs(31);
+        for packaged in [false, true] {
+            let mut ledger = cloud_scan_schedule::ScanLedger::default();
+            ledger.request_full_scan("p", "the watcher lost events");
+            for _ in 0..2 {
+                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged);
+                assert!(!ledger.full_scan_allowed("p", now), "{packaged}");
+            }
+            assert_eq!(ledger.has_pending_full_scan("p"), packaged);
+            assert!(!ledger.pending_full_scan_due("p", soon), "{packaged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn round5_shared_root_multi_mutator_and_pending_verified_entries_suppression() {
+        use crate::cloud_config::CloudConfig;
+        use crate::cloud_filter_packaged_policy::{
+            PackagedSyncScopeSnapshot, RootBadgeOutcome, VerifiedLocalEntry, VerifiedLocalProof,
+        };
+        use std::path::PathBuf;
+
+        let shared_root = tempfile::tempdir().unwrap();
+        let make_pair = |name: &str, remote: &str| CloudConfig {
+            enabled: true,
+            server_profile: name.to_string(),
+            local_folder: shared_root.path().to_path_buf(),
+            remote_folder: remote.to_string(),
+            ..CloudConfig::default()
+        };
+        let k_a = cloud_scan_schedule::pair_key(&make_pair("srv-a", "/a"));
+        let k_b = cloud_scan_schedule::pair_key(&make_pair("srv-b", "/b"));
+        let k_c = cloud_scan_schedule::pair_key(&make_pair("srv-c", "/c"));
+
+        // R5-3a: Two mutators in one cycle: A ran Full + mutated, B ran Incremental + mutated.
+        // BOTH A (preceded B's mutation) AND B (incremental missed A's mutation) must be invalidated.
+        let mut l_two = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_two,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, true)],
+        ));
+        assert!(
+            l_two.has_pending_full_scan(&k_a),
+            "Pair A must be invalidated because Pair B mutated after A"
+        );
+        assert!(
+            l_two.has_pending_full_scan(&k_b),
+            "Pair B (incremental) must also be invalidated because Pair A mutated locally"
+        );
+
+        // R5-3b: Three pairs: A & B mutate, C completes a clean Full scan AFTER both.
+        // A and B are invalidated; C stays valid.
+        let mut l_three = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_three,
+            &[
+                (k_a.clone(), true, true),
+                (k_b.clone(), false, true),
+                (k_c.clone(), true, false),
+            ],
+        ));
+        assert!(l_three.has_pending_full_scan(&k_a));
+        assert!(l_three.has_pending_full_scan(&k_b));
+        assert!(
+            !l_three.has_pending_full_scan(&k_c),
+            "Pair C completed a clean full scan after all mutators and must stay valid"
+        );
+
+        // R5-3c: If Pair C's full scan failed (`completed_clean_full_scan = false`), C IS invalidated.
+        let mut l_failed_c = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_failed_c,
+            &[(k_a.clone(), true, true), (k_c.clone(), false, false)],
+        ));
+        assert!(l_failed_c.has_pending_full_scan(&k_c));
+
+        // R5-5: On a shared root (`primary_pair_count > 1`), any non-Synced final outcome
+        // clears `verified_entries` so zero files receive `IN_SYNC` while root is Pending.
+        let sample_proof = VerifiedLocalProof {
+            size: 12,
+            modified_nanos: Some(1_700_000_000_000_000_000),
+            volume_serial: None,
+            file_index: None,
+            usn: None,
+            content_sha256: Some([0x5a; 32]),
+            change_time: None,
+        };
+        let make_scope = |outcome: RootBadgeOutcome| PackagedSyncScopeSnapshot {
+            rule_sets: Vec::new(),
+            aeroignore_snapshots: vec![None],
+            verified_entries: vec![VerifiedLocalEntry {
+                relative_path: "shared_file.txt".to_string(),
+                is_dir: false,
+                proof: sample_proof,
+            }],
+            root_outcome: outcome,
+        };
+
+        // Shared Pending -> emptied.
+        let mut shared_pending = make_scope(RootBadgeOutcome::Pending);
+        finalize_packaged_scope_for_shared_root(&mut shared_pending, 2);
+        assert!(
+            shared_pending.verified_entries.is_empty(),
+            "shared Pending root must withhold per-file IN_SYNC entries until reconciliation"
+        );
+
+        // Subsequent full reconciliation (shared Synced) -> verified entries restored/preserved.
+        let mut shared_synced = make_scope(RootBadgeOutcome::Synced);
+        finalize_packaged_scope_for_shared_root(&mut shared_synced, 2);
+        assert_eq!(shared_synced.verified_entries.len(), 1);
+
+        // Single-pair Pending -> per-file verified entries remain intact.
+        let mut single_pending = make_scope(RootBadgeOutcome::Pending);
+        finalize_packaged_scope_for_shared_root(&mut single_pending, 1);
+        assert_eq!(
+            single_pending.verified_entries.len(),
+            1,
+            "single-pair Pending roots must preserve their verified entries"
+        );
+
+        // Post-registration replay coherence: storing the finalized shared-Pending scope
+        // records empty `verified_entries` in `BADGE_TRACKER.packaged_publications`,
+        // matching what `register_sync_root` replays on Windows MSIX.
+        let replay_dir = PathBuf::from(shared_root.path());
+        let epoch = sync_badge::current_packaged_stop_epoch_barrier() + 1;
+        let stored = sync_badge::store_packaged_publication(
+            &replay_dir,
+            sync_badge::SyncBadgeState::New,
+            Some(epoch),
+            Some(shared_pending),
+        )
+        .expect("fresh epoch publication must be stored for replay");
+        let published = sync_badge::latest_packaged_publication_for_test(&replay_dir)
+            .expect("packaged_publications must hold the latest replay entry");
+        assert_eq!(published.seq, stored.seq);
+        let scope = published.scope.expect("packaged publication keeps scope");
+        assert_eq!(scope.root_outcome, RootBadgeOutcome::Pending);
+        assert!(
+            scope.verified_entries.is_empty(),
+            "post-registration replay must observe empty verified_entries on shared Pending root"
+        );
+    }
+
+    /// Two cycles publish on the same root at once. The one stored for the
+    /// replay is the last one numbered, or the gate refuses the replay and the
+    /// folder keeps the state from before.
+    #[test]
+    fn the_publication_kept_for_the_replay_is_the_last_one_numbered() {
+        let root = tempfile::tempdir().unwrap();
+        let epoch = sync_badge::current_packaged_stop_epoch_barrier() + 1_000_000;
+        let together = std::sync::Barrier::new(8);
+        for round in 0..500 {
+            let publish = || {
+                together.wait();
+                let state = sync_badge::SyncBadgeState::Synced;
+                sync_badge::store_packaged_publication(root.path(), state, Some(epoch), None)
+                    .expect("the epoch is current")
+                    .seq
+            };
+            let last = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8).map(|_| scope.spawn(publish)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).max()
+            });
+            let kept = sync_badge::latest_packaged_publication_for_test(root.path());
+            assert_eq!(kept.map(|kept| kept.seq), last, "round {round}");
+        }
     }
 }
 
@@ -39986,7 +42476,13 @@ pub fn run() {
                     // P1-5: Cleanup Cloud Filter root registrations on app exit
                     #[cfg(windows)]
                     {
-                        if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
+                        if crate::windows_packaging::is_packaged() {
+                            if let Err(e) =
+                                crate::cloud_filter_packaged::disconnect_all_packaged_roots()
+                            {
+                                warn!("Cloud Filter packaged disconnect on exit: {}", e);
+                            }
+                        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
                             warn!("Cloud Filter cleanup on exit: {}", e);
                         }
                     }
@@ -40207,6 +42703,8 @@ pub fn run() {
             generate_share_link_remote,
             generate_server_share_link,
             get_default_cloud_folder,
+            list_pending_cloud_recovery_backup_notices,
+            ack_cloud_recovery_backup_notices,
             trigger_cloud_sync,
             // Background sync & tray commands
             start_background_sync,

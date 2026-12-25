@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "9957070662b1e10bf7fdc4c42264a9b2ad64eb9e6a94d1b2327bfd379f86cd1f",
+    "enHash": "8a5d721037417a1b0c5cab92910f30b60a7bcbb351986182d56b28c7794d4688",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -172,6 +172,10 @@
         ],
         "ai.settings.knownModelHint": [
             "Known model — specs auto-filled"
+        ],
+        "ai.settings.maxResponseOrder": [
+            "A limit you set on the model comes first, then this value. While this value is 4096, Claude and Gemini use the maximum of the model.",
+            "A limit you set on the model comes first. Claude and Gemini use the maximum of the model; the other providers use this value."
         ],
         "ai.settings.modelsAvailable": [
             "{{count}} model(s) available"

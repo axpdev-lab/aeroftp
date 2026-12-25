@@ -561,6 +561,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 `Synced: ↑${result.uploaded} ↓${result.downloaded} files`
             );
         }
+        // A background sync moved last_sync too; a closed panel reads it when
+        // it opens again.
+        if (isOpen) void loadConfig(true);
     });
 
     useTauriListener<{ provider: string; reason: string; message: string }>('cloud-reauth-required', (event) => {
@@ -658,8 +661,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (cfg.enabled) {
                 const sts = await invoke<CloudSyncStatus>('get_cloud_status');
                 if (disowned()) return;
-                // The status from Rust already has the correct type
-                setStatus(sts);
+                // The reply is read from the file, which knows a pause but not
+                // how the last cycle ended nor that one is running: over the
+                // same setup its `idle` leaves what the events said.
+                setStatus(prev => refresh && sameAccount && sts.type === 'idle'
+                    && (prev.type === 'has_conflicts' || prev.type === 'error' || prev.type === 'syncing') ? prev : sts);
             }
         } catch (error) {
             console.error('Failed to load cloud config:', error);

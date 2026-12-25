@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Orientuotas į nurodymų vykdymą. Užklausas rašykite struktūruotai, su aiškiais užduočių aprašymais.",
                 "familyHintPhi": "Kompaktiškas modelis: nurodymai turi būti glausti. Geriausias konkrečioms užduotims, ne ilgiems tekstams.",
                 "familyHintGemma": "Google stiliaus nurodymų formatas. Geras apibendrinant ir analizuojant.",
-                "familyHintStarcoder": "Skirtas kodo užbaigimui. Geriausiems rezultatams pateikite failo kontekstą ir importus."
+                "familyHintStarcoder": "Skirtas kodo užbaigimui. Geriausiems rezultatams pateikite failo kontekstą ir importus.",
+                "maxResponseOrder": "Modeliui nustatytas apribojimas turi pirmenybę, po jo ši reikšmė. Jei modeliui apribojimo nenustatėte ir ši reikšmė yra 4096, Claude ir Gemini naudoja modelio maksimumą, iki 32000 žetonų, bet tik tiesiogiai prisijungus prie Anthropic ir Google."
             },
             "copy": "Kopijuoti",
             "attachImage": "Pridėti vaizdą",
@@ -6185,7 +6186,8 @@
                 "protectionNote": "Jūsų paskyra apsaugota Argon2id + AES-KW + AES-256-GCM šifravimu",
                 "users": "Naudotojai",
                 "setup": "Sąranka"
-            }
+            },
+            "changedReconnect": "Slaptažodis pakeistas, bet atidaryto ryšio nebegalima naudoti. Iš naujo prisijunkite prie serverio."
         },
         "aerocryptNative": {
             "title": "AeroCrypt perdanga",

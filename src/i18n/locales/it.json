@@ -202,7 +202,8 @@
                 "protectionNote": "Il tuo account è protetto con cifratura Argon2id + AES-KW + AES-256-GCM",
                 "users": "Utenti",
                 "setup": "Configurazione"
-            }
+            },
+            "changedReconnect": "La password è stata cambiata, ma la connessione aperta non può più essere usata. Ricollegati al server."
         },
         "lockScreen": {
             "locked": "App Bloccata",
@@ -3174,7 +3175,8 @@
                 "familyHintMistral": "Orientato a seguire le istruzioni. Mantieni i prompt strutturati con descrizioni chiare dell'attività.",
                 "familyHintPhi": "Modello compatto: mantieni le istruzioni concise. Ideale per attività mirate, non per testi lunghi.",
                 "familyHintGemma": "Formato delle istruzioni in stile Google. Valido nella sintesi e nell'analisi.",
-                "familyHintStarcoder": "Orientato al completamento del codice. Fornisci il contesto del file e gli import per risultati migliori."
+                "familyHintStarcoder": "Orientato al completamento del codice. Fornisci il contesto del file e gli import per risultati migliori.",
+                "maxResponseOrder": "Un limite impostato sul modello viene prima, poi questo valore. Se sul modello non hai impostato un limite e questo valore è 4096, Claude e Gemini usano il massimo del modello, fino a 32000 token, ma solo quando sono raggiunti direttamente da Anthropic e Google."
             },
             "copy": "Copia",
             "attachImage": "Allega immagine",

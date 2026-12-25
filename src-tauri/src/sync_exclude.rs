@@ -92,6 +92,44 @@ pub(crate) fn is_vault_sync_artifact(name: &str) -> bool {
             })
 }
 
+/// True ONLY for the sync root's top-level `desktop.ini` (case-insensitive).
+/// Nested `sub/desktop.ini` and unrelated names return `false`.
+pub fn is_packaged_root_desktop_ini_path(rel_path: &str) -> bool {
+    let trimmed = if cfg!(windows) {
+        rel_path.trim_matches(&['/', '\\'][..])
+    } else {
+        rel_path.trim_matches('/')
+    };
+    trimmed.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// True for AeroFTP's internal packaged download staging and transactional
+/// backup sibling artifacts (`.aeroftp_dl_*.aerotmp` and `.aeroftp_bak_*.aerotmp`,
+/// case-insensitive).
+pub fn is_packaged_internal_download_artifact_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    (lower.starts_with(".aeroftp_dl_") || lower.starts_with(".aeroftp_bak_"))
+        && lower.ends_with(".aerotmp")
+}
+
+/// True when `rel_path` ends with an internal packaged download staging or
+/// backup sibling artifact name at any directory depth.
+pub fn is_packaged_internal_download_artifact_path(rel_path: &str) -> bool {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    rel_path
+        .split(separators)
+        .rfind(|segment| !segment.is_empty())
+        .is_some_and(is_packaged_internal_download_artifact_name)
+}
+
+/// True for any path reserved exclusively for packaged (MSIX) AeroCloud sync
+/// roots outside user-overridable `.aeroignore` negations: root `desktop.ini`
+/// and internal `.aeroftp_dl_*.aerotmp` / `.aeroftp_bak_*.aerotmp` artifacts.
+pub fn is_packaged_reserved_path(rel_path: &str) -> bool {
+    is_packaged_root_desktop_ini_path(rel_path)
+        || is_packaged_internal_download_artifact_path(rel_path)
+}
+
 /// A pattern that is not a valid glob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcludePatternError {
@@ -150,6 +188,7 @@ pub struct ExcludeMatcher {
     as_written: Vec<GlobMatcher>,
     everything: bool,
     exclude_vault_artifacts: bool,
+    exclude_packaged_root_desktop_ini: bool,
 }
 
 impl ExcludeMatcher {
@@ -200,6 +239,7 @@ impl ExcludeMatcher {
             as_written,
             everything: false,
             exclude_vault_artifacts: false,
+            exclude_packaged_root_desktop_ini: false,
         })
     }
 
@@ -209,6 +249,27 @@ impl ExcludeMatcher {
         let mut matcher = Self::new(patterns)?;
         matcher.exclude_vault_artifacts = true;
         Ok(matcher)
+    }
+
+    /// Reserve the sync root's `desktop.ini` (case-insensitive, root-level
+    /// only) outside user-overridable `.aeroignore` negations for packaged
+    /// (MSIX) AeroCloud sync roots. Unpackaged builds, other engines, and
+    /// nested `sub/desktop.ini` paths remain unaffected.
+    pub fn with_packaged_root_desktop_ini_reserved(mut self, reserved: bool) -> Self {
+        self.exclude_packaged_root_desktop_ini = reserved;
+        self
+    }
+
+    pub(crate) fn excludes_packaged_root_desktop_ini_path(&self, rel_path: &str) -> bool {
+        if !self.exclude_packaged_root_desktop_ini {
+            return false;
+        }
+        is_packaged_reserved_path(rel_path)
+    }
+
+    pub(crate) fn excludes_reserved_path(&self, rel_path: &str) -> bool {
+        self.excludes_vault_artifact_path(rel_path)
+            || self.excludes_packaged_root_desktop_ini_path(rel_path)
     }
 
     pub(crate) fn excludes_vault_artifact_path(&self, rel_path: &str) -> bool {
@@ -242,6 +303,7 @@ impl ExcludeMatcher {
             as_written: Vec::new(),
             everything: true,
             exclude_vault_artifacts: false,
+            exclude_packaged_root_desktop_ini: false,
         }
     }
 
@@ -250,6 +312,7 @@ impl ExcludeMatcher {
             && self.as_written.is_empty()
             && !self.everything
             && !self.exclude_vault_artifacts
+            && !self.exclude_packaged_root_desktop_ini
     }
 
     /// Whether this matcher excludes everything (see [`Self::everything`]).
@@ -266,7 +329,7 @@ impl ExcludeMatcher {
     /// a separator too, which is how the GUI read a Windows path. Excluded
     /// under either reading is excluded.
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        if self.everything || self.excludes_vault_artifact_path(rel_path) {
+        if self.everything || self.excludes_reserved_path(rel_path) {
             return true;
         }
         if self.patterns.is_empty() && self.as_written.is_empty() {

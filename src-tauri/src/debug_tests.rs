@@ -340,6 +340,10 @@ const REDACTION_RULES: &[(&str, Replacement)] = &[
         Replacement::Text("sk-***REDACTED***"),
     ),
     (
+        r"\b(sk|nvapi|xai)-[A-Za-z0-9_-]{20,}",
+        Replacement::Text("$1-***REDACTED***"),
+    ),
+    (
         r"sk_(live|test)_[A-Za-z0-9]{16,}",
         Replacement::Text("sk_***REDACTED***"),
     ),

@@ -9,11 +9,9 @@ interface ThinkingBlockProps {
     content: string;
     isComplete: boolean;
     duration?: number;
-    thinkingTokens?: number;    // Tokens used for thinking
-    responseTokens?: number;    // Tokens used for response
 }
 
-export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ content, isComplete, duration, thinkingTokens, responseTokens }) => {
+export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ content, isComplete, duration }) => {
     const [expanded, setExpanded] = useState(!isComplete);
     const [userToggled, setUserToggled] = useState(false);
     const [elapsed, setElapsed] = useState(duration || 0);
@@ -23,7 +21,7 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ content, isComplet
     // Live timer while thinking is in progress
     useEffect(() => {
         if (isComplete) {
-            if (duration) setElapsed(duration);
+            if (duration !== undefined) setElapsed(duration);
             // Only auto-collapse if the user hasn't manually toggled
             if (!userToggled) setExpanded(false);
             return;
@@ -48,15 +46,7 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ content, isComplet
             >
                 <Brain size={13} className={isComplete ? 'text-purple-400' : 'text-purple-400 animate-pulse'} />
                 <span className="font-medium">{headerLabel}</span>
-                {isComplete && thinkingTokens && (
-                    <span className="ml-auto text-[10px] text-gray-600 font-mono">
-                        {t('ai.tokens.countShort', { count: thinkingTokens.toLocaleString() })}
-                        {responseTokens && (
-                            <span className="text-gray-700"> / {(thinkingTokens + responseTokens).toLocaleString()}</span>
-                        )}
-                    </span>
-                )}
-                <span className={isComplete && thinkingTokens ? '' : 'ml-auto'}>
+                <span className="ml-auto">
                     {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 </span>
             </button>

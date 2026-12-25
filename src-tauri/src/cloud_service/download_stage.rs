@@ -57,7 +57,7 @@ const ID_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub(super) enum Destination {
     Absent,
-    Held(LocalFileState),
+    Held(Box<LocalFileState>),
 }
 
 impl Destination {
@@ -65,7 +65,7 @@ impl Destination {
     /// it and says why.
     pub(super) fn read(path: &Path) -> std::io::Result<Self> {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) => Ok(Self::Held(LocalFileState::of(path, &meta))),
+            Ok(meta) => Ok(Self::Held(Box::new(LocalFileState::of(path, &meta)))),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
                 Ok(Self::Absent)
             }

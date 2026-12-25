@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MarkdownRenderer } from './MarkdownRenderer';
+
+vi.mock('../../i18n', () => {
+    const t = (key: string) => key;
+    return { useTranslation: () => t, useI18n: () => ({ t }) };
+});
 
 const render = (content: string) => renderToStaticMarkup(createElement(MarkdownRenderer, { content }));
 
@@ -31,4 +37,11 @@ describe('MarkdownRenderer tables', () => {
         expect(cellStyles(html, 'th')).toEqual(['', '']);
         expect(cellStyles(html, 'td')).toEqual(['', '']);
     });
+});
+
+// The box is dark in every theme: without a colour of its own the text took
+// the dark one of the light theme and could not be read.
+it.each([['without a language', '```\nf1.txt\nf2.txt\n```'], ['with one', '```json\n{}\n```']])('gives a code block %s light text on its dark box', (_, block) => {
+    const box = /<pre class="([^"]*)"/.exec(render(block))?.[1].split(' ');
+    expect(box).toEqual(expect.arrayContaining(['bg-gray-900', 'text-gray-100']));
 });
