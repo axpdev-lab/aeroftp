@@ -28233,7 +28233,9 @@ fn save_cloud_pairs_config_cmd_blocking(
             cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, pair);
         }
     }
-    cloud_pairs::edit_cloud_pairs(|stored| {
+    let mut known = Vec::new();
+    let saved = cloud_pairs::edit_cloud_pairs(|stored| {
+        known = setups_of(stored);
         let saved = cloud_pairs::pairs_save(stored, &read_as, config)?;
         // A pair whose folder is kept as stored follows the saved rule.
         for pair in &saved.pairs {
@@ -28246,8 +28248,56 @@ fn save_cloud_pairs_config_cmd_blocking(
         }
         *stored = saved;
         Ok(())
-    })
-    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
+    })?;
+    sync_badge::keep_left_out_of(&saved.pairs);
+    ask_for_first_scans(&saved, &known);
+    Ok(saved)
+}
+
+/// The setups of the pairs in `list`.
+fn setups_of(list: &cloud_pairs::CloudPairsConfig) -> Vec<String> {
+    list.pairs
+        .iter()
+        .filter_map(|pair| pair.setup_id.clone())
+        .collect()
+}
+
+/// Wakes the background worker when a pair waits for its first scan.
+static FIRST_SCAN_ASKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Ask the background worker for a full scan of each pair of `saved` that is on
+/// in a setup not in `known`, the setups before the edit: one added, turned on
+/// again, or given another folder or server. Without it the pair waits for the
+/// next interval, up to a day, while AeroCloud shows as synced. One still
+/// without a folder or a server, as the window adds it, is asked for when they
+/// are saved. Nothing while AeroCloud is off; while it is paused no worker runs,
+/// and the scan waits in the ledger for the resume.
+fn ask_for_first_scans(saved: &cloud_pairs::CloudPairsConfig, known: &[String]) {
+    let is_new = |setup: Option<&String>| setup.is_some_and(|id| !known.contains(id));
+    if !saved
+        .pairs
+        .iter()
+        .any(|pair| pair.enabled && is_new(pair.setup_id.as_ref()))
+        || !cloud_config::load_cloud_config().enabled
+    {
+        return;
+    }
+    // Read before the ledger is held: it takes it too.
+    let keys: Vec<String> = enabled_cloud_configs()
+        .iter()
+        .filter(|config| is_new(config.setup_id.as_ref()) && !config.server_profile.is_empty())
+        .map(cloud_scan_schedule::pair_key)
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    {
+        let mut ledger = cloud_scan_schedule::ledger();
+        for key in &keys {
+            ledger.request_first_scan(key);
+        }
+    }
+    FIRST_SCAN_ASKED.notify_one();
 }
 
 #[tauri::command]
@@ -28269,14 +28319,18 @@ fn add_cloud_pair_blocking(
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
-    cloud_pairs::edit_cloud_pairs(|config| {
+    let mut known = Vec::new();
+    let saved = cloud_pairs::edit_cloud_pairs(|config| {
+        known = setups_of(config);
         if cloud_pairs::pair_exists(&pair.local_path, &pair.remote_path, &config.pairs) {
             return Err("A pair with the same local and remote path already exists".to_string());
         }
         config.pairs.push(pair);
         Ok(())
-    })
-    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
+    })?;
+    sync_badge::keep_left_out_of(&saved.pairs);
+    ask_for_first_scans(&saved, &known);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -29883,9 +29937,12 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
             vec![]
         }
     } else {
+        // The window adds a pair before its folder is chosen. Every path is
+        // under the empty one, so it would take the changes and the watcher of
+        // all the others.
         pc.pairs
             .iter()
-            .filter(|p| p.enabled)
+            .filter(|p| p.enabled && !p.local_path.as_os_str().is_empty())
             .map(|p| p.to_cloud_config())
             .collect()
     };
@@ -30362,17 +30419,22 @@ async fn background_sync_worker(app: Option<AppHandle>) {
 /// Shared full-scan reconciliation recorder used by both `PairRun::Full` and
 /// `PairRun::Incremental` fallback (`report.ran_full_scan == true`), ensuring
 /// identical reconciliation and retry rules on both paths (Contract B).
+/// `cut_short`: AeroCloud was stopped or the pair turned off while the scan ran.
+/// It answers no request, since a pair turned on again meanwhile waits for a
+/// scan of its own, and it asks for none itself.
 fn record_full_scan_report_in_ledger(
     ledger: &mut cloud_scan_schedule::ScanLedger,
     report: &cloud_service::PairCycleReport,
     started: std::time::Instant,
     completed: std::time::Instant,
     packaged: bool,
+    cut_short: bool,
 ) {
     let has_errors = !report.result.errors.is_empty();
     let has_conflicts = report.result.conflicts > 0;
     let has_failed_paths = !report.failed_paths.is_empty();
-    let fully_reconciled = !has_errors
+    let fully_reconciled = !cut_short
+        && !has_errors
         && !has_conflicts
         && !has_failed_paths
         && !report.has_pending_reconciliation
@@ -30380,7 +30442,8 @@ fn record_full_scan_report_in_ledger(
     // Off the Store build, a scan without errors answers the request that asked
     // for it, as complete as it can be: one that can never read everything
     // would otherwise be asked for again without end.
-    let needs_retry = has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
+    let needs_retry =
+        cut_short || has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
     let has_policy_or_non_auth_pending = report.has_pending_reconciliation && !needs_retry;
     ledger.record_full_scan_reconciliation(
         &report.placed_key,
@@ -30388,7 +30451,7 @@ fn record_full_scan_report_in_ledger(
         completed,
         fully_reconciled,
         needs_retry,
-        packaged,
+        packaged && !cut_short,
         has_policy_or_non_auth_pending,
         has_conflicts,
     );
@@ -30873,6 +30936,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             let completed = tokio::time::Instant::now().into_std();
                             match &outcome {
                                 Ok(report) => {
+                                    // Read before the ledger is held.
+                                    let cut_short = stop();
                                     let mut guard = ledger();
                                     record_full_scan_report_in_ledger(
                                         &mut guard,
@@ -30880,6 +30945,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                         started,
                                         completed,
                                         crate::windows_packaging::is_packaged(),
+                                        cut_short,
                                     );
                                 }
                                 Err(e) => {
@@ -30933,6 +30999,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     if report.ran_full_scan {
                                         {
                                             let completed = tokio::time::Instant::now().into_std();
+                                            let cut_short = stop();
                                             let mut guard = ledger();
                                             record_full_scan_report_in_ledger(
                                                 &mut guard,
@@ -30940,6 +31007,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                                 started,
                                                 completed,
                                                 crate::windows_packaging::is_packaged(),
+                                                cut_short,
                                             );
                                         }
                                         *run = PairRun::Full;
@@ -31284,6 +31352,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
         tokio::select! {
             _ = stop_token.cancelled() => break,
             _ = tokio::time::sleep(wait.max(Duration::from_millis(500))) => {}
+            _ = FIRST_SCAN_ASKED.notified() => {}
             Some(event) = watcher_rx.recv() => {
                 lost_while_waiting |= backlog.absorb(event);
             }
@@ -34659,6 +34728,141 @@ mod background_sync_quit_guard_tests {
         });
     }
 
+    /// With the startup scan off and a day between two scans, a pair is synced
+    /// when it is added, and again when it is turned on after a while off. One
+    /// still without a folder asks for nothing, and an edit that keeps the setup
+    /// of a pair does not scan it again.
+    #[test]
+    fn a_pair_added_or_turned_on_is_scanned_without_waiting_for_the_interval() {
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_new_pair", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let folder = |name: &str| {
+                let folder = dir.path().join(name);
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join(format!("{name}.txt")), b"x").unwrap();
+                folder
+            };
+            let mut config = aerocloud_config(&folder("first"), "/first", "srv_new_pair");
+            config.sync_on_startup = false;
+            config.sync_on_change = false;
+            config.watcher_cooldown_secs = 0;
+            config.sync_interval_secs = 86_400;
+            config.last_sync = Some(chrono::Utc::now());
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                last_sync: Some(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .unwrap();
+            let pair = |id: &str, local: std::path::PathBuf| cloud_pairs::CloudPathPair {
+                id: id.to_string(),
+                ..cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig {
+                    local_folder: local,
+                    remote_folder: format!("/{id}"),
+                    ..config.clone()
+                })
+            };
+            let first = pair("first", config.local_folder.clone());
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs = vec![first];
+                Ok(())
+            })
+            .unwrap();
+            let names = || -> Vec<String> {
+                let received = ftp.control.received.lock().unwrap();
+                received.iter().map(|(sent, _)| sent.clone()).collect()
+            };
+            // Real time: a paused clock left idle would jump to the interval.
+            let sent = |name: &'static str| async move {
+                for _ in 0..600 {
+                    if names().iter().any(|sent| sent.contains(name))
+                        && !SYNC_IN_PROGRESS.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("{name} was not sent: {:?}", names());
+            };
+
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(names(), Vec::<String>::new(), "setup: the worker waits");
+
+            // Read before the worker takes its next turn on this thread.
+            let asked = |id: &str| {
+                let configs = enabled_cloud_configs();
+                let config = configs.iter().find(|c| c.pair_id.as_deref() == Some(id));
+                let key = cloud_scan_schedule::pair_key(config.expect("the pair is on"));
+                let now = tokio::time::Instant::now().into_std();
+                cloud_scan_schedule::ledger().pending_full_scan_due(&key, now)
+            };
+            add_cloud_pair_blocking(pair("empty", std::path::PathBuf::new())).unwrap();
+            let configs = enabled_cloud_configs();
+            assert_eq!(configs.len(), 1, "a pair with no folder yet syncs nothing");
+
+            add_cloud_pair_blocking(pair("second", folder("second"))).unwrap();
+            sent("second.txt").await;
+
+            let edit = |change: &dyn Fn(&mut cloud_pairs::CloudPathPair)| {
+                let read_as = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
+                let mut draft = read_as.clone();
+                change(draft.pairs.iter_mut().find(|p| p.id == "second").unwrap());
+                save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+            };
+            edit(&|pair| pair.name = "renamed".to_string());
+            assert!(!asked("second"), "same setup");
+            edit(&|pair| pair.enabled = false);
+            std::fs::write(dir.path().join("second").join("later.txt"), b"y").unwrap();
+            edit(&|pair| pair.enabled = true);
+            assert!(asked("second"), "turned on");
+            sent("later.txt").await;
+            assert!(
+                !names().iter().any(|sent| sent.contains("first.txt")),
+                "the other pair waits for its interval: {:?}",
+                names()
+            );
+
+            // AeroCloud off: nothing is asked for. Off before the stop, which
+            // asks for a scan of each folder that was watched.
+            cloud_config::with_cloud_config_mut(|c| {
+                c.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs.clear();
+                Ok(())
+            })
+            .unwrap();
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            stop.cancel();
+            worker.await.unwrap();
+            add_cloud_pair_blocking(pair("third", folder("third"))).unwrap();
+            assert!(!asked("third"), "off");
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
     #[test]
     fn the_first_interval_scan_counts_from_the_last_one() {
         let now = chrono::Utc::now();
@@ -36507,11 +36711,35 @@ mod background_sync_quit_guard_tests {
             let mut ledger = cloud_scan_schedule::ScanLedger::default();
             ledger.request_full_scan("p", "the watcher lost events");
             for _ in 0..2 {
-                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged);
+                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged, false);
                 assert!(!ledger.full_scan_allowed("p", now), "{packaged}");
             }
             assert_eq!(ledger.has_pending_full_scan("p"), packaged);
             assert!(!ledger.pending_full_scan_due("p", soon), "{packaged}");
+        }
+
+        // A clean scan answers the request, unless it was cut short: a pair
+        // turned off and on again meanwhile waits for its own. One that nobody
+        // waits for asks for none.
+        let clean = cloud_service::PairCycleReport {
+            has_pending_reconciliation: false,
+            needs_retry_full_scan: false,
+            ..report
+        };
+        for (packaged, cut_short, asked) in [false, true]
+            .into_iter()
+            .flat_map(|p| [(p, false, true), (p, true, true), (p, true, false)])
+        {
+            let mut ledger = cloud_scan_schedule::ScanLedger::default();
+            if asked {
+                ledger.request_first_scan("p");
+            }
+            record_full_scan_report_in_ledger(&mut ledger, &clean, now, now, packaged, cut_short);
+            assert_eq!(
+                ledger.has_pending_full_scan("p"),
+                asked && cut_short,
+                "{packaged} {cut_short}"
+            );
         }
     }
 
