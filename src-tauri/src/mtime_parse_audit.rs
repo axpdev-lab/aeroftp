@@ -67,6 +67,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         3,
         "the clock of the server, not a file time: the `Date` of an answer, to tell a new copy from an old one, and the `Date` or `<ServerTime>` of a clock-skew refusal, to correct the signing time",
     ),
+    (
+        "providers/seen_local.rs",
+        1,
+        "the date our own scan wrote for a file on this computer, compared with that file: not a date of a server",
+    ),
     ("providers/sts.rs", 2, "STS credential expiry"),
     (
         "providers/webdav.rs",
