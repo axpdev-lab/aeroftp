@@ -413,6 +413,15 @@ struct ListResponse {
     files: Vec<FileRow>,
     #[serde(default)]
     pagination: Option<Pagination>,
+    /// The folders from the root to the one listed, as they are now.
+    #[serde(default)]
+    breadcrumbs: Option<Vec<Breadcrumb>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Breadcrumb {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,6 +604,22 @@ enum Item {
 struct Listing {
     folders: Vec<FolderRow>,
     files: Vec<FileRow>,
+    /// The names from the root to the folder listed, when Dosya says them.
+    way: Option<Vec<String>>,
+}
+
+impl Listing {
+    /// Whether the folder listed is the one at `path` now, by the way Dosya
+    /// gives with the listing: the id asked may come from the cache, and the
+    /// folder have moved since.
+    fn is_at(&self, path: &str) -> bool {
+        path == "/"
+            || self.way.as_ref().is_some_and(|way| {
+                way.iter()
+                    .map(String::as_str)
+                    .eq(path.trim_start_matches('/').split('/'))
+            })
+    }
 }
 
 // ─── Helpers ───
@@ -1196,6 +1221,11 @@ impl DosyaProvider {
             let page_rows: ListResponse = Self::json(resp, what).await?;
             let files_on_page = page_rows.files.len();
             let total_pages = page_rows.pagination.and_then(|p| p.total_pages);
+            if page == 1 {
+                listing.way = page_rows
+                    .breadcrumbs
+                    .map(|way| way.into_iter().map(|step| step.name).collect());
+            }
             for folder in page_rows.folders {
                 if seen_folders.insert(folder.id.clone()) {
                     listing.folders.push(folder);
@@ -1304,10 +1334,19 @@ impl DosyaProvider {
         name: &str,
     ) -> Result<(Option<FolderRow>, Option<FileRow>), ProviderError> {
         let listing = self.list_folder(folder_id, Some(name), false).await?;
+        Ok(Self::named_in(listing, folder_id, name))
+    }
+
+    /// [`Self::named`] in a listing already read.
+    fn named_in(
+        listing: Listing,
+        folder_id: Option<&str>,
+        name: &str,
+    ) -> (Option<FolderRow>, Option<FileRow>) {
         let here = |parent: &Option<Option<String>>| {
             stated_parent(parent).is_none_or(|stated| stated == folder_id)
         };
-        Ok((
+        (
             listing
                 .folders
                 .into_iter()
@@ -1316,7 +1355,7 @@ impl DosyaProvider {
                 .files
                 .into_iter()
                 .find(|f| f.name == name && here(&f.folder_id)),
-        ))
+        )
     }
 
     /// The item called exactly `name` in a folder, if there is one. A file
@@ -1327,7 +1366,14 @@ impl DosyaProvider {
         folder_id: Option<&str>,
         name: &str,
     ) -> Result<Option<Item>, ProviderError> {
-        match self.named(folder_id, name).await? {
+        Self::only_one(self.named(folder_id, name).await?, name)
+    }
+
+    fn only_one(
+        found: (Option<FolderRow>, Option<FileRow>),
+        name: &str,
+    ) -> Result<Option<Item>, ProviderError> {
+        match found {
             (Some(_), Some(_)) => Err(ProviderError::Other(format!(
                 "'{name}' names both a file and a folder here, so neither was used: rename one of them on dosya.dev"
             ))),
@@ -1392,7 +1438,9 @@ impl DosyaProvider {
 
     /// What an absolute path names, its folders read from the cache. A miss
     /// under a cached folder, which another client may have deleted and made
-    /// again, is looked up once more by a walk that does not read the cache.
+    /// again, is looked up once more by a walk that does not read the cache;
+    /// so is an item of a folder that is no longer at its path
+    /// ([`Listing::is_at`]).
     async fn lookup(&mut self, abs: &str) -> Result<Item, ProviderError> {
         let cached = self.cached_on_the_way(&Self::split_path(abs).0);
         match self.lookup_in(abs, false).await {
@@ -1415,12 +1463,23 @@ impl DosyaProvider {
             return Ok(Item::Root);
         }
         let (parent, name) = Self::split_path(abs);
-        let parent_id = if fresh {
+        let mut parent_id = if fresh {
             self.folder_id_fresh(&parent).await?
         } else {
             self.folder_id(&parent).await?
         };
-        match self.child(parent_id.as_deref(), &name).await? {
+        let mut listing = self
+            .list_folder(parent_id.as_deref(), Some(&name), false)
+            .await?;
+        if !fresh && !listing.is_at(&parent) {
+            self.forget_folder(&parent);
+            parent_id = self.folder_id_fresh(&parent).await?;
+            listing = self
+                .list_folder(parent_id.as_deref(), Some(&name), false)
+                .await?;
+        }
+        let found = Self::named_in(listing, parent_id.as_deref(), &name);
+        match Self::only_one(found, &name)? {
             Some(Item::Folder(folder)) => {
                 self.paths.insert(abs.to_string(), folder.id.clone());
                 Ok(Item::Folder(folder))
@@ -2908,14 +2967,18 @@ impl StorageProvider for DosyaProvider {
         let abs = self.resolve_path(path);
         let folder = self.folder_id_checked(&abs).await?;
         let listing = match self.list_folder(folder.as_deref(), None, false).await {
-            Err(ProviderError::NotFound(_)) if folder.is_some() => {
-                // The cached id is gone: forget it and walk once more, the
-                // folders above it included.
+            Ok(listing) if listing.is_at(&abs) => listing,
+            Err(e) if folder.is_none() || !matches!(e, ProviderError::NotFound(_)) => {
+                return Err(e);
+            }
+            _ => {
+                // The cached id is gone, or its folder is at another path
+                // now: forget it and walk once more, the folders above it
+                // included.
                 self.forget_folder(&abs);
                 let folder = self.folder_id_fresh(&abs).await?;
                 self.list_folder(folder.as_deref(), None, false).await?
             }
-            other => other?,
         };
         let mut entries = Vec::with_capacity(listing.folders.len() + listing.files.len());
         for row in &listing.folders {
@@ -4125,6 +4188,8 @@ mod tests {
         stall: Option<&'static str>,
         /// Listings come without their `pagination` object.
         no_pagination: bool,
+        /// The listing does not say the way to its folder.
+        no_breadcrumbs: bool,
         /// Listings answer page 1 whatever page is asked.
         ignore_page: bool,
         /// Trash rows carry no `folder_id` / `parent_id` field at all.
@@ -4184,6 +4249,17 @@ mod tests {
             serde_json::json!({ "id": f.id, "name": f.name, "parent_id": f.parent,
                 "created_at": 1_700_000_000,
                 "is_trash_root": f.deleted && !self.trashed_inside.contains(&f.id) })
+        }
+        /// The way from the root to a folder, `[]` for the root.
+        fn breadcrumbs(&self, folder: Option<&str>) -> serde_json::Value {
+            let mut way = Vec::new();
+            let mut at = folder;
+            while let Some(f) = at.and_then(|id| self.folders.iter().find(|f| f.id == id)) {
+                way.push(serde_json::json!({ "id": f.id, "name": f.name }));
+                at = f.parent.as_deref();
+            }
+            way.reverse();
+            way.into()
         }
         fn file_json(f: &File) -> serde_json::Value {
             serde_json::json!({ "id": f.id, "name": f.name, "size_bytes": f.data.len(),
@@ -4391,6 +4467,9 @@ mod tests {
             "pagination": { "page": page, "per_page": per, "total_files": files.len(), "total_pages": total_pages } });
         if fs.no_pagination {
             body.as_object_mut().unwrap().remove("pagination");
+        }
+        if !fs.no_breadcrumbs {
+            body["breadcrumbs"] = fs.breadcrumbs(folder.as_deref());
         }
         reply(200, fs.without_array(body))
     }
@@ -7595,6 +7674,113 @@ mod tests {
             }
             state.lock().unwrap().folders.clear();
         }
+    }
+
+    /// With `/a/docs` cached, `/a` moved to `/b` by another client and made
+    /// again with a file of the same name, a read of the path gives the file
+    /// there now, whether the listing says where its folder is or not.
+    #[tokio::test]
+    async fn a_read_gives_the_file_at_the_path_not_the_one_of_a_moved_folder() {
+        for no_breadcrumbs in [false, true] {
+            for read in 0..4 {
+                let (state, mut provider) = connected().await;
+                state.lock().unwrap().no_breadcrumbs = no_breadcrumbs;
+                let a = add_folder(&state, "a", None);
+                let docs = add_folder(&state, "docs", Some(&a));
+                add_file(&state, "x.txt", Some(&docs), b"old");
+                add_file(&state, "only-old.txt", Some(&docs), b"old");
+                provider.list("/a/docs").await.unwrap();
+                assert_eq!(
+                    provider.paths.get("/a/docs").as_deref(),
+                    Some(docs.as_str()),
+                    "/a/docs must be cached before it moves"
+                );
+                moved_away(&state, &a, "b");
+                let new_a = add_folder(&state, "a", None);
+                let new_docs = add_folder(&state, "docs", Some(&new_a));
+                add_file(&state, "x.txt", Some(&new_docs), b"brand new");
+                let case = format!("read {read}, without breadcrumbs {no_breadcrumbs}");
+                match read {
+                    0 => {
+                        let listed = provider.list("/a/docs").await.unwrap();
+                        let rows: Vec<_> =
+                            listed.iter().map(|e| (e.name.as_str(), e.size)).collect();
+                        assert_eq!(rows, [("x.txt", 9)], "{case}");
+                    }
+                    1 => assert_eq!(
+                        provider.stat("/a/docs/x.txt").await.unwrap().size,
+                        9,
+                        "{case}"
+                    ),
+                    2 => assert_eq!(
+                        provider.download_to_bytes("/a/docs/x.txt").await.unwrap(),
+                        b"brand new",
+                        "{case}"
+                    ),
+                    _ => assert_eq!(
+                        provider.read_range("/a/docs/x.txt", 0, 5).await.unwrap(),
+                        b"brand",
+                        "{case}"
+                    ),
+                }
+                assert_eq!(
+                    provider.paths.get("/a/docs").as_deref(),
+                    Some(new_docs.as_str()),
+                    "{case}: the cache still names the folder that moved"
+                );
+            }
+        }
+    }
+
+    /// A folder moved away with nothing in its place: its old path is not
+    /// there, and its files are not read through it.
+    #[tokio::test]
+    async fn the_old_path_of_a_moved_folder_is_not_there() {
+        for no_breadcrumbs in [false, true] {
+            let (state, mut provider) = connected().await;
+            state.lock().unwrap().no_breadcrumbs = no_breadcrumbs;
+            let a = add_folder(&state, "a", None);
+            add_file(&state, "x.txt", Some(&a), b"old");
+            for path in ["/a", "/a/x.txt"] {
+                provider.paths.insert("/a".into(), a.clone());
+                if path == "/a" {
+                    moved_away(&state, &a, "b");
+                }
+                let read = if path == "/a" {
+                    provider.list(path).await.map(|_| ())
+                } else {
+                    provider.download_to_bytes(path).await.map(|_| ())
+                };
+                assert!(
+                    matches!(read, Err(ProviderError::NotFound(_))),
+                    "{path}: {read:?}"
+                );
+            }
+            assert_eq!(
+                provider.download_to_bytes("/b/x.txt").await.unwrap(),
+                b"old"
+            );
+        }
+    }
+
+    /// The check of the path costs nothing when the cached folder is where it
+    /// was: one listing per read, as before.
+    #[tokio::test]
+    async fn a_read_under_a_cached_folder_asks_for_one_listing() {
+        let (state, mut provider) = connected().await;
+        let a = add_folder(&state, "a", None);
+        let docs = add_folder(&state, "docs", Some(&a));
+        add_file(&state, "x.txt", Some(&docs), b"x");
+        provider.list("/a/docs").await.unwrap();
+        let before = sent(&state, "GET /api/");
+        provider.stat("/a/docs/x.txt").await.unwrap();
+        provider.list("/a/docs").await.unwrap();
+        assert_eq!(
+            sent(&state, "GET /api/"),
+            before + 2,
+            "{:?}",
+            log_of(&state)
+        );
     }
 
     /// Bam D5: a miss that no cached folder can explain is asked once.
