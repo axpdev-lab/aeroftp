@@ -116,6 +116,8 @@ export interface Conversation {
     createdAt: string;
     updatedAt: string;
     totalTokens: number;
+    /** All those in the history: `messages` holds the first 2000. */
+    messageCount?: number;
     branches?: ConversationBranch[];
     activeBranchId?: string;
 }
@@ -159,6 +161,7 @@ function sessionToConversation(data: SessionWithMessages): Conversation {
         createdAt: new Date(data.session.created_at).toISOString(),
         updatedAt: new Date(data.session.updated_at).toISOString(),
         totalTokens: data.session.total_tokens,
+        messageCount: data.session.message_count,
         branches: data.branches.map(b => ({
             id: b.id,
             name: b.name,
@@ -184,6 +187,10 @@ export const bulkRemovalCount = (): number => bulkRemovals;
 /** Whether the user removed the conversation or the branch `id`, last seen in the history at the count `seenAt`. */
 export const removedFromHistory = (id: string, seenAt: number): boolean =>
     deletedIds.has(id) || bulkRemovalsRunning > 0 || bulkRemovals !== seenAt;
+/** Whether the user deleted the conversation or the branch `id`. */
+export const deletedFromHistory = (id: string): boolean => deletedIds.has(id);
+/** These are opened from the history: a backup brought back any the user had deleted. */
+export const openedFromHistory = (...ids: string[]): void => ids.forEach(id => deletedIds.delete(id));
 const removeInBulk = async (run: () => Promise<number>, removed: (count: number) => boolean): Promise<number> => {
     bulkRemovalsRunning += 1;
     try {

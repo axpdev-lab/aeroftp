@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { cleanupHistory, clearAllHistory } from '../../utils/chatHistory';
 import type { Message } from './aiChatTypes';
-import { accountHistory, reviewedPlans } from './aiChatTurnTarget';
+import { accountHistory, createAccountHistory, reviewedPlans } from './aiChatTurnTarget';
 import { useAIChatConversations } from './useAIChatConversations';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -55,16 +55,17 @@ const backend = async (command: string, args: Record<string, unknown> = {}): Pro
             if (!branch) throw new Error('Save branch message: FOREIGN KEY constraint failed');
             return upsertInBranch(branch, message);
         }
+        // It reads the branch by its id alone, whose ever it is.
         case 'chat_history_switch_branch':
             if (session) session.active = branchId;
-            return session?.branches.get(branchId) ?? [];
+            return [...db.sessions.values()].map((one) => one.branches.get(branchId)).find(Boolean) ?? [];
         case 'chat_history_list_sessions':
             return beyondTheList ? [] : [...db.sessions].map(([one, { title: name }]) => ({ id: one, title: name, total_tokens: 0, created_at: 1, updated_at: 1 }));
         case 'chat_history_get_session':
             if (!session) throw new Error('Session not found');
             return {
-                session: { id: sessionId, title: session.title, total_tokens: 0, created_at: 1, updated_at: 1 }, active_branch_id: session.active ?? null,
-                messages: session.messages.map((row) => ({ ...row, session_id: sessionId, role: 'user', tokens_in: 0, tokens_out: 0, model: null, created_at: 1 })),
+                session: { id: sessionId, title: session.title, total_tokens: 0, message_count: session.messages.length, created_at: 1, updated_at: 1 }, active_branch_id: session.active ?? null,
+                messages: session.messages.slice(0, 2000).map((row) => ({ ...row, session_id: sessionId, role: 'user', tokens_in: 0, tokens_out: 0, model: null, created_at: 1 })),
                 branches: [...session.branches.keys()].map((branch) => ({ id: branch, name: branch, parent_message_id: 'm1', created_at: 1 })),
             };
         case 'chat_history_delete_branch': return void session?.branches.delete(branchId);
@@ -75,6 +76,17 @@ const backend = async (command: string, args: Record<string, unknown> = {}): Pro
     }
 };
 
+/** Holds the first answer to `command` on `sessionId` until the returned function is called. */
+const hold = (command: string, sessionId: string) => {
+    let go = () => {};
+    let wait: Promise<void> | null = new Promise<void>((resolve) => { go = resolve; });
+    vi.mocked(invoke).mockImplementation((async (called: string, args: Record<string, unknown>) => {
+        const held = called === command && args.sessionId === sessionId ? wait : null;
+        if (held) wait = null;
+        try { return await backend(called, args); } finally { await held; }
+    }) as typeof invoke);
+    return go;
+};
 const said = (...ids: number[]): Message[] => ids.map((id) => ({ id: `m${id}`, role: 'user', content: `text ${id}`, timestamp: new Date(id) }));
 const ids = (rows?: Row[]) => rows?.map((row) => row.id);
 
@@ -86,6 +98,7 @@ describe('the open conversation and the history on disk', () => {
     const stored = () => ids(db.sessions.get(chat.activeConversationId!)?.messages);
 
     beforeEach(async () => {
+        Object.assign(accountHistory, createAccountHistory());
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         vi.mocked(invoke).mockImplementation(backend as typeof invoke);
         vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -123,6 +136,139 @@ describe('the open conversation and the history on disk', () => {
         db.sessions.get(chat.activeConversationId!)!.messages = [{ id: 'm1', content: 'text 1' }];
         await persist(said(1, 2, 3));
         expect(stored()?.sort()).toEqual(['m1', 'm2', 'm3']);
+    });
+
+    it('puts back the end of an answer the backup has cut short', async () => {
+        db.sessions.get(chat.activeConversationId!)!.messages[1].content = 'te';
+        await persist(said(1, 2, 3));
+        expect(db.sessions.get(chat.activeConversationId!)?.messages.map(({ content }) => content)).toEqual(['text 1', 'text 2', 'text 3']);
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('puts back what is missing past the messages one answer holds', async () => {
+        const many = Array.from({ length: 2004 }, (_, at) => at + 1);
+        await persist(said(...many));
+        db.sessions.get(chat.activeConversationId!)!.messages.length = 2001;
+        await persist(said(...many, 2005));
+        expect(stored()).toHaveLength(2005);
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('puts nothing in the copy another account restored', async () => {
+        db.sessions.get(chat.activeConversationId!)!.messages.pop();
+        users = [{ id: 1, createdAt: 200, isActive: true }];
+        await persist(said(1, 2, 3));
+        expect(stored()).toEqual(['m1']);
+        expect(chat.historyUnsaved).toBe(true);
+    });
+
+    it('is still saved when only the account in use changed', async () => {
+        users = [{ id: 1, createdAt: 100, isActive: false }, { id: 2, createdAt: 100, isActive: true }];
+        await persist(said(1, 2, 3));
+        expect(stored()).toEqual(['m1', 'm2', 'm3']);
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('comes back once more when a backup had restored what the user deleted', async () => {
+        const id = chat.activeConversationId!;
+        const backup = db.sessions.get(id)!;
+        await act(async () => chat.handleDeleteConversation(id));
+        db.sessions.set(id, backup);
+        await act(async () => chat.switchConversation({ id, title: 'text 1', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
+        db = empty();
+        await persist([...chat.messages, ...said(3)]);
+        expect(stored()).toEqual(['m1', 'm2', 'm3']);
+    });
+
+    it.each([
+        ['a new chat', async () => chat.startNewChat()],
+        ['the panel closed', async () => {
+            root.unmount();
+            root = createRoot(document.createElement('div'));
+            root.render(createElement(Probe));
+        }],
+    ])('withholds from the next account what was said last before %s', async (_, leave) => {
+        const id = chat.activeConversationId!;
+        await accountHistory.of([], Promise.resolve('A'));
+        await persist(said(1, 2, 3));
+        await act(leave);
+        await accountHistory.of([], Promise.resolve('B'));
+        await act(async () => chat.switchConversation({ id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
+        expect(stored()).toEqual(['m1', 'm2', 'm3']);
+        expect(await accountHistory.of(chat.messages, Promise.resolve('B'))).toEqual([]);
+    });
+
+    describe('while another one is being opened', () => {
+        const texts = () => chat.messages.map(({ content }) => content);
+        let first: string;
+        let second: string;
+        beforeEach(async () => {
+            first = chat.activeConversationId!;
+            await act(async () => chat.startNewChat());
+            await persist(said(7));
+            second = chat.activeConversationId!;
+        });
+        const open = (id: string) => chat.switchConversation({ id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 });
+
+        it('is saved where it is', async () => {
+            const go = hold('chat_history_get_session', first);
+            let opening = Promise.resolve();
+            await act(async () => { opening = open(first); });
+            await persist(said(7, 8));
+            expect(ids(db.sessions.get(second)?.messages)).toEqual(['m7', 'm8']);
+            expect(ids(db.sessions.get(first)?.messages)).toEqual(['m1', 'm2']);
+            await act(async () => { go(); await opening; });
+            expect(texts()).toEqual(['text 1', 'text 2']);
+        });
+
+        it('leaves the screen to what was asked for last', async () => {
+            const go = hold('chat_history_get_session', first);
+            await act(async () => {
+                const opening = open(first);
+                chat.startNewChat();
+                go();
+                await opening;
+            });
+            expect(texts()).toEqual([]);
+            expect(chat.activeConversationId).toBeNull();
+        });
+
+        it('is not put back once another account opened the other', async () => {
+            db.sessions.get(second)!.messages = [];
+            users = [{ id: 1, createdAt: 200, isActive: true }];
+            // Before the screen is drawn again: what is saved is still the one before.
+            await act(async () => { await open(first); await chat.persistConversation(said(7, 8)); });
+            expect(ids(db.sessions.get(second)?.messages)).toEqual([]);
+            expect(ids(db.sessions.get(first)?.messages)).toEqual(['m1', 'm2']);
+        });
+
+        it('starts on the main line when the branch it was left on is of another one, or cannot be read', async () => {
+            await act(async () => chat.forkConversation('m7'));
+            db.sessions.get(first)!.active = chat.activeBranchId;
+            await act(async () => open(first));
+            expect(texts()).toEqual(['text 1', 'text 2']);
+            expect(chat.activeBranchId).toBeNull();
+            failing = 'chat_history_switch_branch';
+            await act(async () => open(second));
+            expect(chat.activeBranchId).toBeNull();
+            await persist([...chat.messages, ...said(8)]);
+            expect(ids(db.sessions.get(second)?.messages)).toEqual(['m7', 'm8']);
+        });
+    });
+
+    it.each([
+        ['the history refused it', () => { failing = 'chat_history_create_branch'; }],
+        ['an import removed the conversation', () => { db = empty(); }],
+    ])('stays whole and says so when a branch of it could not be saved (%s)', async (_, change) => {
+        change();
+        await act(async () => chat.forkConversation('m1'));
+        expect(ids(chat.messages as Row[])).toEqual(['m1', 'm2']);
+        expect(chat.activeBranchId).toBeNull();
+        expect(chat.historyUnsaved).toBe(true);
+        failing = null;
+        await persist(said(1, 2, 3));
+        expect(stored()).toEqual(['m1', 'm2', 'm3']);
+        expect(chat.historyUnsaved).toBe(false);
     });
 
     it.each([
@@ -173,6 +319,132 @@ describe('the open conversation and the history on disk', () => {
             await next(5);
             expect(branch()?.sort()).toEqual(['text 1', 'text 2', 'text 5']);
             expect(chat.historyUnsaved).toBe(false);
+        });
+
+        it('puts back the end of an answer the backup has cut short', async () => {
+            db.sessions.forEach((session) => session.branches.forEach((rows) => { rows[1].content = 'te'; }));
+            await next(5);
+            expect(branch()).toEqual(['text 1', 'text 2', 'text 5']);
+        });
+
+        it.each([
+            ['without the branch', () => { db.sessions.forEach((session) => session.branches.clear()); }],
+            ['with a shorter branch', () => { db.sessions.forEach((session) => session.branches.forEach((rows) => rows.pop())); }],
+        ])('puts nothing in the copy another account restored %s', async (_, replace) => {
+            replace();
+            const before = branch();
+            users = [{ id: 1, createdAt: 200, isActive: true }];
+            await next(5);
+            expect(branch()).toEqual(before);
+            expect(chat.historyUnsaved).toBe(true);
+        });
+
+        it('is saved there when the panel closes', async () => {
+            await act(async () => root.unmount());
+            root = createRoot(document.createElement('div'));
+            await act(async () => root.render(createElement(Probe)));
+            // The panel saves as it closes with what its first render gave it.
+            const { persistConversation } = chat;
+            await persist(said(11, 12));
+            await act(async () => chat.forkConversation('m12'));
+            await act(async () => persistConversation([...chat.messages, ...said(13)]));
+            expect(stored()).toEqual(['m11', 'm12']);
+            expect(branch()).toEqual(['text 11', 'text 12', 'text 13']);
+        });
+
+        it.each([
+            ['the main line', () => chat.switchBranch(null)],
+            ['the main line, as it is deleted', () => chat.deleteBranch(chat.activeBranchId!)],
+        ])('stays out of the main line while %s is read', async (_, leave) => {
+            const go = hold('chat_history_get_session', chat.activeConversationId!);
+            let leaving = Promise.resolve();
+            await act(async () => { leaving = leave(); });
+            let saving = Promise.resolve();
+            await act(async () => { saving = chat.persistConversation([...chat.messages, ...said(5)]); });
+            await act(async () => { go(); await Promise.all([leaving, saving]); });
+            expect(stored()).toEqual(['m1', 'm2']);
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 2']);
+        });
+
+        it.each([['chat_history_get_session'], ['chat_history_switch_branch']])('does not become the branch of a conversation opened while it is read (%s)', async (slow) => {
+            const [own, id] = [chat.activeBranchId!, chat.activeConversationId!];
+            await act(async () => chat.switchBranch(null));
+            await act(async () => chat.startNewChat());
+            await persist(said(7));
+            const other = chat.activeConversationId!;
+            await act(async () => chat.switchConversation(chat.conversations.find((one) => one.id === id)!));
+            const go = hold(slow, id);
+            let reading = Promise.resolve();
+            await act(async () => { reading = chat.switchBranch(own); });
+            await act(async () => chat.switchConversation(chat.conversations.find((one) => one.id === other)!));
+            await act(async () => { go(); await reading; });
+            expect(db.sessions.get(other)?.active ?? null).toBeNull();
+            // Left before it was asked for, it is not the one opened next time.
+            if (slow === 'chat_history_get_session') expect(db.sessions.get(id)?.active).toBeNull();
+            expect(texts(chat.messages)).toEqual(['text 7']);
+            expect(chat.activeBranchId).toBeNull();
+        });
+
+        it.each([
+            ['made', 'chat_history_create_branch', () => chat.forkConversation(chat.messages[0].id), null],
+            ['refused', 'chat_history_create_branch', () => chat.forkConversation(chat.messages[0].id), 'chat_history_create_branch'],
+            ['deleted', 'chat_history_get_session', () => chat.deleteBranch(chat.activeBranchId!), null],
+        ])('leaves alone the new chat started while it is being %s', async (_, slow, change, refused) => {
+            const go = hold(slow, chat.activeConversationId!);
+            failing = refused;
+            let changing = Promise.resolve();
+            await act(async () => { changing = change(); });
+            await act(async () => chat.startNewChat());
+            await act(async () => { go(); await changing; });
+            expect(chat.messages).toEqual([]);
+            expect(chat.activeConversationId).toBeNull();
+            expect(chat.activeBranchId).toBeNull();
+            expect(chat.historyUnsaved).toBe(false);
+        });
+
+        it('is saved without becoming the active one again when it was left meanwhile', async () => {
+            const session = db.sessions.get(chat.activeConversationId!)!;
+            const own = chat.activeBranchId!;
+            const go = hold('chat_history_get_session', chat.activeConversationId!);
+            let saving = Promise.resolve();
+            await act(async () => { saving = chat.persistConversation([...chat.messages, ...said(5)]); });
+            await act(async () => chat.switchBranch(null));
+            await act(async () => { go(); await saving; });
+            expect(session.active).toBeNull();
+            expect(texts(session.branches.get(own)!)).toEqual(['text 1', 'text 2', 'text 5']);
+        });
+
+        it('is not opened when it cannot be read', async () => {
+            const own = chat.activeBranchId!;
+            await act(async () => chat.switchBranch(null));
+            failing = 'chat_history_switch_branch';
+            await act(async () => chat.switchBranch(own));
+            expect(ids(chat.messages as Row[])).toEqual(['m1', 'm2']);
+            expect(chat.activeBranchId).toBeNull();
+        });
+
+        it('comes back once more when a backup had restored what the user deleted', async () => {
+            const own = chat.activeBranchId!;
+            const session = db.sessions.get(chat.activeConversationId!)!;
+            const rows = session.branches.get(own)!;
+            await act(async () => chat.deleteBranch(own));
+            session.branches.set(own, rows);
+            await act(async () => chat.switchBranch(own));
+            session.branches.clear();
+            await next(5);
+            expect(branch()).toEqual(['text 1', 'text 2', 'text 5']);
+        });
+
+        it('withholds from the next account what was said in it after it was made', async () => {
+            const sentUnder = async (account: string) => texts(await accountHistory.of(chat.messages, Promise.resolve(account)));
+            const own = chat.activeBranchId!;
+            await sentUnder('A');
+            await next(5);
+            await act(async () => chat.switchBranch(null));
+            expect(await sentUnder('C')).toEqual([]);
+            await act(async () => chat.switchBranch(own));
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 2', 'text 5']);
+            expect(await sentUnder('C')).toEqual([]);
         });
 
         it.each([['the main line', true], ['the first branch', false]])('keeps whole a second one made from %s', async (_, fromMain) => {
