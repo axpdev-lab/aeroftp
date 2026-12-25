@@ -20999,6 +20999,97 @@ mod tests {
         );
     }
 
+    /// The whole rename, on a server that answers 501 to CopyObject and keeps
+    /// the tags an upload brings: the tags it then names for the copy are
+    /// those of the source, and the source is gone.
+    #[tokio::test]
+    async fn a_whole_rename_by_transfer_leaves_the_tags_of_the_source_on_the_copy() {
+        const SOURCE_TAGS: &str = "<Tagging>\n <TagSet>\n <Tag><Key> team </Key>\
+             <Value> a &amp; b=c+1 </Value></Tag>\n <Tag><Key>empty</Key><Value/></Tag>\n \
+             </TagSet></Tagging>";
+        // The tag set of each object: all of them hold "hello".
+        let objects = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            "src.md".to_string(),
+            SOURCE_TAGS.to_string(),
+        )])));
+        let held = Arc::clone(&objects);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let held = Arc::clone(&held);
+                async move {
+                    let (request, body) = req.into_parts();
+                    let _ = axum::body::to_bytes(body, 1 << 20).await;
+                    let path = request.uri.path().trim_start_matches("/test-bucket");
+                    let key = path.trim_start_matches('/').to_string();
+                    let answer = |status: u16, body: &str| {
+                        axum::http::Response::builder()
+                            .status(status)
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap()
+                    };
+                    let mut held = held.lock().unwrap();
+                    if key.is_empty() {
+                        return answer(
+                            200,
+                            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                        );
+                    }
+                    if request.method == Method::PUT {
+                        if request.headers.contains_key("x-amz-copy-source") {
+                            return answer(501, "<Error><Code>NotImplemented</Code></Error>");
+                        }
+                        // The header is read as S3 reads it, as a query.
+                        let sent = request.headers.get("x-amz-tagging");
+                        let sent = sent.map_or("", |tags| tags.to_str().unwrap());
+                        let tags: String = url::form_urlencoded::parse(sent.as_bytes())
+                            .map(|(name, value)| {
+                                let text = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
+                                let (name, value) = (text(&name), text(&value));
+                                format!("<Tag><Key>{name}</Key><Value>{value}</Value></Tag>")
+                            })
+                            .collect();
+                        let tags = format!("<Tagging><TagSet>{tags}</TagSet></Tagging>");
+                        held.insert(key, tags);
+                        return answer(200, "");
+                    }
+                    let Some(tags) = held.get(&key).cloned() else {
+                        return answer(404, "");
+                    };
+                    if request.method == Method::DELETE {
+                        held.remove(&key);
+                        return answer(204, "");
+                    }
+                    if request.uri.query().unwrap_or("").starts_with("tagging") {
+                        return answer(200, &tags);
+                    }
+                    axum::http::Response::builder()
+                        .header("content-length", "5")
+                        .header("etag", "\"5d41402abc4b2a76b9719d911017c592\"")
+                        .header("x-amz-tagging-count", tags.matches("<Key>").count())
+                        .body(axum::body::Body::from("hello"))
+                        .unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let of_source = provider.get_object_tags("/src.md").await.expect("tags");
+        let expected = [(" team ", " a & b=c+1 "), ("empty", "")];
+        assert_eq!(
+            of_source,
+            HashMap::from(expected.map(|(name, value)| (name.to_string(), value.to_string())))
+        );
+        let renamed = provider.rename("/src.md", "/dst.md").await;
+        assert!(renamed.is_ok(), "{renamed:?}");
+        let of_copy = provider.get_object_tags("/dst.md").await.expect("tags");
+        server.abort();
+        assert_eq!(of_copy, of_source);
+        let left: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["dst.md"], "the source is deleted");
+    }
+
     /// A replace on a server without CopyObject, or on FileLu, over a file of
     /// the size of the source: the source ETag, then the ETag and the age in
     /// seconds of what each HEAD of the destination finds after the upload
