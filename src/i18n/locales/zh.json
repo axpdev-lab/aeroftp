@@ -2940,7 +2940,8 @@
                 "familyHintMistral": "以遵循指令为导向。保持提示词结构化，并提供清晰的任务描述。",
                 "familyHintPhi": "紧凑型模型：保持指令简洁。最适合聚焦的任务，而非长篇内容。",
                 "familyHintGemma": "Google 风格的指令格式。擅长摘要与分析。",
-                "familyHintStarcoder": "专注于代码补全。提供文件上下文和导入语句以获得最佳效果。"
+                "familyHintStarcoder": "专注于代码补全。提供文件上下文和导入语句以获得最佳效果。",
+                "maxResponseOrder": "您在模型上设置的限制优先，其次是此值。如果您没有在模型上设置限制且此值为 4096，Claude 和 Gemini 使用模型的最大值，最多 32000 个令牌，但仅限直接连接 Anthropic 和 Google 时。"
             },
             "copy": "复制",
             "attachImage": "附加图片",
@@ -6188,7 +6189,8 @@
                 "protectionNote": "您的账户受 Argon2id + AES-KW + AES-256-GCM 加密保护",
                 "users": "用户",
                 "setup": "设置"
-            }
+            },
+            "changedReconnect": "密码已更改，但当前打开的连接无法继续使用。请重新连接服务器。"
         },
         "aerocryptNative": {
             "title": "AeroCrypt 叠加层",

@@ -2940,7 +2940,8 @@
                 "familyHintMistral": "Zaměřený na dodržování pokynů. Udržujte prompty strukturované s jasným popisem úkolu.",
                 "familyHintPhi": "Kompaktní model: udržujte pokyny stručné. Nejlepší pro cílené úlohy, ne pro dlouhé texty.",
                 "familyHintGemma": "Formát pokynů ve stylu Google. Dobrý v shrnování a analýze.",
-                "familyHintStarcoder": "Zaměřený na doplňování kódu. Pro nejlepší výsledky uveďte kontext souboru a importy."
+                "familyHintStarcoder": "Zaměřený na doplňování kódu. Pro nejlepší výsledky uveďte kontext souboru a importy.",
+                "maxResponseOrder": "Limit nastavený u modelu má přednost, až potom tato hodnota. Pokud jste u modelu nenastavili limit a tato hodnota je 4096, Claude a Gemini používají maximum modelu, nejvýše 32000 tokenů, ale jen při přímém připojení k Anthropic a Google."
             },
             "copy": "Kopírovat",
             "attachImage": "Přiložit obrázek",
@@ -6188,7 +6189,8 @@
                 "protectionNote": "Váš účet je chráněn šifrováním Argon2id + AES-KW + AES-256-GCM",
                 "users": "Uživatelé",
                 "setup": "Nastavení"
-            }
+            },
+            "changedReconnect": "Heslo bylo změněno, ale otevřené připojení už nelze používat. Připojte se znovu k serveru."
         },
         "aerocryptNative": {
             "title": "Vrstva AeroCrypt",

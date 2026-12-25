@@ -82632,13 +82632,33 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
     None
 }
 
+/// An AI provider of the desktop app, with its key.
+struct VaultAiProvider {
+    name: String,
+    key: String,
+    url: String,
+    /// Its id in the settings: two providers can share a type and an address.
+    id: String,
+}
+
 /// Detect AI provider from the encrypted vault (desktop app configuration).
 /// Falls back here when no environment variable is set.
 /// Reads config_ai_settings to find enabled providers, then resolves API keys
 /// using the GUI-generated unique IDs (e.g. ai_apikey_mmw96fix-hqlohwhwr).
-fn detect_ai_provider_from_vault(cli: &Cli) -> Option<(String, String, String)> {
+fn detect_ai_provider_from_vault(cli: &Cli) -> Option<VaultAiProvider> {
     let store = open_vault(cli).ok()?;
     resolve_vault_ai_provider(&store, None)
+}
+
+/// The AI settings saved by the desktop app.
+fn vault_ai_settings(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+) -> Option<serde_json::Value> {
+    let settings = store
+        .get("config_ai_settings")
+        .or_else(|_| store.get("ai_settings"))
+        .ok()?;
+    serde_json::from_str(&settings).ok()
 }
 
 /// Shared logic: resolve an AI provider from vault settings.
@@ -82647,12 +82667,8 @@ fn detect_ai_provider_from_vault(cli: &Cli) -> Option<(String, String, String)> 
 fn resolve_vault_ai_provider(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     target_type: Option<&str>,
-) -> Option<(String, String, String)> {
-    let settings_json = store
-        .get("config_ai_settings")
-        .or_else(|_| store.get("ai_settings"))
-        .ok()?;
-    let settings: serde_json::Value = serde_json::from_str(&settings_json).ok()?;
+) -> Option<VaultAiProvider> {
+    let settings = vault_ai_settings(store)?;
     let providers = settings.get("providers")?.as_array()?;
 
     // Priority order for auto-detect (when target_type is None)
@@ -82743,7 +82759,12 @@ fn resolve_vault_ai_provider(
             ftp_client_gui_lib::ai::clean_api_key(read_server_cred(store, ai_key_uid, &vault_key))
         {
             eprintln!("Using AI provider '{}' from AeroFTP vault.", ptype);
-            return Some((ptype.clone(), key, url.clone()));
+            return Some(VaultAiProvider {
+                name: ptype.clone(),
+                key,
+                url: url.clone(),
+                id: id.clone(),
+            });
         }
     }
 
@@ -83917,7 +83938,7 @@ fn cli_tool_definitions() -> Vec<ftp_client_gui_lib::ai::AIToolDefinition> {
             "to" => ("string", "New remote path", true)
         }),
         tool!("server_exec", "Execute a file operation on a saved server. Creates a temporary connection using credentials from the vault, executes the operation, then disconnects. Passwords are resolved internally and never exposed. Operations: ls (list files), cat (read file content), stat (file metadata), find (search by pattern), df (disk usage/quota).", {
-            "server" => ("string", "Server name from server_list_saved (exact or partial match)", true),
+            "server" => ("string", "Exact name or id of a server from server_list_saved", true),
             "operation" => ("string", "Operation: ls, cat, stat, find, df", true),
             "path" => ("string", "Remote path for the operation (default: /)", false),
             "pattern" => ("string", "Search pattern (required for find)", false)
@@ -84224,9 +84245,15 @@ mod cli_runner_tests;
 impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_> {
     async fn complete(
         &self,
-        request: ftp_client_gui_lib::ai::AIRequest,
+        mut request: ftp_client_gui_lib::ai::AIRequest,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<ftp_client_gui_lib::ai::AIResponse, String> {
+        // The history grows with every step, so the room left is read each time.
+        let prompt = serde_json::to_string(&(&request.messages, &request.tools))
+            .map_or(0, |text| text.chars().count());
+        request.max_tokens = request.max_tokens.map(|max| {
+            ftp_client_gui_lib::ai_max_tokens::fit_max_tokens(max, self.cfg.context_tokens, prompt)
+        });
         let stream_id = format!("cli-agent-{}", uuid::Uuid::new_v4());
         if let Ok(mut streamed) = self.streamed.lock() {
             streamed.clear();
@@ -84340,11 +84367,12 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
                         eprint!("\r                                        \r");
                         eprintln!("  \x1b[31m✗\x1b[0m {} failed: {}", tc.name, e);
                     }
-                    // MCP-02: scrub token-bearing provider/tool error
-                    // strings before they enter the model conversation.
+                    // MCP-02: scrub token-bearing provider/tool error strings, and
+                    // the words of a server that refused the sign-in, before they
+                    // enter the model conversation.
                     format!(
                         "Error: {}",
-                        ftp_client_gui_lib::ai::sanitize_error_message(&e.to_string())
+                        ftp_client_gui_lib::ai::safe_tool_error(&e.to_string())
                     )
                 }
             }
@@ -84464,7 +84492,7 @@ async fn agent_run(
             tool_calls_echo: None,
             tool_call_id: None,
         }],
-        max_tokens: Some(4096),
+        max_tokens: Some(cfg.max_tokens),
         temperature: Some(0.3),
         tools: Some(cli_tool_definitions()),
         tool_results: None, // Tool results are embedded in conversation messages
@@ -84520,6 +84548,8 @@ async fn cmd_agent(
     _cancelled: Arc<AtomicBool>,
 ) -> i32 {
     // Detect provider
+    // The id of a provider of the desktop app, when the key is one of its own.
+    let mut saved_provider: Option<String> = None;
     let (prov_name, api_key, base_url) = if let Some(ref name) = provider_name {
         let env_key = if name == "bedrock" {
             "AWS_BEARER_TOKEN_BEDROCK".to_string()
@@ -84554,12 +84584,13 @@ async fn cmd_agent(
         // Ollama doesn't require API key; all others do
         if key.is_empty() && name != "ollama" {
             // Try vault: resolve via config_ai_settings (GUI uses unique IDs, not provider names)
-            if let Some((_, vault_key, vault_url)) = open_vault(_cli)
+            if let Some(saved) = open_vault(_cli)
                 .ok()
                 .and_then(|s| resolve_vault_ai_provider(&s, Some(name)))
             {
                 eprintln!("Using '{}' API key from AeroFTP vault.", name);
-                (name.clone(), vault_key, vault_url)
+                saved_provider = Some(saved.id);
+                (name.clone(), saved.key, saved.url)
             } else {
                 eprintln!("Error: {} is not set or empty.", env_key);
                 eprintln!("Set it: export {}=your-api-key", env_key);
@@ -84571,8 +84602,9 @@ async fn cmd_agent(
         }
     } else if let Some(detected) = detect_ai_provider() {
         detected
-    } else if let Some(vault_detected) = detect_ai_provider_from_vault(_cli) {
-        vault_detected
+    } else if let Some(saved) = detect_ai_provider_from_vault(_cli) {
+        saved_provider = Some(saved.id);
+        (saved.name, saved.key, saved.url)
     } else {
         eprintln!("Error: No AI provider configured.");
         eprintln!("Set an API key environment variable:");
@@ -84584,7 +84616,10 @@ async fn cmd_agent(
     };
 
     // Ensure vault is open for server_list_saved/server_exec tools (even when provider came from env)
-    let _ = open_vault(_cli);
+    let ai_settings = open_vault(_cli)
+        .ok()
+        .and_then(|store| vault_ai_settings(&store))
+        .unwrap_or_default();
 
     if prov_name == "bedrock" && model_override.as_deref().unwrap_or("").trim().is_empty() {
         eprintln!(
@@ -84594,6 +84629,21 @@ async fn cmd_agent(
     }
     let model = model_override.unwrap_or_else(|| default_model(&prov_name).to_string());
     let provider_type = provider_type_from_name(&prov_name);
+    let limits = ftp_client_gui_lib::ai_max_tokens::SavedLimits::from_settings(
+        &ai_settings,
+        saved_provider.as_deref(),
+        &provider_type,
+        &base_url,
+        &model,
+    );
+    let max_tokens = ftp_client_gui_lib::ai_max_tokens::resolve_max_tokens(
+        &provider_type,
+        &base_url,
+        &model,
+        &limits,
+    );
+    let context_tokens =
+        ftp_client_gui_lib::ai_max_tokens::context_tokens(&provider_type, &model, &limits);
     let approve_level = parse_approve_level(&auto_approve);
     let mut system = build_agent_system_prompt(&system_prompt);
 
@@ -84652,6 +84702,8 @@ async fn cmd_agent(
         max_steps,
         system,
         plan_only,
+        max_tokens,
+        context_tokens,
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
     };
@@ -84706,6 +84758,10 @@ struct AgentConfig {
     max_steps: u32,
     system: String,
     plan_only: bool,
+    /// The most tokens one reply may use.
+    max_tokens: u32,
+    /// The context window of the model, when the settings or the catalog say.
+    context_tokens: Option<u32>,
     token_limit: Option<u64>,
     usage: Arc<Mutex<AgentUsage>>,
 }
@@ -105064,6 +105120,18 @@ mod tests {
         assert_eq!(tool_danger_level("remote_list"), 1);
         assert_eq!(tool_danger_level("remote_read"), 2);
         assert_eq!(tool_danger_level("server_exec"), 2);
+    }
+
+    /// The schema offered a part of a name, which the call then refused: a tool
+    /// that may change a server runs only on one named exactly.
+    #[test]
+    fn server_exec_asks_for_the_exact_name_it_requires() {
+        let tools = cli_tool_definitions();
+        let tool = tools.iter().find(|tool| tool.name == "server_exec");
+        let server = &tool.unwrap().parameters["properties"]["server"]["description"];
+        let server = server.as_str().unwrap();
+        assert!(server.contains("Exact name or id"), "{server}");
+        assert!(!server.contains("partial"), "{server}");
     }
 
     /// Deep scan item 29 on the CLI: the prompt cut each value at 77

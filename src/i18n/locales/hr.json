@@ -2950,7 +2950,8 @@
                 "familyHintMistral": "Usmjeren na praćenje uputa. Neka promptovi budu strukturirani s jasnim opisima zadataka.",
                 "familyHintPhi": "Kompaktan model: neka upute budu sažete. Najbolji za usmjerene zadatke, ne za duge tekstove.",
                 "familyHintGemma": "Format uputa u stilu Googlea. Dobar u sažimanju i analizi.",
-                "familyHintStarcoder": "Usmjeren na dovršavanje koda. Za najbolje rezultate navedite kontekst datoteke i uvoze."
+                "familyHintStarcoder": "Usmjeren na dovršavanje koda. Za najbolje rezultate navedite kontekst datoteke i uvoze.",
+                "maxResponseOrder": "Ograničenje koje postavite na modelu ima prednost, a zatim ova vrijednost. Ako na modelu niste postavili ograničenje i ova vrijednost je 4096, Claude i Gemini koriste maksimum modela, do 32000 tokena, ali samo pri izravnoj vezi s Anthropicom i Googleom."
             },
             "codeBlock": {
                 "copy": "Kopiraj",
@@ -6188,7 +6189,8 @@
                 "protectionNote": "Vaš je račun zaštićen šifriranjem Argon2id + AES-KW + AES-256-GCM",
                 "users": "Korisnici",
                 "setup": "Postavljanje"
-            }
+            },
+            "changedReconnect": "Lozinka je promijenjena, ali otvorena veza više se ne može koristiti. Ponovno se povežite s poslužiteljem."
         },
         "aerocryptNative": {
             "title": "AeroCrypt sloj",

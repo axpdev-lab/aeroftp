@@ -2940,7 +2940,8 @@
                 "familyHintMistral": "Nakatuon sa pagsunod sa tagubilin. Panatilihing nakaayos ang mga prompt na may malinaw na paglalarawan ng gawain.",
                 "familyHintPhi": "Siksik na modelo: panatilihing maikli ang mga tagubilin. Pinakamainam para sa nakatuong gawain, hindi sa mahahabang teksto.",
                 "familyHintGemma": "Format ng tagubilin na istilong Google. Mahusay sa pagbubuod at pagsusuri.",
-                "familyHintStarcoder": "Nakatuon sa pagkumpleto ng code. Ibigay ang konteksto ng file at mga import para sa pinakamahusay na resulta."
+                "familyHintStarcoder": "Nakatuon sa pagkumpleto ng code. Ibigay ang konteksto ng file at mga import para sa pinakamahusay na resulta.",
+                "maxResponseOrder": "Nauuna ang limitasyong itinakda mo sa modelo, pagkatapos ang halagang ito. Kung wala kang itinakdang limitasyon sa modelo at 4096 ang halagang ito, ginagamit ng Claude at Gemini ang maximum ng modelo, hanggang 32000 token, ngunit kapag direktang nakakonekta lamang sa Anthropic at Google."
             },
             "copy": "Kopyahin",
             "attachImage": "Mag-attach ng larawan",
@@ -6207,7 +6208,8 @@
                 "protectionNote": "Protektado ang iyong account ng pag-encrypt na Argon2id + AES-KW + AES-256-GCM",
                 "users": "Mga gumagamit",
                 "setup": "Pag-setup"
-            }
+            },
+            "changedReconnect": "Napalitan ang password, pero hindi na magagamit ang bukas na koneksyon. Kumonekta ulit sa server."
         },
         "aerocryptNative": {
             "title": "AeroCrypt overlay",

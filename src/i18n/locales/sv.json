@@ -2940,7 +2940,8 @@
                 "familyHintMistral": "Inriktad på att följa instruktioner. Håll prompterna strukturerade med tydliga uppgiftsbeskrivningar.",
                 "familyHintPhi": "Kompakt modell: håll instruktionerna koncisa. Bäst för fokuserade uppgifter, inte långa texter.",
                 "familyHintGemma": "Instruktionsformat i Google-stil. Bra på sammanfattning och analys.",
-                "familyHintStarcoder": "Inriktad på kodkomplettering. Ange filkontext och importer för bästa resultat."
+                "familyHintStarcoder": "Inriktad på kodkomplettering. Ange filkontext och importer för bästa resultat.",
+                "maxResponseOrder": "En gräns som du anger på modellen går först, sedan detta värde. Om du inte har angett någon gräns på modellen och detta värde är 4096 använder Claude och Gemini modellens maximum, upp till 32000 tokens, men bara vid direkt anslutning till Anthropic och Google."
             },
             "copy": "Kopiera",
             "attachImage": "Bifoga bild",
@@ -6188,7 +6189,8 @@
                 "protectionNote": "Ditt konto skyddas med Argon2id + AES-KW + AES-256-GCM-kryptering",
                 "users": "Användare",
                 "setup": "Konfiguration"
-            }
+            },
+            "changedReconnect": "Lösenordet har ändrats, men den öppna anslutningen kan inte längre användas. Återanslut till servern."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-överlägg",

@@ -2950,7 +2950,8 @@
                 "familyHintMistral": "Orientado a seguir instrucións. Mantén os prompts estruturados con descricións claras da tarefa.",
                 "familyHintPhi": "Modelo compacto: mantén as instrucións concisas. Ideal para tarefas concretas, non para textos longos.",
                 "familyHintGemma": "Formato de instrucións ao estilo de Google. Bo en resumos e análise.",
-                "familyHintStarcoder": "Centrado en completar código. Proporciona o contexto do ficheiro e as importacións para mellores resultados."
+                "familyHintStarcoder": "Centrado en completar código. Proporciona o contexto do ficheiro e as importacións para mellores resultados.",
+                "maxResponseOrder": "Un límite que estableza no modelo ten prioridade, e despois este valor. Se non estableceu un límite no modelo e este valor é 4096, Claude e Gemini usan o máximo do modelo, ata 32000 tokens, pero só cando a conexión é directa con Anthropic e Google."
             },
             "codeBlock": {
                 "copy": "Copiar",
@@ -6207,7 +6208,8 @@
                 "protectionNote": "A túa conta está protexida con cifrado Argon2id + AES-KW + AES-256-GCM",
                 "users": "Usuarios",
                 "setup": "Configuración"
-            }
+            },
+            "changedReconnect": "O contrasinal cambiouse, pero a conexión aberta xa non se pode usar. Volve conectarte ao servidor."
         },
         "aerocryptNative": {
             "title": "Superposición AeroCrypt",

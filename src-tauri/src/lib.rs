@@ -52,6 +52,7 @@ pub mod aerovault_v3;
 pub mod agent_memory_db;
 pub mod ai;
 pub mod ai_core;
+pub mod ai_max_tokens;
 mod ai_model_catalog;
 pub mod ai_native;
 pub mod ai_stream;

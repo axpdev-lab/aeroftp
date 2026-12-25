@@ -495,7 +495,7 @@ export const MODEL_REGISTRY: Record<string, KnownModelSpec> = {
     // Google
     'gemini-2.5-flash': {
         displayName: 'Gemini 2.5 Flash',
-        maxTokens: 8192,
+        maxTokens: 65536,
         maxContextTokens: 1048576,
         supportsStreaming: true,
         supportsTools: true,
@@ -507,7 +507,7 @@ export const MODEL_REGISTRY: Record<string, KnownModelSpec> = {
     },
     'gemini-2.5-pro': {
         displayName: 'Gemini 2.5 Pro',
-        maxTokens: 8192,
+        maxTokens: 65536,
         maxContextTokens: 1048576,
         supportsStreaming: true,
         supportsTools: true,
