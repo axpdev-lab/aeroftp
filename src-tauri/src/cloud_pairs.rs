@@ -395,29 +395,36 @@ pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     })
 }
 
-/// Whether AeroCloud is paused, for a command to read when it starts. A
-/// configuration that cannot be read does not say so.
-pub fn is_paused() -> bool {
-    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| now.paused)
+/// The pause AeroCloud is in ([`CloudConfig::pause`]), for a command to read
+/// when it starts. A configuration that cannot be read does not say so.
+pub fn current_pause() -> Option<String> {
+    crate::cloud_config::load_cloud_config_strict()
+        .ok()
+        .and_then(|now| now.pause())
 }
 
-/// Whether AeroCloud was paused after a command started. One started while it
-/// was `paused` was asked for all the same, and nobody can pause it again.
-fn paused_since(paused: bool) -> bool {
-    !paused && is_paused()
+/// Whether AeroCloud was paused after a command started. One started during a
+/// pause was asked for all the same, and goes on under that one: only another
+/// pause, after a Resume, stops it.
+fn paused_since(at_start: Option<&str>) -> bool {
+    current_pause().is_some_and(|now| at_start != Some(now.as_str()))
 }
 
 /// The stop of a command that syncs AeroCloud: the app can pause it, turn it
 /// off, or set it up on other folders, meanwhile ([`main_setup_is_on`]).
 pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(running.paused))
+    let pause = running.pause();
+    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(pause.as_deref()))
 }
 
 /// The stop of a command that syncs the pair `started`
-/// ([`started_pair_goes_on`]). `paused` is [`is_paused`] when the command
+/// ([`started_pair_goes_on`]). `pause` is [`current_pause`] when the command
 /// started, which can be many pairs before this one.
-pub fn stop_with_pair(started: CloudPathPair, paused: bool) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(paused))
+pub fn stop_with_pair(
+    started: CloudPathPair,
+    pause: Option<String>,
+) -> crate::cloud_service::StopSignal {
+    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(pause.as_deref()))
 }
 
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit

@@ -129,6 +129,11 @@ pub struct CloudConfig {
     /// Paused by user. Config is retained but background sync is stopped until resumed.
     #[serde(default)]
     pub paused: bool,
+    /// Which pause that is: a new value every time the user pauses
+    /// ([`CloudConfig::start_pause`]). Resume leaves it, so a Resume that fails
+    /// puts the same pause back. None for one saved before pauses had an id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_id: Option<String>,
     /// Custom display name for this cloud connection
     #[serde(default)]
     pub cloud_name: String,
@@ -301,6 +306,7 @@ impl Default for CloudConfig {
         Self {
             enabled: false,
             paused: false,
+            pause_id: None,
             cloud_name: String::new(),
             local_folder,
             remote_folder: "/cloud/".to_string(),
@@ -345,6 +351,21 @@ impl Default for CloudConfig {
             watcher_debounce_ms: default_watcher_debounce_ms(),
             watcher_cooldown_secs: default_watcher_cooldown_secs(),
         }
+    }
+}
+
+impl CloudConfig {
+    /// The user pauses AeroCloud, again if it was paused already.
+    pub fn start_pause(&mut self) {
+        self.paused = true;
+        self.pause_id = Some(uuid::Uuid::new_v4().to_string());
+    }
+
+    /// The pause AeroCloud is in, by its id: empty for one without. None when
+    /// it is not paused.
+    pub fn pause(&self) -> Option<String> {
+        self.paused
+            .then(|| self.pause_id.clone().unwrap_or_default())
     }
 }
 
@@ -891,6 +912,7 @@ pub fn settings_save(
         draft.last_sync = None;
     }
     draft.paused = stored.paused;
+    draft.pause_id = stored.pause_id.clone();
     draft.waits_for_account = false;
     // The account recorded since the read stays; one the edit chose, with
     // the profile, replaces it.
@@ -1967,6 +1989,42 @@ mod tests {
         let saved = settings_save(&stored, &read_as, same).unwrap();
         assert_eq!(saved.remote_folder, "/home/a/docs");
         assert_eq!(saved.last_sync, Some(synced));
+    }
+
+    /// Every pause is another one, also over a pause, and Resume keeps the id:
+    /// one that fails puts the same pause back. A settings window opened before
+    /// a Resume and a new pause saves the pause AeroCloud is in now, and its id.
+    #[test]
+    fn a_settings_save_keeps_the_pause_aerocloud_is_in() {
+        let mut stored = CloudConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(stored.pause(), None);
+        stored.start_pause();
+        let read_as = stored.clone();
+        let first = stored.pause().unwrap();
+        assert!(!first.is_empty());
+
+        stored.paused = false;
+        assert_eq!(stored.pause(), None);
+        stored.paused = true;
+        assert_eq!(stored.pause().as_deref(), Some(first.as_str()));
+
+        stored.start_pause();
+        assert_ne!(stored.pause(), Some(first), "another pause");
+        let mut draft = read_as.clone();
+        draft.sync_interval_secs += 60;
+        let saved = settings_save(&stored, &read_as, draft).unwrap();
+        assert_eq!(saved.sync_interval_secs, read_as.sync_interval_secs + 60);
+        assert_eq!(saved.pause(), stored.pause());
+
+        let older: CloudConfig = {
+            let mut json = serde_json::to_value(&stored).unwrap();
+            json.as_object_mut().unwrap().remove("pause_id").unwrap();
+            serde_json::from_value(json).unwrap()
+        };
+        assert_eq!(older.pause().as_deref(), Some(""), "a pause without an id");
     }
 
     /// Another process holding the lock of a settings file (here a second

@@ -28725,7 +28725,7 @@ async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
         if !config.enabled {
             return Err("AeroCloud is not configured".to_string());
         }
-        config.paused = true;
+        config.start_pause();
         Ok(config.clone())
     })?;
 
@@ -28786,6 +28786,7 @@ async fn resume_aerocloud(
                 if !config.enabled {
                     return Err("AeroCloud is not configured".to_string());
                 }
+                // Not a new pause: a Resume that fails puts back the one it ended.
                 config.paused = paused;
                 Ok(config.clone())
             })

@@ -17666,7 +17666,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             };
 
             // A pause in the app from here on stops this command.
-            let paused = cloud_pairs::is_paused();
+            let pause = cloud_pairs::current_pause();
 
             // Vault open once for all pairs in this invocation (crypt wrap).
             let store = match open_vault(cli) {
@@ -17729,7 +17729,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
+                let stop = cloud_pairs::stop_with_pair(pair.clone(), pause.clone());
                 if stop() {
                     // Said in the result too: a script must not read it as synced.
                     total.errors.push(format!(
