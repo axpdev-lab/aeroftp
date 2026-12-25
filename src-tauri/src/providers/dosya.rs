@@ -409,11 +409,11 @@ struct Pagination {
     total_pages: Option<u32>,
 }
 
+/// Both arrays are required: the API sends them even when they are empty,
+/// and an answer without one must not read as an empty folder.
 #[derive(Debug, Deserialize)]
 struct ListResponse {
-    #[serde(default)]
     folders: Vec<FolderRow>,
-    #[serde(default)]
     files: Vec<FileRow>,
     #[serde(default)]
     pagination: Option<Pagination>,
@@ -421,7 +421,6 @@ struct ListResponse {
 
 #[derive(Debug, Deserialize)]
 struct TreeResponse {
-    #[serde(default)]
     folders: Vec<FolderRow>,
 }
 
@@ -557,9 +556,7 @@ struct SearchPagination {
 
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
-    #[serde(default)]
     files: Vec<FileRow>,
-    #[serde(default)]
     folders: Vec<FolderRow>,
     #[serde(default)]
     pagination: Option<SearchPagination>,
@@ -3887,6 +3884,8 @@ mod tests {
         search_never_ends: bool,
         /// A name search in a folder answers for the whole workspace.
         q_ignores_folder: bool,
+        /// The array left out of listing, tree and search answers.
+        omit_array: Option<&'static str>,
     }
 
     type RequestHook = Arc<dyn Fn(&str, &mut Fs) + Send + Sync>;
@@ -3915,6 +3914,12 @@ mod tests {
             serde_json::json!({ "id": f.id, "name": f.name, "size_bytes": f.data.len(),
                 "folder_id": f.folder, "content_hash": f.hash, "current_version": f.version,
                 "updated_at": 1_700_000_100.0, "mime_type": "application/octet-stream" })
+        }
+        fn without_array(&self, mut body: serde_json::Value) -> serde_json::Value {
+            if let Some(name) = self.omit_array {
+                body.as_object_mut().unwrap().remove(name);
+            }
+            body
         }
         fn live_file(&self, id: &str) -> Option<usize> {
             self.files.iter().position(|f| f.id == id)
@@ -4044,7 +4049,8 @@ mod tests {
             .filter(|f| !f.deleted)
             .map(|f| fs.folder_json(f))
             .collect();
-        reply(200, serde_json::json!({ "ok": true, "folders": rows }))
+        let body = serde_json::json!({ "ok": true, "folders": rows });
+        reply(200, fs.without_array(body))
     }
 
     async fn list(State(s): State<Shared>, h: HeaderMap, uri: Uri) -> Response {
@@ -4104,7 +4110,7 @@ mod tests {
         if fs.no_pagination {
             body.as_object_mut().unwrap().remove("pagination");
         }
-        reply(200, body)
+        reply(200, fs.without_array(body))
     }
 
     async fn create_folder(
@@ -4807,11 +4813,9 @@ mod tests {
             .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
             .map(|f| fs.folder_json(f))
             .collect();
-        reply(
-            200,
-            serde_json::json!({ "ok": true, "files": files, "folders": folders,
-            "pagination": { "has_more": fs.search_never_ends } }),
-        )
+        let body = serde_json::json!({ "ok": true, "files": files, "folders": folders,
+            "pagination": { "has_more": fs.search_never_ends } });
+        reply(200, fs.without_array(body))
     }
 
     /// The double with one workspace and the API's own thresholds scaled
@@ -7202,6 +7206,59 @@ mod tests {
             matches!(err, ProviderError::ServerError(ref m) if m.contains("not complete")),
             "{err:?}"
         );
+    }
+
+    /// An answer without one of its arrays is not an empty folder: nothing
+    /// is listed as empty, and no folder is removed on the strength of it.
+    #[tokio::test]
+    async fn an_answer_without_its_arrays_is_not_an_empty_folder() {
+        for missing in ["files", "folders"] {
+            let (state, mut provider) = connected().await;
+            let docs = add_folder(&state, "docs", None);
+            // The one thing inside is in the array the answer leaves out.
+            if missing == "files" {
+                add_file(&state, "a.txt", Some(&docs), b"a");
+            } else {
+                add_folder(&state, "sub", Some(&docs));
+            }
+            provider.list("/docs").await.unwrap();
+            // Only the emptiness check of `rmdir`: the way there is whole.
+            let inside = format!("folder_id={docs}");
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                fs.omit_array = line.contains(&inside).then_some(missing);
+            }));
+            for refused in [
+                provider.list("/docs").await.map(|_| ()),
+                provider.rmdir("/docs").await,
+            ] {
+                assert!(
+                    matches!(refused, Err(ProviderError::ParseError(_))),
+                    "{missing}: {refused:?}"
+                );
+            }
+            assert_eq!(sent(&state, "DELETE "), 0, "{missing}");
+        }
+    }
+
+    /// The same for the folder tree and the search.
+    #[tokio::test]
+    async fn a_search_without_its_arrays_is_not_an_empty_result() {
+        for (route, missing) in [
+            ("GET /api/folders/tree", "folders"),
+            ("GET /api/search", "files"),
+            ("GET /api/search", "folders"),
+        ] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "report.txt", None, b"1");
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                fs.omit_array = line.starts_with(route).then_some(missing);
+            }));
+            let found = provider.find("/", "report").await;
+            assert!(
+                matches!(found, Err(ProviderError::ParseError(_))),
+                "{route} without {missing}: {found:?}"
+            );
+        }
     }
 
     /// Bam D11: a folder purge that says it only trashed is sent once more,
