@@ -17123,8 +17123,8 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     // (cloud_service::sync_one_config). This removes the duplication with
     // perform_background_sync_inner and prepares for multi-pair.
     //
-    // The app can turn AeroCloud off, or set it up on other folders, while this
-    // runs: it then deletes nothing more, and its transfers go on to the end.
+    // The app can pause AeroCloud, turn it off, or set it up on other folders
+    // while this runs: it then deletes nothing more, and its transfers go on to the end.
     let stop = ftp_client_gui_lib::cloud_pairs::stop_with_main_setup(config.clone());
     let result =
         cloud_service::sync_one_config(config, Some(&store), None, dry_run, Some(stop)).await;
@@ -17608,6 +17608,9 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 }
             };
 
+            // A pause in the app from here on stops this command.
+            let paused = cloud_pairs::is_paused();
+
             // Vault open once for all pairs in this invocation (crypt wrap).
             let store = match open_vault(cli) {
                 Ok(s) => s,
@@ -17669,7 +17672,13 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                let stop = cloud_pairs::stop_with_pair(pair.clone());
+                let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
+                if stop() {
+                    if !cli.quiet {
+                        eprintln!("pair {target}: AeroCloud was paused meanwhile, not synced");
+                    }
+                    continue;
+                }
                 match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, Some(stop))
                     .await
                 {

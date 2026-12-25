@@ -383,16 +383,29 @@ pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     })
 }
 
-/// The stop of a command that syncs AeroCloud: the app can turn it off, or set
-/// it up on other folders, meanwhile ([`main_setup_is_on`]).
+/// Whether AeroCloud is paused, for a command to read when it starts. A
+/// configuration that cannot be read does not say so.
+pub fn is_paused() -> bool {
+    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| now.paused)
+}
+
+/// Whether AeroCloud was paused after a command started. One started while it
+/// was `paused` was asked for all the same, and nobody can pause it again.
+fn paused_since(paused: bool) -> bool {
+    !paused && is_paused()
+}
+
+/// The stop of a command that syncs AeroCloud: the app can pause it, turn it
+/// off, or set it up on other folders, meanwhile ([`main_setup_is_on`]).
 pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !main_setup_is_on(&running))
+    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(running.paused))
 }
 
 /// The stop of a command that syncs the pair `started`
-/// ([`started_pair_goes_on`]).
-pub fn stop_with_pair(started: CloudPathPair) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !started_pair_goes_on(&started))
+/// ([`started_pair_goes_on`]). `paused` is [`is_paused`] when the command
+/// started, which can be many pairs before this one.
+pub fn stop_with_pair(started: CloudPathPair, paused: bool) -> crate::cloud_service::StopSignal {
+    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(paused))
 }
 
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit

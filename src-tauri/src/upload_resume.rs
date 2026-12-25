@@ -688,9 +688,19 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
 ///
 /// Both steps are under the [`GUARD`], and so is every removal of a record: a
 /// lock is always on the file its path names, whatever the disk says of it.
+/// With a guard that cannot be had no record is taken, but one that another
+/// upload holds is still busy.
 fn open_record_lock(path: &Path) -> std::io::Result<Option<File>> {
-    let Some(_guard) = lock_guard(path, Duration::ZERO)? else {
-        return Ok(None);
+    let _guard = match lock_guard(path, Duration::ZERO) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            let there = OpenOptions::new().read(true).write(true).open(path);
+            let busy = there.is_ok_and(|record| {
+                matches!(record.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+            });
+            return if busy { Ok(None) } else { Err(e) };
+        }
     };
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -2323,6 +2333,24 @@ mod tests {
             let left = std::fs::metadata(&path).map(|meta| meta.len());
             assert_eq!(left.ok(), Some(0), "{case}: what is left");
         }
+    }
+
+    /// The architecture finding of the review of 6113944d4 on #1789: a guard
+    /// that cannot be opened read as "no other upload", next to one that held
+    /// the record. A record nobody holds is still not taken.
+    #[test]
+    fn a_guard_that_cannot_be_opened_does_not_hide_a_running_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a".repeat(64));
+        let free = dir.path().join("b".repeat(64));
+        let running = open_record_lock(&path).unwrap().expect("free");
+        std::fs::remove_file(dir.path().join(GUARD)).unwrap();
+        std::fs::create_dir(dir.path().join(GUARD)).unwrap();
+        assert!(open_record_lock(&path).unwrap().is_none(), "it is running");
+        assert!(open_record_lock(&free).is_err());
+        assert!(!free.exists(), "made");
+        drop(running);
+        assert!(open_record_lock(&path).is_err(), "nobody has it");
     }
 
     #[test]

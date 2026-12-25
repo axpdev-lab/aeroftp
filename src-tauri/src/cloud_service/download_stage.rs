@@ -210,9 +210,11 @@ impl Stage {
         self.locked || self.reserved.excludes_other_processes()
     }
 
-    /// See [`remove_leftovers`]. Nothing goes that another process may use.
+    /// See [`remove_leftovers`]. Nothing goes that another process may use, and
+    /// nothing through a link, which could lead anywhere.
     fn remove_leftovers(&self, old_parts: bool) {
-        if self.alone() {
+        let is_a_folder = std::fs::symlink_metadata(&self.files).is_ok_and(|meta| meta.is_dir());
+        if is_a_folder && self.alone() {
             remove_leftovers(&self.files, old_parts);
         }
     }

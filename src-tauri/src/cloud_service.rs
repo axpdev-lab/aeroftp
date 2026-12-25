@@ -18828,20 +18828,30 @@ pub(crate) mod baseline_tests {
 
     /// CodeRabbit 5049560160 on #1789: a sync of the CLI reads the saved setup
     /// while it runs, so AeroCloud or a pair turned off in the app holds its
-    /// deletes back. One left on, and a pair that was off and was asked for by
-    /// its id, delete as before.
+    /// deletes back, and so does a pause (5054444651). One left on, and one that
+    /// was off or paused and was asked for all the same, delete as before.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_setup_turned_off_during_a_cli_sync_holds_its_deletes_back() {
         with_scratch_index(async {
-            for (a_pair, on_before, on_after, deleted) in [
-                (false, true, false, 0),
-                (false, true, true, 1),
-                (true, true, false, 0),
-                (true, true, true, 1),
-                (true, false, false, 1),
+            // Whether it is on, and whether AeroCloud is paused.
+            const ON: (bool, bool) = (true, false);
+            const OFF: (bool, bool) = (false, false);
+            const PAUSED: (bool, bool) = (true, true);
+            const OFF_PAUSED: (bool, bool) = (false, true);
+            for (a_pair, before, after, deleted) in [
+                (false, ON, OFF, 0),
+                (false, ON, ON, 1),
+                (false, ON, PAUSED, 0),
+                (false, PAUSED, PAUSED, 1),
+                (true, ON, OFF, 0),
+                (true, ON, ON, 1),
+                (true, OFF, OFF, 1),
+                (true, ON, PAUSED, 0),
+                (true, PAUSED, PAUSED, 1),
+                (true, OFF_PAUSED, OFF_PAUSED, 1),
             ] {
-                let case = format!("pair: {a_pair}, on: {on_before}, then: {on_after}");
+                let case = format!("pair: {a_pair}, (on, paused): {before:?}, then: {after:?}");
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let names = ["keep.txt", "off.txt"];
@@ -18849,44 +18859,38 @@ pub(crate) mod baseline_tests {
                 let config = setup_config(local.path(), Some("one"));
                 let save = {
                     let config = config.clone();
-                    move |enabled: bool| {
+                    move |(enabled, paused): (bool, bool)| {
                         let main = CloudConfig {
                             enabled,
+                            paused,
                             ..config.clone()
                         };
                         let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&main);
-                        let (path, text) = if a_pair {
-                            let list = crate::cloud_pairs::CloudPairsConfig {
-                                pairs: vec![pair.clone()],
-                                ..Default::default()
-                            };
-                            (
-                                crate::cloud_pairs::get_pairs_path(),
-                                serde_json::to_vec(&list),
-                            )
-                        } else {
-                            (
-                                crate::cloud_config::get_config_path(),
-                                serde_json::to_vec(&main),
-                            )
-                        };
+                        let path = crate::cloud_config::get_config_path();
                         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                        std::fs::write(path, text.unwrap()).unwrap();
+                        std::fs::write(path, serde_json::to_vec(&main).unwrap()).unwrap();
+                        let list = crate::cloud_pairs::CloudPairsConfig {
+                            pairs: if a_pair { vec![pair.clone()] } else { vec![] },
+                            ..Default::default()
+                        };
+                        let path = crate::cloud_pairs::get_pairs_path();
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
                         (main, pair)
                     }
                 };
-                let (main, pair) = save(on_before);
+                let (main, pair) = save(before);
                 std::fs::remove_file(local.path().join("off.txt")).unwrap();
                 std::fs::write(local.path().join("a-new.txt"), b"new").unwrap();
 
                 let mut svc = CloudService::new();
                 svc.stop = Some(if a_pair {
-                    crate::cloud_pairs::stop_with_pair(pair)
+                    crate::cloud_pairs::stop_with_pair(pair, crate::cloud_pairs::is_paused())
                 } else {
                     crate::cloud_pairs::stop_with_main_setup(main)
                 });
                 provider.on_after_upload = Some(Arc::new(move || {
-                    save(on_after);
+                    save(after);
                 }));
                 svc.init(config).await;
                 let cycle = svc

@@ -92,8 +92,10 @@ const staysOnThisComputer = (token: string, address: string, source: Destination
         case 'ftp':
         case 'ftps': return isLoopbackName(hostNameOf(address)) && !loadedOptionOn(source.options, 'trustPasvAddress');
         // Only the clients of the two bridges, Filen Desktop's and MEGAcmd's
-        // on its loopback IP, use no proxy and refuse to leave them.
-        case 'webdav': return source.providerId === 'filen-desktop-webdav' ? bridge
+        // on its loopback IP, use no proxy and refuse to leave them. The first
+        // holds its own name to this computer, not the one of the S3 bridge.
+        case 'webdav': return source.providerId === 'filen-desktop-webdav'
+            ? bridge && hostNameOf(address) === 'local.webdav.filen.io'
             : (source.providerId === 'megacmd-webdav' || source.providerId === 'megacmd')
                 && ['127.0.0.1', '[::1]'].includes(hostNameOf(address));
         default: return false;

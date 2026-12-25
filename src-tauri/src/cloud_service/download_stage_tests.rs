@@ -364,6 +364,32 @@ fn where_the_lock_proves_nothing_a_computer_uses_its_own_folder() {
     }
 }
 
+/// The architecture finding of the review of 6113944d4 on #1789: a download
+/// refuses a link in the place of this computer's own folder, and a sweep went
+/// through it and removed the files on the other side.
+#[cfg(unix)]
+#[test]
+fn a_sweep_does_not_go_through_a_link() {
+    for volume in UNKNOWN {
+        let _volume = VolumeIs::new(volume);
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(NAME);
+        let elsewhere = dir.path().join("elsewhere");
+        for folder in [&stage, &elsewhere] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::fs::write(stage.join(LOCK), "").unwrap();
+        let files = ["mine.txt", "old.bin.aerotmp"];
+        for name in files {
+            std::fs::write(elsewhere.join(name), "").unwrap();
+            age(&elsewhere.join(name), 30);
+        }
+        std::os::unix::fs::symlink(&elsewhere, stage.join(this_computer())).unwrap();
+        sweep(&stage);
+        assert_eq!(names_in(&elsewhere), files);
+    }
+}
+
 /// Two computers with one name, and two that share a home folder, have folders
 /// of their own; the app and the CLI of one computer have the same.
 #[test]
