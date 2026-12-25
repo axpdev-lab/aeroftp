@@ -839,7 +839,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 - Downloads follow the presigned link without the API key, with `Range` for a resume
 - Delete moves to the trash (`trash_only=1`); a permanent delete purges (`permanent=1`), never a bare `DELETE`. A large folder purge runs in passes until the server reports it complete
 - Trash (list, restore, purge, empty), file versions (list, download, restore), share links (expiry, password), server-side copy, search and quota
-- Profiles import from and export to rclone's `dosya` backend (`api_key` in clear, `workspace_id`)
+- Profiles import from and export to rclone's `dosya` backend (`api_key` in clear, `workspace_id`). A remote with a custom `api_url` is refused: only the standard `https://api.dosya.dev` imports
 - API: `https://api.dosya.dev/api`
 
 ### FileLu (v2.7.0)

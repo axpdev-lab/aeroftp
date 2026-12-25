@@ -2365,7 +2365,7 @@ source labels under `capability_source_semantics`.
 | Uploadcare | no (1 slot) | no | yes | yes (4 parts, 5 MiB, thr 10 MiB) | yes / yes | no | no |
 | Cloudinary | no (1 slot) | no | yes | yes (1 part stream, 20 MiB, thr 100 MiB) | yes / yes | no | no |
 | kDrive | no (1 slot) | no | no | yes (4 parts, 64 MiB, thr 64 MiB + 1 B) | yes / no | no | yes |
-| Dosya | no (1 slot) | no | no | no (the server chooses the parts of a file over 50 MiB inside one upload) | yes / no | yes (sha256, single-request uploads only) | yes |
+| Dosya | yes (4 slots) | yes | no | no (the server chooses the parts of a file over 50 MiB inside one upload) | yes / no | yes (sha256, single-request uploads only) | yes |
 | Google Photos, Zoho WorkDrive, 4shared, FileLu, Jottacloud, Internxt | no (1 slot) | no | no | no | yes / no | no | yes (cloud OAuth family) / no (others) |
 | ImageKit | no (1 slot) | no | yes | no | yes / no | no | no |
 | GitHub, GitLab | no (1 slot) | no | no | no | no / no | no | yes |

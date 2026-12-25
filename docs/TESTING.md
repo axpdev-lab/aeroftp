@@ -69,7 +69,7 @@ Legend:
 | Internxt | yes | - | pending | E2E encrypted |
 | 4shared | yes | - | pending | |
 | Drime | yes | - | pending | |
-| Dosya | yes | - | pending | Native REST API, local axum double only |
+| Dosya | yes | - | v4.3.0 development build, 2026-12-22 (native API, multipart 60 MB) | Copy, trash, restore and purge also tried live on the native API; S3, SFTP and WebDAV access tried live 2026-12-21/22. Unit tests run against a local server double |
 | GitHub | yes | - | pending | |
 | GitLab | yes | - | pending | |
 | Immich | yes | - | pending | |
