@@ -682,6 +682,11 @@ fn name_refusal(name: &str, folder: bool) -> Option<String> {
     None
 }
 
+/// Why a copy into the folder `parent` was given up.
+fn folder_moved(parent: &str) -> String {
+    format!("the folder '{parent}' was moved or replaced during the copy")
+}
+
 /// The name a copy holds until the file it replaces is in the trash, within
 /// the length the server stores.
 fn temp_copy_name(name: &str) -> String {
@@ -2710,7 +2715,7 @@ impl DosyaProvider {
         temp: &str,
         to_abs: &str,
     ) -> Result<(), ProviderError> {
-        let (parent, name) = Self::split_path(to_abs);
+        let (_, name) = Self::split_path(to_abs);
         let why = match there {
             Ok(_) => match self.rename_file_id(copy, &name, to_abs).await {
                 Ok(()) => return Ok(()),
@@ -2725,13 +2730,53 @@ impl DosyaProvider {
         let state = match self.delete_file_id(copy, false).await {
             Ok(()) => "nothing was replaced".to_string(),
             Err(_) => format!(
-                "nothing was replaced, and the new copy is left at '{}'",
-                Self::join_path(&parent, temp)
+                "nothing was replaced, and the new copy is left in the folder it was written to, as '{temp}'"
             ),
         };
         Err(ProviderError::Other(format!(
             "'{to_abs}' changed while it was being replaced ({why}): {state}"
         )))
+    }
+
+    /// Whether the folder at `parent` is still the one with this id: another
+    /// client can move it, and make a new one, while a copy is written in it.
+    async fn is_folder_still(
+        &mut self,
+        parent: &str,
+        id: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        match self.folder_id_fresh(parent).await {
+            Ok(now) => Ok(now.as_deref() == id),
+            Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The end of a copy onto a free name: one written in a folder that was
+    /// moved meanwhile is at another path, so it is taken back.
+    async fn settle_free_copy(
+        &mut self,
+        parent: &str,
+        parent_id: Option<&str>,
+        copy: &str,
+        to_abs: &str,
+    ) -> Result<(), ProviderError> {
+        match self.is_folder_still(parent, parent_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let state = match self.delete_file_id(copy, false).await {
+                    Ok(()) => "the copy was put in the trash".to_string(),
+                    Err(_) => format!("the copy (id {copy}) is left in the folder that moved"),
+                };
+                Err(ProviderError::Other(format!(
+                    "'{to_abs}' was not written: {}, and {state}",
+                    folder_moved(parent)
+                )))
+            }
+            Err(e) => Err(super::applied_unconfirmed(format!(
+                "'{to_abs}' was copied, but its folder could not be read again ({e}): list it before trying again"
+            ))),
+        }
     }
 
     async fn rename_file_id(&self, id: &str, name: &str, what: &str) -> Result<(), ProviderError> {
@@ -3763,8 +3808,16 @@ impl StorageProvider for DosyaProvider {
         let existing = self.copy_target(parent_id.as_deref(), &to_abs).await?;
         match existing {
             None => {
-                self.copy_file_id(&source.id, parent_id.as_deref(), &to_name, &to_abs)
+                let copy = self
+                    .copy_file_id(&source.id, parent_id.as_deref(), &to_name, &to_abs)
                     .await?;
+                super::copy_stop::finish_anyway(self.settle_free_copy(
+                    &to_parent,
+                    parent_id.as_deref(),
+                    &copy,
+                    &to_abs,
+                ))
+                .await?;
             }
             Some(old) => {
                 let temp = temp_copy_name(&to_name);
@@ -3775,9 +3828,14 @@ impl StorageProvider for DosyaProvider {
                 // it would leave no file under the name.
                 super::copy_stop::finish_anyway(async {
                     // The copy took its time: only a file still under the
-                    // name asked is the one to replace. One moved meanwhile
-                    // is someone's file at another path.
-                    let there = self.is_named(&old.id, parent_id.as_deref(), &to_name).await;
+                    // name asked, in the folder still at that path, is the
+                    // one to replace. One moved meanwhile, alone or with its
+                    // folder, is someone's file at another path.
+                    let there = match self.is_folder_still(&to_parent, parent_id.as_deref()).await {
+                        Ok(true) => self.is_named(&old.id, parent_id.as_deref(), &to_name).await,
+                        Ok(false) => Err(ProviderError::Other(folder_moved(&to_parent))),
+                        Err(e) => Err(e),
+                    };
                     if !matches!(there, Ok(true)) {
                         return self
                             .place_copy(there, parent_id.as_deref(), &copy, &temp, &to_abs)
@@ -8066,6 +8124,77 @@ mod tests {
             };
             assert_eq!(live, [("dst.txt", expected)]);
         }
+    }
+
+    /// The destination folder moved, and made again, while the copy was being
+    /// written in it: nothing is replaced in the folder that moved, and the
+    /// copy does not stay there, on a taken name and on a free one.
+    #[tokio::test]
+    async fn a_server_copy_does_not_follow_a_folder_moved_meanwhile() {
+        for taken in [true, false] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "src.txt", None, b"new");
+            let a = add_folder(&state, "a", None);
+            if taken {
+                add_file(&state, "dst.txt", Some(&a), b"old");
+            }
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line.ends_with("/copy") {
+                    fs.folders.iter_mut().find(|f| f.id == a).unwrap().name = "b".into();
+                    fs.folders.push(Folder {
+                        id: "fld_again".into(),
+                        name: "a".into(),
+                        parent: None,
+                        deleted: false,
+                    });
+                }
+            }));
+            let said = provider
+                .server_copy("/src.txt", "/a/dst.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("'/a' was moved or replaced"), "{said}");
+            let fs = state.lock().unwrap();
+            let mut live: Vec<_> = fs
+                .files
+                .iter()
+                .filter(|f| !f.deleted)
+                .map(|f| (f.name.as_str(), f.data.as_slice()))
+                .collect();
+            live.sort_unstable();
+            let mut expected: Vec<(&str, &[u8])> = vec![("src.txt", b"new".as_slice())];
+            if taken {
+                expected.insert(0, ("dst.txt", b"old".as_slice()));
+            }
+            assert_eq!(live, expected, "taken: {taken}");
+        }
+    }
+
+    /// A finished copy whose folder cannot be read again may be in its place:
+    /// it is kept, and the error says to look.
+    #[tokio::test]
+    async fn a_server_copy_whose_folder_cannot_be_read_again_is_unconfirmed() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        add_folder(&state, "a", None);
+        let copied = std::sync::atomic::AtomicBool::new(false);
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+            use std::sync::atomic::Ordering;
+            if copied.load(Ordering::SeqCst) {
+                fs.unavailable = 1;
+            }
+            if line.ends_with("/copy") {
+                copied.store(true, Ordering::SeqCst);
+            }
+        }));
+        let error = provider
+            .server_copy("/src.txt", "/a/dst.txt")
+            .await
+            .unwrap_err();
+        assert!(crate::providers::was_applied(&error), "{error}");
+        let fs = state.lock().unwrap();
+        assert!(fs.files.iter().any(|f| f.name == "dst.txt" && !f.deleted));
     }
 
     /// A Stop pressed while the copy still looks its paths up writes nothing.
