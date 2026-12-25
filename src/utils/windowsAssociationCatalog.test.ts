@@ -291,4 +291,17 @@ describe('Windows installer / Settings registration contract', () => {
     expect(read('src-tauri/installer/main.wxs')).not.toContain('{{#each file_associations');
     expect(read('src-tauri/installer/main.wxs')).toContain('WixUI_FeatureTree');
   });
+  it('makes No the default answer wherever the setup exe uninstaller deletes data that cannot be rebuilt', () => {
+    const hooks = read('src-tauri/installer/hooks.nsh').replace(/\\\r?\n/g, ' ');
+    // Each question with what its Yes runs, up to the next label.
+    const questions = [...hooks.matchAll(/^\s*MessageBox (\S+) .*? IDYES (\w+)/gm)].map(([, flags, yes]) => ({
+      flags: flags.split('|'),
+      deletesUserData: /RMDir \/r "\$APPDATA\\/.test(hooks.split(new RegExp(`^\\s*${yes}:`, 'm'))[1]?.split(/^\s*\w+:/m)[0] ?? ''),
+    }));
+    expect(questions).toHaveLength(4);
+    expect(questions.map(question => question.deletesUserData)).toEqual([true, true, true, false]);
+    for (const question of questions) {
+      expect(question.flags.includes('MB_DEFBUTTON2')).toBe(question.deletesUserData);
+    }
+  });
 });

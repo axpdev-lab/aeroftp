@@ -331,7 +331,7 @@ Var AeroFTPHadDesktopShortcut
     ; cannot be rebuilt from anywhere, is worth a second question.
     RMDir /r "$APPDATA\${AEROFTP_APPID_CURRENT}"
     RMDir /r "$APPDATA\${AEROFTP_APPID_LEGACY}"
-    MessageBox MB_YESNO|MB_ICONQUESTION \
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
         "Remove saved servers, credentials, and vaults?$\n$\n\
 This deletes all connection profiles, stored passwords,$\n\
 and AeroVault containers.$\n$\n\
@@ -344,8 +344,10 @@ Select 'No' to keep them for a future reinstall." \
     ; Branch B: granular per-area prompts
     _aeroftp_post_granular:
 
+    ; No is the default answer wherever Yes deletes data that cannot be rebuilt
+    ; (everything under $APPDATA): Enter alone must not lose it.
     ; 1) Saved servers, credentials, and vaults (legacy $APPDATA\aeroftp)
-    MessageBox MB_YESNO|MB_ICONQUESTION \
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
         "Remove saved servers, credentials, and vaults?$\n$\n\
 This deletes all connection profiles, stored passwords,$\n\
 and AeroVault containers.$\n$\n\
@@ -381,7 +383,7 @@ Select 'No' to keep them for a future reinstall." \
     IfFileExists "$APPDATA\${AEROFTP_APPID_LEGACY}\*.*" _aeroftp_ai_prompt 0
     IfFileExists "$APPDATA\${AEROFTP_APPID_LEGACY}" 0 _skip_ai_prompt
     _aeroftp_ai_prompt:
-    MessageBox MB_YESNO|MB_ICONQUESTION \
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
         "Remove AI chat history and agent memory?$\n$\n\
 This deletes AeroAgent conversations, tool history,$\n\
 and learned context." \
