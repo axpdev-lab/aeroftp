@@ -89,6 +89,7 @@ use ftp_client_gui_lib::profile_loader::{
     S3_PATH_STYLE_SOURCE_META_KEY, S3_PROVIDER_ID_META_KEY, S3_REGION_SOURCE_META_KEY,
 };
 use ftp_client_gui_lib::providers::{
+    seen_local::{self, SeenLocal},
     FileVersion, ProviderConfig, ProviderError, ProviderFactory, ProviderType, RemoteEntry,
     ShareLinkOptions, StorageProvider, TrashEntry,
 };
@@ -60955,6 +60956,16 @@ fn sync_local_state(path: &str) -> Option<(u64, String)> {
     Some((meta.len(), sync_local_mtime(&meta).unwrap_or_default()))
 }
 
+/// [`sync_local_state`] in the form [`SyncRun`] keeps.
+fn sync_known_local(path: &Path) -> SeenLocal {
+    let state = sync_local_state(&path.to_string_lossy());
+    SeenLocal::from_scan(
+        state
+            .as_ref()
+            .map(|(size, date)| (*size, Some(date.as_str()))),
+    )
+}
+
 /// A local file's modification time in the form `sync` compares.
 fn sync_local_mtime(meta: &std::fs::Metadata) -> Option<String> {
     meta.modified().ok().map(|t| {
@@ -63316,6 +63327,21 @@ async fn cmd_sync(
     to_delete_remote.extend(orphan_deletes.remote);
     to_delete_local.extend(orphan_deletes.local);
 
+    // A file saved since an earlier attempt of this command is left alone.
+    let mut kept_since_first: Vec<String> = Vec::new();
+    for (verb, planned) in [
+        ("download", &mut to_download),
+        ("delete local", &mut to_delete_local),
+    ] {
+        planned.retain(|path| {
+            let saved = saved_since_the_first_attempt(path, local_map.get(path).copied());
+            if saved {
+                kept_since_first.push(format!("{verb} {path}: {}", seen_local::CHANGED));
+            }
+            !saved
+        });
+    }
+
     // --track-renames: detect files that were renamed (same hash, different path)
     let mut renames: Vec<(String, String)> = Vec::new(); // (old_remote, new_local)
     if track_renames && !to_upload.is_empty() && !to_delete_remote.is_empty() {
@@ -63910,6 +63936,7 @@ async fn cmd_sync(
     let mut downloaded: u32 = 0;
     let mut deleted: u32 = 0;
     let mut errors: Vec<String> = immutable_refusals;
+    errors.append(&mut kept_since_first);
     // What each download left on disk, read when it completed (relative
     // path): the bisync snapshot records that, not the file as it is when
     // the run ends, which a later edit may already have changed.
@@ -64402,9 +64429,8 @@ async fn cmd_sync(
     let _seen: Vec<_> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| {
-            use ftp_client_gui_lib::providers::seen_local::{expect, SeenLocal};
             let seen = SeenLocal::from_scan(local_map.get(relative.as_str()).copied());
-            expect(Path::new(local_path), seen)
+            seen_local::expect(Path::new(local_path), seen)
         })
         .collect();
 
@@ -64990,6 +65016,15 @@ async fn cmd_sync(
             continue;
         }
         let local_path = format!("{}/{}", local, path);
+        // Saved while the transfers ran: not the file the comparison saw.
+        let _seen = seen_local::expect(
+            Path::new(&local_path),
+            SeenLocal::from_scan(local_map.get(*path).copied()),
+        );
+        if let Err(kept) = seen_local::check(Path::new(&local_path)) {
+            errors.push(format!("delete local {path}: {kept}"));
+            continue;
+        }
         match backup_then_delete_local(
             &local_path,
             backup_dir,
@@ -65295,6 +65330,41 @@ async fn cmd_sync(
     } else {
         sync_exit_code(!errors.is_empty(), scan_incomplete, hit_max_transfer)
     };
+
+    // What the next attempt of this command must know (see `SyncRun`).
+    if exit_code != 0 && direction != "upload" {
+        let _ = SYNC_RUN.try_with(|run| {
+            let mut known = run.known();
+            let known = known.get_or_insert_with(|| {
+                local_map
+                    .iter()
+                    .map(|(path, seen)| (path.to_string(), SeenLocal::from_scan(Some(*seen))))
+                    .collect()
+            });
+            // In place a failed download has written on the file itself.
+            if cli.inplace {
+                for path in &to_download {
+                    let file = Path::new(local).join(path);
+                    if !seen_local::was_refused(&file) {
+                        known.insert(path.to_string(), sync_known_local(&file));
+                    }
+                }
+            }
+            for (path, (size, modified)) in &landed {
+                let left = SeenLocal::from_scan(Some((*size, Some(modified.as_str()))));
+                known.insert(path.clone(), left);
+            }
+            for path in &deleted_paths {
+                known.remove(*path);
+            }
+            let only_kept = !scan_incomplete
+                && !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|error| error.contains(seen_local::CHANGED));
+            run.only_kept.store(only_kept, Ordering::Relaxed);
+        });
+    }
 
     SyncCycleStats {
         exit_code,
@@ -80610,11 +80680,9 @@ async fn dispatch_sync(
                     .await
                 } else {
                     let max_attempts = effective_max_attempts(cli, format);
-                    let sleep_dur = parse_retry_sleep(&cli.retries_sleep);
-                    let max_transfer_limit = resolve_max_transfer(cli);
-                    let mut last_code = 0i32;
-                    for attempt in 1..=max_attempts {
-                        last_code = cmd_sync(
+                    sync_with_retries(cli, max_attempts, &cancelled, || {
+                        // Boxed: the future is large and is moved on its way.
+                        Box::pin(cmd_sync(
                             u,
                             l,
                             r,
@@ -80639,26 +80707,9 @@ async fn dispatch_sync(
                             cancelled.clone(),
                             None,
                             *delta,
-                        )
-                        .await
-                        .exit_code;
-                        if !is_retryable_exit(last_code)
-                            || session_transfer_exceeded(max_transfer_limit)
-                            || attempt == max_attempts
-                        {
-                            break;
-                        }
-                        if !cli.quiet {
-                            eprintln!(
-                                "Attempt {}/{} failed (exit {}), retrying in {:?}...",
-                                attempt, max_attempts, last_code, sleep_dur
-                            );
-                        }
-                        if !sleep_dur.is_zero() {
-                            tokio::time::sleep(sleep_dur).await;
-                        }
-                    }
-                    last_code
+                        ))
+                    })
+                    .await
                 }
             }
         }
@@ -89489,6 +89540,85 @@ fn is_retryable_exit(code: i32) -> bool {
         && code != 7
         && code != 9
         && code != 130
+}
+
+/// What one `sync` command knows of the local files across its attempts (the
+/// text mode's `--retries` reruns it). Every attempt compares again, and a file
+/// the user saved after the first comparison then looks like any other
+/// difference: where the server's copy wins it was replaced, or removed by
+/// `--delete`, one second after the first attempt had kept it.
+/// [`sync_with_retries`] scopes it to the command; outside that scope (a watch
+/// cycle, which is a comparison of its own) nothing is kept.
+#[derive(Default)]
+struct SyncRun {
+    /// The local files as the first attempt that failed had compared them, then
+    /// as this command left them. `None`: no attempt has failed yet.
+    known: std::sync::Mutex<Option<HashMap<String, SeenLocal>>>,
+    /// Every failure of the last attempt was a file it kept.
+    only_kept: AtomicBool,
+}
+
+tokio::task_local! {
+    static SYNC_RUN: Arc<SyncRun>;
+}
+
+impl SyncRun {
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<HashMap<String, SeenLocal>>> {
+        self.known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether the file this attempt found at `path` was saved after an earlier
+/// attempt compared it, and is not one this command wrote.
+fn saved_since_the_first_attempt(path: &str, found: Option<(u64, Option<&str>)>) -> bool {
+    let found = SeenLocal::from_scan(found);
+    if found == SeenLocal::Absent {
+        return false;
+    }
+    SYNC_RUN
+        .try_with(|run| {
+            run.known()
+                .as_ref()
+                .is_some_and(|known| known.get(path) != Some(&found))
+        })
+        .unwrap_or(false)
+}
+
+/// Runs a `sync` command, and again while it fails with a retryable exit, as
+/// [`retry_transfer_command`] does. What the first attempt saw stays valid for
+/// the others ([`SyncRun`]), and an attempt that only kept saved files is the
+/// last: the next one would keep them again.
+async fn sync_with_retries<Attempt, Run>(
+    cli: &Cli,
+    max_attempts: u32,
+    cancelled: &AtomicBool,
+    mut attempt_once: Attempt,
+) -> i32
+where
+    Attempt: FnMut() -> Run,
+    Run: std::future::Future<Output = SyncCycleStats>,
+{
+    let run = Arc::new(SyncRun::default());
+    SYNC_RUN
+        .scope(
+            run.clone(),
+            retry_transfer_command_until(
+                cli,
+                max_attempts,
+                parse_retry_sleep(&cli.retries_sleep),
+                resolve_max_transfer(cli),
+                cancelled,
+                || {
+                    run.only_kept.store(false, Ordering::Relaxed);
+                    let attempt = attempt_once();
+                    async move { attempt.await.exit_code }
+                },
+                || run.only_kept.load(Ordering::Relaxed),
+            ),
+        )
+        .await
 }
 
 /// Attempt budget for the dispatch-level retry loops (get/put/pget/sync).
@@ -115232,6 +115362,108 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
         assert_eq!((stats.downloaded, stats.error_count), (4, 1));
         assert_ne!(stats.exit_code, 0, "the run did not report it");
+    }
+
+    /// The text mode runs a failed sync again, and each attempt compares again.
+    /// What the user saved during the first one was kept there and replaced, or
+    /// deleted, by the second. A failure of another kind still gets its second
+    /// attempt; saved files alone do not ask for one.
+    #[test]
+    fn a_second_attempt_of_a_sync_keeps_what_was_saved_during_the_first() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for other_failure in [true, false] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (local_dir, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                ..cli
+            };
+            let at = |name: &str| std::path::Path::new(&local_dir).join(name);
+            for i in 1..=5 {
+                std::fs::write(at(&format!("f{i}.txt")), b"old").unwrap();
+            }
+            std::fs::remove_file(at("f4.txt")).unwrap();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            // Saved over an old copy, made where only the server had a file,
+            // and made where neither side had one (`--delete` removes it).
+            let saves = ["f5.txt", "f4.txt", "notes.txt"];
+            {
+                let mut st = state.lock().unwrap();
+                st.saved_meanwhile = saves
+                    .iter()
+                    .map(|name| (at(name), format!("saved {name}").into_bytes()))
+                    .collect();
+                if other_failure {
+                    st.file_errors.insert("/root/f3.txt".to_string());
+                }
+            }
+            let attempts = std::sync::atomic::AtomicU32::new(0);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let code = run_on_fake(&state, || {
+                sync_with_retries(&cli, 3, &cancelled, || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(cmd_sync(
+                        "memory://",
+                        &local_dir,
+                        "/root",
+                        "download",
+                        false,
+                        true,
+                        &[],
+                        None,
+                        0,
+                        false,
+                        None,
+                        None,
+                        "",
+                        false,
+                        None,
+                        None,
+                        None,
+                        SyncPairRule {
+                            conflict_mode: "source",
+                            skip_matching: false,
+                            update: false,
+                            modify_window: None,
+                            checksum: false,
+                        },
+                        false,
+                        &cli,
+                        OutputFormat::Text,
+                        cancelled.clone(),
+                        None,
+                        false,
+                    ))
+                })
+            });
+            let st = state.lock().unwrap();
+            assert!(st.saved_meanwhile.is_empty(), "setup: nothing was saved");
+            assert_eq!(
+                st.served.first().map(|(_, path)| path.as_str()),
+                Some("/root/f1.txt"),
+                "setup: the saves happen during the first download"
+            );
+            for name in saves {
+                assert_eq!(
+                    std::fs::read(at(name)).ok(),
+                    Some(format!("saved {name}").into_bytes()),
+                    "{name}, with another failure: {other_failure}"
+                );
+            }
+            for i in [1, 2] {
+                assert_eq!(
+                    std::fs::read(at(&format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}").into_bytes()
+                );
+            }
+            assert_eq!(code, 4, "with another failure: {other_failure}");
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                if other_failure { 3 } else { 1 },
+                "with another failure: {other_failure}"
+            );
+        }
     }
 
     /// A sync's staged downloads end on a bind refused its login before any
