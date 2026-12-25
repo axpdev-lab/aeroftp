@@ -4716,4 +4716,38 @@ describe('Mode conversion credential guard and Dosya WebDAV endpoint', () => {
         await clickTab('S3');
         expect([...container.querySelectorAll<HTMLInputElement>('input')].some(i => i.value === 'ws_team')).toBe(true);
     });
+
+    const dosyaWebdav = (host: string, initialPath: string, options: ServerProfile['options']) => ({
+        id: 'dosya-dav', name: 'Dosya', protocol: 'webdav', providerId: 'dosya-webdav',
+        host, port: 443, username: 'me@example.com', password: 'fixture-password', initialPath, options,
+    } as ServerProfile);
+    const inputValues = () => [...container.querySelectorAll<HTMLInputElement>('input')].map(i => i.value);
+
+    it.each(['S3', 'provider.modes.nativeApi'])('carries the workspace of a Dosya WebDAV profile imported from rclone to %s', async (mode) => {
+        await renderProfileEdit(dosyaWebdav('api.dosya.dev', '', { basePath: '/webdav/ws_1/All/', webdavScheme: 'https' }));
+        await clickTab(mode);
+        expect(inputValues(), 'the imported profile lost its workspace').toContain('ws_1');
+    });
+
+    it.each([
+        ['https://api.dosya.dev/webdav/Main/All/', '', {}],
+        ['https://api.dosya.dev/webdav/ws_1/other/', '', {}],
+        ['https://api.dosya.dev/webdav/', '/ws_1/All', {}],
+        ['api.dosya.dev', '', { basePath: '/webdav/Main/All/', webdavScheme: 'https' }],
+    ])('stops the switch from %s in "%s", which gives no workspace id', async (host, start, options) => {
+        await renderProfileEdit(dosyaWebdav(host, start, options as ServerProfile['options']));
+        for (const mode of ['S3', 'provider.modes.nativeApi']) {
+            await clickTab(mode);
+            expect(document.body.textContent, `${mode}: the switch was not refused`).toContain('toast.missingFields');
+            expect(document.body.textContent).toContain('https://api.dosya.dev/webdav/connection.forms.dosyaWorkspacePlaceholder/All/');
+            expect(inputValues(), `${mode}: the form left WebDAV`).toContain(host);
+        }
+    });
+
+    it('leaves a Dosya WebDAV address without a workspace to the user', async () => {
+        await renderProfileEdit(dosyaWebdav('https://api.dosya.dev/webdav/', '', {}));
+        await clickTab('S3');
+        expect(inputValues()).not.toContain('https://api.dosya.dev/webdav/');
+        expect(document.body.textContent).not.toContain('toast.missingFields');
+    });
 });
