@@ -5883,6 +5883,18 @@ pub(crate) fn set_aside_name(name: &str) -> String {
     format!(".aeroftp-replaced-{}.{name}", &unique[..8])
 }
 
+/// [`set_aside_name`] in at most `max` characters, for a server that holds
+/// no longer name: the end of `name` is what gives way, never the marker. A
+/// space the cut leaves at the end goes too: some servers trim it.
+fn set_aside_name_within(name: &str, max: usize) -> String {
+    let aside = set_aside_name(name);
+    if aside.chars().count() <= max {
+        return aside;
+    }
+    let kept: String = aside.chars().take(max).collect();
+    kept.trim_end().to_string()
+}
+
 /// Whether `entry` is a copy of `name` set aside by [`set_aside_name`]:
 /// `.aeroftp-replaced-` and eight lowercase hex digits, a dot, then `name`.
 pub(crate) fn is_set_aside_copy_of(entry: &str, name: &str) -> bool {
@@ -6139,6 +6151,18 @@ pub(crate) async fn replace_by_setting_aside(
     from: &str,
     to: &str,
 ) -> Result<(), ProviderError> {
+    replace_by_setting_aside_within(provider, from, to, |_| usize::MAX).await
+}
+
+/// [`replace_by_setting_aside`] on a server that refuses longer names:
+/// `name_max` is the most characters a name holds there, for a folder
+/// (`true`) or a file.
+pub(crate) async fn replace_by_setting_aside_within(
+    provider: &mut dyn StorageProvider,
+    from: &str,
+    to: &str,
+    name_max: fn(bool) -> usize,
+) -> Result<(), ProviderError> {
     let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
     if from == to {
         return Ok(());
@@ -6151,7 +6175,8 @@ pub(crate) async fn replace_by_setting_aside(
     let source = provider.stat(from).await?;
     refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
     let (parent, name) = to.rsplit_once('/').unwrap_or(("", to));
-    let aside = format!("{parent}/{}", set_aside_name(name));
+    let aside = set_aside_name_within(name, name_max(occupant.is_dir));
+    let aside = format!("{parent}/{aside}");
 
     provider.rename(to, &aside).await?;
     if let Err(e) = provider.rename(from, to).await {
@@ -8168,6 +8193,19 @@ mod tests {
             assert!(aside.contains("aeroftp-replaced"), "{aside}");
             assert!(!aside.starts_with(".ht"), "{aside}");
             assert_ne!(aside, set_aside_name(name));
+        }
+    }
+
+    /// The length asked is a limit in characters, and only shortens a name
+    /// past it: a server without one keeps the whole name, as before.
+    #[test]
+    fn a_set_aside_name_is_cut_only_past_the_length_given() {
+        let name = "\u{e9}".repeat(100);
+        for (max, kept) in [(usize::MAX, 100), (127, 100), (126, 99), (30, 3)] {
+            let aside = set_aside_name_within(&name, max);
+            let (_, rest) = aside[1..].split_once('.').expect("the marker");
+            assert_eq!(rest.chars().count(), kept, "{max}");
+            assert_eq!(is_set_aside_copy_of(&aside, &name), kept == 100, "{max}");
         }
     }
 

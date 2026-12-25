@@ -650,15 +650,20 @@ fn listable_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
+/// The most characters Dosya stores in the name of a folder or of a file.
+fn name_max_chars(folder: bool) -> usize {
+    if folder {
+        FOLDER_NAME_MAX_CHARS
+    } else {
+        FILE_NAME_MAX_CHARS
+    }
+}
+
 /// Why a name cannot be stored under exactly that name, or `None`. The server
 /// strips path separators and control characters before it stores a name, so
 /// a name holding one would land under another name than the path asks for.
 fn name_refusal(name: &str, folder: bool) -> Option<String> {
-    let max = if folder {
-        FOLDER_NAME_MAX_CHARS
-    } else {
-        FILE_NAME_MAX_CHARS
-    };
+    let max = name_max_chars(folder);
     if name.is_empty() || name == "." || name == ".." {
         return Some(format!("'{name}' is not a name Dosya can store"));
     }
@@ -3572,7 +3577,7 @@ impl StorageProvider for DosyaProvider {
     /// a file with another, so the old one is set aside, as on kDrive.
     async fn replace(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         let (from, to) = (self.resolve_path(from), self.resolve_path(to));
-        super::replace_by_setting_aside(self, &from, &to).await
+        super::replace_by_setting_aside_within(self, &from, &to, name_max_chars).await
     }
 
     /// No: the name is empty for a moment (see [`Self::replace`]).
@@ -7327,6 +7332,57 @@ mod tests {
             .collect();
         assert_eq!(live, [("f.txt", b"new".as_slice())]);
         assert!(fs.files.iter().any(|f| f.id == old && f.deleted));
+    }
+
+    /// The name a replaced item waits under holds the marker and the start of
+    /// its own name, and never more characters than Dosya stores: a file or a
+    /// folder with the longest name is replaced like any other.
+    #[tokio::test]
+    async fn an_item_with_the_longest_name_is_replaced() {
+        for is_folder in [false, true] {
+            let max = name_max_chars(is_folder);
+            // Cut at the limit, the second one would end with a space, which
+            // Dosya trims.
+            let spaced = format!("{} {}", "\u{e9}".repeat(max - 28), "b".repeat(27));
+            for name in ["\u{e9}".repeat(max), spaced] {
+                assert_eq!(name.chars().count(), max);
+                let (state, mut provider) = connected().await;
+                let (old, new) = if is_folder {
+                    (
+                        add_folder(&state, &name, None),
+                        add_folder(&state, "new", None),
+                    )
+                } else {
+                    (
+                        add_file(&state, &name, None, b"old"),
+                        add_file(&state, "new", None, b"new"),
+                    )
+                };
+                provider
+                    .replace("/new", &format!("/{name}"))
+                    .await
+                    .unwrap_or_else(|e| panic!("folder {is_folder}, {name}: {e}"));
+                let fs = state.lock().unwrap();
+                let item = |id: &str| {
+                    let folder = fs.folders.iter().find(|f| f.id == id);
+                    let file = fs.files.iter().find(|f| f.id == id);
+                    folder
+                        .map(|f| (f.name.clone(), f.deleted))
+                        .or_else(|| file.map(|f| (f.name.clone(), f.deleted)))
+                        .unwrap()
+                };
+                assert_eq!(item(&new), (name.clone(), false));
+                let (aside, deleted) = item(&old);
+                assert!(deleted, "{aside}");
+                assert_eq!(name_refusal(&aside, is_folder), None, "{aside}");
+                let rest = aside
+                    .strip_prefix(".aeroftp-replaced-")
+                    .expect("the marker");
+                let (id, kept) = rest.split_once('.').expect("the id");
+                assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(!kept.is_empty() && name.starts_with(kept), "{aside}");
+            }
+        }
     }
 
     /// D7: a copy onto itself sends nothing that writes.
