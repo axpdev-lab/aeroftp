@@ -14776,8 +14776,13 @@ pub(crate) mod baseline_tests {
                 protocol_type: "sftp".to_string(),
                 ..Default::default()
             };
+            // Saved before a pair recorded the id of its profile: it names it.
+            let named_pair = || crate::cloud_pairs::CloudPathPair {
+                server_profile_id: None,
+                ..crate::cloud_pairs::CloudPathPair::from_legacy(&by_id)
+            };
             let reset = || {
-                let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&by_id);
+                let pair = named_pair();
                 cloud_pairs::with_cloud_pairs_mut(|pairs| {
                     pairs.pairs = vec![pair];
                     Ok(())
@@ -14886,7 +14891,7 @@ pub(crate) mod baseline_tests {
                 server_profile: "old-nas".to_string(),
                 ..by_id.clone()
             };
-            let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&by_id);
+            let pair = named_pair();
             cloud_pairs::with_cloud_pairs_mut(|pairs| {
                 pairs.pairs = vec![pair];
                 Ok(())

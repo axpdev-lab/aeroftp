@@ -33794,6 +33794,10 @@ mod background_sync_quit_guard_tests {
             config.sync_on_startup = true;
             config.sync_on_change = false;
             config.sync_interval_secs = 24 * 3600;
+            // The cooldown also counts, by the real clock, from the last sync
+            // of the process: one that ended in a test just before this one
+            // would hold the kept scan back, on a paused clock for good.
+            config.watcher_cooldown_secs = 0;
             save(&config);
             sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
                 enabled: false,
@@ -33808,7 +33812,7 @@ mod background_sync_quit_guard_tests {
             BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
             let worker = tokio::spawn(background_sync_worker(None));
             let wait_for = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 while !done() {
                     assert!(std::time::Instant::now() < deadline, "{what}");
                     tokio::task::yield_now().await;

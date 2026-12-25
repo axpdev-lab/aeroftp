@@ -61907,23 +61907,25 @@ mod profile_positional_tests {
     /// The app and its autostart entry pass the account of a mount this way.
     #[test]
     fn mount_takes_the_account_the_app_passes() {
-        let cli = parse(&[
-            "aeroftp-cli",
-            "--profile",
-            "nas",
-            "mount",
-            "/mnt/docs",
-            "_",
-            "/",
-            "--account",
-            "0a1b",
-        ])
-        .unwrap_or_else(|_| panic!("the mount command parses"));
-        let Commands::Mount { account, path, .. } = &cli.command else {
-            panic!("a mount");
-        };
-        assert_eq!(account.as_deref(), Some("0a1b"));
-        assert_eq!(path, "/");
+        on_big_stack(|| {
+            let cli = parse(&[
+                "aeroftp-cli",
+                "--profile",
+                "nas",
+                "mount",
+                "/mnt/docs",
+                "_",
+                "/",
+                "--account",
+                "0a1b",
+            ])
+            .unwrap_or_else(|_| panic!("the mount command parses"));
+            let Commands::Mount { account, path, .. } = &cli.command else {
+                panic!("a mount");
+            };
+            assert_eq!(account.as_deref(), Some("0a1b"));
+            assert_eq!(path, "/");
+        });
     }
 
     fn positional_summary(command: &Commands) -> String {
