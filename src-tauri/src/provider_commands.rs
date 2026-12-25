@@ -978,6 +978,16 @@ impl ProviderState {
         Ok(snapshot)
     }
 
+    /// Whether the target a compare scans is still the one of `epoch`. Asked
+    /// under the lock of the connection it is about to list, which every change
+    /// of the target holds, it answers for that listing.
+    pub(crate) fn ensure_compared_target(&self, epoch: u64) -> Result<(), String> {
+        if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(compare_target_refusal());
+        }
+        Ok(())
+    }
+
     /// [`Self::gui_target_snapshot`] with the folder binding of the same
     /// connection ([`Self::gui_dav_folder`]): an install publishes both under
     /// the provider lock after it advanced the epoch, so a binding read
@@ -12235,6 +12245,60 @@ impl crate::transfer_dag::DagObserver for ScanProgressEmitter {
     }
 }
 
+/// A compare's remote walk over parallel listing sessions, on the connection of
+/// `epoch` alone. The shared walk takes the connection again for the flat
+/// listing and for each session, so it gets a copy of the one checked here: a
+/// connection opened meanwhile is never listed. When the target moves the walk
+/// stops, since the compare would refuse its rows.
+async fn scan_compared_inventory(
+    state: &ProviderState,
+    epoch: u64,
+    remote_path: &str,
+    options: &crate::sync_core::scan::ScanOptions,
+    list_model: &crate::provider_transfer_executor::ProviderListSessionModel,
+    cancel: Arc<AtomicBool>,
+    observer: Option<&dyn crate::transfer_dag::DagObserver>,
+) -> Result<crate::sync_core::scan::RemoteScanInventory, String> {
+    let (mut copy, hashes) = {
+        let provider = state.provider.lock().await;
+        state.ensure_compared_target(epoch)?;
+        let provider = provider.as_ref().ok_or_else(compare_target_refusal)?;
+        let copy = provider.clone_for_list().map_err(|e| e.to_string())?;
+        let hashes = options.compute_remote_checksum && provider.supports_checksum();
+        (copy, hashes)
+    };
+    let scan = async {
+        // An SFTP copy dials on its first listing and answers for checksums
+        // only then; the walk asks before it lists.
+        if hashes && !copy.supports_checksum() {
+            let listed = copy.list(remote_path).await;
+            if let (Err(error), false) = (listed, copy.supports_checksum()) {
+                return Err(format!("{}: {error}", crate::SCAN_INCOMPLETE_MARKER));
+            }
+        }
+        Ok(
+            crate::sync_core::scan::scan_remote_inventory_with_provider_lock_checked(
+                Arc::new(Mutex::new(Some(copy))),
+                remote_path,
+                options,
+                list_model,
+                Some(cancel),
+                observer,
+            )
+            .await,
+        )
+    };
+    let target_moves = async {
+        while state.ensure_compared_target(epoch).is_ok() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        inventory = scan => inventory,
+        () = target_moves => Err(compare_target_refusal()),
+    }
+}
+
 /// A provider can expose a file and a folder at the same key (S3). The GUI's
 /// single-path map cannot represent both: refuse rather than silently replace
 /// one kind and authorize a plan against an ambiguous namespace.
@@ -12591,9 +12655,7 @@ pub async fn provider_compare_directories(
     let mut remote_boundaries = crate::sync_core::ScanBoundaries::default();
     let list_model = resolve_provider_list_session_model(&state.provider, 8).await;
     if list_model.is_clone_pool() {
-        use crate::sync_core::scan::{
-            scan_remote_inventory_with_provider_lock_checked, ScanOptions,
-        };
+        use crate::sync_core::scan::ScanOptions;
 
         if cancel.is_cancelled() {
             return Err(crate::COMPARE_CANCELLED.to_string());
@@ -12610,15 +12672,16 @@ pub async fn provider_compare_directories(
             progress_id: progress_id.clone(),
             base_count: local_files.len(),
         };
-        let inventory = scan_remote_inventory_with_provider_lock_checked(
-            state.provider.clone(),
+        let inventory = scan_compared_inventory(
+            &state,
+            scanned_target.1,
             &remote_path,
             &scan_options,
             &list_model,
-            Some(cancel.shared()),
+            cancel.shared(),
             Some(&scan_observer),
         )
-        .await;
+        .await?;
         remote_boundaries = inventory.boundaries;
 
         // CLAUDE-AV-B3-13: a directory the provider refused to list contributes
@@ -12656,13 +12719,17 @@ pub async fn provider_compare_directories(
     } else {
         let local_count = local_files.len();
         let generation = &state.connection_generation;
+        let target: &ProviderState = &state;
         let walked = walk_compare_remote_serially(
             &state.provider,
             &remote_path,
             &options.exclude_patterns,
             crate::sync_core::scan::MAX_SCAN_ENTRIES,
             cancel.flag(),
-            &|| generation.load(Ordering::SeqCst) == compare_generation,
+            &|| {
+                generation.load(Ordering::SeqCst) == compare_generation
+                    && target.ensure_compared_target(scanned_target.1).is_ok()
+            },
             &mut |remote_count, dirs_found, bytes_found| {
                 let _ = app.emit(
                     "sync_scan_progress",
@@ -37379,6 +37446,18 @@ mod connect_install_cancel_tests {
     struct Tagged {
         tag: &'static str,
         disconnected: Arc<AtomicBool>,
+        listing: Option<Listing>,
+    }
+
+    /// Parallel listing sessions, as SFTP has them: a copy dials on its first
+    /// listing and answers for checksums only then.
+    #[derive(Clone, Default)]
+    struct Listing {
+        /// Which connection answered each listing.
+        listed: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        /// Told when a listing arrives; it is then never answered.
+        stuck: Option<Arc<Notify>>,
+        dialled: bool,
     }
 
     fn tagged(tag: &'static str) -> (Tagged, Arc<AtomicBool>) {
@@ -37387,6 +37466,7 @@ mod connect_install_cancel_tests {
             Tagged {
                 tag,
                 disconnected: flag.clone(),
+                listing: None,
             },
             flag,
         )
@@ -37414,7 +37494,43 @@ mod connect_install_cancel_tests {
             true
         }
         async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-            Ok(Vec::new())
+            let Some(listing) = self.listing.as_mut() else {
+                return Ok(Vec::new());
+            };
+            listing.dialled = true;
+            listing.listed.lock().unwrap().push(self.tag);
+            if let Some(stuck) = &listing.stuck {
+                stuck.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let file = RemoteEntry::file("a.txt".to_string(), "/a.txt".to_string(), 1);
+            Ok(vec![file])
+        }
+        fn list_executor_kind(&self) -> crate::providers::ProviderListExecutorKind {
+            match self.listing {
+                Some(_) => crate::providers::ProviderListExecutorKind::HttpClonePool,
+                None => crate::providers::ProviderListExecutorKind::LockedSingle,
+            }
+        }
+        fn clone_for_list(&self) -> Result<Box<dyn StorageProvider>, ProviderError> {
+            let listing = self.listing.clone().map(|listing| Listing {
+                dialled: false,
+                ..listing
+            });
+            Ok(Box::new(Tagged {
+                tag: self.tag,
+                disconnected: self.disconnected.clone(),
+                listing,
+            }))
+        }
+        fn supports_checksum(&self) -> bool {
+            self.listing.as_ref().is_some_and(|listing| listing.dialled)
+        }
+        async fn checksum(
+            &mut self,
+            _path: &str,
+        ) -> Result<HashMap<String, String>, ProviderError> {
+            Ok(HashMap::from([("sha256".to_string(), "ab".repeat(32))]))
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
             Ok("/".to_string())
@@ -37752,6 +37868,89 @@ mod connect_install_cancel_tests {
             .unwrap_err();
         assert!(error.starts_with(CONNECTION_CHANGED_MARKER), "{error}");
         assert!(state.gui_target_snapshot_of(true, None).await.is_ok());
+    }
+
+    /// Connect `tag` with parallel listing sessions; answers the new epoch.
+    async fn connect_listing(state: &ProviderState, tag: &'static str, listing: &Listing) -> u64 {
+        let (mut provider, _) = tagged(tag);
+        provider.listing = Some(Listing {
+            dialled: true,
+            ..listing.clone()
+        });
+        install_connected_provider(state, Box::new(provider), Some(tag.into()), None)
+            .await
+            .unwrap();
+        state.gui_target_epoch.load(Ordering::SeqCst)
+    }
+
+    async fn compared(
+        state: &ProviderState,
+        epoch: u64,
+        compute_remote_checksum: bool,
+    ) -> Result<crate::sync_core::scan::RemoteScanInventory, String> {
+        let options = crate::sync_core::scan::ScanOptions {
+            compute_remote_checksum,
+            ..Default::default()
+        };
+        let model = crate::provider_transfer_executor::ProviderListSessionModel::HttpClonePool {
+            provider_type: ProviderType::Sftp,
+            max_leases: 2,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = scan_compared_inventory(state, epoch, "/", &options, &model, cancel, None);
+        tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan went on after the connection changed")
+    }
+
+    /// A Compare that begins to list after another server connected lists
+    /// nothing of it.
+    #[tokio::test]
+    async fn a_compare_does_not_list_the_connection_that_replaced_its_own() {
+        let state = ProviderState::new();
+        let listing = Listing::default();
+        let own = connect_listing(&state, "A", &listing).await;
+        connect_listing(&state, "B", &listing).await;
+        let refused = compared(&state, own, false).await.map(|_| ());
+        assert!(
+            listing.listed.lock().unwrap().is_empty(),
+            "the Compare of A listed another server"
+        );
+        assert_eq!(refused, Err(compare_target_refusal()));
+    }
+
+    /// A server that connects while a Compare lists ends that Compare, which
+    /// never lists it.
+    #[tokio::test]
+    async fn a_connection_change_ends_the_compare_that_is_listing() {
+        let state = ProviderState::new();
+        let arrived = Arc::new(Notify::new());
+        let stuck = Listing {
+            stuck: Some(arrived.clone()),
+            ..Default::default()
+        };
+        let own = connect_listing(&state, "A", &stuck).await;
+        let next = Listing {
+            stuck: None,
+            ..stuck.clone()
+        };
+        let (refused, ()) = tokio::join!(compared(&state, own, false), async {
+            arrived.notified().await;
+            connect_listing(&state, "B", &next).await;
+        });
+        assert_eq!(refused.map(|_| ()), Err(compare_target_refusal()));
+        assert_eq!(*stuck.listed.lock().unwrap(), ["A"]);
+    }
+
+    /// A copy that has not dialled yet says that it has no checksums: a Compare
+    /// by checksum still gets the ones its connection offers.
+    #[tokio::test]
+    async fn a_compare_by_checksum_keeps_the_checksums_of_its_connection() {
+        let state = ProviderState::new();
+        let own = connect_listing(&state, "A", &Listing::default()).await;
+        let inventory = compared(&state, own, true).await.unwrap();
+        assert_eq!(inventory.files.len(), 1);
+        assert_eq!(inventory.files[0].checksum_hex, Some("ab".repeat(32)));
     }
 
     /// A clear answers the target it left: the page goes on with that one, not

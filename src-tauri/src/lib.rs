@@ -6738,6 +6738,35 @@ mod legacy_ftp_generation_tests {
         assert!(!state.ftp_manager.lock().await.is_connected());
     }
 
+    /// A Compare scans the session it was asked on: one connected before the
+    /// scan takes the session is not listed.
+    #[tokio::test]
+    async fn a_compare_does_not_scan_the_ftp_session_that_replaced_its_own() {
+        if !provider_commands::isolated_account_fixture::in_isolated_child(
+            "legacy_ftp_generation_tests::a_compare_does_not_scan_the_ftp_session_that_replaced_its_own",
+        ) {
+            return;
+        }
+        let state = AppState::new();
+        let provider_state = provider_commands::ProviderState::new();
+        let registry = provider_commands::ConnectionCancelRegistry::default();
+        let mut epochs = Vec::new();
+        for server in [ftp_server().await, ftp_server().await] {
+            connect_ftp_inner(&state, &provider_state, &registry, params(&server))
+                .await
+                .unwrap();
+            let target = provider_state.gui_target_snapshot_of(false, None).await;
+            epochs.push(target.unwrap().1);
+        }
+        let replaced = lock_compared_ftp(&state, &provider_state, epochs[0]).await;
+        assert_eq!(
+            replaced.map(|_| ()).unwrap_err(),
+            provider_commands::compare_target_refusal()
+        );
+        let own = lock_compared_ftp(&state, &provider_state, epochs[1]).await;
+        assert!(own.is_ok_and(|session| session.is_connected()));
+    }
+
     /// The legacy FTP disconnect ends the AeroAgent tool that holds the
     /// connection, instead of waiting for it.
     #[tokio::test]
@@ -24320,6 +24349,19 @@ fn cancel_compare(progress_id: String) -> bool {
     compare_cancel::cancel(&progress_id)
 }
 
+/// The legacy FTP session for a compare's scan, while it is still the target of
+/// `epoch`. A connect or a disconnect moves the target holding this session, so
+/// nothing takes its place until the scan lets it go.
+async fn lock_compared_ftp<'a>(
+    state: &'a AppState,
+    provider_state: &provider_commands::ProviderState,
+    epoch: u64,
+) -> Result<tokio::sync::MutexGuard<'a, FtpManager>, String> {
+    let ftp_manager = state.ftp_manager.lock().await;
+    provider_state.ensure_compared_target(epoch)?;
+    Ok(ftp_manager)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn compare_directories(
@@ -24380,7 +24422,7 @@ async fn compare_directories(
     );
 
     let remote_future = async {
-        let mut ftp_manager = state.ftp_manager.lock().await;
+        let mut ftp_manager = lock_compared_ftp(&state, &provider_state, scanned_target.1).await?;
         get_remote_files_recursive_with_progress(
             &mut ftp_manager,
             &remote_path,
@@ -24400,6 +24442,7 @@ async fn compare_directories(
             },
         )
         .await
+        .map_err(|e| format!("Failed to scan remote directory: {}", e))
     };
 
     let (local_result, remote_result) = tokio::join!(local_future, remote_future);
@@ -24408,8 +24451,7 @@ async fn compare_directories(
     }
     let (local_files, local_scan) =
         local_result.map_err(|e| format!("Failed to scan local directory: {}", e))?;
-    let (remote_files, remote_scan) =
-        remote_result.map_err(|e| format!("Failed to scan remote directory: {}", e))?;
+    let (remote_files, remote_scan) = remote_result?;
 
     // CLAUDE-AV-B3-13: the rows below feed the Compare tab, and a Mirror preset
     // turns every "remote only" row into a remote delete. If the local walk
