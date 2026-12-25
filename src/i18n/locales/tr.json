@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Talimat izlemeye yöneliktir. İstemleri net görev açıklamalarıyla yapılandırılmış tutun.",
                 "familyHintPhi": "Kompakt model: talimatları kısa tutun. Uzun metinler için değil, odaklı görevler için en iyisidir.",
                 "familyHintGemma": "Google tarzı talimat biçimi. Özetleme ve analizde iyidir.",
-                "familyHintStarcoder": "Kod tamamlamaya odaklıdır. En iyi sonuç için dosya bağlamını ve içe aktarmaları sağlayın."
+                "familyHintStarcoder": "Kod tamamlamaya odaklıdır. En iyi sonuç için dosya bağlamını ve içe aktarmaları sağlayın.",
+                "maxResponseOrder": "Model için belirlediğiniz sınır önceliklidir, ardından bu değer gelir. Model için bir sınır belirlemediyseniz ve bu değer 4096 ise Claude ve Gemini, 32000 token'a kadar modelin maksimumunu kullanır, ancak yalnızca Anthropic ve Google'a doğrudan bağlanıldığında."
             },
             "copy": "Kopyala",
             "attachImage": "Görsel ekle",
@@ -6185,7 +6186,8 @@
                 "protectionNote": "Hesabınız Argon2id + AES-KW + AES-256-GCM şifrelemesiyle korunuyor",
                 "users": "Kullanıcılar",
                 "setup": "Kurulum"
-            }
+            },
+            "changedReconnect": "Parola değiştirildi, ancak açık bağlantı artık kullanılamıyor. Sunucuya yeniden bağlanın."
         },
         "aerocryptNative": {
             "title": "AeroCrypt katmanı",

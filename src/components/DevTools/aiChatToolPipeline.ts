@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { AgentToolCall } from '../../types/tools';
+import { toolErrorText, toolFailed, type ToolOutcome } from './aiChatToolOutcome';
 
 interface ExecutionLevel {
     tools: AgentToolCall[];
@@ -162,10 +163,10 @@ const LEVEL_CONCURRENCY_LIMIT = 6;
  */
 async function settleWithLimit<T>(
     items: T[],
-    worker: (item: T) => Promise<string | null>,
+    worker: (item: T) => Promise<ToolOutcome>,
     limit: number,
-): Promise<PromiseSettledResult<string | null>[]> {
-    const results: PromiseSettledResult<string | null>[] = new Array(items.length);
+): Promise<PromiseSettledResult<ToolOutcome>[]> {
+    const results: PromiseSettledResult<ToolOutcome>[] = new Array(items.length);
     let cursor = 0;
     const runOne = async (): Promise<void> => {
         for (;;) {
@@ -188,10 +189,10 @@ async function settleWithLimit<T>(
  */
 export async function executePipeline(
     levels: ExecutionLevel[],
-    executor: (tc: AgentToolCall) => Promise<string | null>,
-): Promise<string[]> {
-    const allResults: string[] = [];
-    const failedToolIds = new Map<string, string>();
+    executor: (tc: AgentToolCall) => Promise<ToolOutcome>,
+): Promise<ToolOutcome[]> {
+    const allResults: ToolOutcome[] = [];
+    const failedToolIds = new Set<string>();
 
     for (const level of levels) {
         const runnableTools: AgentToolCall[] = [];
@@ -200,8 +201,8 @@ export async function executePipeline(
             const blockedBy = (toolCall.dependsOn || []).filter(dependencyId => failedToolIds.has(dependencyId));
             if (blockedBy.length > 0) {
                 const reason = `Skipped ${toolCall.toolName}: dependency failed (${blockedBy.join(', ')})`;
-                failedToolIds.set(toolCall.id, reason);
-                allResults.push(reason);
+                failedToolIds.add(toolCall.id);
+                allResults.push(toolFailed(reason));
                 continue;
             }
 
@@ -211,15 +212,10 @@ export async function executePipeline(
         const settled = await settleWithLimit(runnableTools, executor, LEVEL_CONCURRENCY_LIMIT);
         settled.forEach((result, index) => {
             const toolCall = runnableTools[index];
-            if (result.status === 'fulfilled' && result.value !== null) {
-                allResults.push(result.value);
-                return;
-            }
-
-            const reason = result.status === 'rejected'
-                ? String(result.reason)
-                : `Tool failed without result: ${toolCall.toolName}`;
-            failedToolIds.set(toolCall.id, reason);
+            const outcome = result.status === 'fulfilled' ? result.value : toolFailed(toolErrorText(result.reason));
+            // What waits for a step needs all of it: a batch done in part is not enough.
+            if (outcome.status !== 'ok') failedToolIds.add(toolCall.id);
+            allResults.push(outcome);
         });
     }
 

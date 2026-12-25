@@ -582,6 +582,58 @@ pub(crate) fn get_str(args: &Value, key: &str) -> Result<String, ToolError> {
         })
 }
 
+/// The `glob` of a tool, matched against the name of each file: `*.rs`,
+/// `*.{ts,tsx}`, `[ab]?.txt`. A pattern that cannot be read is refused: a tool
+/// that ignored it would answer for every file as if it had filtered them.
+fn file_name_filter(glob: Option<&str>) -> Result<Option<regex::Regex>, ToolError> {
+    let Some(glob) = glob else {
+        return Ok(None);
+    };
+    let refused = |why: String| ToolError::Exec(format!("Invalid glob '{glob}': {why}"));
+    let built = globset::GlobBuilder::new(glob)
+        .case_insensitive(true)
+        .build()
+        .map_err(|error| refused(error.kind().to_string()))?;
+    regex::RegexBuilder::new(&regex_of_characters(built.regex()))
+        .dot_matches_new_line(true)
+        .build()
+        .map(Some)
+        .map_err(|error| refused(error.to_string()))
+}
+
+/// The regex of a glob, which globset writes for bytes: there `?` is one byte of
+/// `é`, and its capital is another name. This is the same regex for characters,
+/// with every `\xNN` byte put back in the character it was taken from.
+fn regex_of_characters(of_bytes: &str) -> String {
+    let source = of_bytes.strip_prefix("(?-u)").unwrap_or(of_bytes);
+    let mut rest = source.as_bytes();
+    let mut characters = Vec::with_capacity(rest.len());
+    while let [first, tail @ ..] = rest {
+        let byte = match rest {
+            [b'\\', b'x', high, low, ..] => std::str::from_utf8(&[*high, *low])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            _ => None,
+        };
+        rest = match (byte, first, tail) {
+            (Some(byte), ..) => {
+                characters.push(byte);
+                &rest[4..]
+            }
+            // An escaped character stays whole: `\\x41` is a backslash, then text.
+            (None, b'\\', [escaped, after @ ..]) => {
+                characters.extend([b'\\', *escaped]);
+                after
+            }
+            _ => {
+                characters.push(*first);
+                tail
+            }
+        };
+    }
+    String::from_utf8(characters).unwrap_or_else(|_| of_bytes.to_string())
+}
+
 pub(crate) fn get_str_opt(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -1620,15 +1672,7 @@ pub async fn local_grep(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolE
         return Err(ToolError::Exec(format!("Not a directory: {}", path)));
     }
 
-    let glob_re = if let Some(ref g) = glob_filter {
-        let glob_pattern = g.replace('.', "\\.").replace('*', ".*").replace('?', ".");
-        regex::RegexBuilder::new(&format!("^{}$", glob_pattern))
-            .case_insensitive(true)
-            .build()
-            .ok()
-    } else {
-        None
-    };
+    let name_filter = file_name_filter(glob_filter.as_deref())?;
 
     let path_for_grep = path.clone();
     let pattern_for_result = pattern.clone();
@@ -1674,9 +1718,9 @@ pub async fn local_grep(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolE
                 continue;
             }
 
-            if let Some(ref gre) = glob_re {
+            if let Some(ref filter) = name_filter {
                 if let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) {
-                    if !gre.is_match(name) {
+                    if !filter.is_match(name) {
                         continue;
                     }
                 }
@@ -2016,15 +2060,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         )));
     }
 
-    let glob_re = if let Some(ref g) = glob_filter {
-        let glob_pattern = g.replace('.', "\\.").replace('*', ".*").replace('?', ".");
-        regex::RegexBuilder::new(&format!("^{}$", glob_pattern))
-            .case_insensitive(true)
-            .build()
-            .ok()
-    } else {
-        None
-    };
+    let name_filter = file_name_filter(glob_filter.as_deref())?;
 
     const MAX_ENTRIES: usize = 1000;
     let mut tree_lines: Vec<String> = Vec::new();
@@ -2045,7 +2081,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         depth: usize,
         max_depth: usize,
         show_hidden: bool,
-        glob_re: &Option<regex::Regex>,
+        name_filter: &Option<regex::Regex>,
         lines: &mut Vec<String>,
         file_count: &mut u32,
         dir_count: &mut u32,
@@ -2122,7 +2158,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
                     depth + 1,
                     max_depth,
                     show_hidden,
-                    glob_re,
+                    name_filter,
                     lines,
                     file_count,
                     dir_count,
@@ -2131,8 +2167,8 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
                     max_entries,
                 );
             } else if meta.is_file() {
-                if let Some(ref gre) = glob_re {
-                    if !gre.is_match(&name) {
+                if let Some(ref filter) = name_filter {
+                    if !filter.is_match(&name) {
                         continue;
                     }
                 }
@@ -2157,7 +2193,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         0,
         max_depth,
         show_hidden,
-        &glob_re,
+        &name_filter,
         &mut tree_lines,
         &mut file_count,
         &mut dir_count,

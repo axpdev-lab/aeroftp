@@ -18,6 +18,11 @@ import { createTauriListener } from './useTauriListener';
 import { logger } from '../utils/logger';
 import { selectAeroCloudProfile } from '../utils/liveConnection';
 import { loadSavedServerProfiles } from '../utils/serverProfileStore';
+import {
+  createRecoveryNoticeAckDriver,
+  createRecoveryNoticeSession,
+  type RecoveryBackupNotice,
+} from './cloudRecoveryNotices';
 import type { ActivityLogContextValue } from './useActivityLog';
 import type { useHumanizedLog } from './useHumanizedLog';
 
@@ -171,8 +176,39 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   // Refs for callbacks to avoid stale closures without re-subscribing
   const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete });
   useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete }; });
+  // Shared per-window recovery notice session and retry driver across
+  // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
+  // (`preservedBackups`), and mount-time `list_pending_cloud_recovery_backup_notices`.
+  const recoveryNoticeSessionRef = useRef(createRecoveryNoticeSession());
+  const recoveryAckDriverRef = useRef(
+    createRecoveryNoticeAckDriver({
+      session: recoveryNoticeSessionRef.current,
+      ackFn: (notices: RecoveryBackupNotice[]) =>
+        invoke<RecoveryBackupNotice[]>('ack_cloud_recovery_backup_notices', {
+          notices,
+        }),
+    })
+  );
+
+  // Arm driver on mount and clear any pending retry timer strictly on unmount
+  // (never cancelled by unrelated `activityLog.entries` updates).
+  useEffect(() => {
+    const driver = recoveryAckDriverRef.current;
+    driver.activate();
+    return () => {
+      driver.dispose();
+    };
+  }, []);
+
+  // Acknowledge recovery backup notices strictly AFTER React commits
+  // `activityLog.entries` and only for notices still present in the 500-entry
+  // ring buffer (evicted, overflow, or unconfirmed notices remain pending).
+  useEffect(() => {
+    void recoveryAckDriverRef.current.onCommittedEntries(activityLog.entries);
+  }, [activityLog.entries]);
 
   useEffect(() => {
+    let mounted = true;
     const formatBytes = (bytes: number): string => {
       if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
       const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -320,6 +356,27 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
     });
 
+    const recordRecoveryBackups = (backups: RecoveryBackupNotice[]) => {
+      if (!Array.isArray(backups) || backups.length === 0) return;
+      const { activityLog: al } = callbacksRef.current;
+      const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
+      // Only retry ACK synchronously for notices ALREADY committed in an
+      // earlier render (`awaitingCommit === false`) when no new log row was
+      // added. Retry timer scheduling is centralized in `recoveryAckDriverRef`.
+      if (ingestResult.requeuedCommittedCount > 0) {
+        void recoveryAckDriverRef.current.onRequeuedCommitted(al.entries);
+      }
+    };
+
+    const unlistenRecoveryBackup = createTauriListener<{
+      preservedBackups?: { originalPath: string; backupPath: string }[];
+    }>('cloud-sync-recovery-backup', (event) => {
+      const preservedBackups = Array.isArray(event.payload?.preservedBackups)
+        ? event.payload.preservedBackups
+        : [];
+      recordRecoveryBackups(preservedBackups);
+    });
+
     // Listen for cloud sync completion: update the existing "Syncing..." log entry
     // instead of creating a duplicate. Clear cloudSyncLogId so the later 'active' status
     // event doesn't create yet another update.
@@ -328,11 +385,15 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       downloaded: number;
       errors: string[];
       file_details?: { path: string; direction: string; size: number }[];
+      preserved_backups?: { originalPath: string; backupPath: string }[];
     }>('cloud_sync_complete', (event) => {
       const { activityLog: al, t: tr } = callbacksRef.current;
       const result = event.payload;
       const hasErrors = result.errors.length > 0;
       const syncedFiles = Array.isArray(result.file_details) ? result.file_details : [];
+      const preservedBackups = Array.isArray(result.preserved_backups)
+        ? result.preserved_backups
+        : [];
       const details = undefined;
       const msg = hasErrors
         ? tr('cloud.syncError', { count: result.errors.length.toString() })
@@ -348,6 +409,8 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       } else {
         al.log('INFO', msg, hasErrors ? 'error' : 'success', details);
       }
+
+      recordRecoveryBackups(preservedBackups);
 
       // Also emit per-file records for clearer activity browsing/copying
       if (!hasErrors && syncedFiles.length > 0) {
@@ -373,14 +436,29 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       callbacksRef.current.onSyncComplete?.();
     });
 
+    // Surface any durable recovery backup notices persisted before UI mount or
+    // across a crash between SQLite intent retirement and event delivery.
+    void invoke<{ originalPath: string; backupPath: string }[]>(
+      'list_pending_cloud_recovery_backup_notices'
+    )
+      .then((pending) => {
+        if (!mounted) return;
+        recordRecoveryBackups(pending);
+      })
+      .catch((err) => {
+        logger.debug('Failed to list pending cloud recovery backup notices:', err);
+      });
+
     const reread = rereadConfig.current;
     return () => {
+      mounted = false;
       configRereads.delete(reread);
       rereadConfig.current = () => {};
       // A read still in flight belongs to this mount.
       latestRead.current += 1;
       unlistenStatus();
       unlistenMenu();
+      unlistenRecoveryBackup();
       unlistenSyncComplete();
     };
   }, []);

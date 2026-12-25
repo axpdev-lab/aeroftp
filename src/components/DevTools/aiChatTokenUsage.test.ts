@@ -87,11 +87,18 @@ describe('the chat counts the tokens of every model request', () => {
         expect(sites.reduce((n, site) => n + at(site.request).length, 0)).toBe(4);
     });
 
+    it('records in countTurnTokens before anything can leave it', () => {
+        const body = chatSource.slice(chatSource.indexOf('const countTurnTokens ='));
+        const recorded = body.indexOf('recordTokenUsage(usageKey, request.totalTokens');
+        expect(recorded).toBeGreaterThan(0);
+        expect(recorded).toBeLessThan(body.indexOf('return'));
+    });
+
     it('records each one before its first early return, tool-loop steps included', () => {
         for (const site of sites) {
             for (const request of at(site.request)) {
                 const earlyReturn = chatSource.indexOf(site.earlyReturn, request);
-                const recorded = chatSource.indexOf('recordTokenUsage(', request);
+                const recorded = chatSource.slice(request).search(/\b(recordTokenUsage|countTurnTokens)\(/) + request;
                 expect(earlyReturn, `no early return found after AIChat.tsx:${line(request)}`).toBeGreaterThan(request);
                 expect(recorded, `request at AIChat.tsx:${line(request)} records no tokens`).toBeGreaterThan(request);
                 expect(recorded, `request at AIChat.tsx:${line(request)} records its tokens after an early return`).toBeLessThan(earlyReturn);

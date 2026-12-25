@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Az utasítások követésére orientált. A promptok legyenek strukturáltak, egyértelmű feladatleírással.",
                 "familyHintPhi": "Kompakt modell: az utasítások legyenek tömörek. Célzott feladatokra a legjobb, hosszú szövegekre nem.",
                 "familyHintGemma": "Google-stílusú utasításformátum. Jó az összefoglalásban és az elemzésben.",
-                "familyHintStarcoder": "Kódkiegészítésre összpontosít. A legjobb eredményért adja meg a fájl kontextusát és az importokat."
+                "familyHintStarcoder": "Kódkiegészítésre összpontosít. A legjobb eredményért adja meg a fájl kontextusát és az importokat.",
+                "maxResponseOrder": "A modellnél megadott korlát élvez elsőbbséget, utána ez az érték következik. Ha a modellnél nem adott meg korlátot, és ez az érték 4096, a Claude és a Gemini a modell maximumát használja, legfeljebb 32000 tokent, de csak az Anthropic és a Google közvetlen elérésekor."
             },
             "copy": "Másolás",
             "attachImage": "Kép csatolása",
@@ -6185,7 +6186,8 @@
                 "protectionNote": "Fiókját Argon2id + AES-KW + AES-256-GCM titkosítás védi",
                 "users": "Felhasználók",
                 "setup": "Beállítás"
-            }
+            },
+            "changedReconnect": "A jelszó megváltozott, de a megnyitott kapcsolat már nem használható. Csatlakozzon újra a kiszolgálóhoz."
         },
         "aerocryptNative": {
             "title": "AeroCrypt réteg",
