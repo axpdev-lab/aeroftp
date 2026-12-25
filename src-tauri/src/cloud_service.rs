@@ -10963,7 +10963,13 @@ pub(crate) mod baseline_tests {
     /// 7Abf0v + 7Abf1G: real KeepBoth transfer where local root swaps A -> B
     /// during `download_checked` and returns B -> A before `note_landed` (with
     /// a different file sitting at `f.txt` in A) MUST NOT record a baseline or
-    /// retire the original recovery fence.
+    /// retire the original recovery fence. Windows does not rename a folder in
+    /// which a file is open, and a download keeps the lock of its own folder
+    /// open there: the swap cannot happen.
+    #[cfg_attr(
+        windows,
+        ignore = "Windows refuses to rename the folder of a running download"
+    )]
     #[test]
     fn keepboth_real_transfer_a_b_a_root_swap_leaves_baseline_absent_and_fence_active() {
         with_isolated_index(async {
