@@ -8959,6 +8959,10 @@ impl S3Provider {
                                 current_token.push_str(&ch);
                             } else if inside_etag {
                                 current_etag.push_str(&ch);
+                            } else if inside_size {
+                                current_size.push_str(&ch);
+                            } else if inside_modified {
+                                current_modified.push_str(&ch);
                             }
                         }
                     }
@@ -25070,6 +25074,32 @@ mod tests {
         }
         let done = restore(("v3", "<CopyObjectResult></CopyObjectResult>")).await;
         assert!(done.is_ok(), "{done:?}");
+    }
+
+    /// Requested 141: the size and the date a listing names are what a folder
+    /// rename compares before it deletes a source. Split by a reference each is
+    /// still one value, not its pieces without the character between them.
+    #[tokio::test]
+    async fn a_tagged_listing_joins_values_split_by_a_reference() {
+        let app = axum::Router::new().fallback(|| async {
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>d/a.txt</Key>\
+             <LastModified>2026-11-0&#53;T10:00:00.000Z</LastModified>\
+             <ETag>&quot;e1&quot;</ETag><Size>1&#50;3</Size></Contents></ListBucketResult>"
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let provider = make_provider(Some(&format!("http://{addr}")));
+        let listed = provider.list_tagged_keys_with_prefix("d/").await;
+        server.abort();
+        let listed = listed.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "d/a.txt");
+        assert_eq!(listed[0].1.facts.size, Some(123));
+        let modified = crate::parse_remote_mtime("2026-11-05T10:00:00.000Z");
+        assert!(modified.is_some());
+        assert_eq!(listed[0].1.facts.modified, modified);
     }
 
     /// A version listing whose every page is truncated with new markers
