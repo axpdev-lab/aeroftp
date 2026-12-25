@@ -4143,21 +4143,23 @@ async fn incremental_identical_file_with_older_baseline_records_verified_proof()
     assert!(!svc.take_pending_reconciliation());
 }
 
-/// Serialize full-sync tests that touch the SQLite sync index against sibling
-/// tests that temporarily swap `XDG_CONFIG_HOME` under `crate::test_env::lock()`
-/// (without mutating the process environment itself, so unrelated tests running
-/// in parallel never observe a disappearing temporary config directory).
+/// [`with_isolated_index`] for a body given as a closure.
 fn run_with_isolated_sync_index<F, Fut>(f: F)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let _env = crate::test_env::lock();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(f());
+    with_isolated_index(async move { f().await });
+}
+
+/// The full syncs of these tests save their index in a folder of their own,
+/// never in the one of the user who runs them.
+#[test]
+fn the_index_of_an_isolated_test_is_in_a_temporary_folder() {
+    run_with_isolated_sync_index(|| async {
+        let index = crate::sync::sync_index_dir().unwrap();
+        assert!(index.starts_with(std::env::temp_dir()), "{index:?}");
+    });
 }
 
 /// Group 6 regression: a rejected remote `mkdir` on an empty local directory
