@@ -2242,63 +2242,73 @@ mod tests {
         }
     }
 
-    /// CodeRabbit 5051091377 on #1789: an upload that opened the record of one
-    /// that was ending got the lock of a file already removed, next to a third
-    /// upload that held the new record. Records come and go here, of uploads
-    /// that finish and of ones given up, while others ask for them; one at a
-    /// time has the destination.
-    #[test]
-    fn a_destination_has_one_upload_at_a_time_while_its_record_comes_and_goes() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a".repeat(64));
-        let source = local_file(dir.path(), "source", b"");
-        let (holders, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while taken.load(Ordering::SeqCst) < 400 {
-                        let Some(lock) = open_record_lock(&path).expect("the store works") else {
-                            std::thread::yield_now();
-                            continue;
-                        };
-                        let others = holders.fetch_add(1, Ordering::SeqCst);
-                        std::thread::yield_now();
-                        holders.fetch_sub(1, Ordering::SeqCst);
-                        if taken.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
-                            UploadTicket {
-                                record_path: path.clone(),
-                                _lock: lock,
-                            }
-                            .completed();
-                        } else {
-                            reservation(&path, lock, &source).release();
-                        }
-                        assert_eq!(others, 0, "two uploads to one place");
-                    }
-                });
+    /// The two ways an upload that holds the record at `path` gives it back.
+    const ENDS: [(&str, fn(&Path, File, &str)); 2] = [
+        ("finished", |path, lock, _| {
+            UploadTicket {
+                record_path: path.to_path_buf(),
+                _lock: lock,
             }
-        });
-        assert!(!path.exists(), "the last upload leaves its record");
+            .completed()
+        }),
+        ("given up", |path, lock, source| {
+            reservation(path, lock, source).release()
+        }),
+    ];
+
+    /// CodeRabbit 5051091377 on #1789: an upload that had opened the record of
+    /// one that was ending got the lock of a file already removed, next to a
+    /// third upload that made a new record. The second one is stopped here
+    /// between its two steps, which are under the guard, while the first ends.
+    #[test]
+    fn an_upload_that_ends_while_another_opens_its_record_leaves_one_holder() {
+        for (case, end) in ENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a".repeat(64));
+            let source = local_file(dir.path(), "source", b"");
+            let first = open_record_lock(&path).unwrap().expect("free");
+            let guard = lock_guard(&path, Duration::ZERO).unwrap().expect("free");
+            let second = OpenOptions::new().write(true).open(&path).unwrap();
+            std::thread::scope(|scope| {
+                let ending = scope.spawn(|| end(&path, first, &source));
+                // It waits for the guard. The time only lets a wrong one end.
+                let asked = std::time::Instant::now();
+                while !ending.is_finished() && asked.elapsed() < Duration::from_millis(300) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let second_has_it = second.try_lock().is_ok();
+                drop(guard);
+                ending.join().unwrap();
+                let third = open_record_lock(&path).unwrap();
+                assert!(
+                    !(second_has_it && third.is_some()),
+                    "{case}: two uploads to one place"
+                );
+            });
+        }
     }
 
-    /// While another process has the guard, a finished upload cannot remove its
-    /// record. It leaves one that proves nothing.
+    /// While another process has the guard no record is opened, and an upload
+    /// that ends leaves its record there, one that proves nothing.
     #[test]
-    fn a_record_that_cannot_be_removed_is_emptied() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a".repeat(64));
-        let mut lock = open_record_lock(&path).unwrap().expect("free");
-        lock.write_all(b"{}").unwrap();
-        let guard = lock_guard(&path, Duration::ZERO).unwrap().expect("free");
-        assert!(open_record_lock(&path).unwrap().is_none(), "without it");
-        UploadTicket {
-            record_path: path.clone(),
-            _lock: lock,
+    fn without_the_guard_no_record_is_opened_or_removed() {
+        for (case, end) in ENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a".repeat(64));
+            let free = dir.path().join("b".repeat(64));
+            let source = local_file(dir.path(), "source", b"");
+            let mut lock = open_record_lock(&path).unwrap().expect("free");
+            if case == "finished" {
+                lock.write_all(b"{}").unwrap();
+            }
+            let guard = lock_guard(&path, Duration::ZERO).unwrap().expect("free");
+            assert!(open_record_lock(&free).unwrap().is_none(), "opened");
+            assert!(!free.exists(), "made");
+            end(&path, lock, &source);
+            drop(guard);
+            let left = std::fs::metadata(&path).map(|meta| meta.len());
+            assert_eq!(left.ok(), Some(0), "{case}: what is left");
         }
-        .completed();
-        drop(guard);
-        assert_eq!(std::fs::metadata(&path).expect("it stays").len(), 0);
     }
 
     #[test]
