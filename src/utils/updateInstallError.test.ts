@@ -4,6 +4,7 @@ import { UPDATE_CLI_IN_USE, updateInstallFailure } from './updateInstallError';
 import en from '../i18n/locales/en.json';
 import appSource from '../App.tsx?raw';
 import rustSource from '../../src-tauri/src/update_cli_in_use.rs?raw';
+import commandSource from '../../src-tauri/src/lib.rs?raw';
 
 const t = (key: string) => (key === 'update.cliInUse' ? en.translations.update.cliInUse : key);
 
@@ -17,6 +18,16 @@ describe('a Windows update that did not start', () => {
     it('shows any other error as it is, and drops only the portable download', () => {
         expect(updateInstallFailure('disk full', 'msi', t)).toEqual({ message: 'disk full', keepsDownload: true });
         expect(updateInstallFailure('disk full', 'portable', t)).toEqual({ message: 'disk full', keepsDownload: false });
+    });
+
+    // Any other answer before the ZIP is touched would drop a good download.
+    it('gets that code, and stops no drive, before anything touches the download', () => {
+        const start = commandSource.indexOf('async fn install_windows_update(');
+        const helper = commandSource.indexOf('windows_update_helper::install_with_helper(', start);
+        const before = commandSource.slice(start, helper);
+        expect(before).toContain('update_cli_in_use::refuse_while_the_cli_is_in_use(');
+        expect(before).toContain('mount_manager::has_mounted_drives()');
+        expect(before).not.toContain('stop_all');
     });
 
     it('knows the code the backend answers', () => {

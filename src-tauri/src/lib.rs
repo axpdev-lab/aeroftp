@@ -5185,9 +5185,9 @@ async fn install_rpm_update(
 ///     the running exe to `*.old`, swaps in the new exe, copies the
 ///     marker/README/LICENSE, relaunches with `--post-update-cleanup`.
 ///
-/// None starts while somebody else runs `aeroftp-cli.exe` from the app folder:
-/// the answer is then `UPDATE_CLI_IN_USE` (see `update_cli_in_use`). Drives
-/// this app mounted are stopped first, as on quit.
+/// None starts while `aeroftp-cli.exe` of the app folder runs or a drive of
+/// this app is mounted: the answer is then `UPDATE_CLI_IN_USE`, and nothing is
+/// stopped (see `update_cli_in_use`).
 ///
 /// All three paths use a transient `.cmd` helper in `%TEMP%` spawned
 /// detached (`CREATE_NO_WINDOW | DETACHED_PROCESS`); the helper waits
@@ -5229,10 +5229,9 @@ async fn install_windows_update(
             .ok()
             .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
         {
-            update_cli_in_use::make_way_for_the_update(
-                &mount_manager::active_pids().await,
-                || update_cli_in_use::cli_holders(exe_dir.clone()),
-                mount_manager::stop_all,
+            update_cli_in_use::refuse_while_the_cli_is_in_use(
+                mount_manager::has_mounted_drives(),
+                update_cli_in_use::cli_holders(exe_dir),
             )
             .await?;
         }

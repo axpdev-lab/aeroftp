@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-/** What `install_windows_update` answers when a process the app did not start
- *  runs `aeroftp-cli.exe` (`src-tauri/src/update_cli_in_use.rs`). */
+/** What `install_windows_update` answers when `aeroftp-cli.exe` runs or a drive
+ *  of the app is mounted (`src-tauri/src/update_cli_in_use.rs`). */
 export const UPDATE_CLI_IN_USE = 'UPDATE_CLI_IN_USE';
 
 export interface UpdateInstallFailure {
@@ -16,7 +16,8 @@ export interface UpdateInstallFailure {
  *
  * A portable update refused later discards its downloaded ZIP, so Install &
  * Restart would only find a missing file: the path is dropped, which leaves
- * Retry, and that downloads it again. The CLI check comes before any of it.
+ * Retry, and that downloads it again. The check for a running CLI and mounted
+ * drives comes before any of it and answers only `UPDATE_CLI_IN_USE`.
  */
 export function updateInstallFailure(
     error: unknown,

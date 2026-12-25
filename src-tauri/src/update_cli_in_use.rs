@@ -4,41 +4,28 @@
 //! for as long as a terminal, an AI client (`aeroftp-cli mcp`) or a mounted
 //! drive uses it: the MSI then stops at "unable to automatically close", and
 //! the portable update used to keep the old CLI beside the new app. This
-//! check runs before any installer starts. It stops the drives this app
-//! mounted, as quitting does, and refuses the update when anybody else runs
-//! the CLI. It never closes a process the app did not start.
+//! check runs before any installer starts, and refuses the update. It stops
+//! nothing, not even the drives this app mounted: that would cut a file copy
+//! in half and leave a dead drive letter, which only the user can disconnect.
 
 use std::future::Future;
 
-/// What `install_windows_update` answers when somebody else runs the CLI. The
-/// frontend shows its own text for it (`src/utils/updateInstallError.ts`).
+/// What `install_windows_update` answers when the CLI runs or a drive of this
+/// app is mounted. The frontend shows its own text for it
+/// (`src/utils/updateInstallError.ts`).
 pub const UPDATE_CLI_IN_USE: &str = "UPDATE_CLI_IN_USE";
 
-/// Refuses the update while a process that is not in `own` holds the CLI.
+/// Refuses the update while a drive of this app is mounted or a process holds
+/// the CLI.
 ///
 /// `holders` answers the PIDs that hold it, or `None` when Windows cannot
 /// tell: the update then goes on, since a failed check is no reason to block
-/// it. When only `own` processes hold it, `stop_own` stops them.
-pub async fn make_way_for_the_update<H, HFut, S, SFut>(
-    own: &[u32],
-    holders: H,
-    stop_own: S,
-) -> Result<(), String>
-where
-    H: Fn() -> HFut,
-    HFut: Future<Output = Option<Vec<u32>>>,
-    S: FnOnce() -> SFut,
-    SFut: Future<Output = Result<(), Vec<String>>>,
-{
-    let found = holders().await.unwrap_or_default();
-    if found.is_empty() {
-        return Ok(());
-    }
-    if found.iter().any(|pid| !own.contains(pid)) {
-        return Err(UPDATE_CLI_IN_USE.to_string());
-    }
-    stop_own().await.map_err(|errors| errors.join("; "))?;
-    if holders().await.is_some_and(|left| !left.is_empty()) {
+/// it. The app knows its own drives without asking Windows.
+pub async fn refuse_while_the_cli_is_in_use(
+    has_drives: impl Future<Output = bool>,
+    holders: impl Future<Output = Option<Vec<u32>>>,
+) -> Result<(), String> {
+    if has_drives.await || holders.await.is_some_and(|pids| !pids.is_empty()) {
         return Err(UPDATE_CLI_IN_USE.to_string());
     }
     Ok(())
@@ -186,86 +173,35 @@ mod restart_manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::future::ready;
 
-    /// Runs the check on scripted answers; returns its result and whether the
-    /// app's own mounts were stopped.
-    async fn check(
-        own: &[u32],
-        answers: Vec<Option<Vec<u32>>>,
-        stop: Result<(), Vec<String>>,
-    ) -> (Result<(), String>, bool) {
-        let answers = RefCell::new(answers.into_iter());
-        let stopped = Cell::new(false);
-        let result = make_way_for_the_update(
-            own,
-            || {
-                std::future::ready(
-                    answers
-                        .borrow_mut()
-                        .next()
-                        .expect("one answer per question"),
-                )
-            },
-            || {
-                stopped.set(true);
-                std::future::ready(stop)
-            },
-        )
-        .await;
-        (result, stopped.get())
+    async fn check(has_drives: bool, holders: Option<Vec<u32>>) -> Result<(), String> {
+        refuse_while_the_cli_is_in_use(ready(has_drives), ready(holders)).await
     }
 
     #[tokio::test]
     async fn a_free_cli_lets_the_update_start() {
-        assert_eq!(
-            check(&[7], vec![Some(vec![])], Ok(())).await,
-            (Ok(()), false)
-        );
+        assert_eq!(check(false, Some(vec![])).await, Ok(()));
     }
 
     #[tokio::test]
-    async fn a_cli_somebody_else_runs_refuses_the_update_and_stops_nothing() {
+    async fn a_running_cli_refuses_the_update() {
         let refused = Err(UPDATE_CLI_IN_USE.to_string());
-        assert_eq!(
-            check(&[], vec![Some(vec![40])], Ok(())).await,
-            (refused.clone(), false)
-        );
-        // With a drive of ours too: it stays mounted, as the update does not start.
-        assert_eq!(
-            check(&[7], vec![Some(vec![7, 40])], Ok(())).await,
-            (refused, false)
-        );
+        assert_eq!(check(false, Some(vec![40])).await, refused);
     }
 
+    /// Also when no process holds the CLI any more, which is what a dead drive
+    /// letter looks like, and when Windows cannot tell.
     #[tokio::test]
-    async fn the_app_s_own_mounts_are_stopped_and_the_update_starts() {
-        assert_eq!(
-            check(&[7, 8], vec![Some(vec![7]), Some(vec![])], Ok(())).await,
-            (Ok(()), true)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_mount_that_does_not_stop_refuses_the_update() {
-        let errors = Err(vec!["one".to_string(), "two".to_string()]);
-        assert_eq!(
-            check(&[7], vec![Some(vec![7])], errors).await,
-            (Err("one; two".to_string()), true)
-        );
-        // Stopped, and yet the exe is still held.
-        assert_eq!(
-            check(&[7], vec![Some(vec![7]), Some(vec![9])], Ok(())).await,
-            (Err(UPDATE_CLI_IN_USE.to_string()), true)
-        );
+    async fn a_mounted_drive_refuses_the_update_whatever_windows_says() {
+        let refused = Err(UPDATE_CLI_IN_USE.to_string());
+        for holders in [Some(vec![7]), Some(vec![]), None] {
+            assert_eq!(check(true, holders).await, refused);
+        }
     }
 
     #[tokio::test]
     async fn a_check_windows_cannot_answer_never_blocks_the_update() {
-        assert_eq!(check(&[7], vec![None], Ok(())).await, (Ok(()), false));
-        assert_eq!(
-            check(&[7], vec![Some(vec![7]), None], Ok(())).await,
-            (Ok(()), true)
-        );
+        assert_eq!(check(false, None).await, Ok(()));
     }
 }
