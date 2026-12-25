@@ -364,7 +364,7 @@ const CloudDashboard: React.FC<{
                     <button
                         onClick={onPause}
                         className="px-4 py-2 text-sm rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors flex items-center gap-1.5 border border-gray-300 dark:border-gray-600 disabled:opacity-50 disabled:cursor-not-allowed"
-                        disabled={lifecycleBusy || status.type === 'not_configured' || status.type === 'error'}
+                        disabled={lifecycleBusy || status.type === 'not_configured'}
                     >
                         <Pause size={16} /> {t('cloud.pause')}
                     </button>

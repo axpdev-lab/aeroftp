@@ -1068,6 +1068,35 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(said()).toEqual([]);
     });
 
+    // The cycle that failed leaves the worker on, and the next one would fail
+    // the same way: Pause is what stops it, short of Disable. A cycle still
+    // running reads the pause from the file and ends on `paused`.
+    it('pauses after a cycle that ended with errors, and resumes', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const asked: string[] = [];
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return ENABLED;
+            if (command === 'pause_aerocloud' || command === 'resume_aerocloud') { asked.push(command); return { ...ENABLED, paused: command === 'pause_aerocloud' }; }
+            if (command === 'get_cloud_status') return { type: 'idle' };
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            return [];
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await render();
+        const says = (payload: unknown) => React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload }));
+        const press = (label: string) => React.act(async () => panelButton(label)!.click());
+        await says({ type: 'error', message: '3 errors during sync' });
+        expect(panelButton('cloud.pause')!.disabled).toBe(false);
+        await press('cloud.pause');
+        expect(panelButton('cloud.resume')!.disabled).toBe(false);
+        expect(host.textContent).not.toContain('3 errors during sync');
+        await says({ type: 'paused' });
+        expect(panelButton('cloud.pause')).toBeUndefined();
+        await press('cloud.resume');
+        expect(asked).toEqual(['pause_aerocloud', 'resume_aerocloud']);
+        expect(panelButton('cloud.pause')!.disabled).toBe(false);
+    });
+
     it('drops the reason of a refused Disable with the setup it was about', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         let disk = ENABLED;
