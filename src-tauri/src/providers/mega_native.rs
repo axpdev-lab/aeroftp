@@ -849,36 +849,77 @@ fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
 const MEGA_EAGAIN_MESSAGE: &str = "MEGA requested a retry (EAGAIN)";
 const MEGA_RATE_LIMIT_MESSAGE: &str = "MEGA rate limit exceeded";
 
+/// Every code of the MEGA SDK (`error_t` in `include/mega/types.h`), with the
+/// meaning the SDK gives it. The variant decides what the callers do:
+/// `AlreadyExists` counts a folder as created, `QuotaExceeded` stops a
+/// transfer queue, `PermissionDenied` skips one file without a retry, and
+/// `AuthenticationFailed` while resuming clears the saved session. The text of
+/// a `ServerError` is classified by its words in the queue, so "quota" or
+/// "locked" does not belong in one that means something else.
 fn map_mega_error_code(code: i64) -> ProviderError {
     match code {
         -1 => ProviderError::ServerError("MEGA internal error".to_string()),
         -2 => ProviderError::InvalidConfig("MEGA rejected the request arguments".to_string()),
         -3 => ProviderError::ServerError(MEGA_EAGAIN_MESSAGE.to_string()),
         -4 => ProviderError::ServerError(MEGA_RATE_LIMIT_MESSAGE.to_string()),
-        -7 | -11 => ProviderError::PermissionDenied("MEGA access denied".to_string()),
-        -8 => ProviderError::AlreadyExists("MEGA resource already exists".to_string()),
+        -5 => ProviderError::ServerError("MEGA request failed permanently".to_string()),
+        -6 => ProviderError::ServerError(
+            "MEGA received too many requests for this resource".to_string(),
+        ),
+        -7 => ProviderError::ServerError("MEGA request out of range".to_string()),
+        -8 => ProviderError::ServerError("MEGA resource expired".to_string()),
         -9 => ProviderError::NotFound("MEGA resource not found".to_string()),
+        -10 => ProviderError::ServerError("MEGA found a circular link".to_string()),
+        -11 => ProviderError::PermissionDenied("MEGA access denied".to_string()),
+        -12 => ProviderError::AlreadyExists("MEGA resource already exists".to_string()),
         // EINCOMPLETE and EKEY: this request failed, the session is still good.
         // Only ESID ends a session: an authentication failure while resuming
         // clears the saved one.
         -13 => ProviderError::ServerError("MEGA request incomplete".to_string()),
         -14 => ProviderError::ServerError("MEGA cryptographic error".to_string()),
         -15 => ProviderError::AuthenticationFailed("MEGA session ID invalid".to_string()),
-        -16 => ProviderError::ServerError("MEGA over quota".to_string()),
-        // MEGA authentication-related error codes:
-        //   -26 EMFAREQUIRED: account has 2FA enabled and the request was
-        //                       missing the `mfa` field
-        //   -27 EMASTERONLY : operation needs master account access
-        //   -28 EBUSINESSPASTDUE
-        //   -29 EPAYWALL
-        //   -22 EAPPKEY     : invalid or missing application key
-        // The legacy shared mapping is unchanged here; the user-facing 2FA
-        // messages remain specific so the UI can prompt for a fresh TOTP.
-        -22 => ProviderError::AuthenticationFailed(
-            "Wrong or already-used 2FA code. Generate a fresh code from your authenticator app.".to_string(),
+        // EBLOCKED: a suspended account, or one file taken down. Not an
+        // authentication failure: the saved session must survive it.
+        -16 => ProviderError::PermissionDenied(
+            "MEGA has blocked this account or this item".to_string(),
         ),
+        // EOVERQUOTA is the storage space on an upload and the transfer
+        // allowance on a download; EPAYWALL is an account left over its space.
+        -17 => ProviderError::QuotaExceeded(
+            "the MEGA account has no storage space or transfer allowance left".to_string(),
+        ),
+        -18 => ProviderError::ServerError("MEGA resource temporarily not available".to_string()),
+        -19 => ProviderError::ServerError(
+            "MEGA has too many connections to this resource".to_string(),
+        ),
+        -20 => ProviderError::ServerError("MEGA could not write the file".to_string()),
+        -21 => ProviderError::ServerError("MEGA could not read the file".to_string()),
+        // EAPPKEY: AeroFTP sends no application key.
+        -22 => ProviderError::AuthenticationFailed(
+            "MEGA reports an invalid or missing application key".to_string(),
+        ),
+        -23 => ProviderError::ServerError("MEGA SSL verification failed".to_string()),
+        -24 => ProviderError::QuotaExceeded(
+            "the MEGA account has not enough quota for this request".to_string(),
+        ),
+        -25 => ProviderError::ServerError("MEGA rolled the request back".to_string()),
+        // EMFAREQUIRED: the account has 2FA enabled and the request had no
+        // `mfa` field. The app opens its code prompt on this text.
         -26 => ProviderError::AuthenticationFailed(
             "This MEGA account has two-factor authentication enabled. Open Edit on the saved profile, fill the 2FA Code field with a fresh 6-digit code from your authenticator app, then click Connect from the form.".to_string(),
+        ),
+        -27 => ProviderError::PermissionDenied(
+            "MEGA allows this only to the administrator of the business account".to_string(),
+        ),
+        -28 => {
+            ProviderError::PermissionDenied("the MEGA business account has expired".to_string())
+        }
+        -29 => ProviderError::QuotaExceeded(
+            "the MEGA account is over its storage space: free some or upgrade".to_string(),
+        ),
+        -30 => ProviderError::PermissionDenied(
+            "this MEGA business user has not set up its encryption key for the administrator yet"
+                .to_string(),
         ),
         other => ProviderError::ServerError(format!("MEGA API error {other}")),
     }
@@ -3167,6 +3208,88 @@ mod tests {
                 "{code}: {err:?}"
             );
         }
+    }
+
+    /// The whole table, against `error_t` of the MEGA SDK. The kind is the one
+    /// the transfer queue acts on, so a text whose words mean something else
+    /// to the classifier ("blocked" holds "locked") fails here.
+    #[test]
+    fn every_mega_code_has_the_meaning_of_the_sdk() {
+        use crate::transfer_dag::{TransferError, TransferErrorKind as Queue};
+
+        let table = [
+            (-1, "ServerError", "internal error", Queue::Unknown),
+            (-2, "InvalidConfig", "arguments", Queue::NotFound),
+            (-3, "ServerError", "retry", Queue::Unknown),
+            (-4, "ServerError", "rate limit", Queue::RateLimited),
+            (-5, "ServerError", "failed permanently", Queue::Unknown),
+            (-6, "ServerError", "too many requests", Queue::RateLimited),
+            (-7, "ServerError", "out of range", Queue::Unknown),
+            (-8, "ServerError", "expired", Queue::Unknown),
+            (-9, "NotFound", "not found", Queue::NotFound),
+            (-10, "ServerError", "circular", Queue::Unknown),
+            (
+                -11,
+                "PermissionDenied",
+                "access denied",
+                Queue::PermissionDenied,
+            ),
+            (-12, "AlreadyExists", "already exists", Queue::RemoteIo),
+            (-13, "ServerError", "incomplete", Queue::Unknown),
+            (-14, "ServerError", "cryptographic", Queue::Unknown),
+            (-15, "AuthenticationFailed", "session ID", Queue::Auth),
+            (-16, "PermissionDenied", "blocked", Queue::PermissionDenied),
+            (-17, "QuotaExceeded", "storage space", Queue::QuotaExceeded),
+            (-18, "ServerError", "temporarily", Queue::Unknown),
+            (-19, "ServerError", "connections", Queue::MaxConnections),
+            (-20, "ServerError", "write", Queue::Unknown),
+            (-21, "ServerError", "read", Queue::Unknown),
+            (-22, "AuthenticationFailed", "application key", Queue::Auth),
+            (-23, "ServerError", "SSL", Queue::Unknown),
+            (
+                -24,
+                "QuotaExceeded",
+                "not enough quota",
+                Queue::QuotaExceeded,
+            ),
+            (-25, "ServerError", "rolled", Queue::Unknown),
+            (-26, "AuthenticationFailed", "two-factor", Queue::Auth),
+            (
+                -27,
+                "PermissionDenied",
+                "administrator",
+                Queue::PermissionDenied,
+            ),
+            (-28, "PermissionDenied", "expired", Queue::PermissionDenied),
+            (
+                -29,
+                "QuotaExceeded",
+                "over its storage",
+                Queue::QuotaExceeded,
+            ),
+            (
+                -30,
+                "PermissionDenied",
+                "encryption key",
+                Queue::PermissionDenied,
+            ),
+        ];
+        assert_eq!(table.len(), 30);
+        let mut wrong = Vec::new();
+        for (at, (code, kind, words, queue)) in (1_i64..).zip(table) {
+            assert_eq!(code, -at, "the table skips a code");
+            let err = map_mega_error_code(code);
+            let queued = TransferError::from_provider(&err).kind;
+            if !format!("{err:?}").starts_with(kind)
+                || !err.to_string().contains(words)
+                || queued != queue
+            {
+                wrong.push(format!("{code}: {err:?}, in the queue {queued:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let unknown = map_mega_error_code(-31);
+        assert_eq!(unknown.to_string(), "Server error: MEGA API error -31");
     }
 
     const SDK_TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
