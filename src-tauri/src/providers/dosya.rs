@@ -5829,6 +5829,81 @@ mod tests {
         assert!((2..=7).contains(&inits), "waited and bounded: {inits}");
     }
 
+    /// The Dosya row of the transfer table in `docs/CLI-GUIDE.md` says what
+    /// `agent-info` does for the native API.
+    #[test]
+    fn the_cli_guide_row_says_what_the_capabilities_say() {
+        use crate::transfer_dag::Capability;
+        let guide = include_str!("../../../docs/CLI-GUIDE.md");
+        let table = guide
+            .split("| Protocol(s) | Parallel files |")
+            .nth(1)
+            .expect("the transfer table");
+        let row: Vec<&str> = table
+            .lines()
+            .find(|line| line.starts_with("| Dosya |"))
+            .expect("the Dosya row")
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert_eq!(row.len(), 8, "{row:?}");
+        let caps = crate::agent_session::transfer_capabilities_for_provider_type(
+            ProviderType::Dosya,
+            "dosya",
+        );
+        let yes = |capability: Capability| {
+            if capability == Capability::Supported {
+                "yes"
+            } else {
+                "no"
+            }
+        };
+        let slots = caps.max_file_slots.unwrap();
+        assert_eq!(
+            row[1],
+            format!("{} ({slots} slots)", yes(caps.file_parallel))
+        );
+        assert_eq!(row[2], yes(caps.session_pool));
+        assert_eq!(row[3], yes(caps.strict_concurrent_range_download));
+        assert_eq!(row[4].split(' ').next(), Some(yes(caps.multipart_upload)));
+        assert_eq!(
+            row[5],
+            format!(
+                "{} / {}",
+                yes(caps.resume_download),
+                yes(caps.resume_upload)
+            )
+        );
+        assert_eq!(row[6].split(' ').next(), Some(yes(caps.server_checksum)));
+        assert_eq!(row[7], yes(caps.rate_limited_api));
+    }
+
+    /// The release of a session is one attempt: refused, it is not sent again
+    /// and the upload still fails for its own reason.
+    #[tokio::test]
+    async fn a_refused_session_release_does_not_change_the_error_of_the_upload() {
+        let (state, mut provider) = connected().await;
+        {
+            let mut fs = state.lock().unwrap();
+            // A layout the provider refuses: more parts than the file holds.
+            fs.part_size = 100_000_000;
+            fs.on_request = Some(Arc::new(|line, fs| {
+                if line.starts_with("DELETE /api/upload/") {
+                    fs.unavailable = 1;
+                }
+            }));
+        }
+        let local = temp_with(&[1u8; 1_500]);
+        let error = provider
+            .upload(local.path().to_str().unwrap(), "/f.bin", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("which was not used"), "{error}");
+        assert_eq!(sent(&state, "DELETE /api/upload/"), 1);
+    }
+
     #[tokio::test]
     async fn a_failed_upload_releases_its_session() {
         let (state, mut provider) = connected().await;
