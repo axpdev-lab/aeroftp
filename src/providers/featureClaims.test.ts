@@ -27,6 +27,12 @@ const dialog = rawOf(import.meta.glob('../components/ProvidersDialog.tsx', {
     eager: true,
 }) as Record<string, string>);
 
+const properties = rawOf(import.meta.glob('../components/Dialogs/index.tsx', {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+}) as Record<string, string>);
+
 const sourceOf = (file: string): string | undefined =>
     Object.entries(backends).find(([path]) => path.endsWith(`/providers/${file}`))?.[1];
 
@@ -156,5 +162,20 @@ describe('feature claims follow the backend gate', () => {
             expect(file, `${row.name}: map the row to its backend`).toBeDefined();
             expect(opensGate(file, 'supports_versions'), `${row.name} lists versioning, ${file} has none`).toBe(true);
         }
+    });
+
+    // Dosya keeps a digest only for a file uploaded in one request, and the
+    // tick of that column cannot say so.
+    it('the Dosya row does not tick checksum', () => {
+        const row = /\{ name: 'Dosya \(API\)'[\s\S]*?advanced: \[([^\]]*)\]/.exec(dialog);
+        expect(row, 'the Dosya row').not.toBeNull();
+        expect(row?.[1]).not.toContain('checksum');
+    });
+
+    // `t` gives an unknown key back: a caveat with no wording must not be shown as it.
+    it('Properties shows no checksum caveat without a wording for it', () => {
+        expect(properties.match(/properties\.checksumCaveats\.\$/g)).toHaveLength(1);
+        expect(properties).toContain("t(caveatKey) !== caveatKey ? t(caveatKey) : ''");
+        expect(properties).toContain('{caveatText && <> {caveatText}</>}');
     });
 });
