@@ -115382,6 +115382,11 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let (local_dir, cli) = local_batch(&dir, 1);
+        // Without an order the queue is that of a map, and f5 can be first.
+        let cli = Cli {
+            order_by: OrderBy::Name,
+            ..cli
+        };
         let at = |i: usize| std::path::Path::new(&local_dir).join(format!("f{i}.txt"));
         for i in 1..=5 {
             std::fs::write(at(i), b"old").unwrap();
@@ -115462,6 +115467,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             let (local_dir, cli) = local_batch(&dir, 1);
             let cli = Cli {
                 retries_sleep: "0s".to_string(),
+                // Without an order the queue is that of a map: any file can be
+                // first, a saved one included.
+                order_by: OrderBy::Name,
                 ..cli
             };
             let at = |name: &str| std::path::Path::new(&local_dir).join(name);
