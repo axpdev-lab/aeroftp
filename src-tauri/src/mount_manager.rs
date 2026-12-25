@@ -1329,7 +1329,7 @@ pub(crate) fn config_to_start(id: &str) -> Result<MountConfig, String> {
         .into_iter()
         .find(|m| m.id == id)
         .ok_or_else(|| format!("Mount config '{}' not found", id))?;
-    crate::cloud_account::refuse_mount_of_another_account(cfg.account.as_deref())?;
+    crate::cloud_account::refuse_mount_of_another_account(cfg.account.as_deref(), None)?;
     Ok(cfg)
 }
 

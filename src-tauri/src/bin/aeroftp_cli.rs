@@ -34777,6 +34777,54 @@ async fn create_and_connect_verified(
         .map(|(provider, base, _)| (provider, base))
 }
 
+/// The saved profile of a mount that records its account (`mount --account`),
+/// matched once, with the account its list was read under: that account is the
+/// one the mount must be of, not the active one, which `--user` does not
+/// change and which can change before the connect. `None` for a mount that
+/// records none, or that names no saved profile.
+fn saved_profile_of_mount(
+    recorded: Option<&str>,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<Option<(serde_json::Value, i64)>, i32> {
+    use ftp_client_gui_lib::cloud_account::refuse_mount_of_another_account;
+    let refused = |e: String| {
+        print_error(format, &e, 5);
+        5
+    };
+    if recorded.is_none() {
+        return Ok(None);
+    }
+    // Said before the profile is looked up in a list that may not have it.
+    if cli.user.is_none() {
+        refuse_mount_of_another_account(recorded, None).map_err(refused)?;
+    }
+    let Some(name) = cli.profile.as_deref() else {
+        return Ok(None);
+    };
+    let (_, profile, account) = match_saved_profile_for_connect(name, cli, format)?;
+    let account = verified_list_account(account).map_err(refused)?;
+    refuse_mount_of_another_account(recorded, Some(account)).map_err(refused)?;
+    Ok(Some((profile, account)))
+}
+
+/// Connects a mount: to `saved`, the profile [`saved_profile_of_mount`] matched,
+/// or as every other command.
+#[cfg(any(target_os = "linux", windows))]
+async fn connect_mount(
+    url: &str,
+    saved: Option<(serde_json::Value, i64)>,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    match saved {
+        Some((profile, account)) => {
+            create_and_connect_verified(url, cli, format, &profile, account).await
+        }
+        None => create_and_connect(url, cli, format).await,
+    }
+}
+
 async fn connect_verified_profile(
     url: &str,
     cli: &Cli,
@@ -67451,6 +67499,7 @@ mod fuse_mount {
         allow_other: bool,
         read_only: bool,
         knobs: super::MountKnobs,
+        saved: Option<(serde_json::Value, i64)>,
         cli: &Cli,
         format: OutputFormat,
     ) -> i32 {
@@ -67484,7 +67533,7 @@ mod fuse_mount {
             }
         }
 
-        let (provider, initial_path) = match create_and_connect(url, cli, format).await {
+        let (provider, initial_path) = match connect_mount(url, saved, cli, format).await {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -67947,6 +67996,7 @@ async fn cmd_mount_windows(
     drive_letter: &str,
     path: &str,
     read_only: bool,
+    saved: Option<(serde_json::Value, i64)>,
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
@@ -68002,7 +68052,7 @@ async fn cmd_mount_windows(
     }
 
     // Connect provider first
-    let (provider, initial_path) = match create_and_connect(url, cli, format).await {
+    let (provider, initial_path) = match connect_mount(url, saved, cli, format).await {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -86307,12 +86357,10 @@ async fn main() {
             account,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
-            if let Err(e) = ftp_client_gui_lib::cloud_account::refuse_mount_of_another_account(
-                account.as_deref(),
-            ) {
-                print_error(format, &e, 5);
-                std::process::exit(5);
-            }
+            let saved = match saved_profile_of_mount(account.as_deref(), &cli, format) {
+                Ok(saved) => saved,
+                Err(code) => std::process::exit(code),
+            };
             // KE-C2: parse the optional duration / size knobs once, up
             // front. A `None` value falls back to the cache_ttl-derived
             // legacy behaviour inside `AeroFuseFs::new`. We bail out of
@@ -86368,6 +86416,7 @@ async fn main() {
                     *allow_other,
                     *read_only,
                     mount_knobs,
+                    saved,
                     &cli,
                     format,
                 )
@@ -86376,11 +86425,11 @@ async fn main() {
             #[cfg(windows)]
             {
                 let _ = mount_knobs; // accepted but inert on Windows for now
-                cmd_mount_windows(u, mountpoint, p, *read_only, &cli, format).await
+                cmd_mount_windows(u, mountpoint, p, *read_only, saved, &cli, format).await
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             {
-                let _ = mount_knobs;
+                let _ = (mount_knobs, saved);
                 print_error(format, "Mount is not supported on this platform", 7);
                 7
             }
@@ -94765,6 +94814,61 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::an_invalid_cutoff_is_refused_before_the_dav_settle",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A mount that records its account starts only on that account's profile:
+    /// the one matched in the list the connection reads, which `--user` chooses
+    /// whichever account is active.
+    #[test]
+    fn a_mount_is_checked_against_the_account_its_profile_is_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_MOUNT_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let nas =
+                    |id: &str| serde_json::json!({"id": id, "name": "nas", "protocol": "sftp"});
+                let (owner, other) = two_accounts_one_profile_each(&store, nas("srv_a"));
+                up::cli_replace_server_profiles_for_user(&store, other, &[nas("srv_b")]).unwrap();
+                up::cli_set_active_user(&store, owner).unwrap();
+                let mut entry = ftp_client_gui_lib::cloud_config::CloudConfig::default();
+                ftp_client_gui_lib::cloud_account::bind_to_active(None, &mut entry).unwrap();
+                let recorded = entry.account.expect("the owner's key");
+                let matched = |cli: &Cli, recorded: Option<&str>| {
+                    saved_profile_of_mount(recorded, cli, OutputFormat::Text).map(|saved| {
+                        saved.map(|(p, account)| (p["id"].as_str().unwrap().to_string(), account))
+                    })
+                };
+                let of_owner = Ok(Some(("srv_a".to_string(), owner)));
+
+                cli.profile = Some("nas".to_string());
+                assert_eq!(matched(&cli, None), Ok(None), "no account recorded");
+                assert_eq!(matched(&cli, Some(&recorded)), of_owner);
+
+                cli.user = Some("other".to_string());
+                assert_eq!(matched(&cli, Some(&recorded)), Err(5), "other's nas");
+
+                cli.user = Some(up::cli_get_active_user(&store).unwrap().unwrap().name);
+                up::cli_set_active_user(&store, other).unwrap();
+                assert_eq!(matched(&cli, Some(&recorded)), of_owner, "by --user");
+
+                cli.user = None;
+                unpin_profile_account();
+                assert_eq!(matched(&cli, Some(&recorded)), Err(5), "other is active");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_mount_is_checked_against_the_account_its_profile_is_read_from",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

@@ -233,10 +233,14 @@ pub(crate) fn active_account() -> Result<Option<String>, String> {
     active_key(&conn, active_user(&conn)?)
 }
 
-/// Refuse a mount that records an account which is not the active one: its
-/// profile name is another server in this account's list, or none.
-pub fn refuse_mount_of_another_account(recorded: Option<&str>) -> Result<(), String> {
-    if reads_for(recorded, None)? {
+/// Refuse a mount that records an account which is not `reads` (`None`: the
+/// active one), whose list its profile is looked up in: the name is another
+/// server there, or none.
+pub fn refuse_mount_of_another_account(
+    recorded: Option<&str>,
+    reads: Option<i64>,
+) -> Result<(), String> {
+    if reads_for(recorded, reads)? {
         Ok(())
     } else {
         Err(MOUNT_OF_ANOTHER_ACCOUNT.to_string())
@@ -1557,7 +1561,11 @@ pub(crate) mod tests {
                 "id": "m1", "name": "docs", "profile": "nas", "mountpoint": mountpoint,
             }))
             .unwrap();
-            assert_eq!(refuse_mount_of_another_account(None), Ok(()), "an old one");
+            assert_eq!(
+                refuse_mount_of_another_account(None, None),
+                Ok(()),
+                "an old one"
+            );
 
             let saved = upsert_config(draft).expect("setup: the mount is saved");
             assert_eq!(saved.account, bench.key(bench.first));
