@@ -422,8 +422,10 @@ jobs:
             --skip batch_dag_respects_file_slot_concurrency \
             --skip batch_dag_independent_file_overlap_for_enabled_executor \
             --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool
-          cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --summary-only --fail-under-lines 10 | tee coverage-summary.txt
+          # A test that kills a child process can leave half a profile: the
+          # report skips the files it cannot read, instead of stopping.
+          cargo llvm-cov report --failure-mode all --lcov --output-path lcov.info
+          cargo llvm-cov report --failure-mode all --summary-only --fail-under-lines 10 | tee coverage-summary.txt
 
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
