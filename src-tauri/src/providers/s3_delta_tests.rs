@@ -28,6 +28,8 @@ struct Fault {
     hold_first_put: bool,
     /// Write the completed object, then fail the HTTP response.
     lose_complete_response: bool,
+    /// A gateway answers Complete with 504, and the object is not replaced.
+    late_complete: bool,
     /// Park the first Complete before the object is assembled. Cleared on
     /// use, same as `hold_first_put`, so only that first Complete waits.
     hold_first_complete: bool,
@@ -162,6 +164,10 @@ async fn mock() -> Mock {
                     wait.await;
                 }
                 if let Some(code) = fault.complete_code { return xml_error(200,code); }
+                if fault.late_complete {
+                    return axum::response::Response::builder().status(504)
+                        .body(axum::body::Body::from("<html>late</html>")).unwrap();
+                }
                 let body = axum::body::to_bytes(req.into_body(),1024*1024).await.unwrap();
                 let text = String::from_utf8(body.to_vec()).unwrap();
                 let next = root.join("next.bin");
@@ -378,6 +384,33 @@ async fn s3_adapter_middle_append_and_successive_delta_have_independent_wire_rat
     assert_eq!(mock.seen.gets.load(Ordering::SeqCst), 0);
 }
 
+/// The end of a delta gets no usable answer: the object may be made, so the
+/// upload is left alone, and a copy between profiles is not sent again.
+#[tokio::test]
+async fn s3_adapter_an_unconfirmed_delta_stays_unconfirmed_between_profiles() {
+    let mut mock = mock().await;
+    let local = seed(&mut mock).await;
+    seed_zero_signature(&mock).await;
+    mock.seen.fault.lock().unwrap().late_complete = true;
+    let creates = mock.seen.creates.load(Ordering::SeqCst);
+    let aborts = mock.seen.aborts.load(Ordering::SeqCst);
+    let result = try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.seen.creates.load(Ordering::SeqCst),
+        creates + 1,
+        "setup: no delta was sent: {result:?}"
+    );
+    let refused = result.hard_error.expect("an unconfirmed end is hard");
+    let error = crate::cross_profile_transfer::delta_refusal(&refused);
+    assert!(
+        crate::providers::was_applied(&error),
+        "{refused} -> {error}"
+    );
+    assert_eq!(mock.seen.aborts.load(Ordering::SeqCst), aborts);
+}
+
 #[tokio::test]
 async fn s3_adapter_http_failures_fallback_except_auth_and_never_poison_412_capability() {
     let mut mock = mock().await;
@@ -477,6 +510,11 @@ async fn s3_adapter_http_failures_fallback_except_auth_and_never_poison_412_capa
             aborts + u64::from(!head_failed)
         );
         assert_eq!(mock.seen.completes.load(Ordering::SeqCst), 1);
+        // The end was refused: a copy between profiles may be tried again.
+        if let Some(refused) = result.hard_error {
+            let error = crate::cross_profile_transfer::delta_refusal(&refused);
+            assert!(!crate::providers::was_applied(&error), "{error}");
+        }
     }
     *mock.seen.fault.lock().unwrap() = Fault::default();
     let heads = mock.seen.heads.load(Ordering::SeqCst);

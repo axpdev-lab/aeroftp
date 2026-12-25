@@ -174,9 +174,7 @@ pub async fn copy_one_file_with_options(
         if let Some(err) = result.hard_error {
             // Hard error must surface: never silently retry the classic path
             // when the delta layer rejected for a security/protocol reason.
-            return Err(ProviderError::TransferFailed(format!(
-                "delta transfer rejected: {err}"
-            )));
+            return Err(delta_refusal(&err));
         }
         // fallback_reason set: declined gracefully, fall through to classic.
     }
@@ -185,6 +183,18 @@ pub async fn copy_one_file_with_options(
     check_copy_cancel(&options.cancel_token)?;
     dest.upload(&tmp_path, dest_path, None).await?;
     confirm_destination_has_file(dest, dest_path).await
+}
+
+/// The error of a delta upload that must not go on as a whole one. When the
+/// server may already have the file it stays an unconfirmed one
+/// ([`crate::providers::was_applied`]), which nothing sends again: with words
+/// in front of the marker a retry copied the file once more.
+pub(crate) fn delta_refusal(err: &str) -> ProviderError {
+    let bare = err.strip_prefix("Transfer failed: ").unwrap_or(err);
+    if bare.starts_with(crate::providers::APPLIED_UNCONFIRMED) {
+        return ProviderError::TransferFailed(bare.to_string());
+    }
+    ProviderError::TransferFailed(format!("delta transfer rejected: {err}"))
 }
 
 /// Refuse to start a new destination operation after Stop.
