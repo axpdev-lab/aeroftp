@@ -8193,7 +8193,8 @@ fn immutable_size_mismatch(
 /// `sync --immutable` for an upload whose destination the remote listing
 /// holds: [`immutable_size_mismatch`] on the sizes of the two listings. A
 /// listing carries no mark for a size FTP could not read (it reads 0), so a 0
-/// there is not compared, which leans toward the skip as the rule does.
+/// there is not compared, which leans toward the skip as the rule does. A file
+/// an earlier attempt of this command failed on is refused at any size.
 fn sync_immutable_refusal(
     cli: &Cli,
     provider: &dyn StorageProvider,
@@ -8201,6 +8202,9 @@ fn sync_immutable_refusal(
     remote_size: u64,
     local_size: Option<u64>,
 ) -> Option<String> {
+    if put_run_left_incomplete(target) {
+        return Some(left_incomplete_refusal(target));
+    }
     let name = target.rsplit('/').next().unwrap_or(target).to_string();
     let entry = RemoteEntry::file(name, target.to_string(), remote_size);
     let ftp_zero = remote_size == 0
@@ -8391,8 +8395,13 @@ async fn no_traverse_stat_sweep<'a>(
         match provider.stat(&remote_full).await {
             Ok(entry) if entry.size == local_size => sweep.skipped_by_stat += 1,
             Ok(entry) if cli.immutable => {
-                let exact = remote_size_is_exact(&*provider, &entry);
-                match immutable_size_mismatch(cli, &remote_full, &entry, Some(local_size), exact) {
+                let refusal = if put_run_left_incomplete(&remote_full) {
+                    Some(left_incomplete_refusal(&remote_full))
+                } else {
+                    let exact = remote_size_is_exact(&*provider, &entry);
+                    immutable_size_mismatch(cli, &remote_full, &entry, Some(local_size), exact)
+                };
+                match refusal {
                     Some(refusal) => sweep.refusals.push(refusal),
                     None => sweep.skipped_immutable += 1,
                 }
@@ -13031,6 +13040,8 @@ struct SharedDownloadOutcome {
 /// batch-lifecycle events inherit the trait's no-op defaults.
 struct CliBatchSink {
     errors: Mutex<Vec<String>>,
+    /// Remote paths of the files that failed.
+    failed_paths: Mutex<Vec<String>>,
     /// Download targets, remote path to local path: each completed download
     /// is read back from disk the moment its `file_complete` arrives.
     targets: Mutex<HashMap<String, String>>,
@@ -13042,6 +13053,7 @@ impl CliBatchSink {
     fn new() -> Self {
         Self {
             errors: Mutex::new(Vec::new()),
+            failed_paths: Mutex::new(Vec::new()),
             targets: Mutex::new(HashMap::new()),
             landed: Mutex::new(HashMap::new()),
         }
@@ -13064,6 +13076,13 @@ impl CliBatchSink {
 
     fn take_errors(&self) -> Vec<String> {
         self.errors
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn take_failed_paths(&self) -> Vec<String> {
+        self.failed_paths
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
@@ -13095,6 +13114,9 @@ impl ftp_client_gui_lib::transfer_event_sink::TransferEventSink for CliBatchSink
                 .unwrap_or_else(|| "transfer failed".to_string());
             if let Ok(mut g) = self.errors.lock() {
                 g.push(format!("{}: {}", event.filename, msg));
+            }
+            if let (Some(path), Ok(mut g)) = (event.path, self.failed_paths.lock()) {
+                g.push(path);
             }
         }
     }
@@ -13830,6 +13852,13 @@ async fn run_shared_provider_upload_batch(
     .await;
 
     watcher.abort();
+
+    // A later attempt of this command must not take what these uploads left
+    // for a finished file. Noted here and not in the sink: the engine runs
+    // each file on a task of its own, where `PUT_RUN` is not set.
+    for remote in sink.take_failed_paths() {
+        put_run_note_incomplete(&remote);
+    }
 
     // The base provider was only the clone-pool spec source; clone workers
     // each ran on their own independent connection. Disconnect it.
@@ -41639,12 +41668,13 @@ async fn get_with_retries(
         .await
 }
 
-/// What one `put` command learns across its attempts (the text mode's
-/// `--retries` reruns it): the remote paths an upload reached and then failed
-/// on, which may hold its partial, and whether an upload was refused for a
-/// reason another attempt cannot change. `put_with_retries` scopes it to the
-/// command; outside that scope (`sync`, the tests of the pieces) nothing is
-/// kept.
+/// What one `put` or `sync` command learns across its attempts (the text
+/// mode's `--retries` reruns it): the remote paths an upload reached and then
+/// failed on, which may hold its partial, and whether an upload was refused
+/// for a reason another attempt cannot change. `put_with_retries` and
+/// `sync_with_retries` scope it to the command; outside that scope (`sync
+/// --watch`, whose cycles are separate runs, and the tests of the pieces)
+/// nothing is kept.
 #[derive(Default)]
 struct PutRun {
     left_incomplete: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -89675,24 +89705,25 @@ where
     Run: std::future::Future<Output = SyncCycleStats>,
 {
     let run = Arc::new(SyncRun::default());
-    SYNC_RUN
-        .scope(
-            run.clone(),
-            retry_transfer_command(
-                cli,
-                max_attempts,
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(cli),
-                cancelled,
-                || {
-                    run.only_kept.store(false, Ordering::Relaxed);
-                    let attempt = attempt_once();
-                    async move { attempt.await.exit_code }
-                },
-                || run.only_kept.load(Ordering::Relaxed),
-            ),
-        )
-        .await
+    let attempts = SYNC_RUN.scope(
+        run.clone(),
+        retry_transfer_command(
+            cli,
+            max_attempts,
+            parse_retry_sleep(&cli.retries_sleep),
+            resolve_max_transfer(cli),
+            cancelled,
+            || {
+                run.only_kept.store(false, Ordering::Relaxed);
+                let attempt = attempt_once();
+                async move { attempt.await.exit_code }
+            },
+            || run.only_kept.load(Ordering::Relaxed),
+        ),
+    );
+    // The attempts share what each upload learned: a file one of them failed on
+    // may be its partial, not a finished file.
+    PUT_RUN.scope(Arc::new(PutRun::default()), attempts).await
 }
 
 /// Attempt budget for the dispatch-level retry loops (get/put/pget/sync).
@@ -114726,6 +114757,153 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 assert_eq!(st.dials, 1, "{case}: two attempts, not three");
             }
         }
+    }
+
+    /// `sync --direction upload` through its real entry, retries included,
+    /// against an FTP server. `f1.txt` holds one byte, so an upload of it cut
+    /// by a lost connection leaves 0 bytes, the size FTP is not trusted on.
+    fn sync_with_retries_on_ftp(
+        state: &Arc<Mutex<WorkerFakeState>>,
+        pooled: bool,
+        immutable: bool,
+    ) -> i32 {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, mut cli) = local_batch(&dir, 2);
+        std::fs::write(Path::new(&local_dir).join("f1.txt"), b"1").unwrap();
+        cli.immutable = immutable;
+        cli.retries = 3;
+        cli.retries_sleep = "0".to_string();
+        {
+            let mut st = state.lock().unwrap();
+            st.kind = Some(ProviderType::Ftp);
+            st.pooled = pooled;
+            st.partial_on_kill = true;
+        }
+        run_on_fake(state, || async {
+            let parsed = Cli::try_parse_from([
+                "aeroftp-cli",
+                "sync",
+                "memory://",
+                local_dir.as_str(),
+                "/root",
+                "--direction",
+                "upload",
+            ])
+            .expect("parses");
+            dispatch_sync(
+                &parsed.command,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    /// `sync --immutable` whose first attempt lost the connection right after
+    /// it created a file: the second attempt found 0 bytes there, a size FTP
+    /// is not trusted on, skipped the file as already there and exited 0. On
+    /// the connections of the workers and in the shared batch.
+    #[test]
+    fn sync_retries_report_the_partial_an_earlier_attempt_left() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let code = sync_with_retries_on_ftp(&state, pooled, true);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 4, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"", "pooled {pooled}");
+            assert_eq!(st.files["/root/f2.txt"], b"file 2", "pooled {pooled}");
+            let tries = st.served.iter().filter(|(_, p)| p == "/root/f1.txt");
+            assert_eq!(tries.count(), 1, "pooled {pooled}: only refused after");
+        }
+    }
+
+    /// The same lost connection without `--immutable`: the file is uploaded
+    /// again, whole.
+    #[test]
+    fn sync_retries_upload_a_cut_file_again_without_immutable() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let code = sync_with_retries_on_ftp(&state, pooled, false);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"1", "pooled {pooled}");
+        }
+    }
+
+    /// Only what this command left is refused: an empty file that was on the
+    /// server before it is still skipped, as its size cannot be read on FTP.
+    #[test]
+    fn sync_immutable_still_skips_an_empty_file_that_was_there_before() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/root/f1.txt".to_string(), Vec::new());
+            let code = sync_with_retries_on_ftp(&state, pooled, true);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"", "pooled {pooled}");
+            assert_eq!(st.files.len(), 5, "pooled {pooled}: the rest went up");
+        }
+    }
+
+    /// The refusal names the file, from the listing and from the stat of
+    /// `--no-traverse`, and touches no other file.
+    #[tokio::test]
+    async fn sync_immutable_names_the_file_an_earlier_attempt_failed_on() {
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.kind = Some(ProviderType::Ftp);
+            st.unreadable_sizes = true;
+            for name in ["cut.txt", "old.txt"] {
+                st.files.insert(format!("/root/{name}"), Vec::new());
+            }
+        }
+        let mut provider = WorkerFake::held(&state);
+        let mut cli = test_cli();
+        cli.immutable = true;
+        PUT_RUN
+            .scope(Arc::new(PutRun::default()), async {
+                put_run_note_incomplete("/root/cut.txt");
+                let cut =
+                    sync_immutable_refusal(&cli, provider.as_ref(), "/root/cut.txt", 0, Some(9))
+                        .expect("refused");
+                assert_eq!(cut, left_incomplete_refusal("/root/cut.txt"));
+                assert!(cut.contains("/root/cut.txt"), "{cut}");
+                assert_eq!(
+                    sync_immutable_refusal(&cli, provider.as_ref(), "/root/old.txt", 0, Some(9)),
+                    None
+                );
+                let sweep = no_traverse_stat_sweep(
+                    provider.as_mut(),
+                    &cli,
+                    "/root",
+                    vec!["cut.txt", "old.txt"],
+                    |_| 9,
+                )
+                .await;
+                assert_eq!(sweep.refusals, vec![cut]);
+                assert_eq!(sweep.skipped_immutable, 1);
+                assert!(sweep.survivors.is_empty(), "{:?}", sweep.survivors);
+            })
+            .await;
     }
 
     #[test]
