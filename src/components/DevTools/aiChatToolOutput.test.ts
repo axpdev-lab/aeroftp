@@ -23,6 +23,7 @@ describe('tool output after the turn is cancelled', () => {
     // step that waited for it does not run, and neither may append after the turn is gone.
     it('publishes nothing when a two-step plan resumes after the turn is cleared', async () => {
         const published: string[] = [];
+        const ran: string[] = [];
         const scope = 'plan';
         let active: string | null = scope;
         const calls: AgentToolCall[] = [
@@ -31,6 +32,7 @@ describe('tool output after the turn is cancelled', () => {
         ];
 
         await executePipeline(buildExecutionLevels(calls), async (toolCall) => {
+            ran.push(toolCall.id);
             await Promise.resolve();
             if (toolCall.id === 'a') active = null;
             if (!toolOutputBelongsToActiveTurn(scope, active)) return TOOL_CANCELLED;
@@ -38,6 +40,7 @@ describe('tool output after the turn is cancelled', () => {
             return { content: toolCall.toolName, status: 'ok' };
         });
 
+        expect(ran).toEqual(['a']);
         expect(published).toEqual([]);
     });
 

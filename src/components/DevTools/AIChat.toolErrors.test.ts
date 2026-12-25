@@ -71,7 +71,10 @@ vi.mock('./aiChatMcp', () => ({
     notifyMcpServersChanged: vi.fn(), runMcpTool: vi.fn(),
 }));
 // The retry itself, without the seconds it waits between two tries.
-vi.mock('./aiChatUtils', async original => ({ ...await original<object>(), withRetry: (run: () => Promise<unknown>) => run() }));
+vi.mock('./aiChatUtils', async original => {
+    const actual = await original<typeof import('./aiChatUtils')>();
+    return { ...actual, withRetry: (run: () => Promise<unknown>, attempts?: number) => actual.withRetry(run, attempts, 0) };
+});
 vi.mock('../AISettings', () => ({ AISettingsPanel: () => null }));
 vi.mock('./AIChatHeader', () => ({ AIChatHeader: () => null }));
 vi.mock('./ChatSearchOverlay', () => ({ ChatSearchOverlay: () => null }));
@@ -125,6 +128,7 @@ afterEach(async () => {
 
 /** What the model was sent by the last call. */
 const seen = () => JSON.stringify(sent('ai_chat').slice(-1)[0]?.args);
+const listed = () => sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_list');
 
 describe('a tool that fails', () => {
     it('reaches the model with its own error, without the credentials in it', async () => {
@@ -145,6 +149,16 @@ describe('a tool that fails', () => {
         backend.tool = async () => { throw 'HTTP 503 from the server'; };
         await send('list');
         expect(seen()).toContain('HTTP 503 from the server');
+        // The first call and the three tries.
+        expect(listed()).toHaveLength(4);
+    });
+
+    it('is run again until it works', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { if (listed().length < 3) throw 'HTTP 503 from the server'; return { success: true, entries: [] }; };
+        await send('list');
+        expect(listed()).toHaveLength(3);
+        expect(seen()).not.toContain('HTTP 503 from the server');
     });
 
     it('is told apart from one the user denied', async () => {
@@ -178,6 +192,20 @@ describe('the circuit breaker', () => {
         await send('list');
         expect(tripped()).toBe(true);
         expect(sent('ai_chat').length).toBeLessThan(6);
+    });
+
+    it('does not count a new try the user denied', async () => {
+        backend.answers = steps(4);
+        // Each step is approved, fails for a moment, and its new try is denied.
+        let asked = 0;
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => (asked++ % 2 === 0 ? { approved: true, grantId: 'grant' } : { approved: false });
+        backend.tool = async () => { throw 'Connection timeout'; };
+        await send('list');
+        expect(listed(), 'setup: each step ran once').toHaveLength(4);
+        expect(seen()).toContain('The user denied this tool call. Do not try it again');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
     });
 
     it('does not count what the user denied', async () => {

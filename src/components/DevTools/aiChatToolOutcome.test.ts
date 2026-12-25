@@ -39,6 +39,12 @@ describe('a step of the pipeline', () => {
         expect(text).toContain('Skipped b: dependency failed (a)');
     });
 
+    it('that did only a part of its work holds back what waited for it', async () => {
+        const { ran, text } = await run(async () => ({ content: 'copied 1 of 2', status: 'reported' }));
+        expect(ran).toEqual(['a']);
+        expect(text).toContain('Skipped b: dependency failed (a)');
+    });
+
     it('that ran lets the next one run', async () => {
         const { ran } = await run(async () => ({ content: 'made', status: 'ok' }));
         expect(ran).toEqual(['a', 'b']);
@@ -56,6 +62,13 @@ describe('a result', () => {
         ['an upload with errors', { uploaded: 0, errors: [{ file: 'a', error: 'busy' }] }, true],
         ['a server batch with errors', { summary: { deleted: 1, errors: 2 } }, true],
         ['a tree transfer with failed files', { summary: { transferred_files: 1, failed_files: 1 } }, true],
+        ['an MCP result that is an error', { content: [{ type: 'text', text: 'Permission denied' }], isError: true }, true],
+        ['an MCP result that is not', { content: [{ type: 'text', text: 'error' }], isError: false }, false],
+        ['a cleanup that could not delete', { deleted: 1, scan_errors: 0, delete_errors: 2 }, true],
+        ['a cleanup that could not read', { deleted: 1, scan_errors: 1, delete_errors: 0 }, true],
+        ['a cleanup with nothing wrong', { deleted: 1, scan_errors: 0, delete_errors: 0 }, false],
+        ['a dedupe that could not act', { scan_errors: 0, action_errors: 1 }, true],
+        ['a comparison done in part', { status: 'partial', files: [] }, true],
     ])('says whether it failed: %s', (_, result, failed) => expect(resultReportsFailure(result)).toBe(failed));
 });
 

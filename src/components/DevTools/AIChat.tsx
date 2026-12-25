@@ -2019,6 +2019,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         endTurnOfPreviousTarget();
                         return TOOL_TARGET_CHANGED;
                     }
+                    // The new try asked for its own approval, and the user said no.
+                    if (retryError instanceof ToolDeniedError) {
+                        return failTool(exhaustedStr, `Tool failed: ${exhaustedStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
+                    }
                     return failTool(exhaustedStr, `Tool failed after retries: ${exhaustedStr}\n\n**Suggestion**: ${strategy.suggestion}`);
                 }
             }

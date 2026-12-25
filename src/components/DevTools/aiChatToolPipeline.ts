@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { AgentToolCall } from '../../types/tools';
-import { toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { toolErrorText, toolFailed, type ToolOutcome } from './aiChatToolOutcome';
 
 interface ExecutionLevel {
     tools: AgentToolCall[];
@@ -213,7 +213,8 @@ export async function executePipeline(
         settled.forEach((result, index) => {
             const toolCall = runnableTools[index];
             const outcome = result.status === 'fulfilled' ? result.value : toolFailed(toolErrorText(result.reason));
-            if (!toolRan(outcome)) failedToolIds.add(toolCall.id);
+            // What waits for a step needs all of it: a batch done in part is not enough.
+            if (outcome.status !== 'ok') failedToolIds.add(toolCall.id);
             allResults.push(outcome);
         });
     }
