@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::credential_store::{lock_file_waiting, FileLockError, HeldLock};
+use crate::credential_store::{lock_file_waiting, out_of_files, FileLockError, HeldLock};
 use crate::providers::types::{is_session_closed_error_message, ProviderError};
 use crate::providers::StorageProvider;
 use crate::transfer_dag::{
@@ -292,13 +292,11 @@ fn is_record_name(path: &Path) -> bool {
 
 /// Take the lock of the [`GUARD`] next to `beside`, or `None` while someone
 /// else has it, for longer than `wait`.
-fn lock_guard(beside: &Path, wait: Duration) -> Result<Option<HeldLock>, String> {
+fn lock_guard(beside: &Path, wait: Duration) -> std::io::Result<Option<HeldLock>> {
     match lock_file_waiting(&beside.with_file_name(GUARD), wait) {
         Ok(guard) => Ok(Some(guard)),
         Err(FileLockError::Busy) => Ok(None),
-        Err(FileLockError::Open(e) | FileLockError::Lock(e)) => {
-            Err(format!("cannot lock the upload-resume records: {e}"))
-        }
+        Err(FileLockError::Open(e) | FileLockError::Lock(e)) => Err(e),
     }
 }
 
@@ -410,10 +408,11 @@ impl UploadReservation {
 }
 
 /// Reserve one upload, waiting up to [`LOCK_WAIT`] for another one to the same
-/// destination, whatever file it sends. That one still running is an error; every
-/// other failure (no store, a file that cannot be read) reserves an upload
-/// without a record, which goes whole, because a resume must never be an error
-/// where a plain upload would work.
+/// destination, whatever file it sends. That one still running is an error, and
+/// so is no file descriptor left to ask with; every other failure (no store, a
+/// file that cannot be read) reserves an upload without a record, which goes
+/// whole, because a resume must never be an error where a plain upload would
+/// work.
 pub async fn reserve_upload(
     provider: &mut dyn StorageProvider,
     store: Option<&UploadResumeStore>,
@@ -454,6 +453,7 @@ pub async fn reserve_upload(
         .unwrap_or_else(|_| local_path.to_string());
     let local_file = match File::open(local_path) {
         Ok(file) => file,
+        Err(e) if out_of_files(&e) => return Err(cannot_ask(remote_path, &e)),
         Err(_) => return Ok(UploadReservation::without_record(false)),
     };
     let Some(source) = source_identity(&local_file, &local_abs) else {
@@ -492,8 +492,10 @@ pub async fn reserve_upload(
                 "another upload to {remote_path} is running: try again when it ends"
             )))
         }
+        Err(e) if out_of_files(&e) => return Err(cannot_ask(remote_path, &e)),
         Err(e) => {
-            warn!("upload-resume record lock failed ({e}); uploading {local_path} whole");
+            let record = record_path.display();
+            warn!("cannot lock upload-resume record {record} ({e}); uploading {local_path} whole");
             return Ok(UploadReservation::without_record(true));
         }
     };
@@ -509,6 +511,14 @@ pub async fn reserve_upload(
         }),
         waited: true,
     })
+}
+
+/// No file descriptor is left to look at the record with. That passes, and
+/// says nothing of another upload to the same place.
+fn cannot_ask(remote_path: &str, e: &std::io::Error) -> ProviderError {
+    ProviderError::TransferFailed(format!(
+        "cannot tell whether another upload to {remote_path} is running ({e}): try again with fewer transfers at once"
+    ))
 }
 
 /// `remote_path` with the folder a relative name is resolved in, so the same
@@ -678,7 +688,7 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
 ///
 /// Both steps are under the [`GUARD`], and so is every removal of a record: a
 /// lock is always on the file its path names, whatever the disk says of it.
-fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
+fn open_record_lock(path: &Path) -> std::io::Result<Option<File>> {
     let Some(_guard) = lock_guard(path, Duration::ZERO)? else {
         return Ok(None);
     };
@@ -690,28 +700,28 @@ fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
         // Private to the user, as the other local stores of this repo.
         options.mode(0o600);
     }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("cannot open upload-resume record {}: {e}", path.display()))?;
+    let file = options.open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(format!(
-            "cannot lock upload-resume record {}: {e}",
-            path.display()
-        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
-/// [`open_record_lock`], tried again for up to [`LOCK_WAIT`] while it is busy.
-async fn wait_for_record_lock(path: &Path) -> Result<Option<File>, String> {
+/// [`open_record_lock`], tried again for up to [`LOCK_WAIT`] while it is busy
+/// or no file descriptor is left.
+async fn wait_for_record_lock(path: &Path) -> std::io::Result<Option<File>> {
     let deadline = tokio::time::Instant::now() + LOCK_WAIT;
     loop {
-        match open_record_lock(path)? {
-            Some(file) => return Ok(Some(file)),
-            None if tokio::time::Instant::now() >= deadline => return Ok(None),
-            None => tokio::time::sleep(LOCK_RETRY).await,
+        let tried = open_record_lock(path);
+        let passes = match &tried {
+            Ok(lock) => lock.is_none(),
+            Err(e) => out_of_files(e),
+        };
+        if !passes || tokio::time::Instant::now() >= deadline {
+            return tried;
         }
+        tokio::time::sleep(LOCK_RETRY).await;
     }
 }
 
@@ -2408,6 +2418,94 @@ mod tests {
             .expect("a store failure never fails the upload");
         assert!(matches!(plan.action, UploadAction::Whole));
         assert!(plan.ticket.is_none());
+    }
+
+    /// A record that can never be opened, a folder in its place here, is not a
+    /// reason to refuse the upload.
+    #[tokio::test]
+    async fn an_unusable_record_uploads_whole_without_a_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_file(dir.path(), "big.bin", &content(17 * 1024 * 1024, 5));
+        for name in ["the record", GUARD] {
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, _state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            let path = match name {
+                GUARD => store_dir.path().join(GUARD),
+                _ => record_files(&store).pop().expect("one record"),
+            };
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", false)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(matches!(plan.action, UploadAction::Whole), "{name}");
+            assert!(plan.ticket.is_none(), "{name}");
+        }
+    }
+
+    /// CodeRabbit 5052569117 on #1789: with too few descriptors left to open
+    /// the guard and the record, a second upload to a place in use went ahead
+    /// without a ticket. In a process of its own, whose descriptors no other
+    /// test takes or gives back.
+    #[cfg(unix)]
+    #[test]
+    fn without_descriptors_an_upload_to_a_place_in_use_is_refused() {
+        const CHILD: &str = "AEROFTP_UPLOAD_RESUME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "upload_resume::tests::without_descriptors_an_upload_to_a_place_in_use_is_refused",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let limit = rustix::process::Rlimit {
+            current: Some(128),
+            maximum: rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum,
+        };
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let local = local_file(dir.path(), "big.bin", &content(17 * 1024 * 1024, 5));
+            let store = UploadResumeStore::new(dir.path().join("store"));
+            let (mut provider, _state) = MockProvider::new(true);
+            let first = reserve_upload(&mut provider, Some(&store), &local, "/big.bin")
+                .await
+                .unwrap();
+            assert!(first.held.is_some(), "setup: the place is in use");
+            // The source, the guard and the record need one each.
+            for free in (0..=3).rev() {
+                let mut taken = Vec::new();
+                while let Ok(file) = File::open("/dev/null") {
+                    taken.push(file);
+                }
+                taken.truncate(taken.len() - free);
+                let second = reserve_upload(&mut provider, Some(&store), &local, "/big.bin").await;
+                drop(taken);
+                let refused = second.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(
+                    refused.contains("another upload to /big.bin"),
+                    "{free} descriptors left: not refused: {refused:?}"
+                );
+            }
+        });
     }
 
     /// A caller that runs the upload again gets the loss as an error. The one
