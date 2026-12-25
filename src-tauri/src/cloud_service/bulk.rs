@@ -11,6 +11,7 @@
 //! of a download); a file the bulk did not take, or one edited while it went
 //! up, goes through that path itself.
 
+use super::download_stage::Destination;
 use super::{CloudService, LocalFileState, UpdatePolicy};
 use crate::cloud_config::CloudConfig;
 use crate::providers::bulk::{goes_back_to_single_file, BulkTransferOutcome, MAX_BULK_FILES};
@@ -327,7 +328,7 @@ impl CloudService {
             // path sends it again and settles it as it does its own sends.
             let Some(sent) = upload
                 .sent
-                .filter(|sent| Self::local_file_state(&upload.local_path).as_ref() == Some(sent))
+                .filter(|sent| Self::local_file_is_still(&upload.local_path, sent))
             else {
                 if config.update_only
                     && config.sync_direction != crate::sync::CompareDirection::Bidirectional
@@ -409,7 +410,10 @@ impl CloudService {
         ahead: &mut BulkAhead,
     ) {
         let mut eligible = Vec::new();
+        // What each download may replace, read before any check of it.
+        let mut before = HashMap::new();
         for &(index, entry) in members {
+            before.insert(index, Destination::read(Path::new(&entry.local_path)));
             match self
                 .recheck_update_transfer(provider, config, &comparisons[index], ahead.update_policy)
                 .await
@@ -468,13 +472,37 @@ impl CloudService {
                 }
             }
         }
-        if current.is_empty() {
+        let Some((_, first)) = current.first() else {
             return;
-        }
+        };
+        // One folder for the group: its files share their parent (`group_key`).
+        let stage = match Self::open_stage(Path::new(&first.local_path)) {
+            Ok(Some(stage)) => stage,
+            Ok(None) => {
+                for (index, _) in current {
+                    self.withhold_update(&comparisons[index], Self::STAGE_BUSY);
+                    ahead.settled.insert(index, Ok(SyncAction::Skip));
+                }
+                return;
+            }
+            Err(error) => {
+                for (index, _) in current {
+                    ahead.settled.insert(index, Err(error.clone()));
+                }
+                return;
+            }
+        };
         let members = current.as_slice();
+        let staged: Vec<_> = members
+            .iter()
+            .map(|(_, entry)| stage.path_for(Path::new(&entry.local_path)))
+            .collect();
         let items: Vec<_> = members
             .iter()
-            .map(|(_, entry)| bulk_item(&entry.local_path, &entry.remote_path, entry.size))
+            .zip(&staged)
+            .map(|((_, entry), staged)| {
+                bulk_item(&staged.to_string_lossy(), &entry.remote_path, entry.size)
+            })
             .collect();
         for (index, _) in members {
             self.revoke_cloud_receipt(&comparisons[*index]);
@@ -486,17 +514,16 @@ impl CloudService {
                 .map(|_| BulkTransferOutcome::NotAttempted("refused".into()))
                 .collect(),
         };
-        for ((index, entry), outcome) in members.iter().zip(outcomes) {
+        for (((index, entry), staged), outcome) in members.iter().zip(&staged).zip(outcomes) {
             let comparison = &comparisons[*index];
+            let local_path = Path::new(&entry.local_path);
             if goes_back_to_single_file(&outcome) {
                 let rechecked = match self
                     .recheck_update_transfer(provider, config, comparison, ahead.update_policy)
                     .await
                 {
                     // The bulk took its time, and wrote nothing here.
-                    Ok(true) => {
-                        self.download_may_replace(config, comparison, Path::new(&entry.local_path))
-                    }
+                    Ok(true) => self.download_may_replace(config, comparison, local_path),
                     other => other,
                 };
                 match rechecked {
@@ -516,33 +543,32 @@ impl CloudService {
                 // Nothing of it was written: one download on its own, the
                 // single-file path's one attempt, its copy already kept.
                 other if goes_back_to_single_file(&other) => provider
-                    .download_checked(&entry.remote_path, &entry.local_path, None, None)
+                    .download_checked(&entry.remote_path, &staged.to_string_lossy(), None, None)
                     .await
                     .map_err(|e| e.to_string()),
                 BulkTransferOutcome::Failed(error) => Err(error.to_string()),
                 BulkTransferOutcome::Uncertain(message)
                 | BulkTransferOutcome::NotAttempted(message) => Err(message),
             };
-            let outcome = match result {
-                Ok(()) => {
-                    self.note_local_mutation();
-                    let local_path = Path::new(&entry.local_path);
-                    let remote_mtime = comparison.remote_info.as_ref().and_then(|r| r.modified);
-                    if let Some(mtime) = remote_mtime {
-                        crate::preserve_remote_mtime_dt(local_path, Some(mtime));
-                    }
-                    let local_rel = comparison
-                        .local_relative_path
-                        .as_deref()
-                        .unwrap_or(&comparison.relative_path);
-                    self.note_landed_at(config, &comparison.relative_path, local_rel);
-                    // Native bulk downloads write directly to the target path
-                    // without pre-install identity staging; never certify a
-                    // post-transfer path read as IN_SYNC.
-                    Ok(SyncAction::Download)
+            let placed = match (result, before.remove(index)) {
+                (Ok(()), Some(Ok(before))) => {
+                    self.place_download(config, comparison, staged, local_path, &before)
                 }
-                Err(message) => Err(format!("Download failed: {message}")),
+                (Ok(()), Some(Err(e))) => Err(Self::unchecked_destination(e)),
+                (Ok(()), None) => Err("Download failed: the destination was not read".into()),
+                (Err(message), _) => Err(format!("Download failed: {message}")),
             };
+            let outcome = placed.map(|placed| {
+                if !placed {
+                    return SyncAction::Skip;
+                }
+                let local_rel = comparison
+                    .local_relative_path
+                    .as_deref()
+                    .unwrap_or(&comparison.relative_path);
+                self.note_landed_at(config, &comparison.relative_path, local_rel);
+                SyncAction::Download
+            });
             ahead.settled.insert(*index, outcome);
         }
     }

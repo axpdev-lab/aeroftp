@@ -8,11 +8,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::providers::mtp::backend::{
-    MtpBackend, MtpObject, MtpObjectId, MtpStorage, NullMtpBackend,
+    MtpBackend, MtpDestination, MtpObject, MtpObjectId, MtpStorage, NullMtpBackend,
 };
 use crate::providers::mtp::path::{
     join_virtual, leaf_name, normalize_virtual_path, parent_path, sanitize_leaf_for_download,
@@ -122,6 +123,8 @@ impl MtpProvider {
             ),
             multipart_threshold: u64::MAX,
             multipart_streaming_body: false,
+            max_multipart_parts: None,
+            multipart_delta_part_max: None,
         }
     }
 
@@ -391,7 +394,21 @@ impl StorageProvider for MtpProvider {
                 std::fs::create_dir_all(parent).map_err(ProviderError::IoError)?;
             }
         }
-        self.backend.get_object(&id, dest, on_progress).await
+        if crate::providers::atomic_write::inplace_active() {
+            let dest = Arc::new(MtpDestination::in_place(dest.to_path_buf()));
+            return self.backend.get_object(&id, dest, on_progress).await;
+        }
+        // A device unplugged half way is ordinary: the backend writes beside
+        // the destination, which is replaced only by a whole file.
+        let partial = Arc::new(MtpDestination::temporary(
+            dest.with_file_name(format!(".aeroftp-mtp-{}.aerotmp", uuid::Uuid::new_v4())),
+        ));
+        self.backend
+            .get_object(&id, partial.clone(), on_progress)
+            .await?;
+        tokio::fs::rename(partial.path(), dest)
+            .await
+            .map_err(ProviderError::IoError)
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -628,6 +645,65 @@ mod tests {
             crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree(),
         ));
         assert!(!p.supports_atomic_replace().await.unwrap());
+    }
+
+    /// A device unplugged half way through a download leaves the file it was
+    /// to replace whole, and nothing beside it.
+    #[tokio::test]
+    async fn a_download_cut_half_way_keeps_the_file_there() {
+        let mut backend = crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree();
+        backend.unplugged_half_way = true;
+        let mut p = MtpProvider::new(Box::new(backend));
+        p.open_device("fake-phone").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("mine.jpg");
+        std::fs::write(&local, b"the user's file").unwrap();
+        let outcome = p
+            .download(
+                "/Internal shared storage/DCIM/IMG_001.JPG",
+                local.to_str().unwrap(),
+                None,
+            )
+            .await;
+        assert!(outcome.is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), b"the user's file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A download dropped before the worker created its file: the worker goes
+    /// on, and the file it writes goes with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_dropped_before_its_file_exists_leaves_nothing() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let mut backend = crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree();
+        backend.written_by_a_worker = Some(gate.clone());
+        let mut p = MtpProvider::new(Box::new(backend));
+        p.open_device("fake-phone").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("mine.jpg");
+        let path = local.to_str().unwrap().to_string();
+        let download = tokio::spawn(async move {
+            p.download("/Internal shared storage/DCIM/IMG_001.JPG", &path, None)
+                .await
+        });
+        let step = || {
+            let gate = gate.clone();
+            async move {
+                tokio::task::spawn_blocking(move || gate.wait())
+                    .await
+                    .unwrap()
+            }
+        };
+        step().await;
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled(), "not dropped");
+        step().await;
+        step().await;
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "the worker's file stays: {left:?}");
     }
 
     #[test]

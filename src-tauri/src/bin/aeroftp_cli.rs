@@ -11279,7 +11279,12 @@ fn dump_connection_info(cli: &Cli, config: &ProviderConfig) {
         );
         eprintln!(
             "  username: {}",
-            config.username.as_deref().unwrap_or("(none)")
+            Some(ftp_client_gui_lib::bridge_shared::shown_config_username(
+                config
+            ))
+            .filter(|name| !name.is_empty())
+            .as_deref()
+            .unwrap_or("(none)")
         );
         if has_auth {
             let pass = config.password.as_deref().unwrap_or("");
@@ -11663,8 +11668,8 @@ async fn interrupted_inplace_exit(
 }
 
 /// The close half of an interrupted exit: disconnect within
-/// [`INTERRUPTED_DISCONNECT_GRACE`], so a server that stopped answering —
-/// often the reason for the Ctrl-C — cannot hold the command open.
+/// [`INTERRUPTED_DISCONNECT_GRACE`], so a server that stopped answering,
+/// often the reason for the Ctrl-C, cannot hold the command open.
 async fn close_after_interrupt(provider: &mut dyn StorageProvider) {
     let _ = tokio::time::timeout(INTERRUPTED_DISCONNECT_GRACE, provider.disconnect()).await;
 }
@@ -14978,7 +14983,7 @@ mod vault_once_tests {
 ///    device_root_key path takes over inside user_partitions automatically.
 ///
 /// Returns the resolved user metadata (or `None` on the pre-migration edge
-/// case where no users exist at all — which should not happen after
+/// case where no users exist at all, which should not happen after
 /// `init_or_migrate_cli`).
 fn ensure_active_user_unlocked(
     cli: &Cli,
@@ -16624,7 +16629,7 @@ fn read_peer_token_arg(arg: &str) -> Result<String, String> {
 /// FRESH per-drive content key, (re-)publish the directory under it via the capability path, custody
 /// the key in the vault under `publisher`, print the ticket, and serve until cancelled. On `rekey` the
 /// `--store` reopens the SAME namespace and re-encrypts ALL files under the new key (prev=None), so old
-/// capability holders can sync but no longer decrypt new versions — re-grant to keep access.
+/// capability holders can sync but no longer decrypt new versions: re-grant to keep access.
 #[allow(clippy::too_many_arguments)]
 async fn peer_publish_flow(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
@@ -17122,7 +17127,12 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     // Delegate the connect->wrap->sync to the single shared helper
     // (cloud_service::sync_one_config). This removes the duplication with
     // perform_background_sync_inner and prepares for multi-pair.
-    let result = cloud_service::sync_one_config(config, Some(&store), None, dry_run).await;
+    //
+    // The app can pause AeroCloud, turn it off, or set it up on other folders
+    // while this runs: it then deletes nothing more, and its transfers go on to the end.
+    let stop = ftp_client_gui_lib::cloud_pairs::stop_with_main_setup(config.clone());
+    let result =
+        cloud_service::sync_one_config(config, Some(&store), None, dry_run, Some(stop)).await;
 
     match result {
         Ok(r) => {
@@ -17595,13 +17605,16 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             // The pairs file first, read as the other pair commands read it:
             // one that cannot be read is a configuration error (exit 11),
             // never an empty list, and it fails before the vault is asked for.
-            let mut pairs_cfg = match cloud_pairs::load_cloud_pairs_config_strict() {
+            let pairs_cfg = match cloud_pairs::load_cloud_pairs_config_strict() {
                 Ok(c) => c,
                 Err(e) => {
                     print_error(format, &e, 11);
                     return 11;
                 }
             };
+
+            // A pause in the app from here on stops this command.
+            let paused = cloud_pairs::is_paused();
 
             // Vault open once for all pairs in this invocation (crypt wrap).
             let store = match open_vault(cli) {
@@ -17612,22 +17625,12 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 }
             };
 
-            // Resolve protocol_type for each (same logic as single aerocloud sync).
-            for p in &mut pairs_cfg.pairs {
-                ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
-                    &store, p,
-                );
-            }
-
-            let targets: Vec<_> = if let Some(only_id) = id {
-                pairs_cfg
-                    .pairs
-                    .into_iter()
-                    .filter(|p| p.id == *only_id)
-                    .collect()
-            } else {
-                pairs_cfg.pairs.into_iter().filter(|p| p.enabled).collect()
-            };
+            let targets: Vec<String> = pairs_cfg
+                .pairs
+                .into_iter()
+                .filter(|p| id.as_ref().map_or(p.enabled, |only_id| p.id == *only_id))
+                .map(|p| p.id)
+                .collect();
 
             if targets.is_empty() {
                 print_error(format, "no matching enabled pairs to sync", 5);
@@ -17650,15 +17653,41 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 duration_secs: 0,
                 file_details: Vec::new(),
             };
-            for pair in targets {
-                // Build a CloudConfig from the (protocol-resolved) pair.
+            for target in targets {
+                // As it is on file now: the pairs before it can take hours, in
+                // which the app can turn it off or move it.
+                let mut pair = match cloud_pairs::pair_to_sync(&target, explicit_id) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        if !cli.quiet {
+                            eprintln!("pair {target}: turned off or removed meanwhile, not synced");
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        total.errors.push(format!("{target}: {e}"));
+                        continue;
+                    }
+                };
+                // Resolve protocol_type (same logic as single aerocloud sync).
+                ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
+                    &store, &mut pair,
+                );
                 let mut cfg = pair.to_cloud_config();
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                // also carry last_sync? already in to_
-                // sync
-                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run).await {
+                let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
+                if stop() {
+                    // Said in the result too: a script must not read it as synced.
+                    total.errors.push(format!(
+                        "{target}: paused, turned off or moved meanwhile, not synced"
+                    ));
+                    continue;
+                }
+                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, Some(stop))
+                    .await
+                {
                     Ok(r) => {
                         let err_count = r.errors.len();
                         // aggregate
@@ -18720,10 +18749,8 @@ fn host_subtitle(profile: &serde_json::Value) -> String {
         .unwrap_or("ftp");
     let host = profile.get("host").and_then(|v| v.as_str()).unwrap_or("");
     let port = profile.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-    let username = profile
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let username = ftp_client_gui_lib::bridge_shared::shown_profile_username(profile);
+    let username = username.as_str();
 
     let port_suffix = if !is_default_port(proto, port) {
         format!(":{}", port)
@@ -20823,7 +20850,7 @@ fn list_vault_profiles(cli: &Cli, format: OutputFormat, overrides: ProfilesViewO
                     "protocol": proto,
                     "host": p.get("host").and_then(|v| v.as_str()).unwrap_or(""),
                     "port": p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
-                    "username": p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                    "username": ftp_client_gui_lib::bridge_shared::shown_profile_username(p),
                     "initialPath": p.get("initialPath").and_then(|v| v.as_str()).unwrap_or("/"),
                     "auth_state": auth_state,
                     "providerId": p.get("providerId").and_then(|v| v.as_str()),
@@ -26305,6 +26332,13 @@ fn interactive_profiles_loop(
                         serde_json::Value::Null => String::new(),
                         v => v.to_string(),
                     };
+                    // The prompt names the label of a Telnyx key, not the key;
+                    // an empty answer still keeps the saved value.
+                    let current_str = if *key == "username" {
+                        ftp_client_gui_lib::bridge_shared::shown_profile_username(&profile)
+                    } else {
+                        current_str
+                    };
                     let suffix = if *allow_clear { " (`-` to clear)" } else { "" };
                     eprint!("{} [{}]{}: ", label, current_str, suffix);
                     let _ = io::stderr().flush();
@@ -26566,7 +26600,7 @@ enum ActionBarChoice {
 /// ends; Home/End jump to first/last) and Enter. It returns the chosen action
 /// index (or `Dismissed` on Esc); the caller then prompts for the target and
 /// builds the equivalent line-mode command so the existing, tested action
-/// handlers do the actual work — the menu never mutates the vault itself.
+/// handlers do the actual work: the menu never mutates the vault itself.
 ///
 /// `actions` is the `(hotkeys, label)` list in display order, every key in a
 /// verb's list picks it (`Help(H/?)` answers to both `h` and `?`); `initial_focus` is
@@ -28271,6 +28305,26 @@ async fn proton_sign_out(format: OutputFormat, id: &str, name: &str, user_id: Op
     0
 }
 
+/// Gives a new Telnyx profile the shape an import gives it: the API key as
+/// the secret, whichever way it was passed, and its label as the username,
+/// which the lists show.
+fn move_new_telnyx_key(
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    hosts: [Option<&str>; 2],
+    username: &mut Option<String>,
+    credential: &mut Option<String>,
+) {
+    use ftp_client_gui_lib::bridge_shared::{
+        is_telnyx_s3_profile, move_telnyx_key_into_credential,
+    };
+    if is_telnyx_s3_profile(provider_id, protocol, hosts) {
+        let mut name = username.take().unwrap_or_default();
+        move_telnyx_key_into_credential(&mut name, credential);
+        *username = Some(name).filter(|name| !name.is_empty());
+    }
+}
+
 /// Create a brand-new profile entry from a set of CLI flags. Validates
 /// the protocol against the registry the GUI uses, applies the same
 /// default port table, and writes the resulting JSON object straight
@@ -28443,7 +28497,7 @@ fn cmd_profile_add(
     // leaving an orphan profile behind. `--password-stdin` is the global flag;
     // --credential-json[-file] cover token/API-key providers whose credential is
     // a JSON blob. No source given => Ok(None) => profile stays credential-free.
-    let credential_value = match read_credential_source(
+    let mut credential_value = match read_credential_source(
         format,
         None,
         None,
@@ -28467,6 +28521,17 @@ fn cmd_profile_add(
         }
     }
     let resolved_port = resolved["port"].as_u64().unwrap_or(443) as u16;
+    let mut resolved_username = resolved["username"].as_str().map(str::to_string);
+    move_new_telnyx_key(
+        resolved["providerId"].as_str(),
+        resolved["protocol"].as_str(),
+        [
+            resolved["host"].as_str(),
+            resolved["options"]["endpoint"].as_str(),
+        ],
+        &mut resolved_username,
+        &mut credential_value,
+    );
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -28484,7 +28549,7 @@ fn cmd_profile_add(
         stored_protocol,
         resolved["host"].as_str(),
         resolved_port,
-        resolved["username"].as_str(),
+        resolved_username.as_deref(),
         resolved_initial_path,
         local_initial_path,
         color,
@@ -29192,7 +29257,15 @@ fn interactive_new_profile(
     apply_proton_creation_mode(&protocol, None, &mut profile_options)?;
     let native_proton = is_native_proton_options(Some(&profile_options));
     let profile_options = serde_json::Value::Object(profile_options);
-    let (id, name, _) = persist_new_profile_entry(
+    let mut credential = None;
+    move_new_telnyx_key(
+        provider_id.as_deref(),
+        Some(&protocol),
+        [host.as_deref(), None],
+        &mut username,
+        &mut credential,
+    );
+    let (id, name, target_uid) = persist_new_profile_entry(
         cli,
         store,
         &name,
@@ -29212,7 +29285,20 @@ fn interactive_new_profile(
         false,
         Some(&profile_options),
     )?;
-    let next_step = if native_proton {
+    if let Some(credential) = &credential {
+        store_profile_secret_for_resolved_user(
+            store,
+            Ok(target_uid),
+            &format!("server_{id}"),
+            credential,
+        )
+        .map_err(|e| {
+            format!("Profile '{name}' created (id={id}) but credential write failed: {e}")
+        })?;
+    }
+    let next_step = if credential.is_some() {
+        "Its API key is saved.".to_string()
+    } else if native_proton {
         format!("Sign in with `aeroftp-cli proton sign-in {id}`.")
     } else if protocol == "proton" {
         "Sign in with `proton-drive auth login`.".to_string()
@@ -30924,7 +31010,7 @@ fn delete_profile_in_vault(
     Ok((stored, left_behind))
 }
 
-/// `aeroftp profile-delete <SELECTOR> [--yes]` — public CLI surface for
+/// `aeroftp profile-delete <SELECTOR> [--yes]`: public CLI surface for
 /// `delete_profile_in_vault`. Resolves the selector exactly like
 /// `profile-duplicate` so name / id / 1-based index / unique substring
 /// all work. Without `--yes` and with stdin attached to a TTY, prompts
@@ -31210,7 +31296,7 @@ fn read_credential_source(
 }
 
 /// `aeroftp profile-set-password <SELECTOR> [--password... | --credential-json...]`
-/// — write the per-profile credential blob into the vault key
+/// writes the per-profile credential blob into the vault key
 /// `server_<id>`. Mirrors the GUI Edit modal save path. Mutually
 /// exclusive sources: pick exactly one of --password / --password-env /
 /// --password-stdin / --credential-json / --credential-json-file.
@@ -31782,7 +31868,7 @@ fn safe_profile_record(p: &serde_json::Value, auth_state: &str) -> serde_json::V
         "protocol": p.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
         "host": p.get("host").and_then(|v| v.as_str()).unwrap_or(""),
         "port": p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
-        "username": p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+        "username": ftp_client_gui_lib::bridge_shared::shown_profile_username(p),
         "initialPath": p.get("initialPath").and_then(|v| v.as_str()).unwrap_or("/"),
         "providerId": p.get("providerId").and_then(|v| v.as_str()).unwrap_or(""),
         "auth_state": auth_state,
@@ -32084,7 +32170,7 @@ async fn wrap_agent_overlay(
     .await
 }
 
-/// `agent-info`: the capabilities JSON an orchestrating agent reads first —
+/// `agent-info`: the capabilities JSON an orchestrating agent reads first:
 /// saved profiles, the safety model with its danger levels, supported
 /// protocols, output modes and exit codes. `--redact-identifiers` hides who
 /// each account is (host, username), not how the connection is shaped.
@@ -32105,9 +32191,9 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
                 p.get("host").and_then(|v| v.as_str()).unwrap_or("")
             };
             let username = if redact_identifiers {
-                "[redacted]"
+                "[redacted]".to_string()
             } else {
-                p.get("username").and_then(|v| v.as_str()).unwrap_or("")
+                ftp_client_gui_lib::bridge_shared::shown_profile_username(&p)
             };
             serde_json::json!({
                 "id": p.get("id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -34384,6 +34470,8 @@ fn opened_profile_destination(
 struct ConnectMetadata {
     host: String,
     port: u16,
+    /// The name `connect` reports, never the API key a Telnyx profile can
+    /// hold as its user name.
     username: String,
     /// The login a saved profile's connect resolved from the profile and its
     /// saved credential ([`profile_login_and_password`]); `None` for a URL,
@@ -34406,7 +34494,7 @@ impl ConnectMetadata {
                 config.host.clone()
             },
             port: config.effective_port(),
-            username: config.username.clone().unwrap_or_default(),
+            username: ftp_client_gui_lib::bridge_shared::shown_config_username(config),
             profile_login: None,
             destination: None,
         }
@@ -34432,11 +34520,7 @@ impl ConnectMetadata {
                 .unwrap_or_default()
                 .to_string(),
             port,
-            username: profile
-                .get("username")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            username: ftp_client_gui_lib::bridge_shared::shown_profile_username(profile),
             profile_login: None,
             destination: None,
         }
@@ -41124,7 +41208,7 @@ async fn cmd_get_recursive(
 }
 
 /// `get` of a glob pattern: download every match, with the ending of
-/// `get -r` — interrupted is 130, an --immutable skip counts toward success
+/// `get -r`: interrupted is 130, an --immutable skip counts toward success
 /// like a download, a --max-transfer stop is 8, anything else incomplete
 /// is 4.
 async fn cmd_get_glob(
@@ -45181,6 +45265,9 @@ async fn cmd_import_rclone(
 
     match rclone_import::import_rclone(&config_path) {
         Ok(mut result) => {
+            // Telnyx: the API key rclone keeps as `access_key_id` becomes the
+            // profile secret before anything is listed or stored.
+            normalize_telnyx_import_servers(&mut result.servers);
             // Issue #214: --apply mirrors the GUI `import_rclone_config` Tauri
             // command end-to-end: write the per-profile password under
             // `server_<id>`, the OAuth blob under `oauth_<slug>_<id>`, the
@@ -45351,6 +45438,17 @@ fn cli_oauth_vault_slug_for_protocol(protocol: &str) -> Option<&'static str> {
         "yandexdisk" | "yandex_disk" | "yandex" => Some("yandexdisk"),
         "fourshared" | "4shared" => Some("fourshared"),
         _ => None,
+    }
+}
+
+/// Moves the API key of every imported Telnyx profile from `username` into
+/// `credential`, with a label as `username`
+/// ([`ftp_client_gui_lib::bridge_shared::normalize_telnyx_import`]).
+fn normalize_telnyx_import_servers(
+    servers: &mut [ftp_client_gui_lib::rclone_import::ServerProfileExport],
+) {
+    for server in servers {
+        ftp_client_gui_lib::bridge_shared::normalize_telnyx_import(server);
     }
 }
 
@@ -45654,8 +45752,11 @@ fn read_template_input_from_source(
     })
 }
 
+#[derive(Default)]
 struct ExistingProfilesCheck {
     profiles: Vec<serde_json::Value>,
+    /// The open vault and the account `profiles` was read from.
+    account: Option<(ftp_client_gui_lib::credential_store::CredentialStore, i64)>,
     profiles_checked: bool,
     note: Option<String>,
 }
@@ -45666,12 +45767,11 @@ fn read_existing_profiles_for_template_preview(cli: &Cli) -> ExistingProfilesChe
             Ok(Some(target)) => {
                 if !is_active_user(&store, target.id) {
                     ExistingProfilesCheck {
-                        profiles: Vec::new(),
-                        profiles_checked: false,
                         note: Some(
                             "selected user is not the active account; collision check skipped"
                                 .to_string(),
                         ),
+                        ..Default::default()
                     }
                 } else {
                     match ftp_client_gui_lib::user_partitions::cli_read_active_profiles_at_revision(
@@ -45679,36 +45779,33 @@ fn read_existing_profiles_for_template_preview(cli: &Cli) -> ExistingProfilesChe
                     ) {
                         Ok((list, _)) => ExistingProfilesCheck {
                             profiles: list,
+                            account: Some((store, target.id)),
                             profiles_checked: true,
                             note: None,
                         },
                         Err(e) => ExistingProfilesCheck {
-                            profiles: Vec::new(),
-                            profiles_checked: false,
                             note: Some(format!(
                                 "could not read active profiles ({e}); collision check skipped"
                             )),
+                            ..Default::default()
                         },
                     }
                 }
             }
             Ok(None) => ExistingProfilesCheck {
-                profiles: Vec::new(),
-                profiles_checked: false,
                 note: Some("no active user account; collision check skipped".to_string()),
+                ..Default::default()
             },
             Err(e) => ExistingProfilesCheck {
-                profiles: Vec::new(),
-                profiles_checked: false,
                 note: Some(format!(
                     "active user is locked or unreadable ({e}); collision check skipped"
                 )),
+                ..Default::default()
             },
         },
         Err(e) => ExistingProfilesCheck {
-            profiles: Vec::new(),
-            profiles_checked: false,
             note: Some(format!("vault unavailable ({e}); collision check skipped")),
+            ..Default::default()
         },
     }
 }
@@ -45948,8 +46045,8 @@ async fn cmd_import_template(
 ) -> i32 {
     use ftp_client_gui_lib::profile_security::KeptRelaxation;
     use ftp_client_gui_lib::template_import::{
-        apply_template_for_user, preview_template_with_current, TemplateApplyOptions,
-        TemplatePreviewOptions,
+        apply_template_for_user, preview_template_for_user, preview_template_with_current,
+        TemplateApplyOptions, TemplatePreviewOptions,
     };
 
     let emit_err = |msg: &str| {
@@ -45990,8 +46087,17 @@ async fn cmd_import_template(
             default_secret_form,
             secret_forms,
         };
-        return match preview_template_with_current(&input, &preview_opts, &existing_check.profiles)
-        {
+        let previewed = match &existing_check.account {
+            Some((store, user)) => preview_template_for_user(
+                store,
+                *user,
+                &input,
+                &preview_opts,
+                &existing_check.profiles,
+            ),
+            None => preview_template_with_current(&input, &preview_opts, &existing_check.profiles),
+        };
+        return match previewed {
             Ok(report) => {
                 if json {
                     println!(
@@ -46059,13 +46165,14 @@ async fn cmd_import_template(
         default_secret_form,
         secret_forms: secret_forms.clone(),
     };
-    let preview = match preview_template_with_current(&input, &preview_opts, &current) {
-        Ok(p) => p,
-        Err(e) => {
-            emit_err(&e);
-            return 5;
-        }
-    };
+    let preview =
+        match preview_template_for_user(&store, target.id, &input, &preview_opts, &current) {
+            Ok(p) => p,
+            Err(e) => {
+                emit_err(&e);
+                return 5;
+            }
+        };
 
     let missing_form_blocks = template_missing_secret_form_blocks(&preview);
     if !missing_form_blocks.is_empty() {
@@ -46416,7 +46523,16 @@ async fn cmd_import_bridge(src: &str, path: Option<String>, json: bool) -> i32 {
     };
 
     match outcome {
-        Ok(v) => print_bridge_import(&v, json, src),
+        Ok(mut v) => {
+            // Telnyx: the listing shows the label, never the API key the
+            // source tool keeps as its access key id.
+            if let Some(servers) = v.get_mut("servers").and_then(|s| s.as_array_mut()) {
+                for server in servers {
+                    ftp_client_gui_lib::bridge_shared::normalize_telnyx_import_json(server);
+                }
+            }
+            print_bridge_import(&v, json, src)
+        }
         Err(e) => {
             if json {
                 eprintln!("{}", serde_json::json!({ "error": e }));
@@ -46529,19 +46645,17 @@ fn export_vault_secret(
             .unwrap_or_default()
     } else {
         match read_server_cred(store, uid, &format!("server_{}", id)) {
-            Some(stored) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stored) {
-                    v.get("password")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(stored.trim_matches('"'))
-                        .to_string()
-                } else {
-                    stored
-                }
-            }
+            Some(stored) => exported_secret(&stored),
             None => String::new(),
         }
     }
+}
+
+/// The secret in a stored credential, read as a connection reads it: a
+/// structured record (`{"api_key": ...}` from `--credential-json`) gives its
+/// value, never its JSON text.
+fn exported_secret(stored: &str) -> String {
+    ftp_client_gui_lib::profile_loader::parse_server_credential(stored, "").1
 }
 
 /// [`collect_export_scaffold`] with each profile's secret read by
@@ -46651,6 +46765,25 @@ fn collect_export_scaffold_with(
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        // Telnyx: the vault secret is the API key, which the target tool
+        // takes as its access key id; the secret goes out as the placeholder
+        // Telnyx ignores.
+        let (username, secret) = match ftp_client_gui_lib::bridge_shared::telnyx_export_credentials(
+            entry,
+            true,
+            Some(secret.as_str()),
+        ) {
+            Some((access_key, _)) if access_key.is_empty() => {
+                out.skipped.push((
+                    name.to_string(),
+                    ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string(),
+                ));
+                continue;
+            }
+            Some((access_key, telnyx_secret)) => (access_key, telnyx_secret.unwrap_or_default()),
+            None => (username, secret),
+        };
 
         // By id, the key the secret was read under: by name, two profiles of
         // one name both went out with the second one's secret.
@@ -48799,6 +48932,226 @@ mod export_vault_secret_tests {
 }
 
 #[cfg(test)]
+mod telnyx_bridge_cli_tests {
+    use super::{
+        collect_export_scaffold_with, normalize_telnyx_import_servers, read_filezilla_import,
+        read_winscp_import, ConnectMetadata, ProviderConfig, ProviderType,
+    };
+    use ftp_client_gui_lib::rclone_import::ServerProfileExport;
+
+    /// `import rclone` keeps the Telnyx API key as the profile secret, with
+    /// a label as `username`, before it lists or stores anything.
+    #[test]
+    fn a_cli_rclone_import_moves_the_telnyx_key_into_the_secret() {
+        let mut servers = vec![
+            ServerProfileExport {
+                id: "t".into(),
+                name: "telnyx".into(),
+                username: "KEY123".into(),
+                protocol: Some("s3".into()),
+                provider_id: Some("telnyx".into()),
+                credential: Some("telnyx".into()),
+                ..Default::default()
+            },
+            ServerProfileExport {
+                id: "w".into(),
+                name: "wasabi".into(),
+                username: "AKID".into(),
+                protocol: Some("s3".into()),
+                provider_id: Some("wasabi".into()),
+                credential: Some("secret".into()),
+                ..Default::default()
+            },
+        ];
+        normalize_telnyx_import_servers(&mut servers);
+        assert_eq!(servers[0].credential.as_deref(), Some("KEY123"));
+        assert_eq!(
+            servers[0].username,
+            ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123")
+        );
+        assert!(!servers[0].username.contains("KEY123"));
+        assert_eq!(servers[1].username, "AKID");
+        assert_eq!(servers[1].credential.as_deref(), Some("secret"));
+    }
+
+    /// `import winscp` and `import filezilla` print the user name of every
+    /// session, as text and as JSON: a Telnyx one holds the API key there.
+    #[test]
+    fn a_winscp_or_filezilla_listing_never_shows_a_telnyx_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("WinSCP.ini");
+        std::fs::write(
+            &ini,
+            "[Sessions\\Telnyx]\nHostName=us-central-1.telnyxcloudstorage.com\n\
+             UserName=KEY123\nFSProtocol=7\n",
+        )
+        .unwrap();
+        let xml = dir.path().join("sitemanager.xml");
+        std::fs::write(
+            &xml,
+            "<?xml version=\"1.0\"?><FileZilla3><Servers><Server>\
+             <Host>us-central-1.telnyxcloudstorage.com</Host><Port>443</Port>\
+             <Protocol>7</Protocol><User>KEY123</User><Name>Telnyx</Name>\
+             </Server></Servers></FileZilla3>",
+        )
+        .unwrap();
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        for (source, servers) in [
+            ("winscp", read_winscp_import(&ini).unwrap().servers),
+            ("filezilla", read_filezilla_import(&xml).unwrap().servers),
+        ] {
+            assert_eq!(servers.len(), 1, "{source}");
+            assert_eq!(servers[0].username, label, "{source}");
+            assert_eq!(servers[0].credential.as_deref(), Some("KEY123"), "{source}");
+        }
+    }
+
+    /// `connect` reports the user name it signed in with, as text and as
+    /// JSON: a profile that keeps the Telnyx key there, its address only in
+    /// the endpoint option, reports the key's label, and still signs in with
+    /// the key.
+    #[test]
+    fn connect_never_reports_a_telnyx_key() {
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        let endpoint = "https://us-central-1.telnyxcloudstorage.com";
+        let config = ProviderConfig {
+            name: "telnyx".to_string(),
+            provider_type: ProviderType::S3,
+            host: String::new(),
+            port: None,
+            username: Some("KEY123".to_string()),
+            password: None,
+            initial_path: None,
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                endpoint.to_string(),
+            )]),
+        };
+        assert_eq!(ConnectMetadata::from_config(&config).username, label);
+        assert_eq!(config.username.as_deref(), Some("KEY123"));
+        let profile = serde_json::json!({"name": "telnyx", "protocol": "s3", "host": "",
+            "providerId": "custom-s3", "username": "KEY123", "options": {"endpoint": endpoint}});
+        assert_eq!(ConnectMetadata::from_profile(&profile).username, label);
+        // Another provider's access key id is reported as before.
+        let other = ProviderConfig {
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "https://s3.example.com".to_string(),
+            )]),
+            ..config
+        };
+        assert_eq!(ConnectMetadata::from_config(&other).username, "KEY123");
+    }
+
+    /// `profile-add` with the key as `--username`, as the password, or as
+    /// both with a dummy: the saved profile holds the label and the secret.
+    #[test]
+    fn a_new_telnyx_profile_keeps_its_key_only_as_the_secret() {
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        for (username, credential) in [
+            (Some("KEY123"), None),
+            (Some("KEY123"), Some("dummy")),
+            (None, Some("KEY123")),
+        ] {
+            let mut username = username.map(str::to_string);
+            let mut credential = credential.map(str::to_string);
+            super::move_new_telnyx_key(
+                Some("telnyx"),
+                Some("s3"),
+                [None, None],
+                &mut username,
+                &mut credential,
+            );
+            assert_eq!(username.as_deref(), Some(label.as_str()));
+            assert_eq!(credential.as_deref(), Some("KEY123"));
+        }
+        let mut username = Some("AKID".to_string());
+        let mut credential = Some("secret".to_string());
+        super::move_new_telnyx_key(
+            Some("wasabi"),
+            Some("s3"),
+            [None, None],
+            &mut username,
+            &mut credential,
+        );
+        assert_eq!(username.as_deref(), Some("AKID"));
+        assert_eq!(credential.as_deref(), Some("secret"));
+    }
+
+    /// `export rclone` (and every CLI writer that reads the scaffold) writes
+    /// the vault secret as the Telnyx access key and the placeholder as the
+    /// secret, never the label.
+    #[test]
+    fn a_cli_export_writes_the_telnyx_key_as_the_access_key() {
+        let profiles = serde_json::json!([{
+            "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+            "port": 443, "username": "telnyx-0123456789ab", "providerId": "telnyx",
+            "options": { "bucket": "photos", "region": "us-central-1" }
+        }, {
+            "id": "w", "name": "wasabi", "protocol": "s3", "host": "",
+            "port": 443, "username": "AKID", "providerId": "wasabi",
+            "options": { "bucket": "photos" }
+        }]);
+        let supported = ftp_client_gui_lib::bridge_shared::bridge_supported_protocols("rclone");
+        let collected =
+            collect_export_scaffold_with(&profiles, None, "rclone", supported, &[], |id, _| {
+                if id == "t" { "KEY123" } else { "secret" }.to_string()
+            })
+            .unwrap();
+        let telnyx = collected.profiles.iter().find(|p| p.id == "t").unwrap();
+        assert_eq!(telnyx.username, "KEY123");
+        assert_eq!(telnyx.secret, "telnyx");
+        assert_eq!(
+            collected.passwords.get("t").map(String::as_str),
+            Some("telnyx")
+        );
+        let wasabi = collected.profiles.iter().find(|p| p.id == "w").unwrap();
+        assert_eq!(wasabi.username, "AKID");
+        assert_eq!(
+            collected.passwords.get("w").map(String::as_str),
+            Some("secret")
+        );
+    }
+
+    /// `profile-add --credential-json '{"api_key":"KEY..."}'` stores the
+    /// record: the export writes the key in it, not the JSON text. A profile
+    /// left with the placeholder alone is reported, not exported.
+    #[test]
+    fn a_cli_export_reads_the_key_in_a_structured_credential() {
+        let collect = |stored: &'static str| {
+            let profiles = serde_json::json!([{
+                "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+                "port": 443, "username": "telnyx-0123456789ab", "providerId": "telnyx",
+                "options": { "bucket": "photos", "region": "us-central-1" }
+            }]);
+            let supported = ftp_client_gui_lib::bridge_shared::bridge_supported_protocols("rclone");
+            collect_export_scaffold_with(&profiles, None, "rclone", supported, &[], |_, _| {
+                super::exported_secret(stored)
+            })
+            .unwrap()
+        };
+        for stored in [
+            r#"{"api_key":"KEY123"}"#,
+            r#"{"password":"KEY123"}"#,
+            r#""KEY123""#,
+            "KEY123",
+        ] {
+            let collected = collect(stored);
+            assert_eq!(collected.profiles[0].username, "KEY123", "{stored}");
+        }
+        let collected = collect("telnyx");
+        assert!(collected.profiles.is_empty());
+        assert_eq!(
+            collected.skipped,
+            vec![(
+                "telnyx".to_string(),
+                ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string()
+            )]
+        );
+    }
+}
+
+#[cfg(test)]
 mod export_start_folder_tests {
     use super::collect_export_scaffold_with;
     use ftp_client_gui_lib::lftp_import::{export_lftp, LftpExportServer};
@@ -49178,7 +49531,7 @@ async fn cmd_keystore_repair(
 // AeroRsync subcommands (Z.4.5 R1 dispatch step + CLI parity)
 // =====================================================================
 
-/// `aeroftp aerorsync mode get` — print the current AeroRsync mode
+/// `aeroftp aerorsync mode get`: print the current AeroRsync mode
 /// alongside local engine availability so the operator can see at a
 /// glance whether classic is reachable on this machine.
 ///
@@ -49274,7 +49627,7 @@ fn detect_classic_rsync() -> Option<std::path::PathBuf> {
     None
 }
 
-/// `aeroftp aerorsync mode set <mode>` — persist a new mode.
+/// `aeroftp aerorsync mode set <mode>`: persist a new mode.
 #[cfg(not(feature = "aerorsync"))]
 fn cmd_aerorsync_mode_set(_mode: &str, format: OutputFormat) -> i32 {
     print_error(
@@ -49353,7 +49706,7 @@ fn cmd_aerorsync_mode_set(mode: &str, format: OutputFormat) -> i32 {
     0
 }
 
-/// `aeroftp aerorsync probe` — open a russh password channel against an
+/// `aeroftp aerorsync probe`: open a russh password channel against an
 /// SSH endpoint, exec a remote command (default `rsync --version`),
 /// and report the banner. The password is resolved from --password-env,
 /// --password-stdin, or an interactive TTY prompt; never printed back.
@@ -49894,6 +50247,16 @@ fn _scaffold_secret_is_used(p: &ProfileExportScaffold) -> &str {
     &p.secret
 }
 
+/// The WinSCP sessions `import winscp` lists: a Telnyx session keeps the
+/// account API key as its user name, which is listed as its label.
+fn read_winscp_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::winscp_import::WinScpImportResult, String> {
+    let mut result = ftp_client_gui_lib::winscp_import::import_winscp(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::winscp_import;
 
@@ -49940,7 +50303,7 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match winscp_import::import_winscp(&config_path) {
+    match read_winscp_import(&config_path) {
         Ok(result) => {
             if json {
                 // Redact credentials: never output plaintext passwords to stdout
@@ -50032,6 +50395,15 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     }
 }
 
+/// The FileZilla sites `import filezilla` lists, as [`read_winscp_import`].
+fn read_filezilla_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::filezilla_import::FileZillaImportResult, String> {
+    let mut result = ftp_client_gui_lib::filezilla_import::import_filezilla(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::filezilla_import;
 
@@ -50068,7 +50440,7 @@ async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match filezilla_import::import_filezilla(&config_path) {
+    match read_filezilla_import(&config_path) {
         Ok(result) => {
             if json {
                 let redacted: serde_json::Value = serde_json::json!({
@@ -50445,6 +50817,21 @@ struct CliCatalogCompany {
     protocols: Vec<CliCatalogMethod>,
 }
 
+impl CliCatalogCompany {
+    /// The tier of one of its methods: `free`, `card` (a free allowance behind
+    /// a card-gated signup) or `paid`. As in the list by company, `--free`
+    /// takes the first two and `--paid` only the last.
+    fn method_tier(&self, method: &CliCatalogMethod) -> &'static str {
+        if !method.paid {
+            "free"
+        } else if self.free_requires_card {
+            "card"
+        } else {
+            "paid"
+        }
+    }
+}
+
 fn load_cli_catalog() -> Result<Vec<CliCatalogCompany>, serde_json::Error> {
     serde_json::from_str(CLI_CATALOG_JSON)
 }
@@ -50566,10 +50953,8 @@ fn cmd_catalog(
                         continue;
                     }
                 }
-                if free_only && m.paid {
-                    continue;
-                }
-                if paid_only && !m.paid {
+                let is_paid = c.method_tier(m) == "paid";
+                if (free_only && is_paid) || (paid_only && !is_paid) {
                     continue;
                 }
                 if !method_matches(c, m) {
@@ -50600,6 +50985,7 @@ fn cmd_catalog(
                             "category": m.category,
                             "note": m.note,
                             "freeGb": c.free_gb,
+                            "freeRequiresCard": c.free_requires_card,
                             "regions": c.regions,
                         })
                     })
@@ -50625,7 +51011,7 @@ fn cmd_catalog(
                         truncate_display(&c.company, 24),
                         truncate_display(&m.label, 8),
                         truncate_display(m.provider_id.as_deref().unwrap_or("-"), 24),
-                        if m.paid { "paid" } else { "free" },
+                        c.method_tier(m),
                         m.category,
                     );
                 }
@@ -50638,7 +51024,7 @@ fn cmd_catalog(
     // One row per company (default). A free allowance via a card-gated signup
     // (free_requires_card) still counts as "has free", so it stays out of --paid.
     let company_has_free =
-        |c: &CliCatalogCompany| c.free_requires_card || c.protocols.iter().any(|m| !m.paid);
+        |c: &CliCatalogCompany| c.protocols.iter().any(|m| c.method_tier(m) != "paid");
     let mut companies: Vec<&CliCatalogCompany> = catalog
         .iter()
         .filter(|c| {
@@ -51732,11 +52118,14 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
             0
         }
         Err(e) => {
-            print_error(
-                format,
-                &format!("df failed: {}", e),
-                provider_error_to_exit_code(&e),
-            );
+            let message = match &e {
+                ProviderError::NotSupported(_) => format!(
+                    "df failed: {}. `df --scan` adds up the files instead",
+                    e.to_string().trim_end_matches('.')
+                ),
+                _ => format!("df failed: {}", e),
+            };
+            print_error(format, &message, provider_error_to_exit_code(&e));
             let _ = provider.disconnect().await;
             provider_error_to_exit_code(&e)
         }
@@ -64702,8 +65091,8 @@ async fn cmd_sync(
     // did not move, the renames, deletes and directory removals stop where
     // they are. Whichever phase it stopped, the run ends as interrupted
     // (exit 130), not as a success or a failure to retry. A flag that
-    // flipped after the last planned action — the signal can land between
-    // the final phase and this check — stopped nothing, and the run keeps
+    // flipped after the last planned action (the signal can land between
+    // the final phase and this check) stopped nothing, and the run keeps
     // its normal outcome: 130 tells an agent not to retry, and a completed
     // plan has nothing to retry. The batch commands gate the same way on
     // their completed counts.
@@ -73496,7 +73885,7 @@ async fn cmd_rclone_crypt_put(
 }
 
 /// `put` of a glob pattern: upload every match, with the ending of
-/// `put -r` — an --immutable/--no-clobber skip counts toward success (9
+/// `put -r`: an --immutable/--no-clobber skip counts toward success (9
 /// when nothing was left to upload), an --immutable refusal is counted in
 /// the errors, interrupted is 130, a --max-transfer stop is 8.
 async fn cmd_put_glob(
@@ -90903,6 +91292,25 @@ mod tests {
         assert!(
             render_section_actions(&profiles_section_verbs("\u{2665}")).contains("Fav\u{2665}(F)")
         );
+    }
+
+    /// A free allowance behind a card is neither hidden from `--free` nor
+    /// listed by `--paid`, by method as by company.
+    #[test]
+    fn a_card_gated_allowance_has_its_own_method_tier() {
+        let catalog = load_cli_catalog().expect("embedded catalog parses");
+        for (company, tier) in [
+            ("STRG", "card"),
+            ("Edge Storage", "card"),
+            ("Telnyx", "free"),
+            ("Scaleway", "paid"),
+        ] {
+            let found = catalog.iter().find(|c| c.company == company).unwrap();
+            assert!(!found.protocols.is_empty(), "{company}");
+            for method in &found.protocols {
+                assert_eq!(found.method_tier(method), tier, "{company}");
+            }
+        }
     }
 
     #[test]
@@ -108618,8 +109026,11 @@ mod tests {
                                 }
                                 std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
                                     .unwrap();
-                                let record =
-                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                let record = std::fs::read_dir(&store)
+                                    .unwrap()
+                                    .map(|entry| entry.unwrap())
+                                    .find(|entry| entry.file_name() != "guard")
+                                    .expect("the record of the upload");
                                 ticket.completed();
                                 if other == "store lost" {
                                     // A folder in the record's place: it can

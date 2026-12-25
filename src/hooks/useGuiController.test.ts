@@ -73,6 +73,19 @@ it('claims backend requests before executing and replies only with the structure
     expect(host.querySelector('[data-gui-controller-badge]')).not.toBeNull();
 });
 
+it('carries the connection of the turn from the backend request to the handler', async () => {
+    await mount();
+    source.connected = true;
+    await act(async () => root.render(h(StrictMode, {}, h(Harness))));
+    await act(async () => bridge.callbacks.get('gui-intent')!({ payload: {
+        id: 'turn-id', expires_at: Date.now() + 2000, request: { name: 'disconnect' }, gui_target: 7,
+    } }));
+    await until(() => vi.mocked(handlers.disconnect).mock.calls.length > 0);
+    expect(handlers.disconnect).toHaveBeenCalledExactlyOnceWith(7);
+    // The answer goes out after the dwell: it must not reach the next test.
+    await until(() => bridge.invoke.mock.calls.some(([command]) => command === 'gui_intent_result'));
+});
+
 it('never acts when a request expired, its claim was refused, or a modal is open', async () => {
     await mount();
     const event = (id: string, expires_at: number) => ({ payload: { id, expires_at, request: { name: 'disconnect' } } });

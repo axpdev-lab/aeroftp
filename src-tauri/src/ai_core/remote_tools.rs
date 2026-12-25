@@ -6436,6 +6436,26 @@ mod tests {
         assert_eq!(plain["protocolClass"], json!("SFTP"));
     }
 
+    /// The list a model or an MCP client reads never carries a Telnyx API
+    /// key: a profile saved with the key as its user name, its address only
+    /// in the endpoint option, is listed with the key's label.
+    #[tokio::test]
+    async fn list_servers_never_shows_a_telnyx_key() {
+        let profile = ServerProfile::from_profile_json(&json!({
+            "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+            "providerId": "custom-s3", "username": "KEY123",
+            "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}
+        }))
+        .expect("profile");
+        let ctx = test_ctx_with_profiles(Arc::new(FakeBackend::sample()), vec![profile]);
+        let out = list_servers(&ctx, &json!({})).await.expect("list_servers");
+        assert_eq!(
+            out["servers"][0]["username"],
+            json!(crate::bridge_shared::telnyx_profile_label("KEY123"))
+        );
+        assert!(!out.to_string().contains("KEY123"), "{out}");
+    }
+
     /// A transient lookup failure must not let a later successful write
     /// bypass destination-name validation.
     #[tokio::test]

@@ -253,8 +253,8 @@
             "profileConverted": "Profil konverteret",
             "convertUndone": "Profil gendannet",
             "undo": "Fortryd",
-            "unstableTitle": "Eksperimentel udbyder",
-            "unstableBody": "{provider} er endnu ikke stabil, og tjenesten er muligvis utilgængelig. Forbindelsen kan mislykkes, uden at det er din skyld.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Understøttelsen af {provider} er ny og er endnu ikke fuldt testet i AeroFTP. Hvis noget ikke fungerer som forventet, så giv os endelig besked.",
             "persistModeCredentials": "Husk legitimationsoplysninger for hver protokol på denne konto",
             "persistModeCredentialsHint": "Én profil pr. konto: gemmer hver protokols legitimationsoplysninger (API, WebDAV, S3, ...), så skift af tilstand ikke spørger igen, selv efter en genstart. Gemmes krypteret i vaulten. Slået fra som standard.",
             "opendriveDefaultPrivacy": "Standardprivatliv for nye elementer",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Konfigurer MEGAcmd først",
                 "megacmdFetchUrlTitle": "Kør {cmd} og udfyld URL'en automatisk",
                 "fetchUrl": "Hent URL",
-                "megacmdWebdavHint": "Brugernavn og adgangskode er udeladt med vilje. AeroFTP kører selv \"{cmd}\" ved tilslutning for at starte broen og læse denne adresse: feltet må gerne være tomt. Hent URL er en valgfri manuel opdatering; skift porten her, hvis MEGAcmd bruger en brugerdefineret port."
+                "megacmdWebdavHint": "Brugernavn og adgangskode er udeladt med vilje. AeroFTP kører selv \"{cmd}\" ved tilslutning for at starte broen og læse denne adresse: feltet må gerne være tomt. Hent URL er en valgfri manuel opdatering; skift porten her, hvis MEGAcmd bruger en brugerdefineret port.",
+                "dosyaApiKey": "API-nøgle",
+                "dosyaApiKeyHint": "Profil > API-nøgler på dosya.dev. En nøgle forankret til en mappe virker kun via WebDAV eller S3.",
+                "dosyaWorkspace": "Arbejdsområde-ID (valgfrit)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Kun nødvendigt, når nøglen giver adgang til mere end ét arbejdsområde. Lad feltet stå tomt for at bruge det eneste."
             },
             "manualStorageUnitLabel": "{label}-enhed",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gør alle private",
             "dropboxRestoreLimit": "AeroFTP kan gendanne filversioner, der kan gendannes. Gendan mapper fra Slettede filer på dropbox.com. Et spørgsmålstegn betyder, at Dropbox ikke har identificeret elementtypen.",
             "openWithDefaultApp": "Åbn med standardapp",
-            "extractHereUncheckedConfirm": "Navnene i {name} kan ikke læses før udpakning, så AeroFTP kan ikke kontrollere, hvad „Udpak her“ ville overskrive i denne mappe. „Udpak til mappe“ overskriver aldrig noget."
+            "extractHereUncheckedConfirm": "Navnene i {name} kan ikke læses før udpakning, så AeroFTP kan ikke kontrollere, hvad „Udpak her“ ville overskrive i denne mappe. „Udpak til mappe“ overskriver aldrig noget.",
+            "dosyaTrashTitle": "Dosya papirkurv"
         },
         "transfer": {
             "transferring": "Overfører...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive cloudlager via WebDAV",
             "discoverS3Drive": "S3-kompatibel cloud bygget på Storj (12 GB gratis). Lagerkvoten eksponeres ikke af standard-S3 API'et.",
             "discoverYandexDiskWebdav": "Yandex Disk cloudlager via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-kompatibel lagring på ét globalt endpoint, arbejdsområdet er bucket'en (5 GB gratis, uden kort)",
+            "discoverStrg": "STRG: S3-kompatibel lagring i Amsterdam og Virginia (10 GB gratis, kort påkrævet)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis i US-regionerne)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibel lagring på ét endpoint (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-kompatibel lagring i US, EU og Asien, gratis udgående data (10 GB gratis, uden kort)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa og Milano (90 dages prøveperiode)",
+            "discoverDosyaWebdav": "Dosya via WebDAV med en API-nøgle (5 GB gratis, uden kort)",
+            "discoverGmxWebdav": "GMX-cloudlager via WebDAV med en app-adgangskode (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-cloudlager via WebDAV med en app-adgangskode (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP med en API-nøgle (5 GB gratis, uden kort)",
+            "dosyaDesc": "Cloudlagring med papirkurv, versioner og delingslinks (5 GB gratis, uden kort)",
+            "dosyaTooltip": "Dosya native API: forbind med en dos_ API-nøgle fra Profil > API-nøgler",
+            "discoverDosyaApi": "Dosya via dets native API med en API-nøgle: papirkurv, versioner og delingslinks (5 GB gratis, uden kort)",
             "sponsorProgram": "{provider} støtter AeroFTP gennem {program}."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Stemmeinput klar ({language}).",
             "voiceTranscriptionFailed": "Lokal transskription mislykkedes.",
             "voiceListeningLocally": "Lytter lokalt...",
-            "voiceMicrophoneFailed": "Kan ikke få adgang til mikrofonen."
+            "voiceMicrophoneFailed": "Kan ikke få adgang til mikrofonen.",
+            "turnStoppedByConnection": "Stoppet: appen blev låst, eller forbindelsen blev ændret. Send en ny besked for at fortsætte. Hvis du har skiftet konto, skal du først oprette forbindelse til serveren igen."
         },
         "archive": {
             "passwordRequired": "Dette arkiv er adgangskodebeskyttet",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Slet mappen \"{name}\"?",
             "deleteFiles": "Slet {count} filer?",
             "deleteFolders": "Slet {count} mapper?",
-            "deleteFilesAndFolders": "Slet {files} filer og {folders} mapper?"
+            "deleteFilesAndFolders": "Slet {files} filer og {folders} mapper?",
+            "deletePermanentNoVersioning": "Sletningen er permanent: versionering er ikke slået til for denne bucket, så der er ingen papirkurv at gendanne fra.",
+            "deletePermanentNoVersions": "Sletningen er permanent: denne tjeneste gemmer ikke tidligere versioner, så der er ingen papirkurv at gendanne fra.",
+            "deletePermanentNoTrash": "Sletningen er permanent: {protocol} har ingen papirkurv at gendanne fra.",
+            "deleteToDosyaTrash": "Slettede elementer flyttes til papirkurven i Dosya. Åbn den papirkurv fra en Dosya API-profil for at gendanne dem."
         },
         "toolbar": {
             "localOnly": "Kun lokalt",
@@ -4990,7 +5014,8 @@
                 "sharedAlbum": "Link til delt album",
                 "megaPresignedS4": "Delingslink / forhåndssigneret URL (maks. 7 dage for S4)",
                 "autoPasswordExpiry": "Adgangskode (autogenereret) + udløb",
-                "presigned": "Forhåndssigneret URL (maks. 7 dage)"
+                "presigned": "Forhåndssigneret URL (maks. 7 dage)",
+                "passwordExpiry": "Adgangskode + udløb"
             }
         },
         "healthCheck": {
@@ -6620,6 +6645,12 @@
                     "apiDescription": "Native MEGA-API med e-mail + adgangskode (+ valgfri TOTP). Alle funktioner: kryptering på klientsiden, lagerkvote, delingslinks, miniaturer.",
                     "webdavDescription": "Lokal WebDAV-bro leveret af den officielle MEGAcmd-CLI, anonym på 127.0.0.1. AeroFTP kører \"mega-webdav /\" for dig ved tilslutning, så der er intet manuelt trin.",
                     "s4Description": "MEGA S4-objektlagring, S3-kompatibel (regionerne EU/CA). Adgangsnøgle + hemmelig nøgle + bucket. Kræver et Pro-abonnement."
+                },
+                "dosya": {
+                    "apiDescription": "Native API med din dos_ API-nøgle: papirkurv, versioner, delingslinks og kopiering på serversiden",
+                    "s3Description": "S3-gateway med et adgangsnøglepar, til S3-værktøjer og buckets",
+                    "webdavDescription": "WebDAV med din kontos e-mail og en API-nøgle som adgangskode",
+                    "sftpDescription": "SFTP med din kontos e-mail og en API-nøgle som adgangskode"
                 }
             }
         },

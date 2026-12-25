@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::providers::mtp::backend::{
-    MtpBackend, MtpDeviceInfo, MtpObject, MtpObjectId, MtpProgress, MtpStorage,
+    MtpBackend, MtpDestination, MtpDeviceInfo, MtpObject, MtpObjectId, MtpProgress, MtpStorage,
 };
 use crate::providers::types::ProviderError;
 
@@ -1016,11 +1016,10 @@ impl MtpBackend for WindowsWpdBackend {
     async fn get_object(
         &mut self,
         id: &MtpObjectId,
-        dest: &Path,
+        dest: Arc<MtpDestination>,
         on_progress: Option<MtpProgress>,
     ) -> Result<(), ProviderError> {
         let id = id.clone();
-        let dest = dest.to_path_buf();
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let _com = ensure_com_thread()?;
@@ -1028,7 +1027,7 @@ impl MtpBackend for WindowsWpdBackend {
                 .lock()
                 .map_err(|_| ProviderError::TransferFailed("MTP session lock poisoned".into()))?;
             let device = guard.device.as_ref().ok_or(ProviderError::NotConnected)?;
-            get_object_on(device, &id, &dest, on_progress)
+            get_object_on(device, &id, dest.path(), on_progress)
         })
         .await
         .map_err(|e| ProviderError::TransferFailed(format!("WPD get_object join: {e}")))?

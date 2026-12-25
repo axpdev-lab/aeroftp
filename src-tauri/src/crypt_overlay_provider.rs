@@ -4434,6 +4434,9 @@ pub struct ApplyOverlayResult {
     pub has_legacy_marker: bool,
     /// True when the current `.aerocrypt.tsv` marker is present.
     pub has_current_marker: bool,
+    /// The GUI target this overlay is, for a page that goes on with it: one
+    /// read later could be another overlay's. `None` outside the GUI.
+    pub gui_target: Option<u64>,
 }
 
 /// A binding scope under the login folder (`~`, `~/docs`), as the rclone
@@ -4717,6 +4720,7 @@ pub async fn apply_overlay_in_place(
         undecrypted,
         has_legacy_marker: outcome.has_legacy_marker,
         has_current_marker: outcome.has_current_marker,
+        gui_target: None,
     })
 }
 

@@ -1295,6 +1295,13 @@ pub(crate) fn finish_bridge_import_with_policy_and_cap(
         }
     }
 
+    // Telnyx: the source tool keeps the account API key as its access key id.
+    // The saved profile keeps it as its secret, stored below as `server_<id>`,
+    // and a label as `username`, which the preview and the lists show.
+    for (_, server) in &mut indexed_servers {
+        crate::bridge_shared::normalize_telnyx_import_json(server);
+    }
+
     // Upgrade recovered secrets (server_<id> passwords and AWS-11 STS
     // aws_session_token_<id> tokens) into the vault under ONE shared write
     // budget. Every `options.sessionToken` is stripped unconditionally before
@@ -1501,6 +1508,28 @@ pub(crate) fn finish_bridge_import_with_policy_and_cap(
             !partial_pairs.contains(s.get("id").and_then(|v| v.as_str()).unwrap_or(""))
         });
     }
+
+    // A Telnyx profile signs in with one value, the API key, and the import
+    // moved it out of `username`: with the key not stored, what is left holds
+    // no credential at all, so it is not offered either.
+    let keyless = |server: &Value| {
+        let id = server.get("id").and_then(Value::as_str).unwrap_or("");
+        unsaved_credentials.contains(id) && crate::bridge_shared::is_telnyx_s3_record(server)
+    };
+    for (_, server) in indexed_servers.iter().filter(|(_, s)| keyless(s)) {
+        let text = |key: &str| {
+            server
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        skipped_crypt.push(json!({
+            "name": text("name").or_else(|| text("id")).unwrap_or("profile"),
+            "kind": "partial-credentials",
+            "reason": "its Telnyx API key was not stored, so the profile was not offered (unlock the vault and import again)",
+        }));
+    }
+    indexed_servers.retain(|(_, s)| !keyless(s));
 
     // A third-party config is untrusted input: any option that turns a
     // security check off (`webdavScheme=http`, `verifyCert=false`,
@@ -2778,21 +2807,48 @@ async fn export_bridge_profiles_for_owner(
                     injected_entry = e;
                     &injected_entry
                 };
-                let one: $ty = serde_json::from_value(entry.clone())
-                    .map_err(|e| format!("Invalid server data: {e}"))?;
                 // By id, the key the secret is read under: by name, two
                 // profiles of one name both went out with the second one's.
+                let secret = if include_credentials && !id.is_empty() {
+                    secret_for(read_user, &id)
+                } else {
+                    None
+                };
+                // Telnyx: the vault secret is the API key, which the target
+                // tool takes as its access key id. Without credentials the
+                // access key goes out empty, never the label nor the key.
+                let mut entry = entry.clone();
+                let secret = match crate::bridge_shared::telnyx_export_credentials(
+                    &entry,
+                    include_credentials,
+                    secret.as_deref(),
+                ) {
+                    Some((access_key, _)) if include_credentials && access_key.is_empty() => {
+                        skipped.push(json!({
+                            "name": name,
+                            "reason": crate::bridge_shared::TELNYX_KEY_MISSING,
+                        }));
+                        continue;
+                    }
+                    Some((access_key, telnyx_secret)) => {
+                        entry["username"] = Value::String(access_key);
+                        telnyx_secret
+                    }
+                    None => secret,
+                };
+                let one: $ty = serde_json::from_value(entry)
+                    .map_err(|e| format!("Invalid server data: {e}"))?;
                 if include_credentials && matches!(source, "aws" | "kopia") {
                     // The AWS and Kopia formats reject a section without its
                     // secret (the AWS importer skips key-only sections), so a
                     // credential-enabled row is accepted only with a nonempty
                     // profile id AND a resolved password; anything else is
                     // skipped, never written and counted as exported.
-                    match secret_for(read_user, &id) {
-                        Some(pw) if !id.is_empty() => {
+                    match secret {
+                        Some(pw) => {
                             passwords.insert(id, pw);
                         }
-                        _ => {
+                        None => {
                             skipped.push(json!({
                                 "name": name,
                                 "reason": "no secret in the vault for this profile; the target format cannot carry a section without one"
@@ -2800,10 +2856,8 @@ async fn export_bridge_profiles_for_owner(
                             continue;
                         }
                     }
-                } else if include_credentials && !id.is_empty() {
-                    if let Some(pw) = secret_for(read_user, &id) {
-                        passwords.insert(id, pw);
-                    }
+                } else if let Some(pw) = secret {
+                    passwords.insert(id, pw);
                 }
                 typed.push(one);
             }
@@ -7344,5 +7398,242 @@ mod tests {
                     .contains("vault is locked")),
             "STS profile without readable vault token must be skipped: {skipped:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod telnyx_bridge_tests {
+    use super::*;
+
+    fn telnyx_import_value() -> Value {
+        json!({ "servers": [{
+            "id": "t1", "name": "telnyx", "host": "", "port": 443,
+            "username": "KEY123", "credential": "telnyx",
+            "protocol": "s3", "providerId": "telnyx",
+            "options": { "bucket": "photos", "region": "us-central-1" }
+        }, {
+            "id": "w1", "name": "wasabi", "host": "", "port": 443,
+            "username": "AKID", "credential": "secret",
+            "protocol": "s3", "providerId": "wasabi",
+            "options": { "bucket": "photos" }
+        }]})
+    }
+
+    /// The GUI import stores the Telnyx API key as the profile secret and
+    /// hands the window (preview and saved list) the label, never the key.
+    #[test]
+    fn a_bridge_import_stores_the_telnyx_key_as_the_secret() {
+        let mut vault = HashMap::new();
+        let mut write = |k: &str, v: &str| -> Result<(), String> {
+            vault.insert(k.to_string(), v.to_string());
+            Ok(())
+        };
+        let response = finish_bridge_import(
+            "s3cmd",
+            &telnyx_import_value(),
+            Vec::new(),
+            Some(&mut write),
+        )
+        .unwrap();
+        assert_eq!(vault["server_t1"], "KEY123");
+        assert_eq!(vault["server_w1"], "secret");
+        let telnyx = &response["servers"][0];
+        assert_eq!(
+            telnyx["username"],
+            crate::bridge_shared::telnyx_profile_label("KEY123")
+        );
+        assert_eq!(telnyx["hasStoredCredential"], true);
+        assert!(!response.to_string().contains("KEY123"), "{response}");
+        assert_eq!(response["servers"][1]["username"], "AKID");
+    }
+
+    /// Without its key a Telnyx profile holds nothing to sign in with: with the
+    /// vault locked, full or failing it is reported and not offered, and the
+    /// other profiles still are.
+    #[test]
+    fn a_telnyx_profile_whose_key_was_not_stored_is_not_offered() {
+        let policy = crate::profile_security::RelaxationPolicy::ResetAll;
+        let mut failing = |_: &str, _: &str| -> Result<(), String> { Err("disk full".into()) };
+        let mut storing = |_: &str, _: &str| -> Result<(), String> { Ok(()) };
+        for (state, vault, cap) in [
+            ("locked", None, MAX_IMPORTED_CREDENTIALS),
+            (
+                "failing",
+                Some(&mut failing as &mut dyn FnMut(&str, &str) -> Result<(), String>),
+                MAX_IMPORTED_CREDENTIALS,
+            ),
+            (
+                "full",
+                Some(&mut storing as &mut dyn FnMut(&str, &str) -> Result<(), String>),
+                0,
+            ),
+        ] {
+            let out = finish_bridge_import_with_policy_and_cap(
+                "s3cmd",
+                &telnyx_import_value(),
+                Vec::new(),
+                vault,
+                None,
+                &policy,
+                cap,
+            )
+            .unwrap();
+            let offered: Vec<&str> = out["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(offered, ["wasabi"], "{state}: {out}");
+            let skipped = out["skipped"].as_array().unwrap();
+            assert!(
+                skipped.iter().any(|s| s["name"] == "telnyx"
+                    && s["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("API key was not stored")),
+                "{state}: {out}"
+            );
+            assert!(!out.to_string().contains("KEY123"), "{state}: {out}");
+        }
+    }
+
+    /// An rclone `telnyx` remote keeps the key as `access_key_id`; through
+    /// the sink the saved profile has it as its secret only.
+    #[test]
+    fn an_rclone_telnyx_remote_reaches_the_vault_as_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rclone.conf");
+        std::fs::write(
+            &conf,
+            "[telnyx]\ntype = s3\nprovider = Other\naccess_key_id = KEY123\nsecret_access_key = telnyx\nendpoint = https://us-central-1.telnyxcloudstorage.com\n",
+        )
+        .unwrap();
+        let result = crate::rclone_import::import_rclone(&conf).unwrap();
+        assert_eq!(result.servers[0].provider_id.as_deref(), Some("telnyx"));
+        let value = serde_json::to_value(&result).unwrap();
+        let mut vault = HashMap::new();
+        let mut write = |k: &str, v: &str| -> Result<(), String> {
+            vault.insert(k.to_string(), v.to_string());
+            Ok(())
+        };
+        let response =
+            finish_bridge_import("rclone", &value, Vec::new(), Some(&mut write)).unwrap();
+        let id = result.servers[0].id.clone();
+        assert_eq!(vault[&format!("server_{id}")], "KEY123");
+        assert!(!response.to_string().contains("KEY123"), "{response}");
+    }
+
+    fn telnyx_saved_profiles() -> String {
+        json!([{
+            "id": "t1", "name": "telnyx", "host": "", "port": 443,
+            "username": crate::bridge_shared::telnyx_profile_label("KEY123"),
+            "protocol": "s3", "providerId": "telnyx",
+            "options": { "bucket": "photos", "region": "us-central-1" }
+        }])
+        .to_string()
+    }
+
+    /// With credentials, the rclone export writes the vault secret as the
+    /// access key id and the placeholder as the secret; without them the
+    /// access key is empty, never the label nor the key.
+    #[tokio::test]
+    async fn a_bridge_export_writes_the_telnyx_key_only_as_the_access_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+
+        let with = dir.path().join("with.conf");
+        let out = export_bridge_profiles(
+            "rclone",
+            &telnyx_saved_profiles(),
+            true,
+            &with.to_string_lossy(),
+            None,
+            |_, id| (id == "t1").then(|| "KEY123".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exported"], 1, "{out}");
+        let conf = std::fs::read_to_string(&with).unwrap();
+        assert!(conf.contains("access_key_id = KEY123\n"), "{conf}");
+        assert!(conf.contains("secret_access_key = telnyx\n"), "{conf}");
+        assert!(!conf.contains(&label), "{conf}");
+
+        let without = dir.path().join("without.conf");
+        export_bridge_profiles(
+            "rclone",
+            &telnyx_saved_profiles(),
+            false,
+            &without.to_string_lossy(),
+            None,
+            |_, _| Some("KEY123".to_string()),
+        )
+        .await
+        .unwrap();
+        let conf = std::fs::read_to_string(&without).unwrap();
+        assert!(conf.contains("access_key_id = \n"), "{conf}");
+        assert!(!conf.contains("KEY123"), "{conf}");
+        assert!(!conf.contains(&label), "{conf}");
+        assert!(!conf.contains("secret_access_key"), "{conf}");
+    }
+
+    /// The preset's address is built from the stored region: one that moves the
+    /// host out of Telnyx gets no key, and the profile is reported.
+    #[tokio::test]
+    async fn a_region_that_moves_the_host_never_gets_the_telnyx_key() {
+        for region in [
+            "evil.example/",
+            "evil.example#",
+            "evil.example?",
+            "x@evil.example/",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rclone.conf");
+            let mut saved: Value = serde_json::from_str(&telnyx_saved_profiles()).unwrap();
+            saved[0]["options"]["region"] = json!(region);
+            let out = export_bridge_profiles(
+                "rclone",
+                &saved.to_string(),
+                true,
+                &path.to_string_lossy(),
+                None,
+                |_, _| Some("KEY123".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["exported"], 0, "{region}: {out}");
+            assert_eq!(
+                out["skipped"],
+                json!([{ "name": "telnyx", "reason": crate::bridge_shared::TELNYX_KEY_MISSING }]),
+                "{region}: {out}"
+            );
+            let conf = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(!conf.contains("KEY123"), "{region}: {conf}");
+        }
+    }
+
+    /// With credentials asked for and no key to write, the profile is reported
+    /// and not counted: its remote could never sign in.
+    #[tokio::test]
+    async fn a_telnyx_profile_without_its_key_is_not_counted_as_exported() {
+        for secret in [None, Some(crate::providers::TELNYX_PLACEHOLDER_SECRET)] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = export_bridge_profiles(
+                "rclone",
+                &telnyx_saved_profiles(),
+                true,
+                &dir.path().join("rclone.conf").to_string_lossy(),
+                None,
+                |_, _| secret.map(str::to_string),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["exported"], 0, "{out}");
+            assert_eq!(
+                out["skipped"],
+                json!([{ "name": "telnyx", "reason": crate::bridge_shared::TELNYX_KEY_MISSING }]),
+                "{out}"
+            );
+        }
     }
 }

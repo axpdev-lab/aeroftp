@@ -12,6 +12,7 @@ import appSource from '../App.tsx?raw';
 import liveConnectionSource from '../utils/liveConnection.ts?raw';
 import settingsTabSource from './settings/SettingsAeroCloudTab.tsx?raw';
 import { useCloudSync } from '../hooks/useCloudSync';
+import { StatusBar } from './StatusBar';
 import { SettingsAeroCloudTab } from './settings/SettingsAeroCloudTab';
 
 const mocks = vi.hoisted(() => ({
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
     listeners: new Map<string, (event: { payload: unknown }) => void>(),
     setupResult: null as unknown,
     startBackgroundSync: async () => {},
+    isStopping: false,
     closePairsEditor: null as null | (() => void),
     profiles: async () => [] as unknown[],
 }));
@@ -28,9 +30,9 @@ vi.mock('../hooks/useTauriListener', () => ({
     useTauriListener: (name: string, callback: (event: { payload: unknown }) => void) => { mocks.listeners.set(name, callback); },
     createTauriListener: (name: string, callback: (event: { payload: unknown }) => void) => { mocks.listeners.set(name, callback); return () => {}; },
 }));
-vi.mock('../hooks/useTraySync', () => ({ useTraySync: () => ({ isRunning: false, startBackgroundSync: () => mocks.startBackgroundSync() }) }));
+vi.mock('../hooks/useTraySync', () => ({ useTraySync: () => ({ isRunning: false, isStopping: mocks.isStopping, startBackgroundSync: () => mocks.startBackgroundSync() }) }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: () => mocks.profiles() }));
-vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
+vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key, useI18n: () => ({ t: (key: string) => key, language: 'en' }) }));
 vi.mock('./AeroCloudProtocols', () => ({ AeroCloudMaturityBadge: () => null, useAeroCloudCaveat: () => () => null }));
 vi.mock('./SyncScheduler', () => ({ SyncScheduler: () => null }));
 vi.mock('./WatcherStatus', () => ({ WatcherStatus: () => null }));
@@ -47,7 +49,7 @@ let host: HTMLDivElement;
 afterEach(async () => {
     if (root) await React.act(async () => root!.unmount());
     host?.remove(); root = undefined; mocks.listeners.clear(); mocks.invoke.mockReset();
-    mocks.startBackgroundSync = async () => {}; mocks.closePairsEditor = null; mocks.profiles = async () => [];
+    mocks.startBackgroundSync = async () => {}; mocks.isStopping = false; mocks.closePairsEditor = null; mocks.profiles = async () => [];
 });
 
 async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), configReadable: () => boolean = () => true) {
@@ -1252,6 +1254,21 @@ describe('the AeroCloud identity is set by one function per source', () => {
         expect(cloudSyncSource).not.toMatch(/^\s*set(IsCloud|Cloud)\w+,$/mu);
     });
 
+    it('says a pause is still stopping until the running transfers end', async () => {
+        await mountProbe();
+        await answer(0, at('/r'));
+        const event = (payload: Record<string, unknown>) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { message: '', ...payload } }));
+        await event({ status: 'paused', finishing: true });
+        expect([seen!.isCloudPaused, seen!.cloudStopping]).toEqual([true, true]);
+        // The end repeats the status, also right after it.
+        await event({ status: 'paused' });
+        expect([seen!.isCloudPaused, seen!.cloudStopping]).toEqual([true, false]);
+        await event({ status: 'disabled', finishing: true });
+        expect([seen!.isCloudActive, seen!.cloudStopping]).toEqual([false, true]);
+        await event({ status: 'active' });
+        expect(seen!.cloudStopping).toBe(false);
+    });
+
     it('drops a read that started before a pause', async () => {
         await mountProbe();
         await answer(0, at('/r'));
@@ -1515,14 +1532,16 @@ describe('every reply applied belongs to the operation that asked', () => {
         // openAeroCloudFolder checks its owner, phase included, after the
         // listing and throws (the folder open above).
         ['const listedFolder = await openCloudRemoteFolder(', null, 'openAeroCloudFolder checks the owner before it returns'],
-        ["const localFilesData: LocalFile[] = await invoke('get_local_files'", 'if (!owner.owns()) return;'],
+        ["const localFilesData: LocalFile[] = await invoke('get_local_files'", null, 'the read of the account follows, and the check right after it'],
+        ['const openedBy = await liveConnectionOwner();', 'if (!owner.owns()) return;'],
         ["await invoke(isProvider ? 'provider_change_dir' : 'change_directory', { path: currentRemotePath });", null, 'the way back after a failed entry: phase and generation are checked before it, and its failure is logged only'],
         ["try { await invoke('trigger_cloud_sync'); }", null, 'the last step'],
         // A first open that lost its phase settles its log row, in the catch
         // and right after: the phase is checked before either write.
         ['await connectToCloudServer();', "if (!ownsPhase()) humanLog.updateEntry"],
         ['const listedCloudFolder = await openCloudRemoteFolder(', null, 'openAeroCloudFolder checks the owner before it returns'],
-        ["const cloudLocalFilesData: LocalFile[] = await invoke('get_local_files'", 'if (!owner.owns()) return;'],
+        ["const cloudLocalFilesData: LocalFile[] = await invoke('get_local_files'", null, 'the read of the account follows, and the check right after it'],
+        ['const openedBy = await liveConnectionOwner();', 'if (!owner.owns()) return;'],
         ["await invoke('trigger_cloud_sync');", null, 'the last step: its failure is logged only'],
     ]));
 });
@@ -1558,7 +1577,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         logged.mockRestore();
         expect(host.querySelector('[role="alert"]')?.textContent).toContain('common.settingsLoadFailed');
         expect(host.textContent).not.toContain('settings.configureAerocloud');
@@ -1588,7 +1607,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             return null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const shown = [...host.querySelectorAll(`.${color}`)].map(node => node.textContent);
         expect(shown.some(text => text?.includes(label)), JSON.stringify(shown)).toBe(true);
     });
@@ -1608,7 +1627,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             return null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
         const toggle = async () => React.act(async () => host!.querySelector<HTMLButtonElement>('button[title="cloud.resume"], button[title="cloud.pause"]')!.click());
         expect(badge()).toBe('cloud.paused');
@@ -1635,7 +1654,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             return null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
         const click = async (title: string) => React.act(async () => host!.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!.click());
         hold = true;
@@ -1667,7 +1686,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             return null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
         const click = async (title: string) => React.act(async () => host!.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!.click());
         await React.act(async () => [...host!.querySelectorAll('button')].find(b => b.textContent?.includes('cloud.syncNow'))!.click());
@@ -1706,7 +1725,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             return null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const remoteFolder = () => host.querySelector<HTMLInputElement>('input[placeholder="/cloud/"]');
         const save = () => [...host.querySelectorAll('button')].find(b => ['common.save', 'common.saved'].includes(b.textContent?.trim() ?? ''))!;
         expect(remoteFolder()?.value).toBe('docs');
@@ -1767,12 +1786,36 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         input.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
+    // A timer that outlives its view fires on nothing: here it ended the whole
+    // test run with an error, after every test had passed.
+    it.each(['common.save', 'settings.installBadges'])('in the settings tab: closed right after %s, it leaves no timer', async label => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend('one');
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
+        const button = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+        if (!button) throw new Error(`setup: no button ${label}`);
+        const set = vi.spyOn(globalThis, 'setTimeout');
+        const cleared = vi.spyOn(globalThis, 'clearTimeout');
+        try {
+            await React.act(async () => button.click());
+            const ours = set.mock.calls.flatMap(([, ms], i) => ms === 2000 || ms === 8000 ? [set.mock.results[i].value] : []);
+            expect(ours, 'setup: one message with a time').toHaveLength(1);
+            await React.act(async () => root!.unmount());
+            root = undefined;
+            expect(cleared.mock.calls.map(([id]) => id)).toContain(ours[0]);
+        } finally {
+            set.mockRestore(); cleared.mockRestore();
+        }
+        expect(backend.saves).toEqual(label === 'common.save' ? ['saved'] : []);
+    });
+
     it.each(['one', undefined])('in the settings tab: a save after one that started a new setup goes through (setup %s)', async first => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         const backend = setupBackend(first);
         const open = async () => {
             host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-            await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+            await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         };
         const save = () => React.act(async () => [...host.querySelectorAll('button')].find(b => ['common.save', 'common.saved'].includes(b.textContent?.trim() ?? ''))!.click());
         await open();
@@ -1940,7 +1983,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             }));
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const toggle = () => [...host.querySelectorAll('button')].find(b => ['cloud.pause', 'cloud.resume'].includes(b.getAttribute('title') ?? ''))!;
         const save = () => [...host.querySelectorAll('button')].find(b => ['common.save', 'common.saved'].includes(b.textContent?.trim() ?? ''))!;
         const button = (op: Op) => op === 'save' ? save() : toggle();
@@ -1968,9 +2011,69 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         let answer!: (config: unknown) => void;
         mocks.invoke.mockImplementation((command: string) => command === 'get_cloud_config' ? new Promise(resolve => { answer = resolve; }) : Promise.resolve(null));
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         expect(host.querySelectorAll('button').length, 'a button while the read is pending').toBe(0);
         await React.act(async () => { answer({ enabled: true, local_folder: '/local', remote_folder: '/docs', server_profile: 'nas', sync_interval_secs: 300, exclude_patterns: [] }); await Promise.resolve(); });
         expect(host.querySelectorAll('button').length).toBeGreaterThan(0);
+    });
+});
+
+describe('a pause while the running transfers still end', () => {
+    const STOPPING = 'aerosync.sync.stopping';
+    const show = async (element: React.ReactElement) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(element));
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    };
+
+    it('is not shown as paused by the status bar', async () => {
+        const bar = (stopping: boolean) => <StatusBar {...{ isConnected: false, cloudEnabled: true, cloudPaused: true, cloudStopping: stopping, onToggleCloud: () => {} } as unknown as React.ComponentProps<typeof StatusBar>} />;
+        mocks.invoke.mockResolvedValue(null);
+        await show(bar(true));
+        expect(host.textContent).toContain(STOPPING);
+        expect(host.textContent).not.toContain('cloud.paused');
+        await React.act(async () => root!.render(bar(false)));
+        expect(host.textContent).toContain('cloud.paused');
+        expect(host.textContent).not.toContain(STOPPING);
+    });
+
+    it('is not shown as paused by the AeroCloud panel', async () => {
+        mocks.isStopping = true;
+        await mount([]);
+        expect(host.querySelector('.status-text')!.textContent).toContain(STOPPING);
+    });
+
+    // The app listens from its start; the tab is opened when the user wants.
+    it('is not shown as paused by a settings tab opened after the pause', async () => {
+        const config = { enabled: true, paused: true, cloud_name: 'c', server_profile: 'p', local_folder: '/l', remote_folder: '/r', sync_interval_secs: 3600, exclude_patterns: [] };
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_config' ? config : command === 'get_cloud_status' ? { type: 'paused' } : null);
+        const AppWithTab = ({ open }: { open: boolean }) => {
+            const { cloudStopping } = useCloudSync({
+                activityLog: { log: vi.fn(), updateEntry: vi.fn() } as never, humanLog: { logRaw: vi.fn() } as never,
+                t: (key: string) => key, checkForUpdate: vi.fn(),
+            } as unknown as Parameters<typeof useCloudSync>[0]);
+            return open ? <SettingsAeroCloudTab stopping={cloudStopping} onClose={() => {}} /> : null;
+        };
+        await show(<AppWithTab open={false} />);
+        const event = (finishing: boolean) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { status: 'paused', message: '', finishing } }));
+        await event(true);
+        await React.act(async () => root!.render(<AppWithTab open />));
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+        expect(host.querySelector('[role="switch"], button'), 'the tab did not load').not.toBeNull();
+        expect(host.textContent).toContain(STOPPING);
+        await event(false);
+        expect(host.textContent).toContain('cloud.paused');
+        expect(host.textContent).not.toContain(STOPPING);
+    });
+
+    it('is announced by the panel and by the settings tab', async () => {
+        mocks.isStopping = true;
+        await mount([]);
+        expect(host.querySelector('.status-text [role="status"]')?.textContent).toBe(STOPPING);
+        await React.act(async () => root!.unmount()); host.remove();
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_config' ? { enabled: true, paused: true, cloud_name: 'c', exclude_patterns: [] } : null);
+        await show(<SettingsAeroCloudTab stopping onClose={() => {}} />);
+        expect([...host.querySelectorAll('[role="status"]')].map(e => e.textContent)).toContain(STOPPING);
     });
 });

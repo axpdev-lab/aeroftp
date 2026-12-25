@@ -253,8 +253,8 @@
             "profileConverted": "Profil konvertálva",
             "convertUndone": "Profil visszaállítva",
             "undo": "Visszavonás",
-            "unstableTitle": "Kísérleti szolgáltató",
-            "unstableBody": "A(z) {provider} még nem stabil, és a szolgáltatás elérhetetlen lehet. A kapcsolat az Ön hibáján kívül is meghiúsulhat.",
+            "unstableTitle": "Béta",
+            "unstableBody": "A(z) {provider} támogatása új, és az AeroFTP-ben még nem tesztelték teljesen. Ha valami nem a várt módon működik, kérjük, jelezze nekünk.",
             "persistModeCredentials": "Jegyezze meg a hitelesítő adatokat a fiók minden protokolljához",
             "persistModeCredentialsHint": "Egy profil fiókonként: minden protokoll hitelesítő adatait (API, WebDAV, S3, ...) elmentve tartja, így a mód váltása többé nem kérdez rá, még újraindítás után sem. Titkosítva tárolva a széfben. Alapértelmezés szerint kikapcsolva.",
             "opendriveDefaultPrivacy": "Alapértelmezett adatvédelem új elemekhez",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Először állítsa be a MEGAcmd-t",
                 "megacmdFetchUrlTitle": "A(z) {cmd} futtatása és az URL automatikus kitöltése",
                 "fetchUrl": "URL lekérése",
-                "megacmdWebdavHint": "A felhasználónév és a jelszó szándékosan maradt ki. Az AeroFTP csatlakozáskor maga futtatja a(z) „{cmd}” parancsot, hogy elindítsa a hidat és kiolvassa ezt a címet: a mező üresen is maradhat. Az „URL lekérése” egy opcionális kézi frissítés; itt módosítsa a portot, ha a MEGAcmd egyéni portot használ."
+                "megacmdWebdavHint": "A felhasználónév és a jelszó szándékosan maradt ki. Az AeroFTP csatlakozáskor maga futtatja a(z) „{cmd}” parancsot, hogy elindítsa a hidat és kiolvassa ezt a címet: a mező üresen is maradhat. Az „URL lekérése” egy opcionális kézi frissítés; itt módosítsa a portot, ha a MEGAcmd egyéni portot használ.",
+                "dosyaApiKey": "API-kulcs",
+                "dosyaApiKeyHint": "Profil > API-kulcsok a dosya.dev oldalon. Egy mappához rögzített kulcs csak WebDAV-on vagy S3-on keresztül működik.",
+                "dosyaWorkspace": "Munkaterület-azonosító (nem kötelező)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Csak akkor szükséges, ha a kulcs egynél több munkaterülethez fér hozzá. Hagyja üresen az egyetlen használatához."
             },
             "manualStorageUnitLabel": "{label} mértékegysége",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Összes priváttá tétele",
             "dropboxRestoreLimit": "Az AeroFTP vissza tudja állítani a helyreállítható fájlverziókat. A mappákat a dropbox.com Törölt fájlok részéből állíthatja vissza. A kérdőjel azt jelenti, hogy a Dropbox nem azonosította az elem típusát.",
             "openWithDefaultApp": "Megnyitás az alapértelmezett alkalmazással",
-            "extractHereUncheckedConfirm": "A(z) {name} belsejében lévő nevek kibontás előtt nem olvashatók, ezért az AeroFTP nem tudja ellenőrizni, mit írna felül a „Kibontás ide” művelet ebben a mappában. A „Kibontás mappába” művelet soha nem ír felül semmit."
+            "extractHereUncheckedConfirm": "A(z) {name} belsejében lévő nevek kibontás előtt nem olvashatók, ezért az AeroFTP nem tudja ellenőrizni, mit írna felül a „Kibontás ide” művelet ebben a mappában. A „Kibontás mappába” művelet soha nem ír felül semmit.",
+            "dosyaTrashTitle": "Dosya lomtár"
         },
         "transfer": {
             "transferring": "Átvitel...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive felhőtárhely WebDAV-on keresztül",
             "discoverS3Drive": "Storjra épülő S3-kompatibilis felhő (12 GB ingyenes). A tárhelykvótát a szabványos S3 API nem teszi elérhetővé.",
             "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)",
+            "discoverDosya": "Dosya: S3-kompatibilis tárhely egyetlen globális végponton, a munkaterület a bucket (5 GB ingyenes, kártya nélkül)",
+            "discoverStrg": "STRG: S3-kompatibilis tárhely Amszterdamban és Virginiában (10 GB ingyenes, kártya szükséges)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes a US régiókban)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibilis tárhely egyetlen végponton (5 GB ingyenes)",
+            "discoverAltareU3": "Altare U3: S3-kompatibilis tárhely az USA-ban, az EU-ban és Ázsiában, ingyenes kimenő forgalom (10 GB ingyenes, kártya nélkül)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibilis tárhely Párizsban, Amszterdamban, Varsóban és Milánóban (90 napos próbaidőszak)",
+            "discoverDosyaWebdav": "Dosya WebDAV-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
+            "discoverGmxWebdav": "GMX felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
+            "discoverMailcomWebdav": "mail.com felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
+            "discoverDosyaSftp": "Dosya SFTP-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
+            "dosyaDesc": "Felhőtárhely lomtárral, verziókkal és megosztási linkekkel (5 GB ingyenes, kártya nélkül)",
+            "dosyaTooltip": "Dosya natív API: csatlakozzon egy dos_ API-kulccsal a Profil > API-kulcsok menüből",
+            "discoverDosyaApi": "Dosya a natív API-ján keresztül API-kulccsal: lomtár, verziók és megosztási linkek (5 GB ingyenes, kártya nélkül)",
             "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "A hangbevitel kész ({language}).",
             "voiceTranscriptionFailed": "A helyi átírás sikertelen.",
             "voiceListeningLocally": "Helyi figyelés...",
-            "voiceMicrophoneFailed": "Nem lehet hozzáférni a mikrofonhoz."
+            "voiceMicrophoneFailed": "Nem lehet hozzáférni a mikrofonhoz.",
+            "turnStoppedByConnection": "Leállítva: az alkalmazást zárolták, vagy megváltozott a kapcsolat. A folytatáshoz küldjön új üzenetet. Ha fiókot váltott, előbb csatlakozzon újra a kiszolgálóhoz."
         },
         "archive": {
             "passwordRequired": "Ez az archívum jelszóval védett",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Törli a(z) \"{name}\" mappát?",
             "deleteFiles": "Törli a(z) {count} fájlt?",
             "deleteFolders": "Törli a(z) {count} mappát?",
-            "deleteFilesAndFolders": "Törli a(z) {files} fájlt és {folders} mappát?"
+            "deleteFilesAndFolders": "Törli a(z) {files} fájlt és {folders} mappát?",
+            "deletePermanentNoVersioning": "A törlés végleges: ezen a bucketen nincs bekapcsolva a verziózás, ezért nincs kuka, ahonnan vissza lehetne állítani.",
+            "deletePermanentNoVersions": "A törlés végleges: ez a szolgáltatás nem őriz meg korábbi verziókat, ezért nincs kuka, ahonnan vissza lehetne állítani.",
+            "deletePermanentNoTrash": "A törlés végleges: {protocol} esetén nincs kuka, ahonnan vissza lehetne állítani.",
+            "deleteToDosyaTrash": "A törölt elemek a Dosya kukájába kerülnek. A visszaállításukhoz nyissa meg ezt a kukát egy Dosya API-profilból."
         },
         "toolbar": {
             "localOnly": "Csak helyi",
@@ -4990,7 +5014,8 @@
                 "sharedAlbum": "Megosztott album hivatkozása",
                 "megaPresignedS4": "Megosztási hivatkozás / előre aláírt URL (S4 esetén max. 7 nap)",
                 "autoPasswordExpiry": "Jelszó (automatikusan generált) + lejárat",
-                "presigned": "Előre aláírt URL (max. 7 nap)"
+                "presigned": "Előre aláírt URL (max. 7 nap)",
+                "passwordExpiry": "Jelszó + lejárat"
             }
         },
         "healthCheck": {
@@ -6620,6 +6645,12 @@
                     "apiDescription": "Natív MEGA API e-mail-címmel + jelszóval (+ opcionális TOTP). Teljes funkciókészlet: kliensoldali titkosítás, tárhelykvóta, megosztási hivatkozások, bélyegképek.",
                     "webdavDescription": "A hivatalos MEGAcmd CLI által kiszolgált helyi WebDAV-híd, névtelen a 127.0.0.1 címen. Az AeroFTP csatlakozáskor Ön helyett futtatja a \"mega-webdav /\" parancsot, így nincs kézi lépés.",
                     "s4Description": "MEGA S4 objektumtárhely, S3-kompatibilis (EU/CA régiók). Hozzáférési kulcs + titkos kulcs + bucket. Pro előfizetés szükséges."
+                },
+                "dosya": {
+                    "apiDescription": "Natív API a dos_ API-kulcsával: lomtár, verziók, megosztási linkek és kiszolgálóoldali másolás",
+                    "s3Description": "S3-átjáró hozzáférésikulcs-párral, S3-eszközökhöz és bucketekhez",
+                    "webdavDescription": "WebDAV a fiókja e-mail-címével és jelszóként egy API-kulccsal",
+                    "sftpDescription": "SFTP a fiókja e-mail-címével és jelszóként egy API-kulccsal"
                 }
             }
         },

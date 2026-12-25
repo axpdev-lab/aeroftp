@@ -253,8 +253,8 @@
             "profileConverted": "Profil dikonversi",
             "convertUndone": "Profil dipulihkan",
             "undo": "Urungkan",
-            "unstableTitle": "Penyedia eksperimental",
-            "unstableBody": "{provider} belum stabil dan layanan mungkin tidak tersedia. Koneksi bisa gagal bukan karena kesalahan Anda.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Dukungan untuk {provider} masih baru dan belum diuji sepenuhnya di AeroFTP. Jika ada yang tidak berfungsi seperti yang diharapkan, silakan beri tahu kami.",
             "persistModeCredentials": "Ingat kredensial untuk setiap protokol akun ini",
             "persistModeCredentialsHint": "Satu profil per akun: menyimpan kredensial setiap protokol (API, WebDAV, S3, ...) sehingga berpindah mode tidak menanyakannya lagi, bahkan setelah memulai ulang. Disimpan terenkripsi di vault. Nonaktif secara default.",
             "opendriveDefaultPrivacy": "Privasi default untuk item baru",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Siapkan MEGAcmd terlebih dahulu",
                 "megacmdFetchUrlTitle": "Jalankan {cmd} dan isi URL secara otomatis",
                 "fetchUrl": "Ambil URL",
-                "megacmdWebdavHint": "Nama pengguna dan kata sandi sengaja dihilangkan. AeroFTP menjalankan \"{cmd}\" sendiri saat terhubung untuk memulai jembatan dan membaca alamat ini: boleh dibiarkan kosong. Ambil URL adalah penyegaran manual opsional; ubah port di sini jika MEGAcmd memakai port khusus."
+                "megacmdWebdavHint": "Nama pengguna dan kata sandi sengaja dihilangkan. AeroFTP menjalankan \"{cmd}\" sendiri saat terhubung untuk memulai jembatan dan membaca alamat ini: boleh dibiarkan kosong. Ambil URL adalah penyegaran manual opsional; ubah port di sini jika MEGAcmd memakai port khusus.",
+                "dosyaApiKey": "Kunci API",
+                "dosyaApiKeyHint": "Profil > Kunci API di dosya.dev. Kunci yang terikat ke sebuah folder hanya berfungsi melalui WebDAV atau S3.",
+                "dosyaWorkspace": "ID ruang kerja (opsional)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Hanya diperlukan jika kunci menjangkau lebih dari satu ruang kerja. Biarkan kosong untuk menggunakan satu-satunya ruang kerja."
             },
             "manualStorageUnitLabel": "Satuan {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Jadikan semua privat",
             "dropboxRestoreLimit": "AeroFTP dapat memulihkan revisi file yang masih dapat dipulihkan. Pulihkan folder dari File yang dihapus di dropbox.com. Tanda tanya berarti Dropbox tidak mengidentifikasi jenis item.",
             "openWithDefaultApp": "Buka dengan aplikasi default",
-            "extractHereUncheckedConfirm": "Nama di dalam {name} tidak dapat dibaca sebelum diekstrak, sehingga AeroFTP tidak dapat memeriksa apa yang akan ditimpa oleh “Ekstrak Di Sini” di folder ini. “Ekstrak ke Folder” tidak pernah menimpa apa pun."
+            "extractHereUncheckedConfirm": "Nama di dalam {name} tidak dapat dibaca sebelum diekstrak, sehingga AeroFTP tidak dapat memeriksa apa yang akan ditimpa oleh “Ekstrak Di Sini” di folder ini. “Ekstrak ke Folder” tidak pernah menimpa apa pun.",
+            "dosyaTrashTitle": "Sampah Dosya"
         },
         "transfer": {
             "transferring": "Mentransfer...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "Penyimpanan cloud OpenDrive melalui WebDAV",
             "discoverS3Drive": "Cloud kompatibel S3 yang dibangun di atas Storj (12 GB gratis). Kuota penyimpanan tidak tersedia melalui API S3 standar.",
             "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: penyimpanan kompatibel S3 pada satu endpoint global, ruang kerja adalah bucket (5 GB gratis, tanpa kartu)",
+            "discoverStrg": "STRG: penyimpanan kompatibel S3 di Amsterdam dan Virginia (10 GB gratis, perlu kartu)",
+            "discoverTelnyx": "Telnyx Cloud Storage: penyimpanan kompatibel S3 di 6 wilayah (10 GB gratis di wilayah US)",
+            "discoverEdgeStorage": "Edge Storage: penyimpanan kompatibel S3 pada satu endpoint (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: penyimpanan kompatibel S3 di US, EU, dan Asia, egress gratis (10 GB gratis, tanpa kartu)",
+            "discoverScaleway": "Scaleway Object Storage: penyimpanan kompatibel S3 di Paris, Amsterdam, Warsawa, dan Milan (uji coba 90 hari)",
+            "discoverDosyaWebdav": "Dosya melalui WebDAV dengan kunci API (5 GB gratis, tanpa kartu)",
+            "discoverGmxWebdav": "Penyimpanan cloud GMX melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)",
+            "discoverMailcomWebdav": "Penyimpanan cloud mail.com melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya melalui SFTP dengan kunci API (5 GB gratis, tanpa kartu)",
+            "dosyaDesc": "Penyimpanan cloud dengan sampah, versi, dan tautan berbagi (5 GB gratis, tanpa kartu)",
+            "dosyaTooltip": "API native Dosya: hubungkan dengan kunci API dos_ dari Profil > Kunci API",
+            "discoverDosyaApi": "Dosya melalui API native-nya dengan kunci API: sampah, versi, dan tautan berbagi (5 GB gratis, tanpa kartu)",
             "sponsorProgram": "{provider} mendukung AeroFTP melalui {program}."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Input suara siap ({language}).",
             "voiceTranscriptionFailed": "Transkripsi lokal gagal.",
             "voiceListeningLocally": "Mendengarkan secara lokal...",
-            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon."
+            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon.",
+            "turnStoppedByConnection": "Dihentikan: aplikasi dikunci atau koneksi berubah. Kirim pesan baru untuk melanjutkan. Jika Anda beralih akun, hubungkan kembali ke server terlebih dahulu."
         },
         "archive": {
             "passwordRequired": "Arsip ini dilindungi kata sandi",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Hapus folder \"{name}\"?",
             "deleteFiles": "Hapus {count} berkas?",
             "deleteFolders": "Hapus {count} folder?",
-            "deleteFilesAndFolders": "Hapus {files} berkas dan {folders} folder?"
+            "deleteFilesAndFolders": "Hapus {files} berkas dan {folders} folder?",
+            "deletePermanentNoVersioning": "Penghapusan ini permanen: versioning tidak diaktifkan di bucket ini, jadi tidak ada sampah untuk memulihkannya.",
+            "deletePermanentNoVersions": "Penghapusan ini permanen: layanan ini tidak menyimpan versi sebelumnya, jadi tidak ada sampah untuk memulihkannya.",
+            "deletePermanentNoTrash": "Penghapusan ini permanen: {protocol} tidak memiliki sampah untuk memulihkannya.",
+            "deleteToDosyaTrash": "Item yang dihapus masuk ke Sampah Dosya. Untuk memulihkannya, buka Sampah tersebut dari profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Hanya lokal",
@@ -4990,7 +5014,8 @@
                 "sharedAlbum": "Tautan album bersama",
                 "megaPresignedS4": "Tautan berbagi / URL pra-tanda tangan (maks. 7 hari untuk S4)",
                 "autoPasswordExpiry": "Kata sandi (dibuat otomatis) + kedaluwarsa",
-                "presigned": "URL pra-tanda tangan (maks. 7 hari)"
+                "presigned": "URL pra-tanda tangan (maks. 7 hari)",
+                "passwordExpiry": "Kata sandi + kedaluwarsa"
             }
         },
         "healthCheck": {
@@ -6620,6 +6645,12 @@
                     "apiDescription": "API MEGA asli dengan email + kata sandi (+ TOTP opsional). Fitur lengkap: enkripsi sisi klien, kuota penyimpanan, tautan berbagi, gambar mini.",
                     "webdavDescription": "Jembatan WebDAV lokal yang dilayani CLI resmi MEGAcmd, anonim di 127.0.0.1. AeroFTP menjalankan \"mega-webdav /\" untuk Anda saat terhubung, jadi tidak ada langkah manual.",
                     "s4Description": "Penyimpanan objek MEGA S4, kompatibel dengan S3 (wilayah EU/CA). Kunci akses + kunci rahasia + bucket. Memerlukan paket Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API native dengan kunci API dos_ Anda: sampah, versi, tautan berbagi, dan salin sisi server",
+                    "s3Description": "Gateway S3 dengan sepasang kunci akses, untuk alat S3 dan bucket",
+                    "webdavDescription": "WebDAV dengan email akun Anda dan kunci API sebagai kata sandi",
+                    "sftpDescription": "SFTP dengan email akun Anda dan kunci API sebagai kata sandi"
                 }
             }
         },

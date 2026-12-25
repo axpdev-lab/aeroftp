@@ -849,7 +849,7 @@ fn webdav_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// A redirect from the Filen bridge to another origin, refused. It carries
+/// A redirect from a local bridge to another origin, refused. It carries
 /// no URL: the error a refusal becomes is shown and logged, and the request
 /// URL may hold a query the user did not mean to publish.
 #[derive(Debug)]
@@ -858,16 +858,17 @@ struct LeftTheBridge;
 impl std::fmt::Display for LeftTheBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "the Filen Desktop bridge redirected to another server, which AeroFTP does not follow",
+            "the bridge on this computer redirected to another server, which AeroFTP does not follow",
         )
     }
 }
 
 impl std::error::Error for LeftTheBridge {}
 
-/// The redirect policy of a client for the Filen bridge: a redirect is
+/// The redirect policy of a client for a local bridge: a redirect is
 /// followed only to the bridge's own origin, so the bridge's relaxed
-/// certificate checks and direct route never reach another server.
+/// certificate checks and direct route never reach another server, and what
+/// is sent to it stays on this computer.
 fn bridge_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let leaves_the_bridge = attempt
@@ -884,7 +885,7 @@ fn bridge_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Whether a failed send is a redirect the Filen bridge client refused.
+/// Whether a failed send is a redirect a local bridge's client refused.
 fn left_the_bridge(e: &reqwest::Error) -> bool {
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
@@ -903,10 +904,18 @@ struct ClientPolicy {
     /// Certificate checks off: the user's own choice for this server, or the
     /// self-signed certificate of the Filen bridge over HTTPS.
     accept_invalid_certs: bool,
-    /// The Filen Desktop WebDAV bridge our probe found on a loopback IP
-    /// during this connect, over HTTP or HTTPS: reached directly, never
-    /// through a system proxy, and never redirected to another origin.
-    filen_bridge: bool,
+}
+
+/// Whether this connection is to a bridge of this computer, Filen Desktop's or
+/// MEGAcmd's: reached directly, never through a system proxy, and never
+/// redirected to another origin. The address says it, whether the bridge
+/// answers or not: the app shows no cleartext warning for these two.
+fn is_own_bridge(config: &WebDavConfig) -> bool {
+    let preset = config.provider_id.as_deref();
+    (preset == Some("filen-desktop-webdav")
+        && crate::local_bridge::bridge_default_port(&config.url).is_some())
+        || (super::mega_df::is_megacmd_webdav_provider_id(preset)
+            && names_a_loopback_ip(&config.url))
 }
 
 /// Whether `url` names a loopback IP literally (127.0.0.1 or ::1), not a
@@ -1053,6 +1062,82 @@ mod webdav_methods {
     pub fn unlock() -> Method {
         Method::from_bytes(b"UNLOCK").unwrap()
     }
+}
+
+/// The used and total space a PROPFIND answered. A server that knows neither
+/// property (RFC 4331 is optional) reports no quota at all: reading that as
+/// 0 bytes used without a cap showed an empty, unlimited account.
+fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
+    let used = props
+        .get("quota-used-bytes")
+        .and_then(|s| s.parse::<u64>().ok());
+    // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
+    //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
+    // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
+    // returning total=0 / free=0, which the frontend StatusBar already renders
+    // as "used (no cap)". Without this, u64::parse rejects negative values,
+    // free falls back to 0, total collapses to `used`, and the UI shows
+    // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
+    let free_raw = props
+        .get("quota-available-bytes")
+        .and_then(|s| s.parse::<i64>().ok());
+    if used.is_none() && free_raw.is_none() {
+        return Err(ProviderError::NotSupported("storage_info".to_string()));
+    }
+    let used = used.unwrap_or(0);
+    let (free, total) = match free_raw {
+        Some(v) if v < 0 => (0u64, 0u64),
+        Some(v) => {
+            let f = v as u64;
+            (f, used.saturating_add(f))
+        }
+        None => (0u64, 0u64),
+    };
+
+    Ok(super::StorageInfo {
+        used,
+        total,
+        free,
+        versioning_bytes: None,
+    })
+}
+
+/// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
+/// answers that root with an empty listing (it used to be a 400) and every
+/// write there with 404, so a profile without its workspace looked connected
+/// to an empty account. The start folder counts when it names the workspace,
+/// and may repeat the `/webdav/` of the address. A route outside `/webdav`
+/// (the bare host with the start folder `/ws_1/All`) names none either.
+pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if !url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("api.dosya.dev")
+    }) {
+        return false;
+    }
+    let names_none = |path: &str| {
+        matches!(
+            path.trim().trim_matches('/').to_ascii_lowercase().as_str(),
+            "" | "webdav" | "webdav/mount"
+        )
+    };
+    let start = start.unwrap_or_default();
+    let start_names_none = names_none(start)
+        || (url.path().trim_matches('/').eq_ignore_ascii_case("webdav")
+            && start.trim().trim_matches('/').eq_ignore_ascii_case("mount"));
+    let first = |path: &str| {
+        path.split('/')
+            .map(str::trim)
+            .find(|step| !step.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let outside_webdav = first(url.path())
+        .or_else(|| first(start))
+        .is_some_and(|step| step != "webdav");
+    outside_webdav || (names_none(url.path()) && start_names_none)
 }
 
 /// Pure boundary check used by `cd()` and `cd_up()`.
@@ -1968,7 +2053,6 @@ impl WebDavProvider {
         }
         let client_policy = ClientPolicy {
             accept_invalid_certs: !config.verify_cert,
-            filen_bridge: false,
         };
         let client = Self::http_client(&config, client_policy)?;
 
@@ -2037,11 +2121,20 @@ impl WebDavProvider {
         // request for url ...", a transport error rather than an HTTP status).
         // The bridge is loopback-only, so forcing a fresh connection per
         // request costs nothing and removes the stale-reuse failure class.
-        if super::mega_df::is_megacmd_webdav_provider_id(config.provider_id.as_deref()) {
+        let megacmd = super::mega_df::is_megacmd_webdav_provider_id(config.provider_id.as_deref());
+        if megacmd {
             client_builder = client_builder.pool_max_idle_per_host(0);
         }
-        if policy.filen_bridge {
-            client_builder = client_builder.no_proxy().redirect(bridge_redirect_policy());
+        if is_own_bridge(config) {
+            client_builder = client_builder
+                .no_proxy()
+                .redirect(bridge_redirect_policy())
+                // The one name a bridge has that is not this computer's by
+                // itself: no DNS answer sends it elsewhere.
+                .resolve(
+                    "local.webdav.filen.io",
+                    (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                );
         }
 
         client_builder
@@ -6494,7 +6587,6 @@ impl StorageProvider for WebDavProvider {
             let policy = ClientPolicy {
                 accept_invalid_certs: !self.config.verify_cert
                     || (filen_bridge && self.config.url.starts_with("https://")),
-                filen_bridge,
             };
             if policy != self.client_policy {
                 self.client = Self::http_client(&self.config, policy)?;
@@ -6566,6 +6658,20 @@ impl StorageProvider for WebDavProvider {
                     );
                 }
             }
+        }
+
+        // Only for the preset: a custom profile can open the bare root and
+        // name the workspace in each path (`ls /<workspace>/All`).
+        let is_dosya_preset =
+            self.config.provider_id.as_deref().map(str::trim) == Some("dosya-webdav");
+        if is_dosya_preset
+            && names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref())
+        {
+            return Err(ProviderError::InvalidConfig(
+                "Dosya needs your workspace in the address: \
+                 https://api.dosya.dev/webdav/<workspace id or name>/All/"
+                    .to_string(),
+            ));
         }
 
         // A3-03: Warn when using unencrypted HTTP: credentials and data sent in plaintext
@@ -7369,6 +7475,13 @@ impl StorageProvider for WebDavProvider {
             .await
             .map_err(ProviderError::IoError)?;
         let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+        if let Some(max) = webdav_request_body_ceiling(&self.config.url) {
+            if total_size > max {
+                return Err(ProviderError::FileTooLarge(format!(
+                    "{remote_path} has {total_size} bytes, and this server takes at most {max} bytes in one WebDAV upload"
+                )));
+            }
+        }
         let cursor = super::upload_cursor::SharedUploadCursor::from_tokio(file).await;
         // A refusal or Digest replay waits out the prior reader and rewinds
         // this handle. A renamed/replaced source path cannot change its bytes.
@@ -7967,35 +8080,7 @@ impl StorageProvider for WebDavProvider {
         let xml = response.text().await.map_http_err(body_read_error)?;
 
         let props = self.extract_xml_properties(&xml, &self.current_path)?;
-        let used = props
-            .get("quota-used-bytes")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
-        //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
-        // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
-        // returning total=0 / free=0, which the frontend StatusBar already renders
-        // as "used (no cap)". Without this, u64::parse rejects negative values,
-        // free falls back to 0, total collapses to `used`, and the UI shows
-        // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
-        let free_raw = props
-            .get("quota-available-bytes")
-            .and_then(|s| s.parse::<i64>().ok());
-        let (free, total) = match free_raw {
-            Some(v) if v < 0 => (0u64, 0u64),
-            Some(v) => {
-                let f = v as u64;
-                (f, used.saturating_add(f))
-            }
-            None => (0u64, 0u64),
-        };
-
-        Ok(super::StorageInfo {
-            used,
-            total,
-            free,
-            versioning_bytes: None,
-        })
+        quota_from_props(&props)
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9077,8 +9162,70 @@ fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
     }
 }
 
+/// The largest file one WebDAV PUT can carry on servers that cap the request
+/// body below any size worth sending: Dosya's gateway refuses a body over
+/// about 100 MB (the vendor calls the ceiling approximate and untested), so
+/// the app stops at 95 MiB with a clear message instead of a failed upload.
+fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
+    let host = super::s3_vendor_limits::endpoint_host(url)?;
+    (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_server_without_quota_properties_reports_no_quota() {
+        let read = |props: &[(&str, &str)]| {
+            quota_from_props(
+                &props
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            )
+            .map(|info| (info.used, info.total, info.free))
+        };
+        let (used, free) = ("quota-used-bytes", "quota-available-bytes");
+        assert!(matches!(read(&[]), Err(ProviderError::NotSupported(_))));
+        // Listed under a 404 propstat, the properties come back empty.
+        assert!(matches!(
+            read(&[(used, ""), (free, "")]),
+            Err(ProviderError::NotSupported(_))
+        ));
+        assert_eq!(read(&[(used, "5"), (free, "7")]).unwrap(), (5, 12, 7));
+        assert_eq!(read(&[(used, "5"), (free, "-3")]).unwrap(), (5, 0, 0));
+        assert_eq!(read(&[(used, "0")]).unwrap(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_dosya_address_without_its_workspace_is_told_apart() {
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/", None),
+            ("https://api.dosya.dev/webdav", Some("/")),
+            ("https://API.dosya.dev/WebDAV/", Some(" ")),
+            ("https://api.dosya.dev", None),
+            ("https://api.dosya.dev", Some("/webdav/")),
+            ("https://api.dosya.dev/webdav/mount/", None),
+            ("https://api.dosya.dev/webdav/", Some("/mount")),
+            ("https://api.dosya.dev./webdav/", None),
+            // The request would go to `/ws_1/All`, outside the gateway.
+            ("https://api.dosya.dev", Some("/ws_1/All")),
+            ("https://api.dosya.dev/ws_1/All/", None),
+            ("https://api.dosya.dev/s3", None),
+        ] {
+            assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/ws_1/All/", None),
+            ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
+            ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
+            ("https://api.dosya.dev", Some("/webdav/ws_1/All")),
+            ("https://api.dosya.dev./webdav/ws_1/All/", None),
+            ("https://dav.example.com/webdav/", None),
+        ] {
+            assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+    }
 
     #[test]
     fn puter_rejected_credentials_name_the_api_token() {
@@ -9116,6 +9263,73 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn dosya_webdav_caps_one_upload_under_its_gateway_ceiling() {
+        let max = webdav_request_body_ceiling("https://api.dosya.dev/webdav/ws_123/").unwrap();
+        assert!(max < 100_000_000, "under the 100 MB gateway ceiling: {max}");
+        assert_eq!(webdav_request_body_ceiling("api.dosya.dev"), Some(max));
+        for other in [
+            "https://storage-file-eu.gmx.com/",
+            "https://api.dosya.dev.example/webdav/",
+            "https://notdosya.dev/",
+            "https://cloud.example.org/remote.php/dav/files/me/",
+        ] {
+            assert_eq!(webdav_request_body_ceiling(other), None, "{other}");
+        }
+    }
+
+    /// The two Dosya limits, through the provider: `api.dosya.dev` is made to
+    /// answer from a loopback stub, which counts what reaches it.
+    #[tokio::test]
+    async fn the_dosya_limits_are_refused_before_any_request() {
+        const OK: &str = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base, hits) = spawn_http_stub(vec![OK]).await;
+        let stub: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        let make = |path: &str| {
+            let mut config = test_config(&format!("http://api.dosya.dev:{}{path}", stub.port()));
+            config.provider_id = Some("dosya-webdav".to_string());
+            let mut provider = WebDavProvider::new(config).unwrap();
+            provider.client = Client::builder()
+                .no_proxy()
+                .resolve("api.dosya.dev", stub)
+                .build()
+                .unwrap();
+            provider
+        };
+
+        let no_workspace = make("/webdav/").connect().await;
+        assert!(
+            matches!(&no_workspace, Err(ProviderError::InvalidConfig(said)) if said.contains("workspace")),
+            "{no_workspace:?}"
+        );
+
+        let mut provider = make("/webdav/ws_1/All/");
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let local = path.to_str().unwrap();
+        // Sparse: a length and no bytes on the disk.
+        let max = 95 * 1024 * 1024;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(max + 1).unwrap();
+        let refused = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::FileTooLarge(_))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // At the limit the upload is sent; how the stub takes 95 MiB is not
+        // this test's business.
+        file.set_len(max).unwrap();
+        let sent = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            !matches!(sent, Err(ProviderError::FileTooLarge(_))),
+            "{sent:?}"
+        );
+        assert!(hits.load(Ordering::SeqCst) > 0, "{sent:?}");
+    }
 
     /// A window the connection drops is resumed from its mark: a body cut
     /// halfway was a `TransferFailed`, which failed the download.
@@ -17703,19 +17917,28 @@ mod filen_bridge_certificate_tests {
 
     const VERIFIED: ClientPolicy = ClientPolicy {
         accept_invalid_certs: false,
-        filen_bridge: false,
     };
     const BRIDGE_OVER_HTTPS: ClientPolicy = ClientPolicy {
         accept_invalid_certs: true,
-        filen_bridge: true,
     };
 
     /// A plain-HTTP WebDAV root on a free loopback port.
     async fn plain_bridge() -> (u16, tokio::task::JoinHandle<()>) {
+        plain_server(format!(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ROOT_207}",
+            ROOT_207.len()
+        ))
+        .await
+    }
+
+    /// A plain-HTTP server on a free loopback port that answers every request
+    /// with `reply`.
+    async fn plain_server(reply: String) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let reply = reply.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -17725,10 +17948,6 @@ mod filen_bridge_certificate_tests {
                             Ok(n) => request.extend_from_slice(&chunk[..n]),
                         }
                     }
-                    let reply = format!(
-                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ROOT_207}",
-                        ROOT_207.len()
-                    );
                     let _ = stream.write_all(reply.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 });
@@ -17752,13 +17971,7 @@ mod filen_bridge_certificate_tests {
         server.abort();
         outcome.expect("the HTTP bridge must connect");
         assert_eq!(provider.config.url, format!("http://127.0.0.1:{port}/"));
-        assert_eq!(
-            provider.client_policy,
-            ClientPolicy {
-                accept_invalid_certs: false,
-                filen_bridge: true,
-            }
-        );
+        assert_eq!(provider.client_policy, VERIFIED);
     }
 
     /// With a system proxy set, the Filen bridge on plain HTTP is reached
@@ -17797,6 +18010,92 @@ mod filen_bridge_certificate_tests {
             "the control did not reach the proxy, so the proxy was not in effect: {:?}",
             proxy.lines()
         );
+    }
+
+    /// CodeRabbit 5051091386 on #1789: with the bridge off its probe finds
+    /// nothing, and the request with the password went to the system proxy
+    /// while the app said it stays on this computer. A server of the user's
+    /// own behind the same preset keeps the proxy (the control).
+    #[tokio::test]
+    async fn a_filen_bridge_that_does_not_answer_is_not_asked_of_the_system_proxy() {
+        if !crate::local_bridge::proxied::in_child(
+            "providers::webdav::filen_bridge_certificate_tests::a_filen_bridge_that_does_not_answer_is_not_asked_of_the_system_proxy",
+        ) {
+            return;
+        }
+        let proxy = crate::local_bridge::proxied::RecordingProxy::start().await;
+        // A port with nothing behind it.
+        let (port, server) = plain_bridge().await;
+        stop(server).await;
+        crate::local_bridge::alias_test_port(port, 1900);
+        for host in ["127.0.0.1", "localhost", "local.webdav.filen.io"] {
+            let url = format!("http://{host}:{port}/");
+            let config = config(url, Some("filen-desktop-webdav"));
+            let mut bridge = WebDavProvider::new(config).unwrap();
+            assert!(bridge.connect().await.is_err(), "setup: nothing answers");
+            assert_eq!(proxy.lines().len(), 0, "{host}: {:?}", proxy.lines());
+        }
+        let config = config(
+            format!("http://dav.example.test:{port}/"),
+            Some("filen-desktop-webdav"),
+        );
+        let _ = WebDavProvider::new(config).unwrap().connect().await;
+        assert!(
+            proxy.saw("dav.example.test"),
+            "setup: no proxy in effect: {:?}",
+            proxy.lines()
+        );
+    }
+
+    /// The MEGAcmd bridge is reached directly too, with a system proxy set.
+    #[tokio::test]
+    async fn the_megacmd_bridge_skips_the_system_proxy() {
+        if !crate::local_bridge::proxied::in_child(
+            "providers::webdav::filen_bridge_certificate_tests::the_megacmd_bridge_skips_the_system_proxy",
+        ) {
+            return;
+        }
+        let proxy = crate::local_bridge::proxied::RecordingProxy::start().await;
+        let (port, server) = plain_bridge().await;
+        let url = format!("http://127.0.0.1:{port}/");
+        for (preset, proxied) in [(None, true), (Some("megacmd-webdav"), false)] {
+            let config = config(url.clone(), preset);
+            let client = WebDavProvider::http_client(&config, VERIFIED).unwrap();
+            let before = proxy.lines().len();
+            let _ = client.get(&url).send().await;
+            assert_eq!(
+                proxy.lines().len() > before,
+                proxied,
+                "{preset:?} through the system proxy: {:?}",
+                proxy.lines()
+            );
+        }
+        server.abort();
+    }
+
+    /// A bridge on this computer is not followed to another server, which would
+    /// get the request in clear; a server that is no bridge is.
+    #[tokio::test]
+    async fn a_redirect_from_a_bridge_to_another_server_is_not_followed() {
+        let (other, other_server) = plain_bridge().await;
+        let (port, server) = plain_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let url = format!("http://127.0.0.1:{port}/");
+        let send = |preset| {
+            let client = WebDavProvider::http_client(&config(url.clone(), preset), VERIFIED);
+            client.unwrap().get(&url).send()
+        };
+        let followed = send(None).await.expect("setup: a plain server is followed");
+        assert_eq!(followed.status().as_u16(), 207, "setup: the other server");
+        crate::local_bridge::alias_test_port(port, 1900);
+        for preset in ["megacmd-webdav", "megacmd", "filen-desktop-webdav"] {
+            let refused = send(Some(preset)).await.expect_err("followed");
+            assert!(left_the_bridge(&refused), "{preset}: {refused:?}");
+        }
+        server.abort();
+        other_server.abort();
     }
 
     /// `storage_info` asks the Koofr quota API only of a Koofr profile: a

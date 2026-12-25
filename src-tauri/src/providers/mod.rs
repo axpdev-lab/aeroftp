@@ -78,6 +78,7 @@ pub mod s3;
 pub(crate) mod s3_delta;
 pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
+pub(crate) mod s3_vendor_limits;
 pub mod scp;
 pub mod served_file;
 pub mod server_copy_progress;
@@ -87,6 +88,7 @@ mod share_link_capability_guard;
 pub mod shell_quote;
 pub mod sts;
 pub mod swift;
+pub(crate) mod temp_reservation;
 pub mod totp_helper;
 pub mod tpslimit;
 pub mod twake;
@@ -837,6 +839,89 @@ mod version_class_guards {
             );
         }
     }
+
+    /// No provider writes a download over the file it replaces: a write that
+    /// fails half way would lose the file that was there. Every production
+    /// line that creates or truncates a whole file by path is listed here with
+    /// what it writes to, and a new one goes through
+    /// [`atomic_write::write_whole`] or [`atomic_write::AtomicFile`].
+    #[test]
+    fn no_provider_writes_a_download_in_place() {
+        const OWN_FILES: [(&str, &str, &str); 7] = [
+            ("google_drive.rs", "restore_version", "its private temp"),
+            ("mtp/backend.rs", "get_object", "the provider's partial"),
+            (
+                "mtp/windows_wpd.rs",
+                "copy_stream_to_file",
+                "the provider's partial",
+            ),
+            ("multi_thread.rs", "create_segmented_temp", "the temp"),
+            ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
+            ("proton_native/client.rs", "client_uid_in", "a setting"),
+            ("proton_native/provider.rs", "download", "its partial"),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
+        let mut folders = vec![root.clone()];
+        let mut found = std::collections::BTreeSet::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let file = path.strip_prefix(&root).unwrap().to_string_lossy();
+                let file = file.replace('\\', "/");
+                if !file.ends_with(".rs")
+                    || file.ends_with("_tests.rs")
+                    || file == "atomic_write.rs"
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                let (mut test_module, mut gated, mut function) = (false, false, "");
+                for line in source.lines() {
+                    if test_module {
+                        // rustfmt closes a top-level module at the margin.
+                        test_module = line != "}";
+                        continue;
+                    }
+                    if line.starts_with("#[cfg(") && line.contains("test") {
+                        gated = true;
+                        continue;
+                    }
+                    if !line.is_empty() && !line.starts_with('#') {
+                        test_module = gated && line.contains("mod ") && line.ends_with('{');
+                        gated = false;
+                    }
+                    let code = line.trim_start();
+                    if test_module || code.starts_with("//") {
+                        continue;
+                    }
+                    if let Some((_, name)) = code.split_once("fn ") {
+                        function = name.split(['(', '<']).next().unwrap_or(name);
+                    }
+                    if [
+                        "fs::write(",
+                        "File::create(",
+                        "fs::copy(",
+                        ".truncate(true)",
+                    ]
+                    .iter()
+                    .any(|call| code.contains(call))
+                    {
+                        found.insert((file.clone(), function.to_string()));
+                    }
+                }
+            }
+        }
+        let allowed: std::collections::BTreeSet<_> = OWN_FILES
+            .iter()
+            .map(|(file, function, _)| (file.to_string(), function.to_string()))
+            .collect();
+        assert_eq!(found, allowed, "a provider writes a whole file in place");
+    }
+
     /// A restore is sent only after its version listing was read: only S3
     /// and B2 (list right apart from the copy right) may go on without it.
     #[test]
@@ -2648,6 +2733,15 @@ pub struct TransferOptimizationHints {
     pub multipart_threshold: u64,
     pub multipart_part_size: u64,
     pub multipart_max_parallel: u8,
+    /// Most parts one multipart upload may carry when the provider allows
+    /// fewer than the 10000 of the S3 specification (Scaleway: 1000). `None`
+    /// means the specification limit. The DAG grows the part size to stay
+    /// within it, as the legacy upload path does.
+    pub multipart_max_parts: Option<u64>,
+    /// Largest part an S3 upload may take when the DAG rounds the part size up
+    /// to the delta grid of the file, which a later delta upload needs. `None`
+    /// means the parts follow no grid.
+    pub multipart_delta_part_max: Option<u64>,
     pub supports_resume_download: bool,
     pub supports_resume_upload: bool,
     pub supports_range_download: bool,
@@ -2682,6 +2776,8 @@ impl Default for TransferOptimizationHints {
             multipart_threshold: 0,
             multipart_part_size: 0,
             multipart_max_parallel: 1,
+            multipart_max_parts: None,
+            multipart_delta_part_max: None,
             supports_resume_download: false,
             supports_resume_upload: false,
             supports_range_download: false,
@@ -9554,6 +9650,14 @@ mod http_timeout_class_tests {
         ("multi_thread.rs", "try_http_concurrent_range_download"),
         // A reason string for "did the object change", not an error.
         ("multi_thread.rs", "http_range_source_moved"),
+        // The answer to a copy that the server already took (a 2xx): a body
+        // that cannot be read, a timeout included, leaves the copy
+        // unconfirmed. Its destination is read, and a copy not seen there is
+        // `applied_unconfirmed`: a plain `Timeout` would be sent again. An
+        // upload completed in parts stands on the 2xx itself, and any other
+        // status is the error.
+        ("s3.rs", "copy_object_single_detailed"),
+        ("s3.rs", "complete_multipart_upload_answered"),
     ];
 
     /// The body of the arm that starts at `start` (just past its `=>`): a

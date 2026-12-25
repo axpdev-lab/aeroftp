@@ -12,6 +12,7 @@ import app from '../App.tsx?raw';
 import { isLoginRelativeScope, normCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope } from './cryptScope';
 import { overlayAnchor } from './cryptUnlockTarget';
 import { normalizeOverlayAnchor } from './overlayScope';
+import { isOverlayOfProfile } from './profileOverlayUnlock';
 
 function block(start: string, end: string): string {
     const a = app.indexOf(start);
@@ -171,7 +172,7 @@ it('does not re-derive after a cache miss when the target moved during the attem
     const openAdHocCryptUnlock = vi.fn();
     const setPendingOverlayUnlock = vi.fn();
     const deps = { sess: { savedServerId: 'S', cryptOverlayScope: '/home/u/docs' }, kind: 'rclone-crypt', currentRemotePath: '/home/u/docs',
-        invoke, getEnabledProfileOverlay, isLoginRelativeScope, normCryptScope, openAdHocCryptUnlock, setPendingOverlayUnlock,
+        invoke, getEnabledProfileOverlay, isLoginRelativeScope, isOverlayOfProfile, quotaConnectionRef: { current: 3 }, openAdHocCryptUnlock, setPendingOverlayUnlock,
         overlayReloadedVaultRef: { current: 'x' } };
     new Function(...Object.keys(deps), `return (() => { ${reunlock} })();`)(...Object.values(deps));
     await vi.waitFor(() => expect(invoke.mock.calls.filter(([cmd]) => cmd === 'provider_gui_overlay_epoch')).toHaveLength(2));
@@ -203,6 +204,16 @@ it('opens the locked prompt at the binding folder under the login folder', async
     expect(await promptScope(new Error('no session'))).toEqual({ scope: '~/docs', savedServerId: 'S' });
 });
 
+it('opens the locked prompt at the folder of an overlay the profile does not open', async () => {
+    const openAdHocCryptUnlock = vi.fn();
+    const getEnabledProfileOverlay = vi.fn();
+    const deps = { getEnabledProfileOverlay, isLoginRelativeScope, overlayAnchor, setShowAeroCryptUnlock: vi.fn(), setShowRcloneCryptUnlock: vi.fn(), openAdHocCryptUnlock };
+    const open = new Function(...Object.keys(deps), `${prompt}; return openLockedOverlayUnlockPrompt;`)(...Object.values(deps));
+    await open({ savedServerId: 'S', kind: 'aerocrypt', adHocScope: '/enc' });
+    expect(openAdHocCryptUnlock).toHaveBeenCalledExactlyOnceWith('aerocrypt', '/enc');
+    expect(getEnabledProfileOverlay).not.toHaveBeenCalled();
+});
+
 it('re-derives the binding vault after a cache miss when it is the session one', async () => {
     const run = async (loginFolder: string | Error, sessionScope: string) => {
         const { invoke, getEnabledProfileOverlay } = overlayOf(loginFolder);
@@ -211,7 +222,7 @@ it('re-derives the binding vault after a cache miss when it is the session one',
         const openAdHocCryptUnlock = vi.fn(() => done());
         const setPendingOverlayUnlock = vi.fn(() => done());
         const deps = { sess: { savedServerId: 'S', cryptOverlayScope: sessionScope }, kind: 'rclone-crypt', currentRemotePath: '/home/u/docs',
-            invoke, getEnabledProfileOverlay, isLoginRelativeScope, normCryptScope, openAdHocCryptUnlock, setPendingOverlayUnlock,
+            invoke, getEnabledProfileOverlay, isLoginRelativeScope, isOverlayOfProfile, quotaConnectionRef: { current: 3 }, openAdHocCryptUnlock, setPendingOverlayUnlock,
             overlayReloadedVaultRef: { current: 'x' } };
         new Function(...Object.keys(deps), `return (() => { ${reunlock} })();`)(...Object.values(deps));
         await finished;
@@ -221,4 +232,20 @@ it('re-derives the binding vault after a cache miss when it is the session one',
     // Another folder's vault, or a binding the session cannot place, goes back to the dialog.
     expect(await run('/home/u', '/home/u/other')).toEqual({ reDerived: false, adHoc: ['rclone-crypt', '/home/u/other'] });
     expect(await run(new Error('no session'), '/home/u/docs')).toEqual({ reDerived: false, adHoc: ['rclone-crypt', '/home/u/docs'] });
+});
+
+// The answer of the profile can come after a tab switch: the unlock, or the
+// dialog, would open on the tab that has the page by then.
+it.each(['/home/u/docs', '/home/u/other'])('opens nothing on the tab that took over during a cache miss (%s)', async (sessionScope) => {
+    const quotaConnectionRef = { current: 3 };
+    const { invoke } = overlayOf('/home/u');
+    const asked = vi.fn();
+    const deps = { sess: { savedServerId: 'S', cryptOverlayScope: sessionScope }, kind: 'rclone-crypt', currentRemotePath: '/home/u/docs',
+        invoke, isOverlayOfProfile, quotaConnectionRef, openAdHocCryptUnlock: vi.fn(), setPendingOverlayUnlock: vi.fn(), overlayReloadedVaultRef: { current: 'x' },
+        getEnabledProfileOverlay: async () => { quotaConnectionRef.current++; asked(); return { kind: 'rclone-crypt', anchor: '/home/u/docs' }; } };
+    new Function(...Object.keys(deps), `return (() => { ${reunlock} })();`)(...Object.values(deps));
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deps.setPendingOverlayUnlock).not.toHaveBeenCalled();
+    expect(deps.openAdHocCryptUnlock).not.toHaveBeenCalled();
 });

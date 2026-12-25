@@ -93,7 +93,13 @@ export function requestBody(request, sessionId) {
             ...(request.if_revision === undefined ? {} : { if_revision: request.if_revision }),
             ...(request.speed_percent === undefined ? {} : { speed_percent: request.speed_percent }) };
         const sessionId = ${JSON.stringify(sessionId)};
-        const prepared = await invoke('prepare_ai_tool_approval', { toolName, args, sessionId });
+        // One on the open connection is for that of the moment it is sent, the
+        // approval too. The others do not ask: the answer waits for a
+        // connection being closed.
+        const onConnection = ['disconnect', 'aerosync_compare'].includes(name) ||
+            (['navigate', 'refresh', 'select'].includes(name) && args.panel === 'remote') || (name === 'navigate' && args.panel === 'local');
+        const expectedGuiTarget = onConnection ? await invoke('provider_gui_target_epoch').catch(() => undefined) : undefined;
+        const prepared = await invoke('prepare_ai_tool_approval', { toolName, args, sessionId, expectedGuiTarget });
         let approvalGrantId;
         if (prepared.approvalRequired) {
             const grant = await invoke('grant_ai_tool_approval', { requestId: prepared.requestId,
@@ -101,5 +107,5 @@ export function requestBody(request, sessionId) {
             if (!grant.approved || !grant.grantId) throw Error('Native approval refused');
             approvalGrantId = grant.grantId;
         }
-        return await invoke('execute_ai_tool', { toolName, args, sessionId, approvalGrantId });`;
+        return await invoke('execute_ai_tool', { toolName, args, sessionId, approvalGrantId, expectedGuiTarget });`;
 }

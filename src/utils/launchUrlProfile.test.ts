@@ -922,6 +922,9 @@ describe('launchFolderToOpen', () => {
     // The open tab and the launch's last segment use that one matcher.
     expect(remote).toMatch(/const existingSession = reuseOpenTab\s*\? sessions\.find\(s => \(!urlHandlerAnswer \|\| !s\.connectionParams\?\.savedServerId \|\| s\.connectionParams\.savedServerId === urlHandlerAnswer\.profileId\)\s*&& isLaunchSession\(s\)\)/);
     expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
+    // The badge of the tab: whether the AWS tools' credentials send a token.
+    expect(remote).toContain('...(req.hasSessionToken ? { sendsSessionToken: true } : {}),');
+    expect(app).toContain('sendsSessionToken: effectiveParams.sendsSessionToken,');
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');
   });

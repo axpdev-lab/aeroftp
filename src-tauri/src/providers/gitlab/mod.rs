@@ -511,7 +511,7 @@ impl GitLabProvider {
             .bytes()
             .await
             .map_http_err(|e| ProviderError::TransferFailed(format!("Download failed: {}", e)))?;
-        tokio::fs::write(local_path, &bytes)
+        super::atomic_write::write_whole(local_path, &bytes)
             .await
             .map_err(|e| ProviderError::TransferFailed(format!("Failed to write file: {}", e)))?;
         log::info!(
@@ -920,7 +920,7 @@ impl StorageProvider for GitLabProvider {
             progress(total_size, total_size);
         }
 
-        tokio::fs::write(local_path, &bytes)
+        super::atomic_write::write_whole(local_path, &bytes)
             .await
             .map_err(|e| ProviderError::TransferFailed(format!("Failed to write file: {}", e)))?;
 
@@ -1564,6 +1564,46 @@ mod tests {
         assert!(provider.stat("/dir").await.unwrap().is_dir);
         assert!(provider.exists("/dir").await.unwrap());
         server.abort();
+    }
+
+    /// A download that fills the disk, of a repository file or of a release
+    /// asset, leaves the file it was to replace whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_that_fills_the_disk_keeps_the_file_there() {
+        use super::super::atomic_write::full_disk;
+        full_disk::run(
+            module_path!(),
+            "a_download_that_fills_the_disk_keeps_the_file_there",
+            async {
+                let app = axum::Router::new()
+                    .fallback(axum::routing::get(|| async { "g".repeat(full_disk::BODY) }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let api_base = format!("http://{addr}/api/v4");
+                let mut provider = GitLabProvider::new(GitLabConfig {
+                    token: "t".into(),
+                    api_base: api_base.clone(),
+                    project_path: "o/r".into(),
+                    branch: "main".into(),
+                    initial_path: None,
+                    accept_invalid_certs: false,
+                })
+                .unwrap();
+                provider.connected = true;
+                full_disk::keeps_the_file_there(&mut provider, "/a.txt").await;
+
+                let dir = tempfile::tempdir().unwrap();
+                let asset = dir.path().join("asset.zip");
+                std::fs::write(&asset, b"the user's file").unwrap();
+                let outcome = provider
+                    .download_release_asset(&format!("{api_base}/asset"), asset.to_str().unwrap())
+                    .await;
+                assert!(outcome.is_err(), "the disk is full");
+                assert_eq!(std::fs::read(&asset).unwrap(), b"the user's file");
+            },
+        );
     }
 
     /// A rename is a commit with a `move` action: onto its own path it sent

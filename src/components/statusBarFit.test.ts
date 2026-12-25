@@ -7,6 +7,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { connectionSecurity } from '../utils/connectionSecurity';
 
 vi.mock('../i18n', () => ({
     useTranslation: () => (key: string) => key,
@@ -68,8 +69,7 @@ const render = async (props: Record<string, unknown> = {}) => {
         isConnected: true,
         activePanel: 'remote',
         serverInfo: 'Google Drive',
-        connectionSecurity: 'secure',
-        secureProtocol: 'HTTPS',
+        security: connectionSecurity({ protocol: 'googledrive' }),
         storageQuota: { used: 15_600, total: 17_000, free: 1_400 },
         onScanUsed: () => {},
         onToggleTransferQueue: () => {},

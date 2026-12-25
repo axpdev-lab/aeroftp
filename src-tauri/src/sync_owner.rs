@@ -88,6 +88,11 @@ impl GuiOwnerContext {
         Ok(())
     }
 
+    /// See [`crate::user_partitions::GuiAccountSnapshot::selection_key`].
+    pub(crate) fn selection_key(&self) -> String {
+        self.account_snapshot.selection_key()
+    }
+
     pub(crate) fn user(&self) -> Option<i64> {
         self.user
     }

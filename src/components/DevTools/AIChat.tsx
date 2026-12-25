@@ -17,7 +17,8 @@ import { ToolApproval } from './ToolApproval';
 import { BatchToolApproval } from './BatchToolApproval';
 import { type Conversation, cleanupHistory, loadSession } from '../../utils/chatHistory';
 import { onVaultReady, secureGetWithFallback } from '../../utils/secureStorage';
-import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
+import { loadSavedServerProfiles, PROFILES_CHANGED_EVENT } from '../../utils/serverProfileStore';
+import { isTargetChangedRefusal } from '../../utils/targetChanged';
 import { sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { logger } from '../../utils/logger';
@@ -26,6 +27,7 @@ import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageW
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
+import { accountHistory, createTurnTargets, reviewedPlans } from './aiChatTurnTarget';
 import { analyzeToolError } from './aiChatToolRetry';
 import { buildExecutionLevels, executePipeline } from './aiChatToolPipeline';
 import { toolOutputBelongsToActiveTurn } from './aiChatToolOutput';
@@ -559,7 +561,7 @@ const TransferPlanReview: React.FC<{
     );
 };
 
-export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, localPath, appTheme = 'dark', providerType, isConnected, selectedFiles, serverHost, serverPort, serverUser, activeFilePanel, isCloudConnection, onFileMutation, editorFileName, editorFilePath, editorFileIsRemote, aiSettingsOpenRequest }) => {
+export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, localPath, appTheme = 'dark', providerType, isConnected, connectionOwner, selectedFiles, serverHost, serverPort, serverUser, activeFilePanel, isCloudConnection, onFileMutation, editorFileName, editorFilePath, editorFileIsRemote, editorFileOwner, aiSettingsOpenRequest, appLocked = false }) => {
     const t = useTranslation();
 
     // Conversation management (hook)
@@ -785,6 +787,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             activeStreamIdRef.current = null;
         }
         chatRequestsRef.current.cancel();
+        turnTargetsRef.current.end();
         if (streamUnlistenRef.current) {
             streamUnlistenRef.current();
             streamUnlistenRef.current = null;
@@ -921,6 +924,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const cancelRequestedDelegationIdRef = useRef<string | null>(null);
     // Non-streaming ai_chat calls in flight, cancelled in the backend by Stop.
     const chatRequestsRef = useRef(createChatRequests(invoke));
+    const turnTargetsRef = useRef(createTurnTargets(invoke));
     const streamUnlistenRef = useRef<(() => void) | null>(null);
     useTauriListener<{ requestId: string; event: DelegationEvent }>('ai-delegation-event', ({ payload }) => {
         if (!payload?.event || typeof payload.event.sequence !== 'number') return;
@@ -973,8 +977,16 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         const loader = mcpSnapshotLoader(invoke, setMcpServers);
         const load = () => { void loader.load(); };
         load();
+        const onProfilesChanged = (event: Event) => {
+            if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void loader.reset();
+        };
         window.addEventListener(MCP_SERVERS_CHANGED, load);
-        return () => { loader.stop(); window.removeEventListener(MCP_SERVERS_CHANGED, load); };
+        window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        return () => {
+            loader.stop();
+            window.removeEventListener(MCP_SERVERS_CHANGED, load);
+            window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        };
     }, []);
 
     const toolRegistry = useMemo(() => buildToolRegistry(pluginManifests, macros, mcpServers), [pluginManifests, macros, mcpServers]);
@@ -1474,6 +1486,66 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         void cleanupVoiceCapture();
     }, [cleanupVoiceCapture]);
 
+    // The turn, the delegation or the approval on screen was for a connection,
+    // or an account, that is no longer the one in use. It is not resumed.
+    const turnInProgressRef = useRef(false);
+    useLayoutEffect(() => {
+        turnInProgressRef.current = isLoading || pendingToolCalls.length > 0;
+    }, [isLoading, pendingToolCalls]);
+    const endTurnOfPreviousTarget = useCallback(() => {
+        const interrupted = turnInProgressRef.current;
+        cancelActiveStream();
+        setPendingToolCalls([]);
+        if (!interrupted) return;
+        turnInProgressRef.current = false;
+        dispatchAIStatus('idle');
+        setMessages(prev => [...prev, {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: t('ai.turnStoppedByConnection'),
+            timestamp: new Date(),
+        }]);
+    }, [cancelActiveStream, setMessages, t]);
+
+    // In the layout phase: an answer that arrives between the paint of the lock
+    // and an effect would still be handled as one of the turn.
+    useLayoutEffect(() => {
+        if (appLocked) endTurnOfPreviousTarget();
+    // Only the lock itself ends a turn, not a new identity of the callback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [appLocked]);
+
+    const endTurnRef = useRef(endTurnOfPreviousTarget);
+    useLayoutEffect(() => { endTurnRef.current = endTurnOfPreviousTarget; }, [endTurnOfPreviousTarget]);
+    useEffect(() => {
+        const onProfilesChanged = (event: Event) => {
+            if (!(event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) return;
+            // What one account allowed for the chat does not hold for the next.
+            sessionApprovedToolsRef.current.clear();
+            endTurnRef.current();
+        };
+        window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    }, []);
+    // The preview of an edit reads the file before the approval: a call of the
+    // turn as the others, so Stop ends it and a refused connection ends the turn.
+    const previewEdit = useCallback(async (args: Record<string, unknown>): Promise<unknown> => {
+        const turn = activeTurnRef.current;
+        try {
+            return await invoke('execute_ai_tool', {
+                toolName: 'preview_edit',
+                args,
+                sessionId: activeConversationId || undefined,
+                turnId: turn ?? undefined,
+                expectedGuiTarget: await turnTargetsRef.current.of(turn),
+                expectedAccount: await turnTargetsRef.current.accountOf(turn),
+            });
+        } catch (error) {
+            if (turn && turn === activeTurnRef.current && isTargetChangedRefusal(error)) endTurnRef.current();
+            throw error;
+        }
+    }, [activeConversationId]);
+
     // Execute a tool via unified provider-agnostic command (built-in or plugin)
     // Typed registry ownership chooses dispatch; backend approval remains authoritative.
     const executeToolByName = async (
@@ -1488,6 +1560,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             identityChanged: t('ai.error.toolIdentityChanged'),
         });
         assertCurrent();
+        const turnId = options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined;
         if (entry.source.kind === 'discovery') {
             const exposure = toolExposureRef.current;
             if (!exposure || exposure.scope !== activeTurnRef.current) throw new Error(t('ai.error.toolDiscoveryExpired'));
@@ -1546,6 +1619,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         requestId: preparation.requestId,
                         rememberForSession: !!options.rememberForSession && preparation.allowSessionGrant,
                         skipNativeDialog,
+                        turnId,
                     });
 
                     if (!grant.approved || !grant.grantId) {
@@ -1565,7 +1639,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     source: entry.source,
                     args,
                     sessionId: activeConversationId || undefined,
-                    turnId: options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined,
+                    turnId,
                     skipNativeDialog: !!options.panelApproved && (mode === 'expert' || mode === 'extreme'),
                     assertCurrent,
                     serialize: runSerializedBackendApproval,
@@ -1588,16 +1662,28 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             assertCurrent();
             dispatchAIStatus('tool-execution');
             try {
-                return await invoke('execute_ai_tool', {
-                    toolName,
-                    args,
-                    contextLocalPath: localPath || undefined,
-                    sessionId: activeConversationId || undefined,
-                    approvalGrantId,
-                    turnId: options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined,
-                });
+                const run = async () => {
+                    const target = await turnTargetsRef.current.of(turnId);
+                    const account = await turnTargetsRef.current.accountOf(turnId);
+                    assertCurrent();
+                    return await invoke<unknown>('execute_ai_tool', {
+                        toolName,
+                        args,
+                        contextLocalPath: localPath || undefined,
+                        sessionId: activeConversationId || undefined,
+                        approvalGrantId,
+                        turnId,
+                        expectedGuiTarget: target,
+                        expectedAccount: account,
+                    });
+                };
+                return toolName === 'gui_run'
+                    ? await turnTargetsRef.current.followGuiRun(turnId, run)
+                    : await run();
             } finally {
-                dispatchAIStatus('streaming');
+                // A turn stopped meanwhile has nothing left to stream.
+                if (activeTurnRef.current === turnId) dispatchAIStatus('streaming');
+                else if (!activeTurnRef.current) dispatchAIStatus('idle');
             }
         };
 
@@ -1608,6 +1694,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 args,
                 contextLocalPath: localPath || undefined,
                 sessionId: activeConversationId || undefined,
+                expectedGuiTarget: await turnTargetsRef.current.of(turnId),
+                expectedAccount: await turnTargetsRef.current.accountOf(turnId),
             });
         };
 
@@ -1640,6 +1728,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 requestId: preparation.requestId,
                 rememberForSession: !!options.rememberForSession && preparation.allowSessionGrant,
                 skipNativeDialog,
+                turnId,
             });
 
             if (!grant.approved || !grant.grantId) {
@@ -1772,6 +1861,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             : toolCall.args;
 
         try {
+            // Read before it runs: another tool of the same step can move the
+            // turn to another connection, and the plan was not made for that.
+            const reviewedFor = toolCall.toolName === 'generate_transfer_plan' ? await turnTargetsRef.current.held(options.turnScope) : undefined;
             const result = await executeToolByName(toolCall.toolName, executionArgs, options);
             if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
                 return 'Error: execution cancelled';
@@ -1848,6 +1940,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 toolResultData,
             };
             if (!publishToolMessage(resultMessage)) return 'Error: execution cancelled';
+            if (reviewedFor && transferPlanData) reviewedPlans.set(resultMessage.id, reviewedFor);
 
             // Refresh file panels after mutation tools
             const mutationTarget = getMutationTargetForTool(toolCall.toolName, executionArgs);
@@ -1879,6 +1972,11 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 return 'Error: execution cancelled';
             }
             const errorStr = error.message || error.toString();
+            if (options.turnScope && isTargetChangedRefusal(errorStr)) {
+                if (options.macroState) options.macroState.failed = true;
+                endTurnOfPreviousTarget();
+                return 'Error: execution cancelled';
+            }
             const strategy = analyzeToolError(toolCall.toolName, toolCall.args, errorStr);
 
             // Auto-retry for transient errors
@@ -1924,6 +2022,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     }
                     if (options.macroState) options.macroState.failed = true;
                     const exhaustedStr = retryError.message || retryError.toString();
+                    if (options.turnScope && isTargetChangedRefusal(exhaustedStr)) {
+                        endTurnOfPreviousTarget();
+                        return 'Error: execution cancelled';
+                    }
                     const errorMessage: Message = {
                         id: crypto.randomUUID(),
                         role: 'assistant',
@@ -1956,6 +2058,21 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             return null;
         }
     };
+
+    // What starts a turn of its own ends the one whose approval is still on
+    // screen, as a new message does: approved later, it would have no turn, and
+    // no connection, to run on. The chat says that its request was cancelled.
+    const leaveTurnOnScreen = useCallback(() => {
+        cancelActiveStream();
+        setPendingToolCalls([]);
+        if (pendingToolCalls.length === 0) return;
+        setMessages(prev => [...prev, {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: t('ai.mcpClient.errors.toolCancelled'),
+            timestamp: new Date(),
+        }]);
+    }, [cancelActiveStream, pendingToolCalls, setMessages, t]);
 
     const executeTransferPlan = useCallback(async (messageId: string, plan: TransferPlan, selectedOperationIds: string[]) => {
         if (isLoading) return;
@@ -1999,9 +2116,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         // A plan is its own turn (M9): without one its calls ran under
         // whatever turn the chat was on, Stop could not reach them, and a
         // later chat would have adopted the ones still queued.
+        leaveTurnOnScreen();
         const turnScope = crypto.randomUUID();
         activeTurnRef.current = turnScope;
         chatRequestsRef.current.setTurn(turnScope);
+        // On the server it was reviewed for, not on the one open by now.
+        turnTargetsRef.current.start(turnScope, reviewedPlans.get(messageId) ?? {});
         setExecutingTransferPlanId(messageId);
         setIsLoading(true);
         try {
@@ -2024,7 +2144,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 setIsLoading(false);
             }
         }
-    }, [executeTool, isLoading]);
+    }, [executeTool, isLoading, leaveTurnOnScreen]);
 
     // PERF-02: stable callbacks for the memoized ChatMessageRow. The row's
     // comparator deliberately ignores callback identity, so these read the latest
@@ -2303,10 +2423,14 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         const remoteProfiles = selectedRemoteWorkerIds
             .map(id => remoteWorkerProfiles.find(profile => profile.id === id))
             .filter((profile): profile is DelegatedRemoteProfile => Boolean(profile));
+        leaveTurnOnScreen();
         const requestId = crypto.randomUUID();
         activeDelegationIdRef.current = requestId;
         cancelRequestedDelegationIdRef.current = null;
         setDelegationView({ requestId, root: localPath, remoteProfiles, status: 'running', events: [], workers: [] });
+        // What it asks and what it answers stay in the chat, as a message does.
+        turnTargetsRef.current.start(requestId);
+        void accountHistory.of(messages, turnTargetsRef.current.accountOf(requestId));
         setMessages(previous => [...previous, {
             id: crypto.randomUUID(), role: 'user', content: goal, timestamp: new Date(),
         }]);
@@ -2412,6 +2536,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         // M9: the tools of this turn are sent with its id, so Stop can reach
         // the one running and refuse the ones not started.
         chatRequestsRef.current.setTurn(turnScope);
+        turnTargetsRef.current.start(turnScope);
+        // Before anything can fail or be stopped: the message stays in the chat.
+        const ownHistory = accountHistory.of(messages, turnTargetsRef.current.accountOf(turnScope));
         toolExposureRef.current = new ToolExposure(turnScope, toolRegistryRef.current);
         multiStepContextRef.current = null;
         setPendingToolCalls([]);
@@ -2458,6 +2585,19 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 throw new Error('No model selected. Click ⚙️ to configure a provider.');
             }
 
+            // The window can show a connection, and a file open in the editor,
+            // of the account that was in use before this one: the model is
+            // told only what belongs to the account sending the message.
+            const open = await turnTargetsRef.current.ownerOf(turnScope);
+            // The connection can be new and the page still on the one before.
+            const owner = open !== undefined && open === connectionOwner ? open : undefined;
+            const shown = owner === undefined ? {} : { providerType, isConnected, serverHost, serverPort, serverUser, selectedFiles };
+            const shownRemotePath = owner === undefined ? undefined : remotePath;
+            const shownPanel = activeFilePanel === 'remote' && owner === undefined ? undefined : activeFilePanel;
+            const editorShown = !editorFileIsRemote || (owner !== undefined && editorFileOwner === owner);
+
+            const ownMessages = await ownHistory;
+
             const attemptSend = async (activeModel: SelectedModel, fallbackFrom?: string): Promise<void> => {
                 const provider = settings.providers.find(p => p.id === activeModel.providerId);
                 if (!provider) {
@@ -2491,13 +2631,13 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 const taskType = detectTaskType(userMessage.content);
                 const relevantAgentMemory = await searchMemory(userMessage.content, 5);
                 const workspaceCtx = await buildCodingWorkspaceContext({
-                    projectPath,
+                    projectPath: localPath || shownRemotePath,
                     localPath,
-                    remotePath,
+                    remotePath: shownRemotePath,
                     projectContext: projectContextRef.current,
                     gitBranch: gitBranchRef.current,
                     gitSummary: gitSummaryRef.current,
-                    fileImports: fileImportsRef.current,
+                    fileImports: editorShown ? fileImportsRef.current : [],
                     ragIndex: ragIndexRef.current,
                     userPrompt: userMessage.content,
                 });
@@ -2524,10 +2664,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
                 // Build context-aware system prompt with Phase 3 data
                 const contextBlock = buildContextBlock({
-                    providerType, isConnected, serverHost, serverPort, serverUser,
-                    selectedFiles,
-                    activeFilePanel, isCloudConnection,
-                    editorFileName, editorFilePath,
+                    ...shown, isCloudConnection,
+                    connectionWithheld: isConnected && owner === undefined,
+                    activeFilePanel: shownPanel,
+                    ...(editorShown ? { editorFileName, editorFilePath } : {}),
                     ragIndex: ragIndexRef.current,
                     macros: [], // Deferred macro schemas are returned by tool_search.
                     agentMemory: relevantAgentMemory || agentMemory,
@@ -2559,7 +2699,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 const systemTokens = estimateTokens(systemPrompt);
                 const currentMsgTokens = estimateTokens(userMessage.content);
                 const { messages: windowMessages, historyTokens } = buildMessageWindow(
-                    messages, systemTokens, currentMsgTokens, contextBudget, smartCtx.totalEstimatedTokens,
+                    ownMessages, systemTokens, currentMsgTokens, contextBudget, smartCtx.totalEstimatedTokens,
                 );
 
                 // Phase 3: Update token budget indicator (#71)
@@ -3408,7 +3548,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             <ToolApproval
                                 toolCall={pendingToolCalls[0]}
                                 allTools={allTools}
-                                sessionId={activeConversationId || undefined}
+                                previewEdit={previewEdit}
                                 allowSessionApproval={agentMode !== 'safe'}
                                 onApprove={async (rememberForSession?: boolean) => {
                                     setIsLoading(true);
@@ -3444,7 +3584,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             <BatchToolApproval
                                 toolCalls={pendingToolCalls}
                                 allTools={allTools}
-                                sessionId={activeConversationId || undefined}
+                                previewEdit={previewEdit}
                                 onApproveAll={async () => {
                                     setIsLoading(true);
                                     const levels = buildExecutionLevels(pendingToolCalls);

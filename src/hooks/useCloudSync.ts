@@ -77,6 +77,8 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [isCloudActive, setIsCloudActive] = useState(false);
   const [isCloudPaused, setIsCloudPaused] = useState(false);
+  // Paused or disabled, with the transfers of the running cycle still ending.
+  const [cloudStopping, setCloudStopping] = useState(false);
   const [cloudServerName, setCloudServerName] = useState<string>('');
   const [cloudLastSync, setCloudLastSync] = useState<string | null>(null);
   const [cloudLocalFolder, setCloudLocalFolder] = useState<string>('');
@@ -253,8 +255,10 @@ export function useCloudSync(options: UseCloudSyncOptions) {
 
     // Listen for cloud sync status events: createTauriListener protects
     // against the orphan-listener race when cleanup fires before `listen()` resolves.
-    const unlistenStatus = createTauriListener<{ status: string; message: string }>('cloud-sync-status', (event) => {
+    const unlistenStatus = createTauriListener<{ status: string; message: string; finishing?: boolean }>('cloud-sync-status', (event) => {
       const { status, message } = event.payload;
+      // Before the debounce: the end of a stop repeats its status.
+      setCloudStopping(event.payload.finishing === true);
       const { activityLog: al, humanLog: hl, t: tr, cloudServerName: csn } = callbacksRef.current;
       logger.debug('Cloud status:', status, message);
 
@@ -479,6 +483,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     showCloudPanel,
     setShowCloudPanel,
     cloudSyncing,
+    cloudStopping,
     isCloudActive,
     isCloudPaused,
     cloudServerName,

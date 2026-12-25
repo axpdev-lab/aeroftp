@@ -2,7 +2,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { discoveryResetKey } from './DiscoverableTargetField';
+import { discoveryResetKey, regionFromDiscoveredTarget } from './DiscoverableTargetField';
+import { s3RegionFromPresetHost } from '../../providers';
+import selectorSource from '../ProtocolSelector.tsx?raw';
 import fieldSource from './DiscoverableTargetField.tsx?raw';
 import { withoutComments } from '../../utils/jsxTag';
 
@@ -38,7 +40,7 @@ describe('discovery is guarded against a stale reply', () => {
         expect(guarded, 'the epoch is never compared after the await').toBeGreaterThan(awaited);
         // The auto-select is the write that matters most, so it must sit behind
         // the guard, not before it.
-        expect(body.indexOf('onChange(discovered[0].value)')).toBeGreaterThan(guarded);
+        expect(body.indexOf('onChange(discovered[0].value, discovered[0])')).toBeGreaterThan(guarded);
     });
 
     it('bumps the epoch when the credentials change', () => {
@@ -49,5 +51,40 @@ describe('discovery is guarded against a stale reply', () => {
         const effectEnd = code.indexOf('}, [resetKey]);', reset);
         expect(effectEnd).toBeGreaterThan(reset);
         expect(code.slice(reset, effectEnd)).toContain('setLoading(false)');
+    });
+});
+
+describe('a fetched bucket brings its region', () => {
+    const telnyxRegions = [{ value: 'us-central-1' }, { value: 'eu-central-1' }];
+    const target = { value: 'aeroftp-telnyx', label: 'aeroftp-telnyx', region: 'eu-central-1' };
+
+    it('switches to the bucket region only when it differs and the preset offers it', () => {
+        expect(regionFromDiscoveredTarget(target, 'us-central-1', telnyxRegions)).toBe('eu-central-1');
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions)).toBeUndefined();
+        expect(regionFromDiscoveredTarget(target, 'us-central-1', [{ value: 'us-central-1' }])).toBeUndefined();
+        expect(regionFromDiscoveredTarget({ value: 'b', label: 'b' }, 'us-central-1', telnyxRegions)).toBeUndefined();
+        expect(regionFromDiscoveredTarget(undefined, 'us-central-1', telnyxRegions)).toBeUndefined();
+        expect(regionFromDiscoveredTarget(target, 'us-central-1', undefined)).toBeUndefined();
+    });
+
+    it('switches too when only the endpoint names another region', () => {
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, 'us-central-1')).toBe('eu-central-1');
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, 'eu-central-1')).toBeUndefined();
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, undefined)).toBeUndefined();
+        expect(s3RegionFromPresetHost('https://us-central-1.telnyxcloudstorage.com')).toBe('us-central-1');
+    });
+
+    it('passes the picked target to the form, which takes its region and endpoint', () => {
+        const field = withoutComments(fieldSource);
+        // Typing passes no target; leaving the field or Enter does.
+        expect(field).toContain('onChange={(event) => onChange(event.target.value)}');
+        expect(field).toContain('onBlur={settle}');
+        expect(field).toContain("if (event.key === 'Enter') settle();");
+        const selector = withoutComments(selectorSource);
+        const start = selector.indexOf('onChange={(bucket, target) => {');
+        expect(start).toBeGreaterThan(-1);
+        const handler = selector.slice(start, selector.indexOf('onDiscover={discoverS3Targets', start));
+        expect(handler).toMatch(/regionFromDiscoveredTarget\(\s*target, options\.region, regionField\?\.options, s3RegionFromPresetHost\(s3EndpointShown\),?\s*\)/);
+        expect(handler).toContain('resolveS3Endpoint(selectedProviderId, region, endpointExtraParams())');
     });
 });

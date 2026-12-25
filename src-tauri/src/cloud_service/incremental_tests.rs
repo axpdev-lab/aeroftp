@@ -3459,7 +3459,7 @@ async fn live_round(
     std::fs::write(root.join("dir/gone.txt"), b"deleted later").unwrap();
 
     // The baseline: a full sync, as the scheduler runs it.
-    let full = crate::cloud_service::run_pair_full_cycle(config.clone(), Some(store), None)
+    let full = crate::cloud_service::run_pair_full_cycle(config.clone(), Some(store), None, None)
         .await
         .map_err(|e| e.message)?;
     if !full.result.errors.is_empty() {
@@ -7402,4 +7402,63 @@ fn round5_fallback_ack_filtering_and_keepboth_pre_promotion_mutations() {
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
     });
+}
+
+/// The watcher pass measures a mass deletion as the full scan does: against the
+/// files that can cause one, not against the withheld ones.
+#[tokio::test]
+async fn withheld_files_do_not_hide_a_mass_deletion_from_the_watcher() {
+    for (withheld, deletes) in [(0, 8), (30, 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            setup_id: Some("one".into()),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        index.setup_id = Some("one".into());
+        let names: Vec<String> = (0..40).map(|i| format!("f{i:02}.txt")).collect();
+        for name in &names {
+            synced(&mut index, &remote, root.path(), name, b"data");
+        }
+        index.withheld_keys = names[40 - withheld..].iter().cloned().collect();
+        let deleted: Vec<&str> = names[..8].iter().map(String::as_str).collect();
+        for name in &deleted {
+            std::fs::remove_file(root.path().join(name)).unwrap();
+        }
+        let prepared = work(prep(&config, &index, &deleted));
+        let (run, _) = execute(&config, prepared, &mut remote, None).await;
+        let (result, _) = done(run);
+        assert_eq!(result.deleted, deletes, "{withheld} withheld");
+        assert_eq!(remote.state().files.len(), 40 - deletes as usize);
+    }
+}
+
+/// AeroCloud stopped before the pass reaches a deletion the watcher saw: the
+/// remote copy stays, and its baseline entry with it.
+#[tokio::test]
+async fn a_stop_holds_back_the_deletes_of_a_watcher_pass() {
+    for stopped in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        for name in ["keep.txt", "off.txt"] {
+            synced(&mut index, &remote, root.path(), name, b"data");
+        }
+        std::fs::remove_file(root.path().join("off.txt")).unwrap();
+        let plan = work(prep(&config, &index, &["off.txt"]));
+        let mut svc = CloudService::new();
+        svc.stop = Some(std::sync::Arc::new(move || stopped));
+        svc.init(config.clone()).await;
+        let (run, saved) = svc
+            .execute_incremental(&mut remote, plan, None)
+            .await
+            .unwrap();
+        let (result, failed) = done(run);
+        assert!(failed.is_empty() && result.errors.is_empty());
+        assert_eq!(result.deleted, u32::from(!stopped));
+        assert_eq!(remote.state().files.len(), 1 + usize::from(stopped));
+        assert_eq!(saved.files.contains_key("off.txt"), stopped);
+    }
 }

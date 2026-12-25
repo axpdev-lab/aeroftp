@@ -25,6 +25,7 @@ on:
       - 'src-tauri/Cargo.toml'
       - '.github/workflows/cli-smoke.yml'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
   pull_request:
     branches: [main]
     paths:
@@ -49,6 +50,7 @@ on:
       - 'src-tauri/Cargo.toml'
       - '.github/workflows/cli-smoke.yml'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
   workflow_dispatch:
 
 permissions:
@@ -361,8 +363,12 @@ jobs:
           echo "After:"; df -h /
 
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G: under the memory cap below the build used
+      # all but 1364 MB of the 11 GB of swap that 8G gives.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -402,9 +408,14 @@ jobs:
           # uninstrumented in Build's Rust tests step and in the nightly
           # telemetry workflow, so skipping them here loses no coverage signal.
           chmod +x ../.github/scripts/ci-resource-guard.sh
-          ../.github/scripts/ci-resource-guard.sh &
+          GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &
           echo "::group::Build instrumented targets"
-          cargo llvm-cov --no-report --all-targets -- --list > /dev/null
+          # The cap: on 2026-12-24 two runs in a row lost their runner in this
+          # build, at the point where available memory first ran out. Green
+          # builds went down to 547-711 MB available; with the cap at 12G two
+          # builds never went under 2963 MB and took no longer on the same CPU.
+          ../.github/scripts/with-memory-cap.sh \
+            cargo llvm-cov --no-report --all-targets -- --list > /dev/null
           echo "::endgroup::"
           echo "GUARD build finished $(date -u +%H:%M:%S)"
           cargo llvm-cov --no-report --all-targets -- \

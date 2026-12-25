@@ -253,8 +253,8 @@
             "profileConverted": "Vistun umbreytt",
             "convertUndone": "Vistun endurheimt",
             "undo": "Afturkalla",
-            "unstableTitle": "Tilraunaþjónustuaðili",
-            "unstableBody": "{provider} er ekki enn stöðugur og þjónustan gæti verið ótiltæk. Tengingin getur mistekist án þess að það sé þér að kenna.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Stuðningur við {provider} er nýr og hefur ekki enn verið prófaður til fulls í AeroFTP. Ef eitthvað virkar ekki eins og búist var við, láttu okkur þá vita.",
             "persistModeCredentials": "Muna auðkenni fyrir hverja samskiptareglu þessa reiknings",
             "persistModeCredentialsHint": "Eitt snið á reikning: heldur auðkennum hverrar samskiptareglu (API, WebDAV, S3, ...) vistuðum svo að ekki sé spurt aftur þegar skipt er um ham, jafnvel eftir endurræsingu. Geymt dulkóðað í hvelfingunni. Sjálfgefið slökkt.",
             "opendriveDefaultPrivacy": "Sjálfgefið næði fyrir nýja hluti",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Settu upp MEGAcmd fyrst",
                 "megacmdFetchUrlTitle": "Keyra {cmd} og fylla út vefslóðina sjálfkrafa",
                 "fetchUrl": "Sækja vefslóð",
-                "megacmdWebdavHint": "Notandanafni og lykilorði er sleppt viljandi. AeroFTP keyrir sjálft „{cmd}“ við tengingu til að ræsa brúna og lesa þetta vistfang: það má vera autt. „Sækja vefslóð“ er valfrjáls handvirk uppfærsla; breyttu gáttinni hér ef MEGAcmd notar sérsniðna gátt."
+                "megacmdWebdavHint": "Notandanafni og lykilorði er sleppt viljandi. AeroFTP keyrir sjálft „{cmd}“ við tengingu til að ræsa brúna og lesa þetta vistfang: það má vera autt. „Sækja vefslóð“ er valfrjáls handvirk uppfærsla; breyttu gáttinni hér ef MEGAcmd notar sérsniðna gátt.",
+                "dosyaApiKey": "API-lykill",
+                "dosyaApiKeyHint": "Prófíll > API-lyklar á dosya.dev. Lykill sem er festur við möppu virkar aðeins yfir WebDAV eða S3.",
+                "dosyaWorkspace": "Auðkenni vinnusvæðis (valfrjálst)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Aðeins nauðsynlegt þegar lykillinn nær til fleiri en eins vinnusvæðis. Skildu eftir autt til að nota það eina."
             },
             "manualStorageUnitLabel": "{label}-eining",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gera allt óopinbert",
             "dropboxRestoreLimit": "AeroFTP getur endurheimt endurheimtanlegar útgáfur skráa. Endurheimtu möppur úr Eyddum skrám á dropbox.com. Spurningarmerki þýðir að Dropbox hefur ekki greint gerð atriðisins.",
             "openWithDefaultApp": "Opna með sjálfgefnu forriti",
-            "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt."
+            "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt.",
+            "dosyaTrashTitle": "Dosya rusl"
         },
         "transfer": {
             "transferring": "Flytur...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive skýjageymsla um WebDAV",
             "discoverS3Drive": "S3-samhæft ský byggt á Storj (12 GB ókeypis). Staðlaða S3 API sýnir ekki geymslukvóta.",
             "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)",
+            "discoverDosya": "Dosya: S3-samhæfð geymsla á einum hnattrænum endapunkti, vinnusvæðið er bucket-ið (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverStrg": "STRG: S3-samhæfð geymsla í Amsterdam og Virginíu (10 GB ókeypis, greiðslukort nauðsynlegt)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis á US svæðunum)",
+            "discoverEdgeStorage": "Edge Storage: S3-samhæfð geymsla á einum endapunkti (5 GB ókeypis)",
+            "discoverAltareU3": "Altare U3: S3-samhæfð geymsla í US, EU og Asíu, ókeypis útgöngugögn (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverScaleway": "Scaleway Object Storage: S3-samhæfð geymsla í París, Amsterdam, Varsjá og Mílanó (90 daga prufutímabil)",
+            "discoverDosyaWebdav": "Dosya yfir WebDAV með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverGmxWebdav": "GMX skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
+            "discoverMailcomWebdav": "mail.com skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
+            "discoverDosyaSftp": "Dosya yfir SFTP með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "dosyaDesc": "Skýjageymsla með rusli, útgáfum og deilitenglum (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "dosyaTooltip": "Innbyggt API Dosya: tengstu með dos_ API-lykli úr Prófíll > API-lyklar",
+            "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Raddinnsláttur tilbúinn ({language}).",
             "voiceTranscriptionFailed": "Staðbundin umritun mistókst.",
             "voiceListeningLocally": "Hlustar staðbundið...",
-            "voiceMicrophoneFailed": "Ekki tókst að fá aðgang að hljóðnema."
+            "voiceMicrophoneFailed": "Ekki tókst að fá aðgang að hljóðnema.",
+            "turnStoppedByConnection": "Stöðvað: forritinu var læst eða tengingin breyttist. Sendu ný skilaboð til að halda áfram. Ef þú skiptir um reikning skaltu fyrst tengjast netþjóninum aftur."
         },
         "archive": {
             "passwordRequired": "Þetta skjalasafn er varið með lykilorði",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Eyða möppunni \"{name}\"?",
             "deleteFiles": "Eyða {count} skrám?",
             "deleteFolders": "Eyða {count} möppum?",
-            "deleteFilesAndFolders": "Eyða {files} skrám og {folders} möppum?"
+            "deleteFilesAndFolders": "Eyða {files} skrám og {folders} möppum?",
+            "deletePermanentNoVersioning": "Eyðingin er varanleg: útgáfustýring er ekki virk á þessari bucket, svo það er engin ruslafata til að endurheimta úr.",
+            "deletePermanentNoVersions": "Eyðingin er varanleg: þessi þjónusta geymir ekki fyrri útgáfur, svo það er engin ruslafata til að endurheimta úr.",
+            "deletePermanentNoTrash": "Eyðingin er varanleg: {protocol} er ekki með ruslafötu til að endurheimta úr.",
+            "deleteToDosyaTrash": "Eydd atriði fara í ruslafötu Dosya. Til að endurheimta þau skaltu opna þá ruslafötu úr Dosya API-prófíl."
         },
         "toolbar": {
             "localOnly": "Aðeins staðbundið",
@@ -5009,7 +5033,8 @@
                 "sharedAlbum": "Tengill á deilt albúm",
                 "megaPresignedS4": "Deilitengill / forundirrituð vefslóð (hám. 7 dagar fyrir S4)",
                 "autoPasswordExpiry": "Lykilorð (sjálfvirkt búið til) + gildistími",
-                "presigned": "Forundirrituð vefslóð (hám. 7 dagar)"
+                "presigned": "Forundirrituð vefslóð (hám. 7 dagar)",
+                "passwordExpiry": "Lykilorð + gildistími"
             }
         },
         "healthCheck": {
@@ -6639,6 +6664,12 @@
                     "apiDescription": "Innbyggt MEGA API með netfangi + lykilorði (+ valfrjálst TOTP). Allir eiginleikar: dulkóðun á biðlara, geymslukvóti, deilitenglar, smámyndir.",
                     "webdavDescription": "Staðbundin WebDAV-brú sem opinbera MEGAcmd CLI veitir, nafnlaus á 127.0.0.1. AeroFTP keyrir \"mega-webdav /\" fyrir þig við tengingu, svo það er ekkert handvirkt skref.",
                     "s4Description": "MEGA S4 hlutageymsla, S3-samhæfð (svæðin EU/CA). Aðgangslykill + leynilykill + fata. Krefst Pro-áskriftar."
+                },
+                "dosya": {
+                    "apiDescription": "Innbyggt API með dos_ API-lyklinum þínum: rusl, útgáfur, deilitenglar og afritun á þjóni",
+                    "s3Description": "S3-gátt með aðgangslyklapari, fyrir S3-verkfæri og bucket",
+                    "webdavDescription": "WebDAV með netfangi reikningsins þíns og API-lykli sem lykilorði",
+                    "sftpDescription": "SFTP með netfangi reikningsins þíns og API-lykli sem lykilorði"
                 }
             }
         },

@@ -130,6 +130,10 @@ pub trait ToolCtx: Send + Sync {
     fn session_id(&self) -> Option<&str> {
         None
     }
+    /// The open connection the chat turn of this call started on.
+    fn gui_target(&self) -> Option<u64> {
+        None
+    }
     fn tauri_app_handle(&self) -> Option<tauri::AppHandle> {
         None
     }

@@ -4,6 +4,8 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { isWithinCryptScope, resolveBoundCryptScope } from './cryptScope';
+import { isOverlayOfProfile } from './profileOverlayUnlock';
 
 /** The production takeover helper, run with the same refs and setters as the slice that calls it. */
 const RELEASE = app.slice(app.indexOf('  const releaseRemoteNavigation = useLatestCallback('), app.indexOf('  /** Puts the active session tab aside'));
@@ -23,6 +25,10 @@ function between(start: string, end: string, from = 0): string {
     if (a < 0 || b < 0) throw new Error(`Production navigation block missing: ${start}`);
     return app.slice(a, b);
 }
+
+/** The production function that puts a tab's overlay back, and what it asks the profile. */
+const REOPEN = between('  const showTabOverlayLocked = (', '  // P3.3 (phase 1)');
+const ofProfile = { isOverlayOfProfile, overlayKind: 'aerocrypt', activeBoundRemoteScope: '/Crypt', getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/Crypt' }) };
 
 function context() {
     const state = { loading: true, decrypting: true, reason: 'old /Crypt listing' as string | null };
@@ -61,9 +67,9 @@ describe('remote navigation takeover', () => {
         const unlock = new Promise<boolean>((resolve) => { finish = resolve; });
         const setOverlayDecrypting = vi.fn();
         const setLockedOverlayProfile = vi.fn();
-        const source = between('const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId,', 'reactivatedOverlayForNav = true;') + 'reactivatedOverlayForNav = true;';
-        const pending = run('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration;\n' + source, {
-            ...ctx, navId: 7, activeSession: { id: 'old-tab', savedServerId: 'old-profile', cryptOverlayKind: 'aerocrypt' },
+        const source = REOPEN + between('const reactivated = await reopenTabOverlay(activeSession,', 'reactivatedOverlayForNav = true;') + 'reactivatedOverlayForNav = true;';
+        const pending = run('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let targetLeft;\n' + source, {
+            ...ctx, ...ofProfile, navId: 7, activeSession: { id: 'old-tab', savedServerId: 'old-profile', cryptOverlayKind: 'aerocrypt' },
             maybeAutoUnlockProfileOverlay: () => unlock,
             setOverlayDecrypting, setPendingOverlayUnlock: vi.fn(), setLockedOverlayProfile,
             setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(),
@@ -96,6 +102,7 @@ it('switching to a plain target resets abandoned overlay decryption', async () =
     await run(app.slice(start + '      } else {'.length, end).replace(/}\s*$/, ''), {
         ...ctx, setRcloneCryptVaultId: vi.fn(), setAeroCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(),
         connectScope: { step: (fn: () => Promise<unknown>) => fn() }, invoke: vi.fn().mockResolvedValue(undefined),
+        targetSession: { remotePath: '/' }, isWithinCryptScope, resolveBoundCryptScope,
     });
     expect(state.decrypting).toBe(false);
 });
@@ -105,9 +112,9 @@ it.each(['old-log', 'newer-log'])('a stale scope-entry caller settles only its o
     const logRef = { current: liveId as string | null };
     const updateEntry = vi.fn();
     const closure = between('let navigationOverlayLogId: string | null = null;', "    try {\n      // Check if we're connected to a Provider");
-    const body = between('const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId,', '          setOverlayDecrypting(false);');
-    await expect(run(closure + body, {
-        overlayLogIdRef: logRef, humanLog: { updateEntry }, t: (key: string) => key,
+    const body = REOPEN + between('const reactivated = await reopenTabOverlay(activeSession,', '          if (!reactivated) {');
+    await expect(run('let navGeneration; let targetLeft;\n' + closure + body, {
+        ...ofProfile, overlayLogIdRef: logRef, humanLog: { updateEntry }, t: (key: string) => key,
         navId: 7, remoteNavCounter: { current: 8 }, activeSession: { savedServerId: 'old-profile' },
         maybeAutoUnlockProfileOverlay: async () => ({ openingLogId: 'old-log', generation: 42 }),
     })).resolves.toBeNull();

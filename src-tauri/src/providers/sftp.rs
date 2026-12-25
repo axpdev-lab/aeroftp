@@ -1090,6 +1090,32 @@ impl SshHandler {
     }
 }
 
+/// Check a server's key against the ones saved in `~/.ssh/known_hosts`.
+fn check_saved_host_key(host: &str, port: u16, key: &PublicKey) -> Result<bool, keys::Error> {
+    #[cfg(test)]
+    if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
+        return known_hosts::check_known_hosts_path(host, port, key, path);
+    }
+    known_hosts::check_known_hosts(host, port, key)
+}
+
+/// Save the key of a server trusted on first use in `~/.ssh/known_hosts`.
+fn save_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), keys::Error> {
+    #[cfg(test)]
+    if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
+        return known_hosts::learn_known_hosts_path(host, port, key, path);
+    }
+    known_hosts::learn_known_hosts(host, port, key)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The known_hosts file of the test running on this thread, so that
+    /// it neither reads nor writes the user's own.
+    pub(crate) static TEST_KNOWN_HOSTS: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Handler for SshHandler {
     type Error = russh::Error;
 
@@ -1129,7 +1155,7 @@ impl Handler for SshHandler {
             }
         };
         // Use russh's built-in known_hosts verification
-        match known_hosts::check_known_hosts(&self.host, self.port, server_public_key) {
+        match check_saved_host_key(&self.host, self.port, server_public_key) {
             Ok(true) => {
                 tracing::info!("SFTP: Host key verified for {}", self.host);
                 // U-02 slot populate: native rsync path pins against
@@ -1146,9 +1172,7 @@ impl Handler for SshHandler {
                         "SFTP: Auto-accepting host key for {} (--trust-host-key)",
                         self.host
                     );
-                    if let Err(e) =
-                        known_hosts::learn_known_hosts(&self.host, self.port, server_public_key)
-                    {
+                    if let Err(e) = save_host_key(&self.host, self.port, server_public_key) {
                         tracing::warn!("SFTP: Failed to save host key to known_hosts: {}", e);
                     }
                     if let Some(hex) = Self::compute_host_key_fingerprint_hex(server_public_key) {
@@ -1208,6 +1232,13 @@ pub(crate) enum SshAuthMethod {
     /// the delta login can only repeat `password`, so such a session gets
     /// no delta transport (its transfers use SFTP).
     PasswordKeyboardInteractive,
+    /// The key and then the password on the same connection, as a server that
+    /// asks for both wants them. The delta login gives one credential, so
+    /// such a session gets no delta transport either.
+    PrivateKeyAndPassword,
+    /// The same, with the password taken only as the answer to a
+    /// keyboard-interactive prompt.
+    PrivateKeyAndKeyboardInteractive,
 }
 
 /// The refusal of a server that wants a credential when the profile has
@@ -2210,11 +2241,17 @@ impl SftpProvider {
             .and_then(|spec| spec.pinned_auth_method);
         if matches!(
             pinned,
-            Some(SshAuthMethod::NoCredential | SshAuthMethod::PasswordKeyboardInteractive)
+            Some(
+                SshAuthMethod::NoCredential
+                    | SshAuthMethod::PasswordKeyboardInteractive
+                    | SshAuthMethod::PrivateKeyAndPassword
+                    | SshAuthMethod::PrivateKeyAndKeyboardInteractive
+            )
         ) {
             // Both delta adapters open a separate SSH login and neither is
-            // given a way to repeat the session's `none` login here. Use the
-            // pinned SFTP transfer path for these sessions instead.
+            // given a way to repeat the session's `none` login here, or one
+            // that takes two credentials. Use the pinned SFTP transfer path
+            // for these sessions instead.
             return None;
         }
         let pinned_private_key = if pinned == Some(SshAuthMethod::PrivateKey) {
@@ -2531,6 +2568,24 @@ impl SftpProvider {
         entry
     }
 
+    /// Refuse a local file over the server's upload ceiling
+    /// ([`sftp_upload_ceiling`]) before a connection is dialled or a byte is
+    /// sent. Only a capped host pays for the stat; a file that cannot be read
+    /// is left to the upload's own open, which reports it.
+    async fn check_upload_ceiling(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<(), ProviderError> {
+        if sftp_upload_ceiling(&self.config.host).is_none() {
+            return Ok(());
+        }
+        match tokio::fs::metadata(local_path).await {
+            Ok(meta) => refuse_over_upload_ceiling(&self.config.host, remote_path, meta.len()),
+            Err(_) => Ok(()),
+        }
+    }
+
     async fn verify_remote_upload_size(
         &self,
         sftp: &SftpChannel,
@@ -2638,6 +2693,45 @@ pub fn scp_fallback_allowed(config: &ProviderConfig) -> bool {
         .is_none_or(|v| v != "false")
 }
 
+/// The most bytes one Dosya SFTP upload can carry (352 MiB).
+const DOSYA_SFTP_UPLOAD_CEILING: u64 = 352 * 1024 * 1024;
+
+/// True for a server whose RMDIR deletes a folder together with its content
+/// instead of refusing a non-empty one: `rmdir` lists first there. Today that
+/// is Dosya's gateway, the same host as [`sftp_upload_ceiling`].
+pub(crate) fn rmdir_takes_contents(host: &str) -> bool {
+    sftp_upload_ceiling(host).is_some()
+}
+
+/// The largest file one upload can carry on an SFTP gateway that caps it.
+///
+/// Dosya's gateway (`sftp.dosya.dev`, port 2222) buffers an upload until its
+/// CLOSE and refuses a write past 352 MiB ("write past the 352 MB per-file
+/// limit") after every byte before it was sent, and it resumes no upload.
+/// Its published host key, for the trust prompt: ED25519
+/// `SHA256:on10rX3hp/rGeg5i9oZ6OUb5+mPgMKmvT/oH1U1k5Mw`. The host is matched
+/// whole, in any case and without its root dot: a lookalike names no cap.
+fn sftp_upload_ceiling(host: &str) -> Option<u64> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (host == "sftp.dosya.dev").then_some(DOSYA_SFTP_UPLOAD_CEILING)
+}
+
+/// `FileTooLarge` when `size` is over the host's upload ceiling
+/// ([`sftp_upload_ceiling`]), naming the size and the cap.
+fn refuse_over_upload_ceiling(
+    host: &str,
+    remote_path: &str,
+    size: u64,
+) -> Result<(), ProviderError> {
+    match sftp_upload_ceiling(host) {
+        Some(max) if size > max => Err(ProviderError::FileTooLarge(format!(
+            "{remote_path} has {size} bytes, and this SFTP server takes at most {} MiB ({max} bytes) in one upload",
+            max / (1024 * 1024)
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Dial `config.host`, verify its host key, and log in.
 ///
 /// Every SSH connection of an SFTP or SCP profile is made here, so the two
@@ -2653,6 +2747,32 @@ pub(crate) async fn ssh_login_pinned(
     private_key: Arc<std::sync::OnceLock<Arc<keys::PrivateKey>>>,
     auth_method: Arc<std::sync::OnceLock<SshAuthMethod>>,
 ) -> Result<Handle<SshHandler>, ProviderError> {
+    let addr = format!("{}:{}", config.host, config.port);
+    ssh_login_over(
+        config,
+        compression,
+        host_key_sha256_hex,
+        private_key,
+        auth_method,
+        |ssh_config, handler| client::connect(ssh_config, addr, handler),
+    )
+    .await
+}
+
+/// [`ssh_login_pinned`] on the connection `dial` makes with the SSH settings
+/// and the host-key check it is given, for a caller that must be able to end
+/// the connection by itself (the SSH terminal).
+pub(crate) async fn ssh_login_over<Dialing>(
+    config: &SftpConfig,
+    compression: bool,
+    host_key_sha256_hex: Arc<std::sync::OnceLock<String>>,
+    private_key: Arc<std::sync::OnceLock<Arc<keys::PrivateKey>>>,
+    auth_method: Arc<std::sync::OnceLock<SshAuthMethod>>,
+    dial: impl FnOnce(Arc<Config>, SshHandler) -> Dialing,
+) -> Result<Handle<SshHandler>, ProviderError>
+where
+    Dialing: std::future::Future<Output = Result<Handle<SshHandler>, russh::Error>>,
+{
     // Create SSH config with keepalive to prevent server from closing connection
     let preferred = if compression {
         tracing::info!("SSH: compression enabled (zlib@openssh.com)");
@@ -2670,11 +2790,9 @@ pub(crate) async fn ssh_login_pinned(
     let ssh_config = sftp_ssh_client_config(config.timeout_secs, preferred);
 
     // Connect to SSH server
-    let addr = format!("{}:{}", config.host, config.port);
     let host_key_refusal = Arc::new(std::sync::OnceLock::new());
-    let mut handle = client::connect(
+    let mut handle = dial(
         Arc::new(ssh_config),
-        &addr,
         SshHandler::with_trust_and_slot(
             &config.host,
             config.port,
@@ -2714,61 +2832,45 @@ pub(crate) async fn ssh_login_pinned(
     };
     let method = select_auth_method(config, pinned, none_accepted)?;
     let mut via_keyboard_interactive = false;
+    let mut after_key = false;
     // The key this login offers: the session's pinned one, or the file's,
     // held here until the server accepts it (P1).
     let mut offered_key = None;
     let authenticated = if method == SshAuthMethod::NoCredential {
         true
-    } else if method == SshAuthMethod::PrivateKey {
+    } else if matches!(
+        method,
+        SshAuthMethod::PrivateKey
+            | SshAuthMethod::PrivateKeyAndPassword
+            | SshAuthMethod::PrivateKeyAndKeyboardInteractive
+    ) {
         // Try key-based authentication
         let key = captured_key(config, &private_key)?;
         offered_key = Some(key.clone());
-        authenticate_with_key(config, &mut handle, key).await?
-    } else if let Some(password) = &config.password {
-        // Try password authentication first, then keyboard-interactive as fallback
-        use russh::client::KeyboardInteractiveAuthResponse;
-        use secrecy::ExposeSecret;
-        let pw = password.expose_secret().to_string();
-        let result = handle
-            .authenticate_password(&config.username, &pw)
-            .await
-            .map_err(|e| {
-                ProviderError::AuthenticationFailed(format!("Password auth failed: {}", e))
-            })?;
-        if matches!(result, AuthResult::Success) {
-            true
-        } else {
-            via_keyboard_interactive = true;
-            // Fallback: keyboard-interactive (many servers like SourceForge require this)
-            tracing::info!("SSH: Password auth not accepted, trying keyboard-interactive...");
-            let ki_result = handle
-                .authenticate_keyboard_interactive_start(&config.username, None::<String>)
-                .await
-                .map_err(|e| {
-                    ProviderError::AuthenticationFailed(format!(
-                        "Keyboard-interactive auth failed: {}",
-                        e
-                    ))
-                })?;
-            match ki_result {
-                KeyboardInteractiveAuthResponse::Success => true,
-                KeyboardInteractiveAuthResponse::Failure { .. } => false,
-                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                    // Server asks for responses - send password for each prompt
-                    let responses: Vec<String> = prompts.iter().map(|_| pw.clone()).collect();
-                    let resp = handle
-                        .authenticate_keyboard_interactive_respond(responses)
-                        .await
-                        .map_err(|e| {
-                            ProviderError::AuthenticationFailed(format!(
-                                "Keyboard-interactive respond failed: {}",
-                                e
-                            ))
-                        })?;
-                    matches!(resp, KeyboardInteractiveAuthResponse::Success)
+        match authenticate_with_key(config, &mut handle, key).await? {
+            KeyLogin::Accepted => true,
+            KeyLogin::Refused => false,
+            // The key is the first of two factors: the password goes on this
+            // same connection, since a new one would start from the key again.
+            KeyLogin::MoreNeeded => match &config.password {
+                Some(password) => {
+                    tracing::info!("SSH: key accepted, the server also asks for the password");
+                    after_key = true;
+                    let login = authenticate_with_password(config, &mut handle, password).await?;
+                    via_keyboard_interactive =
+                        matches!(login, Some(PasswordLogin::KeyboardInteractive));
+                    login.is_some()
                 }
-            }
+                None => {
+                    let refusal = PASSWORD_ALSO_WANTED.to_string();
+                    return Err(ProviderError::AuthenticationFailed(refusal));
+                }
+            },
         }
+    } else if let Some(password) = &config.password {
+        let login = authenticate_with_password(config, &mut handle, password).await?;
+        via_keyboard_interactive = matches!(login, Some(PasswordLogin::KeyboardInteractive));
+        login.is_some()
     } else {
         return Err(ProviderError::AuthenticationFailed(
             NO_CREDENTIAL_CONFIGURED.to_string(),
@@ -2782,7 +2884,8 @@ pub(crate) async fn ssh_login_pinned(
     }
 
     // Record the method that really got in: a password the server took only
-    // as a keyboard-interactive answer is not a `password` login.
+    // as a keyboard-interactive answer is not a `password` login, alone or
+    // after the key.
     let succeeded = if matches!(
         method,
         SshAuthMethod::Password | SshAuthMethod::PasswordKeyboardInteractive
@@ -2792,8 +2895,16 @@ pub(crate) async fn ssh_login_pinned(
         } else {
             SshAuthMethod::Password
         }
-    } else {
+    } else if after_key {
+        if via_keyboard_interactive {
+            SshAuthMethod::PrivateKeyAndKeyboardInteractive
+        } else {
+            SshAuthMethod::PrivateKeyAndPassword
+        }
+    } else if method == SshAuthMethod::NoCredential {
         method
+    } else {
+        SshAuthMethod::PrivateKey
     };
     // A redial must get in the way the session did: another method (the
     // server now takes the password only as a keyboard-interactive answer,
@@ -2851,12 +2962,79 @@ fn captured_key(
     Ok(Arc::new(key_pair))
 }
 
+/// The refusal of a server that takes the key as the first of two factors
+/// when the profile has no password.
+const PASSWORD_ALSO_WANTED: &str =
+    "The server accepted the key and also asks for a password, and none is set";
+
+/// How a server took the password.
+enum PasswordLogin {
+    Password,
+    /// Only as the answer to a keyboard-interactive prompt.
+    KeyboardInteractive,
+}
+
+/// Log in with the password, then with keyboard-interactive as a fallback:
+/// many servers, SourceForge among them, take it only there. `None` when the
+/// server refuses both.
+async fn authenticate_with_password(
+    config: &SftpConfig,
+    handle: &mut Handle<SshHandler>,
+    password: &secrecy::SecretString,
+) -> Result<Option<PasswordLogin>, ProviderError> {
+    use russh::client::KeyboardInteractiveAuthResponse;
+    use secrecy::ExposeSecret;
+    let pw = password.expose_secret().to_string();
+    let result = handle
+        .authenticate_password(&config.username, &pw)
+        .await
+        .map_err(|e| ProviderError::AuthenticationFailed(format!("Password auth failed: {}", e)))?;
+    if matches!(result, AuthResult::Success) {
+        return Ok(Some(PasswordLogin::Password));
+    }
+    tracing::info!("SSH: Password auth not accepted, trying keyboard-interactive...");
+    let ki_result = handle
+        .authenticate_keyboard_interactive_start(&config.username, None::<String>)
+        .await
+        .map_err(|e| {
+            ProviderError::AuthenticationFailed(format!("Keyboard-interactive auth failed: {}", e))
+        })?;
+    let accepted = match ki_result {
+        KeyboardInteractiveAuthResponse::Success => true,
+        KeyboardInteractiveAuthResponse::Failure { .. } => false,
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+            // Server asks for responses - send password for each prompt
+            let responses: Vec<String> = prompts.iter().map(|_| pw.clone()).collect();
+            let resp = handle
+                .authenticate_keyboard_interactive_respond(responses)
+                .await
+                .map_err(|e| {
+                    ProviderError::AuthenticationFailed(format!(
+                        "Keyboard-interactive respond failed: {}",
+                        e
+                    ))
+                })?;
+            matches!(resp, KeyboardInteractiveAuthResponse::Success)
+        }
+    };
+    Ok(accepted.then_some(PasswordLogin::KeyboardInteractive))
+}
+
+/// What the server said of the key.
+enum KeyLogin {
+    Accepted,
+    /// Accepted as the first of two factors (`partial success`, RFC 4252
+    /// section 5.1): the login goes on with another credential.
+    MoreNeeded,
+    Refused,
+}
+
 /// Authenticate using SSH private key
 async fn authenticate_with_key(
     config: &SftpConfig,
     handle: &mut Handle<SshHandler>,
     key_pair: Arc<keys::PrivateKey>,
-) -> Result<bool, ProviderError> {
+) -> Result<KeyLogin, ProviderError> {
     // A1 finding: RSA keys authenticated with `None` (= ssh-rsa /
     // SHA-1) are rejected by OpenSSH 8.8+ because RSA-SHA1 is
     // disabled by default. We have to negotiate rsa-sha2-512 or
@@ -2883,7 +3061,11 @@ async fn authenticate_with_key(
             .authenticate_publickey(&config.username, key_with_hash)
             .await
         {
-            Ok(AuthResult::Success) => return Ok(true),
+            Ok(AuthResult::Success) => return Ok(KeyLogin::Accepted),
+            Ok(AuthResult::Failure {
+                partial_success: true,
+                ..
+            }) => return Ok(KeyLogin::MoreNeeded),
             Ok(AuthResult::Failure { .. }) => {
                 // Next hash algorithm; OpenSSH returns this for
                 // "publickey accepted but signature algo rejected".
@@ -2901,8 +3083,9 @@ async fn authenticate_with_key(
             "Key authentication failed after RSA SHA-512/256/1 negotiation attempts: {err}"
         )));
     }
-    Ok(false)
+    Ok(KeyLogin::Refused)
 }
+
 /// The folder a session opens in: the profile's start folder, resolved from
 /// the login folder (`docs` is `~/docs`, as OpenSSH, WinSCP and rclone read
 /// it), or the login folder when there is none. SFTP read `docs` from `/`
@@ -3013,9 +3196,10 @@ impl StorageProvider for SftpProvider {
     }
 
     /// `SSH_FXP_RMDIR` (and `rmdir` in SCP mode) is refused by the server for
-    /// a directory that is not empty, and SFTP keeps no trash.
+    /// a directory that is not empty, and SFTP keeps no trash. Not on a server
+    /// whose RMDIR takes the content along ([`rmdir_takes_contents`]).
     fn rmdir_is_final_and_empty_only(&self) -> bool {
-        true
+        !rmdir_takes_contents(&self.config.host)
     }
 
     fn provider_type(&self) -> ProviderType {
@@ -4121,6 +4305,9 @@ impl StorageProvider for SftpProvider {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        // Before the SCP hand-off too: the cap is the server's, whichever
+        // channel would carry the bytes.
+        self.check_upload_ceiling(local_path, remote_path).await?;
         in_scp_mode!(self.upload(local_path, remote_path, on_progress).await);
         self.ensure_connected().await?;
         let sftp = self.get_sftp()?;
@@ -4284,7 +4471,9 @@ impl StorageProvider for SftpProvider {
     /// (the GUI "Resume" action), so the remote partial is not re-sent.
     fn supports_resume_upload_append(&self) -> bool {
         in_scp_mode!(self.supports_resume_upload_append());
-        true
+        // Dosya buffers an SFTP upload until close and refuses an append,
+        // so an interrupted upload starts over instead of resuming.
+        sftp_upload_ceiling(&self.config.host).is_none()
     }
 
     fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
@@ -4308,6 +4497,8 @@ impl StorageProvider for SftpProvider {
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        // The whole file counts: an append would cross the same cap.
+        self.check_upload_ceiling(local_path, remote_path).await?;
         in_scp_mode!(
             self.resume_upload(local_path, remote_path, offset, on_progress)
                 .await
@@ -4526,6 +4717,11 @@ impl StorageProvider for SftpProvider {
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
         in_scp_mode!(self.rmdir(path).await);
+        // Dosya's SFTP gateway removes a folder with its content on RMDIR
+        // (vendor docs), so the refusal below never comes: look first.
+        if rmdir_takes_contents(&self.config.host) {
+            self.refuse_non_empty_dir(path).await?;
+        }
         let sftp = self.get_sftp()?;
         let full_path = self.normalize_path(path);
 
@@ -7698,6 +7894,114 @@ mod tests {
     }
 
     #[test]
+    fn dosya_sftp_caps_one_upload_at_352_mib() {
+        let max = 352 * 1024 * 1024;
+        assert_eq!(super::DOSYA_SFTP_UPLOAD_CEILING, max);
+        for host in [
+            "sftp.dosya.dev",
+            "SFTP.Dosya.DEV",
+            "sftp.dosya.dev.",
+            " sftp.dosya.dev ",
+        ] {
+            assert_eq!(super::sftp_upload_ceiling(host), Some(max), "{host}");
+        }
+        for host in [
+            "sftp.dosya.dev.example",
+            "notsftp.dosya.dev",
+            "x.sftp.dosya.dev",
+            "api.dosya.dev",
+            "example.com",
+            "",
+        ] {
+            assert_eq!(super::sftp_upload_ceiling(host), None, "{host}");
+        }
+        assert!(super::refuse_over_upload_ceiling("sftp.dosya.dev", "/ws/a", max).is_ok());
+        assert!(super::refuse_over_upload_ceiling("example.com", "/a", max + 1).is_ok());
+        match super::refuse_over_upload_ceiling("sftp.dosya.dev", "/ws/a.bin", max + 1) {
+            Err(ProviderError::FileTooLarge(message)) => {
+                assert!(message.contains(&(max + 1).to_string()), "{message}");
+                assert!(message.contains("352 MiB"), "{message}");
+                assert!(message.contains("/ws/a.bin"), "{message}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_dosya_gateway_is_listed_before_an_rmdir() {
+        assert!(rmdir_takes_contents("sftp.dosya.dev"));
+        assert!(rmdir_takes_contents("SFTP.Dosya.Dev."));
+        assert!(!rmdir_takes_contents("sftp.dosya.dev.example"));
+        assert!(!rmdir_takes_contents("sftp.example.com"));
+    }
+
+    #[test]
+    fn a_dosya_host_does_not_offer_upload_append() {
+        let make = |host: &str| {
+            SftpProvider::new(SftpConfig {
+                host: host.to_string(),
+                port: 2222,
+                username: "alice@example.com".to_string(),
+                password: Some(secrecy::SecretString::from("dos_test".to_string())),
+                private_key_path: None,
+                key_passphrase: None,
+                initial_path: None,
+                timeout_secs: 30,
+                trust_unknown_hosts: false,
+            })
+        };
+        assert!(!make("sftp.dosya.dev").supports_resume_upload_append());
+        assert!(make("sftp.example.com").supports_resume_upload_append());
+    }
+
+    /// The refusal comes before any dial: a provider that was never
+    /// connected answers `FileTooLarge`, not `NotConnected`, for a file over
+    /// the cap, on a plain upload and on a resume.
+    #[tokio::test]
+    async fn a_dosya_upload_over_the_cap_is_refused_before_any_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        // Sparse: no 352 MiB written to the test disk.
+        file.set_len(super::DOSYA_SFTP_UPLOAD_CEILING + 1).unwrap();
+        drop(file);
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"x").unwrap();
+        let config = |host: &str| SftpConfig {
+            host: host.to_string(),
+            port: 2222,
+            username: "alice@example.com".to_string(),
+            password: Some(secrecy::SecretString::from("dos_test".to_string())),
+            private_key_path: None,
+            key_passphrase: None,
+            initial_path: None,
+            timeout_secs: 30,
+            trust_unknown_hosts: false,
+        };
+        let big = big.to_str().unwrap();
+        let small = small.to_str().unwrap();
+        let mut dosya = SftpProvider::new(config("sftp.dosya.dev"));
+        assert!(matches!(
+            dosya.upload(big, "/ws/big.bin", None).await,
+            Err(ProviderError::FileTooLarge(_))
+        ));
+        assert!(matches!(
+            dosya.resume_upload(big, "/ws/big.bin", 10, None).await,
+            Err(ProviderError::FileTooLarge(_))
+        ));
+        // Under the cap, or on another host, the upload goes on to connect.
+        assert!(matches!(
+            dosya.upload(small, "/ws/small.bin", None).await,
+            Err(ProviderError::NotConnected)
+        ));
+        let mut other = SftpProvider::new(config("example.com"));
+        assert!(matches!(
+            other.upload(big, "/big.bin", None).await,
+            Err(ProviderError::NotConnected)
+        ));
+    }
+
+    #[test]
     fn sftp_scans_in_parallel_only_once_a_connection_spec_exists() {
         let config = SftpConfig {
             host: "example.com".to_string(),
@@ -8045,6 +8349,22 @@ mod tests {
             .unwrap()
             .pinned_auth_method = Some(SshAuthMethod::PrivateKey);
         assert!(provider.rsync_config_for_delta(None).is_none());
+        // Neither does a server that wanted the key and the password, however
+        // it took the password: the delta login gives one of them.
+        for method in [
+            SshAuthMethod::PrivateKeyAndPassword,
+            SshAuthMethod::PrivateKeyAndKeyboardInteractive,
+        ] {
+            provider
+                .connection_spec
+                .as_mut()
+                .unwrap()
+                .pinned_auth_method = Some(method);
+            assert!(
+                provider.rsync_config_for_delta(None).is_none(),
+                "{method:?}"
+            );
+        }
         provider
             .connection_spec
             .as_mut()
@@ -10089,6 +10409,26 @@ mod tests {
                 "{listings:?}: {removed:?}"
             );
         }
+    }
+
+    /// The gateway that removes a folder with its content is asked for an
+    /// empty one only: the provider refuses the other before the RMDIR.
+    #[tokio::test]
+    async fn an_rmdir_on_the_dosya_gateway_never_reaches_a_folder_with_content() {
+        const LISTINGS: Listings = &[("/x", &["a.txt"]), ("/empty", &[])];
+        let (mut provider, removed) = provider_on_a_tree_server(LISTINGS).await;
+        provider.config.host = "sftp.dosya.dev".to_string();
+        let refused = provider.rmdir("/x").await;
+        assert!(
+            matches!(refused, Err(ProviderError::DirectoryNotEmpty(_))),
+            "{refused:?}"
+        );
+        assert!(removed.lock().unwrap().is_empty(), "{removed:?}");
+        provider
+            .rmdir("/empty")
+            .await
+            .expect("an empty folder goes");
+        assert_eq!(removed.lock().unwrap().len(), 1, "{removed:?}");
     }
 
     /// The folder searched fails as a listing of it fails. A folder under it

@@ -253,8 +253,8 @@
             "profileConverted": "Profila bihurtuta",
             "convertUndone": "Profila berreskuratuta",
             "undo": "Desegin",
-            "unstableTitle": "Hornitzaile esperimentala",
-            "unstableBody": "{provider} oraindik ez da egonkorra eta zerbitzua eskuragarri ez egotea gerta daiteke. Konexioak huts egin dezake zure errurik gabe.",
+            "unstableTitle": "Beta",
+            "unstableBody": "{provider} euskarria berria da eta oraindik ez da guztiz probatu AeroFTP-n. Zerbait espero bezala ez badabil, jakinarazi iezaguzu, mesedez.",
             "persistModeCredentials": "Gogoratu kontu honetako protokolo bakoitzaren kredentzialak",
             "persistModeCredentialsHint": "Profil bat kontu bakoitzeko: protokolo bakoitzaren kredentzialak (API, WebDAV, S3, ...) gordeta mantentzen ditu, modua aldatzeak berriz galde ez dezan, berrabiarazi ondoren ere. Kutxa gotorrean zifratuta gordetzen da. Lehenetsita desaktibatuta.",
             "opendriveDefaultPrivacy": "Elementu berrien lehenetsitako pribatutasuna",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Konfiguratu MEGAcmd lehenik",
                 "megacmdFetchUrlTitle": "Exekutatu {cmd} eta bete URLa automatikoki",
                 "fetchUrl": "Eskuratu URLa",
-                "megacmdWebdavHint": "Erabiltzaile-izena eta pasahitza nahita kendu dira. AeroFTPk berak exekutatzen du \"{cmd}\" konektatzean, zubia abiarazteko eta helbide hau irakurtzeko: hutsik utz dezakezu. \"Eskuratu URLa\" aukerako eskuzko freskatze bat da; aldatu ataka hemen MEGAcmd-ek ataka pertsonalizatu bat erabiltzen badu."
+                "megacmdWebdavHint": "Erabiltzaile-izena eta pasahitza nahita kendu dira. AeroFTPk berak exekutatzen du \"{cmd}\" konektatzean, zubia abiarazteko eta helbide hau irakurtzeko: hutsik utz dezakezu. \"Eskuratu URLa\" aukerako eskuzko freskatze bat da; aldatu ataka hemen MEGAcmd-ek ataka pertsonalizatu bat erabiltzen badu.",
+                "dosyaApiKey": "API gakoa",
+                "dosyaApiKeyHint": "Profila > API gakoak dosya.dev-en. Karpeta bati ainguratutako gakoak WebDAV edo S3 bidez soilik funtzionatzen du.",
+                "dosyaWorkspace": "Lan-eremuaren IDa (aukerakoa)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Gakoak lan-eremu bat baino gehiagotara iristen denean soilik behar da. Utzi hutsik bakarra erabiltzeko."
             },
             "manualStorageUnitLabel": "{label} unitatea",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Egin denak pribatu",
             "dropboxRestoreLimit": "AeroFTP-k fitxategien bertsio berreskuragarriak lehenera ditzake. Berreskuratu karpetak dropbox.com-eko Ezabatutako fitxategiak ataletik. Galdera-markak esan nahi du Dropbox-ek ez duela elementu mota identifikatu.",
             "openWithDefaultApp": "Ireki aplikazio lehenetsiarekin",
-            "extractHereUncheckedConfirm": "{name} barruko izenak ezin dira erauzi aurretik irakurri, beraz AeroFTP-k ezin du egiaztatu «Erauzi hemen» aukerak karpeta honetan zer gainidatziko lukeen. «Erauzi karpetara» aukerak ez du inoiz ezer gainidatziko."
+            "extractHereUncheckedConfirm": "{name} barruko izenak ezin dira erauzi aurretik irakurri, beraz AeroFTP-k ezin du egiaztatu «Erauzi hemen» aukerak karpeta honetan zer gainidatziko lukeen. «Erauzi karpetara» aukerak ez du inoiz ezer gainidatziko.",
+            "dosyaTrashTitle": "Dosya zakarrontzia"
         },
         "transfer": {
             "transferring": "Transferitzen...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
             "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
             "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)",
+            "discoverDosya": "Dosya: S3-rekin bateragarria den biltegiratzea amaierako puntu global bakarrean, lan-eremua bucket-a da (5 GB doan, txartelik gabe)",
+            "discoverStrg": "STRG: S3-rekin bateragarria den biltegiratzea Amsterdamen eta Virginian (10 GB doan, txartela behar da)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-rekin bateragarria den biltegiratzea 6 eskualdetan (10 GB doan US eskualdeetan)",
+            "discoverEdgeStorage": "Edge Storage: S3-rekin bateragarria den biltegiratzea amaierako puntu bakar batean (5 GB doan)",
+            "discoverAltareU3": "Altare U3: S3-rekin bateragarria den biltegiratzea US, EU eta Asian, datu-irteera doan (10 GB doan, txartelik gabe)",
+            "discoverScaleway": "Scaleway Object Storage: S3-rekin bateragarria den biltegiratzea Parisen, Amsterdamen, Varsovian eta Milanen (90 eguneko proba)",
+            "discoverDosyaWebdav": "Dosya WebDAV bidez API gako batekin (5 GB doan, txartelik gabe)",
+            "discoverGmxWebdav": "GMX hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)",
+            "discoverMailcomWebdav": "mail.com hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)",
+            "discoverDosyaSftp": "Dosya SFTP bidez API gako batekin (5 GB doan, txartelik gabe)",
+            "dosyaDesc": "Hodeiko biltegiratzea zakarrontziarekin, bertsioekin eta partekatzeko estekekin (5 GB doan, txartelik gabe)",
+            "dosyaTooltip": "Dosya API natiboa: konektatu Profila > API gakoak ataleko dos_ API gako batekin",
+            "discoverDosyaApi": "Dosya bere API natiboaren bidez API gako batekin: zakarrontzia, bertsioak eta partekatzeko estekak (5 GB doan, txartelik gabe)",
             "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Ahots-sarrera prest ({language}).",
             "voiceTranscriptionFailed": "Transkripzio lokalak huts egin du.",
             "voiceListeningLocally": "Lokalki entzuten...",
-            "voiceMicrophoneFailed": "Ezin da mikrofonoa atzitu."
+            "voiceMicrophoneFailed": "Ezin da mikrofonoa atzitu.",
+            "turnStoppedByConnection": "Gelditu da: aplikazioa blokeatu da edo konexioa aldatu da. Bidali mezu berri bat jarraitzeko. Kontua aldatu baduzu, konektatu berriro zerbitzarira lehenik."
         },
         "archive": {
             "passwordRequired": "Artxibo hau pasahitzarekin babestuta dago",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "\"{name}\" karpeta ezabatu?",
             "deleteFiles": "{count} fitxategi ezabatu?",
             "deleteFolders": "{count} karpeta ezabatu?",
-            "deleteFilesAndFolders": "{files} fitxategi eta {folders} karpeta ezabatu?"
+            "deleteFilesAndFolders": "{files} fitxategi eta {folders} karpeta ezabatu?",
+            "deletePermanentNoVersioning": "Ezabatzea betirako da: bertsioen kudeaketa ez dago gaituta bucket honetan, beraz ez dago zakarrontzirik bertatik leheneratzeko.",
+            "deletePermanentNoVersions": "Ezabatzea betirako da: zerbitzu honek ez du aurreko bertsiorik gordetzen, beraz ez dago zakarrontzirik bertatik leheneratzeko.",
+            "deletePermanentNoTrash": "Ezabatzea betirako da: {protocol} protokoloak ez du zakarrontzirik bertatik leheneratzeko.",
+            "deleteToDosyaTrash": "Ezabatutako elementuak Dosya zerbitzuko zakarrontzira doaz. Leheneratzeko, ireki zakarrontzi hori Dosya API profil batetik."
         },
         "toolbar": {
             "localOnly": "Tokikoa soilik",
@@ -5009,7 +5033,8 @@
                 "sharedAlbum": "Partekatutako albumaren esteka",
                 "megaPresignedS4": "Partekatze-esteka / aurrez sinatutako URLa (gehienez 7 egun S4rako)",
                 "autoPasswordExpiry": "Pasahitza (automatikoki sortua) + iraungitzea",
-                "presigned": "Aurrez sinatutako URLa (gehienez 7 egun)"
+                "presigned": "Aurrez sinatutako URLa (gehienez 7 egun)",
+                "passwordExpiry": "Pasahitza + iraungitzea"
             }
         },
         "healthCheck": {
@@ -6639,6 +6664,12 @@
                     "apiDescription": "MEGA API natiboa posta elektronikoa + pasahitzarekin (+ aukerako TOTP). Funtzio guztiak: bezero aldeko zifratzea, biltegiratze-kuota, partekatze-estekak, miniaturak.",
                     "webdavDescription": "MEGAcmd CLI ofizialak zerbitzatzen duen tokiko WebDAV zubia, anonimoa 127.0.0.1 helbidean. AeroFTPk \"mega-webdav /\" exekutatzen du zure partez konektatzean, beraz ez dago urrats manualik.",
                     "s4Description": "MEGA S4 objektu-biltegiratzea, S3rekin bateragarria (EU/CA eskualdeak). Sarbide-gakoa + gako sekretua + bucketa. Pro plana behar da."
+                },
+                "dosya": {
+                    "apiDescription": "API natiboa zure dos_ API gakoarekin: zakarrontzia, bertsioak, partekatzeko estekak eta zerbitzari aldeko kopia",
+                    "s3Description": "S3 atebidea sarbide-gako bikote batekin, S3 tresnetarako eta bucket-etarako",
+                    "webdavDescription": "WebDAV zure kontuko helbide elektronikoarekin eta API gako bat pasahitz gisa",
+                    "sftpDescription": "SFTP zure kontuko helbide elektronikoarekin eta API gako bat pasahitz gisa"
                 }
             }
         },

@@ -13,8 +13,12 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
 5. Windows workflows purge transient whisper-rs-sys build artifacts before
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
+7. The two heaviest Linux builds (coverage in cli-smoke.yml, linux-validate in
+   build.yml) run under with-memory-cap.sh, and coverage keeps the guard's
+   floor on available memory and its 12G of extra swap.
 
-Read as text, except the publish-series test, which reads the Linux matrix
+Read as text, except the memory cap tests, which read their steps by parsed
+YAML key, and the publish-series test, which reads the Linux matrix
 entry, the publish job runner and its AppImage source series by parsed YAML
 key, with a strict loader that rejects duplicate keys, and fails clearly when
 PyYAML is unavailable instead of falling back to key order or regex.
@@ -1316,6 +1320,160 @@ jobs:
             self.assertIn("serde-98765432", remaining_crates)
             for c in remaining_crates:
                 self.assertFalse(c.startswith("whisper-rs-sys-"))
+
+
+def shell_commands(run):
+    """The lines of a run script as bash reads them: continued lines joined
+    with nothing in between, whole-line comments dropped (a comment does not
+    continue), and only then runs of blanks made one space."""
+    commands = []
+    pending = ""
+    for line in run.split("\n"):
+        if not pending and line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1]
+            continue
+        command = " ".join((pending + line).split())
+        pending = ""
+        if command:
+            commands.append(command)
+    return commands
+
+
+class TestMemoryCapPolicy(unittest.TestCase):
+    """Without these settings the builds starve the runner, and its log is lost.
+
+    Whole steps and whole commands are compared, in order: a piece of text can
+    still be there when the setting has no effect any more (a second command
+    after the capped one, a step switched off, a guard started too late).
+    """
+
+    ADD_SWAP = {"name": "Add swap", "uses": "./.github/actions/add-swap"}
+    # The runs after the build use what it compiled. Any other command has to be
+    # added here on purpose, so a build outside the cap cannot slip in.
+    COVERAGE_COMMANDS = [
+        "chmod +x ../.github/scripts/ci-resource-guard.sh",
+        "GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &",
+        'echo "::group::Build instrumented targets"',
+        "../.github/scripts/with-memory-cap.sh cargo llvm-cov --no-report --all-targets -- --list > /dev/null",
+        'echo "::endgroup::"',
+        'echo "GUARD build finished $(date -u +%H:%M:%S)"',
+        "cargo llvm-cov --no-report --all-targets --"
+        " --skip batch_dag_respects_file_slot_concurrency"
+        " --skip batch_dag_independent_file_overlap_for_enabled_executor"
+        " --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool",
+        "cargo llvm-cov report --lcov --output-path lcov.info",
+        "cargo llvm-cov report --summary-only --fail-under-lines 10 | tee coverage-summary.txt",
+    ]
+    LINUX_VALIDATE_BUILD = [
+        "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test --locked --no-run --jobs 1",
+    ]
+
+    def read(self, workflow):
+        return (WORKFLOWS_DIR / workflow).read_text(encoding="utf-8")
+
+    def build_step(self, text, source, job, name, add_swap):
+        """The build step without its script, and the script's commands. The
+        swap must be added before it, by exactly the given step."""
+        steps = load_parsed_yaml(text, source)["jobs"][job]["steps"]
+        swap = find_parsed_step(steps, "Add swap", source)
+        build = find_parsed_step(steps, name, source)
+        self.assertEqual(swap, add_swap)
+        self.assertLess(steps.index(swap), steps.index(build), "the swap must be there before the build")
+        # The size of the cap is with-memory-cap.sh's own default: nothing in
+        # the workflow, at any level, may change it.
+        self.assertNotIn("MEMORY_CAP", text)
+        settings = {k: v for k, v in build.items() if k not in ("run", "timeout-minutes")}
+        return settings, shell_commands(build["run"])
+
+    def check_coverage(self, text):
+        settings, commands = self.build_step(
+            text, "cli-smoke.yml", "coverage", "Generate coverage", {**self.ADD_SWAP, "with": {"size": "12G"}}
+        )
+        self.assertEqual(settings, {"name": "Generate coverage", "working-directory": "src-tauri", "shell": "bash"})
+        self.assertEqual(commands, self.COVERAGE_COMMANDS)
+        self.assertEqual(text.count("GUARD_"), 1, "only the guard's own command may set its floors")
+
+    def check_linux_validate(self, text):
+        settings, commands = self.build_step(
+            text, "build.yml", "linux-validate", "Compile all Rust tests", self.ADD_SWAP
+        )
+        self.assertEqual(settings, {"name": "Compile all Rust tests", "working-directory": "src-tauri"})
+        self.assertEqual(commands, self.LINUX_VALIDATE_BUILD)
+
+    def assert_each_change_is_rejected(self, check, text, changes):
+        check(text)
+        for name, (old, new) in changes.items():
+            with self.subTest(name):
+                self.assertEqual(text.count(old), 1, f"the case must change exactly one place: {old!r}")
+                with self.assertRaises(AssertionError):
+                    check(text.replace(old, new))
+
+    def test_coverage_builds_under_the_cap_with_its_guard_and_swap(self):
+        cap = "          ../.github/scripts/with-memory-cap.sh \\\n            cargo llvm-cov"
+        guard = "          GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &\n"
+        build_end = "--all-targets -- --list > /dev/null\n"
+        build = "          cargo llvm-cov --no-report --features extra --no-run\n"
+        last = "| tee coverage-summary.txt\n"
+        swap = "      - name: Add swap\n        uses: ./.github/actions/add-swap\n        with:\n          size: 12G\n"
+        step = "      - name: Generate coverage\n"
+        text = self.read("cli-smoke.yml")
+        self.assert_each_change_is_rejected(self.check_coverage, text, {
+            "no cap": (cap, "          cargo llvm-cov"),
+            "only a first command under the cap": (cap, cap.replace("cargo llvm-cov", "cargo fetch && cargo llvm-cov")),
+            "comment between the cap and the build": (cap, cap.replace("\\\n", "\\\n          # note\n")),
+            "a word split over two lines": ("--all-targets -- --list", "--all-targets --\\\n          --list"),
+            "a build outside the cap after the capped one": (build_end, build_end + build),
+            "a build outside the cap at the end": (last, last + build),
+            "cap of another size": (step, step + "        env:\n          MEMORY_CAP: 15G\n"),
+            "build step switched off": (step, step + "        if: false\n"),
+            "no memory floor": ("GUARD_RAM_FLOOR_MB=1000 ", ""),
+            "memory floor set to zero": ("GUARD_RAM_FLOOR_MB=1000", "GUARD_RAM_FLOOR_MB=0"),
+            "guard that is never reached": (guard, "          if false; then\n" + guard + "          fi\n"),
+            "guard in a function nobody calls": (guard, "          guard() {\n" + guard + "          }\n"),
+            "script that ends before the guard": (guard, "          exit 0\n" + guard),
+            "swap of the default size": ("        with:\n          size: 12G\n", ""),
+            "swap switched off": (swap, swap + "        if: false\n"),
+            "swap allowed to fail": (swap, swap + "        continue-on-error: true\n"),
+            "no swap": (swap, ""),
+        })
+        after_the_build = text.replace(guard, "").replace(build_end, build_end + guard)
+        self.assertEqual(after_the_build.count(guard), 1)
+        with self.assertRaises(AssertionError):
+            self.check_coverage(after_the_build)
+        artifacts = "      - name: Upload coverage artifacts\n"
+        swap_last = text.replace(swap, "").replace(artifacts, swap + artifacts)
+        self.assertEqual(swap_last.count(swap), 1)
+        with self.assertRaises(AssertionError):
+            self.check_coverage(swap_last)
+
+    def test_linux_validate_builds_its_tests_under_the_cap_with_swap(self):
+        cap = "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test"
+        command = self.LINUX_VALIDATE_BUILD[0]
+        swap = "      - name: Add swap\n        uses: ./.github/actions/add-swap\n"
+        step = "      - name: Compile all Rust tests\n"
+        run_step = "      - name: Run all Rust tests\n"
+        text = self.read("build.yml")
+        self.assert_each_change_is_rejected(self.check_linux_validate, text, {
+            "no cap": (cap, "/usr/bin/time -v cargo test"),
+            "only a first command under the cap": (cap, cap.replace("cargo test", "cargo fetch && cargo test")),
+            "a word split over two lines": (
+                f"run: {command}\n",
+                "run: |\n          " + command.replace("--jobs 1", "--jobs\\\n          1") + "\n",
+            ),
+            "a second build after the capped one": ("--no-run --jobs 1\n", "--no-run --jobs 1; cargo test --no-run\n"),
+            "cap of another size": (step, step + "        env:\n          MEMORY_CAP: 15G\n"),
+            "build step switched off": (step, step + "        if: false\n"),
+            "build step allowed to fail": (step, step + "        continue-on-error: true\n"),
+            "swap switched off": (swap, swap + "        if: false\n"),
+            "swap allowed to fail": (swap, swap + "        continue-on-error: true\n"),
+            "no swap": (swap, ""),
+        })
+        swap_last = text.replace(swap, "").replace(run_step, swap + run_step)
+        self.assertEqual(swap_last.count(swap), 1)
+        with self.assertRaises(AssertionError):
+            self.check_linux_validate(swap_last)
 
 
 class TestAppImageDependencyResolver(unittest.TestCase):

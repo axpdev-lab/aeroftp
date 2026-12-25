@@ -9,6 +9,7 @@
 import { presetConnectionOptions, connectionProfileDefaults } from '../providers/connectionManifest';
 import React, { useState, useEffect, useRef, useMemo, useId, useLayoutEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { connectionSecurity } from '../utils/connectionSecurity';
 import { countedOAuthLogin, oauthLoginKey } from '../utils/oauthLogins';
 import { latestSettledBackendSwapToken, swapBackend } from '../hooks/useOAuth2';
 import { ProtonModeSwitchDialog } from './ProtonModeSwitchDialog';
@@ -16,7 +17,7 @@ import { protonModeOf, runProtonModeSwitch, type ProtonSwitchPlan } from '../uti
 import { pickFile, pickSave } from '../utils/pickPath';
 import { gitlabInstanceOf, gitlabOptionsForServer, namesSelfHostedGitLab } from '../utils/gitlabWeb';
 import { FolderOpen, ChevronDown, Save, Copy, Cloud, Check, Settings, Clock, Folder, X, Lock, Eye, EyeOff, ExternalLink, Shield, ShieldCheck, HandHeart, KeyRound, Loader2, Image, Info, Pencil, Link2, ArrowRightLeft, RefreshCw, Usb } from 'lucide-react';
-import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile } from '../types';
+import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile, telnyxFormCredentials } from '../types';
 import type { CryptSecretForm } from '../types';
 import { cryptSecretForms, hydratedSecretForms, secretFormsHalfRecorded } from '../utils/cryptSecretForm';
 import { expandUsernameInPath, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
@@ -57,7 +58,7 @@ import { OAuthConnect } from './OAuthConnect';
 import { AlertDialog } from './Dialogs';
 import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
-import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, ProviderConfig } from '../providers';
+import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, s3PresetCredentialLabel, ProviderConfig } from '../providers';
 import { isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
@@ -455,6 +456,27 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const credentialProvider = credentialPresetId ? getProviderById(credentialPresetId) : null;
     const usernameField = credentialProvider?.fields?.find(f => f.key === 'username');
     const passwordField = credentialProvider?.fields?.find(f => f.key === 'password');
+
+    // Telnyx asks only the API key: the form has no username field, and the
+    // profile's `username` is the label derived from the key, written as the
+    // key changes. The latest params are read again when the digest arrives,
+    // so an edit made meanwhile is kept and a key changed since is not labelled.
+    const telnyxKeyOnly = protocol === 's3' && credentialProvider?.id === 'telnyx';
+    const latestParamsRef = useRef(connectionParams);
+    useLayoutEffect(() => { latestParamsRef.current = connectionParams; }, [connectionParams]);
+    useEffect(() => {
+        if (!telnyxKeyOnly) return;
+        const { username, password } = connectionParams;
+        let live = true;
+        void telnyxFormCredentials(username, password).then((credentials) => {
+            const latest = latestParamsRef.current;
+            if (!live || !credentials || latest.password !== password || latest.username !== username) return;
+            if (credentials.username === username && credentials.password === password) return;
+            onConnectionParamsChange({ ...latest, ...credentials });
+        });
+        return () => { live = false; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- relabel only when the credentials or the preset change
+    }, [telnyxKeyOnly, connectionParams.username, connectionParams.password]);
     const usernamePatternIssue = fieldPatternIssue(usernameField, connectionParams.username);
     const passwordPatternIssue = fieldPatternIssue(passwordField, connectionParams.password);
     // A preset's own text names a control of this form by reference, resolved
@@ -1407,6 +1429,13 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // same for a manual connect, #128 item E).
         window.dispatchEvent(new CustomEvent('aeroftp-cancel-totp-autoretry'));
 
+        // The effect above labels the key when its digest arrives, which can be
+        // after this click: the label and the key saved are the ones of the key
+        // in the form now.
+        const telnyxCredentials = protocol === 's3' && telnyxKeyOnly
+            ? await telnyxFormCredentials(connectionParams.username, connectionParams.password)
+            : null;
+        const passwordToSave = telnyxCredentials?.password ?? connectionParams.password;
         const normalizedParams = protocol === 'mtp'
             ? {
                 ...connectionParams,
@@ -1421,7 +1450,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 ...connectionParams,
                 server: connectionParams.server || connectionProfileDefaults(protocol, connectionParams.providerId).server,
                 port: connectionParams.port || connectionProfileDefaults(protocol, connectionParams.providerId).port,
-                username: connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
+                username: telnyxCredentials?.username || connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
                 providerId: connectionParams.providerId || connectionProfileDefaults(protocol, connectionParams.providerId).providerId,
             };
 
@@ -1486,7 +1515,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 }
                 if (switched.kind === 'switched') protonInitialPath = switched.initialPath;
             }
-            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, passwordToSave, credentials.write);
             const prevProfile = existingServers.find((s) => s.id === editingProfileId);
             const filenKeyStored = await stashFilenApiKey(editingProfileId, optionsToSave, prevProfile?.hasStoredFilenApiKey, credentials.write);
             // #389: `server_<id>` holds the password of the profile's active mode
@@ -1529,7 +1558,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                         username: protocol === 'mtp' ? '' : normalizedParams.username,
                         hasStoredCredential: protocol === 'mtp'
                             ? false
-                            : (credentialStored || (s.hasStoredCredential && !connectionParams.password && !passwordExplicitlyCleared)),
+                            : (credentialStored || (s.hasStoredCredential && !passwordToSave && !passwordExplicitlyCleared)),
                         hasStoredFilenApiKey: filenKeyStored,
                         protocol: protocol as ProviderType,
                         options: protocol === 'mtp' ? undefined : optionsToSave,
@@ -1587,7 +1616,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             }
         } else if (saveConnection) {
             const newId = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
-            const credentialStored = await tryStoreCredential(`server_${newId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${newId}`, passwordToSave, credentials.write);
             const filenKeyStored = await stashFilenApiKey(newId, optionsToSave, undefined, credentials.write);
             const newName = connectionName || normalizedParams.server || protocol;
             const duplicate = findDuplicateProfile(
@@ -2818,7 +2847,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     // Dynamic username label based on protocol
     const getUsernameLabel = () => {
         if (protocol === 'peer') return t('aeroShare.dialog.aliasLabel');
-        if (protocol === 's3') return t('connection.accessKeyId');
+        // An S3 preset may name its own credential (Telnyx: a profile label, never
+        // the API key); only a preset without one reads the generic label.
+        if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'username') ?? t('connection.accessKeyId');
         if (protocol === 'azure') return t('connection.azureAccountName');
         if (protocol === 'github') return t('github.ownerRepo');
         if (protocol === 'gitlab') return t('gitlab.projectPath');
@@ -2889,7 +2920,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
     // Dynamic password label based on protocol
     const getPasswordLabel = () => {
-        if (protocol === 's3') return t('connection.secretAccessKey');
+        if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'password') ?? t('connection.secretAccessKey');
         if (protocol === 'azure') return t('connection.azureAccessKey');
         if (protocol === 'github') return t('github.personalAccessToken');
         if (protocol === 'gitlab') return t('gitlab.accessToken');
@@ -3949,7 +3980,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             value={protocol}
                             onChange={handleProtocolChange}
                             disabled={loading}
-                            ftpTlsMode={connectionParams.options?.tlsMode}
+                            transportInsecure={['insecure', 'local'].includes(connectionSecurity({ ...connectionParams, protocol })?.level ?? '')}
                             allowedProtocols={editingProfileId && SWITCHABLE_PROTOCOLS.includes(protocol as ProviderType) ? SWITCHABLE_PROTOCOLS : undefined}
                         />
                         )}
@@ -6289,7 +6320,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         )}
                                         {(() => {
                                             const isNonGenericS3 = protocol === 's3' && selectedProviderId && !getProviderById(selectedProviderId)?.isGeneric;
-                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric;
+                                            // An address the user completes is no managed endpoint: it is
+                                            // shown here, with its help, and not in Advanced Options.
+                                            const serverHelp = selectedProvider?.serverCompletedByUser
+                                                ? selectedProvider.fields?.find(f => f.key === 'server')?.helpText : undefined;
+                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric
+                                                && !selectedProvider.serverCompletedByUser;
                                             // Reinforce the preset: a preset endpoint stays hidden from the
                                             // main form in EVERY mode (add and edit), so switching modes in
                                             // edit behaves like add and the managed endpoint is never shown
@@ -6321,6 +6357,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 </div>
                                             );
                                             return (
+                                                <div>
                                                 <div className="flex gap-2">
                                                     <div className="flex-1 min-w-0">
                                                         <div className="flex items-center gap-2 mb-1.5">
@@ -6349,6 +6386,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                             readOnly={!!hasPresetServer}
                                                         />
                                                     </div>
+                                                </div>
+                                                {serverHelp && <p className="text-xs text-gray-500 mt-1">{presetText(serverHelp)}</p>}
                                                 </div>
                                             );
                                         })()}
@@ -6400,6 +6439,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 </div>
                                             </div>
                                         )}
+                                        {!telnyxKeyOnly && (
                                         <div>
                                             {renderUsernameLabel()}
                                             <div className="relative">
@@ -6426,6 +6466,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <p className="text-xs text-gray-500 mt-1">{presetText(usernameField.helpText)}</p>
                                             )}
                                         </div>
+                                        )}
                                         {/* Password: not applicable to an AeroShare friend (peer carries
                                             no password; the binding rides in options.peer*). */}
                                         {!isPeer && (
@@ -6437,7 +6478,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className={`w-full px-4 py-2.5 ${isFilenDesktopBridge ? 'pr-20' : 'pr-12'} bg-gray-50 dark:bg-gray-700 border rounded-lg text-sm ${filenBridgeCredentialIssue ? 'border-amber-500' : passwordPatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'}`}
-                                                    placeholder={t('connection.passwordPlaceholder')}
+                                                    placeholder={protocol === 's3' && passwordField?.placeholder ? presetText(passwordField.placeholder) : t('connection.passwordPlaceholder')}
                                                     maxLength={isFilenDesktopBridge ? FILEN_BRIDGE_MAX_LENGTH : undefined}
                                                     aria-invalid={!!filenBridgeCredentialIssue || !!passwordPatternIssue}
                                                 />
@@ -6558,7 +6599,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             // Server/Port row is hidden for a preset provider in both, so edit
                                             // must expose the managed endpoint here too (collapsed, unlock-
                                             // gated), matching add mode and keeping it overridable.
-                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric;
+                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric
+                                                && !selectedProvider.serverCompletedByUser;
                                             // Z.4.5 R1: providers marked `serverLocked` ALWAYS surface the
                                             // accordion (even in edit mode) because the main Server/Port
                                             // row is unconditionally hidden for them. Without this branch

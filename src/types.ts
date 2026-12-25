@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { canonicalPresetId } from './providers/connectionManifest';
+import { maskCredential } from './utils/maskCredential';
 
 // Remote file from FTP server
 export interface RemoteFile {
@@ -379,6 +380,94 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
   return !preset || !S3_PRESETS_WITHOUT_OBJECT_TAGS.has(preset);
 };
 
+/**
+ * Telnyx's access key id is the account API key, and a SigV4 presigned URL
+ * carries it in `X-Amz-Credential`, so the backend refuses its share links.
+ * The menu hides the entry for the preset and for any profile whose endpoint
+ * is a Telnyx host (a Custom S3 profile carries no preset id): the same
+ * domain-boundary match as `s3_vendor_limits.rs`.
+ */
+const isOnDomain = (server: string | null | undefined, domain: string): boolean => {
+  const raw = (server ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/:?#]/)[0].replace(/\.$/, '');
+  return host === domain || host.endsWith(`.${domain}`);
+};
+const isTelnyxEndpoint = (server?: string | null): boolean => isOnDomain(server, 'telnyxcloudstorage.com');
+
+/** Whether a saved S3 profile signs with a Telnyx API key: by preset or by address (`bridge_shared::is_telnyx_s3_profile`). */
+export const isTelnyxS3Profile = (
+  profile: Pick<ServerProfile, 'protocol' | 'providerId' | 'host' | 'options'>,
+): boolean => profile.protocol === 's3'
+  && (canonicalPresetId(profile.providerId) === 'telnyx'
+    || isTelnyxEndpoint(profile.host) || isTelnyxEndpoint(profile.options?.endpoint));
+
+/**
+ * The user name a list may show for a saved profile. A Telnyx profile can hold
+ * its API key there (one made as Custom S3, or saved before the form kept only
+ * the key's label): it is shown masked, whatever the eye toggle says. The
+ * profile keeps the key, which is what it signs with.
+ */
+export const shownUsername = (
+  profile: Pick<ServerProfile, 'username' | 'protocol' | 'providerId' | 'host' | 'options'>,
+): string => {
+  const name = profile.username ?? '';
+  return isTelnyxS3Profile(profile) && name.trim().startsWith('KEY') ? maskCredential(name) : name;
+};
+
+/** `shownUsername` of an open connection: what the AI chat tells the model and the debug panel shows. */
+export const shownConnectionUsername = (
+  params: Pick<ConnectionParams, 'username' | 'protocol' | 'providerId' | 'server' | 'options'>,
+): string => shownUsername({ ...params, host: params.server });
+
+/**
+ * Whether the S3 file menu offers "Share Link". Not on Telnyx (see above), nor
+ * on Dosya, whose gateway serves no presigned URL: the backend refuses both.
+ * A Custom S3 profile names the address as its server or in `options.endpoint`.
+ */
+export const s3OffersShareLinks = (
+  providerId?: string | null, server?: string | null, endpoint?: string | null,
+): boolean =>
+  !['telnyx', 'dosya-s3'].includes(canonicalPresetId(providerId) ?? '')
+  && ![server, endpoint].some(address => isTelnyxEndpoint(address) || isOnDomain(address, 'dosya.dev'));
+
+/**
+ * What the Telnyx form writes when the key or the preset changes, or null for
+ * nothing: the key as the secret and its label as `username`. A key saved in
+ * `username` (a Custom S3 profile, `profile-add`) is moved, never replaced by
+ * a label of the secret next to it: it is the one the profile signs with
+ * (`bridge_shared::telnyx_api_key`). With no key nothing is written.
+ */
+export const telnyxFormCredentials = async (
+  username: string,
+  password: string,
+): Promise<{ username: string; password: string } | null> => {
+  const name = username.trim();
+  const secret = password.trim();
+  const named = name !== '' && !/^telnyx-[0-9a-f]{12}$/.test(name);
+  if (named && name.startsWith('KEY')) {
+    return { username: await telnyxProfileLabel(name), password: name };
+  }
+  if (!secret || (named && !secret.startsWith('KEY'))) return null;
+  return { username: await telnyxProfileLabel(secret), password };
+};
+
+/**
+ * The non-secret `username` of a Telnyx profile: `telnyx-` and the first 12
+ * hex characters of SHA-256 of the trimmed API key, the label the Rust
+ * `bridge_shared::telnyx_profile_label` gives an imported profile. The form
+ * asks only the key (the secret); lists, search and dedup read this label, so
+ * two profiles of one key are one account and the key is never shown.
+ * An empty key gives an empty label.
+ */
+export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
+  const key = apiKey.trim();
+  if (!key) return '';
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `telnyx-${hex.slice(0, 12)}`;
+};
+
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
 // for a folder row would sign the object of the same name, a file the user
@@ -569,6 +658,8 @@ export interface ConnectionParams {
    *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5).
    *  An empty string records the root. A missing snapshot lets older callers fall back to the opened path. */
   profileStart?: string | null;
+  hasStoredSessionToken?: boolean; // the saved profile keeps an S3 session token in the vault, which Rust adds to the connect
+  sendsSessionToken?: boolean; // whether this S3 connection sends a session token, where the fields above and the options do not say it: a launch link's AWS credentials, or a live login AeroCloud reuses. Never the token
   useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }
 
@@ -617,6 +708,8 @@ export interface OpenRequest {
   providerId?: string;
   /** Connection options a launch URL sets (bucket, region, ...). */
   options?: ProviderOptions;
+  /** The AWS credentials behind `options.launchSecret` include a session token. */
+  hasSessionToken?: boolean;
   /** A sign-in provider: `server` names the saved profile or account. */
   signIn?: boolean;
   /** Where the request came from: an OS-registered protocol handler
@@ -957,6 +1050,10 @@ export interface FtpSession {
   id: string;
   serverId: string; // Display key (host/displayName): kept for backwards compat with favicon lookups
   savedServerId?: string; // ServerProfile.id when connecting from a saved server
+  /** The account selection this tab was opened under, as the backend names it.
+   *  Set once, when the tab opens: another account that selects the tab, or
+   *  reconnects it, does not make it its own. Without one no agent sees it. */
+  owner?: string;
   serverName: string; // Display name for tab
   status: SessionStatus;
   remotePath: string;

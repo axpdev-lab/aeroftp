@@ -209,6 +209,9 @@ pub const RCLONE_SESSION_SHARED: &str = "rclone's saved session was imported and
 /// [`RCLONE_SESSION_SHARED`] for a configuration template.
 pub const TEMPLATE_SESSION_SHARED: &str = "the saved session in the template was imported and is now shared with the external configuration: the first of the two to refresh it keeps it, the other signs in again";
 
+/// What an rclone import says of a Dosya WebDAV remote that names no workspace.
+const DOSYA_WORKSPACE_MISSING: &str = "Dosya needs your workspace in the address: edit the imported profile to https://api.dosya.dev/webdav/<workspace id or name>/All/";
+
 /// Appends the notes about credentials left out to the warning the profile
 /// already carries.
 fn with_credential_notes(mut mapped: MappedProfile, notes: Vec<String>) -> MappedProfile {
@@ -1457,17 +1460,29 @@ fn map_remote(
             } else {
                 provider_id
             };
-            // A remote with no region is `us-east-1` everywhere but on Tigris,
-            // whose own default (and the preset's) is `auto`, and on Fastly,
-            // where the region is the label of the endpoint host (the signing
-            // region must equal it) and the preset's default is `eu-central-1`.
-            // Coritan has no rclone token, so its remote is `Other` with the
-            // endpoint: the region is the endpoint's label, else the preset's,
-            // never an `us-east-1` its region list does not hold.
+            // A remote with no region is `us-east-1` everywhere but on the
+            // presets whose own default it is not: Tigris (`auto`), Fastly
+            // (the endpoint label, Frankfurt by default), and the presets
+            // that arrive as `Other` with only an endpoint (Coritan, Dosya,
+            // STRG, Telnyx, Edge Storage, Altare U3) or under their own
+            // token (Scaleway). For those the region is the endpoint's label
+            // when the preset's template names one, else the preset's
+            // default, never a blind `us-east-1` their region list does not
+            // hold.
             let region = match get_str("region") {
                 Some(region)
-                    if !matches!(provider_id, "tigris" | "fastly" | "coritan")
-                        || !region.trim().is_empty() =>
+                    if !matches!(
+                        provider_id,
+                        "tigris"
+                            | "fastly"
+                            | "coritan"
+                            | "dosya-s3"
+                            | "strg"
+                            | "telnyx"
+                            | "edge-storage"
+                            | "altare-u3"
+                            | "scaleway"
+                    ) || !region.trim().is_empty() =>
                 {
                     region.to_string()
                 }
@@ -1476,11 +1491,21 @@ fn map_remote(
                     crate::profile_loader::s3_region_from_endpoint("fastly", &endpoint)
                         .unwrap_or_else(|| "eu-central-1".to_string())
                 }
-                _ if provider_id == "coritan" => {
+                _ if matches!(
+                    provider_id,
+                    "coritan"
+                        | "dosya-s3"
+                        | "strg"
+                        | "telnyx"
+                        | "edge-storage"
+                        | "altare-u3"
+                        | "scaleway"
+                ) =>
+                {
                     let mut preset = HashMap::new();
                     crate::profile_loader::apply_s3_profile_defaults(
                         &mut preset,
-                        Some("coritan"),
+                        Some(provider_id),
                         &endpoint,
                     );
                     preset
@@ -1575,6 +1600,13 @@ fn map_remote(
             let provider_id = match provider_id {
                 "nextcloud" => {
                     crate::bridge_shared::nextcloud_preset_for_host(&host).unwrap_or(provider_id)
+                }
+                // `vendor = other` (or none) names no preset; a plain WebDAV
+                // preset exports exactly so, and its url names the preset
+                // back (a mailru-cloud profile came back as custom-webdav
+                // before this).
+                _ if vendor.trim().eq_ignore_ascii_case("other") => {
+                    crate::bridge_shared::map_webdav_provider_from_url(&url).unwrap_or(provider_id)
                 }
                 other => other,
             };
@@ -3255,6 +3287,57 @@ fn check_rclone_expansion(
     Ok(())
 }
 
+/// The endpoint an rclone export writes for an S3 profile, in precedence order:
+///   1. explicit `options.endpoint`
+///   2. the profile host field (Storj S3 gateway, Cloudflare R2 via the legacy
+///      URL field, generic S3 remotes embed the endpoint URL directly in the
+///      host)
+///   3. the provider-registry preset (Google Cloud Storage, FileLu S5, ...).
+///      Without this last fallback, registry-default presets exported with no
+///      endpoint at all and rclone silently fell back to the AWS auto-region
+///      host `<bucket>.s3.auto.amazonaws.com`, which is unreachable (observed
+///      on Google S3-interop: `dial 127.0.0.1:443`). Mirrors the connect
+///      path's `apply_s3_profile_defaults`.
+///
+/// The Telnyx export gate (`bridge_shared::telnyx_export_credentials`) reads
+/// it too, so the address it clears is the one written next to the key.
+pub(crate) fn s3_export_endpoint(
+    provider_id: &str,
+    host: &str,
+    options: Option<&serde_json::Value>,
+) -> Option<String> {
+    let explicit = options
+        .and_then(|opts| opts.get("endpoint"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(endpoint) = explicit {
+        return Some(endpoint.to_string());
+    }
+    let host = host.trim();
+    // Amazon's host on a service preset is no endpoint, as the connection
+    // reads it.
+    if !host.is_empty()
+        && !(host == "s3.amazonaws.com"
+            && crate::connection_manifest::s3_preset_needs_endpoint(provider_id))
+    {
+        return Some(host.to_string());
+    }
+    let mut probe: HashMap<String, String> = HashMap::new();
+    if let Some(opts) = options.and_then(|v| v.as_object()) {
+        for (k, v) in opts {
+            // A blank region is no region: it must not reach the preset
+            // template, which would build an endpoint with an empty label.
+            if k == "region" && v.as_str().is_some_and(|r| r.trim().is_empty()) {
+                continue;
+            }
+            crate::profile_loader::insert_profile_option(&mut probe, k, v);
+        }
+    }
+    // Host already tried above: resolve the preset only.
+    crate::profile_loader::apply_s3_profile_defaults(&mut probe, Some(provider_id), "")
+}
+
 /// Import all supported remotes from an rclone.conf file.
 /// Whether `name` is one the export generates for an alias of `base` opening
 /// `path`: `<base>-path` for a start folder, `<base>-<bucket>` for a pinned
@@ -3950,6 +4033,21 @@ fn import_parsed_sections(
                         });
                     }
                 }
+                // Read here and not in `map_remote`: an alias or a crypt can name
+                // the workspace in its folder, which is the start folder by now.
+                let url = app_section.get("url").map(|url| url.trim());
+                let no_workspace = mapped.provider_id.as_deref() == Some("dosya-webdav")
+                    && url.is_some_and(|url| {
+                        crate::providers::webdav::names_no_dosya_workspace(
+                            url,
+                            mapped.initial_path.as_deref(),
+                        )
+                    });
+                let mapped = if no_workspace {
+                    with_credential_notes(mapped, vec![DOSYA_WORKSPACE_MISSING.to_string()])
+                } else {
+                    mapped
+                };
                 if let Some(reason) = &mapped.credential_warning {
                     let clean_reason = reason.clone();
                     let safe_log_name =
@@ -6222,16 +6320,25 @@ pub fn export_rclone(
                     body.push_str(&format!("secret_access_key = {}\n", ini_value(pw)));
                 }
                 let mut pinned_bucket: Option<String> = None;
-                let mut endpoint_from_opts: Option<String> = None;
                 let mut verify_cert_off = false;
                 let mut region_written = false;
                 let mut path_style_option: Option<bool> = None;
                 if let Some(opts) = options {
                     if let Some(region) = opts.get("region").and_then(|v| v.as_str()) {
-                        // A blank region on a Tigris or Fastly profile is no
-                        // region: it gets the preset's value written below.
-                        if provider_id != "fastly"
-                            && !(provider_id == "tigris" && region.trim().is_empty())
+                        // A blank region on a preset whose default it is not
+                        // is no region: it gets the preset's value written
+                        // below. Fastly and the bundle presets choose their
+                        // region below, where the endpoint's label wins.
+                        if !matches!(
+                            provider_id,
+                            "fastly"
+                                | "dosya-s3"
+                                | "strg"
+                                | "telnyx"
+                                | "edge-storage"
+                                | "altare-u3"
+                                | "scaleway"
+                        ) && !(provider_id == "tigris" && region.trim().is_empty())
                         {
                             body.push_str(&format!("region = {}\n", region));
                             region_written = true;
@@ -6251,69 +6358,13 @@ pub fn export_rclone(
                                 }
                             })
                         });
-                    if let Some(endpoint) = opts
-                        .get("endpoint")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        endpoint_from_opts = Some(endpoint.to_string());
-                    }
                     if let Some(b) = s3_pinned_bucket(options) {
                         pinned_bucket = Some(b.to_string());
                     }
                     verify_cert_off = profile_verify_cert_off(Some(opts));
                 }
 
-                // Resolve the effective endpoint in precedence order:
-                //   1. explicit `options.endpoint`
-                //   2. the profile host field (Storj S3 gateway, Cloudflare R2
-                //      via the legacy URL field, generic S3 remotes embed the
-                //      endpoint URL directly in the host)
-                //   3. the provider-registry preset (Google Cloud Storage,
-                //      FileLu S5, ...). Without this last fallback, registry-
-                //      default presets exported with no endpoint at all and
-                //      rclone silently fell back to the AWS auto-region host
-                //      `<bucket>.s3.auto.amazonaws.com`, which is unreachable
-                //      (observed on Google S3-interop: `dial 127.0.0.1:443`).
-                //      Mirrors the connect path's apply_s3_profile_defaults.
-                let resolved_endpoint = endpoint_from_opts
-                    .or_else(|| {
-                        let h = server.host.trim();
-                        // Amazon's host on a service preset is no endpoint,
-                        // as the connection reads it.
-                        if h.is_empty()
-                            || (h == "s3.amazonaws.com"
-                                && crate::connection_manifest::s3_preset_needs_endpoint(
-                                    provider_id,
-                                ))
-                        {
-                            None
-                        } else {
-                            Some(h.to_string())
-                        }
-                    })
-                    .or_else(|| {
-                        let mut probe: HashMap<String, String> = HashMap::new();
-                        if let Some(opts) = options.and_then(|v| v.as_object()) {
-                            for (k, v) in opts {
-                                // A blank region is no region: it must not
-                                // reach the preset template, which would build
-                                // an endpoint with an empty label.
-                                if k == "region" && v.as_str().is_some_and(|r| r.trim().is_empty())
-                                {
-                                    continue;
-                                }
-                                crate::profile_loader::insert_profile_option(&mut probe, k, v);
-                            }
-                        }
-                        // Host already tried above: resolve the preset only.
-                        crate::profile_loader::apply_s3_profile_defaults(
-                            &mut probe,
-                            Some(provider_id),
-                            "",
-                        )
-                    });
+                let resolved_endpoint = s3_export_endpoint(provider_id, &server.host, options);
 
                 // A service preset with no endpoint anywhere: rclone would
                 // send this service's key to Amazon. The connection refuses
@@ -6349,6 +6400,42 @@ pub fn export_rclone(
                         .unwrap_or_else(|| "eu-central-1".to_string())
                 });
 
+                // The region the bundle's path-style presets sign with, in
+                // the order the connect path applies (`apply_s3_profile_defaults`):
+                // the endpoint's label when the preset's template names one,
+                // which wins over a mismatched stored value, then the stored
+                // region, then the preset's manifest default, read through the
+                // same resolver so the manifest stays the only owner.
+                let bundle_region = matches!(
+                    provider_id,
+                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
+                )
+                .then(|| {
+                    resolved_endpoint
+                        .as_deref()
+                        .and_then(|e| {
+                            crate::profile_loader::s3_region_from_endpoint(provider_id, e)
+                        })
+                        .or_else(|| {
+                            options
+                                .and_then(|opts| opts.get("region"))
+                                .and_then(|v| v.as_str())
+                                .filter(|region| !region.trim().is_empty())
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            let mut probe: HashMap<String, String> = HashMap::new();
+                            crate::profile_loader::apply_s3_profile_defaults(
+                                &mut probe,
+                                Some(provider_id),
+                                "",
+                            );
+                            probe.get("region").cloned()
+                        })
+                })
+                .flatten();
+
+                let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
                     let endpoint = with_http_scheme(endpoint.trim_end_matches('/'));
                     body.push_str(&format!("endpoint = {}\n", endpoint));
@@ -6394,6 +6481,62 @@ pub fn export_rclone(
                         "force_path_style = {}\n",
                         path_style_option.unwrap_or(true)
                     ));
+                }
+
+                // Dosya, STRG, Telnyx, Edge Storage, Altare U3 and Scaleway
+                // are path-style presets whose region rclone would otherwise
+                // default to `us-east-1`, which none of them signs with. Say
+                // the region and the addressing out loud, as for Tigris and
+                // Fastly; a stored choice wins, and a stored `false` is
+                // written by the general rule below.
+                if matches!(
+                    provider_id,
+                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
+                ) {
+                    if !region_written {
+                        if let Some(region) = &bundle_region {
+                            body.push_str(&format!("region = {region}\n"));
+                        }
+                    }
+                    if path_style_option != Some(false) {
+                        body.push_str(&format!(
+                            "force_path_style = {}\n",
+                            path_style_option.unwrap_or(true)
+                        ));
+                    }
+                    // Keys that cannot create buckets, or vendors that ask
+                    // for the flag: rclone would otherwise probe the bucket
+                    // with a HeadBucket the account may not run.
+                    if matches!(provider_id, "dosya-s3" | "altare-u3" | "strg") {
+                        body.push_str("no_check_bucket = true\n");
+                    }
+                    // Dosya's gateway rewrites Accept-Encoding, which breaks
+                    // the signature rclone computes over the request; the
+                    // vendor's rclone page documents the flag.
+                    if provider_id == "dosya-s3" {
+                        body.push_str("sign_accept_encoding = false\n");
+                    }
+                }
+
+                // How the vendor behind the endpoint takes an upload, from the
+                // table the app sizes its own with: rclone's 200 MiB cutoff
+                // sends Dosya one body its gateway refuses, and Telnyx
+                // eu-central-1 a multipart upload it does not have.
+                let limits = crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(
+                    exported_endpoint.as_deref(),
+                );
+                if !limits.multipart {
+                    // 5 GiB is the highest cutoff rclone takes; the switch also
+                    // covers a larger file and the multi-thread copy (rclone 1.76.1).
+                    body.push_str("upload_cutoff = 5Gi\nuse_multipart_uploads = false\n");
+                } else {
+                    let mib = |bytes: usize| bytes / (1024 * 1024);
+                    if let Some(cutoff) = limits.multipart_threshold {
+                        body.push_str(&format!("upload_cutoff = {}Mi\n", mib(cutoff)));
+                    }
+                    if let Some(part) = limits.part_size {
+                        body.push_str(&format!("chunk_size = {}Mi\n", mib(part)));
+                    }
                 }
 
                 // rclone defaults `force_path_style` to true, so a profile of
@@ -10349,6 +10492,520 @@ region = custom-stored
                 back.host
             );
         }
+    }
+
+    #[test]
+    fn test_import_rclone_b1_s3_remotes_take_the_region_of_their_endpoint_or_preset() {
+        use std::io::Write;
+        // Only Scaleway has an rclone token; the other five remotes are
+        // `Other` with the endpoint, and the host map names the preset. A
+        // missing or blank region is read from the endpoint when the
+        // preset's template names one, else from the preset's default,
+        // never left at a blind `us-east-1`.
+        let conf = r#"
+[dosya-no-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://api.dosya.dev/s3
+force_path_style = true
+
+[dosya-blank-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://api.dosya.dev/s3
+region =
+
+[strg-no-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://s3.us-east-1.strg.net
+
+[strg-blank-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://s3.eu-central-1.strg.net
+region =
+
+[telnyx-no-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://ap-southeast-1.telnyxcloudstorage.com
+
+[telnyx-blank-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://us-central-1.telnyxcloudstorage.com
+region =
+
+[edge-storage-no-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://storage.edge.network
+
+[altare-u3-blank-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://u3.altare.global
+region =
+
+[scaleway-no-region]
+type = s3
+provider = Scaleway
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://s3.nl-ams.scw.cloud
+
+[scaleway-blank-region]
+type = s3
+provider = Scaleway
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://s3.fr-par.scw.cloud
+region =
+
+[scaleway-apex-endpoint]
+type = s3
+provider = Scaleway
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://scw.cloud
+region =
+
+[scaleway-stored-region]
+type = s3
+provider = Scaleway
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://s3.fr-par.scw.cloud
+region = pl-waw
+"#;
+        let tmp = std::env::temp_dir().join("aeroftp-test-rclone-b1-s3.conf");
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(conf.as_bytes()).unwrap();
+        }
+        let result = import_rclone(&tmp).expect("should parse");
+        std::fs::remove_file(&tmp).ok();
+        for (name, preset, region) in [
+            ("dosya-no-region", "dosya-s3", "us-east-1"),
+            ("dosya-blank-region", "dosya-s3", "us-east-1"),
+            // The template names the region: the endpoint's label wins.
+            ("strg-no-region", "strg", "us-east-1"),
+            ("strg-blank-region", "strg", "eu-central-1"),
+            ("telnyx-no-region", "telnyx", "ap-southeast-1"),
+            ("telnyx-blank-region", "telnyx", "us-central-1"),
+            // Static presets have no template: the manifest default.
+            ("edge-storage-no-region", "edge-storage", "us-east-1"),
+            ("altare-u3-blank-region", "altare-u3", "auto"),
+            ("scaleway-no-region", "scaleway", "nl-ams"),
+            ("scaleway-blank-region", "scaleway", "fr-par"),
+            // An endpoint the template does not parse falls back to the
+            // preset's default, not to `us-east-1`.
+            ("scaleway-apex-endpoint", "scaleway", "fr-par"),
+            // A stored region that differs from the endpoint's survives.
+            ("scaleway-stored-region", "scaleway", "pl-waw"),
+        ] {
+            let server = result
+                .servers
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name} remote"));
+            assert_eq!(server.provider_id.as_deref(), Some(preset), "{name}");
+            let options = server.options.as_ref().expect("options");
+            assert_eq!(
+                options.get("region").and_then(|v| v.as_str()),
+                Some(region),
+                "{name}"
+            );
+            assert_eq!(
+                options.get("pathStyle").and_then(|v| v.as_bool()),
+                Some(true),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_export_b1_s3_presets_write_their_token_endpoint_region_and_path_style() {
+        // Preset defaults only: the endpoint, the region and path-style
+        // come from the manifest, said out loud so rclone does not fall
+        // back to its `us-east-1` and virtual-host defaults.
+        let export = |preset: &str, options: serde_json::Value| {
+            let servers = vec![RcloneExportServer {
+                id: preset.into(),
+                name: preset.into(),
+                host: String::new(),
+                port: 443,
+                username: "AK".into(),
+                protocol: Some("s3".into()),
+                options: Some(options),
+                provider_id: Some(preset.into()),
+            }];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rclone.conf");
+            export_rclone(&servers, &HashMap::new(), &path).unwrap();
+            std::fs::read_to_string(path).unwrap()
+        };
+        for (preset, token, endpoint, region) in [
+            ("dosya-s3", "Other", "https://api.dosya.dev/s3", "us-east-1"),
+            (
+                "strg",
+                "Other",
+                "https://s3.eu-central-1.strg.net",
+                "eu-central-1",
+            ),
+            (
+                "telnyx",
+                "Other",
+                "https://us-central-1.telnyxcloudstorage.com",
+                "us-central-1",
+            ),
+            (
+                "edge-storage",
+                "Other",
+                "https://storage.edge.network",
+                "us-east-1",
+            ),
+            ("altare-u3", "Other", "https://u3.altare.global", "auto"),
+            (
+                "scaleway",
+                "Scaleway",
+                "https://s3.fr-par.scw.cloud",
+                "fr-par",
+            ),
+        ] {
+            let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
+            let section = section_of(&conf, preset);
+            assert!(
+                section.contains(&format!("provider = {token}\n")),
+                "{preset}:\n{section}"
+            );
+            assert!(
+                section.contains(&format!("endpoint = {endpoint}\n")),
+                "{preset}:\n{section}"
+            );
+            assert!(
+                section.contains(&format!("region = {region}\n")),
+                "{preset}:\n{section}"
+            );
+            assert!(
+                section.contains("force_path_style = true\n"),
+                "{preset}:\n{section}"
+            );
+            assert_eq!(
+                section.matches("region = ").count(),
+                1,
+                "{preset}:\n{section}"
+            );
+        }
+        // no_check_bucket for the three whose keys cannot create buckets
+        // (or that ask for it), and never for the others.
+        for preset in ["dosya-s3", "strg", "altare-u3"] {
+            let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
+            assert!(
+                section_of(&conf, preset).contains("no_check_bucket = true\n"),
+                "{preset}:\n{conf}"
+            );
+        }
+        for preset in ["telnyx", "edge-storage", "scaleway"] {
+            let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
+            assert!(
+                !section_of(&conf, preset).contains("no_check_bucket"),
+                "{preset}:\n{conf}"
+            );
+        }
+        // sign_accept_encoding only for Dosya, whose gateway rewrites the
+        // header.
+        let conf = export("dosya-s3", serde_json::json!({ "bucket": "photos" }));
+        assert!(
+            section_of(&conf, "dosya-s3").contains("sign_accept_encoding = false\n"),
+            "{conf}"
+        );
+        let conf = export("strg", serde_json::json!({ "bucket": "photos" }));
+        assert!(
+            !section_of(&conf, "strg").contains("sign_accept_encoding"),
+            "{conf}"
+        );
+        // A stored region wins and is written once, and the endpoint
+        // follows it through the template.
+        let conf = export(
+            "strg",
+            serde_json::json!({ "bucket": "photos", "region": "us-east-1" }),
+        );
+        let section = section_of(&conf, "strg");
+        assert!(section.contains("region = us-east-1\n"), "{section}");
+        assert!(
+            section.contains("endpoint = https://s3.us-east-1.strg.net\n"),
+            "{section}"
+        );
+        assert_eq!(section.matches("region = ").count(), 1, "{section}");
+        // A blank stored region is no region: the preset's value is written.
+        let conf = export(
+            "telnyx",
+            serde_json::json!({ "bucket": "photos", "region": "  " }),
+        );
+        let section = section_of(&conf, "telnyx");
+        assert!(section.contains("region = us-central-1\n"), "{section}");
+        assert_eq!(section.matches("region = ").count(), 1, "{section}");
+        // A mismatched stored region cannot win over the endpoint's signing
+        // label: the connect path signs with the label, and so must rclone.
+        let servers = vec![RcloneExportServer {
+            id: "telnyx".into(),
+            name: "telnyx".into(),
+            host: "https://us-central-1.telnyxcloudstorage.com".into(),
+            port: 443,
+            username: "AK".into(),
+            protocol: Some("s3".into()),
+            options: Some(serde_json::json!({ "bucket": "photos", "region": "eu-central-1" })),
+            provider_id: Some("telnyx".into()),
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rclone.conf");
+        export_rclone(&servers, &HashMap::new(), &path).unwrap();
+        let conf = std::fs::read_to_string(path).unwrap();
+        let section = section_of(&conf, "telnyx");
+        assert!(
+            section.contains("endpoint = https://us-central-1.telnyxcloudstorage.com\n"),
+            "{section}"
+        );
+        assert!(section.contains("region = us-central-1\n"), "{section}");
+        assert_eq!(section.matches("region = ").count(), 1, "{section}");
+        // A stored addressing choice wins; `false` is written once, by the
+        // general rule, not twice.
+        let conf = export(
+            "telnyx",
+            serde_json::json!({ "bucket": "photos", "pathStyle": false }),
+        );
+        let section = section_of(&conf, "telnyx");
+        assert!(section.contains("force_path_style = false\n"), "{section}");
+        assert_eq!(
+            section.matches("force_path_style = ").count(),
+            1,
+            "{section}"
+        );
+    }
+
+    /// rclone uploads as the app does where a vendor takes less than its
+    /// defaults: by the endpoint, so a Custom S3 profile is covered too.
+    #[test]
+    fn an_exported_s3_remote_keeps_the_upload_limits_of_its_vendor() {
+        let section = |provider_id: &str, endpoint: &str| {
+            let servers = vec![RcloneExportServer {
+                id: "s".into(),
+                name: "s".into(),
+                host: endpoint.into(),
+                port: 443,
+                username: "AK".into(),
+                protocol: Some("s3".into()),
+                options: Some(serde_json::json!({ "bucket": "photos" })),
+                provider_id: Some(provider_id.into()),
+            }];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rclone.conf");
+            export_rclone(&servers, &HashMap::new(), &path).unwrap();
+            std::fs::read_to_string(path).unwrap()
+        };
+        for id in ["dosya-s3", "custom-s3"] {
+            let conf = section(id, "https://api.dosya.dev/s3");
+            assert!(conf.contains("upload_cutoff = 64Mi\n"), "{conf}");
+            assert!(conf.contains("chunk_size = 16Mi\n"), "{conf}");
+        }
+        for id in ["telnyx", "custom-s3"] {
+            let conf = section(id, "https://eu-central-1.telnyxcloudstorage.com");
+            assert!(conf.contains("upload_cutoff = 5Gi\n"), "{conf}");
+            assert!(conf.contains("use_multipart_uploads = false\n"), "{conf}");
+            // The other regions have multipart, and rclone's defaults fit.
+            let conf = section(id, "https://us-central-1.telnyxcloudstorage.com");
+            assert!(!conf.contains("upload_cutoff"), "{conf}");
+            assert!(!conf.contains("use_multipart_uploads"), "{conf}");
+        }
+        let conf = section("custom-s3", "https://s3.example.com");
+        assert!(!conf.contains("upload_cutoff"), "{conf}");
+    }
+
+    /// STRG on its `.com` domain: the endpoint names the region, which an
+    /// import without one stores and an export writes back.
+    #[test]
+    fn a_strg_com_endpoint_gives_its_region_on_import_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.conf");
+        std::fs::write(
+            &path,
+            "[strg]\ntype = s3\nprovider = Other\naccess_key_id = AK\n\
+             secret_access_key = SK\nendpoint = https://s3.us-east-1.strg.com\n",
+        )
+        .unwrap();
+        let imported = import_rclone(&path).unwrap().servers.remove(0);
+        assert_eq!(imported.provider_id.as_deref(), Some("strg"));
+        assert_eq!(imported.options.as_ref().unwrap()["region"], "us-east-1");
+
+        // Exported with a stored region that is not the endpoint's.
+        let servers = vec![RcloneExportServer {
+            id: "s".into(),
+            name: "s".into(),
+            host: "https://s3.us-east-1.strg.com".into(),
+            port: 443,
+            username: "AK".into(),
+            protocol: Some("s3".into()),
+            options: Some(serde_json::json!({ "bucket": "b", "region": "eu-central-1" })),
+            provider_id: Some("strg".into()),
+        }];
+        let out = dir.path().join("out.conf");
+        export_rclone(&servers, &HashMap::new(), &out).unwrap();
+        let conf = std::fs::read_to_string(out).unwrap();
+        assert!(conf.contains("region = us-east-1\n"), "{conf}");
+        assert!(!conf.contains("region = eu-central-1"), "{conf}");
+    }
+
+    /// A Dosya remote on the bare gateway names its workspace per command in
+    /// rclone, and a profile cannot: the import says what to add.
+    #[test]
+    fn a_dosya_webdav_import_without_a_workspace_says_so() {
+        for (url, warned) in [
+            ("https://api.dosya.dev/webdav/", true),
+            ("https://api.dosya.dev/webdav/ws_1/All/", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("in.conf");
+            std::fs::write(
+                &path,
+                format!("[dosya]\ntype = webdav\nvendor = other\nurl = {url}\nuser = a\n"),
+            )
+            .unwrap();
+            let result = import_rclone(&path).unwrap();
+            assert_eq!(result.servers.len(), 1);
+            let said = result
+                .warnings
+                .iter()
+                .any(|w| w.reason.contains("/webdav/<workspace id or name>/All/"));
+            assert_eq!(said, warned, "{url}");
+        }
+    }
+
+    /// An alias, or the start folder of our own export (`<name>-path`, folded
+    /// back), can name the workspace the address leaves out: then nothing is
+    /// missing. One that names none keeps the warning.
+    #[test]
+    fn a_dosya_workspace_named_by_an_alias_is_not_missing() {
+        let base = "[dosya]\ntype = webdav\nvendor = other\n\
+                    url = https://api.dosya.dev/webdav/\nuser = a\n";
+        let ours = "# Generated by AeroFTP 4.2.9\n";
+        for (head, alias, target, warned) in [
+            ("", "work", "dosya:ws_1/All", vec!["dosya"]),
+            ("", "work", "dosya:mount", vec!["dosya", "work"]),
+            (ours, "dosya-path", "dosya:ws_1/All", vec![]),
+            (ours, "dosya-path", "dosya:mount", vec!["dosya"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("in.conf");
+            std::fs::write(
+                &path,
+                format!("{head}{base}\n[{alias}]\ntype = alias\nremote = {target}\n"),
+            )
+            .unwrap();
+            let result = import_rclone(&path).unwrap();
+            let mut said: Vec<&str> = result
+                .warnings
+                .iter()
+                .filter(|w| w.reason.contains(DOSYA_WORKSPACE_MISSING))
+                .map(|w| w.name.as_str())
+                .collect();
+            said.sort_unstable();
+            assert_eq!(said, warned, "{head:?} {target}");
+        }
+    }
+
+    /// A plain WebDAV preset exports as `vendor = other`, which names no
+    /// preset; the url names it back on import, so the round trip returns
+    /// the same preset id (a mailru-cloud profile came back as
+    /// custom-webdav before the url mapper existed).
+    fn assert_plain_webdav_preset_round_trip(id: &str, host: &str, url_line: &str, tag: &str) {
+        let name = format!("dav-{tag}");
+        let servers = vec![RcloneExportServer {
+            id: name.clone(),
+            name: name.clone(),
+            host: host.to_string(),
+            port: 443,
+            username: "alice".to_string(),
+            protocol: Some("webdav".to_string()),
+            options: None,
+            provider_id: Some(id.to_string()),
+        }];
+        let path = std::env::temp_dir().join(format!(
+            "aeroftp-test-dav-round-trip-{}-{tag}.conf",
+            std::process::id()
+        ));
+        export_rclone(&servers, &HashMap::new(), &path).expect("export");
+        let conf = std::fs::read_to_string(&path).expect("read conf");
+        assert!(conf.contains("vendor = other\n"), "{conf}");
+        assert!(conf.contains(url_line), "{conf}");
+        let result = import_rclone(&path).expect("import");
+        std::fs::remove_file(&path).ok();
+        let back = result
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .expect("imported");
+        assert_eq!(back.provider_id.as_deref(), Some(id), "{host}");
+        assert_eq!(back.username, "alice", "{host}");
+    }
+
+    #[test]
+    fn a_mailru_cloud_profile_round_trips_through_rclone_as_its_preset() {
+        assert_plain_webdav_preset_round_trip(
+            "mailru-cloud",
+            "https://webdav.cloud.mail.ru",
+            "url = https://webdav.cloud.mail.ru\n",
+            "mailru",
+        );
+    }
+
+    #[test]
+    fn a_gmx_webdav_profile_round_trips_through_rclone_as_its_preset() {
+        assert_plain_webdav_preset_round_trip(
+            "gmx-webdav",
+            "https://storage-file-eu.gmx.com",
+            "url = https://storage-file-eu.gmx.com\n",
+            "gmx",
+        );
+    }
+
+    #[test]
+    fn a_mailcom_webdav_profile_round_trips_through_rclone_as_its_preset() {
+        assert_plain_webdav_preset_round_trip(
+            "mailcom-webdav",
+            "https://storage-file-us.mail.com",
+            "url = https://storage-file-us.mail.com\n",
+            "mailcom",
+        );
+    }
+
+    #[test]
+    fn a_dosya_webdav_profile_round_trips_through_rclone_as_its_preset() {
+        // The url carries the /webdav path that names the preset apart from
+        // the S3 endpoint on the same host.
+        assert_plain_webdav_preset_round_trip(
+            "dosya-webdav",
+            "https://api.dosya.dev/webdav/",
+            "url = https://api.dosya.dev/webdav/\n",
+            "dosya-s3",
+        );
     }
 
     #[test]
@@ -18541,7 +19198,7 @@ not_an_assignment
     #[test]
     fn template_secret_policy_requires_explicit_choice_never_guesses_and_preserves_23char_plain() {
         // 23 ASCII characters valid as unpadded URL-safe base64 whose AES-256-CTR
-        // decryption may happen to pass a lenient UTF-8 check — guessing would
+        // decryption may happen to pass a lenient UTF-8 check, guessing would
         // silently mangle it instead of keeping it byte-for-byte.
         let plain_23 = "QuJDREVGR0hJSktMTU5PUFE";
         assert_eq!(plain_23.len(), 23);

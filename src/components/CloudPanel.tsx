@@ -175,6 +175,8 @@ interface CloudPanelProps {
 const CloudDashboard: React.FC<{
     config: CloudConfig;
     status: CloudSyncStatus;
+    /** Paused, with the transfers of the running cycle still ending. */
+    stopping?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
     /** A Pause, Resume or Disable is in flight: the three wait for it. */
@@ -185,7 +187,7 @@ const CloudDashboard: React.FC<{
     onSettings: () => void;
     onManagePairs: () => void;
     settingsDisabled?: boolean;
-}> = ({ config, status, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+}> = ({ config, status, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -267,7 +269,9 @@ const CloudDashboard: React.FC<{
                 <div className="status-info">
                     <h2>{config.cloud_name || t('cloud.title')}</h2>
                     <p className="status-text">
-                        {getStatusText()}
+                        {/* Alone in the live region: the progress and the countdown would be read out at every step. */}
+                        <span role="status">{stopping ? t('aerosync.sync.stopping') : ''}</span>
+                        {!stopping && getStatusText()}
                         {countdown && <span className="countdown"> • {t('common.next')}: {countdown}</span>}
                     </p>
                 </div>
@@ -505,6 +509,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const {
         isRunning: isBackgroundSyncRunning,
         startBackgroundSync,
+        isStopping,
     } = useTraySync();
 
     // Load config on mount
@@ -1195,6 +1200,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudDashboard
                     config={config}
                     status={status}
+                    stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}
                     onResume={handleResume}

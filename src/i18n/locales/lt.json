@@ -253,8 +253,8 @@
             "profileConverted": "Profilis konvertuotas",
             "convertUndone": "Profilis atkurtas",
             "undo": "Anuliuoti",
-            "unstableTitle": "Eksperimentinis tiekėjas",
-            "unstableBody": "{provider} dar nėra stabilus ir paslauga gali būti nepasiekiama. Ryšys gali nepavykti ne dėl jūsų kaltės.",
+            "unstableTitle": "Beta",
+            "unstableBody": "{provider} palaikymas yra naujas ir AeroFTP dar nėra visiškai ištestuotas. Jei kas nors neveikia taip, kaip tikėtasi, praneškite mums.",
             "persistModeCredentials": "Įsiminti kiekvieno šios paskyros protokolo prisijungimo duomenis",
             "persistModeCredentialsHint": "Vienas profilis paskyrai: išsaugo kiekvieno protokolo prisijungimo duomenis (API, WebDAV, S3, ...), todėl perjungiant režimą jų nebeprašoma, net ir po paleidimo iš naujo. Saugoma užšifruota saugykloje. Pagal numatytuosius nustatymus išjungta.",
             "opendriveDefaultPrivacy": "Numatytasis naujų elementų privatumas",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Pirmiausia nustatykite MEGAcmd",
                 "megacmdFetchUrlTitle": "Paleisti {cmd} ir automatiškai užpildyti URL",
                 "fetchUrl": "Gauti URL",
-                "megacmdWebdavHint": "Naudotojo vardas ir slaptažodis praleisti tyčia. Jungiantis AeroFTP pats paleidžia „{cmd}“, kad paleistų tiltą ir nuskaitytų šį adresą: lauką galima palikti tuščią. „Gauti URL“ yra pasirenkamas rankinis atnaujinimas; pakeiskite prievadą čia, jei MEGAcmd naudoja pasirinktinį."
+                "megacmdWebdavHint": "Naudotojo vardas ir slaptažodis praleisti tyčia. Jungiantis AeroFTP pats paleidžia „{cmd}“, kad paleistų tiltą ir nuskaitytų šį adresą: lauką galima palikti tuščią. „Gauti URL“ yra pasirenkamas rankinis atnaujinimas; pakeiskite prievadą čia, jei MEGAcmd naudoja pasirinktinį.",
+                "dosyaApiKey": "API raktas",
+                "dosyaApiKeyHint": "Profilis > API raktai svetainėje dosya.dev. Prie aplanko pririštas raktas veikia tik per WebDAV arba S3.",
+                "dosyaWorkspace": "Darbo srities ID (neprivaloma)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Reikia tik tada, kai raktas pasiekia daugiau nei vieną darbo sritį. Palikite tuščią, kad būtų naudojama vienintelė."
             },
             "manualStorageUnitLabel": "{label} vienetas",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Padaryti visus privačius",
             "dropboxRestoreLimit": "AeroFTP gali atkurti atkuriamas failų versijas. Aplankus atkurkite dropbox.com skiltyje „Ištrinti failai“. Klaustukas reiškia, kad Dropbox neatpažino elemento tipo.",
             "openWithDefaultApp": "Atidaryti numatytąja programa",
-            "extractHereUncheckedConfirm": "Pavadinimų archyve {name} negalima perskaityti prieš išskleidžiant, todėl AeroFTP negali patikrinti, ką „Išskleisti čia“ perrašytų šiame aplanke. „Išskleisti į aplanką“ niekada nieko neperrašo."
+            "extractHereUncheckedConfirm": "Pavadinimų archyve {name} negalima perskaityti prieš išskleidžiant, todėl AeroFTP negali patikrinti, ką „Išskleisti čia“ perrašytų šiame aplanke. „Išskleisti į aplanką“ niekada nieko neperrašo.",
+            "dosyaTrashTitle": "Dosya šiukšliadėžė"
         },
         "transfer": {
             "transferring": "Perduodama...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive debesų saugykla per WebDAV",
             "discoverS3Drive": "Su S3 suderinamas debesis, sukurtas Storj pagrindu (12 GB nemokamai). Standartinė S3 API nepateikia saugyklos kvotos.",
             "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)",
+            "discoverDosya": "Dosya: su S3 suderinama saugykla viename globaliame galiniame taške, darbo sritis yra bucket (5 GB nemokamai, kortelė nereikalinga)",
+            "discoverStrg": "STRG: su S3 suderinama saugykla Amsterdame ir Virdžinijoje (10 GB nemokamai, reikalinga kortelė)",
+            "discoverTelnyx": "Telnyx Cloud Storage: su S3 suderinama saugykla 6 regionuose (10 GB nemokamai JAV regionuose)",
+            "discoverEdgeStorage": "Edge Storage: su S3 suderinama saugykla viename galiniame taške (5 GB nemokamai)",
+            "discoverAltareU3": "Altare U3: su S3 suderinama saugykla JAV, ES ir Azijoje, nemokamas išeinantis srautas (10 GB nemokamai, kortelė nereikalinga)",
+            "discoverScaleway": "Scaleway Object Storage: su S3 suderinama saugykla Paryžiuje, Amsterdame, Varšuvoje ir Milane (90 dienų bandomasis laikotarpis)",
+            "discoverDosyaWebdav": "Dosya per WebDAV su API raktu (5 GB nemokamai, kortelė nereikalinga)",
+            "discoverGmxWebdav": "GMX debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)",
+            "discoverMailcomWebdav": "mail.com debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)",
+            "discoverDosyaSftp": "Dosya per SFTP su API raktu (5 GB nemokamai, kortelė nereikalinga)",
+            "dosyaDesc": "Debesų saugykla su šiukšliadėže, versijomis ir bendrinimo nuorodomis (5 GB nemokamai, kortelė nereikalinga)",
+            "dosyaTooltip": "Dosya savasis API: prisijunkite naudodami dos_ API raktą iš Profilis > API raktai",
+            "discoverDosyaApi": "Dosya per savąjį API su API raktu: šiukšliadėžė, versijos ir bendrinimo nuorodos (5 GB nemokamai, kortelė nereikalinga)",
             "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Balso įvestis paruošta ({language}).",
             "voiceTranscriptionFailed": "Vietinė transkripcija nepavyko.",
             "voiceListeningLocally": "Klausomasi vietoje...",
-            "voiceMicrophoneFailed": "Nepavyko pasiekti mikrofono."
+            "voiceMicrophoneFailed": "Nepavyko pasiekti mikrofono.",
+            "turnStoppedByConnection": "Sustabdyta: programa buvo užrakinta arba pasikeitė ryšys. Norėdami tęsti, išsiųskite naują žinutę. Jei perjungėte paskyrą, pirmiausia iš naujo prisijunkite prie serverio."
         },
         "archive": {
             "passwordRequired": "Šis archyvas apsaugotas slaptažodžiu",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Ar ištrinti aplanką „{name}“?",
             "deleteFiles": "Ar ištrinti failus ({count})?",
             "deleteFolders": "Ar ištrinti aplankus ({count})?",
-            "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?"
+            "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?",
+            "deletePermanentNoVersioning": "Ištrinama visam laikui: šiame bucket versijavimas neįjungtas, todėl nėra šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deletePermanentNoVersions": "Ištrinama visam laikui: ši paslauga nesaugo ankstesnių versijų, todėl nėra šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deletePermanentNoTrash": "Ištrinama visam laikui: {protocol} neturi šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deleteToDosyaTrash": "Ištrinti elementai patenka į Dosya šiukšliadėžę. Norėdami juos atkurti, atidarykite tą šiukšliadėžę iš Dosya API profilio."
         },
         "toolbar": {
             "localOnly": "Tik vietinis",
@@ -4990,7 +5014,8 @@
                 "sharedAlbum": "Bendrinamo albumo nuoroda",
                 "megaPresignedS4": "Bendrinimo nuoroda / iš anksto pasirašytas URL (iki 7 dienų S4)",
                 "autoPasswordExpiry": "Slaptažodis (sugeneruotas automatiškai) + galiojimo pabaiga",
-                "presigned": "Iš anksto pasirašytas URL (iki 7 dienų)"
+                "presigned": "Iš anksto pasirašytas URL (iki 7 dienų)",
+                "passwordExpiry": "Slaptažodis + galiojimo pabaiga"
             }
         },
         "healthCheck": {
@@ -6620,6 +6645,12 @@
                     "apiDescription": "Savoji MEGA API su el. paštu + slaptažodžiu (+ neprivalomas TOTP). Visos funkcijos: šifravimas kliento pusėje, saugyklos kvota, bendrinimo nuorodos, miniatiūros.",
                     "webdavDescription": "Vietinis WebDAV tiltas, kurį teikia oficialus MEGAcmd CLI, anoniminis adresu 127.0.0.1. Jungiantis AeroFTP už jus paleidžia \"mega-webdav /\", todėl jokio rankinio veiksmo nėra.",
                     "s4Description": "MEGA S4 objektų saugykla, suderinama su S3 (regionai EU/CA). Prieigos raktas + slaptasis raktas + kibiras. Reikalingas Pro planas."
+                },
+                "dosya": {
+                    "apiDescription": "Savasis API su jūsų dos_ API raktu: šiukšliadėžė, versijos, bendrinimo nuorodos ir kopijavimas serverio pusėje",
+                    "s3Description": "S3 šliuzas su prieigos raktų pora, skirtas S3 įrankiams ir bucket",
+                    "webdavDescription": "WebDAV su jūsų paskyros el. paštu ir API raktu kaip slaptažodžiu",
+                    "sftpDescription": "SFTP su jūsų paskyros el. paštu ir API raktu kaip slaptažodžiu"
                 }
             }
         },

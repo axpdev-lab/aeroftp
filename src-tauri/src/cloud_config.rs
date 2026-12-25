@@ -161,6 +161,11 @@ pub struct CloudConfig {
     /// were recorded, which keeps the authority of the index it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_id: Option<String>,
+    /// The folder pair a cycle runs this for
+    /// ([`crate::cloud_pairs::CloudPathPair::id`]); None for the main
+    /// configuration. Never saved.
+    #[serde(skip)]
+    pub pair_id: Option<String>,
     /// Sync interval in seconds (0 = disabled)
     pub sync_interval_secs: u64,
     /// Enable real-time sync on file changes
@@ -293,6 +298,7 @@ impl Default for CloudConfig {
             server_profile_id: None,
             resolved_profile_id: None,
             setup_id: None,
+            pair_id: None,
             sync_interval_secs: 86400, // 24 hours (watcher handles real-time, this is safety net)
             sync_on_change: true,
             sync_on_startup: false,
@@ -1006,8 +1012,7 @@ where
 /// put back what another writer saved since, so every other save merges
 /// ([`with_cloud_config_mut`], [`save_settings_edit`]) or resets
 /// ([`save_cloud_config_unchecked`]).
-// Only the Linux save tests in `lib.rs` call it.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn save_cloud_config(config: &CloudConfig) -> Result<(), String> {
     let _lock = SettingsFileLock::acquire_with(&CONFIG_WRITE_LOCK, &get_config_path())?;
     save_cloud_config_unlocked(config)
@@ -1023,8 +1028,7 @@ pub fn save_cloud_config_unchecked(config: &CloudConfig) -> Result<(), String> {
     save_cloud_config_unlocked_at_force(config, &path)
 }
 
-// Only the Linux save tests in `lib.rs` call it.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 fn save_cloud_config_unlocked(config: &CloudConfig) -> Result<(), String> {
     save_cloud_config_unlocked_at(config, &get_config_path())
 }
@@ -2274,8 +2278,8 @@ mod tests {
     }
 
     /// The order every process follows, checked on the source: no mutation
-    /// of a settings file (the closure given to `with_cloud_config_mut` or
-    /// `with_cloud_pairs_mut`, anywhere in the crate, tests included) takes
+    /// of a settings file (the closure given to `with_cloud_config_mut`,
+    /// `with_cloud_pairs_mut` or `edit_cloud_pairs`, anywhere in the crate, tests included) takes
     /// the profile-list lock, writes a settings file, or awaits. The
     /// profile-list lock is therefore always taken before a settings lock,
     /// and a settings lock never waits on anything but its own file.
@@ -2299,12 +2303,16 @@ mod tests {
             "with_cloud_config_mut_at(",
             "with_cloud_pairs_mut(",
             "with_cloud_pairs_mut_at(",
+            "mutate_pairs_at(",
+            "edit_cloud_pairs(",
         ];
         let forbidden = [
             "ProfileListLock",
             "SettingsFileLock",
             "with_cloud_config_mut",
             "with_cloud_pairs_mut",
+            "mutate_pairs_at",
+            "edit_cloud_pairs",
             "save_cloud_config",
             "save_cloud_pairs_config",
             "save_settings_edit",

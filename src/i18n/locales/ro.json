@@ -253,8 +253,8 @@
             "profileConverted": "Profil convertit",
             "convertUndone": "Profil restaurat",
             "undo": "Anulați",
-            "unstableTitle": "Furnizor experimental",
-            "unstableBody": "{provider} nu este încă stabil, iar serviciul ar putea fi indisponibil. Conexiunea poate eșua fără să fie vina dvs.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Suportul pentru {provider} este nou și nu a fost încă testat complet în AeroFTP. Dacă ceva nu funcționează așa cum vă așteptați, vă rugăm să ne anunțați.",
             "persistModeCredentials": "Rețineți datele de autentificare pentru fiecare protocol al acestui cont",
             "persistModeCredentialsHint": "Un profil per cont: păstrează salvate datele de autentificare ale fiecărui protocol (API, WebDAV, S3, ...), astfel încât schimbarea modului să nu le mai ceară, chiar și după o repornire. Stocat criptat în seif. Dezactivat implicit.",
             "opendriveDefaultPrivacy": "Confidențialitate implicită pentru elemente noi",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Configurați mai întâi MEGAcmd",
                 "megacmdFetchUrlTitle": "Rulează {cmd} și completează URL-ul automat",
                 "fetchUrl": "Preluați URL",
-                "megacmdWebdavHint": "Numele de utilizator și parola sunt omise intenționat. AeroFTP rulează singur „{cmd}” la conectare pentru a porni puntea și a citi această adresă: câmpul poate rămâne gol. „Preluați URL” este o reîmprospătare manuală opțională; schimbați portul aici dacă MEGAcmd folosește unul personalizat."
+                "megacmdWebdavHint": "Numele de utilizator și parola sunt omise intenționat. AeroFTP rulează singur „{cmd}” la conectare pentru a porni puntea și a citi această adresă: câmpul poate rămâne gol. „Preluați URL” este o reîmprospătare manuală opțională; schimbați portul aici dacă MEGAcmd folosește unul personalizat.",
+                "dosyaApiKey": "Cheie API",
+                "dosyaApiKeyHint": "Profil > Chei API pe dosya.dev. O cheie ancorată la un folder funcționează doar prin WebDAV sau S3.",
+                "dosyaWorkspace": "ID spațiu de lucru (opțional)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Necesar doar când cheia ajunge la mai mult de un spațiu de lucru. Lăsați gol pentru a-l folosi pe singurul."
             },
             "manualStorageUnitLabel": "Unitate {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Faceți totul privat",
             "dropboxRestoreLimit": "AeroFTP poate restaura versiunile recuperabile ale fișierelor. Restaurați dosarele din Fișiere șterse pe dropbox.com. Un semn de întrebare înseamnă că Dropbox nu a identificat tipul elementului.",
             "openWithDefaultApp": "Deschideți cu aplicația implicită",
-            "extractHereUncheckedConfirm": "Numele din {name} nu pot fi citite înainte de extragere, deci AeroFTP nu poate verifica ce ar suprascrie opțiunea „Extrage aici” în acest dosar. Opțiunea „Extrage în dosar” nu suprascrie niciodată nimic."
+            "extractHereUncheckedConfirm": "Numele din {name} nu pot fi citite înainte de extragere, deci AeroFTP nu poate verifica ce ar suprascrie opțiunea „Extrage aici” în acest dosar. Opțiunea „Extrage în dosar” nu suprascrie niciodată nimic.",
+            "dosyaTrashTitle": "Coș de gunoi Dosya"
         },
         "transfer": {
             "transferring": "Se transferă...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "Stocare în cloud OpenDrive prin WebDAV",
             "discoverS3Drive": "Cloud compatibil S3 construit pe Storj (12 GB gratuit). Cota de stocare nu este expusă de API-ul S3 standard.",
             "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)",
+            "discoverDosya": "Dosya: stocare compatibilă S3 pe un singur endpoint global, spațiul de lucru este bucket-ul (5 GB gratuit, fără card)",
+            "discoverStrg": "STRG: stocare compatibilă S3 în Amsterdam și Virginia (10 GB gratuit, card necesar)",
+            "discoverTelnyx": "Telnyx Cloud Storage: stocare compatibilă S3 în 6 regiuni (10 GB gratuit în regiunile US)",
+            "discoverEdgeStorage": "Edge Storage: stocare compatibilă S3 pe un singur endpoint (5 GB gratuit)",
+            "discoverAltareU3": "Altare U3: stocare compatibilă S3 în US, EU și Asia, trafic de ieșire gratuit (10 GB gratuit, fără card)",
+            "discoverScaleway": "Scaleway Object Storage: stocare compatibilă S3 la Paris, Amsterdam, Varșovia și Milano (perioadă de probă de 90 de zile)",
+            "discoverDosyaWebdav": "Dosya prin WebDAV cu o cheie API (5 GB gratuit, fără card)",
+            "discoverGmxWebdav": "Stocare cloud GMX prin WebDAV cu o parolă de aplicație (2 GB gratuit)",
+            "discoverMailcomWebdav": "Stocare cloud mail.com prin WebDAV cu o parolă de aplicație (2 GB gratuit)",
+            "discoverDosyaSftp": "Dosya prin SFTP cu o cheie API (5 GB gratuit, fără card)",
+            "dosyaDesc": "Stocare în cloud cu coș de gunoi, versiuni și linkuri de partajare (5 GB gratuit, fără card)",
+            "dosyaTooltip": "API nativ Dosya: conectați-vă cu o cheie API dos_ din Profil > Chei API",
+            "discoverDosyaApi": "Dosya prin API-ul său nativ cu o cheie API: coș de gunoi, versiuni și linkuri de partajare (5 GB gratuit, fără card)",
             "sponsorProgram": "{provider} sprijină AeroFTP prin programul {program}."
         },
         "shortcuts": {
@@ -3527,7 +3546,8 @@
             "voiceReadyLanguage": "Intrarea vocală este pregătită ({language}).",
             "voiceTranscriptionFailed": "Transcrierea locală a eșuat.",
             "voiceListeningLocally": "Se ascultă local...",
-            "voiceMicrophoneFailed": "Nu se poate accesa microfonul."
+            "voiceMicrophoneFailed": "Nu se poate accesa microfonul.",
+            "turnStoppedByConnection": "Întrerupt: aplicația a fost blocată sau conexiunea s-a schimbat. Trimiteți un mesaj nou pentru a continua. Dacă ați schimbat contul, reconectați-vă mai întâi la server."
         },
         "archive": {
             "passwordRequired": "Această arhivă este protejată cu parolă",
@@ -4731,7 +4751,11 @@
             "deleteOneFolder": "Ștergeți folderul \"{name}\"?",
             "deleteFiles": "Ștergeți fișierele ({count})?",
             "deleteFolders": "Ștergeți folderele ({count})?",
-            "deleteFilesAndFolders": "Ștergeți fișierele ({files}) și folderele ({folders})?"
+            "deleteFilesAndFolders": "Ștergeți fișierele ({files}) și folderele ({folders})?",
+            "deletePermanentNoVersioning": "Ștergerea este definitivă: versionarea nu este activată pentru acest bucket, deci nu există un coș de gunoi din care să restaurați.",
+            "deletePermanentNoVersions": "Ștergerea este definitivă: acest serviciu nu păstrează versiunile anterioare, deci nu există un coș de gunoi din care să restaurați.",
+            "deletePermanentNoTrash": "Ștergerea este definitivă: {protocol} nu are un coș de gunoi din care să restaurați.",
+            "deleteToDosyaTrash": "Elementele șterse ajung în coșul de gunoi Dosya. Pentru a le restaura, deschideți acel coș dintr-un profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Doar local",
@@ -4990,7 +5014,8 @@
                 "sharedAlbum": "Link către album partajat",
                 "megaPresignedS4": "Link de partajare / URL presemnat (max. 7 zile pentru S4)",
                 "autoPasswordExpiry": "Parolă (generată automat) + expirare",
-                "presigned": "URL presemnat (max. 7 zile)"
+                "presigned": "URL presemnat (max. 7 zile)",
+                "passwordExpiry": "Parolă + expirare"
             }
         },
         "healthCheck": {
@@ -6620,6 +6645,12 @@
                     "apiDescription": "API MEGA nativ cu e-mail + parolă (+ TOTP opțional). Set complet de funcții: criptare pe partea clientului, cotă de stocare, linkuri de partajare, miniaturi.",
                     "webdavDescription": "Punte WebDAV locală servită de CLI-ul oficial MEGAcmd, anonimă pe 127.0.0.1. AeroFTP rulează \"mega-webdav /\" în locul dvs. la conectare, deci nu există niciun pas manual.",
                     "s4Description": "Stocare de obiecte MEGA S4, compatibilă S3 (regiunile EU/CA). Cheie de acces + cheie secretă + bucket. Necesită un plan Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API nativ cu cheia dumneavoastră API dos_: coș de gunoi, versiuni, linkuri de partajare și copiere pe partea serverului",
+                    "s3Description": "Gateway S3 cu o pereche de chei de acces, pentru instrumente S3 și bucket-uri",
+                    "webdavDescription": "WebDAV cu e-mailul contului dumneavoastră și o cheie API drept parolă",
+                    "sftpDescription": "SFTP cu e-mailul contului dumneavoastră și o cheie API drept parolă"
                 }
             }
         },

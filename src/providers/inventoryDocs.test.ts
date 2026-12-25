@@ -24,6 +24,9 @@ describe('published figures match docs/PROVIDER-INVENTORY.json', () => {
     it('README quotes the inventory counts', () => {
         expect(readmeRaw).toContain(`**Pre-configured presets (${presets}):**`);
         expect(readmeRaw).toContain(`<sub>${providers} providers, ${methods} connection methods.`);
+        // The heading counts a backend for each provider, plus what no company
+        // runs: FTP (with FTPS), SFTP, SCP, WebDAV, S3 and MTP.
+        expect(readmeRaw).toContain(`${providers + 6} storage backends, ${methods} connection methods`);
     });
 
     it('docs/PROTOCOL-FEATURES.md quotes the preset count', () => {

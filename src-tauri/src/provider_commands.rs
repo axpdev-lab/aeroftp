@@ -188,6 +188,9 @@ pub struct ProviderState {
     pub provider: Arc<Mutex<Option<Box<dyn StorageProvider>>>>,
     /// Abort used-storage I/O before disconnect waits for the provider lock.
     used_scan_cancel: ListingCancelState,
+    /// Cancelled, and replaced, by a disconnect: the tools of AeroAgent that
+    /// hold the open connection end with it (`ai_tool_owner`).
+    agent_tools: std::sync::Mutex<CancellationToken>,
     quota_cancel: ListingCancelState,
     folder_size_cancel: ListingCancelState,
     /// Connection-scoped unlocked-overlay-key cache for instant re-arm after a
@@ -294,6 +297,7 @@ impl ProviderState {
         Self {
             provider: Arc::new(Mutex::new(None)),
             used_scan_cancel: ListingCancelState::new(),
+            agent_tools: std::sync::Mutex::new(CancellationToken::new()),
             quota_cancel: ListingCancelState::new(),
             folder_size_cancel: ListingCancelState::new(),
             cached_overlay: std::sync::Mutex::new(None),
@@ -621,6 +625,17 @@ impl ProviderState {
             return Ok(None);
         };
         let pin = self.transfer_owner_gate.read().await;
+        self.ensure_gui_target(Some(expected))?;
+        Ok(Some(pin))
+    }
+
+    /// `expected` is still the open target and its owner still holds. The
+    /// answer lasts only while the caller holds the gate: a pin takes its
+    /// read side, a change made on `expected` its write side.
+    fn ensure_gui_target(&self, expected: Option<u64>) -> Result<(), String> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
         self.validate_gui_owner()?;
         self.observe_target_poison();
         if self.gui_target_epoch.load(Ordering::SeqCst) != expected {
@@ -628,7 +643,7 @@ impl ProviderState {
                 "{CONNECTION_CHANGED_MARKER}: the remote target changed; nothing was done"
             ));
         }
-        Ok(Some(pin))
+        Ok(())
     }
 
     /// Local effects of a remote plan use the same command-lifetime pin.
@@ -672,6 +687,31 @@ impl ProviderState {
             }
         }
         Ok(pin)
+    }
+
+    /// Whose the open connection is, for what tells a model about it. A
+    /// connection nobody published an owner for is nobody's: it does not hold.
+    pub(crate) fn gui_connection_owner(&self) -> GuiConnectionOwner {
+        let owner = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // One answer about one account: read apart, `holds` could be the one
+        // before a switch and `account` the one after.
+        let account =
+            crate::credential_store::off_async_worker(crate::user_partitions::gui_account_snapshot)
+                .map(|account| account.selection_key())
+                .ok();
+        GuiConnectionOwner {
+            target: self.gui_target_epoch.load(Ordering::SeqCst),
+            holds: owner.as_ref().is_some_and(|(_, owner)| {
+                account.as_deref() == Some(owner.selection_key().as_str())
+                    && crate::credential_store::off_async_worker(|| owner.validate()).is_ok()
+            }),
+            owner: owner.map(|(_, owner)| owner.selection_key()),
+            account,
+        }
     }
 
     fn validate_gui_owner(&self) -> Result<(), String> {
@@ -913,6 +953,39 @@ impl ProviderState {
             return Err(ProviderError::TargetChanged.to_string());
         }
         Ok((identity, epoch))
+    }
+
+    /// [`Self::gui_target_snapshot`] for a compare. With `expected` it is the
+    /// one of that target, open and held by its owner, or the refusal every
+    /// GUI command gives: the caller asked for that connection. A target that
+    /// moves after this answers fails the same comparison at the end of the
+    /// scan as without `expected`.
+    pub(crate) async fn gui_target_snapshot_of(
+        &self,
+        is_provider: bool,
+        expected: Option<u64>,
+    ) -> Result<(String, u64), String> {
+        let snapshot = self
+            .gui_target_snapshot(is_provider)
+            .await
+            .map_err(|_| compare_target_refusal());
+        // After the snapshot: what was read before is refused with it.
+        self.ensure_gui_target(expected)?;
+        let snapshot = snapshot?;
+        if expected.is_some_and(|expected| expected != snapshot.1) {
+            return Err(compare_target_refusal());
+        }
+        Ok(snapshot)
+    }
+
+    /// Whether the target a compare scans is still the one of `epoch`. Asked
+    /// under the lock of the connection it is about to list, which every change
+    /// of the target holds, it answers for that listing.
+    pub(crate) fn ensure_compared_target(&self, epoch: u64) -> Result<(), String> {
+        if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(compare_target_refusal());
+        }
+        Ok(())
     }
 
     /// [`Self::gui_target_snapshot`] with the folder binding of the same
@@ -1426,6 +1499,39 @@ impl ProviderState {
         self.used_scan_cancel.cancel();
         self.quota_cancel.cancel();
         self.folder_size_cancel.cancel();
+    }
+
+    /// What a tool of AeroAgent runs under while it holds the connection.
+    pub(crate) fn agent_tools(&self) -> CancellationToken {
+        self.agent_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The user closes the connection: a tool of AeroAgent on it, which can
+    /// run for longer than the disconnect waits, ends now as with Stop. A
+    /// transfer of the window is waited for as before.
+    ///
+    /// `still_open` says whether the connection to close is the one in the
+    /// window; when it is not, nothing ends and the answer is `false`. It is
+    /// asked under the lock [`Self::agent_tools`] takes: a tool of a later
+    /// connection learns its target once that connection is in, and takes its
+    /// token after, so the token ended here is never that tool's.
+    pub(crate) fn end_agent_tools(&self, still_open: impl FnOnce() -> bool) -> bool {
+        let mut tools = self.agent_tools.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_open() {
+            return false;
+        }
+        std::mem::take(&mut *tools).cancel();
+        true
+    }
+
+    /// The lock [`Self::end_agent_tools`] waits for, so that a test can change
+    /// the connection right before it, and the token of a tool that starts then.
+    #[cfg(test)]
+    pub(crate) fn hold_agent_tools(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
+        self.agent_tools.lock().unwrap()
     }
 
     fn set_overlay_activation_id(&self, id: Option<String>) {
@@ -3123,6 +3229,10 @@ impl ProviderConnectionParams {
 pub struct ConnectionTarget {
     pub value: String,
     pub label: String,
+    /// The bucket's region, when the service binds a bucket to the endpoint
+    /// of its region (Telnyx): the form takes it with the bucket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// Stand-in value for the not-yet-chosen bucket/drive, so discovery can build a
@@ -3178,6 +3288,7 @@ pub async fn provider_discover_targets(
     // discovery bound already used elsewhere; 10s was rejected because kDrive
     // discovery needs several round trips and would fail on a slow link.
     const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+    let started = std::time::Instant::now();
     let discovery = async {
         Ok::<Vec<ConnectionTarget>, String>(match config.provider_type {
             ProviderType::S3 => {
@@ -3186,15 +3297,30 @@ pub async fn provider_discover_targets(
                 // A Fetch comes before any connect: the bridge scheme is
                 // reconciled here too, or an HTTP bridge is asked over HTTPS.
                 crate::providers::s3::reconcile_bridge_endpoint(&mut s3_config).await;
-                crate::providers::S3Provider::new(s3_config)
-                    .map_err(|error| error.to_string())?
+                let provider = crate::providers::S3Provider::new(s3_config)
+                    .map_err(|error| error.to_string())?;
+                let buckets = provider
                     .discover_buckets()
                     .await
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                // Inside what is left of the discovery's own limit, or the
+                // list would be lost with a region that stalls.
+                let left = DISCOVERY_TIMEOUT
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(std::time::Duration::from_secs(1));
+                let regions = provider
+                    .discovered_bucket_regions(
+                        &buckets,
+                        crate::providers::s3::REGION_LOOKUP_LIMIT.min(left),
+                    )
+                    .await;
+                buckets
                     .into_iter()
-                    .map(|bucket| ConnectionTarget {
+                    .zip(regions)
+                    .map(|(bucket, region)| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region,
                     })
                     .collect()
             }
@@ -3209,6 +3335,7 @@ pub async fn provider_discover_targets(
                     .map(|bucket| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region: None,
                     })
                     .collect()
             }
@@ -3220,7 +3347,11 @@ pub async fn provider_discover_targets(
                     .await
                     .map_err(|error| error.to_string())?
                     .into_iter()
-                    .map(|(value, label)| ConnectionTarget { value, label })
+                    .map(|(value, label)| ConnectionTarget {
+                        value,
+                        label,
+                        region: None,
+                    })
                     .collect()
             }
             _ => unreachable!("protocol guard and provider mapping must agree"),
@@ -3695,6 +3826,7 @@ pub async fn provider_disconnect(
     state: State<'_, ProviderState>,
     peer_runtime: State<'_, crate::peer::runtime::PeerRuntime>,
     expected_generation: Option<u64>,
+    expected_gui_target: Option<u64>,
 ) -> Result<(), String> {
     // LT1: this command runs on the async runtime (off the GTK main thread).
     // The teardown below is pure provider/session state + peer emit: it must
@@ -3704,17 +3836,25 @@ pub async fn provider_disconnect(
     // open_extract_window / rebuild_menu / aeroshare_notify for the
     // run_on_main_thread discipline on the remaining GTK sites.
     //
-    provider_disconnect_inner(&state, expected_generation, move |namespace| async move {
-        peer_runtime.standby(&app, &namespace).await;
-    })
+    provider_disconnect_inner(
+        &state,
+        expected_generation,
+        expected_gui_target,
+        move |namespace| async move {
+            peer_runtime.standby(&app, &namespace).await;
+        },
+    )
     .await
 }
 
 /// Body of [`provider_disconnect`]. `standby_peer` receives the AeroShare
-/// namespace when the connection is a peer drive.
+/// namespace when the connection is a peer drive. With `expected_gui_target`
+/// a target that is no longer the open one is refused, not skipped: who asked
+/// has to know that nothing was closed.
 async fn provider_disconnect_inner<F, Fut>(
     state: &ProviderState,
     expected_generation: Option<u64>,
+    expected_gui_target: Option<u64>,
     standby_peer: F,
 ) -> Result<(), String>
 where
@@ -3725,16 +3865,29 @@ where
         expected_generation
             .is_none_or(|expected| state.connection_generation.load(Ordering::SeqCst) == expected)
     };
-    // Another connection's: not even its storage reads are cancelled.
+    // Another connection's: not even its storage reads are cancelled. The
+    // target first: an older generation as well must not turn its refusal into
+    // an answer that reads as done.
+    state.ensure_gui_target(expected_gui_target)?;
     if !owns_the_slot() {
         return Ok(());
     }
     // #958: a stalled storage read holds the provider lock this teardown
     // needs, so cancel it before waiting for anything.
     state.cancel_storage_reads();
+    let is_the_target = || {
+        expected_gui_target
+            .is_none_or(|expected| state.gui_target_epoch.load(Ordering::SeqCst) == expected)
+    };
+    if !state.end_agent_tools(|| is_the_target() && owns_the_slot()) {
+        // Replaced since the check above: the same two answers.
+        state.ensure_gui_target(expected_gui_target)?;
+        return Ok(());
+    }
     let _connection_change = state.transfer_owner_write(Duration::from_secs(30)).await?;
     // A connect installs under this same guard: checked again now that none
     // can land before the teardown below.
+    state.ensure_gui_target(expected_gui_target)?;
     if !owns_the_slot() {
         return Ok(());
     }
@@ -3781,24 +3934,25 @@ where
 /// If the unlock succeeds, `provider_apply_crypt_overlay` marks the session
 /// wrapped. If it fails, the raw-write guard remains active and refuses direct
 /// writes into the still-raw encrypted store until disconnect or retry.
+/// Answers the GUI target it left, for a page whose attempt then goes no further.
 #[tauri::command]
 pub async fn provider_arm_crypt_capability(
     state: State<'_, ProviderState>,
     expected_generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     provider_arm_crypt_capability_inner(&state, expected_generation).await
 }
 
 async fn provider_arm_crypt_capability_inner(
     state: &ProviderState,
     expected_generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let _change = state.transfer_owner_write(Duration::from_secs(30)).await?;
     let _guard = state.provider.lock().await;
     ensure_overlay_connection_generation(state, expected_generation)?;
     state.advance_gui_target();
     state.arm_crypt_capability();
-    Ok(())
+    Ok(state.gui_target_epoch.load(Ordering::SeqCst))
 }
 
 /// Must be called while holding the provider lock, including publication of
@@ -4107,7 +4261,7 @@ async fn provider_apply_crypt_overlay_inner(
     let mut guard = state.provider.lock().await;
     ensure_overlay_connection_generation(state, params.expected_generation)?;
     state.advance_gui_target();
-    let result = {
+    let mut result = {
         match crate::crypt_overlay_provider::apply_overlay_in_place(
             &mut guard,
             &binding,
@@ -4126,6 +4280,9 @@ async fn provider_apply_crypt_overlay_inner(
                 // secrets) so a support session can tell a wrong password from a
                 // config gap from a missing profile id.
                 warn!("crypt overlay unlock failed (kind={}): {}", binding.kind, e);
+                // The target moved, and an overlay there was is off: what is
+                // open now is what this attempt left, for its own cleanup.
+                state.set_overlay_activation_id(params.activation_id);
                 return Err(e);
             }
         }
@@ -4152,6 +4309,8 @@ async fn provider_apply_crypt_overlay_inner(
         }
     }
     state.set_overlay_activation_id(params.activation_id);
+    // Read under the gate: what this overlay is, and no later one.
+    result.gui_target = Some(state.gui_target_epoch.load(Ordering::SeqCst));
     drop(guard);
     info!(
         "Crypt overlay applied to live provider (scope: {:?}, marker_restored={})",
@@ -4271,18 +4430,26 @@ pub async fn crypt_generate_keyfile(path: String) -> Result<(), String> {
 /// overlay keys (zeroize): this is the "hard lock" / teardown path. A view-only
 /// lock that wants an instant re-arm uses [`provider_lock_crypt_overlay`]
 /// instead, which keeps the cache. Idempotent.
+///
+/// Answers the GUI target it left, for a page that goes on with it; `None`
+/// from a scoped cleanup that found another activation and took nothing off.
 #[tauri::command]
 pub async fn provider_clear_crypt_overlay(
     state: State<'_, ProviderState>,
     full: Option<bool>,
     expected_generation: Option<u64>,
     activation_id: Option<String>,
-) -> Result<bool, String> {
+    expected_gui_target: Option<u64>,
+) -> Result<Option<u64>, String> {
     match (expected_generation, activation_id) {
         (Some(generation), Some(id)) => {
             discard_crypt_activation_inner(&state, generation, &id).await
         }
-        (None, None) => clear_crypt_overlay_inner(&state, full.unwrap_or(false)).await,
+        (None, None) => {
+            clear_crypt_overlay_inner(&state, full.unwrap_or(false), expected_gui_target)
+                .await
+                .map(|cleared| Some(cleared.gui_target))
+        }
         _ => Err(
             "Scoped overlay cleanup requires both connection generation and activation identity"
                 .to_string(),
@@ -4292,11 +4459,12 @@ pub async fn provider_clear_crypt_overlay(
 
 /// Discard only an owned activation, without cancelling another listing.
 /// The capability stays armed so raw writes cannot corrupt the encrypted scope.
+/// Answers the target it left, `None` when the activation is not that one.
 async fn discard_crypt_activation_inner(
     state: &ProviderState,
     expected_generation: u64,
     activation_id: &str,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     discard_crypt_activation_with_wait(
         state,
         expected_generation,
@@ -4311,7 +4479,7 @@ async fn discard_crypt_activation_with_wait(
     expected_generation: u64,
     activation_id: &str,
     wait: Duration,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     let _overlay_change = state.transfer_owner_write(wait).await?;
     let mut guard = state.provider.lock().await;
     let owner_matches = state
@@ -4321,29 +4489,49 @@ async fn discard_crypt_activation_with_wait(
         .as_deref()
         == Some(activation_id);
     if state.connection_generation.load(Ordering::SeqCst) != expected_generation || !owner_matches {
-        return Ok(false);
+        return Ok(None);
     }
     state.advance_gui_target();
-    let removed = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
     state.overlay_wrapped.store(false, Ordering::SeqCst);
-    state.clear_overlay_key_cache();
-    Ok(removed)
+    if crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard) {
+        state.clear_overlay_key_cache();
+    } else {
+        // An attempt that failed to unlock: the cached keys are not its own.
+        state.set_overlay_activation_id(None);
+    }
+    // Read under the gate, as the clear does.
+    Ok(Some(state.gui_target_epoch.load(Ordering::SeqCst)))
+}
+
+/// What a clear did: whether there was an overlay, and the target it left.
+#[derive(Debug)]
+struct OverlayCleared {
+    #[cfg_attr(not(test), allow(dead_code))]
+    removed: bool,
+    gui_target: u64,
 }
 
 /// Body of [`provider_clear_crypt_overlay`]. It runs first on the GUI's
 /// disconnect path, so it must not queue behind a stalled storage read (#958).
-async fn clear_crypt_overlay_inner(state: &ProviderState, full: bool) -> Result<bool, String> {
-    clear_crypt_overlay_with_wait(state, full, Duration::from_secs(30)).await
+async fn clear_crypt_overlay_inner(
+    state: &ProviderState,
+    full: bool,
+    expected_gui_target: Option<u64>,
+) -> Result<OverlayCleared, String> {
+    clear_crypt_overlay_with_wait(state, full, expected_gui_target, Duration::from_secs(30)).await
 }
 
-/// A busy timeout is an error, not `false` (which means no overlay was present).
+/// A busy timeout is an error, not `removed: false` (no overlay was present).
 async fn clear_crypt_overlay_with_wait(
     state: &ProviderState,
     full: bool,
+    expected_gui_target: Option<u64>,
     wait: Duration,
-) -> Result<bool, String> {
+) -> Result<OverlayCleared, String> {
+    state.ensure_gui_target(expected_gui_target)?;
     state.cancel_storage_reads();
     let _overlay_change = state.transfer_owner_write(wait).await?;
+    state.ensure_gui_target(expected_gui_target)?;
     let mut guard = state.provider.lock().await;
     state.advance_gui_target();
     let removed = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
@@ -4353,7 +4541,10 @@ async fn clear_crypt_overlay_with_wait(
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
     }
     state.overlay_wrapped.store(false, Ordering::SeqCst);
-    Ok(removed)
+    Ok(OverlayCleared {
+        removed,
+        gui_target: state.gui_target_epoch.load(Ordering::SeqCst),
+    })
 }
 
 /// View-only lock: unwrap the live provider to raw (ciphertext names) exactly
@@ -10151,6 +10342,33 @@ pub async fn provider_gui_target_epoch(state: State<'_, ProviderState>) -> Resul
     Ok(state.gui_target_epoch.load(Ordering::SeqCst))
 }
 
+/// The open connection and whose it is, in one read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GuiConnectionOwner {
+    /// The selection of the account in use, whoever opened the connection.
+    /// `None` when it cannot be read.
+    pub(crate) account: Option<String>,
+    /// As [`provider_gui_target_epoch`] answers it.
+    pub(crate) target: u64,
+    /// The selection of the account that opened it. A session tab keeps the
+    /// one it was opened with, and is shown to the agent of no other.
+    pub(crate) owner: Option<String>,
+    /// That account is `account`, and is not locked.
+    pub(crate) holds: bool,
+}
+
+/// The target of an AeroAgent turn, with whether the turn may be told what is
+/// on that connection. Read together: between two reads the connection could
+/// become another account's.
+#[tauri::command]
+pub async fn provider_gui_owner(
+    state: State<'_, ProviderState>,
+) -> Result<GuiConnectionOwner, String> {
+    let _target = state.transfer_owner_gate.read().await;
+    state.observe_target_poison();
+    Ok(state.gui_connection_owner())
+}
+
 /// What tells a page that armed the overlay whether anything else decided it
 /// since: see [`ProviderState::gui_overlay_epoch`].
 #[tauri::command]
@@ -12052,6 +12270,60 @@ impl crate::transfer_dag::DagObserver for ScanProgressEmitter {
     }
 }
 
+/// A compare's remote walk over parallel listing sessions, on the connection of
+/// `epoch` alone. The shared walk takes the connection again for the flat
+/// listing and for each session, so it gets a copy of the one checked here: a
+/// connection opened meanwhile is never listed. When the target moves the walk
+/// stops, since the compare would refuse its rows.
+async fn scan_compared_inventory(
+    state: &ProviderState,
+    epoch: u64,
+    remote_path: &str,
+    options: &crate::sync_core::scan::ScanOptions,
+    list_model: &crate::provider_transfer_executor::ProviderListSessionModel,
+    cancel: Arc<AtomicBool>,
+    observer: Option<&dyn crate::transfer_dag::DagObserver>,
+) -> Result<crate::sync_core::scan::RemoteScanInventory, String> {
+    let (mut copy, hashes) = {
+        let provider = state.provider.lock().await;
+        state.ensure_compared_target(epoch)?;
+        let provider = provider.as_ref().ok_or_else(compare_target_refusal)?;
+        let copy = provider.clone_for_list().map_err(|e| e.to_string())?;
+        let hashes = options.compute_remote_checksum && provider.supports_checksum();
+        (copy, hashes)
+    };
+    let scan = async {
+        // An SFTP copy dials on its first listing and answers for checksums
+        // only then; the walk asks before it lists.
+        if hashes && !copy.supports_checksum() {
+            let listed = copy.list(remote_path).await;
+            if let (Err(error), false) = (listed, copy.supports_checksum()) {
+                return Err(format!("{}: {error}", crate::SCAN_INCOMPLETE_MARKER));
+            }
+        }
+        Ok(
+            crate::sync_core::scan::scan_remote_inventory_with_provider_lock_checked(
+                Arc::new(Mutex::new(Some(copy))),
+                remote_path,
+                options,
+                list_model,
+                Some(cancel),
+                observer,
+            )
+            .await,
+        )
+    };
+    let target_moves = async {
+        while state.ensure_compared_target(epoch).is_ok() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        inventory = scan => inventory,
+        () = target_moves => Err(compare_target_refusal()),
+    }
+}
+
 /// A provider can expose a file and a folder at the same key (S3). The GUI's
 /// single-path map cannot represent both: refuse rather than silently replace
 /// one kind and authorize a plan against an ambiguous namespace.
@@ -12299,6 +12571,7 @@ pub async fn provider_compare_directories(
     options: Option<crate::sync::CompareOptions>,
     progress_id: Option<String>,
     profile_id: Option<String>,
+    expected_gui_target: Option<u64>,
 ) -> Result<crate::sync::CompareReport, String> {
     use crate::sync::{classify_with_summary, FileInfo};
 
@@ -12390,9 +12663,8 @@ pub async fn provider_compare_directories(
     // The target this scan reads, which its baseline must have been written
     // for, with the epoch of the connection that serves it.
     let scanned_target = state
-        .gui_target_snapshot(true)
-        .await
-        .map_err(|_| compare_target_refusal())?;
+        .gui_target_snapshot_of(true, expected_gui_target)
+        .await?;
 
     // Pin the crypt overlay wrap state for the whole remote scan + normalize
     // pass. Sampling only after the scan (old behaviour) raced a badge toggle
@@ -12408,9 +12680,7 @@ pub async fn provider_compare_directories(
     let mut remote_boundaries = crate::sync_core::ScanBoundaries::default();
     let list_model = resolve_provider_list_session_model(&state.provider, 8).await;
     if list_model.is_clone_pool() {
-        use crate::sync_core::scan::{
-            scan_remote_inventory_with_provider_lock_checked, ScanOptions,
-        };
+        use crate::sync_core::scan::ScanOptions;
 
         if cancel.is_cancelled() {
             return Err(crate::COMPARE_CANCELLED.to_string());
@@ -12427,15 +12697,16 @@ pub async fn provider_compare_directories(
             progress_id: progress_id.clone(),
             base_count: local_files.len(),
         };
-        let inventory = scan_remote_inventory_with_provider_lock_checked(
-            state.provider.clone(),
+        let inventory = scan_compared_inventory(
+            &state,
+            scanned_target.1,
             &remote_path,
             &scan_options,
             &list_model,
-            Some(cancel.shared()),
+            cancel.shared(),
             Some(&scan_observer),
         )
-        .await;
+        .await?;
         remote_boundaries = inventory.boundaries;
 
         // CLAUDE-AV-B3-13: a directory the provider refused to list contributes
@@ -12473,13 +12744,17 @@ pub async fn provider_compare_directories(
     } else {
         let local_count = local_files.len();
         let generation = &state.connection_generation;
+        let target: &ProviderState = &state;
         let walked = walk_compare_remote_serially(
             &state.provider,
             &remote_path,
             &options.exclude_patterns,
             crate::sync_core::scan::MAX_SCAN_ENTRIES,
             cancel.flag(),
-            &|| generation.load(Ordering::SeqCst) == compare_generation,
+            &|| {
+                generation.load(Ordering::SeqCst) == compare_generation
+                    && target.ensure_compared_target(scanned_target.1).is_ok()
+            },
             &mut |remote_count, dirs_found, bytes_found| {
                 let _ = app.emit(
                     "sync_scan_progress",
@@ -19545,7 +19820,7 @@ mod tests {
             .unwrap();
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
         assert!(state.pin_gui_target(Some(0)).await.is_err());
-        clear_crypt_overlay_with_wait(&state, false, Duration::from_secs(1))
+        clear_crypt_overlay_with_wait(&state, false, None, Duration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
@@ -25642,9 +25917,11 @@ mod tests {
         for change in ["arm", "unlock", "view-only lock", "clear"] {
             let gated = epoch();
             match change {
-                "arm" => provider_arm_crypt_capability_inner(&state, None)
-                    .await
-                    .unwrap(),
+                "arm" => {
+                    provider_arm_crypt_capability_inner(&state, None)
+                        .await
+                        .unwrap();
+                }
                 "unlock" => {
                     // The target moves before the vault work, whatever it
                     // answers.
@@ -25655,7 +25932,7 @@ mod tests {
                     provider_lock_crypt_overlay(app.state()).await.unwrap();
                 }
                 _ => {
-                    clear_crypt_overlay_with_wait(&state, true, Duration::from_secs(1))
+                    clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(1))
                         .await
                         .unwrap();
                 }
@@ -26359,7 +26636,7 @@ mod tests {
             gates.0.notified().await;
             let outcome = tokio::time::timeout(
                 Duration::from_secs(60),
-                provider_disconnect_inner(&state, None, |_| async {}),
+                provider_disconnect_inner(&state, None, None, |_| async {}),
             )
             .await;
             gates.1.notify_one();
@@ -28965,7 +29242,7 @@ mod tests {
         let state = stall_state(StallProvider::default());
         let disconnected = assert_teardown_cancels_storage_reads(
             &state,
-            provider_disconnect_inner(&state, None, |_| async {}),
+            provider_disconnect_inner(&state, None, None, |_| async {}),
         )
         .await;
         disconnected.unwrap();
@@ -28997,10 +29274,12 @@ mod tests {
     #[tokio::test]
     async fn ehud_clearing_the_overlay_cancels_storage_reads_first() {
         let state = stall_state(StallProvider::default());
-        let removed =
-            assert_teardown_cancels_storage_reads(&state, clear_crypt_overlay_inner(&state, true))
-                .await;
-        assert!(!removed.unwrap(), "no overlay was applied");
+        let removed = assert_teardown_cancels_storage_reads(
+            &state,
+            clear_crypt_overlay_inner(&state, true, None),
+        )
+        .await;
+        assert!(!removed.unwrap().removed, "no overlay was applied");
     }
 
     #[tokio::test]
@@ -29321,6 +29600,67 @@ mod tests {
             let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
             assert_eq!(s3.region, signing);
             assert!(s3.path_style, "{region:?}");
+        }
+    }
+
+    #[test]
+    fn test_s3_provider_params_b1_presets_fetch_resolves_endpoint_region_and_path_style() {
+        // A Fetch with no endpoint gets the preset's endpoint (static, or
+        // the region template filled with the picked region), that region
+        // as the signing region, and path-style addressing.
+        let fetch = |preset: &str, region: Option<&str>| {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(preset.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = None;
+            params.to_provider_config().unwrap()
+        };
+        for (preset, region, endpoint, signing) in [
+            (
+                "strg",
+                None,
+                "https://s3.eu-central-1.strg.net",
+                "eu-central-1",
+            ),
+            (
+                "strg",
+                Some("us-east-1"),
+                "https://s3.us-east-1.strg.net",
+                "us-east-1",
+            ),
+            (
+                "telnyx",
+                None,
+                "https://us-central-1.telnyxcloudstorage.com",
+                "us-central-1",
+            ),
+            (
+                "telnyx",
+                Some("eu-central-1"),
+                "https://eu-central-1.telnyxcloudstorage.com",
+                "eu-central-1",
+            ),
+            ("scaleway", None, "https://s3.fr-par.scw.cloud", "fr-par"),
+            (
+                "scaleway",
+                Some("nl-ams"),
+                "https://s3.nl-ams.scw.cloud",
+                "nl-ams",
+            ),
+            ("altare-u3", None, "https://u3.altare.global", "auto"),
+            ("dosya-s3", None, "https://api.dosya.dev/s3", "us-east-1"),
+        ] {
+            let config = fetch(preset, region);
+            assert_eq!(
+                config.extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "{preset} {region:?}"
+            );
+            let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
+            assert_eq!(s3.region, signing, "{preset} {region:?}");
+            assert!(s3.path_style, "{preset} {region:?}");
         }
     }
 
@@ -33673,9 +34013,12 @@ mod overlay_activation_generation_tests {
             "remoteScope": "/Vault", "expectedGeneration": 0
         }))
         .unwrap();
-        provider_apply_crypt_overlay_inner(&state, params)
+        let applied = provider_apply_crypt_overlay_inner(&state, params)
             .await
             .unwrap();
+        // It answers the target it is: what a navigation into it goes on with.
+        assert!(state.pin_gui_target(applied.gui_target).await.is_ok());
+        assert!(applied.gui_target.is_some());
         assert_eq!(
             state.cached_overlay_scope(),
             Some((
@@ -33804,7 +34147,7 @@ mod overlay_activation_generation_tests {
             serde_json::to_value(&rearm).unwrap()["guiOverlayEpoch"],
             serde_json::json!(rearm.gui_overlay_epoch)
         );
-        clear_crypt_overlay_with_wait(&state, true, Duration::from_secs(5))
+        clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(5))
             .await
             .unwrap();
         assert_ne!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
@@ -33857,9 +34200,11 @@ mod overlay_activation_generation_tests {
     #[tokio::test]
     async fn matching_generation_can_arm_and_legacy_callers_remain_supported() {
         let state = ProviderState::new();
-        provider_arm_crypt_capability_inner(&state, Some(0))
+        let armed = provider_arm_crypt_capability_inner(&state, Some(0))
             .await
             .unwrap();
+        // It answers the target it left, for an attempt that stops here.
+        assert_eq!(armed, state.gui_target_epoch.load(Ordering::SeqCst));
         assert!(state.active_crypt_overlay.load(Ordering::SeqCst));
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
         provider_arm_crypt_capability_inner(&state, None)
@@ -33925,6 +34270,7 @@ mod overlay_activation_discard_tests {
             discard_crypt_activation_with_wait(&state, 0, "owned", Duration::from_millis(10))
                 .await
                 .unwrap()
+                .is_some()
         );
     }
 
@@ -33933,7 +34279,8 @@ mod overlay_activation_discard_tests {
         let state = installed("old").await;
         assert!(discard_crypt_activation_inner(&state, 0, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(!crate::crypt_overlay_provider::is_crypt_overlay_provider(
             state.provider.lock().await.as_mut().unwrap().as_mut()
         ));
@@ -33948,8 +34295,57 @@ mod overlay_activation_discard_tests {
         let captured = state.connection_generation.load(Ordering::SeqCst);
         assert!(discard_crypt_activation_inner(&state, captured, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), captured);
+    }
+
+    /// A page whose overlay was applied and then could not be placed is still
+    /// on its connection, on the target this cleanup left; one that took
+    /// nothing off has no target to give.
+    #[tokio::test]
+    async fn a_discard_answers_the_target_it_left() {
+        let state = installed("old").await;
+        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert_eq!(
+            discard_crypt_activation_inner(&state, 0, "other")
+                .await
+                .unwrap(),
+            None
+        );
+        let left = discard_crypt_activation_inner(&state, 0, "old")
+            .await
+            .unwrap()
+            .expect("the cleanup says which target it left");
+        assert_ne!(left, before);
+        assert_eq!(left, state.gui_target_epoch.load(Ordering::SeqCst));
+    }
+
+    /// An overlay that does not unlock, as with a wrong password, has moved
+    /// the target too: the cleanup of the attempt answers where it is, and
+    /// leaves the keys cached for the overlay before it.
+    #[tokio::test]
+    async fn an_attempt_that_failed_to_unlock_answers_the_target_it_left() {
+        let state = installed("old").await;
+        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        // The provider is not connected, so nothing can be unlocked on it.
+        let attempt: ApplyCryptOverlayParams = serde_json::from_value(serde_json::json!({
+            "kind": "aerocrypt", "password": "synthetic-test-only", "remoteScope": "/Crypt",
+            "expectedGeneration": 0, "activationId": "new", "openOnly": true
+        }))
+        .unwrap();
+        provider_apply_crypt_overlay_inner(&state, attempt)
+            .await
+            .expect_err("setup: the overlay was unlocked");
+        let failed = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert_ne!(failed, before, "setup: the attempt never got to the target");
+        let left = discard_crypt_activation_inner(&state, 0, "new")
+            .await
+            .unwrap()
+            .expect("the failed attempt has no target to give");
+        assert_eq!(left, state.gui_target_epoch.load(Ordering::SeqCst));
+        assert!(!state.overlay_wrapped.load(Ordering::SeqCst));
+        assert!(state.cached_overlay_for_rearm().is_some());
     }
 
     #[tokio::test]
@@ -33958,7 +34354,8 @@ mod overlay_activation_discard_tests {
         let captured = state.connection_generation.load(Ordering::SeqCst);
         assert!(discard_crypt_activation_inner(&state, captured, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         provider_arm_crypt_capability_inner(&state, Some(captured))
             .await
             .expect("same-connection retry must retain its captured generation");
@@ -33968,9 +34365,10 @@ mod overlay_activation_discard_tests {
     #[tokio::test]
     async fn stale_connection_discard_keeps_replacement_wrapper_and_cache() {
         let state = installed("old").await;
-        assert!(!discard_crypt_activation_inner(&state, 1, "old")
+        assert!(discard_crypt_activation_inner(&state, 1, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
         assert!(state.cached_overlay_for_rearm().is_some());
     }
@@ -33978,9 +34376,10 @@ mod overlay_activation_discard_tests {
     #[tokio::test]
     async fn old_identity_cannot_remove_a_newer_activation_on_the_same_connection() {
         let state = installed("new").await;
-        assert!(!discard_crypt_activation_inner(&state, 0, "old")
+        assert!(discard_crypt_activation_inner(&state, 0, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
         assert!(state.cached_overlay_for_rearm().is_some());
     }
@@ -33996,7 +34395,7 @@ mod overlay_activation_discard_tests {
         tokio::task::yield_now().await;
         state.set_overlay_activation_id(Some("new".to_string()));
         drop(guard);
-        assert!(!pending.await.unwrap().unwrap());
+        assert!(pending.await.unwrap().unwrap().is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
     }
 }
@@ -35168,7 +35567,8 @@ mod restored_transfer_owner_tests {
             .await
             .unwrap();
         let other = state.clone();
-        let mut lock = tokio::spawn(async move { clear_crypt_overlay_inner(&other, false).await });
+        let mut lock =
+            tokio::spawn(async move { clear_crypt_overlay_inner(&other, false, None).await });
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut lock)
             .await
             .is_err());
@@ -35243,7 +35643,7 @@ mod restored_transfer_owner_tests {
             .pin_transfer_owner(Some(0), Some("A"), true, Some("/Crypt"), "/Crypt/file")
             .await
             .unwrap();
-        let error = clear_crypt_overlay_with_wait(&state, true, Duration::from_millis(10))
+        let error = clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10))
             .await
             .unwrap_err();
         assert!(error.contains("not changed"));
@@ -35251,7 +35651,7 @@ mod restored_transfer_owner_tests {
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
         drop(pin);
         assert!(
-            clear_crypt_overlay_with_wait(&state, true, Duration::from_millis(10))
+            clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10))
                 .await
                 .is_ok()
         );
@@ -36631,7 +37031,7 @@ mod installer_account_switch_tests {
             assert!(state.gui_owner_context.lock().unwrap().is_some());
             // Both halves run, so a failure names each one that went wrong.
             let mut wrong = Vec::new();
-            provider_disconnect_inner(&state, None, |_| async {})
+            provider_disconnect_inner(&state, None, None, |_| async {})
                 .await
                 .unwrap();
             if state.gui_owner_context.lock().unwrap().is_some() {
@@ -36647,7 +37047,7 @@ mod installer_account_switch_tests {
             // with the legacy session's own disconnect.
             let legacy = crate::sync_owner::GuiOwnerContext::capture().unwrap();
             state.set_legacy_gui_owner(legacy, None).unwrap();
-            provider_disconnect_inner(&state, None, |_| async {})
+            provider_disconnect_inner(&state, None, None, |_| async {})
                 .await
                 .unwrap();
             if state.gui_owner_context.lock().unwrap().is_none() {
@@ -36675,17 +37075,17 @@ mod installer_account_switch_tests {
 /// A connection that lives through a lock of the app: it writes again once
 /// its own account has unlocked its own vault, and nothing else brings it back.
 #[cfg(test)]
-mod owner_after_unlock_tests {
+pub(crate) mod owner_after_unlock_tests {
     use super::isolated_account_fixture::in_isolated_child;
     use super::*;
     use crate::credential_store::CredentialStore;
     use crate::sync_owner::GuiOwnerContext;
     use crate::user_partitions as partitions;
 
-    const MASTER: &str = "owner-after-unlock-master";
+    pub(crate) const MASTER: &str = "owner-after-unlock-master";
 
     /// A real vault with its first account selected, in the isolated child.
-    fn open_first_account() -> (rusqlite::Connection, i64) {
+    pub(crate) fn open_first_account() -> (rusqlite::Connection, i64) {
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password(MASTER).unwrap();
         let store = CredentialStore::from_cache().unwrap();
@@ -36695,13 +37095,13 @@ mod owner_after_unlock_tests {
         (conn, user)
     }
 
-    fn root() -> [u8; 32] {
+    pub(crate) fn root() -> [u8; 32] {
         CredentialStore::from_cache()
             .unwrap()
             .derive_user_partition_wrapping_key()
     }
 
-    fn connected() -> ProviderState {
+    pub(crate) fn connected() -> ProviderState {
         let state = ProviderState::new();
         state
             .set_legacy_gui_owner(GuiOwnerContext::capture().unwrap(), None)
@@ -36709,7 +37109,7 @@ mod owner_after_unlock_tests {
         state
     }
 
-    fn epoch(state: &ProviderState) -> u64 {
+    pub(crate) fn epoch(state: &ProviderState) -> u64 {
         state.gui_target_epoch.load(Ordering::SeqCst)
     }
 
@@ -36722,7 +37122,7 @@ mod owner_after_unlock_tests {
 
     /// The body of the `user_partitions_unlock_user` command; whether the
     /// connection was renewed.
-    fn unlock_account(
+    pub(crate) fn unlock_account(
         state: &ProviderState,
         conn: &rusqlite::Connection,
         user: i64,
@@ -37132,6 +37532,18 @@ mod connect_install_cancel_tests {
     struct Tagged {
         tag: &'static str,
         disconnected: Arc<AtomicBool>,
+        listing: Option<Listing>,
+    }
+
+    /// Parallel listing sessions, as SFTP has them: a copy dials on its first
+    /// listing and answers for checksums only then.
+    #[derive(Clone, Default)]
+    struct Listing {
+        /// Which connection answered each listing.
+        listed: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        /// Told when a listing arrives; it is then never answered.
+        stuck: Option<Arc<Notify>>,
+        dialled: bool,
     }
 
     fn tagged(tag: &'static str) -> (Tagged, Arc<AtomicBool>) {
@@ -37140,6 +37552,7 @@ mod connect_install_cancel_tests {
             Tagged {
                 tag,
                 disconnected: flag.clone(),
+                listing: None,
             },
             flag,
         )
@@ -37167,7 +37580,43 @@ mod connect_install_cancel_tests {
             true
         }
         async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-            Ok(Vec::new())
+            let Some(listing) = self.listing.as_mut() else {
+                return Ok(Vec::new());
+            };
+            listing.dialled = true;
+            listing.listed.lock().unwrap().push(self.tag);
+            if let Some(stuck) = &listing.stuck {
+                stuck.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let file = RemoteEntry::file("a.txt".to_string(), "/a.txt".to_string(), 1);
+            Ok(vec![file])
+        }
+        fn list_executor_kind(&self) -> crate::providers::ProviderListExecutorKind {
+            match self.listing {
+                Some(_) => crate::providers::ProviderListExecutorKind::HttpClonePool,
+                None => crate::providers::ProviderListExecutorKind::LockedSingle,
+            }
+        }
+        fn clone_for_list(&self) -> Result<Box<dyn StorageProvider>, ProviderError> {
+            let listing = self.listing.clone().map(|listing| Listing {
+                dialled: false,
+                ..listing
+            });
+            Ok(Box::new(Tagged {
+                tag: self.tag,
+                disconnected: self.disconnected.clone(),
+                listing,
+            }))
+        }
+        fn supports_checksum(&self) -> bool {
+            self.listing.as_ref().is_some_and(|listing| listing.dialled)
+        }
+        async fn checksum(
+            &mut self,
+            _path: &str,
+        ) -> Result<HashMap<String, String>, ProviderError> {
+            Ok(HashMap::from([("sha256".to_string(), "ab".repeat(32))]))
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
             Ok("/".to_string())
@@ -37296,7 +37745,7 @@ mod connect_install_cancel_tests {
         install_connected_provider(&state, Box::new(b), Some("B".into()), None)
             .await
             .unwrap();
-        provider_disconnect_inner(&state, Some(seen_by_a), |_| async {})
+        provider_disconnect_inner(&state, Some(seen_by_a), None, |_| async {})
             .await
             .unwrap();
         assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
@@ -37307,11 +37756,303 @@ mod connect_install_cancel_tests {
         );
         // Naming B's own generation ends B, as a disconnect without one does.
         let seen_by_b = state.connection_generation.load(Ordering::SeqCst);
-        provider_disconnect_inner(&state, Some(seen_by_b), |_| async {})
+        provider_disconnect_inner(&state, Some(seen_by_b), None, |_| async {})
             .await
             .unwrap();
         assert_eq!(in_slot(&state).await, None);
         assert!(b_gone.load(Ordering::SeqCst));
+    }
+
+    /// AeroAgent's disconnect, and the overlay its navigation leaves, name the
+    /// target of the turn: on another one they are refused and touch nothing.
+    #[tokio::test]
+    async fn a_disconnect_or_an_overlay_clear_for_another_gui_target_is_refused() {
+        let state = ProviderState::new();
+        let turn = state.gui_target_epoch.load(Ordering::SeqCst);
+        let generation = state.connection_generation.load(Ordering::SeqCst);
+        let (a, a_gone) = tagged("A");
+        install_connected_provider(&state, Box::new(a), Some("A".into()), None)
+            .await
+            .unwrap();
+        let now = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert_ne!(turn, now);
+        for error in [
+            provider_disconnect_inner(&state, None, Some(turn), |_| async {})
+                .await
+                .unwrap_err(),
+            // With a generation that is gone as well: refused, not skipped.
+            provider_disconnect_inner(&state, Some(generation), Some(turn), |_| async {})
+                .await
+                .expect_err("an older generation hid the refusal"),
+            clear_crypt_overlay_inner(&state, false, Some(turn))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        }
+        assert_eq!(in_slot(&state).await.as_deref(), Some("A"));
+        assert!(!a_gone.load(Ordering::SeqCst), "A is not disconnected");
+        assert_eq!(state.gui_target_epoch.load(Ordering::SeqCst), now);
+        provider_disconnect_inner(&state, None, Some(now), |_| async {})
+            .await
+            .unwrap();
+        assert!(a_gone.load(Ordering::SeqCst));
+    }
+
+    /// A connection that takes the place of the one to close between the check
+    /// and the end of the tools keeps its own: the disconnect that names the
+    /// earlier target is refused, the one that names the generation is skipped.
+    #[test]
+    fn a_disconnect_overtaken_before_it_ends_the_tools_leaves_those_of_the_new_connection() {
+        for names_the_target in [true, false] {
+            let state = Arc::new(ProviderState::new());
+            let target = state.gui_target_epoch.load(Ordering::SeqCst);
+            let generation = state.connection_generation.load(Ordering::SeqCst);
+            let (_, storage_read) = state.folder_size_cancel.arm();
+            let tools = state.hold_agent_tools();
+            let disconnect = std::thread::spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(provider_disconnect_inner(
+                            &state,
+                            (!names_the_target).then_some(generation),
+                            names_the_target.then_some(target),
+                            |_| async {},
+                        ))
+                }
+            });
+            // The storage reads end after the check and before the tools.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !storage_read.is_cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the disconnect did not pass its check"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Time to reach the lock; one that is later finds the new connection.
+            std::thread::sleep(Duration::from_millis(200));
+            state.connection_generation.fetch_add(1, Ordering::SeqCst);
+            state.advance_gui_target();
+            let of_the_new_connection = tools.clone();
+            drop(tools);
+            let answer = disconnect.join().unwrap();
+            assert!(
+                !of_the_new_connection.is_cancelled(),
+                "a tool of the new connection was ended (names the target: {names_the_target})"
+            );
+            if names_the_target {
+                let error = answer.unwrap_err();
+                assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+            } else {
+                answer.unwrap();
+            }
+        }
+    }
+
+    /// The same when the connection is replaced while the disconnect waits for
+    /// a transfer: the target and the generation it names are both gone then.
+    #[tokio::test]
+    async fn a_disconnect_overtaken_while_it_waits_is_refused_by_its_gui_target() {
+        let state = ProviderState::new();
+        let (a, a_gone) = tagged("A");
+        install_connected_provider(&state, Box::new(a), Some("A".into()), None)
+            .await
+            .unwrap();
+        let target = state.gui_target_epoch.load(Ordering::SeqCst);
+        let generation = state.connection_generation.load(Ordering::SeqCst);
+        let transfer = state.transfer_owner_gate.read().await;
+        let mut gone = Box::pin(provider_disconnect_inner(
+            &state,
+            Some(generation),
+            Some(target),
+            |_| async {},
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut gone)
+                .await
+                .is_err(),
+            "the disconnect did not wait for the transfer"
+        );
+        state.connection_generation.fetch_add(1, Ordering::SeqCst);
+        state.advance_gui_target();
+        drop(transfer);
+        let error = gone
+            .await
+            .expect_err("the generation that is gone hid the refusal");
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(!a_gone.load(Ordering::SeqCst), "it was disconnected");
+    }
+
+    /// A tool of AeroAgent holds the connection while it runs, for longer than
+    /// a disconnect waits: the user's disconnect ends it, and one that names an
+    /// earlier connection leaves it alone.
+    #[tokio::test]
+    async fn a_disconnect_ends_the_agent_tool_that_holds_the_connection() {
+        let state = ProviderState::new();
+        let (a, a_gone) = tagged("A");
+        install_connected_provider(&state, Box::new(a), Some("A".into()), None)
+            .await
+            .unwrap();
+        let target = state.gui_target_epoch.load(Ordering::SeqCst);
+        let generation = state.connection_generation.load(Ordering::SeqCst);
+        let args = serde_json::json!({ "path": "/" });
+        let mut tool = Box::pin(crate::ai_tool_owner::run_on_turn_target(
+            &state,
+            "remote_tree",
+            &args,
+            Some(target),
+            std::future::pending::<Result<(), String>>(),
+        ));
+        let brief = Duration::from_millis(50);
+        assert!(tokio::time::timeout(brief, &mut tool).await.is_err());
+        provider_disconnect_inner(&state, Some(generation + 1), None, |_| async {})
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(brief, &mut tool).await.is_err(),
+            "a disconnect of another connection ended the tool"
+        );
+        let (tool, gone) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                tool,
+                provider_disconnect_inner(&state, None, None, |_| async {})
+            )
+        })
+        .await
+        .expect("the disconnect waited for the tool");
+        gone.unwrap();
+        let error = tool.unwrap_err();
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(a_gone.load(Ordering::SeqCst), "A is still connected");
+    }
+
+    /// A Compare of an AeroAgent turn is taken on the connection of the turn:
+    /// one opened between the page's check and the scan is refused with the
+    /// refusal that ends the turn, and the user's own Compare names none.
+    #[tokio::test]
+    async fn a_compare_is_taken_on_the_target_it_names() {
+        let state = ProviderState::new();
+        let (a, _) = tagged("A");
+        install_connected_provider(&state, Box::new(a), Some("A".into()), None)
+            .await
+            .unwrap();
+        let turn = state.gui_target_epoch.load(Ordering::SeqCst);
+        let own = state.gui_target_snapshot_of(true, Some(turn)).await;
+        assert_eq!(own.unwrap().1, turn);
+        let (b, _) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let error = state
+            .gui_target_snapshot_of(true, Some(turn))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(state.gui_target_snapshot_of(true, None).await.is_ok());
+    }
+
+    /// Connect `tag` with parallel listing sessions; answers the new epoch.
+    async fn connect_listing(state: &ProviderState, tag: &'static str, listing: &Listing) -> u64 {
+        let (mut provider, _) = tagged(tag);
+        provider.listing = Some(Listing {
+            dialled: true,
+            ..listing.clone()
+        });
+        install_connected_provider(state, Box::new(provider), Some(tag.into()), None)
+            .await
+            .unwrap();
+        state.gui_target_epoch.load(Ordering::SeqCst)
+    }
+
+    async fn compared(
+        state: &ProviderState,
+        epoch: u64,
+        compute_remote_checksum: bool,
+    ) -> Result<crate::sync_core::scan::RemoteScanInventory, String> {
+        let options = crate::sync_core::scan::ScanOptions {
+            compute_remote_checksum,
+            ..Default::default()
+        };
+        let model = crate::provider_transfer_executor::ProviderListSessionModel::HttpClonePool {
+            provider_type: ProviderType::Sftp,
+            max_leases: 2,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = scan_compared_inventory(state, epoch, "/", &options, &model, cancel, None);
+        tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan went on after the connection changed")
+    }
+
+    /// A Compare that begins to list after another server connected lists
+    /// nothing of it.
+    #[tokio::test]
+    async fn a_compare_does_not_list_the_connection_that_replaced_its_own() {
+        let state = ProviderState::new();
+        let listing = Listing::default();
+        let own = connect_listing(&state, "A", &listing).await;
+        connect_listing(&state, "B", &listing).await;
+        let refused = compared(&state, own, false).await.map(|_| ());
+        assert!(
+            listing.listed.lock().unwrap().is_empty(),
+            "the Compare of A listed another server"
+        );
+        assert_eq!(refused, Err(compare_target_refusal()));
+    }
+
+    /// A server that connects while a Compare lists ends that Compare, which
+    /// never lists it.
+    #[tokio::test]
+    async fn a_connection_change_ends_the_compare_that_is_listing() {
+        let state = ProviderState::new();
+        let arrived = Arc::new(Notify::new());
+        let stuck = Listing {
+            stuck: Some(arrived.clone()),
+            ..Default::default()
+        };
+        let own = connect_listing(&state, "A", &stuck).await;
+        let next = Listing {
+            stuck: None,
+            ..stuck.clone()
+        };
+        let (refused, ()) = tokio::join!(compared(&state, own, false), async {
+            arrived.notified().await;
+            connect_listing(&state, "B", &next).await;
+        });
+        assert_eq!(refused.map(|_| ()), Err(compare_target_refusal()));
+        assert_eq!(*stuck.listed.lock().unwrap(), ["A"]);
+    }
+
+    /// A copy that has not dialled yet says that it has no checksums: a Compare
+    /// by checksum still gets the ones its connection offers.
+    #[tokio::test]
+    async fn a_compare_by_checksum_keeps_the_checksums_of_its_connection() {
+        let state = ProviderState::new();
+        let own = connect_listing(&state, "A", &Listing::default()).await;
+        let inventory = compared(&state, own, true).await.unwrap();
+        assert_eq!(inventory.files.len(), 1);
+        assert_eq!(inventory.files[0].checksum_hex, Some("ab".repeat(32)));
+    }
+
+    /// A clear answers the target it left: the page goes on with that one, not
+    /// with what it would read after another overlay took its place.
+    #[tokio::test]
+    async fn an_overlay_clear_answers_the_target_it_left() {
+        let state = ProviderState::new();
+        let turn = state.gui_target_epoch.load(Ordering::SeqCst);
+        let left = clear_crypt_overlay_inner(&state, false, Some(turn))
+            .await
+            .unwrap()
+            .gui_target;
+        assert_ne!(left, turn);
+        assert!(state.pin_gui_target(Some(left)).await.is_ok());
+        state.advance_gui_target();
+        assert!(state.pin_gui_target(Some(left)).await.is_err());
     }
 
     /// The same teardown when it passed its first check and then waits for the
@@ -37340,7 +38081,7 @@ mod connect_install_cancel_tests {
         let disconnecting = {
             let state = state.clone();
             tokio::spawn(async move {
-                provider_disconnect_inner(&state, Some(seen_by_a), |_| async {}).await
+                provider_disconnect_inner(&state, Some(seen_by_a), None, |_| async {}).await
             })
         };
         for _ in 0..4 {

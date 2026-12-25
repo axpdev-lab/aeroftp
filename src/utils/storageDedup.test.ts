@@ -9,7 +9,8 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { ServerProfile } from '../types';
+import { s3ProviderForEndpoint, s3ProviderForHost } from '../providers/s3HostMap';
+import { ServerProfile, telnyxProfileLabel } from '../types';
 import hostedNextcloudDedupCases from '../shared/hosted-nextcloud-dedup-cases.json';
 import {
     aggregateByDedupKey,
@@ -79,6 +80,61 @@ describe('storageDedup', () => {
         expect(summary.dedupedQuotaCount).toBe(1);
         expect(getStorageDedupKey(profiles[0])).toBe('family:koofr:user@example.com');
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
+    it('Dosya WebDAV and SFTP of one email are one drive, Dosya S3 stays apart', () => {
+        // Both sign in with the account email (SFTP reads its letter case,
+        // the key does not); S3 signs in with an access key (Rust twin
+        // `dosya_webdav_and_sftp_of_one_email_are_one_drive_and_s3_stays_apart`).
+        const dav = make({
+            id: 'dw', protocol: 'webdav', providerId: 'dosya-webdav',
+            host: 'https://api.dosya.dev/webdav/', port: 443, username: 'alice@example.com',
+            used: 1_000, total: 5_000,
+        });
+        const sftp = make({
+            id: 'ds', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'Alice@Example.com',
+            used: 1_000, total: 5_000,
+        });
+        const s3 = make({
+            id: 'd3', protocol: 's3', providerId: 'dosya-s3',
+            host: 'https://api.dosya.dev/s3', port: 443, username: 'DOSYAKEY0123456789',
+        });
+        const other = make({
+            id: 'ds2', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'bob@example.com',
+        });
+        expect(getStorageDedupKey(dav)).toBe('family:dosya:alice@example.com');
+        expect(getStorageDedupKey(sftp)).toBe(getStorageDedupKey(dav));
+        expect(getStorageDedupKey(s3)).toMatch(/^s3:dosya-s3:/);
+        expect(getStorageDedupKey(other)).not.toBe(getStorageDedupKey(sftp));
+        const summary = aggregateByDedupKey([dav, sftp]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(1_000);
+    });
+
+    // One Telnyx key is one storage, held as the key (a Custom S3 profile) or
+    // as its label (the form, an import). Rust twin
+    // `a_telnyx_key_and_its_label_are_one_storage`.
+    it('a Telnyx key and its label are one storage', async () => {
+        const label = await telnyxProfileLabel('KEY123');
+        const make1 = (username: string, providerId: string, host: string, options = {}) =>
+            make({ id: `${username}${host}`, protocol: 's3', providerId, host, port: 443, username, options, used: 1_000, total: 5_000 });
+        const preset = make1(label, 'telnyx', '');
+        const raw = make1(' KEY123 ', 'custom-s3', 'https://eu-central-1.telnyxcloudstorage.com');
+        const byOption = make1('KEY123', 'custom-s3', '', { endpoint: 'https://us-central-1.telnyxcloudstorage.com' });
+        expect(getStorageDedupKey(raw)).toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(byOption)).toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(preset)).not.toContain('KEY123');
+        const summary = aggregateByDedupKey([preset, raw, byOption]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(1_000);
+        // Another key, and another service with a key of that shape, stay apart.
+        expect(getStorageDedupKey(make1('KEY124', 'telnyx', ''))).not.toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(make1('KEY123', 'custom-s3', 'https://s3.example.com'))).not.toBe(getStorageDedupKey(preset));
+        // A key long enough for a second SHA-256 block reads the same label too.
+        const long = `KEY${'0123456789abcdef'.repeat(5)}`;
+        expect(getStorageDedupKey(make1(long, 'telnyx', ''))).toBe(getStorageDedupKey(make1(await telnyxProfileLabel(long), 'telnyx', '')));
     });
 
     it('Proton profiles of one account are one drive, in either mode', () => {
@@ -1052,6 +1108,49 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
     });
 
+    it('case 4e3: STRG same access key in two regions counts one drive', () => {
+        // A STRG access key is account-wide; the region is only the host label.
+        const profiles = [
+            make({
+                id: 's1', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.eu-central-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 1_000_000_000, total: 10_000_000_000,
+            }),
+            make({
+                id: 's2', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.us-east-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 2_000_000_000, total: 10_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0]).startsWith('s3:strg:')).toBe(true);
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
+    it('case 4e4: GMX WebDAV same email on two profiles counts one drive', () => {
+        // A GMX app password belongs to the mailbox, not to the profile: two
+        // profiles of the same account are one drive.
+        const profiles = [
+            make({
+                id: 'g1', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+            make({
+                id: 'g2', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0])).toBe('webdav:gmx-webdav:name@gmx.com');
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
     it('case 4f: a stored preset alias keys like its preset (counted once)', () => {
         // fastly-object-storage, backblaze-b2 and azure-blob are manifest
         // aliases: an old or hand-edited profile may carry them.
@@ -1255,6 +1354,23 @@ describe('a generic Nextcloud profile on a hosted preset domain', () => {
         expect(getStorageDedupKey(make({ id: 'x', protocol: 'webdav', providerId: 'nextcloud',
             host: 'https://murena.io.evil.example', port: 443, username: 'alice' })))
             .toMatch(/^webdav:nextcloud:/);
+    });
+
+    // A host can come from an imported file: a long run of dots before another
+    // character took a time that grew with its square.
+    it('reads a host with many dots at once, and drops only the dots it ends in', () => {
+        const hostile = `${'.'.repeat(200_000)}x`;
+        const started = performance.now();
+        expect(s3ProviderForHost(hostile)).toBeUndefined();
+        expect(s3ProviderForEndpoint(hostile)).toBeUndefined();
+        expect(hostedNextcloudPresetForHost(hostile)).toBeUndefined();
+        expect(performance.now() - started).toBeLessThan(1000);
+
+        expect(s3ProviderForHost('us-central-1.telnyxcloudstorage.com..')).toBe('telnyx');
+        expect(s3ProviderForHost('..us-central-1.telnyxcloudstorage.com')).toBe('telnyx');
+        expect(s3ProviderForHost('us-central-1.telnyxcloudstorage.com.x')).toBeUndefined();
+        expect(s3ProviderForHost('...')).toBeUndefined();
+        expect(hostedNextcloudPresetForHost('https://murena.io../')).toBe('murena');
     });
 
     // The host a key names is the host the connection reaches: for each of

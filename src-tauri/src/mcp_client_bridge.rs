@@ -564,9 +564,12 @@ async fn with_backend(
                     request.call.server_id,
                     request.call.tool_name
                 );
+                let session =
+                    crate::ai_tool_owner::approval_session(Some(&request.call.session_id))
+                        .map_err(|_| GateError::ApprovalRequired)?;
                 if execute {
                     ai_tools::ensure_ai_tool_approval(
-                        Some(&request.call.session_id),
+                        Some(&session),
                         &tool,
                         &approval_key,
                         &approval_key,
@@ -577,7 +580,7 @@ async fn with_backend(
                 } else {
                     *preparation_slot = Some(
                         ai_tools::prepare_backend_approval_request(
-                            Some(&request.call.session_id),
+                            Some(&session),
                             &tool,
                             approval_key.clone(),
                             approval_key,

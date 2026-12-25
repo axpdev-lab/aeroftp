@@ -21,6 +21,8 @@ export interface TrayState {
 interface CloudSyncStatusEvent {
     status: 'active' | 'idle' | 'error';
     message: string;
+    /** Paused or disabled, with the running transfers still ending. */
+    finishing?: boolean;
 }
 
 /**
@@ -43,6 +45,7 @@ export function useTraySync() {
     });
 
     const [isRunning, setIsRunning] = useState(false);
+    const [isStopping, setIsStopping] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     // Check initial background sync state
@@ -70,6 +73,7 @@ export function useTraySync() {
     // was set only after `await` and cleanup saw null).
     useTauriListener<CloudSyncStatusEvent>('cloud-sync-status', (event) => {
         const { status, message } = event.payload;
+        setIsStopping(event.payload.finishing === true);
 
         setTrayState(prev => ({
             ...prev,
@@ -153,6 +157,7 @@ export function useTraySync() {
     return {
         trayState,
         isRunning,
+        isStopping,
         error,
         startBackgroundSync,
         stopBackgroundSync,
