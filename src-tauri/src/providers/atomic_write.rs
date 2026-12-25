@@ -2731,6 +2731,7 @@ impl Drop for ClaimedWriter {
 pub struct AtomicFile {
     temp_path: PathBuf,
     final_path: PathBuf,
+    settlement_key: PathBuf,
     file: ClaimedWriter,
     committed: bool,
     inplace: bool,
@@ -2845,6 +2846,14 @@ mod inplace_open {
         /// Releases the open it holds when dropped.
         pub(in super::super) struct Held(Gate);
 
+        impl Held {
+            /// Whether an operation is waiting: it has the gate too, next to
+            /// this and the list.
+            pub(in super::super) fn is_waited_for(&self) -> bool {
+                Arc::strong_count(&self.0) > 2
+            }
+        }
+
         impl Drop for Held {
             fn drop(&mut self) {
                 *self.0 .0.lock().unwrap() = true;
@@ -2910,6 +2919,7 @@ impl AtomicFile {
         Ok(Self {
             temp_path,
             final_path,
+            settlement_key,
             file,
             committed: false,
             inplace,
@@ -2928,6 +2938,9 @@ impl AtomicFile {
 
     /// Flush and commit: rename temp file to final path.
     /// In inplace mode, no rename is needed (already writing to final path).
+    /// Once the rename is asked for, dropping this await lets it finish, and a
+    /// retry waits for it: nothing can take back a rename that may still run,
+    /// and it publishes whatever has the temporary's name by then.
     pub async fn commit(mut self) -> Result<(), std::io::Error> {
         self.file.flush().await?;
         self.file.sync_all().await?;
@@ -2940,18 +2953,37 @@ impl AtomicFile {
         };
         super::content_check::before_publish(written, &self.final_path).await?;
 
-        if !self.inplace {
-            self.file.may_publish(&self.temp_path)?;
-            fs::rename(&self.temp_path, &self.final_path).await?;
+        if self.inplace {
+            self.committed = true;
+            return Ok(());
         }
-        self.committed = true;
-        Ok(())
+        let key = self.settlement_key.clone();
+        part_settlement::finish(key, async move {
+            self.file.may_publish(&self.temp_path)?;
+            rename_off_runtime(&self.temp_path, &self.final_path).await?;
+            self.committed = true;
+            drop(self);
+            Ok(())
+        })
+        .await
     }
 
     /// Generate temp path for a given final path.
     fn temp_path_for(path: &Path) -> PathBuf {
         crate::util::temp_name::sibling(path, ".aerotmp")
     }
+}
+
+/// `fs::rename`, which a test can hold by the name `to`.
+async fn rename_off_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        inplace_open::delay::wait(&to);
+        std::fs::rename(from, to)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Write a whole downloaded body to `final_path`, which keeps what it held
@@ -3775,6 +3807,61 @@ mod tests {
             file.write_all(b"whole").await.unwrap();
             file.commit().await.expect("the retry lost its temporary");
             assert_eq!(std::fs::read(&target).unwrap(), b"whole");
+        }
+    }
+
+    /// CodeRabbit 5052569108 on #1789: the rename of a commit dropped while it
+    /// waited to run published the temporary a retry was writing by then.
+    #[tokio::test]
+    async fn a_dropped_commit_never_publishes_what_a_retry_is_writing() {
+        for locks in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let _no_locks = (!locks).then(|| temp_claim::NoLocksUnder::new(dir.path()));
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"the user's file").unwrap();
+            let path = target.to_str().unwrap();
+            let temp = AtomicFile::temp_path_for(&target);
+            let mut first = AtomicFile::new_in(path, false).await.unwrap();
+            first.write_all(b"whole").await.unwrap();
+            let held = inplace_open::delay::hold(&target);
+            {
+                let mut commit = Box::pin(first.commit());
+                while !held.is_waited_for() {
+                    tokio::select! {
+                        _ = &mut commit => panic!("setup: the held commit returned"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+            let mut retry = Box::pin(async {
+                let mut file = AtomicFile::new_in(path, false).await?;
+                file.write_all(b"half").await?;
+                file.file_mut().flush().await?;
+                Ok::<_, std::io::Error>(file)
+            });
+            let wait = std::time::Duration::from_millis(200);
+            let early = tokio::time::timeout(wait, &mut retry).await;
+            assert_eq!(std::fs::read(&target).unwrap(), b"the user's file");
+            drop(held);
+            let second = match early {
+                Err(_) => retry.await,
+                Ok(second) => {
+                    // The rename that is still to run takes its temporary.
+                    while temp.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    second
+                }
+            };
+            assert_eq!(
+                String::from_utf8_lossy(&std::fs::read(&target).unwrap()),
+                "whole",
+                "locks: {locks}: the file of a retry was published half written"
+            );
+            let mut second = second.expect("the retry is refused");
+            second.write_all(b" and the rest").await.unwrap();
+            second.commit().await.expect("the retry lost its temporary");
+            assert_eq!(std::fs::read(&target).unwrap(), b"half and the rest");
         }
     }
 
