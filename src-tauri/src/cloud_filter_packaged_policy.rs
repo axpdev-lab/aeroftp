@@ -435,22 +435,6 @@ pub fn provider_status_indicates_crash(status: u32) -> bool {
     status == PROVIDER_STATUS_TERMINATED
 }
 
-/// Maps an in-app badge state to the Cloud Filter provider status published
-/// for the packaged root. Work in progress is told by the marks of the items,
-/// not by the provider: a status that says "syncing" stays on the root of a
-/// provider that is only waiting.
-#[cfg(any(windows, test))]
-pub(crate) fn provider_status_for_badge_state(state: crate::sync_badge::SyncBadgeState) -> u32 {
-    use crate::sync_badge::SyncBadgeState;
-    match state {
-        SyncBadgeState::Synced
-        | SyncBadgeState::Ignored
-        | SyncBadgeState::Syncing
-        | SyncBadgeState::New => PROVIDER_STATUS_IDLE,
-        SyncBadgeState::Error | SyncBadgeState::Conflict => PROVIDER_STATUS_ERROR,
-    }
-}
-
 /// Decides what startup does about a previously registered packaged root.
 pub fn startup_recovery_action(
     enabled: bool,
@@ -1715,7 +1699,6 @@ pub fn effective_exclude_patterns(base: &[String], packaged: bool) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync_badge::SyncBadgeState;
     use sha2::{Digest, Sha256};
 
     const SID: &str = "S-1-5-21-2103407226-3924154894-272949371-1001";
@@ -2169,34 +2152,6 @@ mod tests {
             ["docs", "docs/desktop.ini", "docs/kept.txt", "kept.txt"].map(std::path::PathBuf::from)
         );
         assert_eq!(found(0), (vec![], vec![]), "a stop ends the walk");
-    }
-
-    #[test]
-    fn badge_states_map_to_provider_statuses() {
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::Synced),
-            PROVIDER_STATUS_IDLE
-        );
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::Ignored),
-            PROVIDER_STATUS_IDLE
-        );
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::Syncing),
-            PROVIDER_STATUS_IDLE
-        );
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::New),
-            PROVIDER_STATUS_IDLE
-        );
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::Error),
-            PROVIDER_STATUS_ERROR
-        );
-        assert_eq!(
-            provider_status_for_badge_state(SyncBadgeState::Conflict),
-            PROVIDER_STATUS_ERROR
-        );
     }
 
     #[test]

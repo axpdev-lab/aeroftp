@@ -78,19 +78,18 @@ use crate::cloud_filter_packaged_policy::{
     is_our_desktop_ini_bytes, is_safe_verified_relative_path, load_packaged_root_exclusions_strict,
     normalize_windows_file_attributes, packaged_profile_hash, packaged_sync_root_id,
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
-    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
-    provider_status_indicates_crash, relative_path_under_root, revert_hr_disposition,
-    root_icon_resource, run_transactional_replace, should_disconnect_connection_for_stale_epoch,
-    should_disconnect_connection_for_stop, should_revert_entry_on_restore,
-    should_skip_tree_entry_for_restore, should_skip_tree_entry_for_sync,
-    startup_recovery_action_with_config_health, visit_items_with_exclusion,
-    with_the_folders_around, ConvertDisposition, PackagedExclusionRuleSet,
-    PackagedRootExclusionResolution, PackagedRootOwnership, PackagedSyncScopeSnapshot,
-    PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision, RevertDisposition,
-    RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps,
-    VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
-    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
-    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_indicates_crash,
+    relative_path_under_root, revert_hr_disposition, root_icon_resource, run_transactional_replace,
+    should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
+    should_revert_entry_on_restore, should_skip_tree_entry_for_restore,
+    should_skip_tree_entry_for_sync, startup_recovery_action_with_config_health,
+    visit_items_with_exclusion, with_the_folders_around, ConvertDisposition,
+    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
+    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
+    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
+    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
+    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
+    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -3448,11 +3447,8 @@ pub fn register_and_connect_root_for_epoch(
         Ok(count) => count,
         Err(e) => {
             if let Some(connection) = active_connection_for_root(path, &sync_root_id) {
-                let _ = publish_root_status(
-                    connection.connection_key,
-                    path,
-                    provider_status_for_badge_state(SyncBadgeState::Error),
-                );
+                let _ = set_in_sync_state(path, CF_IN_SYNC_STATE_NOT_IN_SYNC);
+                let _ = publish_root_status(connection.connection_key, path, PROVIDER_STATUS_IDLE);
             }
             return Err(format!("packaged placeholder conversion incomplete: {e}"));
         }
@@ -3700,11 +3696,7 @@ pub fn update_packaged_directory_state_for_publication(
                         let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
                             Ok(filter) => filter,
                             Err(e) => {
-                                let _ = publish_root_status(
-                                    connection.connection_key,
-                                    &root,
-                                    provider_status_for_badge_state(SyncBadgeState::Error),
-                                );
+                                let _ = set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC);
                                 notify_explorer(&root);
                                 return Err(e);
                             }
@@ -3714,7 +3706,7 @@ pub fn update_packaged_directory_state_for_publication(
                             publish_root_status(
                                 connection.connection_key,
                                 &root,
-                                provider_status_for_badge_state(SyncBadgeState::New),
+                                PROVIDER_STATUS_IDLE,
                             )?;
                             notify_explorer(&root);
                             return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
@@ -3734,7 +3726,7 @@ pub fn update_packaged_directory_state_for_publication(
                             publish_root_status(
                                 connection.connection_key,
                                 &root,
-                                provider_status_for_badge_state(SyncBadgeState::New),
+                                PROVIDER_STATUS_IDLE,
                             )?;
                             notify_explorer(&root);
                             return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
@@ -3747,7 +3739,7 @@ pub fn update_packaged_directory_state_for_publication(
                         publish_root_status(
                             connection.connection_key,
                             &root,
-                            provider_status_for_badge_state(SyncBadgeState::Synced),
+                            PROVIDER_STATUS_IDLE,
                         )?;
                         notify_explorer_item_and_parents(dir, &root);
                         if root != dir {
@@ -3755,21 +3747,16 @@ pub fn update_packaged_directory_state_for_publication(
                         }
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
-                    outcome @ (RootBadgeOutcome::Pending
+                    RootBadgeOutcome::Pending
                     | RootBadgeOutcome::Conflict
-                    | RootBadgeOutcome::Error) => {
-                        let state = match outcome {
-                            RootBadgeOutcome::Conflict => SyncBadgeState::Conflict,
-                            RootBadgeOutcome::Error => SyncBadgeState::Error,
-                            _ => SyncBadgeState::New,
-                        };
+                    | RootBadgeOutcome::Error => {
                         // The root first: it is not synced also when the rules
                         // for what is in it cannot be read.
                         set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
                         publish_root_status(
                             connection.connection_key,
                             &root,
-                            provider_status_for_badge_state(state),
+                            PROVIDER_STATUS_IDLE,
                         )?;
                         notify_explorer(&root);
 
@@ -3813,11 +3800,7 @@ pub fn update_packaged_directory_state_for_publication(
                         dir
                     );
                     set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                    publish_root_status(
-                        connection.connection_key,
-                        &root,
-                        provider_status_for_badge_state(SyncBadgeState::New),
-                    )?;
+                    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
                     notify_explorer(&root);
                     Ok(PackagedBadgeCommitOutcome::NeedsReconciliation)
                 }
@@ -3826,11 +3809,7 @@ pub fn update_packaged_directory_state_for_publication(
                 | SyncBadgeState::Conflict
                 | SyncBadgeState::New => {
                     let marked = mark_directory_pending(&root, dir, root_identity.1);
-                    publish_root_status(
-                        connection.connection_key,
-                        &root,
-                        provider_status_for_badge_state(publication.state),
-                    )?;
+                    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
                     if marked? {
                         notify_explorer_item_and_parents(dir, &root);
                     }
@@ -3875,11 +3854,7 @@ pub fn set_packaged_file_state(
         None => path_dir_identity(&root)?,
     };
     let marked = mark_item_pending(&root, path, root_identity.1);
-    publish_root_status(
-        connection.connection_key,
-        &root,
-        provider_status_for_badge_state(state),
-    )?;
+    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
     if marked? {
         notify_explorer_item_and_parents(path, &root);
     }
@@ -5380,10 +5355,8 @@ mod windows_tests {
                 ["verified.txt", "album", "album/twice.txt"]
                     .map(|name| is_marked_in_sync(&root.join(name)))
             };
-            let status = || {
-                let info = query_sync_root_by_path(root).unwrap().expect("a root");
-                info.provider_status
-            };
+            // The mark of the root, which is what Explorer shows of it.
+            let root_in_sync = || is_marked_in_sync(root);
             // The folder and the file in conflict, the folder and the file in error.
             let open = || {
                 ["both", "both/c.txt", "refused", "refused/e.txt"]
@@ -5407,15 +5380,13 @@ mod windows_tests {
                     ("refused", CF_IN_SYNC_STATE_IN_SYNC),
                 ]);
                 assert_eq!(marks(), [false, true, true], "setup: {outcome:?}");
+                set_in_sync_state(root, CF_IN_SYNC_STATE_IN_SYNC).unwrap();
+                assert!(root_in_sync(), "setup: {outcome:?}: the root");
                 let published = publish(outcome, state);
                 assert_eq!(published, Ok(PackagedBadgeCommitOutcome::Applied));
                 assert_eq!(marks(), [true, false, false], "{outcome:?}");
                 assert_eq!(open(), [false; 4], "{outcome:?}");
-                assert_eq!(
-                    status(),
-                    provider_status_for_badge_state(state),
-                    "{outcome:?}"
-                );
+                assert!(!root_in_sync(), "{outcome:?}: the root");
             }
 
             // Closed by a full cycle: the folders get the mark again.
@@ -5423,19 +5394,18 @@ mod windows_tests {
             publish(RootBadgeOutcome::Error, SyncBadgeState::Error).unwrap();
             assert_eq!(open(), [true, false, true, false], "closed");
 
-            // The root was last told of an error: each status here is a new one.
+            // The rules cannot be read, also at the end of a cycle that synced all.
             let pairs = crate::cloud_pairs::get_pairs_path();
             std::fs::write(&pairs, b"{ cut").unwrap();
             for (outcome, state) in [
                 (RootBadgeOutcome::Pending, SyncBadgeState::New),
                 (RootBadgeOutcome::Conflict, SyncBadgeState::Conflict),
+                (RootBadgeOutcome::Synced, SyncBadgeState::Synced),
             ] {
-                assert!(publish(outcome, state).is_err(), "{outcome:?}");
-                assert_eq!(
-                    status(),
-                    provider_status_for_badge_state(state),
-                    "{outcome:?}: the root"
-                );
+                set_in_sync_state(root, CF_IN_SYNC_STATE_IN_SYNC).unwrap();
+                assert!(root_in_sync(), "setup: {outcome:?}: no rules");
+                assert!(publish(outcome, state).is_err(), "{outcome:?}: no rules");
+                assert!(!root_in_sync(), "{outcome:?}: no rules");
             }
             std::fs::remove_file(&pairs).unwrap();
         });
