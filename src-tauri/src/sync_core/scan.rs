@@ -4456,6 +4456,8 @@ pub(crate) mod tests {
                 stat_misses: self.stat_misses.clone(),
                 events: self.events.clone(),
                 record_checksums: self.record_checksums,
+                saved_meanwhile: self.saved_meanwhile.clone(),
+                publishes: self.publishes,
             }))
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {

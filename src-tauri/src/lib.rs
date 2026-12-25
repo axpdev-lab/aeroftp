@@ -15535,8 +15535,9 @@ mod local_link_tests {
     #[cfg(unix)]
     use super::merges_into;
     use super::{
-        copy_dir_recursive_cancellable, copy_local_file_with, copy_then_delete_local,
-        local_delete_walks_into, remove_local_file_or_link, remove_moved_source,
+        copy_dir_recursive_cancellable, copy_local_file_unless_changed, copy_local_file_with,
+        copy_then_delete_local, local_delete_walks_into, remove_local_file_or_link,
+        remove_moved_source,
     };
 
     /// CodeRabbit on #1666 (review 6431368305): a cross-device move onto a
