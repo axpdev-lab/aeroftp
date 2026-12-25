@@ -273,8 +273,16 @@ mod tests {
     /// means the token has no prose and the docs table would print the slug.
     #[test]
     fn every_declared_caveat_has_prose() {
+        // The sentence the Properties dialog shows, by token.
+        let english: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/i18n/locales/en.json")).unwrap();
+        let shown = &english["translations"]["properties"]["checksumCaveats"];
         for kind in DOC_ORDER {
             if let Some(token) = capability(*kind).caveat {
+                assert!(
+                    shown[&*token].is_string(),
+                    "{kind} declares caveat {token:?} with no text for the Properties dialog"
+                );
                 assert_ne!(
                     caveat_text(&token),
                     token,
@@ -283,6 +291,7 @@ mod tests {
             }
         }
         assert_ne!(caveat_text(CIPHERTEXT), CIPHERTEXT);
+        assert!(shown[CIPHERTEXT].is_string());
     }
 
     /// A backend that declares no algorithm has nothing to caveat, and one
