@@ -57,9 +57,19 @@ pub fn pair_key(config: &CloudConfig) -> String {
     )
 }
 
-/// Minimum backoff before retrying a pending reconciliation scan whose
-/// previous attempt failed (e.g. offline/connect error; 7Abf1K).
+/// The first wait before a pending full scan whose last attempt failed runs
+/// again (e.g. offline/connect error; 7Abf1K). It doubles with each failure in
+/// a row up to [`FAILED_SCAN_RETRY_CAP`]: a wrong password is not sent to a
+/// server that may lock the account, and a folder that never reads in full is
+/// not read again, every half minute.
 pub const FAILED_SCAN_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const FAILED_SCAN_RETRY_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// The wait after `attempts` failures in a row: `base`, doubled each time.
+fn backoff(attempts: u32, base: Duration, cap: Duration) -> Duration {
+    base.saturating_mul(1u32 << attempts.saturating_sub(1).min(16))
+        .min(cap)
+}
 
 #[derive(Debug, Default, Clone)]
 struct PairScanState {
@@ -67,6 +77,10 @@ struct PairScanState {
     last_full_scan: Option<Instant>,
     /// Earliest instant a failed pending full scan may be retried.
     retry_after: Option<Instant>,
+    /// Full scans that failed in a row, see [`FAILED_SCAN_RETRY_BACKOFF`].
+    failed_scans: u32,
+    /// Cycles in a row whose Explorer states did not hold when published.
+    diverged_badges: u32,
     /// What the provider said the last time a cycle connected.
     traits: Option<ProviderScanTraits>,
     /// Why a retryable full scan was asked for and has not run yet (triggers
@@ -178,14 +192,13 @@ impl ScanLedger {
     /// Record the outcome of a full scan (both normal `PairRun::Full` and
     /// `PairRun::Incremental` fallback that ran a full scan, Contract B):
     /// - `started` records `last_full_scan` for scan spacing/floor enforcement.
-    /// - `completed` anchors `FAILED_SCAN_RETRY_BACKOFF` when a retry is armed,
-    ///   so a failed scan lasting longer than the backoff still waits the full
-    ///   backoff after completion.
+    /// - `completed` anchors the backoff when a retry is armed, so a failed scan
+    ///   lasting longer than the backoff still waits all of it after completion.
     /// - When `fully_reconciled` is true, clears `pending`, `retry_after`,
     ///   `awaiting_full_reconciliation`, and `unresolved_conflicts`.
     /// - When `needs_retry` is true (error, incomplete listing, failed paths,
     ///   or deferred paths), arms `pending` if `arm_retry_if_absent` (packaged)
-    ///   and sets `retry_after = completed + FAILED_SCAN_RETRY_BACKOFF`.
+    ///   and sets `retry_after`, further away with each failure in a row.
     /// - When `has_policy_or_non_auth_pending` is true (and `!needs_retry`),
     ///   clears any continuous retry loop while retaining
     ///   `awaiting_full_reconciliation` without arming a continuous retry loop.
@@ -208,6 +221,7 @@ impl ScanLedger {
         if fully_reconciled {
             state.pending = None;
             state.retry_after = None;
+            state.failed_scans = 0;
             state.awaiting_full_reconciliation = false;
             state.unresolved_conflicts = false;
             return;
@@ -222,8 +236,14 @@ impl ScanLedger {
             if arm_retry_if_absent && state.pending.is_none() {
                 state.pending = Some("incomplete or failed full scan".to_string());
             }
+            state.failed_scans = state.failed_scans.saturating_add(1);
             if state.pending.is_some() {
-                state.retry_after = Some(completed.max(started) + FAILED_SCAN_RETRY_BACKOFF);
+                let wait = backoff(
+                    state.failed_scans,
+                    FAILED_SCAN_RETRY_BACKOFF,
+                    FAILED_SCAN_RETRY_CAP,
+                );
+                state.retry_after = Some(completed.max(started) + wait);
             }
         } else {
             // Non-transient hold (e.g. policy skip, persistent conflict, or
@@ -232,6 +252,7 @@ impl ScanLedger {
             // scheduled scan instead of spinning.
             state.pending = None;
             state.retry_after = None;
+            state.failed_scans = 0;
             if !has_conflicts {
                 state.awaiting_full_reconciliation = true;
             }
@@ -259,13 +280,45 @@ impl ScanLedger {
     }
 
     /// Ask for a full scan of the pair with a retry backoff window so a
-    /// repeated commit/replay divergence waits at least `FAILED_SCAN_RETRY_BACKOFF`
-    /// (and the provider floor) instead of spinning immediately.
+    /// repeated commit/replay divergence waits longer each time (and the
+    /// provider floor) instead of spinning, until [`Self::note_badges_held`].
     pub fn request_full_scan_with_backoff(&mut self, key: &str, reason: &str, now: Instant) {
         self.request_full_scan(key, reason);
         let state = self.pairs.entry(key.to_string()).or_default();
-        let ready = now + FAILED_SCAN_RETRY_BACKOFF;
+        state.diverged_badges = state.diverged_badges.saturating_add(1);
+        let ready = now
+            + backoff(
+                state.diverged_badges,
+                FAILED_SCAN_RETRY_BACKOFF,
+                FAILED_SCAN_RETRY_CAP,
+            );
         state.retry_after = Some(state.retry_after.map_or(ready, |prev| prev.max(ready)));
+    }
+
+    /// A cycle of the pair published its Explorer states and they held.
+    pub fn note_badges_held(&mut self, key: &str) {
+        if let Some(state) = self.pairs.get_mut(key) {
+            state.diverged_badges = 0;
+        }
+    }
+
+    /// The scan that ended at `completed` could not read everything. The
+    /// changes it may have missed stay for a pass of their own; when that pass
+    /// asks for a full scan again, this keeps the two from taking turns.
+    pub fn hold_full_scan_after_incomplete(&mut self, key: &str, completed: Instant) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        let ready = completed + FAILED_SCAN_RETRY_BACKOFF;
+        state.retry_after = state.retry_after.max(Some(ready));
+    }
+
+    /// The worker starts, at launch or after a change of the settings: what
+    /// failed under the old ones is tried again without the wait it earned.
+    pub fn forget_retry_waits(&mut self) {
+        for state in self.pairs.values_mut() {
+            state.failed_scans = 0;
+            state.diverged_badges = 0;
+            state.retry_after = None;
+        }
     }
 
     /// A full scan of the pair started at `at`: it answers any request.
@@ -291,10 +344,13 @@ impl ScanLedger {
     ) -> Option<AnsweredRequest> {
         let state = self.pairs.entry(key.to_string()).or_default();
         state.last_full_scan = Some(at);
+        // The user asks again: the waits earned by failures start over.
+        state.failed_scans = 0;
+        state.diverged_badges = 0;
+        let retry_after = state.retry_after.take();
         if packaged {
             return None;
         }
-        let retry_after = state.retry_after.take();
         state.pending.take().map(|reason| AnsweredRequest {
             reason,
             retry_after,
@@ -494,9 +550,7 @@ const RETRY_DELAY_CAP: Duration = Duration::from_secs(30 * 60);
 
 /// The wait before the next try of a path that failed `attempts` times.
 pub fn retry_delay(attempts: u32) -> Duration {
-    RETRY_DELAY_BASE
-        .saturating_mul(1u32 << attempts.saturating_sub(1).min(16))
-        .min(RETRY_DELAY_CAP)
+    backoff(attempts, RETRY_DELAY_BASE, RETRY_DELAY_CAP)
 }
 
 #[derive(Debug, Clone)]
@@ -1662,5 +1716,62 @@ mod tests {
             ledger.full_scan_allowed("pair-slow", completed + FAILED_SCAN_RETRY_BACKOFF),
             "retry becomes due once completion-anchored backoff elapses"
         );
+    }
+
+    /// A scan that fails the same way each time is tried less and less often,
+    /// at most once an hour; a scan that ends well, "Sync now" or a restart of
+    /// the worker starts the waits over.
+    #[test]
+    fn a_scan_that_keeps_failing_waits_longer_each_time() {
+        let mut ledger = ScanLedger::default();
+        let mut now = Instant::now();
+        let fail = |ledger: &mut ScanLedger, at: Instant| {
+            ledger.record_full_scan_reconciliation("p", at, at, false, true, true, false, false);
+        };
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            fail(&mut ledger, now);
+            let wait = (1..=4000)
+                .find(|secs| ledger.pending_full_scan_due("p", now + Duration::from_secs(*secs)))
+                .expect("a failed scan is tried again");
+            waits.push(wait);
+            now += Duration::from_secs(wait);
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
+
+        let soon = Duration::from_secs(30);
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        fail(&mut ledger, now);
+        assert!(ledger.pending_full_scan_due("p", now + soon), "a good scan");
+
+        fail(&mut ledger, now);
+        fail(&mut ledger, now);
+        assert!(!ledger.pending_full_scan_due("p", now + soon), "setup");
+        ledger.forget_retry_waits();
+        assert!(ledger.pending_full_scan_due("p", now), "a restart");
+
+        fail(&mut ledger, now);
+        fail(&mut ledger, now);
+        let answered = ledger.start_manual_full_scan("p", now, true);
+        ledger.manual_full_scan_unfinished("p", now, answered, true);
+        assert!(ledger.pending_full_scan_due("p", now + soon), "Sync now");
+    }
+
+    /// Explorer states that never hold ask for a scan less and less often, too.
+    #[test]
+    fn badges_that_never_hold_do_not_scan_every_half_minute() {
+        let mut ledger = ScanLedger::default();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(31);
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(ledger.pending_full_scan_due("p", soon));
+        // The scan itself ends well each time: that alone must not reset it.
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(!ledger.pending_full_scan_due("p", soon));
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        ledger.note_badges_held("p");
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(ledger.pending_full_scan_due("p", soon));
     }
 }

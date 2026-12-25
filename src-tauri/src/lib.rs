@@ -29905,7 +29905,10 @@ fn record_full_scan_report_in_ledger(
         && !has_failed_paths
         && !report.has_pending_reconciliation
         && !report.needs_retry_full_scan;
-    let needs_retry = has_errors || has_failed_paths || report.needs_retry_full_scan;
+    // Off the Store build, a scan without errors answers the request that asked
+    // for it, as complete as it can be: one that can never read everything
+    // would otherwise be asked for again without end.
+    let needs_retry = has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
     let has_policy_or_non_auth_pending = report.has_pending_reconciliation && !needs_retry;
     ledger.record_full_scan_reconciliation(
         &report.placed_key,
@@ -29917,11 +29920,15 @@ fn record_full_scan_report_in_ledger(
         has_policy_or_non_auth_pending,
         has_conflicts,
     );
+    if report.needs_retry_full_scan {
+        ledger.hold_full_scan_after_incomplete(&report.placed_key, completed);
+    }
 }
 
 async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: u64) {
     use cloud_scan_schedule::{choose_pair_job, ledger, pair_key, PairJob};
     use cloud_service::{IncrementalPrep, REMOTE_WORK_LIMIT};
+    ledger().forget_retry_waits();
 
     info!("Background sync worker started (Phase 3A+ engine)");
     let stop_token = background_sync_cancel_token();
@@ -30374,12 +30381,12 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     );
                                 }
                             }
-                            // A scan that failed read nothing: the pair's changes
-                            // stay in the backlog, for the next pass to try.
-                            *run = if outcome.is_ok() {
-                                PairRun::Full
-                            } else {
-                                PairRun::Idle
+                            // A scan that failed read nothing, and one that could
+                            // not read everything may have missed them: the pair's
+                            // changes stay in the backlog, for the next pass.
+                            *run = match &outcome {
+                                Ok(report) if !report.needs_retry_full_scan => PairRun::Full,
+                                _ => PairRun::Idle,
                             };
                             Some(outcome)
                         }
@@ -30655,6 +30662,11 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                 "packaged Explorer badge verification diverged at commit",
                                 now,
                             );
+                        }
+                    } else {
+                        let mut guard = ledger();
+                        for placed_key in &primary_pair_keys {
+                            guard.note_badges_held(placed_key);
                         }
                     }
                     last_sync_completed = tokio::time::Instant::now();
@@ -35294,6 +35306,50 @@ mod background_sync_quit_guard_tests {
         assert!(!l_unpackaged.has_pending_full_scan(&k_a));
         assert!(!l_unpackaged.has_pending_full_scan(&k_b));
         assert!(!l_unpackaged.has_pending_full_scan(&k_other));
+    }
+
+    /// A folder that never reads in full (past the entry cap, or with a remote
+    /// subfolder that does not list) answers the request on a normal build and
+    /// does not scan forever; the Store build keeps asking, further apart each
+    /// time. Either way the next full scan waits, so that the pass over the
+    /// changes the scan may have missed comes first.
+    #[test]
+    fn an_incomplete_scan_without_errors_does_not_scan_forever() {
+        let report = cloud_service::PairCycleReport {
+            result: cloud_service::SyncOperationResult {
+                uploaded: 0,
+                downloaded: 0,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            },
+            ran_full_scan: true,
+            traits: None,
+            failed_paths: Vec::new(),
+            placed_key: "p".to_string(),
+            aeroignore_snapshots: Vec::new(),
+            verified_entries: Vec::new(),
+            has_pending_reconciliation: true,
+            needs_retry_full_scan: true,
+            preserved_backups: Vec::new(),
+            wrote_local_files: false,
+        };
+        let now = std::time::Instant::now();
+        let soon = now + std::time::Duration::from_secs(31);
+        for packaged in [false, true] {
+            let mut ledger = cloud_scan_schedule::ScanLedger::default();
+            ledger.request_full_scan("p", "the watcher lost events");
+            for _ in 0..2 {
+                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged);
+                assert!(!ledger.full_scan_allowed("p", now), "{packaged}");
+            }
+            assert_eq!(ledger.has_pending_full_scan("p"), packaged);
+            assert!(!ledger.pending_full_scan_due("p", soon), "{packaged}");
+        }
     }
 
     #[tokio::test]
