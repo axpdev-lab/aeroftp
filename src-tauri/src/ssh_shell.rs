@@ -712,8 +712,9 @@ mod tests {
         flood: usize,
         ends: bool,
         accepts: Accepts,
-        /// The key of [`Accepts::KeyThenPassword`] was given on this
-        /// connection: each one has its own copy of the answers.
+        /// The key of [`Accepts::KeyThenPassword`] or
+        /// [`Accepts::KeyThenPrompt`] was given on this connection: each one
+        /// has its own copy of the answers.
         key_given: bool,
     }
 
@@ -726,6 +727,9 @@ mod tests {
         Key([u8; 32]),
         /// That key, and then this password on the same connection.
         KeyThenPassword([u8; 32], &'static str),
+        /// The same, but the password only as the answer to a prompt
+        /// (keyboard-interactive).
+        KeyThenPrompt([u8; 32], &'static str),
     }
 
     fn allow(yes: bool) -> russh::server::Auth {
@@ -791,7 +795,9 @@ mod tests {
             key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
             let offered = key.public_key.key_data().ed25519().map(|key| key.0);
-            if let Accepts::KeyThenPassword(right, _) = self.accepts {
+            if let Accepts::KeyThenPassword(right, _) | Accepts::KeyThenPrompt(right, _) =
+                self.accepts
+            {
                 self.key_given = user == "u" && Some(right) == offered;
                 return Ok(russh::server::Auth::Reject {
                     proceed_with_methods: None,
@@ -801,6 +807,28 @@ mod tests {
             Ok(allow(
                 user == "u"
                     && matches!(self.accepts, Accepts::Key(right) if Some(right) == offered),
+            ))
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            let Accepts::KeyThenPrompt(_, right) = self.accepts else {
+                return Ok(russh::server::Auth::reject());
+            };
+            let Some(mut answers) = response else {
+                return Ok(russh::server::Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: std::borrow::Cow::Owned(vec![("Password: ".into(), false)]),
+                });
+            };
+            let given = answers.next();
+            Ok(allow(
+                user == "u" && self.key_given && given.as_deref() == Some(right.as_bytes()),
             ))
         }
 
@@ -1512,6 +1540,83 @@ mod tests {
                     assert!(message.contains(refusal), "{case}: {message}");
                 }
             }
+        }
+    }
+
+    /// CodeRabbit on #1771: after the key, a server can take the password as
+    /// such or only as the answer to a prompt. The session keeps which, so
+    /// a new connection gets in the same way or is a changed target, as with
+    /// the password alone.
+    #[tokio::test]
+    async fn a_redial_after_the_key_keeps_how_the_password_was_given() {
+        use crate::providers::sftp::{ssh_login_pinned, SshAuthMethod, TEST_KNOWN_HOSTS};
+        let dir = tempfile::tempdir().unwrap();
+        let key = random_key();
+        let path = dir.path().join("key");
+        let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let public = key.public_key().key_data().ed25519().unwrap().0;
+        let password = Accepts::KeyThenPassword(public, "right");
+        let prompt = Accepts::KeyThenPrompt(public, "right");
+        for (first, method, other) in [
+            (password, SshAuthMethod::PrivateKeyAndPassword, prompt),
+            (
+                prompt,
+                SshAuthMethod::PrivateKeyAndKeyboardInteractive,
+                password,
+            ),
+        ] {
+            let host_key = random_key();
+            let known_hosts = dir.path().join(format!("known_hosts {method:?}"));
+            TEST_KNOWN_HOSTS.set(Some(known_hosts.clone()));
+            let (host_print, pinned_key, pinned_method) = (
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+            );
+            for (dial, accepts, same) in [(1, first, true), (2, first, true), (3, other, false)] {
+                let answers = Answers {
+                    accepts,
+                    ..Answers::new(Some(true), Some(true))
+                };
+                let address = start_server_with_key(host_key.clone(), answers).await;
+                keys::known_hosts::learn_known_hosts_path(
+                    "127.0.0.1",
+                    address.port(),
+                    host_key.public_key(),
+                    &known_hosts,
+                )
+                .unwrap();
+                let config = login_config(
+                    "127.0.0.1".into(),
+                    address.port(),
+                    "u".into(),
+                    Some("right".into()),
+                    Some(path.to_str().unwrap().into()),
+                    None,
+                );
+                let login = tokio::time::timeout(
+                    PLENTY,
+                    ssh_login_pinned(
+                        &config,
+                        false,
+                        Arc::clone(&host_print),
+                        Arc::clone(&pinned_key),
+                        Arc::clone(&pinned_method),
+                    ),
+                )
+                .await
+                .expect("the login ends");
+                match login {
+                    Ok(_) => assert!(same, "{method:?}, login {dial}"),
+                    Err(ProviderError::TargetChanged) => {
+                        assert!(!same, "{method:?}, login {dial}")
+                    }
+                    Err(e) => panic!("{method:?}, login {dial}: {e}"),
+                }
+                assert_eq!(pinned_method.get(), Some(&method), "login {dial}");
+            }
+            TEST_KNOWN_HOSTS.set(None);
         }
     }
 
