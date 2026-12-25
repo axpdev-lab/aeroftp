@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
-vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
+vi.mock('../i18n', () => ({
+    useTranslation: () => (key: string, params?: Record<string, string | number>) =>
+        params ? `${key}:${JSON.stringify(params)}` : key,
+}));
 vi.mock('../hooks/useHumanizedLog', () => ({
     useHumanizedLog: () => ({ logRaw: vi.fn(() => 'log-1'), updateEntry: vi.fn() }),
 }));
@@ -54,7 +57,7 @@ describe('the Dosya trash manager', () => {
     const sent = (cmd: string) => tauri.invoke.mock.calls.filter(([c]) => c === cmd).map(([, args]) => args);
 
     const selectSecondRow = async () => {
-        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
         await flush();
         expect(rows()).toHaveLength(2);
         click(rows()[1]);
@@ -69,7 +72,7 @@ describe('the Dosya trash manager', () => {
         const confirm = [...host.querySelectorAll('[role="dialog"] button')].pop()!;
         click(confirm);
         await flush();
-        expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
+        expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_2', isFolder: false, generation: 7 }]);
     });
 
     // Gral G7: a yes acts on the rows the confirmation was opened on. A
@@ -95,7 +98,7 @@ describe('the Dosya trash manager', () => {
         const trash = [copy('file_1', '21'), copy('file_2', '22')];
         tauri.invoke.mockImplementation((cmd: string) =>
             Promise.resolve(cmd === 'dosya_list_trash' ? trash : undefined));
-        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
         await flush();
         const [first, second] = rows().map(row => row.textContent ?? '');
         expect(first).toContain('21');
@@ -115,7 +118,7 @@ describe('the Dosya trash manager', () => {
         ];
         tauri.invoke.mockImplementation((cmd: string) =>
             Promise.resolve(cmd === 'dosya_list_trash' ? trash : undefined));
-        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
         await flush();
         click(rows()[0]);
         for (const row of rows().slice(1)) {
@@ -133,7 +136,7 @@ describe('the Dosya trash manager', () => {
         expect(button('contextMenu.restoreFromTrash').textContent).toContain('(1)');
         click(button('contextMenu.restoreFromTrash'));
         await flush();
-        expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
+        expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_2', isFolder: false, generation: 7 }]);
     });
 
     // Two rows selected, the first purged and the second refused: the list is
@@ -170,7 +173,7 @@ describe('the Dosya trash manager', () => {
         };
         const confirmation = () => host.querySelector('[aria-label="contextMenu.emptyTrash"]');
         expect(isEscapeClaimed()).toBe(false);
-        act(() => root.render(<DosyaTrashManager onClose={onClose} />));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={onClose} />));
         await flush();
         expect(isEscapeClaimed()).toBe(true);
         click(button('contextMenu.emptyTrash'));
@@ -187,15 +190,275 @@ describe('the Dosya trash manager', () => {
     });
 
     it('empties the trash of the items it shows, by id', async () => {
-        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
         await flush();
         click(button('contextMenu.emptyTrash'));
         await flush();
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
         await flush();
-        expect(sent('dosya_empty_trash')).toEqual([{ items: [
-            { id: 'file_1', isFolder: false, name: 'report.pdf' },
-            { id: 'file_2', isFolder: false, name: 'report.pdf' },
-        ] }]);
+        expect(sent('dosya_empty_trash')).toEqual([{
+            items: [
+                { id: 'file_1', isFolder: false, name: 'report.pdf' },
+                { id: 'file_2', isFolder: false, name: 'report.pdf' },
+            ],
+            generation: 7,
+        }]);
+    });
+
+    // Every command carries the connection generation the manager was
+    // opened on, and a CONNECTION_CHANGED refusal is rendered in words.
+    it('passes the connection generation on every command and translates target-changed refusals', async () => {
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        expect(sent('dosya_list_trash')).toEqual([{ generation: 7 }]);
+
+        click(rows()[0]);
+        click(button('contextMenu.restoreFromTrash'));
+        await flush();
+        expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_1', isFolder: false, generation: 7 }]);
+
+        click(rows()[0]);
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
+        await flush();
+        expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_1', isFolder: false, generation: 7 }]);
+
+        click(button('contextMenu.emptyTrash'));
+        await flush();
+        click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
+        await flush();
+        expect(sent('dosya_empty_trash')).toEqual([{
+            items: [
+                { id: 'file_1', isFolder: false, name: 'report.pdf' },
+                { id: 'file_2', isFolder: false, name: 'report.pdf' },
+            ],
+            generation: 7,
+        }]);
+
+        // Refused once another connection holds the slot: rendered as toast.remoteTargetChanged.
+        tauri.invoke.mockImplementation((cmd: string) =>
+            cmd === 'dosya_restore_from_trash'
+                ? Promise.reject('CONNECTION_CHANGED: the connection changed since the trash was opened; nothing was changed')
+                : Promise.resolve(cmd === 'dosya_list_trash' ? TRASH : undefined));
+        click(rows()[0]);
+        click(button('contextMenu.restoreFromTrash'));
+        await flush();
+        expect(host.textContent).toContain('toast.remoteTargetChanged');
+        expect(host.textContent).not.toContain('CONNECTION_CHANGED');
+    });
+
+    // Empty Trash is disabled during loading, closes when a slow
+    // refresh brings new items, and never purges unseen files.
+    it('disables Empty Trash while loading and closes its confirmation when a slow refresh brings a new file', async () => {
+        let resolveRefresh: ((items: typeof TRASH) => void) | null = null;
+        let listCalls = 0;
+        tauri.invoke.mockImplementation((cmd: string) => {
+            if (cmd !== 'dosya_list_trash') return Promise.resolve(undefined);
+            listCalls += 1;
+            if (listCalls === 1) return Promise.resolve([entry('file_1')]);
+            return new Promise(resolve => { resolveRefresh = resolve; });
+        });
+
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        expect(rows()).toHaveLength(1);
+
+        // Open Empty Trash confirmation while only file_1 is shown.
+        click(button('contextMenu.emptyTrash'));
+        await flush();
+        expect(host.querySelector('[aria-label="contextMenu.emptyTrash"]')).not.toBeNull();
+
+        // Trigger a slow refresh while the confirmation is open.
+        const refreshBtn = host.querySelector('button[title="common.refresh"]') as HTMLButtonElement;
+        click(refreshBtn);
+        expect(button('contextMenu.emptyTrash').disabled).toBe(true);
+
+        // Refresh finishes with a newly trashed file_2: confirmation must close and send nothing.
+        await act(async () => { resolveRefresh?.([entry('file_1'), entry('file_2')]); });
+        await flush();
+        expect(host.querySelector('[aria-label="contextMenu.emptyTrash"]')).toBeNull();
+        expect(sent('dosya_empty_trash')).toEqual([]);
+    });
+
+    // The confirmation of the selected rows closes when a slow refresh replaces
+    // the listing, and Permanent Delete is disabled while loading.
+    it('closes the permanent-delete confirmation when a slow refresh updates the list', async () => {
+        let resolveRefresh: ((items: typeof TRASH) => void) | null = null;
+        let listCalls = 0;
+        tauri.invoke.mockImplementation((cmd: string) => {
+            if (cmd !== 'dosya_list_trash') return Promise.resolve(undefined);
+            listCalls += 1;
+            if (listCalls === 1) return Promise.resolve(TRASH);
+            return new Promise(resolve => { resolveRefresh = resolve; });
+        });
+
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(rows()[0]);
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        expect(host.querySelector('[aria-label="contextMenu.permanentDelete"]')).not.toBeNull();
+
+        const refreshBtn = host.querySelector('button[title="common.refresh"]') as HTMLButtonElement;
+        click(refreshBtn);
+        expect(button('contextMenu.permanentDelete').disabled).toBe(true);
+
+        await act(async () => { resolveRefresh?.([entry('file_1'), entry('file_2'), entry('file_3')]); });
+        await flush();
+        expect(host.querySelector('[aria-label="contextMenu.permanentDelete"]')).toBeNull();
+        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+    });
+
+    // Multi-item restore puts shallower folders first, folders before
+    // files, and falls back to most-recently-trashed first when paths are flat.
+    it('restores shallower folders before deeper folders and files, and breaks flat ties by deleted_at descending', async () => {
+        const trash = [
+            { ...entry('file_doc'), name: 'doc.pdf', path: '/Archive/Backup/doc.pdf', is_dir: false, metadata: { id: 'file_doc', kind: 'file', deleted_at: '2026-12-21T19:16:10Z' } },
+            { ...entry('fld_backup'), name: 'Backup', path: '/Archive/Backup', is_dir: true, metadata: { id: 'fld_backup', kind: 'folder', deleted_at: '2026-12-21T19:15:59Z' } },
+            { ...entry('fld_archive'), name: 'Archive', path: '/Archive', is_dir: true, metadata: { id: 'fld_archive', kind: 'folder', deleted_at: '2026-12-21T19:16:04Z' } },
+        ];
+        tauri.invoke.mockImplementation((cmd: string) =>
+            Promise.resolve(cmd === 'dosya_list_trash' ? trash : undefined));
+
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.trashSelectAll'));
+        click(button('contextMenu.restoreFromTrash'));
+        await flush();
+        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual([
+            'fld_archive',
+            'fld_backup',
+            'file_doc',
+        ]);
+
+        // Flat /<name> paths (as Dosya currently emits): folders before files,
+        // outer folder (trashed later) before inner folder (trashed earlier).
+        tauri.invoke.mockClear();
+        const flatTrash = [
+            { ...entry('file_note'), name: 'note.txt', path: '/note.txt', is_dir: false, metadata: { id: 'file_note', kind: 'file', deleted_at: '2026-12-21T19:16:20Z' } },
+            { ...entry('fld_inner'), name: 'Alpha', path: '/Alpha', is_dir: true, metadata: { id: 'fld_inner', kind: 'folder', deleted_at: '2026-12-21T19:15:59Z' } },
+            { ...entry('fld_outer'), name: 'Zebra', path: '/Zebra', is_dir: true, metadata: { id: 'fld_outer', kind: 'folder', deleted_at: '2026-12-21T19:16:04Z' } },
+        ];
+        tauri.invoke.mockImplementation((cmd: string) =>
+            Promise.resolve(cmd === 'dosya_list_trash' ? flatTrash : undefined));
+        act(() => root.render(null));
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.trashSelectAll'));
+        click(button('contextMenu.restoreFromTrash'));
+        await flush();
+        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual([
+            'fld_outer',
+            'fld_inner',
+            'file_note',
+        ]);
+    });
+
+    // If restoring a parent folder fails, its descendants are skipped
+    // (never restored to root) and counted among the failed items.
+    it('skips descendants of a failed parent folder and counts them among failed items', async () => {
+        const trash = [
+            { ...entry('fld_backup'), name: 'Backup', path: '/Archive/Backup', is_dir: true, metadata: { id: 'fld_backup', kind: 'folder' } },
+            { ...entry('file_doc'), name: 'doc.pdf', path: '/Archive/Backup/doc.pdf', is_dir: false, metadata: { id: 'file_doc', kind: 'file' } },
+            { ...entry('fld_archive'), name: 'Archive', path: '/Archive', is_dir: true, metadata: { id: 'fld_archive', kind: 'folder' } },
+            { ...entry('fld_other'), name: 'Other', path: '/Other', is_dir: true, metadata: { id: 'fld_other', kind: 'folder' } },
+        ];
+        tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
+            if (cmd === 'dosya_list_trash') return Promise.resolve(trash);
+            if (cmd === 'dosya_restore_from_trash' && args?.id === 'fld_archive') {
+                return Promise.reject('folder name already exists');
+            }
+            return Promise.resolve(undefined);
+        });
+
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.trashSelectAll'));
+        click(button('contextMenu.restoreFromTrash'));
+        await flush();
+        await flush();
+
+        // Only Archive (failed) and Other (independent) are sent; Backup and doc.pdf are skipped.
+        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual(['fld_archive', 'fld_other']);
+        expect(host.textContent).toContain('aerofile.failedCount:{"count":3}');
+        expect(host.textContent).toContain('folder name already exists');
+    });
+
+    // Focus enters the modal, wraps with Tab/Shift+Tab, stays inside
+    // confirmations while open, and returns to the opener on close.
+    it('traps keyboard focus inside the modal and restores it on close', async () => {
+        const opener = document.createElement('button');
+        opener.textContent = 'Open Trash';
+        document.body.appendChild(opener);
+        opener.focus();
+        expect(document.activeElement).toBe(opener);
+
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+
+        const dialog = host.querySelector('[role="dialog"][aria-label="contextMenu.dosyaTrashTitle"]') as HTMLElement;
+        expect(dialog).not.toBeNull();
+        expect(dialog.contains(document.activeElement)).toBe(true);
+        expect(document.activeElement).not.toBe(opener);
+
+        const focusables = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled])')];
+        expect(focusables.length).toBeGreaterThanOrEqual(2);
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+
+        last.focus();
+        act(() => {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(first);
+
+        act(() => {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(last);
+
+        // Confirmation dialog keeps its own focus scope.
+        click(button('contextMenu.emptyTrash'));
+        await flush();
+        const confirmDialog = host.querySelector('[role="dialog"][aria-label="contextMenu.emptyTrash"]') as HTMLElement;
+        const [cancelBtn, confirmBtn] = [...confirmDialog.querySelectorAll<HTMLButtonElement>('button')];
+        expect(document.activeElement).toBe(cancelBtn);
+        act(() => {
+            cancelBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(confirmBtn);
+        act(() => {
+            confirmBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        });
+        expect(document.activeElement).toBe(cancelBtn);
+
+        click(cancelBtn);
+        await flush();
+        expect(dialog.contains(document.activeElement)).toBe(true);
+
+        // Unmounting restores focus to the opener button.
+        act(() => root.render(null));
+        expect(document.activeElement).toBe(opener);
+        opener.remove();
+    });
+
+    // Both confirmation dialogs expose an accessible name.
+    it('gives both permanent-delete and empty-trash confirmations an accessible name', async () => {
+        await selectSecondRow();
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        const delDialog = host.querySelector('[role="dialog"][aria-label="contextMenu.permanentDelete"]');
+        expect(delDialog).not.toBeNull();
+        expect(delDialog?.getAttribute('aria-modal')).toBe('true');
+
+        click([...delDialog!.querySelectorAll('button')][0]);
+        await flush();
+
+        click(button('contextMenu.emptyTrash'));
+        await flush();
+        const emptyDialog = host.querySelector('[role="dialog"][aria-label="contextMenu.emptyTrash"]');
+        expect(emptyDialog).not.toBeNull();
+        expect(emptyDialog?.getAttribute('aria-modal')).toBe('true');
     });
 });

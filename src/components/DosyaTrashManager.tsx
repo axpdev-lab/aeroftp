@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Trash2, RotateCcw, AlertTriangle, X, RefreshCw, Loader2, CheckSquare, Square } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { isLockScreenShown, useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
 import { TrashError } from './Trash/TrashError';
 import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
+import { isTargetChangedRefusal } from '../utils/targetChanged';
 import type { RemoteFile } from '../types';
+
+/** A command's error as shown: the backend's refusal once another connection
+ *  holds the slot is said in words, not as its marker. */
+function trashErrorText(err: unknown, t: (key: string) => string): string {
+  return isTargetChangedRefusal(err) ? t('toast.remoteTargetChanged') : String(err);
+}
 
 /** The id and kind a Dosya trash command names an item by: a restored or
  *  purged folder takes everything under it. */
@@ -39,26 +47,58 @@ const purgeOrder = (a: RemoteFile, b: RemoteFile) => {
   return kind || (first < second ? -1 : first > second ? 1 : 0);
 };
 
+const normalizePath = (path: string): string => path.replace(/^\/+|\/+$/g, '');
+
+const pathDepth = (path: string): number => {
+  const norm = normalizePath(path);
+  return norm ? norm.split('/').length : 0;
+};
+
+const isDescendantPath = (childPath: string, folderPath: string): boolean => {
+  const child = normalizePath(childPath);
+  const parent = normalizePath(folderPath);
+  return parent !== '' && child.startsWith(`${parent}/`);
+};
+
+/** The order to restore in: folders before files, shallower path first, and on
+ *  flat paths (same depth) most recently trashed first so an outer folder is
+ *  restored before an inner folder trashed earlier. */
+const restoreOrder = (a: RemoteFile, b: RemoteFile) => {
+  const kind = Number(trashTarget(b).isFolder) - Number(trashTarget(a).isFolder);
+  if (kind !== 0) return kind;
+  const depth = pathDepth(a.path) - pathDepth(b.path);
+  if (depth !== 0) return depth;
+  const [first, second] = [a.metadata?.deleted_at ?? '', b.metadata?.deleted_at ?? ''];
+  return second < first ? -1 : second > first ? 1 : 0;
+};
+
 interface DosyaTrashManagerProps {
+  /** The backend connection generation the manager was opened on: every
+   *  command carries it, and the backend refuses it once another connection
+   *  holds the slot. */
+  generation: number;
   onClose: () => void;
   onRefreshFiles?: () => void;
 }
 
-export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManagerProps) {
+export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: DosyaTrashManagerProps) {
   const t = useTranslation();
   const modalDrag = useDraggableModal();
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
   const humanLog = useHumanizedLog();
   const [items, setItems] = useState<RemoteFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
-  // A confirmation is about the selection it opened on: a selection that
-  // changes under it closes it, so a yes never acts on other rows.
-  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
-  const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
-  const confirming = pendingDeleteConfirm || pendingEmptyConfirm;
+  // Snapshots captured when a confirmation opens, and cleared whenever the
+  // underlying selection or listing changes, so a yes never acts on unseen rows.
+  const [pendingDeleteItems, setPendingDeleteItems] = useState<RemoteFile[] | null>(null);
+  const [pendingEmptyItems, setPendingEmptyItems] = useState<RemoteFile[] | null>(null);
+  useEffect(() => { setPendingDeleteItems(null); }, [selected, items]);
+  useEffect(() => { setPendingEmptyItems(null); }, [items]);
+  const confirming = pendingDeleteItems !== null || pendingEmptyItems !== null;
   // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
   // The hook takes Escape, so the app-wide shortcut leaves the panels behind alone.
   const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose, escape: true, escapeSuspended: confirming });
@@ -67,7 +107,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     setLoading(true);
     setError(null);
     try {
-      const result = await invoke<RemoteFile[]>('dosya_list_trash');
+      const result = await invoke<RemoteFile[]>('dosya_list_trash', { generation });
       setItems(result);
       setSelected(new Set());
     } catch (err) {
@@ -75,7 +115,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [generation]);
 
   useEffect(() => {
     loadTrash();
@@ -88,8 +128,8 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     const handleKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || isLockScreenShown()) return;
       e.preventDefault();
-      setPendingDeleteConfirm(false);
-      setPendingEmptyConfirm(false);
+      setPendingDeleteItems(null);
+      setPendingEmptyItems(null);
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -117,38 +157,81 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     setActionLoading('restore');
     setError(null);
     try {
-      for (const item of sel) {
-        await invoke('dosya_restore_from_trash', trashTarget(item));
+      const ordered = [...sel].sort(restoreOrder);
+      const failedFolderPaths: string[] = [];
+      const failedFolderIds = new Set<string>();
+      let failedCount = 0;
+      let firstError: string | null = null;
+      const isUnderFailedFolder = (item: RemoteFile): boolean => {
+        const parentId = item.metadata?.parent_id || item.metadata?.folder_id;
+        if (parentId && failedFolderIds.has(parentId)) return true;
+        return failedFolderPaths.some(folderPath => isDescendantPath(item.path, folderPath));
+      };
+      for (const item of ordered) {
+        const target = trashTarget(item);
+        if (isUnderFailedFolder(item)) {
+          failedCount += 1;
+          if (target.isFolder) {
+            failedFolderPaths.push(item.path);
+            if (target.id) failedFolderIds.add(target.id);
+          }
+          continue;
+        }
+        try {
+          await invoke('dosya_restore_from_trash', { ...target, generation });
+        } catch (err) {
+          failedCount += 1;
+          if (firstError === null) firstError = String(err);
+          if (isTargetChangedRefusal(err)) break;
+          if (target.isFolder) {
+            failedFolderPaths.push(item.path);
+            if (target.id) failedFolderIds.add(target.id);
+          }
+        }
       }
-      humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_restore_success', { provider: 'Dosya', count: selectedCount }) });
-      await loadTrash();
-      onRefreshFiles?.();
-    } catch (err) {
-      humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Dosya' }) });
-      await loadTrash();
-      onRefreshFiles?.();
-      setError(String(err));
+      if (failedCount === 0) {
+        humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_restore_success', { provider: 'Dosya', count: selectedCount }) });
+        await loadTrash();
+        onRefreshFiles?.();
+      } else {
+        const summary = firstError && isTargetChangedRefusal(firstError)
+          ? firstError
+          : failedCount > 1 && firstError
+            ? `${t('aerofile.failedCount', { count: failedCount })}: ${firstError}`
+            : (firstError ?? t('aerofile.failedCount', { count: failedCount }));
+        humanLog.updateEntry(logId, {
+          status: 'error',
+          message: failedCount > 1
+            ? `${t('activity.trash_restore_error', { provider: 'Dosya' })} (${t('aerofile.failedCount', { count: failedCount })})`
+            : t('activity.trash_restore_error', { provider: 'Dosya' }),
+        });
+        await loadTrash();
+        onRefreshFiles?.();
+        setError(summary);
+      }
     } finally {
       setActionLoading(null);
     }
   };
 
   const handlePermanentDelete = () => {
-    if (selected.size === 0) return;
-    setPendingDeleteConfirm(true);
+    if (loading) return;
+    const sel = getSelectedItems();
+    if (sel.length === 0) return;
+    setPendingDeleteItems(sel);
   };
 
   const confirmPermanentDelete = async () => {
-    setPendingDeleteConfirm(false);
-    const sel = getSelectedItems();
-    if (sel.length === 0) return;
+    const sel = pendingDeleteItems;
+    setPendingDeleteItems(null);
+    if (!sel || sel.length === 0) return;
     const selectedCount = sel.length;
     const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'Dosya', count: selectedCount });
     setActionLoading('delete');
     setError(null);
     try {
       for (const item of [...sel].sort(purgeOrder)) {
-        await invoke('dosya_permanently_delete_trash', trashTarget(item));
+        await invoke('dosya_permanently_delete_trash', { ...trashTarget(item), generation });
       }
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'Dosya', count: selectedCount }) });
       await loadTrash();
@@ -163,17 +246,25 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     }
   };
 
+  const handleEmptyTrash = () => {
+    if (loading || items.length === 0) return;
+    setPendingEmptyItems(items);
+  };
+
   const confirmEmptyTrash = async () => {
-    setPendingEmptyConfirm(false);
-    const totalCount = items.length;
+    const snapshot = pendingEmptyItems;
+    setPendingEmptyItems(null);
+    if (!snapshot || snapshot.length === 0) return;
+    const totalCount = snapshot.length;
     const logId = humanLog.logRaw('activity.trash_empty_start', 'INFO', { provider: 'Dosya', count: totalCount });
     setActionLoading('empty');
     setError(null);
     try {
-      // The items on screen, not a new listing: what was trashed since the
-      // window was read was never shown, so it is not purged.
+      // The items captured when the confirmation opened, not a later listing:
+      // what was trashed since the window was read was never shown, so it is not purged.
       await invoke('dosya_empty_trash', {
-        items: [...items].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
+        items: [...snapshot].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
+        generation,
       });
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_empty_success', { provider: 'Dosya' }) });
       await loadTrash();
@@ -205,6 +296,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={guarded.onBackdropClick}>
       <div
+        ref={panelRef}
         {...modalDrag.panelProps}
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[680px] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={e => e.stopPropagation()}
@@ -242,7 +334,8 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
           <div className="flex items-center gap-2 px-4 py-2 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800">
             <button
               onClick={toggleSelectAll}
-              className="flex items-center gap-1.5 px-2 py-1 text-xs rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400"
+              disabled={loading}
+              className="flex items-center gap-1.5 px-2 py-1 text-xs rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {selected.size === items.length ? <CheckSquare size={12} /> : <Square size={12} />}
               {selected.size === items.length ? t('contextMenu.trashDeselectAll') : t('contextMenu.trashSelectAll')}
@@ -250,7 +343,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
             <div className="flex-1" />
             <button
               onClick={handleRestore}
-              disabled={selected.size === 0 || actionLoading !== null}
+              disabled={loading || selected.size === 0 || actionLoading !== null}
               className="flex items-center gap-1.5 px-3 py-1 text-xs rounded bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {actionLoading === 'restore' ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
@@ -258,7 +351,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
             </button>
             <button
               onClick={handlePermanentDelete}
-              disabled={selected.size === 0 || actionLoading !== null}
+              disabled={loading || selected.size === 0 || actionLoading !== null}
               title={t('contextMenu.permanentDeleteHint')}
               className="flex items-center gap-1.5 px-3 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -266,8 +359,8 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
               {t('contextMenu.permanentDelete')}
             </button>
             <button
-              onClick={() => setPendingEmptyConfirm(true)}
-              disabled={items.length === 0 || actionLoading !== null}
+              onClick={handleEmptyTrash}
+              disabled={loading || items.length === 0 || actionLoading !== null}
               title={t('contextMenu.emptyTrashHint')}
               className="flex items-center gap-1.5 px-3 py-1 text-xs rounded bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -278,7 +371,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
         )}
 
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={error} />}
+          {error && items.length > 0 && !loading && <TrashError message={trashErrorText(error, t)} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
@@ -287,7 +380,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
           ) : error && items.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
-              {error}
+              {trashErrorText(error, t)}
             </div>
           ) : items.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-gray-500 dark:text-gray-500">
@@ -306,19 +399,19 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
         </div>
       </div>
 
-      {pendingDeleteConfirm && (
+      {pendingDeleteItems && (
         <TrashConfirmDialog
-          message={t('contextMenu.permanentDeleteConfirm', { count: selected.size })}
+          message={t('contextMenu.permanentDeleteConfirm', { count: pendingDeleteItems.length })}
           confirmLabel={t('contextMenu.permanentDelete')}
-          onCancel={() => setPendingDeleteConfirm(false)}
+          onCancel={() => setPendingDeleteItems(null)}
           onConfirm={confirmPermanentDelete}
         />
       )}
-      {pendingEmptyConfirm && (
+      {pendingEmptyItems && (
         <TrashConfirmDialog
           message={t('contextMenu.emptyTrashConfirm')}
           confirmLabel={t('contextMenu.emptyTrash')}
-          onCancel={() => setPendingEmptyConfirm(false)}
+          onCancel={() => setPendingEmptyItems(null)}
           onConfirm={confirmEmptyTrash}
         />
       )}

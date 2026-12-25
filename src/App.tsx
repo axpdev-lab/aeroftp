@@ -1708,6 +1708,9 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
+  // Same session and backend connection generation binding for the Dosya trash.
+  const [dosyaTrashOwner, setDosyaTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
+  const dosyaTrashOpenSeqRef = useRef(0);
   const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
@@ -23199,8 +23202,10 @@ const App: React.FC = () => {
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
         )}
-        {showDosyaTrash && (
+        {showDosyaTrash && dosyaTrashOwner && dosyaTrashOwner.sessionId === activeSessionId && (
           <DosyaTrashManager
+            key={dosyaTrashOwner.generation}
+            generation={dosyaTrashOwner.generation}
             onClose={() => setShowDosyaTrash(false)}
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
@@ -24565,7 +24570,28 @@ const App: React.FC = () => {
                         opendrive: () => setShowOpenDriveTrash(true),
                         yandexdisk: () => setShowYandexTrash(true),
                         kdrive: () => setShowKDriveTrash(true),
-                        dosya: () => setShowDosyaTrash(true),
+                        dosya: async () => {
+                          // The backend connection this panel lists from; the
+                          // trash commands refuse once another one holds the slot.
+                          // Read only while the backend serves this tab: during a
+                          // switch back it still holds the other connection.
+                          const notServing = () => notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          if (!backendServesLiveTab()) { notServing(); return; }
+                          const target = snapshotQueuedTarget();
+                          const sessionId = activeSessionId;
+                          const seq = ++dosyaTrashOpenSeqRef.current;
+                          let generation: number;
+                          try {
+                            generation = await invoke<number>('provider_connection_generation');
+                          } catch (e) {
+                            if (seq === dosyaTrashOpenSeqRef.current) notify.error(t('common.failed'), String(e));
+                            return;
+                          }
+                          if (seq !== dosyaTrashOpenSeqRef.current) return;
+                          if (queuedTargetProblem(target)) { notServing(); return; }
+                          setDosyaTrashOwner({ sessionId, generation });
+                          setShowDosyaTrash(true);
+                        },
                         // pcloud: disabled: pCloud refuses its trash endpoints to OAuth
                         // access tokens. Verified live against a real account: listfolder
                         // returns result 0 while trash_list returns result 1000 "Log in
