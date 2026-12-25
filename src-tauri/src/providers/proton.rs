@@ -550,7 +550,7 @@ impl ProtonCliProvider {
                     }
                     Ok(metadata) if metadata.is_file() => {
                         let local_path = Path::new(&items[index].local_path);
-                        match super::seen_local::may_publish(local_path) {
+                        match super::seen_local::may_publish(&staged, local_path) {
                             Ok(()) => tokio::fs::rename(&staged, local_path).await,
                             Err(kept) => Err(kept),
                         }
@@ -2008,7 +2008,8 @@ impl StorageProvider for ProtonCliProvider {
                     )));
                 }
             }
-            super::seen_local::may_publish(&final_path).map_err(ProviderError::IoError)?;
+            super::seen_local::may_publish(&downloaded, &final_path)
+                .map_err(ProviderError::IoError)?;
             if final_path.exists() {
                 let _ = tokio::fs::remove_file(&final_path).await;
             }

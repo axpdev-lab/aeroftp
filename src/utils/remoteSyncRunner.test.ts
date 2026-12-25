@@ -3600,7 +3600,7 @@ describe('7AaEWq exact Unicode intent spelling', () => {
 
 describe('remoteSyncRunner: a local file saved after the compare', () => {
     const seen = { size: 3, modifiedMs: Date.parse('2026-05-22T10:00:00Z') };
-    const refusal = 'LOCAL_CHANGED: the local file is not the one the comparison saw [sync-error:unknown:false]';
+    const refusal = 'LOCAL_CHANGED: the local file was kept: it is not the one the comparison saw, or the server copy is only its beginning [sync-error:unknown:false]';
 
     it('sends what the compare saw with every download, and with a copy to either side of a local pair', async () => {
         const run = async (over: Partial<RemoteSyncConfig>, action: SyncRunFile['action']) => {
@@ -3614,6 +3614,17 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         for (const action of ['upload', 'download'] as const) {
             expect(args(await run({ isLocalLocal: true }, action), 'copy_local_file')).toMatchObject({ seenLocal: seen });
         }
+    });
+
+    it('sends that the server only won as the newer copy, and keeps it for a resumed run', async () => {
+        const newer: SeenFile = { ...seen, serverNewer: true };
+        const { invoke, calls } = makeInvoke();
+        await runRemoteSync([file('a.txt', 'download', { seenDestination: newer })], noDirs, baseConfig(), {}, noWaitDeps(invoke));
+        expect(calls.find((c) => c.cmd === 'download_file')?.args?.params).toMatchObject({ seen_local: newer });
+        const journal = lastSavedJournal(calls)!;
+        expect(journal.entries[0].seen_destination).toEqual(newer);
+        journal.entries[0].status = 'pending';
+        expect(filesFromJournal(journal)[0].seenDestination).toEqual(newer);
     });
 
     it('reports a file the native side kept, once, and goes on with the others', async () => {
@@ -3632,7 +3643,7 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         expect(report.downloaded).toBe(1);
         expect(report.errors).toHaveLength(1);
         expect(report.errors[0]).toMatchObject({ file_path: 'kept.txt', retryable: false });
-        expect(report.errors[0].message).toMatch(/saved after the comparison, so it was kept/);
+        expect(report.errors[0].message).toMatch(/was kept: it was saved after the comparison, or the server copy is only its beginning/);
     });
 
     it.each([
@@ -3706,7 +3717,7 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         const report = await runRemoteSync(filesFromJournal(journal), noDirs, config, {}, noWaitDeps(invoke, { resumeJournal: journal }));
         expect(replaced).toEqual(['same.txt']);
         expect(report.errors.map((e) => e.file_path)).toEqual(['saved.txt', 'new.txt']);
-        for (const error of report.errors) expect(error.message).toMatch(/saved after the comparison, so it was kept/);
+        for (const error of report.errors) expect(error.message).toMatch(/was kept: it was saved after the comparison, or the server copy is only its beginning/);
         expect(calls.filter((c) => c.cmd === 'sync_backup_archive_local')).toHaveLength(versionedBackup ? 1 : 0);
     });
 

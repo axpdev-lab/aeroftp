@@ -1122,7 +1122,7 @@ where
             );
         }
         between().await;
-        let published = match crate::aerorsync::publish_gate::ask(local_path) {
+        let published = match crate::aerorsync::publish_gate::ask(&temp_path, local_path) {
             Ok(()) => fs::rename(&temp_path, local_path).await,
             Err(kept) => Err(kept),
         };

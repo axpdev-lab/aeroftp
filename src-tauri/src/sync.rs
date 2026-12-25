@@ -1728,7 +1728,7 @@ pub async fn sync_tree_core(
         opts.direction,
         SyncDirection::Download | SyncDirection::Both
     ) {
-        let _seen = expect_scanned_locals(local_root, &locals, &remotes);
+        let _seen = expect_scanned_locals(local_root, &locals, &remotes, opts.direction);
         for remote_entry in &remotes {
             if !seen_remote.insert(remote_entry.rel_path.clone()) {
                 continue;
@@ -2786,13 +2786,17 @@ pub(crate) async fn perform_upload(
 
 /// State what the scan saw at the destination of every file the server lists,
 /// for as long as the answer is held: a file saved while the run goes on is
-/// not replaced (see [`crate::providers::seen_local`]).
+/// not replaced (see [`crate::providers::seen_local`]). In a two-way run only the
+/// date gives a file here the copy of the server when that one is the shorter
+/// ([`decide_download`]), in every conflict mode.
 pub(crate) fn expect_scanned_locals(
     local_root: &str,
     locals: &[crate::sync_core::LocalEntry],
     remotes: &[crate::sync_core::RemoteEntry],
+    direction: SyncDirection,
 ) -> Vec<crate::providers::seen_local::Expectation> {
-    use crate::providers::seen_local::{expect, SeenLocal};
+    use crate::providers::seen_local::{expect, Compared, SeenLocal};
+    let server_newer = matches!(direction, SyncDirection::Both);
     let seen: std::collections::HashMap<&str, (u64, Option<&str>)> = locals
         .iter()
         .map(|entry| {
@@ -2808,7 +2812,7 @@ pub(crate) fn expect_scanned_locals(
         .map(|remote| {
             let local_path = join_clean(local_root, &remote.rel_path);
             let seen = SeenLocal::from_scan(seen.get(remote.rel_path.as_str()).copied());
-            expect(Path::new(&local_path), seen)
+            expect(Path::new(&local_path), Compared { seen, server_newer })
         })
         .collect()
 }
@@ -14517,7 +14521,8 @@ mod tests {
             "last_error": null, "verified": null, "bytes_transferred": 0,
         });
         let mut with_file = entry.clone();
-        with_file["seen_destination"] = serde_json::json!({ "size": 3, "modifiedMs": 1500 });
+        with_file["seen_destination"] =
+            serde_json::json!({ "size": 3, "modifiedMs": 1500, "serverNewer": true });
         let mut with_none = entry.clone();
         with_none["seen_destination"] = serde_json::json!({ "size": null, "modifiedMs": null });
         for value in [&with_file, &with_none, &entry] {

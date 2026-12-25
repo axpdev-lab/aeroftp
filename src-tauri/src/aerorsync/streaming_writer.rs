@@ -801,7 +801,7 @@ async fn write_atomic_chunked_core(
                 }
             })?;
         }
-        let published = match crate::aerorsync::publish_gate::ask(local_path) {
+        let published = match crate::aerorsync::publish_gate::ask(&tmp_path, local_path) {
             Ok(()) => fs::rename(&tmp_path, local_path).await,
             Err(kept) => Err(kept),
         };
@@ -1239,7 +1239,7 @@ async fn finalize_after_acl(
     }
 
     // Refused, the temporary is still this writer's to remove.
-    crate::aerorsync::publish_gate::ask(target).map_err(|e| WriteAtomicError::PostOpen {
+    crate::aerorsync::publish_gate::ask(temp, target).map_err(|e| WriteAtomicError::PostOpen {
         stage: "rename",
         source: e,
     })?;

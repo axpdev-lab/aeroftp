@@ -7,26 +7,35 @@
 //! the name. When the place holds another file than the one seen, that file stays,
 //! the download fails and the next comparison decides.
 //!
+//! A two-way sync that takes the copy of the server only because it is the newer
+//! one states that too ([`Compared::server_newer`]). An upload that was cut leaves
+//! the first part of the file on the server, dated now: the next comparison read
+//! it as the newer copy, and it replaced the whole file. With that statement
+//! [`may_publish`] looks at the finished download as well, and keeps the local
+//! file when the download is only its beginning.
+//!
 //! A download the user asked for states nothing and replaces the file as always.
 //! The register is one for the process, not a task-local: the last step of a
 //! download can run in another task or on the blocking pool.
 //!
 //! Two gaps stay open: a download that writes on the file itself (in place, or by
 //! the `rsync` program of the system) asks only before it starts, and nothing is
-//! asked in the instant between [`may_publish`] and the rename.
+//! asked in the instant between [`may_publish`] and the rename. The first kind has
+//! no finished file to look at either: in place (`--inplace`) and in a compressed
+//! folder (`compress_overlay_provider`) a cut upload still replaces the file.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 /// The text of a refusal. It holds none of the words a retry looks for.
-pub const CHANGED: &str =
-    "the local file is not the one the comparison saw, so it was kept and nothing replaced it";
+pub const CHANGED: &str = "the local file was kept: it is not the one the comparison saw, or the server copy is only its beginning";
 
 /// The state of a destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +57,36 @@ pub struct SeenLocalParam {
     pub size: Option<u64>,
     #[serde(default)]
     pub modified_ms: Option<i64>,
+    /// See [`Compared::server_newer`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_newer: bool,
+}
+
+/// What a comparison states about a destination.
+#[derive(Clone, Copy, Debug)]
+pub struct Compared {
+    pub seen: SeenLocal,
+    /// The server's copy was taken only because it is the newer one, in a sync
+    /// that goes both ways. Not when the user said that the server wins.
+    pub server_newer: bool,
+}
+
+impl From<SeenLocal> for Compared {
+    fn from(seen: SeenLocal) -> Self {
+        Self {
+            seen,
+            server_newer: false,
+        }
+    }
+}
+
+impl From<SeenLocalParam> for Compared {
+    fn from(param: SeenLocalParam) -> Self {
+        Self {
+            seen: param.into(),
+            server_newer: param.server_newer,
+        }
+    }
 }
 
 impl From<SeenLocalParam> for SeenLocal {
@@ -139,7 +178,7 @@ impl SeenLocal {
 
 struct Entry {
     owner: u64,
-    seen: SeenLocal,
+    compared: Compared,
     refused: bool,
 }
 
@@ -176,8 +215,8 @@ impl Drop for Expectation {
     }
 }
 
-/// The download that fills `path` may replace `seen` and nothing else.
-pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
+/// The download that fills `path` may replace what was `compared` and nothing else.
+pub fn expect(path: &Path, compared: impl Into<Compared>) -> Expectation {
     #[cfg(feature = "aerorsync")]
     crate::aerorsync::publish_gate::set(may_publish);
     let path = key(path);
@@ -186,7 +225,7 @@ pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
         path.clone(),
         Entry {
             owner,
-            seen,
+            compared: compared.into(),
             refused: false,
         },
     );
@@ -213,7 +252,11 @@ pub(crate) fn ipc_error(path: &Path, error: crate::sync::IpcError) -> crate::syn
     }
 }
 
-fn refuse(path: &Path) -> std::io::Error {
+/// The refusal of the download to `path`, marked in the register under `key`.
+fn refuse(path: &Path, key: &Path) -> std::io::Error {
+    if let Some(entry) = register().get_mut(key) {
+        entry.refused = true;
+    }
     log::warn!("[seen-local] {}: {CHANGED}", path.display());
     std::io::Error::other(CHANGED)
 }
@@ -223,31 +266,78 @@ fn refuse(path: &Path) -> std::io::Error {
 /// on the name itself has changed the file with its first.
 pub fn check(path: &Path) -> std::io::Result<()> {
     let key = key(path);
-    let Some(seen) = register().get(&key).map(|entry| entry.seen) else {
+    let Some(seen) = register().get(&key).map(|entry| entry.compared.seen) else {
         return Ok(());
     };
     // Read outside the lock: a slow disk must not hold the other downloads.
     if seen.is_still(&SeenLocal::now(path)) {
         return Ok(());
     }
-    if let Some(entry) = register().get_mut(&key) {
-        entry.refused = true;
-    }
-    Err(refuse(path))
+    Err(refuse(path, &key))
 }
 
-/// Asked by every writer right before its finished file takes the name `path`.
-/// A yes is given once: what is written there afterwards (a repair of the file
-/// just downloaded) finds the download's own file, not the one that was seen.
-pub fn may_publish(path: &Path) -> std::io::Result<()> {
+/// Whether the file at `written` is shorter than the one at `path` and equal to
+/// its first bytes, none included: what a cut upload of `path` leaves. A file
+/// that cannot be read counts as one, since nothing shows that it is not. An
+/// empty place, or something that is not a file, has nothing to compare.
+pub(crate) fn is_only_its_beginning(written: &Path, path: &Path) -> bool {
+    let compared = || -> std::io::Result<bool> {
+        let whole = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // A link the server sent is not the content of a file.
+        let part = std::fs::symlink_metadata(written)?;
+        if !whole.is_file() || !part.is_file() || part.len() >= whole.len() {
+            return Ok(false);
+        }
+        let mut part = std::fs::File::open(written)?;
+        let mut whole = std::fs::File::open(path)?;
+        let (mut left, mut right) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+        loop {
+            let read = match part.read(&mut left) {
+                Ok(0) => return Ok(true),
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            whole.read_exact(&mut right[..read])?;
+            if left[..read] != right[..read] {
+                return Ok(false);
+            }
+        }
+    };
+    compared().unwrap_or_else(|error| {
+        log::warn!(
+            "[seen-local] {}: not compared with its download: {error}",
+            path.display()
+        );
+        true
+    })
+}
+
+/// Asked by every writer right before its finished file at `written` takes the
+/// name `path`. A yes is given once: what is written there afterwards (a repair
+/// of the file just downloaded) finds the download's own file, not the one that
+/// was seen.
+pub fn may_publish(written: &Path, path: &Path) -> std::io::Result<()> {
+    let key = key(path);
+    let server_newer = register()
+        .get(&key)
+        .is_some_and(|entry| entry.compared.server_newer);
+    if server_newer && is_only_its_beginning(written, path) {
+        return Err(refuse(path, &key));
+    }
+    // Asked last: the reading above leaves time to save the file.
     check(path)?;
-    register().remove(&key(path));
+    register().remove(&key);
     Ok(())
 }
 
 /// [`may_publish`], then the rename of the finished file at `written`.
 pub fn publish(written: &Path, path: &Path) -> std::io::Result<()> {
-    may_publish(path)?;
+    may_publish(written, path)?;
     std::fs::rename(written, path)
 }
 
@@ -478,24 +568,29 @@ mod tests {
     fn only_the_file_the_comparison_saw_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
-        assert!(may_publish(&path).is_ok(), "nobody stated anything");
+        let new = dir.path().join("a.txt.part");
+        std::fs::write(&new, b"ab").unwrap();
+        assert!(may_publish(&new, &path).is_ok(), "nobody stated anything");
 
         write_dated(&path, b"abc", DAY_MS);
         let held = expect(&path, file(3, DAY_MS));
         assert!(check(&path).is_ok(), "untouched");
         write_dated(&path, b"abd", DAY_MS + 5000);
         assert!(!was_refused(&path), "setup: not asked yet");
-        assert!(may_publish(&path).is_err(), "the saved file was replaced");
+        assert!(
+            may_publish(&new, &path).is_err(),
+            "the saved file was replaced"
+        );
         assert!(was_refused(&path), "another attempt would run");
         write_dated(&path, b"abc", DAY_MS);
-        assert!(may_publish(&path).is_ok(), "untouched again");
+        assert!(may_publish(&new, &path).is_ok(), "untouched again");
         write_dated(&path, b"repaired", DAY_MS + 9000);
-        assert!(may_publish(&path).is_ok(), "a yes is given once");
+        assert!(may_publish(&new, &path).is_ok(), "a yes is given once");
         drop(held);
 
         let held = expect(&path, file(3, DAY_MS));
         landed(&path);
-        assert!(may_publish(&path).is_ok(), "the repair was refused");
+        assert!(may_publish(&new, &path).is_ok(), "the repair was refused");
         drop(held);
 
         let missing = dir.path().join("b.txt");
@@ -503,6 +598,93 @@ mod tests {
         assert!(check(&missing).is_ok(), "still absent");
         std::fs::write(&missing, b"new").unwrap();
         assert!(check(&missing).is_err(), "the created file was replaced");
+    }
+
+    /// A download taken only because the server's copy is the newer one.
+    fn newer(seen: SeenLocal) -> Compared {
+        Compared {
+            seen,
+            server_newer: true,
+        }
+    }
+
+    /// A cut upload leaves the first part of the file on the server, dated now.
+    /// Taken as the newer copy it is refused every time it comes down, empty or
+    /// not; a shorter file with other content is a change made there.
+    #[test]
+    fn the_beginning_of_the_local_file_never_replaces_it_as_the_newer_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let new = dir.path().join("a.bin.part");
+        // More than one block of the comparison.
+        let whole: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        write_dated(&path, &whole, DAY_MS);
+        let seen = file(whole.len() as u64, DAY_MS);
+        for cut in [0, 1, 256 * 1024, 400_000, whole.len() - 1] {
+            std::fs::write(&new, &whole[..cut]).unwrap();
+            let held = expect(&path, newer(seen));
+            for time in ["first", "next"] {
+                let refused = publish(&new, &path).expect_err("the partial took its place");
+                assert_eq!(refused.to_string(), CHANGED, "{cut} bytes, {time} time");
+            }
+            assert!(was_refused(&path), "{cut} bytes: another attempt would run");
+            assert!(std::fs::read(&path).unwrap() == whole, "{cut} bytes");
+            drop(held);
+            let _held = expect(&path, seen);
+            assert!(may_publish(&new, &path).is_ok(), "{cut} bytes, asked for");
+        }
+
+        let mut other = whole[..400_000].to_vec();
+        other[399_999] ^= 1;
+        let mut longer = whole.clone();
+        longer.push(0);
+        for (case, bytes) in [("shorter", &other), ("same", &whole), ("longer", &longer)] {
+            std::fs::write(&new, bytes).unwrap();
+            let _held = expect(&path, newer(seen));
+            assert!(may_publish(&new, &path).is_ok(), "{case}: not a cut upload");
+        }
+        let _held = expect(&path, newer(seen));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&new, b"").unwrap();
+        assert!(may_publish(&new, &path).is_ok(), "nothing to lose");
+    }
+
+    #[test]
+    fn a_download_that_cannot_be_compared_does_not_replace_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"abc", DAY_MS);
+        let _held = expect(&path, newer(file(3, DAY_MS)));
+        assert!(may_publish(&dir.path().join("missing"), &path).is_err());
+        assert!(was_refused(&path));
+    }
+
+    /// The writers of the downloads, each through its own end.
+    #[tokio::test]
+    async fn the_writers_keep_the_file_their_download_only_begins() {
+        use crate::providers::atomic_write::AtomicFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"the whole file", DAY_MS);
+        let _held = expect(&path, newer(file(14, DAY_MS)));
+        let mut writer = AtomicFile::new(path.to_str().unwrap()).await.unwrap();
+        writer.write_all(b"the whole").await.unwrap();
+        let kept = writer.commit().await.unwrap_err();
+        assert_eq!(kept.to_string(), CHANGED);
+        #[cfg(feature = "aerorsync")]
+        {
+            use crate::aerorsync::streaming_writer::{write_atomic_chunked, StreamingAtomicWriter};
+            use tokio::io::AsyncWriteExt;
+            let mut writer = StreamingAtomicWriter::new(&path).await.unwrap();
+            writer.write_all(b"the whole").await.unwrap();
+            let kept = writer.finalize(None, None, None, None, false).await;
+            assert!(format!("{:?}", kept.unwrap_err()).contains(CHANGED));
+            let kept = write_atomic_chunked(&path, b"the whole", 1024, None, None, None).await;
+            assert!(format!("{:?}", kept.unwrap_err()).contains(CHANGED));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"the whole file");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 1, "a temporary was left");
     }
 
     #[test]

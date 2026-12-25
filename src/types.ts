@@ -1654,7 +1654,7 @@ export interface SyncJournalEntry {
   /** When an upload ended, for the same reason: the index dates it with this. */
   uploaded_at?: string | null;
   /** What the compare saw where this entry writes on this computer (no size: no file). Absent in older journals. */
-  seen_destination?: { size: number | null; modifiedMs: number | null } | null;
+  seen_destination?: { size: number | null; modifiedMs: number | null; serverNewer?: boolean } | null;
 }
 
 export interface SyncJournal {

@@ -2049,10 +2049,25 @@ impl CloudService {
             .map_err(|e| format!("Download failed: cannot prepare the download: {e}"))
     }
 
+    /// Whether a two-way cycle downloads `row` only because the copy of the
+    /// server is the newer one. With a baseline that says the local file did not
+    /// change since, that copy is a change made there, never a cut upload.
+    fn server_won_as_newer(config: &CloudConfig, row: &FileComparison) -> bool {
+        config.sync_direction == CompareDirection::Bidirectional
+            && match row.status {
+                SyncStatus::RemoteNewer => !row.previously_synced,
+                SyncStatus::Conflict | SyncStatus::SizeMismatch => {
+                    matches!(config.conflict_strategy, ConflictStrategy::PreferNewer)
+                }
+                _ => false,
+            }
+    }
+
     /// Put the finished download `staged` at `local_path`, with the remote
     /// time, so the next cycle reads the two sides as the same. The time goes
     /// on before the move: after it, a file saved here since would get it. A
-    /// destination that is no longer `before` is kept, and the row withheld:
+    /// destination that is no longer `before`, or that `staged` is only the
+    /// beginning of ([`Self::server_won_as_newer`]), is kept, and the row withheld:
     /// the next cycle decides with a new scan. One-way Update asks for a
     /// review, as for any destination changed after the scan.
     fn place_download(
@@ -2067,7 +2082,13 @@ impl CloudService {
             staged,
             row.remote_info.as_ref().and_then(|remote| remote.modified),
         );
-        let placed = download_stage::publish(staged, local_path, before);
+        let only_its_beginning = Self::server_won_as_newer(config, row)
+            && crate::providers::seen_local::is_only_its_beginning(staged, local_path);
+        let placed = if only_its_beginning {
+            Ok(false)
+        } else {
+            download_stage::publish(staged, local_path, before)
+        };
         if !matches!(placed, Ok(true)) {
             let _ = std::fs::remove_file(staged);
         }
@@ -2082,7 +2103,14 @@ impl CloudService {
                 "Destination changed during the download; kept for review in AeroSync",
             ));
         }
-        Ok(self.withhold_update(row, "Changed during the download; kept for the next cycle"))
+        Ok(self.withhold_update(
+            row,
+            if only_its_beginning {
+                "The server copy is only the beginning of this file; kept for the next cycle"
+            } else {
+                "Changed during the download; kept for the next cycle"
+            },
+        ))
     }
 
     /// Note that the file at `path` was kept from the download of `row`
@@ -22382,6 +22410,80 @@ pub(crate) mod baseline_tests {
                         "{case}: the server's version {side}"
                     );
                 }
+            }
+        });
+    }
+
+    /// A cut upload left the beginning of a file on the server, dated now, and
+    /// no baseline: with the settings a new AeroCloud starts with, the next
+    /// cycle took it as the newer copy and the whole file was lost. It is kept,
+    /// and the cycles after ask. A shorter copy that is a change made on the
+    /// server, by its content or by the baseline, still comes down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_the_server_has_only_the_beginning_of_is_kept() {
+        const WHOLE: &str = "the whole file, as it is here";
+        with_scratch_index(async {
+            for (case, strategy, server, kept) in [
+                ("new", ConflictStrategy::AskUser, "the whole", true),
+                ("empty", ConflictStrategy::AskUser, "", true),
+                ("new", ConflictStrategy::PreferNewer, "the whole", true),
+                ("edited", ConflictStrategy::PreferNewer, "the whole", true),
+                ("other", ConflictStrategy::AskUser, "another", false),
+                ("synced", ConflictStrategy::AskUser, "note", false),
+            ] {
+                let label = format!("{case}, {strategy:?}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let with_baseline = matches!(case, "edited" | "synced");
+                let name = if with_baseline { "note.txt" } else { "new.txt" };
+                let here = local.path().join(name);
+                if case != "synced" {
+                    std::fs::write(&here, WHOLE).unwrap();
+                }
+                if case == "edited" {
+                    let edited = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+                    let time = filetime::FileTime::from_system_time(edited);
+                    filetime::set_file_mtime(&here, time).unwrap();
+                }
+                let there = format!("{GONE_REMOTE}/{name}");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, server.as_bytes(), later);
+                let config = CloudConfig {
+                    conflict_strategy: strategy,
+                    ..setup_config(local.path(), Some("one"))
+                };
+
+                let first = full_cycle(&mut provider, config.clone()).await;
+                assert!(first.errors.is_empty(), "{label}: {:?}", first.errors);
+                if !kept {
+                    assert_eq!(std::fs::read_to_string(&here).unwrap(), server, "{label}");
+                    assert_eq!(first.downloaded, 1, "{label}");
+                    continue;
+                }
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), WHOLE, "{label}");
+                assert_eq!(first.downloaded, 0, "{label}");
+                assert!(
+                    first.skipped_details.iter().any(|row| row.path == name
+                        && row
+                            .reason
+                            .starts_with("The server copy is only the beginning")),
+                    "{label}: {:?}",
+                    first.skipped_details
+                );
+                let next = full_cycle(&mut provider, config.clone()).await;
+                assert_eq!(next.conflicts, 1, "{label}: {:?}", next.errors);
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), WHOLE, "{label}");
+                // The way out: the user says that the local file wins.
+                let local_wins = CloudConfig {
+                    conflict_strategy: ConflictStrategy::PreferLocal,
+                    ..config
+                };
+                let last = full_cycle(&mut provider, local_wins).await;
+                assert!(last.errors.is_empty(), "{label}: {:?}", last.errors);
+                assert_eq!(provider.stored[&there].0, WHOLE.as_bytes(), "{label}");
             }
         });
     }

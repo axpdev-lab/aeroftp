@@ -364,6 +364,34 @@ describe('buildRemoteSyncInput: what the compare saw where a file is written', (
         expect(files[1].seenDestination).toEqual({ size: 10, modifiedMs: 1000 });
     });
 
+    /** What the run states for one local file, 30 bytes, where the server holds 10. */
+    const stated = (over: Partial<FileComparison>, options: Parameters<typeof derivePresetPlan>[1], leftIsLocal = true) => {
+        const info = (size: number, modified: string): FileInfo => ({ name: 'a.txt', path: '/a.txt', size, modified, is_dir: false, checksum_alg: null, checksum: null });
+        const row: FileComparison = {
+            relative_path: 'a.txt', status: 'remote_newer', is_dir: false, sync_reason: '',
+            local_info: info(30, '2026-05-22T10:00:00Z'), remote_info: info(10, '2026-05-22T11:00:00Z'), ...over,
+        };
+        const { files } = buildRemoteSyncInput(derivePresetPlan(adaptFileComparisons([row], leftIsLocal), options), leftIsLocal);
+        return files.map((f) => [f.action, f.seenDestination?.size, f.seenDestination?.serverNewer]);
+    };
+
+    it('says when a two-way sync takes the server copy only because it is newer, on either side', () => {
+        for (const leftIsLocal of [true, false]) {
+            expect(stated({}, { preset: 'bisync' }, leftIsLocal)).toEqual([['download', 30, true]]);
+            expect(stated({ status: 'conflict' }, { preset: 'bisync', conflictPolicy: 'newer-wins' }, leftIsLocal)).toEqual([['download', 30, true]]);
+        }
+        // A backup to the server whose conflicts the newer copy wins.
+        expect(stated({ status: 'conflict' }, { preset: 'backup', direction: 'left-to-right', conflictPolicy: 'newer-wins' })).toEqual([['download', 30, true]]);
+    });
+
+    it('does not say it when something else chose the server copy, nor of an upload', () => {
+        expect(stated({ previously_synced: true }, { preset: 'bisync' })).toEqual([['download', 30, undefined]]);
+        expect(stated({}, { preset: 'mirror', direction: 'right-to-left' })).toEqual([['download', 30, undefined]]);
+        expect(stated({ status: 'conflict' }, { preset: 'backup', direction: 'right-to-left', conflictPolicy: 'newer-wins' })).toEqual([['download', 30, undefined]]);
+        expect(stated({ status: 'conflict' }, { preset: 'bisync', conflictPolicy: 'smaller-wins' })).toEqual([['download', 30, undefined]]);
+        expect(stated({ status: 'local_newer' }, { preset: 'bisync' })).toEqual([['upload', 10, undefined]]);
+    });
+
     it('says that there was no file for a new one and for a keep-both copy', () => {
         const plan = planOf([
             { entry: entry('new.txt', { rightSize: 5, rightMtimeMs: 1000 }), action: 'copy-to-left' },

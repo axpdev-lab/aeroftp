@@ -447,8 +447,11 @@ impl StorageProvider for CompressOverlayProvider {
             .map_err(|e| ProviderError::TransferFailed(format!("read header: {e}")))?;
         let plan = parse_header_prefix(&prefix, wire_len);
 
-        crate::providers::seen_local::may_publish(std::path::Path::new(local_path))
-            .map_err(ProviderError::IoError)?;
+        // This writes on the file itself, so there is no finished one for
+        // `may_publish` to look at (see `seen_local`).
+        let destination = std::path::Path::new(local_path);
+        crate::providers::seen_local::check(destination).map_err(ProviderError::IoError)?;
+        crate::providers::seen_local::landed(destination);
         let mut out = std::fs::File::create(local_path)
             .map_err(|e| ProviderError::TransferFailed(format!("create local: {e}")))?;
         match plan {

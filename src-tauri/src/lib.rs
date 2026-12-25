@@ -5579,7 +5579,7 @@ async fn download_file_unless_changed<R: tauri::Runtime>(
     let destination = PathBuf::from(&params.local_path);
     let _seen = params
         .seen_local
-        .map(|seen| providers::seen_local::expect(&destination, seen.into()));
+        .map(|seen| providers::seen_local::expect(&destination, seen));
     let result = match providers::seen_local::check(&destination) {
         Ok(()) => download_file_for_ipc(app, state, provider_state, params).await,
         Err(kept) => Err(kept.to_string().into()),
@@ -11340,7 +11340,11 @@ async fn copy_local_file_unless_changed(
     seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<(), String> {
     let destination = PathBuf::from(&to);
-    let _seen = seen_local.map(|seen| providers::seen_local::expect(&destination, seen.into()));
+    // The size and the date only: both sides are on this computer, and no copy
+    // of a server can be a cut upload.
+    let _seen = seen_local.map(|seen| {
+        providers::seen_local::expect(&destination, providers::seen_local::SeenLocal::from(seen))
+    });
     let result = match providers::seen_local::check(&destination) {
         Ok(()) => copy_local_file_with(cancel, from, to, overwrite, sync_run_lease).await,
         Err(kept) => Err(kept.to_string()),
@@ -12429,7 +12433,7 @@ fn publish_local_copy<T>(
     let published = written.and_then(|written| {
         target = Some(written);
         match publish {
-        LocalPublish::Replace => providers::seen_local::may_publish(to)
+        LocalPublish::Replace => providers::seen_local::may_publish(temp, to)
             .and_then(|()| std::fs::rename(temp, to))
             .map_err(local_copy_failed),
         LocalPublish::NoReplace => rename_no_replace(temp, to).map_err(|e| {
@@ -17053,10 +17057,12 @@ mod local_link_tests {
         let compared = SeenLocalParam {
             size: Some(3),
             modified_ms: None,
+            server_newer: false,
         };
         let created = SeenLocalParam {
             size: None,
             modified_ms: None,
+            server_newer: false,
         };
         for seen in [compared, created] {
             let refused = copy(Some(seen)).await.unwrap_err();
@@ -17066,6 +17072,7 @@ mod local_link_tests {
         let untouched = SeenLocalParam {
             size: Some(17),
             modified_ms: None,
+            server_newer: false,
         };
         copy(Some(untouched)).await.unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new", "untouched");

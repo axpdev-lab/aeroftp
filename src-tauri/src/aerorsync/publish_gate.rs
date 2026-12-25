@@ -11,7 +11,7 @@ use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
-type Gate = fn(&Path) -> io::Result<()>;
+type Gate = fn(&Path, &Path) -> io::Result<()>;
 
 static GATE: OnceLock<Gate> = OnceLock::new();
 
@@ -20,7 +20,8 @@ pub fn set(gate: Gate) {
     let _ = GATE.set(gate);
 }
 
-/// An error means that the file at `target` must stay.
-pub(crate) fn ask(target: &Path) -> io::Result<()> {
-    GATE.get().map_or(Ok(()), |gate| gate(target))
+/// An error means that the file at `target` must stay, and that the finished one
+/// at `written` must not replace it.
+pub(crate) fn ask(written: &Path, target: &Path) -> io::Result<()> {
+    GATE.get().map_or(Ok(()), |gate| gate(written, target))
 }

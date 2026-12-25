@@ -218,7 +218,11 @@ pub async fn before_publish(written: &Path, final_path: &Path) -> std::io::Resul
     if written == final_path {
         return Ok(());
     }
-    super::seen_local::may_publish(final_path)
+    // It may read both files, so off the runtime.
+    let (written, final_path) = (written.to_path_buf(), final_path.to_path_buf());
+    tokio::task::spawn_blocking(move || super::seen_local::may_publish(&written, &final_path))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 async fn has_published_content(written: &Path, final_path: &Path) -> std::io::Result<()> {

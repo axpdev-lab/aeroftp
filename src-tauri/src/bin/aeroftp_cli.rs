@@ -63301,6 +63301,9 @@ async fn cmd_sync(
     // Conflict renames: (original_relative_path, conflict_suffixed_remote_path)
     let mut to_conflict_upload: Vec<(String, String)> = Vec::new();
     let mut conflicts_resolved: u32 = 0;
+    // `--direction both`: the downloads the newer copy won. One that turns out
+    // to be only the beginning of the local file does not replace it.
+    let mut server_newer: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Changed pairs the run left alone because nothing said which copy is
     // newer: reported by path, since neither side is current.
     let mut conflicts_open: Vec<String> = Vec::new();
@@ -63388,6 +63391,18 @@ async fn cmd_sync(
                             conflicts_resolved += 1;
                         }
                         "download" => {
+                            // A snapshot that says only the server's copy
+                            // changed names a change made there.
+                            let changed_there = bisync_changed_side(
+                                prev_snapshot.as_ref(),
+                                path,
+                                *size,
+                                lm,
+                                *rsize,
+                            ) == Some(ChangedSide::Remote);
+                            if matches!(conflict_mode, "newer" | "newest") && !changed_there {
+                                server_newer.insert(path);
+                            }
                             to_download.push(path);
                             conflicts_resolved += 1;
                         }
@@ -64583,9 +64598,11 @@ async fn cmd_sync(
     let _seen: Vec<_> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| {
-            use ftp_client_gui_lib::providers::seen_local::{expect, SeenLocal};
-            let seen = SeenLocal::from_scan(local_map.get(relative.as_str()).copied());
-            expect(Path::new(local_path), seen)
+            let compared = seen_local::Compared {
+                seen: SeenLocal::from_scan(local_map.get(relative.as_str()).copied()),
+                server_newer: server_newer.contains(relative.as_str()),
+            };
+            seen_local::expect(Path::new(local_path), compared)
         })
         .collect();
 
@@ -111800,6 +111817,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// An upload that takes the session down leaves half the file at the
         /// remote path, as SFTP does (it opens the file there, then writes).
         partial_on_kill: bool,
+        /// A download takes its name as the real ones do, asking first
+        /// (`seen_local::publish`).
+        publishes: bool,
         /// Offer a transfer pool, so that batches take the pooled executor.
         pooled: bool,
         /// Paths whose `stat` fails with something other than "not found".
@@ -112053,6 +112073,16 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 .get(remote_path)
                 .cloned()
                 .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))?;
+            if self.state.lock().unwrap().publishes {
+                let written = format!("{local_path}.fake");
+                std::fs::write(&written, bytes).expect("setup: the finished download");
+                return seen_local::publish(Path::new(&written), Path::new(local_path)).map_err(
+                    |kept| {
+                        std::fs::remove_file(&written).expect("setup: the download goes");
+                        ProviderError::IoError(kept)
+                    },
+                );
+            }
             std::fs::write(local_path, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -114851,11 +114881,12 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
-    /// `sync --direction both` through its real entry, retries included, with
+    /// `sync` in `direction` through its real entry, retries included, with
     /// `f1.txt` older here than anything on the server and the rest dated as
     /// the server dates it. Returns the exit code and what `f1.txt` holds here.
-    fn two_way_sync_with_retries(
+    fn sync_older_f1_with_retries(
         state: &Arc<Mutex<WorkerFakeState>>,
+        direction: &str,
         pooled: bool,
         immutable: bool,
     ) -> (i32, Vec<u8>) {
@@ -114877,6 +114908,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             let mut st = state.lock().unwrap();
             st.pooled = pooled;
             st.partial_on_kill = true;
+            st.publishes = true;
         }
         let code = run_on_fake(state, || async {
             let parsed = Cli::try_parse_from([
@@ -114886,7 +114918,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 local_dir.as_str(),
                 "/root",
                 "--direction",
-                "both",
+                direction,
             ])
             .expect("parses");
             dispatch_sync(
@@ -114916,7 +114948,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 .unwrap()
                 .session_kills
                 .insert("/root/f1.txt".to_string(), 1);
-            let (code, here) = two_way_sync_with_retries(&state, pooled, immutable);
+            let (code, here) = sync_older_f1_with_retries(&state, "both", pooled, immutable);
             let st = state.lock().unwrap();
             assert_eq!(here, b"file 1", "{case}: the local file: {:?}", st.served);
             let (expected_code, there): (i32, &[u8]) = if immutable {
@@ -114926,6 +114958,33 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             };
             assert_eq!(code, expected_code, "{case}: {:?}", st.served);
             assert_eq!(st.files["/root/f1.txt"], there, "{case}");
+        }
+    }
+
+    /// The partial of an earlier command, which this one knows nothing about:
+    /// it comes down as the newer copy, once, and the local file is kept and
+    /// named. Asked for by hand, with `--direction download`, it replaces it.
+    #[test]
+    fn a_two_way_sync_keeps_the_file_an_earlier_command_cut() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            for (direction, expected) in [("both", "file 1"), ("download", "fil")] {
+                let case = format!("{direction}, pooled {pooled}");
+                let state = WorkerFake::state();
+                let partial = b"fil".to_vec();
+                state
+                    .lock()
+                    .unwrap()
+                    .files
+                    .insert("/root/f1.txt".to_string(), partial);
+                let (code, here) = sync_older_f1_with_retries(&state, direction, pooled, false);
+                let st = state.lock().unwrap();
+                assert_eq!(here, expected.as_bytes(), "{case}: {:?}", st.served);
+                assert_eq!(code == 0, direction == "download", "{case}: code {code}");
+                assert_eq!(st.files["/root/f1.txt"], b"fil", "{case}");
+                let tries = st.served.iter().filter(|(_, p)| p == "/root/f1.txt");
+                assert_eq!(tries.count(), 1, "{case}: a retry gives the same answer");
+            }
         }
     }
 
@@ -114941,7 +115000,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 st.files.insert("/root/f1.txt".to_string(), b"new".to_vec());
                 st.session_kills.insert("/root/f2.txt".to_string(), 1);
             }
-            let (code, here) = two_way_sync_with_retries(&state, pooled, false);
+            let (code, here) = sync_older_f1_with_retries(&state, "both", pooled, false);
             let st = state.lock().unwrap();
             assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
             assert_eq!(here, b"new", "pooled {pooled}");
