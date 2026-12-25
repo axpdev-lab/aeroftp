@@ -14412,8 +14412,8 @@ const App: React.FC = () => {
     // Refresh both panels after the transfer so the source pane drops
     // moved entries and the target pane shows the new ones. Skip the
     // refresh when one side has no current path (panel never opened).
-    if (currentLocalPathRef.current) await loadLocalFiles(currentLocalPathRef.current);
-    if (currentLocalPath2Ref.current) await loadLocalFiles2(currentLocalPath2Ref.current);
+    if (currentLocalPath) await loadLocalFiles(currentLocalPath);
+    if (currentLocalPath2) await loadLocalFiles2(currentLocalPath2);
     if (ok > 0) {
       // Rich activity-log line: name(s) + sourceDir → targetDir. The
       // previous "1 → /target/path" form was ambiguous about which file
