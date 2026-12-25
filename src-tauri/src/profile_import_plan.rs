@@ -702,6 +702,44 @@ pub fn same_target(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             .all(|key| option(&loaded_a, key) == option(&loaded_b, key))
 }
 
+/// Moves the API key a stored Telnyx profile keeps as its user name into that
+/// profile's secret, for each of `profiles` an import lays over one of
+/// `current` without a secret of its own: the key joins `writes`, and the label
+/// takes its place in the profile. The key then signs in from the vault, and
+/// neither the stored list nor the report made from it carries it.
+pub(crate) fn vault_overwritten_telnyx_keys(
+    current: &[serde_json::Value],
+    profiles: &mut [serde_json::Value],
+    writes: &mut Vec<SecretWrite>,
+) {
+    let text = |p: &serde_json::Value, key: &str| {
+        p.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    for profile in profiles {
+        let id = text(&*profile, "id");
+        let slot = format!("server_{id}");
+        if text(&*profile, "importOutcome") != "overwritten" || writes.iter().any(|w| w.key == slot)
+        {
+            continue;
+        }
+        let Some(existing) = current.iter().find(|p| text(p, "id") == id) else {
+            continue;
+        };
+        let (name, label) = (
+            text(existing, "username"),
+            crate::bridge_shared::shown_profile_username(existing),
+        );
+        if name != label {
+            writes.push(SecretWrite::new(slot, None, name.trim()));
+            profile["username"] = serde_json::json!(label);
+            profile["hasStoredCredential"] = serde_json::json!(true);
+        }
+    }
+}
+
 /// The profile an overwrite stores: `existing` with the fields of `imported`
 /// laid over it. A field the format always writes follows the file, null
 /// included, and so does `options` as a whole, except that an options-borne

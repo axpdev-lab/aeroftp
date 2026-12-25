@@ -22,8 +22,9 @@ use crate::bridge_shared::MAX_IMPORT_FILE_BYTES;
 use crate::credential_store::CredentialStore;
 use crate::profile_export::{ProviderSecrets, ServerProfileExport};
 use crate::profile_import_plan::{
-    lay_import_over, same_target, write_secrets_and_commit, ExistingProfileMode, ImportedSecurity,
-    SecretCommit, SecretSlots, SecretWrite, STORED_SECRET_FLAGS,
+    lay_import_over, same_target, vault_overwritten_telnyx_keys, write_secrets_and_commit,
+    ExistingProfileMode, ImportedSecurity, SecretCommit, SecretSlots, SecretWrite,
+    STORED_SECRET_FLAGS,
 };
 use crate::profile_security::{
     make_parts_safe, make_profile_safe, new_relaxations, security_relaxations_of, KeptRelaxation,
@@ -1234,6 +1235,10 @@ fn apply_eval_with_slots<S: SecretSlots>(
             commit_profiles.push(profile);
         }
         writes.extend(overlay_writes);
+        vault_overwritten_telnyx_keys(&current, &mut commit_profiles, &mut writes);
+        for (meta, profile) in meta_rows.iter_mut().zip(&commit_profiles) {
+            meta.has_stored_credential = profile["hasStoredCredential"] == true;
+        }
         let preserve_keys: Vec<String> = writes.iter().map(|w| w.key.clone()).collect();
         for id in &reset_target_ids {
             for key in crate::per_profile_vault_keys_for_target_reset(id, &preserve_keys) {
@@ -3568,6 +3573,94 @@ override.no_check_certificate = true
             env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
             "KEY123"
         );
+    }
+
+    /// A profile that signs in with the Telnyx key kept as its user name,
+    /// overwritten by a file that brings only the key's label or the key in the
+    /// same place: the key moves to the vault, and the answer the webview gets
+    /// does not carry it.
+    #[test]
+    fn overwriting_a_telnyx_profile_leaves_its_key_out_of_the_report() {
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        let check = |env: &TestVaultEnv, case: &str, report: String, stored: &[Value]| {
+            assert!(!report.contains("KEY123"), "{case}: {report}");
+            assert_eq!(stored.len(), 1, "{case}");
+            assert_eq!(stored[0]["username"], label, "{case}");
+            assert_eq!(stored[0]["hasStoredCredential"], true, "{case}");
+            assert_eq!(
+                env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+                "KEY123",
+                "{case}: the profile still signs in"
+            );
+        };
+        // Saved with the key as the user name and no secret beside it, or with
+        // the placeholder other tools ask for.
+        for placeholder in [false, true] {
+            let env = TestVaultEnv::new();
+            let save = || {
+                let (mut saved, _) =
+                    save_telnyx_profile(&env, &telnyx_template("KEY123", "telnyx"), "KEY123");
+                forget_telnyx_key(&env);
+                saved["hasStoredCredential"] = Value::Bool(placeholder);
+                if placeholder {
+                    user_partitions::store_imported_credential_for_user(
+                        &env.store,
+                        env.user_id,
+                        &format!("server_{TELNYX_ID}"),
+                        None,
+                        "telnyx",
+                    )
+                    .unwrap();
+                }
+                store_only_profile(&env, &saved);
+                saved
+            };
+
+            save();
+            let template = telnyx_template(&label, "");
+            let done = apply_template_for_user(&env.store, env.user_id, &template, &overwriting())
+                .unwrap();
+            assert!(done.applied[0].has_stored_credential);
+            check(
+                &env,
+                "template",
+                serde_json::to_string(&done).unwrap(),
+                &done.stored,
+            );
+
+            for (case, username, credential) in [
+                ("backup without credentials", label.as_str(), None),
+                ("backup with the key", "KEY123", Some("telnyx".to_string())),
+            ] {
+                let saved = save();
+                let mut server: ServerProfileExport = serde_json::from_value(saved).unwrap();
+                server.username = username.to_string();
+                server.credential = credential;
+                let file = env.dir.path().join("telnyx.aeroftp");
+                crate::profile_export::export_profiles(
+                    vec![server],
+                    HashMap::new(),
+                    "pw-12345678",
+                    &file,
+                )
+                .unwrap();
+                let report = crate::import_server_profiles_blocking(
+                    file.to_string_lossy().into_owned(),
+                    "pw-12345678".to_string(),
+                    ExistingProfileMode::Overwrite,
+                    &RelaxationPolicy::ResetAll,
+                    None,
+                    env.user_id,
+                )
+                .unwrap();
+                check(
+                    &env,
+                    case,
+                    serde_json::to_string(&report).unwrap(),
+                    &report.stored,
+                );
+            }
+        }
     }
 
     /// A profile saved with its Telnyx key as the user name is the same account

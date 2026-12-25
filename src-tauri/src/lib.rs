@@ -35727,6 +35727,16 @@ fn prepare_import(
         profile_import_plan::new_profile_id,
     );
     drop(candidates);
+    // A backup of a Telnyx profile saved with its API key as the user name
+    // holds it there: it is stored as the profile's secret, and the report,
+    // which the webview reads, shows the key's label.
+    for server in &mut servers {
+        let mut shown = server.clone();
+        bridge_shared::drop_telnyx_key_from_username(&mut shown);
+        if shown.username != server.username {
+            bridge_shared::normalize_telnyx_import(server);
+        }
+    }
 
     // An imported file is untrusted: an option that turns a check off (TLS
     // certificate, SSH host key, PASV address, cleartext consent) comes in its
@@ -36049,8 +36059,8 @@ fn import_server_profiles_blocking(
         // Read before the writes replace it: the legacy singleton is this
         // profile's own when it holds the chain this profile held.
         let own_jotta_chains = own_jotta_chains(&store, &stored, &prepared.provider_secrets);
-        let writes = import_secret_writes(&stored, &prepared.provider_secrets);
-        let report_servers: Vec<serde_json::Value> = {
+        let mut writes = import_secret_writes(&stored, &prepared.provider_secrets);
+        let mut report_servers: Vec<serde_json::Value> = {
             let restored = restored_import_secrets(&stored, &prepared.provider_secrets);
             prepared
                 .plan
@@ -36064,6 +36074,11 @@ fn import_server_profiles_blocking(
                 })
                 .collect()
         };
+        profile_import_plan::vault_overwritten_telnyx_keys(
+            &current,
+            &mut report_servers,
+            &mut writes,
+        );
         let committed =
             profile_import_plan::write_secrets_and_commit(&slots, writes, !replanned, || {
                 #[cfg(test)]
