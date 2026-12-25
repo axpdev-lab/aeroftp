@@ -812,6 +812,11 @@ pub fn user_unlock_status(conn: &Connection) -> Result<UserUnlockStatus, String>
         .map_err(|_| "USER_SESSION_LOCK_POISONED".to_string())?
         .as_ref()
         .map(|session| session.user_id);
+    // Only the account its key opens: a restore can give the id to another one.
+    let session_user_id = match session_user_id {
+        Some(user_id) if session_opens_row(conn, user_id)? => Some(user_id),
+        _ => None,
+    };
     let active_requires_passphrase = active_user_id
         .map(|user_id| read_user_key_row(conn, user_id).map(|row| row.has_passphrase))
         .transpose()?
@@ -827,6 +832,38 @@ pub fn user_unlock_status(conn: &Connection) -> Result<UserUnlockStatus, String>
         is_unlocked: active_user_id.is_some() && active_user_id == unlocked_user_id,
         security_reset: Vec::new(),
     })
+}
+
+/// Whether the session is `user_id`'s and its key opens the account `conn`
+/// has under that id.
+fn session_opens_row(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    let verifier: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT dek_verifier FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Read user key verifier: {e}"))?;
+    verifier.map_or(Ok(false), |verifier| session_unlocks(user_id, &verifier))
+}
+
+/// `read` on the database that is at `conn`'s path now. A restore publishes by
+/// replacing the file: a connection opened before it goes on reading and
+/// writing the replaced one. An in-memory database has no path.
+fn read_live_database<R>(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> Result<R, String>,
+) -> Result<R, String> {
+    let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
+        return read(conn);
+    };
+    let live = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Open user partitions DB: {e}"))?;
+    read(&live)
 }
 
 fn normalize_name(name: &str) -> Result<(String, String), String> {
@@ -2199,6 +2236,12 @@ pub const ACCOUNT_CHANGED: &str =
 /// caller reads the list again and redoes its change.
 pub const PROFILES_CHANGED: &str =
     "PROFILES_CHANGED: the saved profiles changed since they were read; nothing was saved";
+
+/// Refusal of an unlock or a switch whose account is not the active one of the
+/// database in use when it ends: a restore replaced the file, or another
+/// account was selected.
+pub const SELECTION_OVERTAKEN: &str =
+    "SELECTION_OVERTAKEN: the accounts were restored or another one was selected meanwhile; try again";
 
 /// How long a writer waits for [`ProfileListLock`] before giving up.
 const PROFILE_LIST_LOCK_WAIT: std::time::Duration = if cfg!(test) {
@@ -11588,7 +11631,24 @@ fn unlock_user_inner(
     // waits for Proton, and the unlock is not held for that.
     #[cfg(feature = "proton-native")]
     end_deferred_proton_sessions_within_budget(root_key, user_id);
-    let mut status = user_unlock_status(conn)?;
+    let mut status = if promote_to_active {
+        // Read once the session is set: a restore that published before is seen
+        // here, and one that publishes later comes after this unlock. From then
+        // on the session counts only for an account its key opens.
+        match read_live_database(conn, user_unlock_status) {
+            Ok(live) if live.is_unlocked && live.active_user_id == Some(user_id) => live,
+            other => {
+                if session_user_id() == Some(user_id) {
+                    clear_user_session();
+                }
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| SELECTION_OVERTAKEN.to_string()));
+            }
+        }
+    } else {
+        user_unlock_status(conn)?
+    };
     status.security_reset = security_reset;
     Ok(status)
 }
@@ -11938,7 +11998,12 @@ pub fn set_active_user(conn: &Connection, user_id: i64) -> Result<(), String> {
     let selected = set_active_user_row(conn, user_id);
     // A request made since the session was cleared read the old account.
     crate::ai_approval_window::refuse_all_waiting();
-    selected
+    selected?;
+    // The restore this waited for replaced the file `conn` has open.
+    if read_live_database(conn, active_user_id)? != Some(user_id) {
+        return Err(SELECTION_OVERTAKEN.to_string());
+    }
+    Ok(())
 }
 
 pub fn is_admin_user(conn: &Connection, user_id: i64) -> Result<bool, String> {
@@ -16165,6 +16230,86 @@ mod tests {
         assert!(lock.is_some(), "the switch holds the lock");
         assert_eq!(active_user_id(&conn).unwrap(), Some(first));
         assert!(selection_revision_in_db(&path) > floor);
+    }
+
+    /// A database with two accounts of the same passphrase, the one of
+    /// `selected` (0 or 1) active, and the ids of both. Another call gives the
+    /// same ids to other accounts, as the backup of another installation does.
+    #[cfg(unix)]
+    fn two_protected_accounts(path: &std::path::Path, selected: usize) -> [i64; 2] {
+        let mut conn = Connection::open(path).unwrap();
+        migrate_legacy_payloads(&mut conn, None, None, &test_root()).unwrap();
+        let users = ["First", "Second"].map(|name| {
+            create_user(&mut conn, &test_root(), name, None, None, Some("pass"))
+                .unwrap()
+                .id
+        });
+        set_active_user_row(&conn, users[selected]).unwrap();
+        users
+    }
+
+    /// What a restore does: a rename over the database, then its sidecars go.
+    #[cfg(unix)]
+    fn publish_over(restored: &std::path::Path, path: &std::path::Path) {
+        std::fs::rename(restored, path).unwrap();
+        for sidecar in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(sidecar));
+        }
+    }
+
+    /// A restore publishes by a rename over the database an unlock or a switch
+    /// has open. What they then write lands in the replaced file, so neither
+    /// says that it selected an account that is not the active one of the file
+    /// in use, and the unlock leaves no session.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlock_or_a_switch_on_a_replaced_database_is_refused() {
+        let _guard = test_lock();
+        clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_partitions.db");
+        let restored = dir.path().join("restored.db");
+        let [first, second] = two_protected_accounts(&path, 0);
+        assert_eq!(two_protected_accounts(&restored, 1), [first, second]);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(active_user_id(&conn).unwrap(), Some(first));
+        publish_over(&restored, &path);
+
+        let refused = unlock_user(&conn, &test_root(), first, Some("pass")).map(|_| ());
+        assert_eq!(refused, Err(SELECTION_OVERTAKEN.to_string()));
+        assert_eq!(session_user_id(), None);
+        assert_eq!(
+            set_active_user(&conn, first),
+            Err(SELECTION_OVERTAKEN.to_string())
+        );
+        let live = Connection::open(&path).unwrap();
+        assert_eq!(active_user_id(&live).unwrap(), Some(second));
+        assert!(!user_unlock_status(&live).unwrap().is_unlocked);
+    }
+
+    /// A restore that publishes after an unlock can give the same id to another
+    /// account: the session that is still there does not count for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_does_not_unlock_the_restored_account_of_the_same_id() {
+        let _guard = test_lock();
+        clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_partitions.db");
+        let restored = dir.path().join("restored.db");
+        let [first, _] = two_protected_accounts(&path, 0);
+        two_protected_accounts(&restored, 0);
+        let conn = Connection::open(&path).unwrap();
+        let status = unlock_user(&conn, &test_root(), first, Some("pass")).unwrap();
+        assert!(status.is_unlocked);
+        publish_over(&restored, &path);
+
+        let live = Connection::open(&path).unwrap();
+        let status = user_unlock_status(&live).unwrap();
+        assert_eq!(status.active_user_id, Some(first));
+        assert_eq!(status.unlocked_user_id, None);
+        assert!(!status.is_unlocked);
+        clear_user_session();
     }
 
     fn test_root() -> [u8; 32] {
