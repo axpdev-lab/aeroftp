@@ -606,10 +606,19 @@ pub struct VerifiedLocalProof {
     pub change_time: Option<i64>,
 }
 
-/// How near its date a file is looked at for a later save to be able to leave
-/// that date as it is: FAT keeps it in steps of 2 s, and one more second covers
-/// the time the look takes.
+/// How near its last change a file is looked at for a later save to be able to
+/// leave the time of it as it is: FAT keeps it in steps of 2 s, and one more
+/// second covers the time the look takes.
 const DATE_STEP_NANOS: i128 = 3_000_000_000;
+
+/// Seconds from 1601, where a Windows FILETIME starts, to the UNIX epoch.
+pub const WINDOWS_TICK_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+
+/// A Windows FILETIME, in steps of 100 ns since 1601, as nanoseconds since the
+/// UNIX epoch.
+pub fn filetime_ticks_to_unix_nanos(ticks: i64) -> i128 {
+    (i128::from(ticks) - i128::from(WINDOWS_TICK_EPOCH_OFFSET_SECS) * 10_000_000) * 100
+}
 
 impl VerifiedLocalProof {
     /// True when this proof carries a usable, non-zero NTFS USN together with
@@ -656,16 +665,17 @@ impl VerifiedLocalProof {
     }
 
     /// Whether a save made after this look, taken at `looked_at_nanos`, could
-    /// leave everything it read as it is, without anybody putting the date
-    /// back: the disk has nothing but the date, and the file was saved so
-    /// recently, or by a clock so little ahead, that the next save may get the
-    /// same one. The content of such a file has to be read.
+    /// leave everything it read as it is: the file changed so recently, or by a
+    /// clock so little ahead, that the next save may get the same time. The
+    /// change time moves in steps too, those of the system clock. The content
+    /// of such a file has to be read.
     pub fn may_hide_a_later_save(&self, looked_at_nanos: i128) -> bool {
+        let last_change = match self.change_time {
+            Some(ticks) => Some(filetime_ticks_to_unix_nanos(ticks)),
+            None => self.modified_nanos,
+        };
         !self.can_authorize_a_replacement()
-            && self.change_time.is_none()
-            && self
-                .modified_nanos
-                .is_none_or(|date| (date - looked_at_nanos).abs() <= DATE_STEP_NANOS)
+            && last_change.is_none_or(|at| (at - looked_at_nanos).abs() <= DATE_STEP_NANOS)
     }
 
     /// Whether [`Self::matches_for_download_replace`] can say yes at all.

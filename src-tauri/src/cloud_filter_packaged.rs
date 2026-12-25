@@ -74,22 +74,23 @@ use crate::cloud_filter_packaged_policy::{
     build_desktop_ini, canonical_packaged_root_key, certifiable_entries, classify_packaged_root,
     combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
     convert_placeholder_flags, decide_packaged_unregister_candidate, dehydrate_refusal_ntstatus,
-    desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, is_cloud_files_reparse_tag,
-    is_our_desktop_ini_bytes, is_safe_verified_relative_path, load_packaged_root_exclusions_strict,
-    normalize_windows_file_attributes, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
-    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_indicates_crash,
-    relative_path_under_root, revert_hr_disposition, root_icon_resource, run_transactional_replace,
-    should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
-    should_revert_entry_on_restore, should_skip_tree_entry_for_restore,
-    should_skip_tree_entry_for_sync, startup_recovery_action_with_config_health,
-    visit_items_with_exclusion, with_the_folders_around, ConvertDisposition,
-    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
-    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
-    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, filetime_ticks_to_unix_nanos,
+    is_cloud_files_reparse_tag, is_our_desktop_ini_bytes, is_safe_verified_relative_path,
+    load_packaged_root_exclusions_strict, normalize_windows_file_attributes, packaged_profile_hash,
+    packaged_sync_root_id, packaged_sync_root_policies, packaged_tree_path_disposition,
+    packaged_tree_sync_disposition, pin_reset_hr_is_benign, placeholder_identity_bytes,
+    provider_status_indicates_crash, relative_path_under_root, revert_hr_disposition,
+    root_icon_resource, run_transactional_replace, should_disconnect_connection_for_stale_epoch,
+    should_disconnect_connection_for_stop, should_revert_entry_on_restore,
+    should_skip_tree_entry_for_restore, should_skip_tree_entry_for_sync,
+    startup_recovery_action_with_config_health, visit_items_with_exclusion,
+    with_the_folders_around, ConvertDisposition, PackagedExclusionRuleSet,
+    PackagedRootExclusionResolution, PackagedRootOwnership, PackagedSyncScopeSnapshot,
+    PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision, RevertDisposition,
+    RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps,
+    VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED, WINDOWS_TICK_EPOCH_OFFSET_SECS,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -394,15 +395,9 @@ fn path_hstring(path: &Path) -> Result<HSTRING, String> {
     Ok(HSTRING::from(value))
 }
 
-const WINDOWS_TICK_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
-
 fn filetime_to_unix_nanos(low: u32, high: u32) -> Option<i128> {
-    let ticks = ((u64::from(high) << 32) | u64::from(low)) as i128;
-    if ticks == 0 {
-        return None;
-    }
-    let unix_ticks = ticks - (i128::from(WINDOWS_TICK_EPOCH_OFFSET_SECS) * 10_000_000);
-    Some(unix_ticks * 100)
+    let ticks = (i64::from(high) << 32) | i64::from(low);
+    (ticks != 0).then(|| filetime_ticks_to_unix_nanos(ticks))
 }
 
 fn datetime_to_filetime_i64(dt: chrono::DateTime<chrono::Utc>) -> Option<i64> {
@@ -662,11 +657,15 @@ fn hash_handle_sha256(handle: HANDLE) -> Result<[u8; 32], String> {
     Ok(hasher.finalize().into())
 }
 
-/// Identity, version and USN of `path`, read without opening its content.
-fn read_path_proof(path: &Path) -> Option<(VerifiedLocalProof, bool)> {
+/// Identity, version and USN, read by `read_usn`, of `path`, without opening
+/// its content.
+fn read_path_proof(
+    path: &Path,
+    read_usn: impl Fn(HANDLE) -> Option<i64>,
+) -> Option<(VerifiedLocalProof, bool)> {
     let handle =
         open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
-    let (proof, is_dir, _) = read_handle_proof(handle.0)?;
+    let (proof, is_dir, _) = read_handle_proof_with(handle.0, read_usn)?;
     Some((proof, is_dir))
 }
 
@@ -675,12 +674,20 @@ fn read_path_proof(path: &Path) -> Option<(VerifiedLocalProof, bool)> {
 /// not be told from this look. Where there is no USN the download that
 /// replaces a file reads that one file.
 pub(crate) fn capture_scan_proof(path: &Path) -> Option<VerifiedLocalProof> {
+    capture_scan_proof_with(path, read_handle_usn)
+}
+
+/// [`capture_scan_proof`] with the USN read by `read_usn`.
+fn capture_scan_proof_with(
+    path: &Path,
+    read_usn: impl Fn(HANDLE) -> Option<i64> + Copy,
+) -> Option<VerifiedLocalProof> {
     let looked_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    let (proof, is_dir) = read_path_proof(path)?;
+    let (proof, is_dir) = read_path_proof(path, read_usn)?;
     if !is_dir && proof.may_hide_a_later_save(looked_at.as_nanos() as i128) {
-        return capture_local_proof(path);
+        return capture_local_proof_with(path, read_usn);
     }
     Some(proof)
 }
@@ -692,7 +699,15 @@ pub(crate) fn capture_scan_proof(path: &Path) -> Option<VerifiedLocalProof> {
 /// download replacement can verify original contents rather than relying only
 /// on size and mtime.
 pub(crate) fn capture_local_proof(path: &Path) -> Option<VerifiedLocalProof> {
-    let (mut proof, is_dir) = read_path_proof(path)?;
+    capture_local_proof_with(path, read_handle_usn)
+}
+
+/// [`capture_local_proof`] with the USN read by `read_usn`.
+fn capture_local_proof_with(
+    path: &Path,
+    read_usn: impl Fn(HANDLE) -> Option<i64> + Copy,
+) -> Option<VerifiedLocalProof> {
+    let (mut proof, is_dir) = read_path_proof(path, read_usn)?;
     if !is_dir && !proof.has_authoritative_windows_proof() {
         let read_handle = open_existing_handle(
             path,
@@ -700,12 +715,12 @@ pub(crate) fn capture_local_proof(path: &Path) -> Option<VerifiedLocalProof> {
             FILE_FLAG_OPEN_REPARSE_POINT,
         )
         .ok()?;
-        let (before, before_dir, _) = read_handle_proof(read_handle.0)?;
+        let (before, before_dir, _) = read_handle_proof_with(read_handle.0, read_usn)?;
         if before_dir || !before.matches_identity_and_version(&proof) {
             return None;
         }
         let digest = hash_handle_sha256(read_handle.0).ok()?;
-        let (after, _, _) = read_handle_proof(read_handle.0)?;
+        let (after, _, _) = read_handle_proof_with(read_handle.0, read_usn)?;
         if !after.matches_identity_and_version(&before) {
             return None;
         }
@@ -4754,33 +4769,71 @@ mod windows_tests {
         assert_eq!(time(), Some(1_700_000_000_000_000_000));
     }
 
+    /// 13 September 2020, as a FILETIME.
+    const OLD_DATE: i64 = 132_444_736_000_000_000;
+
+    /// Give `file` [`OLD_DATE`], and `change` as its change time.
+    fn put_times_back(file: &Path, change: i64) {
+        let handle =
+            open_existing_handle(file, FILE_WRITE_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
+                .unwrap();
+        assert!(set_handle_times(handle.0, OLD_DATE, change), "setup");
+    }
+
     /// With the change journal of the volume off, a save after the scan that
-    /// puts the date back shows by the change time, and reading the file does
-    /// not look like one.
+    /// puts the date back shows by the change time. A file nobody saved lately
+    /// is not read for it, and reading it does not look like a save.
     #[test]
     fn a_save_with_the_date_put_back_shows_without_a_usn() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("saved.bin");
         std::fs::write(&file, b"before").unwrap();
-        let date = filetime::FileTime::from_unix_time(1_600_000_000, 0);
-        filetime::set_file_mtime(&file, date).unwrap();
-        let look = || {
-            let handle =
-                open_existing_handle(&file, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
-                    .unwrap();
-            read_handle_proof_with(handle.0, |_| None).unwrap().0
-        };
+        put_times_back(&file, KEEP_CHANGE_TIME);
+        let look = || capture_scan_proof_with(&file, |_| None).unwrap();
+        let written = look().change_time.expect("setup: a change time");
+        let a_minute_before = written - 600_000_000;
+        put_times_back(&file, a_minute_before);
         let scanned = look();
-        assert!(scanned.change_time.is_some(), "setup: {scanned:?}");
+        assert_eq!(scanned.change_time, Some(a_minute_before), "setup");
+        assert!(scanned.content_sha256.is_none(), "its content was read");
         assert_eq!(std::fs::read(&file).unwrap(), b"before");
         assert!(scanned.is_unchanged_in(&look()), "setup: only read");
 
         std::fs::write(&file, b"edited").unwrap();
-        filetime::set_file_mtime(&file, date).unwrap();
+        put_times_back(&file, KEEP_CHANGE_TIME);
         let now = look();
         assert!(
             scanned.matches_identity_and_version(&now),
             "setup: size and date say nothing"
+        );
+        assert!(!scanned.is_unchanged_in(&now), "the save shows");
+    }
+
+    /// The change time moves in steps of the system clock: a save in the step
+    /// of the look leaves it as it is, which is set here by hand. The content,
+    /// read because the file had just changed, tells the two apart.
+    #[test]
+    fn a_save_in_the_clock_step_of_the_look_shows_without_a_usn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saved.bin");
+        std::fs::write(&file, b"before").unwrap();
+        put_times_back(&file, KEEP_CHANGE_TIME);
+        let look = || capture_scan_proof_with(&file, |_| None).unwrap();
+        let scanned = look();
+        let changed = scanned.change_time.expect("setup: a change time");
+        assert!(scanned.is_unchanged_in(&look()), "setup: only read");
+
+        std::fs::write(&file, b"edited").unwrap();
+        put_times_back(&file, changed);
+        let now = look();
+        let without_content = |proof: VerifiedLocalProof| VerifiedLocalProof {
+            content_sha256: None,
+            ..proof
+        };
+        assert_eq!(
+            without_content(now),
+            without_content(scanned),
+            "setup: the disk says nothing"
         );
         assert!(!scanned.is_unchanged_in(&now), "the save shows");
     }
@@ -5764,7 +5817,8 @@ mod windows_tests {
         for file in [&plain, &kept] {
             std::fs::write(file, b"mine").unwrap();
         }
-        let icon = root_icon_resource(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+        // The icon named after this test program is not known as AeroFTP's.
+        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
         let ini = theirs.join("desktop.ini");
         std::fs::write(&ini, build_desktop_ini(&icon).unwrap()).unwrap();
         let _registered = LiveSyncRoot::register(&theirs);
@@ -5850,6 +5904,8 @@ mod windows_tests {
     /// The app stopped while it was replacing a synced file: the user's version
     /// is left under its internal name, still a cloud item, and the next cycle
     /// marks it as left out. Disable gives it back as a plain file, unchanged.
+    /// This checks what the user gets, not our restore: on Windows Server 2022
+    /// it passes without it too, for a copy that nobody has open.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn live_a_recovery_copy_is_a_plain_file_after_disable() {
