@@ -343,15 +343,18 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         setBusy(id);
         try {
             await invoke('mount_delete_config', { id });
-            // Best-effort autostart cleanup only after deletion succeeds so a
-            // refused teardown preserves login autostart (7AWzYE). The backend
-            // also checks ownership before uninstalling a colliding slot (7Aa1Qo).
+            // Autostart cleanup only after deletion succeeds so a refused
+            // teardown preserves login autostart (7AWzYE). The backend also
+            // checks ownership before uninstalling a colliding slot (7Aa1Qo).
+            let autostartError: string | null = null;
             try {
                 await invoke('mount_uninstall_autostart', { id });
-            } catch {
-                // ignore
+            } catch (e) {
+                autostartError = String(e);
             }
             await refresh();
+            // After the refresh, which clears the message on screen.
+            if (autostartError) setError(autostartError);
         } catch (e) {
             setError(String(e));
         } finally {

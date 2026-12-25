@@ -136,6 +136,28 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         expect(uninstallIdx).toBeGreaterThan(deleteIdx);
     });
 
+    it('says that the login entry of a deleted mount was not removed', async () => {
+        let deleted = false;
+        mockedInvoke.mockImplementation(async (cmd: string) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: deleted ? [] : [SAMPLE_MOUNT] };
+            if (cmd === 'mount_autostart_available') return null;
+            if (cmd === 'mount_delete_config') deleted = true;
+            if (cmd === 'mount_uninstall_autostart') throw new Error('Windows kept the task');
+            return undefined;
+        });
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        await act(async () => {
+            (container.querySelector('button[title="common.delete"]') as HTMLButtonElement).click();
+        });
+        await vi.waitFor(() => expect(container.querySelector('button[title="common.delete"]')).toBeNull());
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(container.textContent).toContain('Windows kept the task');
+    });
+
     it('7AX0Qr: keeps retry unmount button visible after refresh when mount status is unmounting', async () => {
         let cleared = false;
         const calls: string[] = [];

@@ -2532,7 +2532,10 @@ fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
         .map_err(|e| format!("schtasks invocation failed: {}", e))?;
     let refused = (!output.status.success()).then(|| {
         let reason = String::from_utf8_lossy(&output.stderr);
-        format!("schtasks /Delete failed: {}", reason.trim())
+        format!(
+            "Windows did not delete the login task {task}, so it still runs when you sign in. Delete it in Task Scheduler. {}",
+            reason.trim()
+        )
     });
     login_task_removed(refused, std::fs::metadata(login_task_file(&task)))
 }
