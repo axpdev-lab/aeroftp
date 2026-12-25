@@ -15265,6 +15265,42 @@ exit 1
         }
     }
 
+    /// The same against a server: `cd` enters what `list` shows as a folder,
+    /// and nothing else.
+    #[tokio::test]
+    async fn cd_enters_the_folders_the_listing_marks_and_no_other() {
+        for (mark, is_dir) in [("&#49;", true), ("1&#48;", false)] {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/docs</d:href><d:propstat><d:prop><d:displayname>docs</d:displayname><d:iscollection>{mark}</d:iscollection></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    ),
+                )
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let listed = provider.list("/").await.unwrap();
+            let entered = provider.cd("/docs").await;
+            server.abort();
+            assert_eq!(listed.len(), 1, "{mark}");
+            assert_eq!(listed[0].is_dir, is_dir, "list, {mark}");
+            match entered {
+                Ok(()) => assert!(is_dir, "cd entered a file, {mark}"),
+                Err(ProviderError::InvalidPath(text)) if text.contains("not a directory") => {
+                    assert!(!is_dir, "cd refused a folder, {mark}: {text}")
+                }
+                Err(other) => panic!("{mark}: {other:?}"),
+            }
+        }
+    }
+
     /// The same in the file-id listing: each status, the size and the date.
     #[test]
     fn a_file_id_listing_joins_values_split_by_a_reference() {
