@@ -67,7 +67,8 @@ interface ProtocolSelectorProps {
     className?: string;
     showLabel?: boolean;
     onOpenChange?: (isOpen: boolean) => void;
-    ftpTlsMode?: string;
+    /** The connection being edited would not be encrypted: no TLS badge then. */
+    transportInsecure?: boolean;
     /** When set, only these protocols are shown (e.g. editing FTP/FTPS/SFTP connections) */
     allowedProtocols?: ProviderType[];
 }
@@ -513,17 +514,14 @@ export const ProtocolSelector: React.FC<ProtocolSelectorProps> = ({
     className = '',
     showLabel = true,
     onOpenChange,
-    ftpTlsMode,
+    transportInsecure,
     allowedProtocols,
 }) => {
     const t = useTranslation();
     const PROTOCOLS = React.useMemo(() => getProtocols(t), [t]);
     const selectedProtocol = value ? PROTOCOLS.find(p => p.type === value) : null;
 
-    // Dynamic badge: FTP with tlsMode=none should not show TLS badge
-    const effectiveBadge = selectedProtocol
-        ? (value === 'ftp' && ftpTlsMode === 'none' ? undefined : selectedProtocol.badge)
-        : undefined;
+    const effectiveBadge = transportInsecure && selectedProtocol?.badge === 'TLS' ? undefined : selectedProtocol?.badge;
     const [isOpen, setIsOpen] = React.useState(false);
 
     // Close dropdown when value is set externally (e.g., Edit button)
@@ -674,7 +672,7 @@ export const ProtocolSelector: React.FC<ProtocolSelectorProps> = ({
                 </div>
             )}
 
-            {/* Badge for selected protocol (hidden when FTP encryption is none) */}
+            {/* Badge for selected protocol */}
             {value && effectiveBadge && !isOpen && (
                 <span className={`inline-flex items-center gap-1 mt-1.5 text-xs px-2 py-0.5 rounded-full ${isSecureBadge(effectiveBadge)
                         ? 'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300'

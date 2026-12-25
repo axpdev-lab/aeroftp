@@ -17127,7 +17127,12 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     // Delegate the connect->wrap->sync to the single shared helper
     // (cloud_service::sync_one_config). This removes the duplication with
     // perform_background_sync_inner and prepares for multi-pair.
-    let result = cloud_service::sync_one_config(config, Some(&store), None, dry_run).await;
+    //
+    // The app can pause AeroCloud, turn it off, or set it up on other folders
+    // while this runs: it then deletes nothing more, and its transfers go on to the end.
+    let stop = ftp_client_gui_lib::cloud_pairs::stop_with_main_setup(config.clone());
+    let result =
+        cloud_service::sync_one_config(config, Some(&store), None, dry_run, Some(stop)).await;
 
     match result {
         Ok(r) => {
@@ -17600,13 +17605,16 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             // The pairs file first, read as the other pair commands read it:
             // one that cannot be read is a configuration error (exit 11),
             // never an empty list, and it fails before the vault is asked for.
-            let mut pairs_cfg = match cloud_pairs::load_cloud_pairs_config_strict() {
+            let pairs_cfg = match cloud_pairs::load_cloud_pairs_config_strict() {
                 Ok(c) => c,
                 Err(e) => {
                     print_error(format, &e, 11);
                     return 11;
                 }
             };
+
+            // A pause in the app from here on stops this command.
+            let paused = cloud_pairs::is_paused();
 
             // Vault open once for all pairs in this invocation (crypt wrap).
             let store = match open_vault(cli) {
@@ -17617,22 +17625,12 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 }
             };
 
-            // Resolve protocol_type for each (same logic as single aerocloud sync).
-            for p in &mut pairs_cfg.pairs {
-                ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
-                    &store, p,
-                );
-            }
-
-            let targets: Vec<_> = if let Some(only_id) = id {
-                pairs_cfg
-                    .pairs
-                    .into_iter()
-                    .filter(|p| p.id == *only_id)
-                    .collect()
-            } else {
-                pairs_cfg.pairs.into_iter().filter(|p| p.enabled).collect()
-            };
+            let targets: Vec<String> = pairs_cfg
+                .pairs
+                .into_iter()
+                .filter(|p| id.as_ref().map_or(p.enabled, |only_id| p.id == *only_id))
+                .map(|p| p.id)
+                .collect();
 
             if targets.is_empty() {
                 print_error(format, "no matching enabled pairs to sync", 5);
@@ -17655,15 +17653,41 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 duration_secs: 0,
                 file_details: Vec::new(),
             };
-            for pair in targets {
-                // Build a CloudConfig from the (protocol-resolved) pair.
+            for target in targets {
+                // As it is on file now: the pairs before it can take hours, in
+                // which the app can turn it off or move it.
+                let mut pair = match cloud_pairs::pair_to_sync(&target, explicit_id) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        if !cli.quiet {
+                            eprintln!("pair {target}: turned off or removed meanwhile, not synced");
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        total.errors.push(format!("{target}: {e}"));
+                        continue;
+                    }
+                };
+                // Resolve protocol_type (same logic as single aerocloud sync).
+                ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
+                    &store, &mut pair,
+                );
                 let mut cfg = pair.to_cloud_config();
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                // also carry last_sync? already in to_
-                // sync
-                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run).await {
+                let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
+                if stop() {
+                    // Said in the result too: a script must not read it as synced.
+                    total.errors.push(format!(
+                        "{target}: paused, turned off or moved meanwhile, not synced"
+                    ));
+                    continue;
+                }
+                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, Some(stop))
+                    .await
+                {
                     Ok(r) => {
                         let err_count = r.errors.len();
                         // aggregate
@@ -109002,8 +109026,11 @@ mod tests {
                                 }
                                 std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
                                     .unwrap();
-                                let record =
-                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                let record = std::fs::read_dir(&store)
+                                    .unwrap()
+                                    .map(|entry| entry.unwrap())
+                                    .find(|entry| entry.file_name() != "guard")
+                                    .expect("the record of the upload");
                                 ticket.completed();
                                 if other == "store lost" {
                                     // A folder in the record's place: it can

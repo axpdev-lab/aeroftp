@@ -88,6 +88,7 @@ mod share_link_capability_guard;
 pub mod shell_quote;
 pub mod sts;
 pub mod swift;
+pub(crate) mod temp_reservation;
 pub mod totp_helper;
 pub mod tpslimit;
 pub mod twake;
@@ -838,6 +839,89 @@ mod version_class_guards {
             );
         }
     }
+
+    /// No provider writes a download over the file it replaces: a write that
+    /// fails half way would lose the file that was there. Every production
+    /// line that creates or truncates a whole file by path is listed here with
+    /// what it writes to, and a new one goes through
+    /// [`atomic_write::write_whole`] or [`atomic_write::AtomicFile`].
+    #[test]
+    fn no_provider_writes_a_download_in_place() {
+        const OWN_FILES: [(&str, &str, &str); 7] = [
+            ("google_drive.rs", "restore_version", "its private temp"),
+            ("mtp/backend.rs", "get_object", "the provider's partial"),
+            (
+                "mtp/windows_wpd.rs",
+                "copy_stream_to_file",
+                "the provider's partial",
+            ),
+            ("multi_thread.rs", "create_segmented_temp", "the temp"),
+            ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
+            ("proton_native/client.rs", "client_uid_in", "a setting"),
+            ("proton_native/provider.rs", "download", "its partial"),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
+        let mut folders = vec![root.clone()];
+        let mut found = std::collections::BTreeSet::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let file = path.strip_prefix(&root).unwrap().to_string_lossy();
+                let file = file.replace('\\', "/");
+                if !file.ends_with(".rs")
+                    || file.ends_with("_tests.rs")
+                    || file == "atomic_write.rs"
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                let (mut test_module, mut gated, mut function) = (false, false, "");
+                for line in source.lines() {
+                    if test_module {
+                        // rustfmt closes a top-level module at the margin.
+                        test_module = line != "}";
+                        continue;
+                    }
+                    if line.starts_with("#[cfg(") && line.contains("test") {
+                        gated = true;
+                        continue;
+                    }
+                    if !line.is_empty() && !line.starts_with('#') {
+                        test_module = gated && line.contains("mod ") && line.ends_with('{');
+                        gated = false;
+                    }
+                    let code = line.trim_start();
+                    if test_module || code.starts_with("//") {
+                        continue;
+                    }
+                    if let Some((_, name)) = code.split_once("fn ") {
+                        function = name.split(['(', '<']).next().unwrap_or(name);
+                    }
+                    if [
+                        "fs::write(",
+                        "File::create(",
+                        "fs::copy(",
+                        ".truncate(true)",
+                    ]
+                    .iter()
+                    .any(|call| code.contains(call))
+                    {
+                        found.insert((file.clone(), function.to_string()));
+                    }
+                }
+            }
+        }
+        let allowed: std::collections::BTreeSet<_> = OWN_FILES
+            .iter()
+            .map(|(file, function, _)| (file.to_string(), function.to_string()))
+            .collect();
+        assert_eq!(found, allowed, "a provider writes a whole file in place");
+    }
+
     /// A restore is sent only after its version listing was read: only S3
     /// and B2 (list right apart from the copy right) may go on without it.
     #[test]

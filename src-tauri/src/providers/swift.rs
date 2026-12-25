@@ -1921,14 +1921,7 @@ impl StorageProvider for SwiftProvider {
         })?;
         let bytes_written = bytes.len() as u64;
 
-        // Ensure parent directory exists
-        if let Some(parent) = std::path::Path::new(local_path).parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| ProviderError::TransferFailed(format!("Create dir failed: {e}")))?;
-        }
-
-        tokio::fs::write(local_path, &bytes)
+        super::atomic_write::write_whole(local_path, &bytes)
             .await
             .map_err(|e| ProviderError::TransferFailed(format!("Write file failed: {e}")))?;
 
@@ -2688,6 +2681,22 @@ mod tests {
         });
         p.container = "my box".to_string();
         (p, log)
+    }
+
+    /// A download that fills the disk leaves the file it was to replace whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_that_fills_the_disk_keeps_the_file_there() {
+        use super::super::atomic_write::full_disk;
+        full_disk::run(
+            module_path!(),
+            "a_download_that_fills_the_disk_keeps_the_file_there",
+            async {
+                let object = serde_json::json!("s".repeat(full_disk::BODY));
+                let (mut provider, _) = provider_on_storage(&[], object).await;
+                full_disk::keeps_the_file_there(&mut provider, "/a.txt").await;
+            },
+        );
     }
 
     #[test]

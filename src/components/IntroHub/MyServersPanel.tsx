@@ -1350,6 +1350,7 @@ export function MyServersPanel({
                 providerId: server.providerId,
                 savedServerId: server.id,
                 useSavedCredential: passwordStaysInRust,
+                hasStoredSessionToken: server.hasStoredSessionToken,
             }, server.initialPath, server.localInitialPath, undefined, connectScope));
 
             // Best-effort Filen auth-version badge enrichment, detached on purpose.

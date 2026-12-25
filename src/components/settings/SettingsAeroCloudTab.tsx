@@ -47,11 +47,15 @@ interface CloudSyncStatus {
 }
 
 interface SettingsAeroCloudTabProps {
+  /** Paused or disabled, with the transfers of the running cycle still ending.
+   *  From the app, which listens all the time: this tab can open later. */
+  stopping: boolean;
   onClose: () => void;
   onOpenCloudPanel?: () => void;
 }
 
 export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
+  stopping,
   onClose,
   onOpenCloudPanel,
 }) => {
@@ -87,7 +91,18 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [badgeFeedback, setBadgeFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [badgeFeedback, setBadgeFeedback] = useState<{ type: 'success' | 'error'; message: string; shownForMs?: number } | null>(null);
+  // Each message goes after its own time, and its timer goes with this tab.
+  useEffect(() => {
+    if (!saved) return;
+    const timer = setTimeout(() => setSaved(false), 2000);
+    return () => clearTimeout(timer);
+  }, [saved]);
+  useEffect(() => {
+    if (!badgeFeedback?.shownForMs) return;
+    const timer = setTimeout(() => setBadgeFeedback(null), badgeFeedback.shownForMs);
+    return () => clearTimeout(timer);
+  }, [badgeFeedback]);
   const [excludeText, setExcludeText] = useState('');
   const [syncing, setSyncing] = useState(false);
 
@@ -147,7 +162,6 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       setConfig(updatedConfig);
       setReadAs(updatedConfig);
       setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
     } catch (e) {
       console.error('Failed to save AeroCloud settings:', e);
       if (asked !== configOperation.current) return;
@@ -234,7 +248,8 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   }
 
   const isPaused = Boolean(config.paused);
-  const syncStateLabel = status?.type === 'syncing' ? t('cloud.syncing') || 'Syncing...'
+  const syncStateLabel = stopping ? t('aerosync.sync.stopping')
+    : status?.type === 'syncing' ? t('cloud.syncing') || 'Syncing...'
     : isPaused || status?.type === 'paused' ? t('cloud.paused') || 'Paused'
     : status?.type === 'error' ? t('cloud.error') || 'Error'
     : t('cloud.idle') || 'Idle';
@@ -255,7 +270,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
         <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide">AeroCloud</h3>
         <div className="flex items-center gap-2">
           {/* Status badge */}
-          <span className={`text-xs font-medium ${syncStateColor}`}>{syncStateLabel}</span>
+          <span role="status" className={`text-xs font-medium ${syncStateColor}`}>{syncStateLabel}</span>
           {/* Pause / Resume toggle. ON = running, OFF = paused (config retained). */}
           <button
             onClick={() => handleTogglePaused(isPaused)}
@@ -456,11 +471,10 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
                   setBadgeFeedback(null);
                   try {
                     const result = await invoke<string>('install_shell_extension_cmd');
-                    setBadgeFeedback({ type: 'success', message: result });
+                    setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
                   } catch (e) {
-                    setBadgeFeedback({ type: 'error', message: String(e) });
+                    setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
                   }
-                  setTimeout(() => setBadgeFeedback(null), 8000);
                 }}
                 className="flex-1 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded text-xs font-medium transition-colors flex items-center justify-center gap-1"
               >
@@ -472,11 +486,10 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
                   setBadgeFeedback(null);
                   try {
                     const result = await invoke<string>('uninstall_shell_extension_cmd');
-                    setBadgeFeedback({ type: 'success', message: result });
+                    setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
                   } catch (e) {
-                    setBadgeFeedback({ type: 'error', message: String(e) });
+                    setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
                   }
-                  setTimeout(() => setBadgeFeedback(null), 8000);
                 }}
                 className="py-1.5 px-3 bg-gray-200 hover:bg-gray-300 dark:bg-gray-600 dark:hover:bg-gray-500 text-gray-700 dark:text-gray-200 rounded text-xs font-medium transition-colors"
               >
@@ -503,8 +516,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
                     onClick={async () => {
                       try {
                         const result = await invoke<string>('restart_file_manager_cmd');
-                        setBadgeFeedback({ type: 'success', message: result });
-                        setTimeout(() => setBadgeFeedback(null), 5000);
+                        setBadgeFeedback({ type: 'success', message: result, shownForMs: 5000 });
                       } catch (e) {
                         setBadgeFeedback({ type: 'error', message: String(e) });
                       }

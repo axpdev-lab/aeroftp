@@ -437,6 +437,10 @@ export interface DestinationSource {
     username?: string | null;
     providerId?: string | null;
     options?: object | null;
+    /** An S3 session token of the saved profile, in the vault. */
+    hasStoredSessionToken?: boolean;
+    /** Whether the S3 connection sends one, when it is known. */
+    sendsSessionToken?: boolean;
 }
 
 const protocolOf = (source: DestinationSource): string => (source.protocol || 'ftp').trim().toLowerCase();
@@ -531,7 +535,7 @@ const bucketOf = (source: DestinationSource): string => {
 const S3_HTTP_PORTS: ReadonlySet<number> = new Set([80, 3900, 9000, 9001, 9002]);
 
 /** A loopback host name as WHATWG `URL` prints it (`is_loopback_host` in Rust). */
-const isLoopbackName = (name: string): boolean =>
+export const isLoopbackName = (name: string): boolean =>
     name === 'localhost' || name === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(name);
 
 /** An S3 endpoint in one spelling: scheme and host name in lower case, the
@@ -603,6 +607,11 @@ const s3ConnectEndpoint = (source: DestinationSource, endpoint: string | null): 
     const sent = endpoint?.trim() || (host !== '' && host !== 's3.amazonaws.com' ? host.trim() : '');
     return sent ? s3EffectiveEndpoint(sent, source.port || null) : null;
 };
+
+/** The endpoint an S3 connect of `source` reaches, its preset included; null for the AWS default. */
+export const s3ConnectUrl = (source: DestinationSource): string | null => s3ConnectEndpoint(source, resolveProfileS3Location(
+    source.providerId ?? undefined, source.options as Parameters<typeof resolveProfileS3Location>[1], source.server ?? source.host,
+).endpoint);
 
 /**
  * Where a connect of `source` lands, as one string, for the protocols whose

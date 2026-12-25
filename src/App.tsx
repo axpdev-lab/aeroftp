@@ -19,6 +19,7 @@ import { useGuiController } from './hooks/useGuiController';
 import { GuiControllerBanner } from './components/GuiControllerBanner';
 import { GuiError } from './gui/controller';
 import { TID, type GuiPanelId } from './utils/testIds';
+import { connectionSecurity } from './utils/connectionSecurity';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, RELAXATION_LABEL_KEYS, webdavConnectBasePath } from './utils/profileSecurity';
 import { isTargetChangedRefusal } from './utils/targetChanged';
 import { keystoreImportModalResult, keystoreImportSummary } from './utils/keystoreImportSummary';
@@ -590,7 +591,7 @@ import { useLocalPanel } from './hooks/useLocalPanel';
 import { useTerminalCwd } from './hooks/useTerminalCwd';
 import { useUnifiedPanelController } from './hooks/useUnifiedPanelController';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from './utils/filenDesktopBridge';
-import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
+import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, reusedForAeroCloud, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
 import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarget';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
@@ -2746,7 +2747,7 @@ const App: React.FC = () => {
   // AeroCloud state + event listeners (extracted hook)
   const {
     showCloudPanel, setShowCloudPanel,
-    cloudSyncing, isCloudActive,
+    cloudSyncing, cloudStopping, isCloudActive,
     isCloudPaused,
     cloudServerName,
     cloudLastSync,
@@ -9473,7 +9474,7 @@ const App: React.FC = () => {
         }
         // A Quick Connect may open a different folder from the matched profile.
         // Keep the profile snapshot from this read through the probe and tab restore.
-        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '' };
+        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '', hasStoredSessionToken: match.hasStoredSessionToken };
       } catch { /* best-effort profile linkage only */ }
     }
 
@@ -10092,6 +10093,8 @@ const App: React.FC = () => {
           providerId: effectiveParams.providerId,
           savedServerId: effectiveParams.savedServerId,
           profileStart: effectiveParams.profileStart,
+          hasStoredSessionToken: effectiveParams.hasStoredSessionToken,
+          sendsSessionToken: effectiveParams.sendsSessionToken,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
         };
@@ -11611,6 +11614,7 @@ const App: React.FC = () => {
         username: cloudServer.username || '',
         password: cloudPasswordStaysInRust ? '' : cloudPassword,
         useSavedCredential: cloudPasswordStaysInRust,
+        hasStoredSessionToken: cloudServer.hasStoredSessionToken,
         protocol,
         port: cloudServer.port,
         // Carried so preset-aware UI (the Filen Desktop account-total note in
@@ -11714,16 +11718,9 @@ const App: React.FC = () => {
             // The AeroCloud tab has no session of its own, so
             // with the tab deselected the form state is what names its
             // connection (resolveLiveConnectionParams): give it the cloud's
-            // params, as the reconnect below does. The live login's own
-            // credential identity stays, though: the cloud params describe
-            // the saved profile, and installing their empty saved password
-            // over a typed login would let a queued write bound to the
-            // saved account run on the typed one, whose backend connection
-            // this reuse keeps. A saved-credential login is the login the
-            // cloud params name, so they stand as built.
-            setConnectionParams(liveConnectionParams.useSavedCredential === true
-              ? connParams
-              : { ...connParams, password: liveConnectionParams.password || '', useSavedCredential: liveConnectionParams.useSavedCredential });
+            // params, as the reconnect below does, with what only the live
+            // login knows.
+            setConnectionParams(reusedForAeroCloud(liveConnectionParams, connParams));
           } else {
             logger.debug('The live backend changed while its older connects were cancelled, reconnecting to cloud server...');
           }
@@ -13892,6 +13889,7 @@ const App: React.FC = () => {
         savedServerId: profile.id,
         profileStart: profile.initialPath ?? '',
         useSavedCredential: passwordStaysInRust,
+        hasStoredSessionToken: profile.hasStoredSessionToken,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
     } catch (e) {
@@ -21211,6 +21209,7 @@ const App: React.FC = () => {
       displayName: req.server,
       providerId: req.providerId,
       options: launchOptions,
+      ...(req.hasSessionToken ? { sendsSessionToken: true } : {}),
     };
 
     // A link whose secret came from the environment has no password here by
@@ -21234,6 +21233,7 @@ const App: React.FC = () => {
       if (match) {
         params.savedServerId = match.id;
         params.profileStart = match.initialPath ?? '';
+        params.hasStoredSessionToken = match.hasStoredSessionToken;
         params.displayName = match.name;
         params.providerId = match.providerId ?? req.providerId;
         params.options = {
@@ -22782,6 +22782,7 @@ const App: React.FC = () => {
           isAppLocked={isAppLocked || accountLockState === 'needed'}
           onClose={closeSettings}
           onOpenCloudPanel={() => setShowCloudPanel(true)}
+          cloudStopping={cloudStopping}
           onActivityLog={{ logRaw: humanLog.logRaw }}
           initialTab={settingsInitialTab}
           openRequest={settingsRequest}
@@ -25677,39 +25678,7 @@ const App: React.FC = () => {
                 protocol={getActiveProviderProtocol()}
               />
             ) : undefined}
-            connectionSecurity={isConnected ? (() => {
-              const protocol = liveConnectionParams.protocol;
-              const opts = liveConnectionParams.options;
-              const verifyCert = loadedCertificateCheck(opts);
-              if (protocol === 'ftp') {
-                const tlsMode = opts?.tlsMode ?? 'explicit';
-                if (tlsMode === 'none') return 'insecure' as const;
-                if (tlsMode === 'explicit_if_available') return 'warning' as const;
-                // explicit or implicit: TLS is enforced
-                return verifyCert ? 'secure' as const : 'warning' as const;
-              }
-              if (protocol === 'ftps') {
-                return verifyCert ? 'secure' as const : 'warning' as const;
-              }
-              // A3-03: WebDAV over HTTP is insecure: credentials sent in plaintext
-              if (protocol === 'webdav') {
-                const server = liveConnectionParams.server || '';
-                if (server.startsWith('http://')) return 'insecure' as const;
-              }
-              return 'secure' as const;
-            })() : undefined}
-            secureProtocol={isConnected ? (() => {
-              const protocol = liveConnectionParams.protocol;
-              if (protocol === 'ftp') {
-                const tlsMode = liveConnectionParams.options?.tlsMode ?? 'explicit';
-                if (tlsMode === 'none') return undefined;
-                return 'TLS';
-              }
-              if (protocol === 'ftps') return 'TLS';
-              if (isSshProtocol(protocol)) return 'SSH';
-              if (protocol === 'filen' || protocol === 'mega') return 'E2EE';
-              return 'HTTPS';
-            })() : undefined}
+            security={isConnected ? connectionSecurity(liveConnectionParams) : undefined}
             serverInfo={isConnected ? (() => {
               // Protocol of the live connection
               const activeSession = sessions.find(s => s.id === activeSessionId);
@@ -25766,6 +25735,7 @@ const App: React.FC = () => {
             cloudEnabled={isCloudActive}
             cloudPaused={isCloudPaused}
             cloudSyncing={cloudSyncing}
+            cloudStopping={cloudStopping}
             transferQueueActive={transferQueue.hasActiveTransfers}
             transferQueueCount={transferQueue.items.length}
             onToggleTransferQueue={transferQueue.toggle}

@@ -9,6 +9,7 @@
 import { presetConnectionOptions, connectionProfileDefaults } from '../providers/connectionManifest';
 import React, { useState, useEffect, useRef, useMemo, useId, useLayoutEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { connectionSecurity } from '../utils/connectionSecurity';
 import { countedOAuthLogin, oauthLoginKey } from '../utils/oauthLogins';
 import { latestSettledBackendSwapToken, swapBackend } from '../hooks/useOAuth2';
 import { ProtonModeSwitchDialog } from './ProtonModeSwitchDialog';
@@ -3979,7 +3980,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             value={protocol}
                             onChange={handleProtocolChange}
                             disabled={loading}
-                            ftpTlsMode={connectionParams.options?.tlsMode}
+                            transportInsecure={['insecure', 'local'].includes(connectionSecurity({ ...connectionParams, protocol })?.level ?? '')}
                             allowedProtocols={editingProfileId && SWITCHABLE_PROTOCOLS.includes(protocol as ProviderType) ? SWITCHABLE_PROTOCOLS : undefined}
                         />
                         )}

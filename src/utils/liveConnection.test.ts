@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams } from '../types';
-import { connectionNumberOf, connectionTargetKey, isSameConnection, resolveLiveConnectionParams, savedProfileIdOf } from './liveConnection';
+import { connectionSecurity } from './connectionSecurity';
+import { connectionNumberOf, connectionTargetKey, isSameConnection, resolveLiveConnectionParams, reusedForAeroCloud, savedProfileIdOf } from './liveConnection';
 
 const EMPTY_FORM: ConnectionParams = { server: '', username: '', password: '' };
 
@@ -67,6 +68,27 @@ describe('resolveLiveConnectionParams', () => {
         // An id that names no tab is no active session: it must not erase
         // what the app is connected with.
         expect(resolveLiveConnectionParams([{ id: 's1', connectionParams: webdav }], 'gone', sftp)).toBe(sftp);
+    });
+});
+
+/** CodeRabbit 5051091381 on #1789: opening AeroCloud on a connection made with
+ *  a session token turned the red badge into the plain HTTP one. */
+describe('reusedForAeroCloud', () => {
+    const cloud: ConnectionParams = {
+        protocol: 's3', server: '', username: 'key', password: '', useSavedCredential: true,
+        savedServerId: 'p1', options: { endpoint: 'http://minio.example.test:9000' },
+    };
+    it.each<[string, Partial<ConnectionParams>, Partial<ConnectionParams>, string]>([
+        ['a token typed in', { options: { ...cloud.options, sessionToken: 'fixture' } }, {}, 'insecure'],
+        ['a token of the AWS tools', { sendsSessionToken: true }, {}, 'insecure'],
+        ['no token', {}, {}, 'warning'],
+        ['no token, and one saved in the profile since', {}, { hasStoredSessionToken: true }, 'warning'],
+    ])('keeps the badge of the live login: %s', (_, live, saved, level) => {
+        const onScreen: ConnectionParams = { ...cloud, password: 'typed', useSavedCredential: false, ...live };
+        const target: ConnectionParams = { ...cloud, ...saved };
+        expect(isSameConnection(onScreen, target), 'setup: reused').toBe(true);
+        expect(connectionSecurity(onScreen)?.level, 'setup: before').toBe(level);
+        expect(connectionSecurity(reusedForAeroCloud(onScreen, target))?.level).toBe(level);
     });
 });
 
