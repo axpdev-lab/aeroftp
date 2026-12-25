@@ -118590,6 +118590,101 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// FileLu answers the name of a folder with its zero-byte marker, so
+    /// `rm --dry-run` planned one empty file for a folder that held files.
+    /// It plans what the folder holds, and says `-r` is needed without it.
+    #[tokio::test]
+    async fn an_rm_dry_run_of_a_filelu_folder_plans_what_it_holds() {
+        use axum::{
+            body::Body,
+            http::{Method, Request, Response},
+            Router,
+        };
+        use ftp_client_gui_lib::providers::{s3::S3Provider, S3Config};
+        for content_type in ["application/x-directory", "application/octet-stream"] {
+            let app = Router::new().fallback(move |req: Request<Body>| async move {
+                let path = req.uri().path().trim_end_matches('/').to_string();
+                let listing = req.uri().query().is_some_and(|q| q.contains("prefix="));
+                let reply = |status: u16, body: &str| {
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .header("content-length", body.len())
+                        .header("etag", "\"d41d8cd98f00b204e9800998ecf8427e\"")
+                        .body(Body::from(body.to_string()))
+                        .unwrap()
+                };
+                match *req.method() {
+                    Method::HEAD if path == "/filelu/bucket/docs" => reply(200, ""),
+                    Method::GET if listing => reply(
+                        200,
+                        "<ListBucketResult><Contents><Key>docs/a.txt</Key><Size>7</Size>\
+                         </Contents></ListBucketResult>",
+                    ),
+                    _ => reply(404, ""),
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The provider knows FileLu by its endpoint.
+            let endpoint = format!("http://{}/filelu", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut s3 = S3Provider::new(S3Config {
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                access_key_id: "synthetic".into(),
+                secret_access_key: secrecy::SecretString::from("synthetic".to_string()),
+                session_token: None,
+                role_arn: None,
+                role_external_id: None,
+                role_session_name: None,
+                role_duration_seconds: None,
+                role_mfa_serial: None,
+                role_mfa_token_code: None,
+                bucket: "bucket".into(),
+                prefix: None,
+                path_style: true,
+                storage_class: None,
+                sse_mode: None,
+                sse_kms_key_id: None,
+                verify_cert: true,
+                allow_cleartext_endpoint: false,
+                skip_dir_markers: false,
+                filen_desktop_bridge: false,
+            })
+            .unwrap();
+            s3.set_no_check_bucket(true);
+            s3.connect().await.unwrap();
+            let mut provider: Box<dyn StorageProvider> = Box::new(s3);
+            let filter = RmFilter {
+                predicate: None,
+                files_from: None,
+                root: "/docs".to_string(),
+            };
+            let planned = build_rm_dry_run_plan(&mut provider, "/docs", true, &filter).await;
+            let alone = build_rm_dry_run_plan(&mut provider, "/docs", false, &filter).await;
+            server.abort();
+            let Ok(DryRunOutcome::Plan { entries, truncated }) = planned else {
+                panic!("{content_type}: no plan");
+            };
+            assert!(!truncated, "{content_type}");
+            let entries: Vec<(&str, u64, bool)> = entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.size, e.is_dir))
+                .collect();
+            assert_eq!(
+                entries,
+                [("/docs/a.txt", 7, false), ("/docs", 0, true)],
+                "{content_type}"
+            );
+            assert!(
+                matches!(alone, Ok(DryRunOutcome::NeedsRecursive { children: 1 })),
+                "{content_type}"
+            );
+        }
+    }
+
     /// The `rm -r` plan, which a filtered `rm` executes as it is, held what a
     /// looping listing named once per level and what a folder above or
     /// outside held. It holds each path under the folder once, and a listing
