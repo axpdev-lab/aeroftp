@@ -20878,6 +20878,48 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A name this disk cannot hold (too long here; `?` or `*` on Windows) stays
+    /// on the server with what is under it, is named every cycle, and does not
+    /// stop the rest: before, only the log said that it never came down.
+    #[test]
+    fn a_name_the_disk_refuses_is_named_and_left_on_the_server() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let (file, folder) = ("f".repeat(300), "g".repeat(300));
+            for name in [&file, &folder] {
+                assert!(
+                    std::fs::create_dir(local.path().join(name)).is_err(),
+                    "setup: this disk refuses the name"
+                );
+            }
+            let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+            let kept = [there(&file), there(&format!("{folder}/inside.txt"))];
+            let mut provider = MemoryProvider::default();
+            for path in &kept {
+                provider.put(path, b"on the server");
+            }
+            provider.put(&there("note.txt"), b"note");
+            for cycle in 1..=2 {
+                let result =
+                    full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(result.errors.is_empty(), "{cycle}: {:?}", result.errors);
+                assert_eq!(result.deleted, 0, "{cycle}");
+                let named: Vec<&str> = result
+                    .skipped_details
+                    .iter()
+                    .filter(|entry| entry.left_out)
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                assert_eq!(named, [file.as_str(), folder.as_str()], "{cycle}");
+                let note = std::fs::read(local.path().join("note.txt"));
+                assert_eq!(note.unwrap(), b"note", "{cycle}: the rest is synced");
+                for path in &kept {
+                    assert!(provider.stored.contains_key(path), "{cycle}: {path}");
+                }
+            }
+        });
+    }
+
     /// A link to a folder on the server is not followed: what it leads to is
     /// not downloaded, and what an earlier version synced through it is not
     /// read as deleted: nothing under it is replaced, deleted or sent on either
