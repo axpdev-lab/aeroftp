@@ -3546,6 +3546,23 @@ mod tests {
                 Some((String::new(), None))
             );
         }
+        // No address of its own: the preset's, built from the region. A region
+        // that moves the host gets no key; the default and a real one do.
+        for (region, expected) in [
+            (Some("evil.example/"), Some((String::new(), None))),
+            (None, exported.clone()),
+            (Some("eu-central-1"), exported.clone()),
+        ] {
+            let mut regional = entry("telnyx", "", &label);
+            if let Some(region) = region {
+                regional["options"] = serde_json::json!({ "region": region });
+            }
+            assert_eq!(
+                telnyx_export_credentials(&regional, true, Some("KEY123")),
+                expected,
+                "{region:?}"
+            );
+        }
         assert_eq!(
             telnyx_export_credentials(&entry("wasabi", "", "AKID"), true, Some("secret")),
             None

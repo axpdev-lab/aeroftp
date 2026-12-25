@@ -20223,6 +20223,7 @@ mod tests {
             "https://api.dosya.dev/s3",
             "api.dosya.dev/s3",
             "https://API.dosya.dev",
+            "https://api.dosya.dev./s3",
         ] {
             assert!(is_dosya_host(endpoint), "{endpoint}");
         }

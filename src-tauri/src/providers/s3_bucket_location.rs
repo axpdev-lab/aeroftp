@@ -401,6 +401,8 @@ mod tests {
             .resolve(host, address)
             .build()
             .unwrap();
+        // A public name over plain http is signed for only with this consent.
+        provider.config.allow_cleartext_endpoint = true;
         let limit = std::time::Duration::from_secs(2);
         let elsewhere = provider.bucket_not_found_message_within(limit).await;
         assert!(elsewhere.contains("it is in eu-central-1"), "{elsewhere}");
