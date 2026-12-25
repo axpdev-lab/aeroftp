@@ -36,6 +36,11 @@ pub const UNCONFIRMED: &str = "AeroCloud could not confirm which account this pa
 pub const MOUNT_OF_ANOTHER_ACCOUNT: &str = "This mount belongs to another account. \
      Switch to that account to start it, or create the mount again in this one.";
 
+/// Refusal of a delete of a mount saved by an account that is not the active
+/// one.
+pub const DELETE_OF_ANOTHER_ACCOUNT: &str =
+    "This mount belongs to another account. Switch to that account to delete it.";
+
 /// Refusal of a pair turned on that is not the one whose account was
 /// confirmed any more.
 const PAIR_CHANGED: &str =
@@ -245,6 +250,21 @@ pub fn refuse_mount_of_another_account(
     } else {
         Err(MOUNT_OF_ANOTHER_ACCOUNT.to_string())
     }
+}
+
+/// Refuse the delete of a mount that records another account, unless that
+/// account no longer exists: no one else could delete it.
+pub(crate) fn refuse_delete_of_another_account(recorded: Option<&str>) -> Result<(), String> {
+    if reads_for(recorded, None)? {
+        return Ok(());
+    }
+    let conn = user_partitions::open_or_init_cli()?;
+    for user in user_partitions::list_users(&conn)? {
+        if recorded == Some(account_key(&conn, user.id)?.as_str()) {
+            return Err(DELETE_OF_ANOTHER_ACCOUNT.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Whether two entries record different accounts.
@@ -1577,6 +1597,17 @@ pub(crate) mod tests {
             if cfg!(target_os = "linux") {
                 assert_eq!(start_mount("m1").await.map(|_| ()), refused, "a start");
             }
+            let delete_refused = Err(DELETE_OF_ANOTHER_ACCOUNT.to_string());
+            let kept = || {
+                let mounts = crate::mount_manager::load_registry().mounts;
+                mounts.iter().any(|mount| mount.id == "m1")
+            };
+            let deleted = crate::mount_manager::stop_and_delete_config("m1").await;
+            assert_eq!(deleted, delete_refused, "a delete");
+            assert!(kept(), "the mount of the first account is still saved");
+            for deletable in [None, Some("an account that is gone")] {
+                assert_eq!(refuse_delete_of_another_account(deletable), Ok(()));
+            }
             let renamed = upsert_config(MountConfig {
                 name: "renamed".to_string(),
                 account: None,
@@ -1592,6 +1623,9 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(moved.account, bench.key(bench.second));
             assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
+            let deleted = crate::mount_manager::stop_and_delete_config("m1").await;
+            assert_eq!(deleted, Ok(()), "by the account it is of");
+            assert!(!kept());
         });
     }
 }

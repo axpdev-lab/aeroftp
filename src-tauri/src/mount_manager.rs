@@ -1112,6 +1112,11 @@ enum StopOutcome {
 /// that a Lock Now or relock during teardown invalidates the pending delete
 /// instead of writing with a stale cached key (7AWzYH).
 pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
+    // Before the teardown, which would stop the other account's mount; again
+    // under the write lock, before the registry is saved.
+    if let Some(cfg) = load_registry().mounts.iter().find(|m| m.id == id) {
+        crate::cloud_account::refuse_delete_of_another_account(cfg.account.as_deref())?;
+    }
     let initial_gen = CredentialStore::cache_generation();
     let autostart_action = stop_and_delete_config_with(
         id,
@@ -1208,6 +1213,7 @@ where
         .find(|m| m.id == id)
         .cloned()
         .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    crate::cloud_account::refuse_delete_of_another_account(deleted_cfg.account.as_deref())?;
     registry.mounts.retain(|m| m.id != id);
     let installed_legacy = read_installed_legacy_autostart_unit(id);
     let autostart_action = plan_autostart_cleanup_on_delete(
@@ -5374,6 +5380,42 @@ mod tests {
             .expect("the same stale config must be refused before spawn");
         assert!(stale_err.contains("configuration changed"), "{stale_err}");
         assert!(!STARTING.lock().unwrap().contains(id));
+    }
+
+    /// The mount of another account is not even stopped. The active account can
+    /// also change while a mount is being stopped: the registry is not saved
+    /// without it then.
+    #[test]
+    fn a_delete_checks_the_account_again_before_it_saves() {
+        use crate::cloud_account::{tests::Bench, DELETE_OF_ANOTHER_ACCOUNT};
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let _active_test = TEST_ACTIVE_LOCK.lock().await;
+            let bench = Bench::new().await;
+            let id = "t-delete-of-another-account";
+            let dir = tempfile::tempdir().unwrap();
+            let sidecar = dir.path().join("mounts.json");
+            let mut mount = test_mount(id, dir.path());
+            mount.account = bench.key(bench.first);
+            upsert_config_at(mount, &sidecar, None).unwrap();
+            let delete = || stop_and_delete_config_with(id, &sidecar, None, || (None, 0), false);
+
+            bench.activate(bench.second);
+            assert_eq!(delete().await.unwrap_err(), DELETE_OF_ANOTHER_ACCOUNT);
+            let saved = || load_from_sidecar_strict_at(&sidecar).unwrap().mounts;
+            assert_eq!(saved().len(), 1);
+            bench.activate(bench.first);
+            delete().await.unwrap();
+            assert!(saved().is_empty());
+
+            upsert_config(test_mount(id, dir.path()), false).unwrap();
+            bench.activate(bench.second);
+            let forced = || TEST_STOP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+            forced().insert(id.to_string(), StopOutcome::Failed("stopped".to_string()));
+            let refused = stop_and_delete_config(id).await.unwrap_err();
+            let untouched = forced().remove(id).is_some();
+            assert_eq!(refused, DELETE_OF_ANOTHER_ACCOUNT);
+            assert!(untouched, "nothing was stopped");
+        });
     }
 
     #[tokio::test]
