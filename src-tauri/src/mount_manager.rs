@@ -2028,15 +2028,8 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
 pub async fn has_mounted_drives() -> bool {
     // Moves the mounts that ended by themselves out of ACTIVE.
     list_with_status_for(MountRegistry::default()).await;
-    let pending: Vec<String> = {
-        let active = ACTIVE.lock().await;
-        let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
-        let starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        if !active.is_empty() || !stopping.is_empty() || !starting.is_empty() {
-            return true;
-        }
-        let pending_unmap = PENDING_UNMAP.lock().unwrap_or_else(|p| p.into_inner());
-        pending_unmap.keys().cloned().collect()
+    let Some(pending) = letters_left_without_a_mount().await else {
+        return true;
     };
     for id in pending {
         // Its process is gone: this only looks at the drive letter again. The
@@ -2065,7 +2058,22 @@ pub async fn has_mounted_drives() -> bool {
             }
         }
     }
-    false
+    // Another mount may have started while the letters were looked at.
+    !matches!(letters_left_without_a_mount().await, Some(left) if left.is_empty())
+}
+
+/// The mounts whose process is gone and whose letter may be left, `None` while
+/// any mount runs, starts or stops.
+#[cfg(any(windows, test))]
+async fn letters_left_without_a_mount() -> Option<Vec<String>> {
+    let active = ACTIVE.lock().await;
+    let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+    let starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+    if !active.is_empty() || !stopping.is_empty() || !starting.is_empty() {
+        return None;
+    }
+    let pending_unmap = PENDING_UNMAP.lock().unwrap_or_else(|p| p.into_inner());
+    Some(pending_unmap.keys().cloned().collect())
 }
 
 /// Snapshot of every known config + its current runtime state.
@@ -4273,6 +4281,38 @@ mod tests {
             "the new process was not told to end"
         );
         assert!(mounted && kept, "mounted {mounted}, kept {kept}");
+    }
+
+    /// While one letter is looked at, a mount that had none left starts.
+    #[tokio::test]
+    async fn a_mount_started_while_a_letter_is_looked_at_counts() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let (letter, new) = ("t-drive-letter-left", "t-drive-new");
+        let reader = std::sync::Arc::new(AsyncMutex::new(None));
+        let held = reader.clone().lock_owned().await;
+        set_letter(letter, false);
+        PENDING_UNMAP.lock().unwrap().insert(
+            letter.to_string(),
+            PendingUnmap {
+                mountpoint: "Z:".to_string(),
+                mapped_share: Default::default(),
+                share_reader: reader,
+            },
+        );
+        let asking = tokio::spawn(has_mounted_drives());
+        while !STOPPING.lock().unwrap().contains(letter) {
+            tokio::task::yield_now().await;
+        }
+        let child = MountChild::NeverResolves(Default::default());
+        publish_active_mount(new, "D", mounted_letter(child))
+            .await
+            .expect("setup: start another one");
+        drop(held);
+        let mounted = asking.await.expect("the question ends");
+        ACTIVE.lock().await.remove(new);
+        PENDING_UNMAP.lock().unwrap().remove(letter);
+        TEST_UNMAP_BEHAVIOR.lock().unwrap().remove(letter);
+        assert!(mounted, "the new mount is running");
     }
 
     /// The process ended by itself, as after End Task: its letter stays.
