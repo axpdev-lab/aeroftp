@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "A hangbevitel kész ({language}).",
             "voiceTranscriptionFailed": "A helyi átírás sikertelen.",
             "voiceListeningLocally": "Helyi figyelés...",
-            "voiceMicrophoneFailed": "Nem lehet hozzáférni a mikrofonhoz."
+            "voiceMicrophoneFailed": "Nem lehet hozzáférni a mikrofonhoz.",
+            "turnStoppedByConnection": "Leállítva: az alkalmazást zárolták, vagy megváltozott a kapcsolat. A folytatáshoz küldjön új üzenetet. Ha fiókot váltott, előbb csatlakozzon újra a kiszolgálóhoz."
         },
         "archive": {
             "passwordRequired": "Ez az archívum jelszóval védett",

@@ -20,11 +20,14 @@ export type GuiView = 'servers' | 'files' | 'other';
 
 interface PanelSource {
     path: string; loading: boolean; selection: Iterable<string>; entriesCount: number;
+    /** Of the remote panel: the account selection its connection was opened under. */
+    owner?: string;
 }
 export interface GuiSource {
     version: string; locked: boolean; blocked: boolean; view: GuiView; connected: boolean;
     activeSessionId: string | null;
-    sessions: readonly { id: string; name: string; protocol: string; status: string; savedProfileId?: string }[];
+    /** `owner`: the account selection the tab was opened under. */
+    sessions: readonly { id: string; name: string; protocol: string; status: string; savedProfileId?: string; owner?: string }[];
     panels: Partial<Record<GuiPanel, PanelSource>>;
     queue: { active: number; pending: number; failed: number };
     /** Safe Settings projection: allowlisted public values only, never secrets. */
@@ -36,9 +39,10 @@ export interface GuiSource {
 export interface GuiSnapshot {
     schema_version: 1; state_revision: number; version: string; locked: boolean; blocked: boolean;
     view: GuiView; connected: boolean; active_session_id: string | null;
-    sessions: { id: string; name: string; protocol: string; status: string; saved_profile_id?: string }[];
+    /** `owner` goes to the backend, which decides with it whether the agent sees the tab. */
+    sessions: { id: string; name: string; protocol: string; status: string; saved_profile_id?: string; owner?: string }[];
     panels: Partial<Record<GuiPanel, { path: string; loading: boolean; selection: string[];
-        selection_count: number; entries_count: number }>>;
+        selection_count: number; entries_count: number; owner?: string }>>;
     queue: { active: number; pending: number; failed: number };
     settings?: GuiSettingsProjection;
     tools?: GuiToolsProjection;
@@ -63,13 +67,15 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
     result.sessions = sessions.map(s => ({
         id: boundedText(s.id), name: boundedText(s.name), protocol: boundedText(s.protocol), status: boundedText(s.status),
         ...(s.savedProfileId ? { saved_profile_id: boundedText(s.savedProfileId) } : {}),
+        ...(s.owner ? { owner: boundedText(s.owner) } : {}),
     }));
     for (const panel of ['remote', 'local', 'local2'] as const) {
         const p = source.panels[panel];
         if (!p) continue;
         const selection = Array.from(p.selection);
         result.panels[panel] = { path: boundedText(p.path), loading: p.loading,
-            selection: selection.slice(0, 100).map(boundedText), selection_count: selection.length, entries_count: p.entriesCount };
+            selection: selection.slice(0, 100).map(boundedText), selection_count: selection.length, entries_count: p.entriesCount,
+            ...(p.owner ? { owner: boundedText(p.owner) } : {}) };
     }
     result.queue = { active: source.queue.active, pending: source.queue.pending, failed: source.queue.failed };
     if (source.settings) result.settings = buildSettingsProjection(source.settings);
@@ -82,11 +88,21 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
 
 export interface GuiHandlers {
     showView(view: 'servers' | 'files'): void | Promise<void>;
-    navigate(panel: GuiPanel, path: string): Promise<string>;
-    refresh(panel: GuiPanel): Promise<void>;
-    select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none'): void;
+    /**
+     * `target`, here and below: act on that connection only (`GuiController.run`).
+     * On another one they throw `connection_changed`, which ends the turn. A
+     * local panel hears it too: Navigation Sync moves the remote one along.
+     * `moved` hears the target the navigation left, if it moved it itself.
+     */
+    navigate(panel: GuiPanel, path: string, target?: number, moved?: (target: number) => void): Promise<string>;
+    refresh(panel: GuiPanel, target?: number): Promise<void>;
+    select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none', target?: number): void | Promise<void>;
     connect?(profileId: string, scope: ConnectScope): Promise<ProfileConnectOutcome>;
-    disconnect(): Promise<void>;
+    disconnect(target?: number): Promise<void>;
+    /** The connection open now, as the backend names it to a turn. */
+    guiTarget?(): Promise<number>;
+    /** The same, with whether it is the one of the account in use. */
+    connection?(): Promise<{ target: number; holds: boolean }>;
     stop(): Promise<void>;
     settingsOpen?(area: SettingsArea, scope: ConnectScope): Promise<void>;
     settingsClose?(scope: ConnectScope): Promise<void>;
@@ -97,14 +113,18 @@ export interface GuiHandlers {
     toolsClose?(scope: ConnectScope): Promise<void>;
     aeroSyncOpen?(): void;
     /** Open the window and start a Compare of the two panels. */
-    aeroSyncCompare?(): void | Promise<void>;
+    aeroSyncCompare?(target?: number): void | Promise<void>;
     aeroSyncClose?(): void;
 }
 export interface GuiRequest {
     name: string; args?: Record<string, unknown>; timeout_ms?: number;
     if_revision?: number; pace?: 'watch' | 'fast'; speed_percent?: number;
 }
-export interface GuiReply { ok: boolean; error: GuiErrorCode | null; detail?: string; snapshot: GuiSnapshot; }
+export interface GuiReply {
+    ok: boolean; error: GuiErrorCode | null; detail?: string; snapshot: GuiSnapshot;
+    /** What a connect left open, or a remote navigate moved the target to, for the turn to go on with. */
+    gui_target?: number;
+}
 export interface GuiActor { readonly id: string; readonly kind: 'aeroagent' | 'dev' | 'external'; readonly label: string; }
 export const LOCAL_GUI_ACTOR: GuiActor = { id: 'aeroagent:local', kind: 'aeroagent', label: 'AeroAgent' };
 export function validateGuiActor(actor: GuiActor): void {
@@ -258,6 +278,15 @@ export class GuiController {
     }
     resetSessions(): void { this.interrupt(); this.sessions.clear(); }
     dispose(): void { this.disposed = true; this.interrupt(); }
+    /** `undefined` when nobody answers in time: then it is not known to hold. */
+    private async openConnection(deadline: number): Promise<{ target: number; holds: boolean } | undefined> {
+        const read = this.handlers().connection;
+        if (!read) return undefined;
+        return Promise.race([
+            read().catch(() => undefined),
+            new Promise<undefined>(resolve => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now() - 100)))),
+        ]);
+    }
     private guard(epoch: number, deadline: number, checkEpoch = true): void {
         if (this.disposed || (checkEpoch && epoch !== this.epoch)) throw new GuiError('lease_interrupted');
         if (Date.now() >= deadline) throw new GuiError('gui_timeout');
@@ -270,7 +299,11 @@ export class GuiController {
         }
         this.guard(epoch, deadline, checkEpoch);
     }
-    async run(input: GuiRequest, owner: GuiActor = LOCAL_GUI_ACTOR, brokerDeadline = Infinity, brokerId?: string): Promise<GuiReply> {
+    /**
+     * `target` is the connection the caller's turn is on. It goes to every
+     * handler that works on the open connection, which refuses another one.
+     */
+    async run(input: GuiRequest, owner: GuiActor = LOCAL_GUI_ACTOR, brokerDeadline = Infinity, brokerId?: string, target?: number): Promise<GuiReply> {
         let intent: GuiIntent | undefined;
         let ownsLane = false;
         let laneEpoch: number | undefined;
@@ -279,6 +312,8 @@ export class GuiController {
         let returned = false;
         let connectScope: ConnectScope | undefined;
         let settingsScope: ConnectScope | undefined;
+        // The target the turn goes on with, when this moved it.
+        let left: number | undefined;
         if (this.pending >= 16) return { ok: false, error: 'busy', snapshot: this.state() };
         this.pending++;
         try {
@@ -311,9 +346,20 @@ export class GuiController {
             if (intent === 'wait') {
                 while (true) {
                     this.guard(epoch, deadline);
+                    // Another account's connection is not one the caller is
+                    // told of: the answer it gets back says not connected.
+                    const ask = ['connected', 'disconnected'].includes(args.condition as string) && !!this.handlers().connection;
+                    const before = this.state();
+                    const open = ask && before.connected ? await this.openConnection(deadline) : undefined;
+                    this.guard(epoch, deadline);
                     const s = this.state();
+                    // Whose it is was asked of the connection there was: with
+                    // another one on screen by now, ask again.
+                    const asked = !ask || (before.connected === s.connected && before.active_session_id === s.active_session_id &&
+                        before.panels.remote?.owner === s.panels.remote?.owner);
                     if (s.locked && args.condition !== 'unlocked') throw new GuiError('locked');
-                    const reached = args.condition === 'connected' ? s.connected : args.condition === 'disconnected' ? !s.connected :
+                    const connected = s.connected && (!ask || open?.holds === true);
+                    const reached = !asked || (ask && s.connected && !open) ? false : args.condition === 'connected' ? connected : args.condition === 'disconnected' ? !connected :
                         args.condition === 'unlocked' ? !s.locked : !s.locked && !s.blocked &&
                             Object.values(s.panels).every(p => !p?.loading) && s.queue.active === 0 && s.queue.pending === 0;
                     if (reached) { succeeded = true; return { ok: true, error: null, snapshot: s }; }
@@ -372,6 +418,8 @@ export class GuiController {
                 }, undefined, brokerId);
                 this.settingsScope = settingsScope;
             }
+            const forRemote = args.panel === undefined || args.panel === 'remote' || (intent === 'navigate' && args.panel === 'local');
+            const onTarget: [] | [number] = target === undefined || !forRemote ? [] : [target];
             const operation = async () => {
                 switch (intent) {
                     case 'connect':
@@ -387,15 +435,19 @@ export class GuiController {
                         break;
                     case 'show_view': await h.showView(args.view as 'servers' | 'files'); break;
                     case 'aerosync_open': case 'aerosync_compare': case 'aerosync_close': {
-                        const run = intent === 'aerosync_open' ? h.aeroSyncOpen : intent === 'aerosync_compare' ? h.aeroSyncCompare : h.aeroSyncClose;
+                        const run = intent === 'aerosync_open' ? h.aeroSyncOpen : intent === 'aerosync_compare' ? h.aeroSyncCompare && (() => h.aeroSyncCompare!(...onTarget)) : h.aeroSyncClose;
                         if (!run) throw new GuiError('action_failed');
                         await run();
                         break;
                     }
-                    case 'navigate': navigationPath = await h.navigate(panelArg(args), args.path as string); break;
-                    case 'refresh': await h.refresh(panelArg(args)); break;
-                    case 'select': h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none'); break;
-                    case 'disconnect': await h.disconnect(); break;
+                    case 'navigate': {
+                        const [panel, path] = [panelArg(args), args.path as string];
+                        navigationPath = await (onTarget.length ? h.navigate(panel, path, onTarget[0], moved => { left = moved; }) : h.navigate(panel, path));
+                        break;
+                    }
+                    case 'refresh': await h.refresh(panelArg(args), ...onTarget); break;
+                    case 'select': await h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none', ...onTarget); break;
+                    case 'disconnect': await h.disconnect(...onTarget); break;
                     case 'settings_open':
                         if (!h.settingsOpen) throw new GuiError('blocked');
                         await h.settingsOpen(settingsAreaArg(args), settingsScope!); break;
@@ -474,6 +526,12 @@ export class GuiController {
                 if (intent === 'connect' && this.state().blocked) throw new GuiError('pending_human');
                 await this.delay(25, epoch, deadline);
             }
+            if (intent === 'aerosync_compare' && this.state().aerosync?.scan_failed && target !== undefined && snapshot.panels.remote && h.connection) {
+                // Refused in the backend because the connection changed after
+                // the window opened on it, or failed for a reason of its own.
+                const open = await this.openConnection(deadline);
+                if (open?.target !== target || !open.holds) throw new GuiError('connection_changed');
+            }
             if (intent === 'aerosync_compare' && this.state().aerosync?.scan_failed) throw new GuiError('action_failed', 'the scan failed: its result is not a comparison');
             if (intent === 'navigate') {
                 const panel = panelArg(args);
@@ -484,6 +542,16 @@ export class GuiController {
             // A handler can already have acted when cancellation or timeout arrives.
             // Keep the mutation lane owned until that handler actually settles.
             this.guard(epoch, deadline);
+            // Read while the control is still held: a gesture of the user ends
+            // the lease, and nothing is answered. A disconnect answers none
+            // either: a connect already on its way can have installed behind it.
+            if (h.guiTarget && intent === 'connect') {
+                left = await Promise.race([
+                    h.guiTarget().catch(() => undefined),
+                    new Promise<undefined>(resolve => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now() - 100)))),
+                ]);
+                if (epoch !== this.epoch || !committed(this.state())) left = undefined;
+            }
             // The committed result is final. Reading dwell may be shortened, never turn success into timeout/cancellation.
             succeeded = true;
             control.phase = 'dwell'; this.publish();
@@ -495,9 +563,12 @@ export class GuiController {
             if (epoch === this.epoch) {
                 control.phase = 'ready'; this.lease = { owner, intent: null }; this.publish(); this.retain();
             }
-            return { ok: true, error: null, snapshot: this.state() };
+            return { ok: true, error: null, snapshot: this.state(), ...(left === undefined ? {} : { gui_target: left }) };
         } catch (error) {
             settingsScope?.cancel(error instanceof GuiError ? error : new GuiError('action_failed'));
+            // A navigation that failed after moving the target itself: the
+            // turn stays on its connection, unless the user took over.
+            const moved = intent === 'navigate' && laneEpoch === this.epoch ? left : undefined;
             // A failed/pending-human connect leaves the human dialog intact.
             if (connectScope && (!handlerSettled || (error instanceof GuiError && ['lease_interrupted', 'gui_timeout', 'locked'].includes(error.code)))) {
                 connectScope.cancel(error instanceof GuiError ? error : new GuiError('action_failed'));
@@ -509,7 +580,8 @@ export class GuiController {
                     this.lease = { owner, intent: null }; this.publish(); this.retain();
                 } else this.interrupt();
             }
-            return { ok: false, error: error instanceof GuiError ? error.code : 'action_failed', ...(error instanceof GuiError && error.detail ? { detail: error.detail } : {}), snapshot: this.state() };
+            return { ok: false, error: error instanceof GuiError ? error.code : 'action_failed', ...(error instanceof GuiError && error.detail ? { detail: error.detail } : {}), snapshot: this.state(),
+                ...(moved === undefined ? {} : { gui_target: moved }) };
         } finally {
             if (this.settingsScope === settingsScope) this.settingsScope = null;
             returned = true;

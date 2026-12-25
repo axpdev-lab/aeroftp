@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "음성 입력 준비 완료 ({language}).",
             "voiceTranscriptionFailed": "로컬 전사에 실패했습니다.",
             "voiceListeningLocally": "로컬에서 듣는 중...",
-            "voiceMicrophoneFailed": "마이크에 액세스할 수 없습니다."
+            "voiceMicrophoneFailed": "마이크에 액세스할 수 없습니다.",
+            "turnStoppedByConnection": "중단됨: 앱이 잠겼거나 연결이 변경되었습니다. 계속하려면 새 메시지를 보내세요. 계정을 전환했다면 먼저 서버에 다시 연결하세요."
         },
         "archive": {
             "passwordRequired": "이 압축 파일은 비밀번호로 보호되어 있습니다",

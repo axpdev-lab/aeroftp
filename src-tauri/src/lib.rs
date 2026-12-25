@@ -55,6 +55,7 @@ pub mod ai_core;
 mod ai_model_catalog;
 pub mod ai_native;
 pub mod ai_stream;
+mod ai_tool_owner;
 mod ai_tools;
 /// The approval text of an AI tool call, shared with the CLI agent's prompt.
 pub use ai_tools::approval_message_for as ai_tool_approval_message;
@@ -5296,11 +5297,12 @@ async fn connect_ftp_inner(
         return Err(provider_commands::CONNECT_CANCELLED.to_string());
     }
     // A new session from here on, whatever the outcome: the one before it
-    // is replaced, its target and owner binding with it.
-    provider_state.retire_legacy_ftp_target();
+    // is replaced, its target and owner binding with it. The generation first:
+    // whoever reads the new target finds an earlier disconnect already late.
     state
         .ftp_connection_generation
         .fetch_add(1, Ordering::SeqCst);
+    provider_state.retire_legacy_ftp_target();
     ftp_manager.set_trust_pasv_address(params.trust_pasv_address);
 
     let do_connect = async {
@@ -5379,12 +5381,19 @@ async fn disconnect_ftp_inner(
     provider_state: &provider_commands::ProviderState,
     expected_generation: Option<u64>,
 ) -> Result<(), String> {
+    let generation = &state.ftp_connection_generation;
+    let another = || {
+        expected_generation.is_some_and(|expected| generation.load(Ordering::SeqCst) != expected)
+    };
+    // Another connection's: nothing of it ends, nor waits.
+    if !provider_state.end_agent_tools(|| !another()) {
+        return Ok(());
+    }
     let _change = provider_state
         .transfer_owner_write(std::time::Duration::from_secs(30))
         .await?;
     let mut ftp_manager = state.ftp_manager.lock().await;
-    let generation = &state.ftp_connection_generation;
-    if expected_generation.is_some_and(|expected| generation.load(Ordering::SeqCst) != expected) {
+    if another() {
         return Ok(());
     }
     provider_state.retire_legacy_ftp_target();
@@ -6727,6 +6736,103 @@ mod legacy_ftp_generation_tests {
             .await
             .unwrap();
         assert!(!state.ftp_manager.lock().await.is_connected());
+    }
+
+    /// A Compare scans the session it was asked on: one connected before the
+    /// scan takes the session is not listed.
+    #[tokio::test]
+    async fn a_compare_does_not_scan_the_ftp_session_that_replaced_its_own() {
+        if !provider_commands::isolated_account_fixture::in_isolated_child(
+            "legacy_ftp_generation_tests::a_compare_does_not_scan_the_ftp_session_that_replaced_its_own",
+        ) {
+            return;
+        }
+        let state = AppState::new();
+        let provider_state = provider_commands::ProviderState::new();
+        let registry = provider_commands::ConnectionCancelRegistry::default();
+        let mut epochs = Vec::new();
+        for server in [ftp_server().await, ftp_server().await] {
+            connect_ftp_inner(&state, &provider_state, &registry, params(&server))
+                .await
+                .unwrap();
+            let target = provider_state.gui_target_snapshot_of(false, None).await;
+            epochs.push(target.unwrap().1);
+        }
+        let replaced = lock_compared_ftp(&state, &provider_state, epochs[0]).await;
+        assert_eq!(
+            replaced.map(|_| ()).unwrap_err(),
+            provider_commands::compare_target_refusal()
+        );
+        let own = lock_compared_ftp(&state, &provider_state, epochs[1]).await;
+        assert!(own.is_ok_and(|session| session.is_connected()));
+    }
+
+    /// The legacy FTP disconnect ends the AeroAgent tool that holds the
+    /// connection, instead of waiting for it.
+    #[tokio::test]
+    async fn an_ftp_disconnect_ends_the_agent_tool_that_holds_the_connection() {
+        let state = AppState::new();
+        let provider_state = provider_commands::ProviderState::new();
+        let args = serde_json::json!({ "path": "/" });
+        let mut tool = Box::pin(ai_tool_owner::run_on_turn_target(
+            &provider_state,
+            "remote_tree",
+            &args,
+            Some(0),
+            std::future::pending::<Result<(), String>>(),
+        ));
+        let brief = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(brief, &mut tool).await.is_err());
+        let live = state.ftp_connection_generation.load(Ordering::SeqCst);
+        // Polled together: a disconnect that ends the tool waits for it.
+        let ended = "a disconnect of another session ended the tool";
+        tokio::select! {
+            biased;
+            _ = &mut tool => panic!("{ended}"),
+            done = disconnect_ftp_inner(&state, &provider_state, Some(live + 1)) => done.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(brief, &mut tool).await.is_err(),
+            "{ended}"
+        );
+        let (tool, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(tool, disconnect_ftp_inner(&state, &provider_state, None))
+        })
+        .await
+        .expect("the disconnect waited for the tool");
+        assert!(tool.unwrap_err().contains("CONNECTION_CHANGED"));
+    }
+
+    /// A session that takes the place of the one to end right before the tools
+    /// end keeps its own.
+    #[test]
+    fn an_ftp_disconnect_overtaken_before_it_ends_the_tools_leaves_those_of_the_new_session() {
+        let state = std::sync::Arc::new(AppState::new());
+        let provider_state = std::sync::Arc::new(provider_commands::ProviderState::new());
+        let earlier = state.ftp_connection_generation.load(Ordering::SeqCst);
+        let tools = provider_state.hold_agent_tools();
+        let disconnect = std::thread::spawn({
+            let (state, provider_state) = (state.clone(), provider_state.clone());
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(disconnect_ftp_inner(&state, &provider_state, Some(earlier)))
+            }
+        });
+        // Time to reach the lock; one that is later finds the new session.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        state
+            .ftp_connection_generation
+            .fetch_add(1, Ordering::SeqCst);
+        let of_the_new_session = tools.clone();
+        drop(tools);
+        disconnect.join().unwrap().unwrap();
+        assert!(
+            !of_the_new_session.is_cancelled(),
+            "a tool of the new session was ended"
+        );
     }
 
     /// CodeRabbit (CLI deep, #1574): a connect B cancelled before it could
@@ -24243,6 +24349,19 @@ fn cancel_compare(progress_id: String) -> bool {
     compare_cancel::cancel(&progress_id)
 }
 
+/// The legacy FTP session for a compare's scan, while it is still the target of
+/// `epoch`. A connect or a disconnect moves the target holding this session, so
+/// nothing takes its place until the scan lets it go.
+async fn lock_compared_ftp<'a>(
+    state: &'a AppState,
+    provider_state: &provider_commands::ProviderState,
+    epoch: u64,
+) -> Result<tokio::sync::MutexGuard<'a, FtpManager>, String> {
+    let ftp_manager = state.ftp_manager.lock().await;
+    provider_state.ensure_compared_target(epoch)?;
+    Ok(ftp_manager)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn compare_directories(
@@ -24254,6 +24373,7 @@ async fn compare_directories(
     options: Option<CompareOptions>,
     progress_id: Option<String>,
     profile_id: Option<String>,
+    expected_gui_target: Option<u64>,
 ) -> Result<CompareReport, String> {
     let mut options = options.unwrap_or_default();
     sync::apply_error_correction_excludes(&mut options);
@@ -24271,9 +24391,8 @@ async fn compare_directories(
         local_path, remote_path
     );
     let scanned_target = provider_state
-        .gui_target_snapshot(false)
-        .await
-        .map_err(|_| provider_commands::compare_target_refusal())?;
+        .gui_target_snapshot_of(false, expected_gui_target)
+        .await?;
 
     // A flag of its own, raised by `cancel_compare` (see `compare_cancel`):
     // the transfer cancel flag is neither reset nor read here.
@@ -24303,7 +24422,7 @@ async fn compare_directories(
     );
 
     let remote_future = async {
-        let mut ftp_manager = state.ftp_manager.lock().await;
+        let mut ftp_manager = lock_compared_ftp(&state, &provider_state, scanned_target.1).await?;
         get_remote_files_recursive_with_progress(
             &mut ftp_manager,
             &remote_path,
@@ -24323,6 +24442,7 @@ async fn compare_directories(
             },
         )
         .await
+        .map_err(|e| format!("Failed to scan remote directory: {}", e))
     };
 
     let (local_result, remote_result) = tokio::join!(local_future, remote_future);
@@ -24331,8 +24451,7 @@ async fn compare_directories(
     }
     let (local_files, local_scan) =
         local_result.map_err(|e| format!("Failed to scan local directory: {}", e))?;
-    let (remote_files, remote_scan) =
-        remote_result.map_err(|e| format!("Failed to scan remote directory: {}", e))?;
+    let (remote_files, remote_scan) = remote_result?;
 
     // CLAUDE-AV-B3-13: the rows below feed the Compare tab, and a Mirror preset
     // turns every "remote only" row into a remote delete. If the local walk
@@ -27474,6 +27593,9 @@ async fn ai_delegate_local(
             );
         });
     let transport = std::sync::Arc::new(ai_core::runner::worker_coordinator::LiveWorkerTransport);
+    let credentials = credential_store::off_async_worker(
+        ai_core::runner::worker_credentials::VaultWorkerCredentialSource::for_the_account_of_now,
+    )?;
     let result = ai_core::runner::delegation::run_local_delegation_with_events(
         ai_core::runner::delegation::DelegationRequest {
             provider_id,
@@ -27482,7 +27604,7 @@ async fn ai_delegate_local(
             goal,
             remote_profiles: remote_profiles.unwrap_or_default(),
         },
-        std::sync::Arc::new(ai_core::runner::worker_credentials::VaultWorkerCredentialSource),
+        std::sync::Arc::new(credentials),
         transport.clone(),
         transport,
         (*token).clone(),
@@ -39357,6 +39479,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_owner,
             provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,

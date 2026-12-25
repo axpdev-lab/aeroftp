@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Röstinmatning redo ({language}).",
             "voiceTranscriptionFailed": "Lokal transkribering misslyckades.",
             "voiceListeningLocally": "Lyssnar lokalt...",
-            "voiceMicrophoneFailed": "Kan inte komma åt mikrofonen."
+            "voiceMicrophoneFailed": "Kan inte komma åt mikrofonen.",
+            "turnStoppedByConnection": "Stoppad: appen låstes eller så ändrades anslutningen. Skicka ett nytt meddelande för att fortsätta. Om du har bytt konto måste du först återansluta till servern."
         },
         "archive": {
             "passwordRequired": "Detta arkiv är lösenordsskyddat",

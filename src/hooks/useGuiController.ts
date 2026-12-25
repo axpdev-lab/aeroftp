@@ -12,7 +12,7 @@ import { TID } from '../utils/testIds';
 declare global {
     interface Window { __aeroftpController?: Pick<GuiController, 'run' | 'state' | 'interrupt' | 'setHumanSpeed' | 'setPaused' | 'resetSessions'>; }
 }
-interface IntentEvent { id: string; expires_at: number; request: GuiRequest; }
+interface IntentEvent { id: string; expires_at: number; request: GuiRequest; gui_target?: number | null; }
 interface IntentClaim { remaining_ms: number; actor: GuiActor; }
 export function useGuiController(source: GuiSource, handlers: GuiHandlers, audit: (intent: GuiIntent, ok: boolean, owner: string) => void, preferences: GuiPresentationSettings = DEFAULT_GUI_PRESENTATION) {
     const current = useRef({ source, handlers, audit, preferences });
@@ -57,15 +57,15 @@ export function useGuiController(source: GuiSource, handlers: GuiHandlers, audit
                     const result = await current.current.handlers.connect(id, scope);
                     await committed(); return result;
                 },
-                navigate: async (panel, path) => {
-                    const result = await current.current.handlers.navigate(panel, path);
+                navigate: async (panel, path, ...target) => {
+                    const result = await current.current.handlers.navigate(panel, path, ...target);
                     await committed(); return result;
                 },
-                refresh: async panel => { await current.current.handlers.refresh(panel); await committed(); },
+                refresh: async (panel, ...target) => { await current.current.handlers.refresh(panel, ...target); await committed(); },
                 // The window may be open already: the Compare is read once its scan state is the new one.
-                aeroSyncCompare: async () => {
+                aeroSyncCompare: async (...target) => {
                     if (!current.current.handlers.aeroSyncCompare) throw new GuiError('action_failed');
-                    await current.current.handlers.aeroSyncCompare(); await committed();
+                    await current.current.handlers.aeroSyncCompare(...target); await committed();
                 },
                 settingsOpen: async (area, scope) => {
                     if (!current.current.handlers.settingsOpen) throw new GuiError('blocked');
@@ -141,7 +141,7 @@ export function useGuiController(source: GuiSource, handlers: GuiHandlers, audit
         return () => target?.classList.remove('ring-2', 'ring-amber-400', 'ring-inset');
     }, [lease]);
     useTauriListener<IntentEvent>('gui-intent', event => {
-        const { id, expires_at, request } = event.payload;
+        const { id, expires_at, request, gui_target } = event.payload;
         const service = controller.current;
         if (!service || typeof id !== 'string' || !Number.isFinite(expires_at) || Date.now() >= expires_at) return;
         void (async () => {
@@ -155,7 +155,7 @@ export function useGuiController(source: GuiSource, handlers: GuiHandlers, audit
                 const ownsId = mutating && mutationId.current === null;
                 if (ownsId) mutationId.current = id;
                 try {
-                    const reply = await service.run(request, claim.actor, Math.min(Date.now() + remaining - 25, expires_at - 25), id);
+                    const reply = await service.run(request, claim.actor, Math.min(Date.now() + remaining - 25, expires_at - 25), id, gui_target ?? undefined);
                     await invoke('gui_intent_result', { id, payload: reply });
                 } finally { if (ownsId && mutationId.current === id) mutationId.current = null; }
             } catch { /* Broker expiry/window/account refusal has no raw error to expose. */ }

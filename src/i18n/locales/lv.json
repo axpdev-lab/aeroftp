@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Balss ievade gatava ({language}).",
             "voiceTranscriptionFailed": "Lokālā transkripcija neizdevās.",
             "voiceListeningLocally": "Klausās lokāli...",
-            "voiceMicrophoneFailed": "Nevar piekļūt mikrofonam."
+            "voiceMicrophoneFailed": "Nevar piekļūt mikrofonam.",
+            "turnStoppedByConnection": "Apturēts: lietotne tika bloķēta vai mainījās savienojums. Lai turpinātu, nosūtiet jaunu ziņojumu. Ja pārslēdzāt kontu, vispirms atkārtoti savienojieties ar serveri."
         },
         "archive": {
             "passwordRequired": "Šis arhīvs ir aizsargāts ar paroli",

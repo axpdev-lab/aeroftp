@@ -1046,6 +1046,10 @@ export interface FtpSession {
   id: string;
   serverId: string; // Display key (host/displayName): kept for backwards compat with favicon lookups
   savedServerId?: string; // ServerProfile.id when connecting from a saved server
+  /** The account selection this tab was opened under, as the backend names it.
+   *  Set once, when the tab opens: another account that selects the tab, or
+   *  reconnects it, does not make it its own. Without one no agent sees it. */
+  owner?: string;
   serverName: string; // Display name for tab
   status: SessionStatus;
   remotePath: string;

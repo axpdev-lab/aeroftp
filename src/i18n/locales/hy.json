@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Ձայնային մուտքը պատրաստ է ({language})։",
             "voiceTranscriptionFailed": "Տեղային տառադարձումը ձախողվեց։",
             "voiceListeningLocally": "Տեղային լսում...",
-            "voiceMicrophoneFailed": "Խոսափողին հասանելիություն չկա։"
+            "voiceMicrophoneFailed": "Խոսափողին հասանելիություն չկա։",
+            "turnStoppedByConnection": "Ընդհատվեց. հավելվածը կողպվել է կամ կապը փոխվել է։ Շարունակելու համար ուղարկեք նոր հաղորդագրություն։ Եթե փոխել եք հաշիվը, նախ կրկին միացեք սերվերին։"
         },
         "archive": {
             "passwordRequired": "Արխիվը պաշտպանված է գաղտնաբառով",

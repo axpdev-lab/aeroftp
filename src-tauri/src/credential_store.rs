@@ -2324,6 +2324,7 @@ impl CredentialStore {
             *cache = None;
             VAULT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        crate::ai_approval_window::refuse_all_waiting();
         crate::mcp_client_oauth::lifecycle::shared().invalidate_all();
         crate::mcp_client_install::invalidate_all();
     }

@@ -3439,12 +3439,19 @@ fn import_keystore_with_store(
                     } else {
                         bytes
                     };
+                    if prepared_partition.is_some() {
+                        // Before the change too: what was asked of the accounts
+                        // in use is not approved while they are replaced.
+                        crate::ai_approval_window::refuse_all_waiting();
+                    }
                     match atomic_write_synced(&target, &bytes) {
                         Ok(_) => {
                             let _ = std::fs::remove_file(cfg.join(format!("{name}-wal")));
                             let _ = std::fs::remove_file(cfg.join(format!("{name}-shm")));
                             sqlite_dbs_restored += 1;
                             if let Some((rekey, reset)) = prepared_partition {
+                                // The accounts are the backup's from here on.
+                                crate::ai_approval_window::refuse_all_waiting();
                                 partition_in_restore = true;
                                 user_partitions_rekeyed = rekey.rekeyed;
                                 user_partitions_unreadable = rekey.unreadable;
@@ -3939,6 +3946,12 @@ fn prepare_partition_restore(
         let rekey = rekey_imported_user_partitions(store, &db_path, transport, password)?;
         // A restored row is the backup's, never a sign-in made here.
         crate::user_partitions::forget_sign_in_stamps_in_db(&db_path)?;
+        // Nor is its selection one known here: what was allowed or opened under
+        // the accounts it replaces, for as long as they are selected, ends.
+        crate::user_partitions::renew_selection_in_db(
+            &db_path,
+            &config_dir.join("user_partitions.db"),
+        )?;
         put_right_restored_profile_names(store, staging.path());
         // Include the active account: profile decisions are applied afterwards,
         // but a crash before that write must still leave a safe partition.
@@ -5251,6 +5264,132 @@ mod tests {
         assert_eq!(result.user_partitions_rekeyed, 0, "this machine's own key");
         let expected = vec![profile("srv_a", "Lab"), profile("srv_b", "lab (1)")];
         assert_eq!(my_servers(&same_machine, &restored_cfg), expected);
+    }
+
+    /// What was asked of the accounts in use is refused before they are
+    /// replaced, not only after: a restore that stops at the write has refused
+    /// it already, so an approval given in the middle comes too late.
+    #[test]
+    fn a_restore_of_the_accounts_refuses_what_waits_before_it_writes_them() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "keystore_export::tests::a_restore_of_the_accounts_refuses_what_waits_before_it_writes_them",
+        ) {
+            return;
+        }
+        let _guard = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_store(dir.path(), "vault.db");
+        let source_cfg = dir.path().join("source");
+        partition_with(&store, &source_cfg, &[profile("srv_a", "Lab")]);
+        let mut payload = ExportPayload::default();
+        payload.sqlite_dumps.insert(
+            "user_partitions.db".to_string(),
+            snapshot_sqlite_db(&source_cfg.join("user_partitions.db"))
+                .unwrap()
+                .unwrap(),
+        );
+        let backup = dir.path().join("accounts.aeroftp-keystore");
+        seal_backup(&backup, PASSWORD_736, &payload);
+        // A folder with something in it, where the file has to go: everything
+        // is prepared, and the write itself fails.
+        let cfg = dir.path().join("config");
+        std::fs::create_dir_all(cfg.join("user_partitions.db").join("taken")).unwrap();
+
+        let asked = crate::ai_approval_window::selection();
+        let mut waiting = crate::ai_approval_window::Waiting::for_test();
+        let result = import_keystore_with_store(
+            &store,
+            PASSWORD_736,
+            &backup,
+            "overwrite",
+            ImportSections::default(),
+            Some(&cfg),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.sqlite_dbs_failed, ["user_partitions.db"]);
+        assert_eq!(
+            result.security_reset_failed, 0,
+            "it stopped before the write"
+        );
+        assert!(!waiting.is_waiting(), "the window waits on");
+        assert_ne!(
+            asked,
+            crate::ai_approval_window::selection(),
+            "what was asked before can still be approved"
+        );
+    }
+
+    /// A backup put back where it was made carries the account and the revision
+    /// in use there. The accounts are the backup's from then on, so it counts as
+    /// a new selection: what was allowed for a chat before does not hold after.
+    #[test]
+    fn a_restore_of_the_accounts_is_a_new_selection_of_the_account_in_use() {
+        let _guard = crate::user_partitions::test_lock();
+        // The backup is of the selection in use, then of the one before it.
+        for behind in [0, 1] {
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let store = throwaway_store(dir.path(), "vault.db");
+            let cfg = dir.path().join("config");
+            partition_with(&store, &cfg, &[profile("srv_a", "Lab")]);
+            let db = cfg.join("user_partitions.db");
+            // A clock behind every revision here, so that it cannot part them.
+            let revision = chrono::Utc::now().timestamp_millis() + 86_400_000;
+            let select_at = |revision: i64| {
+                let changed = rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE global_state SET updated_at = ?1 WHERE key = 'active_user_id'",
+                        [revision],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1, "no account is selected");
+            };
+            let selection = || -> (String, i64) {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT value, updated_at FROM global_state WHERE key = 'active_user_id'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            select_at(revision - behind);
+            let mut payload = ExportPayload::default();
+            payload.sqlite_dumps.insert(
+                "user_partitions.db".to_string(),
+                snapshot_sqlite_db(&db).unwrap().unwrap(),
+            );
+            let backup = dir.path().join("accounts.aeroftp-keystore");
+            seal_backup(&backup, PASSWORD_736, &payload);
+            select_at(revision);
+            let (account, _) = selection();
+
+            let result = import_keystore_with_store(
+                &store,
+                PASSWORD_736,
+                &backup,
+                "overwrite",
+                ImportSections::default(),
+                Some(&cfg),
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert!(result.sqlite_dbs_failed.is_empty());
+            assert_eq!(result.sqlite_dbs_restored, 1, "nothing was restored");
+            let (restored_account, restored_revision) = selection();
+            assert_eq!(restored_account, account, "another account is in use");
+            assert!(
+                restored_revision > revision,
+                "the restored accounts are named as the ones before (backup {behind} behind)"
+            );
+        }
     }
 
     /// R7-4: the names are put right in a copy brought to this build's

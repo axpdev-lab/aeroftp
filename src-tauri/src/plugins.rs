@@ -227,7 +227,9 @@ pub async fn execute_plugin_tool(
     let (approval_scope_key, session_scope_key) =
         plugin_approval_scopes(&plugin_id, &tool_name, &args_value)?;
     ai_tools::ensure_ai_tool_approval(
-        session_id.as_deref(),
+        Some(&crate::ai_tool_owner::approval_session(
+            session_id.as_deref(),
+        )?),
         &approval_tool_name,
         &approval_scope_key,
         &session_scope_key,
@@ -412,7 +414,9 @@ pub async fn prepare_plugin_tool_approval(
         plugin_approval_scopes(&plugin_id, &tool_name, &args_value)?;
 
     Ok(ai_tools::prepare_backend_approval_request(
-        session_id.as_deref(),
+        Some(&crate::ai_tool_owner::approval_session(
+            session_id.as_deref(),
+        )?),
         &synthetic_tool_name,
         scope_key,
         session_scope_key,

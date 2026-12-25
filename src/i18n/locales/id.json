@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Input suara siap ({language}).",
             "voiceTranscriptionFailed": "Transkripsi lokal gagal.",
             "voiceListeningLocally": "Mendengarkan secara lokal...",
-            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon."
+            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon.",
+            "turnStoppedByConnection": "Dihentikan: aplikasi dikunci atau koneksi berubah. Kirim pesan baru untuk melanjutkan. Jika Anda beralih akun, hubungkan kembali ke server terlebih dahulu."
         },
         "archive": {
             "passwordRequired": "Arsip ini dilindungi kata sandi",

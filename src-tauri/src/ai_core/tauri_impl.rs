@@ -1022,6 +1022,8 @@ pub struct TauriToolCtx {
     /// was approved: a named server is then reached by that id only, and
     /// only while it still connects there.
     pub approved_identities: std::collections::HashMap<String, String>,
+    /// The open connection the chat turn of this call started on.
+    pub gui_target: Option<u64>,
 }
 
 impl TauriToolCtx {
@@ -1080,6 +1082,9 @@ impl ToolCtx for TauriToolCtx {
     }
     fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+    fn gui_target(&self) -> Option<u64> {
+        self.gui_target
     }
     fn tauri_app_handle(&self) -> Option<tauri::AppHandle> {
         Some(self.app.clone())

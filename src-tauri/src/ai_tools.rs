@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Allowed tool names (whitelist)
-const ALLOWED_TOOLS: &[&str] = &[
+pub(crate) const ALLOWED_TOOLS: &[&str] = &[
     "remote_list",
     "remote_read",
     "remote_upload",
@@ -367,6 +367,8 @@ struct AiToolApprovalRequest {
     created_at_ms: u64,
     allow_session_grant: bool,
     message: String,
+    /// The account and unlock the request was made under.
+    asked: crate::ai_approval_window::Selection,
 }
 
 #[derive(Clone)]
@@ -377,6 +379,9 @@ struct AiToolApprovalGrant {
     created_at_ms: u64,
     expires_at_ms: u64,
     remember_for_session: bool,
+    /// The account and unlock it was asked under: a grant for one call ends
+    /// with them, a chat-wide one with the account alone (`session_key`).
+    asked: crate::ai_approval_window::Selection,
 }
 
 #[derive(Serialize)]
@@ -819,6 +824,8 @@ pub(crate) async fn ensure_ai_tool_approval(
         if grant.session_key != session_key
             || grant.tool_name != tool_name
             || !scope_matches
+            || (!grant.remember_for_session
+                && grant.asked != crate::ai_approval_window::selection())
             || grant.expires_at_ms <= now
         {
             grants.remove(grant_id);
@@ -839,6 +846,41 @@ pub(crate) async fn ensure_ai_tool_approval(
     Err(AI_APPROVAL_REQUIRED_REASON.to_string())
 }
 
+/// A chat-wide grant, as the approval window would leave it.
+#[cfg(test)]
+pub(crate) async fn insert_grant_for_test(session: &str, tool: &str, scope: &str) -> String {
+    insert_test_grant(session, tool, scope, true).await
+}
+
+/// An approval of one call, as the window leaves it.
+#[cfg(test)]
+pub(crate) async fn insert_grant_once_for_test(session: &str, tool: &str, scope: &str) -> String {
+    insert_test_grant(session, tool, scope, false).await
+}
+
+#[cfg(test)]
+async fn insert_test_grant(
+    session: &str,
+    tool: &str,
+    scope: &str,
+    remember_for_session: bool,
+) -> String {
+    let id = Uuid::new_v4().to_string();
+    AI_TOOL_APPROVAL_GRANTS.lock().await.insert(
+        id.clone(),
+        AiToolApprovalGrant {
+            session_key: cache_session_key(Some(session)),
+            tool_name: tool.into(),
+            scope_key: scope.into(),
+            created_at_ms: current_time_ms(),
+            expires_at_ms: current_time_ms() + AI_SESSION_GRANT_TTL_MS,
+            remember_for_session,
+            asked: crate::ai_approval_window::selection(),
+        },
+    );
+    id
+}
+
 pub(crate) async fn prepare_backend_approval_request(
     session_id: Option<&str>,
     tool_name: &str,
@@ -847,6 +889,7 @@ pub(crate) async fn prepare_backend_approval_request(
     allow_session_grant: bool,
     message: String,
 ) -> AiToolApprovalPreparation {
+    let asked = crate::ai_approval_window::selection();
     let session_key = cache_session_key(session_id);
 
     {
@@ -878,6 +921,7 @@ pub(crate) async fn prepare_backend_approval_request(
         created_at_ms: current_time_ms(),
         allow_session_grant,
         message,
+        asked,
     };
 
     let mut requests = AI_TOOL_APPROVAL_REQUESTS.lock().await;
@@ -1983,6 +2027,8 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
             }
         };
 
+    crate::ai_tool_owner::ensure_profiles_of_turn()?;
+
     let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
 
     Ok(servers)
@@ -2157,6 +2203,10 @@ pub(crate) async fn create_temp_provider_expecting(
                 .map_err(|e| format!("Failed to parse server profiles: {}", e))?
         }
     };
+    // Every tool of AeroAgent that opens a saved profile opens it here, some
+    // of them more than once: another account may have a profile of this id.
+    // What is read below is read for `user_id`, whatever is selected by then.
+    crate::ai_tool_owner::ensure_profiles_of_turn()?;
 
     // Find the matching server by ID and extract password
     let profile = profiles
@@ -2286,6 +2336,7 @@ pub(crate) async fn create_temp_provider_expecting(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_ai_tool_approval(
     state: State<'_, ProviderState>,
     app_state: State<'_, AppState>,
@@ -2293,6 +2344,8 @@ pub async fn prepare_ai_tool_approval(
     args: Value,
     context_local_path: Option<String>,
     session_id: Option<String>,
+    expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<AiToolApprovalPreparation, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2305,6 +2358,11 @@ pub async fn prepare_ai_tool_approval(
             allow_session_grant: false,
         });
     }
+    // Refused here too, so the window never asks about a connection the turn
+    // is no longer on. The call checks again after the approval.
+    crate::ai_tool_owner::ensure_turn_account(&tool_name, &args, expected_account.as_deref())?;
+    crate::ai_tool_owner::ensure_turn_target(&state, &tool_name, &args, expected_gui_target)
+        .await?;
     // A change on a server named only in part, or on no saved server, is
     // refused before the window asks, so no approval is given for a server
     // the user did not name. The key binds the profiles from the same read.
@@ -2330,7 +2388,9 @@ pub async fn prepare_ai_tool_approval(
     )?;
     let allow_session_grant = allows_session_grant(&tool_name, &args);
     Ok(prepare_backend_approval_request(
-        session_id.as_deref(),
+        Some(&crate::ai_tool_owner::approval_session(
+            session_id.as_deref(),
+        )?),
         &tool_name,
         scope_key,
         session_scope_key,
@@ -2359,7 +2419,39 @@ pub async fn grant_ai_tool_approval(
     request_id: String,
     remember_for_session: bool,
     skip_native_dialog: bool,
+    turn_id: Option<String>,
 ) -> Result<AiToolApprovalGrantResponse, String> {
+    let stop = match turn_id.as_deref() {
+        Some(turn) => enter_turn_tool(turn).await,
+        None => CancellationToken::new(),
+    };
+    let granted = grant_approval(
+        app,
+        request_id,
+        remember_for_session,
+        skip_native_dialog,
+        stop,
+    )
+    .await;
+    if let Some(turn) = turn_id.as_deref() {
+        leave_turn_approval(turn).await;
+    }
+    granted
+}
+
+/// [`grant_ai_tool_approval`] of a turn `stop` ends.
+async fn grant_approval(
+    app: tauri::AppHandle,
+    request_id: String,
+    remember_for_session: bool,
+    skip_native_dialog: bool,
+    stop: CancellationToken,
+) -> Result<AiToolApprovalGrantResponse, String> {
+    const REFUSED: AiToolApprovalGrantResponse = AiToolApprovalGrantResponse {
+        approved: false,
+        grant_id: None,
+        remembered_for_session: false,
+    };
     let request = {
         let mut requests = AI_TOOL_APPROVAL_REQUESTS.lock().await;
         prune_ai_tool_approval_requests(&mut requests);
@@ -2370,6 +2462,19 @@ pub async fn grant_ai_tool_approval(
 
     if remember_for_session && !request.allow_session_grant {
         return Err("Session approval is not allowed for this AI tool.".to_string());
+    }
+
+    if stop.is_cancelled() {
+        return Ok(REFUSED);
+    }
+    // The request may come from before a change of account or a lock: whoever
+    // is there now is not the one it was made for.
+    if request.asked != crate::ai_approval_window::selection()
+        || tauri::Manager::try_state::<crate::master_password::MasterPasswordState>(&app)
+            .is_some_and(|app| app.is_locked())
+        || !crate::ai_tool_owner::approval_can_be_asked(&request.session_key)?
+    {
+        return Err(crate::ai_approval_window::selection_is_over());
     }
 
     // When the frontend already showed an approval panel (expert mode),
@@ -2389,15 +2494,14 @@ pub async fn grant_ai_tool_approval(
                 remember_for_session,
                 allow_session_grant: request.allow_session_grant,
             },
+            request.asked,
+            &stop,
+            || crate::ai_tool_owner::approval_can_be_asked(&request.session_key),
         )
         .await?;
 
         if !decision.approved {
-            return Ok(AiToolApprovalGrantResponse {
-                approved: false,
-                grant_id: None,
-                remembered_for_session: false,
-            });
+            return Ok(REFUSED);
         }
         // The window's "for the rest of this chat" box, honoured only for a
         // tool that allows it (never delete, trash, shell, extraction...).
@@ -2428,6 +2532,7 @@ pub async fn grant_ai_tool_approval(
             created_at_ms: current_time_ms(),
             expires_at_ms: current_time_ms().saturating_add(ttl_ms),
             remember_for_session,
+            asked: request.asked,
         },
     );
 
@@ -2504,6 +2609,22 @@ pub(crate) async fn leave_turn_tool(turn_id: &str) {
     }
 }
 
+/// [`leave_turn_tool`] for an approval. The call it was for has not come yet,
+/// so a turn Stop reached meanwhile keeps its flipped token for it.
+async fn leave_turn_approval(turn_id: &str) {
+    let mut turns = AI_TOOL_TURNS.lock().await;
+    if let Some(entry) = turns.get_mut(turn_id) {
+        entry.running = entry.running.saturating_sub(1);
+        if entry.running == 0 {
+            if entry.token.is_cancelled() {
+                entry.cancelled_at = Some(Instant::now());
+            } else {
+                turns.remove(turn_id);
+            }
+        }
+    }
+}
+
 /// Stop every tool of `turn_id`, running or not yet started. The token stays
 /// until the last running call of the turn leaves, then goes with it. A Stop
 /// that lands before the first call still records the turn: the entry, its
@@ -2551,6 +2672,8 @@ pub async fn execute_ai_tool(
     session_id: Option<String>,
     approval_grant_id: Option<String>,
     turn_id: Option<String>,
+    expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2569,6 +2692,8 @@ pub async fn execute_ai_tool(
         session_id,
         approval_grant_id,
         cancel,
+        expected_gui_target,
+        expected_account,
     )
     .await;
     if let Some(turn) = turn_id.as_deref() {
@@ -2590,12 +2715,17 @@ async fn execute_ai_tool_of_turn(
     session_id: Option<String>,
     approval_grant_id: Option<String>,
     cancel: Option<CancellationToken>,
+    expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // M9: a tool of a turn the user already stopped does not start, also not
     // its approval.
     if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
         return Err(crate::ai_core::tools::CANCELLED.to_string());
     }
+
+    // Before the saved profiles are read, and around the tool below.
+    crate::ai_tool_owner::ensure_turn_account(&tool_name, &args, expected_account.as_deref())?;
 
     // The saved profiles a change names, read once: the approval key binds
     // them, and the call reaches them by id with the identity they had then
@@ -2616,7 +2746,9 @@ async fn execute_ai_tool_of_turn(
             remote_context.as_deref(),
         )?;
         ensure_ai_tool_approval(
-            session_id.as_deref(),
+            Some(&crate::ai_tool_owner::approval_session(
+                session_id.as_deref(),
+            )?),
             &tool_name,
             &scope_key,
             &session_scope_key,
@@ -2648,9 +2780,26 @@ async fn execute_ai_tool_of_turn(
         session_id,
         cancel: cancel.clone(),
         approved_identities: std::collections::HashMap::new(),
+        gui_target: expected_gui_target,
     }
     .approved_for(&approved_targets);
-    let dispatch = crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned);
+    // After the approval, which can wait for as long as the window is open.
+    let dispatch = crate::ai_tool_owner::run_for_turn_account(
+        &tool_name,
+        &pinned,
+        expected_account.as_deref(),
+        crate::ai_tool_owner::run_on_turn_target(
+            &state,
+            &tool_name,
+            &pinned,
+            expected_gui_target,
+            async {
+                crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        ),
+    );
     match cancel {
         // The cancel point inside the tool ends a loop between two items; a
         // tool waiting on one request (a large remote read) ends here, the
@@ -2661,9 +2810,9 @@ async fn execute_ai_tool_of_turn(
         // its result is discarded.
         Some(token) => tokio::select! {
             _ = token.cancelled() => Err(crate::ai_core::tools::CANCELLED.to_string()),
-            res = dispatch => res.map_err(|e| e.to_string()),
+            res = dispatch => res,
         },
-        None => dispatch.await.map_err(|e| e.to_string()),
+        None => dispatch.await,
     }
 }
 
@@ -2770,6 +2919,24 @@ mod turn_cancel_tests {
         );
     }
 
+    /// Stop while the approval window is open: the approval ends before the
+    /// call it was for, which must still find the turn stopped.
+    #[tokio::test]
+    async fn a_turn_stopped_during_its_approval_refuses_the_call_after_it() {
+        let turn = format!("turn-{}", Uuid::new_v4());
+        let approval = enter_turn_tool(&turn).await;
+        cancel_turn_tools(&turn).await;
+        assert!(approval.is_cancelled(), "the window is not closed");
+        leave_turn_approval(&turn).await;
+        assert!(enter_turn_tool(&turn).await.is_cancelled());
+        leave_turn_tool(&turn).await;
+
+        let quiet = format!("turn-{}", Uuid::new_v4());
+        enter_turn_tool(&quiet).await;
+        leave_turn_approval(&quiet).await;
+        assert!(!AI_TOOL_TURNS.lock().await.contains_key(&quiet));
+    }
+
     /// The entry a Stop leaves for a turn that never calls has no call to
     /// drop it: it is pruned once it has sat idle past the keep, while a
     /// fresh record stays.
@@ -2838,6 +3005,7 @@ mod session_grant_tests {
                 created_at_ms: current_time_ms(),
                 expires_at_ms: current_time_ms() + AI_SESSION_GRANT_TTL_MS,
                 remember_for_session: true,
+                asked: request.asked,
             },
         );
     }
@@ -3008,6 +3176,7 @@ mod session_grant_tests {
                     created_at_ms: current_time_ms(),
                     expires_at_ms: current_time_ms() + AI_SESSION_GRANT_TTL_MS,
                     remember_for_session: true,
+                    asked: request.asked,
                 },
             );
             // The granted operation again: covered.
@@ -3200,6 +3369,7 @@ mod session_grant_tests {
                 created_at_ms: current_time_ms(),
                 expires_at_ms: current_time_ms() + AI_SESSION_GRANT_TTL_MS,
                 remember_for_session: true,
+                asked: crate::ai_approval_window::selection(),
             },
         );
         ensure_ai_tool_approval(
@@ -3256,6 +3426,7 @@ mod session_grant_tests {
             created_at_ms: 0,
             allow_session_grant,
             message: "m".into(),
+            asked: crate::ai_approval_window::selection(),
         };
         assert!(approval_window_required(true, &request(false)));
         assert!(approval_window_required(false, &request(false)));

@@ -75,14 +75,38 @@ test('real request pipeline preserves immutable session and does not force fast 
         calls.push([name, args]);
         if (name === 'prepare_ai_tool_approval') return { approvalRequired: true, requestId: 'request-one' };
         if (name === 'grant_ai_tool_approval') return { approved: true, grantId: 'grant-one' };
+        if (name === 'provider_gui_target_epoch') return 6;
         return { ok: true };
     } } });
     assert.deepEqual(result, { ok: true });
+    assert.deepEqual(calls.map(([name]) => name), ['prepare_ai_tool_approval', 'grant_ai_tool_approval', 'execute_ai_tool']);
     assert.equal(calls[0][1].sessionId, 'session-one');
     assert.equal(calls[2][1].sessionId, 'session-one');
     assert.deepEqual(calls[2][1].args, { intent: 'show_view', view: 'servers', timeout_ms: 1234 });
     assert.equal(calls[2][1].approvalGrantId, 'grant-one');
     assert.equal(calls[1][1].rememberForSession, false);
+});
+test('a request on the open connection is prepared and run on the one it was sent for', async () => {
+    const sent = async request => {
+        const calls = [];
+        let open = 6;
+        const executable = requestBody(request, 'session-one').replace("const { validateGuiRequest } = await import('/src/gui/controller.ts'); validateGuiRequest(request);", '');
+        await new Function('window', `return (async()=>{${executable}})()`)({ __TAURI_INTERNALS__: { invoke: async (name, args) => {
+            if (name === 'provider_gui_target_epoch') return open;
+            calls.push(args.expectedGuiTarget);
+            // Another connection opens while the approval is on screen.
+            if (name === 'prepare_ai_tool_approval') { open = 7; return { approvalRequired: false }; }
+            return { ok: true };
+        } } });
+        return calls;
+    };
+    for (const request of [{ name: 'navigate', args: { panel: 'remote', path: '/a' } }, { name: 'navigate', args: { panel: 'local', path: '/a' } },
+        { name: 'refresh', args: { panel: 'remote' } }, { name: 'select', args: { panel: 'remote', mode: 'all' } }, { name: 'disconnect' }, { name: 'aerosync_compare' }]) {
+        assert.deepEqual(await sent(request), [6, 6], request.name);
+    }
+    for (const request of [{ name: 'state' }, { name: 'refresh', args: { panel: 'local' } }, { name: 'connect', args: { profile_id: 'p' } }]) {
+        assert.deepEqual(await sent(request), [undefined, undefined], request.name);
+    }
 });
 test('help and malformed envelopes need no personal driver, fixture or running GUI', () => {
     const cli = new URL('./gui-controller-dev.mjs', import.meta.url);

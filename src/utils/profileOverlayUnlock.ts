@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import type { AeroCryptOverlayBinding, CryptSecretForm } from '../types';
+import { normCryptScope } from './cryptScope';
 
 export type ProviderCryptOverlayKind = 'rclone-crypt' | 'aerocrypt';
 
@@ -75,6 +76,10 @@ export interface OverlayActivationOwnership {
   generation: number;
   activationId: string;
   isCurrent: () => boolean;
+  /** The GUI target the applied overlay is, once it was applied. */
+  guiTarget?: number;
+  /** Told each GUI target the attempt leaves without an overlay on it. */
+  targetLeft?: (guiTarget: number) => void;
 }
 
 /** Stop before an obsolete activation can dispatch work or publish frontend state. */
@@ -82,4 +87,15 @@ export function assertOverlayActivationCurrent(ownership?: OverlayActivationOwne
   if (ownership && !ownership.isCurrent()) {
     throw new Error('LISTING_CANCELLED: overlay activation no longer owns the session');
   }
+}
+
+/** Whether the overlay a tab has is the one its profile's binding opens: the
+ *  same kind, in the same folder. Any other, opened from the dialog, is another
+ *  vault. `bound` is the profile's, placed as the session spells its paths. */
+export function isOverlayOfProfile(
+  bound: { kind: ProviderCryptOverlayKind; anchor: string | null } | null,
+  kind: ProviderCryptOverlayKind | null,
+  scope: string | null | undefined,
+): boolean {
+  return !!bound && bound.kind === kind && normCryptScope(bound.anchor) === normCryptScope(scope);
 }

@@ -1721,6 +1721,7 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
                 if (confirmDuringRead) confirmations.current += 1;
                 return [];
             },
+            liveConnectionOwner: async () => '1:1',
             confirmBackendConnection: vi.fn(),
             notify: { error: vi.fn() },
             t: (key: string) => key,
