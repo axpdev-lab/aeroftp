@@ -25,6 +25,7 @@ export {
     getAllProviders,
     getStableProviders,
     resolveS3Endpoint,
+    s3RegionFromPresetHost,
     resolveProfileS3Location,
     presetDefaultS3Region,
     presetNeedsUserEndpoint,

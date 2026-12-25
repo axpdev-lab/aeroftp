@@ -30,7 +30,7 @@ import {
 import { ProviderType, FtpTlsMode, isSshProtocol } from '../types';
 import { scpFallbackAllowed, withScpFallback } from '../utils/scpFallback';
 import { useTranslation } from '../i18n';
-import { getProviderById, resolveS3Endpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
+import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
 import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
@@ -1038,7 +1038,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                 onChange={(bucket, target) => {
                     // A bucket Fetch found in another region brings its region
                     // along (Telnyx answers only there), endpoint included.
-                    const region = hasRegionSelect ? regionFromDiscoveredTarget(target, options.region, regionField?.options) : undefined;
+                    const region = hasRegionSelect ? regionFromDiscoveredTarget(
+                        target, options.region, regionField?.options, s3RegionFromPresetHost(s3EndpointShown),
+                    ) : undefined;
                     if (!region) {
                         onChange({ ...options, bucket });
                         return;
