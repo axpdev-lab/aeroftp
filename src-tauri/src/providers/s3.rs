@@ -495,6 +495,20 @@ fn is_s3_directory_content_type(content_type: &str) -> bool {
     ct == "application/x-directory" || ct == "httpd/unix-directory"
 }
 
+/// Add every folder above `path` to `folders`, in the form `path` has:
+/// `/a/b/c.txt` adds `/a/b` and `/a`. It stops at one already there, whose
+/// own folders were added with it, so a long listing adds each folder once.
+fn note_folders_above(path: &str, folders: &mut std::collections::HashSet<String>) {
+    let mut rest = path;
+    while let Some((folder, _)) = rest.rsplit_once('/') {
+        if folder.is_empty() || folders.contains(folder) {
+            break;
+        }
+        folders.insert(folder.to_string());
+        rest = folder;
+    }
+}
+
 /// A HEAD that names a directory placeholder and carries no bytes. Callers
 /// still decide what a missing key or another status means.
 fn response_is_zero_byte_directory_marker(headers: &reqwest::header::HeaderMap) -> bool {
@@ -8537,6 +8551,23 @@ impl S3Provider {
         }
     }
 
+    /// FileLu lists the marker of the folder `sub/` as an empty object `sub`
+    /// beside that folder, so the folder showed twice, and a download or sync
+    /// of its parent refused the two entries of one name. The empty file goes
+    /// when the same listing holds a folder of exactly its name. `entries` is
+    /// the whole listing: the two rows can come in different pages.
+    fn drop_filelu_marker_rows(&self, entries: &mut Vec<RemoteEntry>) {
+        if !self.is_filelu_s3_endpoint() {
+            return;
+        }
+        let folders: std::collections::HashSet<String> = entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.name.clone())
+            .collect();
+        entries.retain(|entry| entry.is_dir || entry.size != 0 || !folders.contains(&entry.name));
+    }
+
     /// Whether the object FileLu's HEAD of `path` describes, given its
     /// `headers`, is a folder. FileLu keeps the marker of the folder `docs/`
     /// as the object `docs` and answers for either name, so `docs` looked
@@ -9570,6 +9601,8 @@ impl StorageProvider for S3Provider {
             }
         }
 
+        self.drop_filelu_marker_rows(&mut all_entries);
+
         // EF-22 (#266/#347): disambiguate S3 folder markers that would render
         // as phantom files. On gateways that strip the trailing slash from the
         // "<prefix>/" marker AND emit no CommonPrefixes (S3Drive), an empty
@@ -10284,7 +10317,11 @@ impl StorageProvider for S3Provider {
         const MAX_SEARCH_RESULTS: usize = 10_000;
 
         // Use ListObjectsV2 with prefix (no delimiter to get all recursive objects)
-        let mut all_entries = Vec::new();
+        let mut all_entries: Vec<RemoteEntry> = Vec::new();
+        // On FileLu the marker of a folder is listed as an empty file: the
+        // folders the listed keys are in tell which files those are.
+        let filelu = self.is_filelu_s3_endpoint();
+        let mut folders = std::collections::HashSet::new();
         let mut continuation_token: Option<String> = None;
 
         loop {
@@ -10405,6 +10442,9 @@ impl StorageProvider for S3Provider {
                                 if let Some(ref raw_key) = find_key {
                                     let key =
                                         &filen_decode_listed_key(raw_key.clone(), page_encoded);
+                                    if filelu {
+                                        note_folders_above(&format!("/{key}"), &mut folders);
+                                    }
                                     if !key.ends_with('/') {
                                         let name = key.rsplit('/').next().unwrap_or(key);
                                         if super::matches_find_pattern(name, pattern) {
@@ -10462,6 +10502,7 @@ impl StorageProvider for S3Provider {
             }
         }
 
+        all_entries.retain(|entry| entry.size != 0 || !folders.contains(&entry.path));
         Ok(all_entries)
     }
 
@@ -12431,6 +12472,20 @@ impl S3Provider {
                         status,
                         self.reply_text(&body)
                     )));
+                }
+            }
+        }
+
+        // A flat listing names no folder: the keys under one do.
+        if self.is_filelu_s3_endpoint() {
+            let mut folders = std::collections::HashSet::new();
+            for entry in &all_entries {
+                note_folders_above(&entry.path, &mut folders);
+            }
+            for entry in &mut all_entries {
+                if !entry.is_dir && entry.size == 0 && folders.contains(&entry.path) {
+                    let (name, path) = (entry.name.clone(), entry.path.clone());
+                    *entry = RemoteEntry::directory(name, path);
                 }
             }
         }
@@ -23065,6 +23120,78 @@ mod tests {
                 "{case}"
             );
             assert_eq!(objects.lock().unwrap()["copy/a.txt"].1, b"a", "{case}");
+        }
+    }
+
+    /// FileLu lists the marker of a folder as an empty file beside the folder
+    /// of the same name, so a download of the parent refused the two. One row
+    /// stays, whatever page each comes in; other files stay as they are.
+    #[tokio::test]
+    async fn a_filelu_folder_is_listed_once() {
+        let seed: &[(&str, &str, &[u8])] = &[
+            ("top/sub", FILELU_FOLDER, b""),
+            ("top/sub/x.txt", FILELU_PLAIN, b"x"),
+            // Sorts between `sub` and `sub/`: the pages below part the two.
+            ("top/sub-1.txt", FILELU_PLAIN, b"1"),
+            // Empty files, one of them named like the start of the folder.
+            ("top/su", FILELU_PLAIN, b""),
+            ("top/empty.txt", FILELU_PLAIN, b""),
+            // A file with bytes beside a folder of its name is a real file.
+            ("top/both", FILELU_PLAIN, b"bytes"),
+            ("top/both/y.txt", FILELU_PLAIN, b"y"),
+        ];
+        for page in [0, 1, 2, 3] {
+            let double = FileluDouble {
+                page,
+                ..FileluDouble::default()
+            };
+            let (mut provider, _objects, server) = spawn_filelu_s3(double, seed).await;
+            let rows = |entries: Vec<RemoteEntry>| {
+                let mut rows: Vec<(String, bool)> =
+                    entries.into_iter().map(|e| (e.path, e.is_dir)).collect();
+                rows.sort();
+                rows
+            };
+            let row = |path: &str, is_dir: bool| (path.to_string(), is_dir);
+            assert_eq!(
+                rows(provider.list("/top").await.unwrap()),
+                [
+                    row("/top/both", false),
+                    row("/top/both", true),
+                    row("/top/empty.txt", false),
+                    row("/top/su", false),
+                    row("/top/sub", true),
+                    row("/top/sub-1.txt", false),
+                ],
+                "page of {page}"
+            );
+            // The flat listing a sync scan reads: the marker is the folder.
+            let (flat, truncated) = provider.list_recursive("/top").await.unwrap();
+            assert!(!truncated);
+            assert_eq!(
+                rows(flat),
+                [
+                    row("/top/both", false),
+                    row("/top/both/y.txt", false),
+                    row("/top/empty.txt", false),
+                    row("/top/su", false),
+                    row("/top/sub", true),
+                    row("/top/sub-1.txt", false),
+                    row("/top/sub/x.txt", false),
+                ],
+                "page of {page}"
+            );
+            assert_eq!(
+                rows(provider.find("/top", "su*").await.unwrap()),
+                [row("/top/su", false), row("/top/sub-1.txt", false)],
+                "page of {page}"
+            );
+            // Another server can hold both, and both stay listed.
+            provider.force_filelu = false;
+            let kept = rows(provider.list("/top").await.unwrap());
+            assert!(kept.contains(&row("/top/sub", false)), "{kept:?}");
+            assert!(kept.contains(&row("/top/sub", true)), "{kept:?}");
+            server.abort();
         }
     }
 
