@@ -83875,7 +83875,7 @@ fn cli_tool_definitions() -> Vec<ftp_client_gui_lib::ai::AIToolDefinition> {
             "to" => ("string", "New remote path", true)
         }),
         tool!("server_exec", "Execute a file operation on a saved server. Creates a temporary connection using credentials from the vault, executes the operation, then disconnects. Passwords are resolved internally and never exposed. Operations: ls (list files), cat (read file content), stat (file metadata), find (search by pattern), df (disk usage/quota).", {
-            "server" => ("string", "Server name from server_list_saved (exact or partial match)", true),
+            "server" => ("string", "Exact name or id of a server from server_list_saved", true),
             "operation" => ("string", "Operation: ls, cat, stat, find, df", true),
             "path" => ("string", "Remote path for the operation (default: /)", false),
             "pattern" => ("string", "Search pattern (required for find)", false)
@@ -105050,6 +105050,18 @@ mod tests {
         assert_eq!(tool_danger_level("remote_list"), 1);
         assert_eq!(tool_danger_level("remote_read"), 2);
         assert_eq!(tool_danger_level("server_exec"), 2);
+    }
+
+    /// The schema offered a part of a name, which the call then refused: a tool
+    /// that may change a server runs only on one named exactly.
+    #[test]
+    fn server_exec_asks_for_the_exact_name_it_requires() {
+        let tools = cli_tool_definitions();
+        let tool = tools.iter().find(|tool| tool.name == "server_exec");
+        let server = &tool.unwrap().parameters["properties"]["server"]["description"];
+        let server = server.as_str().unwrap();
+        assert!(server.contains("Exact name or id"), "{server}");
+        assert!(!server.contains("partial"), "{server}");
     }
 
     /// Deep scan item 29 on the CLI: the prompt cut each value at 77
