@@ -9070,16 +9070,31 @@ impl S3Provider {
     }
 
     /// Delete the FileLu folder marker `name` if it is still an empty object:
-    /// bytes another client wrote there since are kept.
+    /// bytes another client wrote there since are kept. The delete carries the
+    /// ETag of the empty object. FileLu ignores that condition (measured live,
+    /// 2026-12-25), so there a write between the two requests is still lost.
     async fn delete_filelu_marker(&mut self, name: &str) -> Result<(), ProviderError> {
-        let path = format!("/{name}");
-        match self.stat_with_headers(&path).await {
-            Ok((_, headers)) if names_zero_length(&headers) => match self.delete(&path).await {
-                Err(ProviderError::NotFound(_)) => Ok(()),
-                other => other,
-            },
-            Ok(_) | Err(ProviderError::NotFound(_)) => Ok(()),
-            Err(error) => Err(error),
+        let headers = match self.stat_with_headers(&format!("/{name}")).await {
+            Ok((_, headers)) if names_zero_length(&headers) => headers,
+            Ok(_) | Err(ProviderError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let shown = listed_key_text(name, &self.sent_secrets());
+        let kept = |why: String| {
+            ProviderError::Other(format!("the folder marker {shown} was not deleted: {why}"))
+        };
+        let Some(etag) = single_etag_quoted(&headers) else {
+            return Err(kept("it has no ETag that tells it is unchanged".into()));
+        };
+        let marker = SourceValidation::EmptyMarker(etag);
+        match self.delete_if_match(name, &marker, true).await? {
+            StatusCode::OK
+            | StatusCode::ACCEPTED
+            | StatusCode::NO_CONTENT
+            | StatusCode::NOT_FOUND
+            // Written since: a file now, as when the HEAD finds bytes.
+            | StatusCode::PRECONDITION_FAILED => Ok(()),
+            status => Err(kept(format!("the server answered HTTP {status}"))),
         }
     }
 
@@ -10487,10 +10502,14 @@ impl StorageProvider for S3Provider {
 
         // Always include the directory marker itself (key with trailing slash).
         // MinIO and some S3-compatible providers create this marker on mkdir
-        // but list_keys_with_prefix may not return it as a regular key.
-        for marker in self.folder_marker_keys(path.trim_matches('/')).await? {
-            if !keys.contains(&marker) {
-                keys.push(marker);
+        // but list_keys_with_prefix may not return it as a regular key. That
+        // of FileLu can have become a file: it goes below, on its own check.
+        let filelu = self.is_filelu_s3_endpoint();
+        if !filelu {
+            for marker in self.folder_marker_keys(path.trim_matches('/')).await? {
+                if !keys.contains(&marker) {
+                    keys.push(marker);
+                }
             }
         }
 
@@ -10504,6 +10523,9 @@ impl StorageProvider for S3Provider {
         // request. Delete the current version of each key (no version id).
         let objects: Vec<(String, Option<String>)> = keys.into_iter().map(|k| (k, None)).collect();
         self.batch_delete_objects(&objects).await?;
+        if filelu {
+            self.delete_filelu_marker(path.trim_matches('/')).await?;
+        }
         // A gateway can expose previously hidden children after deletion of
         // a conflicting object. Never report a complete purge with leftovers.
         if !self.list_keys_with_prefix(&prefix).await?.is_empty() {
@@ -23703,11 +23725,25 @@ mod tests {
         refuse_batch: bool,
         /// The copy of this key answers 403.
         refuse_copy_of: Option<&'static str>,
+        /// Another client writes this key right before its DELETE arrives.
+        late_write: Option<&'static str>,
+        /// What a DELETE with `If-Match` does.
+        if_match: IfMatch,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    enum IfMatch {
+        #[default]
+        Ignored,
+        Honored,
+        /// 501.
+        Refused,
     }
 
     /// FileLu's S3 gateway as measured: HEAD, GET, PUT and DELETE take
-    /// `name/` and `name` for the same object, listings name it `name`, and
-    /// the batch delete removes the exact key only.
+    /// `name/` and `name` for the same object, listings name it `name`, the
+    /// batch delete removes the exact key only, and a DELETE ignores
+    /// `If-Match`.
     async fn spawn_filelu_s3(
         double: FileluDouble,
         seed: &[(&str, &str, &[u8])],
@@ -23854,6 +23890,19 @@ mod tests {
                                 .unwrap()
                         }
                         Method::DELETE => {
+                            if double.late_write == Some(key.as_str()) {
+                                store.insert(key.clone(), (content_type, b"late".to_vec()));
+                            }
+                            if let Some(expected) = header("if-match") {
+                                let now = store.get(&key).map(|(_, data)| etag(data));
+                                match double.if_match {
+                                    IfMatch::Refused => return answer(501, String::new()),
+                                    IfMatch::Honored if now.as_ref() != Some(&expected) => {
+                                        return answer(412, String::new());
+                                    }
+                                    _ => {}
+                                }
+                            }
                             store.remove(&key);
                             answer(204, String::new())
                         }
@@ -24149,6 +24198,47 @@ mod tests {
             let objects = objects.lock().unwrap();
             assert_eq!(objects["moved"], (FILELU_FOLDER.to_string(), Vec::new()));
             assert_eq!(objects["moved/sub/b.txt"].1, b"b", "{case}");
+        }
+    }
+
+    /// Another client writes a file at the name of a folder's marker after it
+    /// was read as empty: the delete is for the empty object, so where the
+    /// server checks it the file stays. Where it refuses the check the marker
+    /// stays, and the error says so. By a rename and by a removal.
+    #[tokio::test]
+    async fn a_filelu_marker_that_became_a_file_is_kept() {
+        for if_match in [IfMatch::Honored, IfMatch::Refused] {
+            for renames in [true, false] {
+                let case = format!("{if_match:?}, rename {renames}");
+                let honored = if_match == IfMatch::Honored;
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        late_write: honored.then_some("docs"),
+                        if_match,
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = match renames {
+                    true => provider.rename("/docs", "/moved").await,
+                    false => provider.rmdir_recursive("/docs").await,
+                };
+                server.abort();
+                assert_eq!(done.is_ok(), honored, "{case}: {done:?}");
+                let objects = objects.lock().unwrap();
+                let expected: &[u8] = if honored { b"late" } else { b"" };
+                assert_eq!(
+                    objects.get("docs").map(|(_, data)| data.as_slice()),
+                    Some(expected),
+                    "{case}"
+                );
+                assert!(!objects.contains_key("docs/a.txt"), "{case}");
+                assert_eq!(objects.contains_key("moved/a.txt"), renames, "{case}");
+            }
         }
     }
 
