@@ -12,7 +12,7 @@
 #![cfg(windows)]
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -3543,13 +3543,23 @@ fn apply_verified_entries(
 /// Marks `item` as not in sync when it is part of the sync scope of `root`.
 /// `Ok(false)` leaves an excluded, foreign or skipped item alone.
 fn mark_item_pending(root: &Path, item: &Path, root_file_id: i64) -> Result<bool, String> {
+    let filter = CombinedSyncTreeFilter::load(root, None)?;
+    mark_item_pending_in(root, item, root_file_id, &filter)
+}
+
+/// [`mark_item_pending`] with the rules of the sync scope already read.
+fn mark_item_pending_in(
+    root: &Path,
+    item: &Path,
+    root_file_id: i64,
+    filter: &CombinedSyncTreeFilter,
+) -> Result<bool, String> {
     if !ancestors_within_sync_root_are_safe(root, item, root_file_id)? {
         return Ok(false);
     }
     let Some(entry) = classify_tree_entry(root, item, root_file_id, TreeWalkMode::Sync)? else {
         return Ok(false);
     };
-    let filter = CombinedSyncTreeFilter::load(root, None)?;
     if !matches!(
         filter.path_disposition(root, item, entry.is_dir),
         PackagedTreeSyncDisposition::Include
@@ -3558,6 +3568,55 @@ fn mark_item_pending(root: &Path, item: &Path, root_file_id: i64) -> Result<bool
     }
     set_in_sync_state(item, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
     Ok(true)
+}
+
+/// Takes the synced mark off each item a scan of `root` left out and off every
+/// folder around it, below the root: a scan before it may have certified them.
+/// What is not on this disk is passed over. A failure only costs the icon: it
+/// is counted and logged.
+fn mark_left_out_pending(
+    root: &Path,
+    root_file_id: i64,
+    left_out: &[PathBuf],
+    filter: &CombinedSyncTreeFilter,
+    stopped: impl Fn() -> bool,
+) {
+    // Once each, however many items one folder holds.
+    let mut items = BTreeSet::new();
+    for path in left_out {
+        let Some(relative) = relative_path_under_root(root, path) else {
+            continue;
+        };
+        let mut item = root.to_path_buf();
+        for part in Path::new(&relative).components() {
+            item.push(part);
+            items.insert(item.clone());
+        }
+    }
+    let mut failed = 0usize;
+    for item in items {
+        if stopped() {
+            break;
+        }
+        let gone = std::fs::symlink_metadata(&item)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if gone {
+            continue;
+        }
+        match mark_item_pending_in(root, &item, root_file_id, filter) {
+            Ok(true) => notify_explorer(&item),
+            Ok(false) => {}
+            Err(e) => {
+                if failed < 5 {
+                    warn!("Could not mark an item left out as pending: {e}");
+                }
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        warn!("{failed} item(s) left out of {root:?} may keep the synced mark");
+    }
 }
 
 /// Marks a synced directory and its root as not in sync.
@@ -3691,17 +3750,26 @@ pub fn update_packaged_directory_state_for_publication(
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
                     RootBadgeOutcome::Pending => {
-                        if !scope.verified_entries.is_empty() {
-                            let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
-                            if !filter.fail_closed {
-                                let _ = apply_verified_entries(
-                                    &root,
-                                    root_identity.1,
-                                    &scope.verified_entries,
-                                    &filter,
-                                    stopped,
-                                );
+                        let verified = &scope.verified_entries;
+                        let left_out = crate::sync_badge::left_out_but_links();
+                        let filter = if verified.is_empty() && left_out.is_empty() {
+                            None
+                        } else {
+                            match CombinedSyncTreeFilter::load(&root, Some(scope)) {
+                                Ok(filter) => Some(filter).filter(|filter| !filter.fail_closed),
+                                Err(e) if verified.is_empty() => {
+                                    warn!("What was left out of {root:?} keeps its mark: {e}");
+                                    None
+                                }
+                                Err(e) => return Err(e),
                             }
+                        };
+                        if let Some(filter) = &filter {
+                            let id = root_identity.1;
+                            let _ = apply_verified_entries(&root, id, verified, filter, stopped);
+                            // After the proofs: a folder can be verified and
+                            // still hold an item that was left out.
+                            mark_left_out_pending(&root, id, &left_out, filter, stopped);
                         }
                         set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
                         publish_root_status(
@@ -5087,6 +5155,62 @@ mod windows_tests {
             std::fs::read(root.join("edited.txt")).unwrap(),
             b"EDITED.txt"
         );
+    }
+
+    /// On a real sync root, a folder that was in sync is no longer so once an
+    /// item in it is left out, at any depth, and neither is the item; what is
+    /// next to them stays in sync, and an item that is not on this disk holds
+    /// nothing up.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_folder_around_an_item_left_out_is_no_longer_in_sync() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("album/deep")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let files = ["album/deep/twice.txt", "album/deep/one.txt"];
+        for name in files {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let _registered = LiveSyncRoot::register(root);
+        let root_id = path_dir_identity(root).unwrap().1;
+        let rules = PackagedExclusionRuleSet {
+            excluded_folders: Vec::new(),
+            exclude_patterns: Vec::new(),
+        };
+        let filter = CombinedSyncTreeFilter {
+            filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
+            fail_closed: false,
+        };
+        let folders = ["album", "album/deep", "other"];
+        for name in folders.into_iter().chain(files) {
+            let entry = VerifiedLocalEntry {
+                relative_path: name.to_string(),
+                is_dir: folders.contains(&name),
+                proof: capture_local_proof(&root.join(name)).unwrap(),
+            };
+            let certified = certify_single_verified_entry(root, root_id, &entry, &filter);
+            assert_eq!(certified, Ok(Some(root.join(name))));
+        }
+        for name in folders.into_iter().chain(files) {
+            assert!(is_marked_in_sync(&root.join(name)), "setup: {name}");
+        }
+
+        let left_out = [
+            root.join("album/deep/twice.txt"),
+            root.join("other-gone/only-on-the-server.txt"),
+            PathBuf::from(r"C:\elsewhere\twice.txt"),
+        ];
+        mark_left_out_pending(root, root_id, &left_out, &filter, || false);
+        for (name, in_sync) in [
+            ("album", false),
+            ("album/deep", false),
+            ("album/deep/twice.txt", false),
+            ("album/deep/one.txt", true),
+            ("other", true),
+        ] {
+            assert_eq!(is_marked_in_sync(&root.join(name)), in_sync, "{name}");
+        }
     }
 
     /// On a real sync root, what the rules leave out carries Windows' excluded
