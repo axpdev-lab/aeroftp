@@ -13753,6 +13753,7 @@ pub(crate) mod baseline_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn an_upload_held_open_by_a_writer_is_in_sync_without_a_proof() {
+        let _store = StoreProofs::hold();
         let root = tempfile::tempdir().expect("local root");
         let file = root.path().join("f.txt");
         std::fs::write(&file, b"payload").unwrap();
@@ -13778,6 +13779,7 @@ pub(crate) mod baseline_tests {
     async fn an_edit_under_the_upload_stamp_is_never_read_as_identical() {
         use crate::cloud_filter_packaged::EDIT_UNDER_STAMP;
         use std::io::Write;
+        let _store = StoreProofs::hold();
         for (restores, expected, unsettled) in [
             (true, SyncStatus::LocalNewer, vec![]),
             (false, SyncStatus::Conflict, vec!["f.txt"]),

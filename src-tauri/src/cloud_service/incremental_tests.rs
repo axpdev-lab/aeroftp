@@ -4457,35 +4457,41 @@ fn assert_folder_left_out(
     assert!(!saved.files.contains_key(folder));
 }
 
-/// An empty remote folder this computer cannot hold, here for the length of its
-/// name, is reported and does not keep the cycle's other work from being saved.
+/// An empty remote folder that cannot be created here, for a parent that is
+/// read-only, is reported and does not keep the cycle's other work from being
+/// saved.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_folder_that_cannot_be_created_here_does_not_fail_the_cycle() {
+fn a_folder_whose_parent_is_read_only_does_not_fail_the_cycle() {
+    use std::os::unix::fs::PermissionsExt;
+    if !crate::cloud_service::baseline_tests::a_folder_can_be_closed() {
+        return;
+    }
     run_with_isolated_sync_index(|| async {
         let root = tempfile::tempdir().unwrap();
         let config = pair(root.path());
-        let long = "d".repeat(300);
-        assert!(
-            std::fs::create_dir(root.path().join(&long)).is_err(),
-            "setup: this disk refuses the name"
-        );
+        let closed = root.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        mode(0o555).unwrap();
         let mut remote = MemRemote::new();
-        let there = format!("/remote/{long}");
-        remote.state().dirs.insert(there.clone());
-        remote.state().listed_dirs.insert(there);
+        for there in ["/remote/closed", "/remote/closed/new"] {
+            remote.state().dirs.insert(there.into());
+            remote.state().listed_dirs.insert(there.into());
+        }
         remote.put("/remote/note.txt", b"note", SYNCED_AT);
         let svc = CloudService::new();
         svc.init(config.clone()).await;
-        let result = svc
-            .perform_full_sync_with_provider(&mut remote)
-            .await
-            .unwrap();
+        let result = svc.perform_full_sync_with_provider(&mut remote).await;
+        mode(0o755).unwrap();
+        let result = result.unwrap();
+        assert!(!closed.join("new").exists(), "setup: refused");
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(
             std::fs::read(root.path().join("note.txt")).unwrap(),
             b"note"
         );
-        assert_folder_left_out(&config, &result, &long, "note.txt");
+        assert_folder_left_out(&config, &result, "closed/new", "note.txt");
     });
 }
 
@@ -7355,7 +7361,9 @@ fn round5_fallback_ack_filtering_and_keepboth_pre_promotion_mutations() {
         }
 
         // R5-2e: Root changed after set-aside succeeded -> early exit sets wrote_local_files == true
-        //        and keeps recovery fence active.
+        //        and keeps recovery fence active. Windows does not rename a folder in
+        //        which a download has files open.
+        #[cfg(not(windows))]
         {
             let outer = tempfile::tempdir().unwrap();
             let root = outer.path().join("active_root");
