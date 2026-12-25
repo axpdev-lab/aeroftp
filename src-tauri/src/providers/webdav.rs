@@ -2022,10 +2022,18 @@ fn parse_nextcloud_file_id_listing(xml: &str) -> Result<Vec<ListedFileId>, Provi
             Ok(Event::GeneralRef(ref event)) => {
                 if let Some(ch) = super::xml_text::xml_entity_to_str(event.as_ref()) {
                     if let Some(ref tag) = current_tag {
-                        if tag == "href" && !in_propstat {
+                        if tag == "status" && in_propstat {
+                            propstat_status.push_str(&ch);
+                        } else if tag == "status" {
+                            response_status.push_str(&ch);
+                        } else if tag == "href" && !in_propstat {
                             href.push_str(&ch);
                         } else if tag == "fileid" && in_propstat {
                             staged_id.push_str(&ch);
+                        } else if tag == "getcontentlength" && in_propstat {
+                            staged_size.push_str(&ch);
+                        } else if tag == "getlastmodified" && in_propstat {
+                            staged_modified.push_str(&ch);
                         } else if tag == "getetag" && in_propstat {
                             staged_etag.push_str(&ch);
                         }
@@ -4359,7 +4367,9 @@ impl WebDavProvider {
                     // names containing these characters are not silently truncated.
                     if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
                         if let Some(ref tag) = current_tag {
-                            if tag != "status" {
+                            if tag == "status" && in_propstat {
+                                propstat_status.push_str(&ch);
+                            } else {
                                 active_trash_buf(&mut kept, &mut staged, in_propstat)
                                     .push_fragment(tag, &ch);
                             }
@@ -5332,6 +5342,7 @@ impl WebDavProvider {
         let mut getetag = String::new();
         let mut is_collection = false;
         let mut is_collection_by_iscollection = false;
+        let mut iscollection = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5369,6 +5380,9 @@ impl WebDavProvider {
                         | "getcontenttype" | "getetag" | "iscollection"
                             if in_response =>
                         {
+                            if local == "iscollection" {
+                                iscollection.clear();
+                            }
                             current_tag = Some(local);
                         }
                         _ => {}
@@ -5501,6 +5515,12 @@ impl WebDavProvider {
                         "resourcetype" if in_resourcetype => {
                             in_resourcetype = false;
                         }
+                        "iscollection" => {
+                            if current_tag.as_deref() == Some("iscollection") {
+                                is_collection_by_iscollection |= iscollection.trim() == "1";
+                                current_tag = None;
+                            }
+                        }
                         _ => {
                             if current_tag.as_deref() == Some(local.as_str()) {
                                 current_tag = None;
@@ -5524,9 +5544,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified.push_str(&raw),
                                 "getcontenttype" => getcontenttype.push_str(&raw),
                                 "getetag" => getetag.push_str(&raw),
-                                "iscollection" if raw.trim() == "1" => {
-                                    is_collection_by_iscollection = true;
-                                }
+                                "iscollection" => iscollection.push_str(&raw),
                                 _ => {}
                             }
                         }
@@ -5543,6 +5561,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified.push_str(&ch),
                                 "getcontenttype" => getcontenttype.push_str(&ch),
                                 "getetag" => getetag.push_str(&ch),
+                                "iscollection" => iscollection.push_str(&ch),
                                 _ => {}
                             }
                         }
@@ -5563,9 +5582,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified = text,
                                 "getcontenttype" => getcontenttype = text,
                                 "getetag" => getetag = text,
-                                "iscollection" if text == "1" => {
-                                    is_collection_by_iscollection = true;
-                                }
+                                "iscollection" => iscollection.push_str(&text),
                                 _ => {}
                             }
                         }
@@ -15207,6 +15224,72 @@ exit 1
             )),
             None
         );
+    }
+
+    /// Requested 141: a value split by a reference is one value. The folder
+    /// mark `iscollection` was read piece by piece: a `1` written as a
+    /// reference left a folder listed as a file, and a `10` listed a file as a
+    /// folder.
+    #[test]
+    fn a_folder_mark_split_by_a_reference_is_read_whole() {
+        let provider = WebDavProvider::new(test_config("https://example.com/dav"))
+            .expect("Failed to create WebDavProvider");
+        for (mark, is_dir) in [
+            ("&#49;", true),
+            ("1", true),
+            ("<![CDATA[1]]>", true),
+            ("1&#48;", false),
+            ("0", false),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/docs</d:href><d:propstat><d:prop><d:displayname>docs</d:displayname><d:iscollection>{mark}</d:iscollection></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            );
+            let entries = provider.parse_propfind_response(&xml, "/dav").unwrap();
+            assert_eq!(entries.len(), 1, "{mark}");
+            assert_eq!(entries[0].is_dir, is_dir, "{mark}");
+        }
+    }
+
+    /// The same in the file-id listing: each status, the size and the date.
+    #[test]
+    fn a_file_id_listing_joins_values_split_by_a_reference() {
+        let answer = |response_status: &str, propstat_status: &str| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/a.txt</d:href>{response_status}<d:propstat><d:prop><oc:fileid>7</oc:fileid><d:getcontentlength>1&#50;3</d:getcontentlength><d:getlastmodified>Mon, 0&#49; Jan 2026 12:00:00 GMT</d:getlastmodified></d:prop><d:status>{propstat_status}</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        for (response_status, propstat_status) in [
+            ("", "HTTP/1.1 200 OK"),
+            ("", "HTTP/1.1 2&#48;0 OK"),
+            (
+                "<d:status>HTTP/1.1 2&#48;0 OK</d:status>",
+                "HTTP/1.1 200 OK",
+            ),
+        ] {
+            let case = format!("{response_status:?} {propstat_status:?}");
+            let rows =
+                parse_nextcloud_file_id_listing(&answer(response_status, propstat_status)).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].file_id, "7", "{case}");
+            assert_eq!(rows[0].size, Some(123), "{case}");
+            assert_eq!(
+                rows[0].modified.as_deref(),
+                Some("Mon, 01 Jan 2026 12:00:00 GMT"),
+                "{case}"
+            );
+        }
+    }
+
+    /// The same in the trash listing: a status that lost a piece dropped the
+    /// deleted file from it.
+    #[test]
+    fn a_trash_listing_joins_a_status_split_by_a_reference() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href>/remote.php/dav/trashbin/user/trash/a.txt.d1700000000</d:href><d:propstat><d:prop><nc:trashbin-filename>a.txt</nc:trashbin-filename><d:getcontentlength>10</d:getcontentlength></d:prop><d:status>HTTP/1.1 2&#48;0 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let entries = provider.parse_trashbin_response(xml).unwrap();
+        let rows: Vec<(&str, u64)> = entries.iter().map(|e| (e.name.as_str(), e.size)).collect();
+        assert_eq!(rows, [("a.txt", 10)]);
     }
 
     /// CR-536 regression, Nextcloud trashbin parser: same whitespace-only

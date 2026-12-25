@@ -11204,13 +11204,13 @@ impl StorageProvider for S3Provider {
             let mut v_last_modified: Option<String> = None;
             let mut v_size: Option<String> = None;
             // Tigris flags an entry of its soft-delete bin `SoftDeleted` (C4).
-            let mut v_soft_deleted = false;
+            let mut v_soft_deleted = String::new();
 
             // A key past this one (`a.txt.bak` after `a.txt`) was listed.
             let mut past_the_key = false;
             let mut document_closed = false;
             // Pagination fields
-            let mut is_truncated = false;
+            let mut is_truncated = String::new();
             let mut next_key_marker: Option<String> = None;
             let mut next_version_id_marker: Option<String> = None;
             let mut in_is_truncated = false;
@@ -11230,9 +11230,12 @@ impl StorageProvider for S3Provider {
                                 v_is_latest = None;
                                 v_last_modified = None;
                                 v_size = None;
-                                v_soft_deleted = false;
+                                v_soft_deleted.clear();
                             }
-                            "IsTruncated" => in_is_truncated = true,
+                            "IsTruncated" => {
+                                in_is_truncated = true;
+                                is_truncated.clear();
+                            }
                             "NextKeyMarker" => in_next_key_marker = true,
                             "NextVersionIdMarker" => in_next_version_id_marker = true,
                             _ => {
@@ -11256,7 +11259,7 @@ impl StorageProvider for S3Provider {
                         }
 
                         if in_is_truncated {
-                            is_truncated = text.trim() == "true";
+                            is_truncated.push_str(text);
                         }
                         if in_next_key_marker {
                             next_key_marker
@@ -11283,7 +11286,7 @@ impl StorageProvider for S3Provider {
                                     .push_str(text),
                                 "Size" => v_size.get_or_insert_with(String::new).push_str(text),
                                 "SoftDeleted" => {
-                                    v_soft_deleted = text.trim().eq_ignore_ascii_case("true");
+                                    v_soft_deleted.push_str(text);
                                 }
                                 _ => {}
                             }
@@ -11291,6 +11294,9 @@ impl StorageProvider for S3Provider {
                     }
                     Ok(Event::GeneralRef(ref e)) => {
                         if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                            if in_is_truncated {
+                                is_truncated.push_str(&ch);
+                            }
                             if in_next_key_marker {
                                 next_key_marker
                                     .get_or_insert_with(String::new)
@@ -11314,6 +11320,7 @@ impl StorageProvider for S3Provider {
                                         .get_or_insert_with(String::new)
                                         .push_str(&ch),
                                     "Size" => v_size.get_or_insert_with(String::new).push_str(&ch),
+                                    "SoftDeleted" => v_soft_deleted.push_str(&ch),
                                     _ => {}
                                 }
                             }
@@ -11337,7 +11344,9 @@ impl StorageProvider for S3Provider {
                                     if listed != key {
                                         past_the_key = true;
                                     }
-                                    if listed == key && !v_soft_deleted {
+                                    let soft_deleted =
+                                        v_soft_deleted.trim().eq_ignore_ascii_case("true");
+                                    if listed == key && !soft_deleted {
                                         // Every row names its version (`null`
                                         // in a bucket never versioned): a row
                                         // without one would be acted on as
@@ -11411,7 +11420,7 @@ impl StorageProvider for S3Provider {
                 break;
             }
             match next_versions_page(
-                is_truncated,
+                is_truncated.trim() == "true",
                 next_key_marker,
                 next_version_id_marker,
                 &mut sent_markers,
@@ -12948,7 +12957,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
     let mut e_size: Option<String> = None;
 
     // Pagination fields
-    let mut is_truncated = false;
+    let mut is_truncated = String::new();
     let mut next_key_marker: Option<String> = None;
     let mut next_version_id_marker: Option<String> = None;
     let mut in_is_truncated = false;
@@ -12972,7 +12981,10 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
                         e_last_modified = None;
                         e_size = None;
                     }
-                    "IsTruncated" => in_is_truncated = true,
+                    "IsTruncated" => {
+                        in_is_truncated = true;
+                        is_truncated.clear();
+                    }
                     "NextKeyMarker" => in_next_key_marker = true,
                     "NextVersionIdMarker" => in_next_version_id_marker = true,
                     _ => {
@@ -12995,7 +13007,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
                 }
 
                 if in_is_truncated {
-                    is_truncated = text.trim() == "true";
+                    is_truncated.push_str(text);
                 }
                 if in_next_key_marker {
                     next_key_marker
@@ -13023,6 +13035,9 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
             }
             Ok(Event::GeneralRef(ref e)) => {
                 if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                    if in_is_truncated {
+                        is_truncated.push_str(&ch);
+                    }
                     if in_next_key_marker {
                         next_key_marker
                             .get_or_insert_with(String::new)
@@ -13105,7 +13120,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
     // marker whole (a key is a name) and trims the opaque version id.
     Ok((
         entries,
-        is_truncated,
+        is_truncated.trim() == "true",
         next_key_marker,
         next_version_id_marker,
     ))
@@ -25379,6 +25394,62 @@ mod tests {
             matches!(&cut, Err(ProviderError::ParseError(m)) if m.contains("before its document closed")),
             "{cut:?}"
         );
+    }
+
+    /// Requested 141: `IsTruncated` and `SoftDeleted` split by a reference are
+    /// one value each. Read as their last piece, the first ended the history at
+    /// its first page and the second listed a deleted object as a version.
+    #[tokio::test]
+    async fn a_version_listing_joins_values_split_by_a_reference() {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            let row = |id: &str, latest: bool, more: &str| {
+                format!(
+                    "<Version><Key>a.txt</Key><VersionId>{id}</VersionId>\
+                     <IsLatest>{latest}</IsLatest>\
+                     <LastModified>2026-11-05T10:00:00.000Z</LastModified>\
+                     <Size>1</Size>{more}</Version>"
+                )
+            };
+            if uri.query().unwrap_or_default().contains("key-marker=") {
+                format!(
+                    "<ListVersionsResult><IsTruncated>false</IsTruncated>{}{}</ListVersionsResult>",
+                    row("v2", false, "<SoftDeleted>tr&#117;e</SoftDeleted>"),
+                    row("v1", false, "")
+                )
+            } else {
+                format!(
+                    "<ListVersionsResult><IsTruncated>tr&#117;e</IsTruncated>\
+                     <NextKeyMarker>a.txt</NextKeyMarker>\
+                     <NextVersionIdMarker>v3</NextVersionIdMarker>{}</ListVersionsResult>",
+                    row("v3", true, "")
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let listed = provider.list_versions("/a.txt").await;
+        server.abort();
+        let ids: Vec<String> = listed.unwrap().into_iter().map(|v| v.id).collect();
+        assert_eq!(ids, ["v3", "v1"]);
+    }
+
+    /// The same for the pages the trash is read from.
+    #[test]
+    fn a_page_of_object_versions_joins_a_truncated_mark_split_by_a_reference() {
+        for (mark, truncated) in [("tr&#117;e", true), ("true", true), ("fals&#101;", false)] {
+            let page = format!(
+                "<ListVersionsResult><IsTruncated>{mark}</IsTruncated>\
+                 <NextKeyMarker>k</NextKeyMarker></ListVersionsResult>"
+            );
+            assert_eq!(
+                parse_object_versions_page(&page).unwrap().1,
+                truncated,
+                "{mark}"
+            );
+        }
     }
 
     /// With the version listing denied the restore has no preflight to
