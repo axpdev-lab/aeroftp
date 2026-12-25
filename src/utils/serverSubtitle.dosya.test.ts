@@ -30,6 +30,13 @@ describe('a native Dosya card', () => {
 
     it('collapses to nothing when identifiers are hidden', () => {
         expect(getServerSubtitle(profile({ bucket: 'ws_team' }), { showUsername: false })).toBe('');
+        expect(getServerSubtitle(profile({ bucket: 'ws_team' }), { credentialsMasked: true, showUsername: false })).toBe('');
+    });
+
+    it('masks the workspace when credentials are masked', () => {
+        expect(getServerSubtitle(profile({ bucket: 'ws_team' }), { credentialsMasked: false })).toBe('ws_team');
+        expect(getServerSubtitle(profile({ bucket: 'ws_team' }), { credentialsMasked: true })).toBe('ws_***');
+        expect(getServerSubtitle(profile(), { credentialsMasked: true })).toBe('api***');
     });
 });
 
@@ -46,6 +53,8 @@ describe('the workspace of a native Dosya profile', () => {
         const changed = withDosyaWorkspace({ workspace_id: 'ws_cli', workspace: 'ws_url', manualTotalBytes: 5 }, ' ws_new ');
         expect(JSON.parse(JSON.stringify(changed))).toEqual({ workspace_id: 'ws_new', bucket: 'ws_new', manualTotalBytes: 5 });
         expect(dosyaWorkspace(withDosyaWorkspace(changed, ''))).toBeUndefined();
+        expect(dosyaWorkspace(withDosyaWorkspace({}, '\u0085ws_nel\u0085'))).toBe('ws_nel');
+        expect(dosyaWorkspace(withDosyaWorkspace({}, '\u0085'))).toBeUndefined();
     });
 
     it('is what the form shows and writes', () => {

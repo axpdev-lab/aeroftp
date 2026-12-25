@@ -1439,11 +1439,34 @@ describe('native Dosya keys', () => {
         [{ workspace_id: 'WS_1', bucket: 'ws_old' }, 'api:dosya:ws_1'],
         [{ workspace: ' ws_1 ' }, 'api:dosya:ws_1'],
         [{ bucket: 'ws_1' }, 'api:dosya:ws_1'],
+        [{ bucket: '\u0085ws_1\u0085' }, 'api:dosya:ws_1'],
+        [{ workspace_id: '\u0085WS_1\u0085' }, 'api:dosya:ws_1'],
+        [{ bucket: '\u0085' }, 'id:p1'],
         [{ bucket: 'ws_2' }, 'api:dosya:ws_2'],
         [{ bucket: '  ' }, 'id:p1'],
         [undefined, 'id:p1'],
     ])('%j keys as %s', (options, key) => {
         expect(getStorageDedupKey(make({ id: 'p1', protocol: 'dosya', providerId: 'dosya',
             host: 'api.dosya.dev', port: 443, username: 'api-key', options }))).toBe(key);
+    });
+
+    it('aggregates plain, space-padded and U+0085-padded workspaces as one drive', () => {
+        const plain = make({
+            id: 'p1', protocol: 'dosya', providerId: 'dosya', host: 'api.dosya.dev', port: 443,
+            username: 'api-key', options: { bucket: 'ws_1' }, used: 100, total: 500,
+        });
+        const spacePadded = make({
+            id: 'p2', protocol: 'dosya', providerId: 'dosya', host: 'api.dosya.dev', port: 443,
+            username: 'api-key', options: { bucket: ' ws_1 ' }, used: 100, total: 500,
+        });
+        const nelPadded = make({
+            id: 'p3', protocol: 'dosya', providerId: 'dosya', host: 'api.dosya.dev', port: 443,
+            username: 'api-key', options: { bucket: '\u0085ws_1\u0085' }, used: 100, total: 500,
+        });
+        const agg = aggregateByDedupKey([plain, spacePadded, nelPadded]);
+        expect(agg.profiles).toBe(3);
+        expect(agg.uniqueCount).toBe(1);
+        expect(agg.totalUsed).toBe(100);
+        expect(agg.totalTotal).toBe(500);
     });
 });

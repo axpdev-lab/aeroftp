@@ -84,7 +84,10 @@ export const getServerSubtitle = (
     // Dosya: the user is a fixed placeholder (the key is the password), so
     // the card names the workspace the profile opens, else the API host.
     if (proto === 'dosya') {
-        return showUsername ? (dosyaWorkspace(server.options) || host) : '';
+        if (!showUsername) return '';
+        const workspace = dosyaWorkspace(server.options);
+        if (workspace) return masked ? maskCredential(workspace) : workspace;
+        return host;
     }
 
     // Native API providers known to store opaque identifiers in `username`.
