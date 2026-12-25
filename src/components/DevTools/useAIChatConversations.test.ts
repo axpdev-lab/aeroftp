@@ -68,6 +68,7 @@ const backend = async (command: string, args: Record<string, unknown> = {}): Pro
                 messages: session.messages.slice(0, 2000).map((row) => ({ ...row, session_id: sessionId, role: 'user', tokens_in: 0, tokens_out: 0, model: null, created_at: 1 })),
                 branches: [...session.branches.keys()].map((branch) => ({ id: branch, name: branch, parent_message_id: 'm1', created_at: 1 })),
             };
+        case 'chat_history_update_session_title': if (session) session.title = title; return;
         case 'chat_history_delete_branch': return void session?.branches.delete(branchId);
         case 'chat_history_delete_session': return void db.sessions.delete(sessionId);
         case 'chat_history_clear_all': return db.sessions.clear();
@@ -196,6 +197,114 @@ describe('the open conversation and the history on disk', () => {
         await act(async () => chat.switchConversation({ id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
         expect(stored()).toEqual(['m1', 'm2', 'm3']);
         expect(await accountHistory.of(chat.messages, Promise.resolve('B'))).toEqual([]);
+    });
+
+    describe('left before what was said last is saved', () => {
+        const on = (id: string) => ids(db.sessions.get(id)?.messages);
+        const open = (id: string) => act(async () => chat.switchConversation({ id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
+        const say = (messages: Message[]) => act(async () => chat.setMessages(messages));
+        const newChat = () => act(async () => chat.startNewChat());
+
+        it('for another one, has it, with an answer as far as it came', async () => {
+            const first = chat.activeConversationId!;
+            await newChat();
+            await persist(said(7, 8));
+            const second = chat.activeConversationId!;
+            await say([...said(7), { ...said(8)[0], content: 'text 8, longer' }, ...said(9)]);
+            await open(first);
+            expect(db.sessions.get(second)?.messages.map(({ content }) => content)).toEqual(['text 7', 'text 8, longer', 'text 9']);
+            expect(on(first)).toEqual(['m1', 'm2']);
+            expect(ids(chat.messages as Row[])).toEqual(['m1', 'm2']);
+        });
+
+        it('for itself, still shows it', async () => {
+            await say(said(1, 2, 3));
+            await open(chat.activeConversationId!);
+            expect(ids(chat.messages as Row[])).toEqual(['m1', 'm2', 'm3']);
+        });
+
+        it('for a new one, has it, and keeps its title', async () => {
+            const id = chat.activeConversationId!;
+            db.sessions.get(id)!.title = 'renamed';
+            await act(async () => chat.loadChatHistory(true));
+            await newChat();
+            await open(id);
+            await say(said(1, 2, 3));
+            await newChat();
+            expect(on(id)).toEqual(['m1', 'm2', 'm3']);
+            expect(db.sessions.get(id)?.title).toBe('renamed');
+            expect(chat.messages).toEqual([]);
+            expect(chat.activeConversationId).toBeNull();
+            await persist(said(4));
+            expect(stored()).toEqual(['m4']);
+        });
+
+        it.each([['a new one', newChat, null], ['another one', () => open(first()), 'first']])('for %s, is in the history though it never was', async (_, leave, shown) => {
+            const id = first();
+            await newChat();
+            await say(said(9));
+            await leave();
+            expect([...db.sessions.values()].map(({ messages }) => ids(messages))).toEqual([['m1', 'm2'], ['m9']]);
+            expect(chat.activeConversationId).toBe(shown && id);
+            expect(chat.conversations).toHaveLength(2);
+        });
+        const first = () => [...db.sessions.keys()][0];
+
+        it('for a branch of it, has it, and so has the branch left for the main line', async () => {
+            const id = chat.activeConversationId!;
+            await say(said(1, 2, 3));
+            await act(async () => chat.forkConversation('m1'));
+            const own = chat.activeBranchId!;
+            expect(on(id)).toEqual(['m1', 'm2', 'm3']);
+            expect(chat.messages.map(({ content }) => content)).toEqual(['text 1']);
+            await say([...chat.messages, ...said(5)]);
+            await act(async () => chat.switchBranch(null));
+            expect(db.sessions.get(id)?.branches.get(own)?.map(({ content }) => content)).toEqual(['text 1', 'text 5']);
+            await say(said(1, 2, 3, 4));
+            await act(async () => chat.switchBranch(own));
+            expect(on(id)).toEqual(['m1', 'm2', 'm3', 'm4']);
+            expect(chat.messages.map(({ content }) => content)).toEqual(['text 1', 'text 5']);
+        });
+
+        it('has what was said while the other was read, too', async () => {
+            const first = chat.activeConversationId!;
+            await newChat();
+            await persist(said(7));
+            const second = chat.activeConversationId!;
+            const go = hold('chat_history_get_session', first);
+            let opening = Promise.resolve();
+            await act(async () => { opening = chat.switchConversation({ id: first, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }); });
+            await say(said(7, 8));
+            await act(async () => { go(); await opening; });
+            expect(on(second)).toEqual(['m7', 'm8']);
+            expect(chat.activeConversationId).toBe(first);
+        });
+
+        it('is not read again for one no longer asked for', async () => {
+            const first = chat.activeConversationId!;
+            await newChat();
+            vi.mocked(invoke).mockClear();
+            const go = hold('chat_history_get_session', first);
+            let opening = Promise.resolve();
+            await act(async () => { opening = chat.switchConversation({ id: first, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }); });
+            await newChat();
+            await say(said(7));
+            await act(async () => { go(); await opening; });
+            expect(vi.mocked(invoke).mock.calls.filter(([command, args]) => command === 'chat_history_get_session' && (args as { sessionId: string }).sessionId === first)).toHaveLength(1);
+            expect(ids(chat.messages as Row[])).toEqual(['m7']);
+        });
+
+        it.each([['a new one', newChat], ['itself', () => open(first())]])('does not come back once deleted, nor when left for %s', async (_, leave) => {
+            const id = chat.activeConversationId!;
+            await newChat();
+            await persist(said(7));
+            await open(id);
+            await say(said(1, 2, 3));
+            await act(async () => chat.handleDeleteConversation(id));
+            await leave();
+            expect([...db.sessions.values()].map(({ messages }) => ids(messages))).toEqual([['m7']]);
+            expect(chat.conversations.map((one) => one.id)).not.toContain(id);
+        });
     });
 
     describe('while another one is being opened', () => {
