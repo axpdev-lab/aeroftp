@@ -2276,7 +2276,60 @@ pub fn install_autostart(id: &str, start_now: bool) -> Result<(), String> {
     }
 
     let cli = locate_cli()?;
-    install_autostart_platform(&cli, &cfg, start_now)
+    install_autostart_with(
+        &cfg,
+        &load_registry().mounts,
+        read_installed_legacy_autostart_unit(id).as_deref(),
+        start_now,
+        uninstall_autostart_slot_platform,
+        |mount, start| install_autostart_platform(&cli, mount, start),
+    )
+}
+
+/// Install the entry of `cfg` in its own slot, and take away the one an older
+/// release left for it in the slot shared by the ids that look alike: it would
+/// still start the mount as it was before the edit. `legacy_unit` is the entry
+/// in that slot, where the system lets it be read. One of another of `mounts`
+/// stays; one that names none of them as they are now is written again for the
+/// other mount that starts at login from that slot.
+fn install_autostart_with(
+    cfg: &MountConfig,
+    mounts: &[MountConfig],
+    legacy_unit: Option<&str>,
+    start_now: bool,
+    remove_slot: impl FnOnce(&str, bool) -> Result<(), String>,
+    install: impl Fn(&MountConfig, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let legacy_slot = legacy_autostart_slot_key(&cfg.id);
+    if unique_autostart_slot_key(&cfg.id) != legacy_slot {
+        let others: Vec<&MountConfig> = mounts.iter().filter(|m| m.id != cfg.id).collect();
+        let sharing = others
+            .iter()
+            .find(|m| m.auto_start && legacy_autostart_slot_key(&m.id) == legacy_slot);
+        let kept = match legacy_unit {
+            Some(unit) => legacy_unit_is_of_one_of(unit, &others),
+            None => sharing.is_some(),
+        };
+        if !kept {
+            // A mount that is running runs on, as when its entry is rewritten.
+            remove_slot(&legacy_slot, start_now)?;
+            if let Some(other) = sharing {
+                install(other, false)?;
+            }
+        }
+    }
+    install(cfg, start_now)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn legacy_unit_is_of_one_of(unit: &str, mounts: &[&MountConfig]) -> bool {
+    autostart_unit_owner_id(unit, mounts).is_some_and(|id| mounts.iter().any(|m| m.id == id))
+}
+
+/// Only Linux reads the entry back.
+#[cfg(not(any(target_os = "linux", test)))]
+fn legacy_unit_is_of_one_of(_unit: &str, _mounts: &[&MountConfig]) -> bool {
+    false
 }
 
 fn read_installed_legacy_autostart_unit(id: &str) -> Option<String> {
@@ -2299,10 +2352,12 @@ fn apply_autostart_delete_action(deleted_id: &str, action: AutostartDeleteAction
             remove_legacy,
         } => {
             if remove_unique {
-                let _ = uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id), true);
             }
             if remove_legacy {
-                let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id), true);
             }
         }
         AutostartDeleteAction::ReplaceLegacyWith {
@@ -2310,11 +2365,12 @@ fn apply_autostart_delete_action(deleted_id: &str, action: AutostartDeleteAction
             replacement,
         } => {
             if remove_unique {
-                let _ = uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id), true);
             }
             // Replace the shared legacy unit with the surviving mount so the
             // deleted mount's folder is never mounted at next login (7AbgmR).
-            let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id));
+            let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id), true);
             if let Ok(cli) = locate_cli() {
                 let _ = install_autostart_platform(&cli, &replacement, true);
             }
@@ -2330,7 +2386,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
     let unique_slot = unique_autostart_slot_key(id);
     let legacy_slot = legacy_autostart_slot_key(id);
     if unique_slot != legacy_slot {
-        uninstall_autostart_slot_platform(&unique_slot)?;
+        uninstall_autostart_slot_platform(&unique_slot, true)?;
     }
     let registry = load_registry();
     let colliding_survivor = registry
@@ -2347,7 +2403,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
             let owned_by_survivor = autostart_unit_owner_id(&contents, &candidates)
                 .is_some_and(|owner| owner != id && registry.mounts.iter().any(|m| m.id == owner));
             if !owned_by_survivor {
-                let _ = uninstall_autostart_slot_platform(&legacy_slot);
+                let _ = uninstall_autostart_slot_platform(&legacy_slot, true);
                 if let Ok(cli) = locate_cli() {
                     let _ = install_autostart_platform(&cli, survivor, true);
                 }
@@ -2357,7 +2413,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
         let _ = survivor;
         return Ok(());
     }
-    uninstall_autostart_slot_platform(&legacy_slot)
+    uninstall_autostart_slot_platform(&legacy_slot, true)
 }
 
 /// Returns Some(reason) if autostart cannot be installed in the current
@@ -2446,24 +2502,26 @@ fn install_autostart_platform(
 
     run_systemctl(&["--user", "daemon-reload"])?;
     let unit_name = format!("aeroftp-mount-{}.service", slot);
-    run_systemctl(&systemd_enable_args(&unit_name, start_now))
+    run_systemctl(&systemd_args("enable", &unit_name, start_now))
 }
 
-/// `--now` starts a unit that is stopped, and leaves a running one as it is.
+/// `enable` with `--now` starts a unit that is stopped, and leaves a running
+/// one as it is; `disable` without it lets a running one run on.
 #[cfg(any(target_os = "linux", test))]
-fn systemd_enable_args(unit_name: &str, start_now: bool) -> Vec<&str> {
-    let mut args = vec!["--user", "enable"];
-    if start_now {
+fn systemd_args<'a>(verb: &'a str, unit_name: &'a str, now: bool) -> Vec<&'a str> {
+    let mut args = vec!["--user", verb];
+    if now {
         args.push("--now");
     }
     args.push(unit_name);
     args
 }
 
+/// Remove the entry in `slot`; `stop` also stops the mount it started.
 #[cfg(target_os = "linux")]
-fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(slot: &str, stop: bool) -> Result<(), String> {
     let unit_name = format!("aeroftp-mount-{}.service", slot);
-    let _ = run_systemctl(&["--user", "disable", "--now", &unit_name]);
+    let _ = run_systemctl(&systemd_args("disable", &unit_name, stop));
     let path = unit_path_for_slot(slot);
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| format!("Cannot remove systemd unit: {}", e))?;
@@ -2567,7 +2625,7 @@ fn install_autostart_platform(
 }
 
 #[cfg(windows)]
-fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(slot: &str, _stop: bool) -> Result<(), String> {
     let task = task_name_for_slot(slot);
     // #351: hidden_command avoids a console window flash on Windows.
     let _ = crate::hidden_command("schtasks")
@@ -2586,7 +2644,7 @@ fn install_autostart_platform(
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn uninstall_autostart_slot_platform(_slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(_slot: &str, _stop: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -2625,14 +2683,84 @@ mod tests {
     /// so parallel `cargo test` runs never interfere with each other's mounts.
     static TEST_ACTIVE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
+    /// A login entry written before each mount had a slot of its own is taken
+    /// away when the mount gets its new one: it would start the mount as it was
+    /// before the edit. The entry of another mount in that slot is not.
+    #[test]
+    fn a_new_login_entry_takes_away_the_one_of_an_older_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = |id: &str, remote: &str| MountConfig {
+            auto_start: true,
+            remote_path: remote.to_string(),
+            ..test_mount(id, dir.path())
+        };
+        let old_unit = |of: &MountConfig| {
+            render_systemd_unit(std::path::Path::new("/usr/bin/aeroftp-cli"), of)
+                .lines()
+                .filter(|line| !line.starts_with("# AeroFTP-Mount-ID:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let edited = mount("my.docs", "/new");
+        let before = old_unit(&mount("my.docs", "/old"));
+        let other = mount("my_docs", "/other");
+        let others_unit = old_unit(&other);
+        let both = [edited.clone(), other.clone()];
+        let done = |mounts: &[MountConfig], unit: Option<&str>, start_now: bool| {
+            let steps = std::cell::RefCell::new(Vec::new());
+            install_autostart_with(
+                &edited,
+                mounts,
+                unit,
+                start_now,
+                |slot, stop| {
+                    steps.borrow_mut().push(format!("remove {slot} {stop}"));
+                    Ok(())
+                },
+                |of, start| {
+                    steps
+                        .borrow_mut()
+                        .push(format!("install {} {start}", of.id));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            steps.into_inner()
+        };
+        let alone = &both[..1];
+        assert_eq!(
+            done(alone, Some(&before), false),
+            ["remove my_docs false", "install my.docs false"]
+        );
+        assert_eq!(
+            done(alone, None, true),
+            ["remove my_docs true", "install my.docs true"],
+            "a system that does not say what the entry starts"
+        );
+        for kept in [Some(others_unit.as_str()), None] {
+            assert_eq!(done(&both, kept, false), ["install my.docs false"]);
+        }
+        assert_eq!(
+            done(&both, Some(&before), false),
+            [
+                "remove my_docs false",
+                "install my_docs false",
+                "install my.docs false"
+            ],
+            "the slot goes back to the mount named so"
+        );
+        // An id that is its own slot has nothing left elsewhere.
+        assert_eq!(unique_autostart_slot_key(&other.id), "my_docs");
+    }
+
     #[test]
     fn a_rewritten_login_entry_does_not_start_the_mount() {
         assert_eq!(
-            systemd_enable_args("m.service", false),
+            systemd_args("enable", "m.service", false),
             ["--user", "enable", "m.service"]
         );
         assert_eq!(
-            systemd_enable_args("m.service", true),
+            systemd_args("enable", "m.service", true),
             ["--user", "enable", "--now", "m.service"]
         );
     }
