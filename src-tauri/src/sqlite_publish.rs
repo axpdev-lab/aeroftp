@@ -332,8 +332,9 @@ fn replace(new: &Path, live: &Path, copy: &Path) -> Result<Before, PublishError>
         _ => None,
     };
     match keep_and_copy(resized.as_deref().unwrap_or(new), live, copy) {
-        // Unless another process filled it before the lock.
-        Ok(()) if created && is_blank(copy)? => Ok(Before::Missing),
+        // Unless another process filled it before the lock. The import is in
+        // place by now: a copy that cannot be read is kept, not an error.
+        Ok(()) if created && is_blank(copy).unwrap_or(false) => Ok(Before::Missing),
         Ok(()) => Ok(Before::Copy(copy.to_path_buf())),
         Err(CopyError::Other(e)) => Err(e.into()),
         Err(CopyError::Damaged(e)) => {

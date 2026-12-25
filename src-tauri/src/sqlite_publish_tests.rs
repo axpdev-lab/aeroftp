@@ -314,6 +314,21 @@ fn a_refused_import_of_a_missing_database_leaves_an_empty_one() {
     assert_eq!(tables, 1, "what the app saved is lost");
 }
 
+/// The import is in place when the copy is read: an error there would say that
+/// nothing changed.
+#[test]
+fn a_copy_that_cannot_be_read_does_not_refuse_a_published_database() {
+    let b = bench(4096, WAL);
+    std::fs::remove_file(&b.live).unwrap();
+    let copy = b.copy.clone();
+    after_next_keep(move || std::fs::write(copy, [0x5a; 9000]).map_err(|e| e.to_string()));
+    let before = publish(&b.new, &b.live, &b.copy)
+        .unwrap_or_else(|e| panic!("refused, and written all the same: {}", e.text));
+    assert_eq!(before, Before::Copy(b.copy.clone()));
+    assert_eq!(count(&Connection::open(&b.live).unwrap(), "new"), 300);
+    assert_eq!(std::fs::read(&b.copy).unwrap(), [0x5a; 9000]);
+}
+
 /// A dump of no bytes passes the check of a whole database, and published it
 /// would empty the one in place.
 #[test]
