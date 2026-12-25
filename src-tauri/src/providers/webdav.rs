@@ -1169,6 +1169,10 @@ fn path_violates_root(path: &str, boundary: Option<&str>) -> bool {
     path_trimmed != root_trimmed && !path_trimmed.starts_with(&format!("{root_trimmed}/"))
 }
 
+fn first_step(path: &str) -> Option<&str> {
+    path.split('/').find(|step| !step.is_empty())
+}
+
 /// WebDAV Storage Provider
 #[derive(Clone)]
 pub struct WebDavProvider {
@@ -2319,24 +2323,21 @@ impl WebDavProvider {
     /// root found at connect, as `list` and every other verb read it. `None`
     /// leaves the path to the boundary check of `cd` as written: a root that is
     /// the start folder the user wrote keeps out what is not under it, a path
-    /// that starts from the root's own first step (`/remote.php/...`) is spelled
-    /// from the top of the server, and `.` or `..` steps could climb out.
+    /// already under the root is in its full form, and `.` or `..` steps could
+    /// climb out.
     fn short_path_under_found_root(&self, path: &str) -> Option<String> {
-        let first_step = |path: &str| {
-            path.split('/')
-                .find(|step| !step.is_empty())
-                .map(str::to_string)
-        };
         let root = self
             .server_root
             .as_deref()
             .filter(|_| self.root_found_at_connect)?;
-        let first = first_step(path).filter(|_| path.starts_with('/'))?;
         let climbs = path.split('/').any(|step| step == "." || step == "..");
-        if climbs || Some(first) == first_step(root) {
-            return None;
-        }
-        Some(self.resolve_root(path))
+        let short = path.starts_with('/')
+            && first_step(path).is_some()
+            && path_violates_root(
+                &self.boundary_form(path, false),
+                Some(&self.boundary_form(root, false)),
+            );
+        (short && !climbs).then(|| self.resolve_root(path))
     }
 
     /// The URL a profile's start folder is requested at (`build_url` of its
@@ -5614,6 +5615,8 @@ impl WebDavProvider {
         let mut buf = Vec::new();
         let mut current_tag: Option<String> = None;
         let mut in_resourcetype = false;
+        // The folder mark, read whole when its element ends, as in `list`.
+        let mut iscollection = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5645,6 +5648,9 @@ impl WebDavProvider {
                     }
                     if current_tag.as_deref() == Some(local.as_str()) {
                         current_tag = None;
+                        if std::mem::take(&mut iscollection).trim() == "1" {
+                            props.insert("_is_collection".to_string(), "true".to_string());
+                        }
                         // Values accumulated raw so entity-adjacent spaces
                         // survive; trim once here so scalar consumers (quota,
                         // dates) can parse without caring about indentation.
@@ -5658,8 +5664,8 @@ impl WebDavProvider {
                     if let Some(ref tag) = current_tag {
                         let raw = e.as_ref().to_string();
                         if !raw.trim().is_empty() {
-                            if tag == "iscollection" && raw.trim() == "1" {
-                                props.insert("_is_collection".to_string(), "true".to_string());
+                            if tag == "iscollection" {
+                                iscollection.push_str(&raw);
                             }
                             props
                                 .entry(tag.clone())
@@ -5672,8 +5678,8 @@ impl WebDavProvider {
                     if let Some(ref tag) = current_tag {
                         let text = e.as_ref().trim().to_string();
                         if !text.is_empty() {
-                            if tag == "iscollection" && text == "1" {
-                                props.insert("_is_collection".to_string(), "true".to_string());
+                            if tag == "iscollection" {
+                                iscollection.push_str(&text);
                             }
                             props.insert(tag.clone(), text);
                         }
@@ -5682,6 +5688,9 @@ impl WebDavProvider {
                 Ok(Event::GeneralRef(ref e)) => {
                     if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
                         if let Some(ref tag) = current_tag {
+                            if tag == "iscollection" {
+                                iscollection.push_str(&ch);
+                            }
                             props
                                 .entry(tag.clone())
                                 .and_modify(|v| v.push_str(&ch))
@@ -7093,6 +7102,11 @@ impl StorageProvider for WebDavProvider {
             .unwrap_or("/")
             .to_string();
         let under_found_root = self.short_path_under_found_root(path);
+        // `/remote.php/dav/files/someone` can also be meant from the top of the
+        // server: when the root holds no such folder, that is what it was.
+        let maybe_above_root = under_found_root.is_some() && first_step(path) == first_step(&root);
+        let above_root =
+            || ProviderError::InvalidPath(format!("Cannot navigate above WebDAV root: {root}"));
         let path = match &under_found_root {
             Some(composed) => composed.as_str(),
             None if path == "/" => root.as_str(),
@@ -7106,10 +7120,7 @@ impl StorageProvider for WebDavProvider {
         let relative_root = boundary.is_some_and(|b| !b.is_empty() && !b.starts_with('/'));
         let bounded = boundary.map(|b| self.boundary_form(b, relative_root));
         if path_violates_root(&self.boundary_form(path, relative_root), bounded.as_deref()) {
-            return Err(ProviderError::InvalidPath(format!(
-                "Cannot navigate above WebDAV root: {}",
-                boundary.unwrap_or("/")
-            )));
+            return Err(above_root());
         }
 
         // Verify the path exists and is a directory. `cd` only ever targets a
@@ -7161,6 +7172,7 @@ impl StorageProvider for WebDavProvider {
                     "{} is not a directory",
                     path
                 ))),
+                Ok(_) | Err(ProviderError::NotFound(_)) if maybe_above_root => Err(above_root()),
                 Ok(_) | Err(ProviderError::NotFound(_)) => {
                     Err(ProviderError::NotFound(path.to_string()))
                 }
@@ -15247,6 +15259,45 @@ exit 1
             let entries = provider.parse_propfind_response(&xml, "/dav").unwrap();
             assert_eq!(entries.len(), 1, "{mark}");
             assert_eq!(entries[0].is_dir, is_dir, "{mark}");
+            // `stat` and `cd` read the same mark in a Depth 0 answer.
+            let props = provider.extract_xml_properties(&xml, "/dav/docs").unwrap();
+            assert_eq!(props.contains_key("_is_collection"), is_dir, "{mark}");
+        }
+    }
+
+    /// The same against a server: `cd` enters what `list` shows as a folder,
+    /// and nothing else.
+    #[tokio::test]
+    async fn cd_enters_the_folders_the_listing_marks_and_no_other() {
+        for (mark, is_dir) in [("&#49;", true), ("1&#48;", false)] {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/docs</d:href><d:propstat><d:prop><d:displayname>docs</d:displayname><d:iscollection>{mark}</d:iscollection></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    ),
+                )
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let listed = provider.list("/").await.unwrap();
+            let entered = provider.cd("/docs").await;
+            server.abort();
+            assert_eq!(listed.len(), 1, "{mark}");
+            assert_eq!(listed[0].is_dir, is_dir, "list, {mark}");
+            match entered {
+                Ok(()) => assert!(is_dir, "cd entered a file, {mark}"),
+                Err(ProviderError::InvalidPath(text)) if text.contains("not a directory") => {
+                    assert!(!is_dir, "cd refused a folder, {mark}: {text}")
+                }
+                Err(other) => panic!("{mark}: {other:?}"),
+            }
         }
     }
 
@@ -15526,6 +15577,44 @@ exit 1
                 NC_ROOT.trim_end_matches('/'),
                 "up from {written}"
             );
+        }
+    }
+
+    /// A folder of the user's can have the name the root starts with: `list`
+    /// opened it by its short path and `cd` refused it as above the root.
+    #[tokio::test]
+    async fn a_folder_named_as_the_first_step_of_a_found_root_opens_by_its_short_path() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[
+            ("remote.php", true),
+            ("remote.php/projects", true),
+            ("remote.php/projects/a.txt", false),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        for (short, content) in [
+            ("/remote.php", "projects"),
+            ("/remote.php/projects", "a.txt"),
+        ] {
+            assert_eq!(
+                listed_names(provider.list(short).await.unwrap()),
+                [content],
+                "setup, list opens {short}"
+            );
+            provider
+                .cd(short)
+                .await
+                .unwrap_or_else(|e| panic!("cd {short}: {e}"));
+            assert_eq!(
+                provider.pwd().await.unwrap(),
+                format!("{NC_ROOT}{}", &short[1..])
+            );
+            assert_eq!(listed_names(provider.list(".").await.unwrap()), [content]);
+        }
+        for above in ["/remote.php/dav/files", "/remote.php/dav/files/someoneelse"] {
+            let result = provider.cd(above).await;
+            assert!(refused_as_above_the_root(&result), "{above}: {result:?}");
         }
     }
 
@@ -19800,6 +19889,13 @@ mod error_text_tests {
             "A required certificate is not within its validity period when verifying against \
              the current system clock or the timestamp in the signed file. \
              (os error -2146762495)",
+            // CERT_E_INVALID_NAME
+            "Il certificato ha un nome non valido. (os error -2146762476)",
+            // CERT_E_REVOCATION_FAILURE, CRYPT_E_NO_REVOCATION_CHECK and
+            // CRYPT_E_REVOCATION_OFFLINE
+            "Impossibile continuare il processo di revoca. (os error -2146762482)",
+            "Impossibile controllare la revoca. (os error -2146885614)",
+            "Il server di revoca è offline. (os error -2146885613)",
         ] {
             assert!(names_a_refused_certificate(refusal), "{refusal}");
         }
