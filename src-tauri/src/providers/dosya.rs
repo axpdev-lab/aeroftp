@@ -2514,6 +2514,9 @@ impl DosyaProvider {
         what: &str,
     ) -> Result<String, ProviderError> {
         let body = serde_json::json!({ "folder_id": folder, "name": name });
+        // The lookups before this one waited: a Stop pressed meanwhile is
+        // seen before anything is written.
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .send(
                 Method::POST,
@@ -7686,6 +7689,28 @@ mod tests {
             };
             assert_eq!(live, [("dst.txt", expected)]);
         }
+    }
+
+    /// A Stop pressed while the copy still looks its paths up writes nothing.
+    #[tokio::test]
+    async fn a_stop_during_the_lookups_of_a_server_copy_copies_nothing() {
+        use crate::providers::copy_stop::{fixture::Seen, stoppable};
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        let seen = Arc::new(Seen::default());
+        let stop = Arc::clone(&seen);
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, _fs| {
+            if line.starts_with("GET /api/files?") {
+                stop.press_stop();
+            }
+        }));
+        let copied = stoppable(seen.as_ref(), provider.server_copy("/src.txt", "/dst.txt")).await;
+        assert!(
+            matches!(copied, Err(ProviderError::Cancelled)),
+            "{copied:?}"
+        );
+        assert_eq!(sent(&state, "POST "), 0, "{:?}", log_of(&state));
+        assert_eq!(state.lock().unwrap().files.len(), 1);
     }
 
     /// A Stop pressed while an overwriting copy swaps the two files does not
