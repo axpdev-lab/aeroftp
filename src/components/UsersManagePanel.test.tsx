@@ -255,12 +255,17 @@ it('Enter and Space on the opened panel do not reach the file-manager shortcuts 
 });
 
 it.each([
-    [true, 'tells to reconnect when the open connection did not survive the password change'],
-    [false, 'says nothing when the connection goes on'],
-])('after a password change (refused: %s) it %s', async refused => {
+    [true, false, 'tells to reconnect when the open connection did not survive the password change'],
+    [false, false, 'says nothing when the connection goes on'],
+    [true, true, 'tells to reconnect and that the list was not read again'],
+    [false, true, 'tells that the list was not read again'],
+])('after a password change (refused: %s, refresh fails: %s) it %s', async (refused, refreshFails) => {
     // Requested 267: the change succeeded, so the form closes either way.
     vi.mocked(listUsers).mockResolvedValue([{ ...adminUser, hasPassphrase: true }]);
-    vi.mocked(changeUserPassphrase).mockResolvedValue(refused);
+    vi.mocked(changeUserPassphrase).mockImplementation(async () => {
+        if (refreshFails) vi.mocked(listUsers).mockRejectedValue(new Error('the list cannot be read'));
+        return refused;
+    });
     await render(createElement(UsersManagePanel, { isOpen: true, onClose: vi.fn(), onChanged: vi.fn() }));
     await flush();
     const texts = english.translations.manageUsers;
@@ -289,4 +294,5 @@ it.each([
     expect(vi.mocked(changeUserPassphrase).mock.calls).toEqual([[1, 'pass-one', 'pass-two']]);
     expect(host.querySelector(current), 'the form closed').toBeNull();
     expect(host.textContent!.includes(texts.changedReconnect)).toBe(refused);
+    expect(host.textContent!.includes('the list cannot be read')).toBe(refreshFails);
 });
