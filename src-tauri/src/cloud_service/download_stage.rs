@@ -214,15 +214,8 @@ impl Stage {
         }
     }
 
-    /// Where the provider writes the file meant for `destination`. The name is
-    /// the same: a bulk download finds each file by it.
-    pub(super) fn path_for(&self, destination: &Path) -> PathBuf {
-        self.files.join(destination.file_name().unwrap_or_default())
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
+    /// Remove what this download leaves empty: its folder, if nothing is in it.
+    fn remove_if_empty(&mut self) {
         if !self.locked {
             // Only a folder with nothing in it goes; the one around it can be
             // in use by another computer.
@@ -250,6 +243,24 @@ impl Drop for Stage {
         }
         // The folder stays, and stays known as AeroCloud's.
         let _ = open_lock(&lock, true);
+    }
+
+    /// Where the provider writes the file meant for `destination`. The name is
+    /// the same: a bulk download finds each file by it.
+    pub(super) fn path_for(&self, destination: &Path) -> PathBuf {
+        self.files.join(destination.file_name().unwrap_or_default())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.remove_if_empty();
+        // Closing the file is not enough: a process started meanwhile holds
+        // the lock too until its program runs, and the next download found the
+        // folder in use.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 

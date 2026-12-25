@@ -2340,8 +2340,7 @@ mod tests {
         }
         let store = UploadResumeStore::new(dir.path());
         store.ensure_open().expect("open prunes");
-        let left = std::fs::read_dir(dir.path()).expect("read dir").count();
-        assert_eq!(left, MAX_RECORDS);
+        assert_eq!(record_files(&store).len(), MAX_RECORDS);
         for i in 0..300u32 {
             assert_eq!(
                 dir.path().join(format!("{i:064x}")).exists(),

@@ -444,6 +444,22 @@ fn without_file_ids_a_lock_of_another_computer_is_seen() {
     }
 }
 
+/// A process started during a download holds a copy of its lock for an instant.
+/// The folder is free when the download ends, not when that copy goes.
+#[test]
+fn a_folder_given_back_is_free_whoever_else_has_its_lock_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = open(dir.path());
+    std::fs::write(held.path_for(Path::new("f.bin.aerotmp")), "").unwrap();
+    let _copy = held.lock.as_ref().unwrap().try_clone().unwrap();
+    drop(held);
+    assert!(
+        dir.path().join(NAME).join(LOCK).exists(),
+        "setup: it stays, for the part in it"
+    );
+    drop(open(dir.path()));
+}
+
 /// Each interrupted download expires on its own, its part together with the
 /// record that resumes it: a recent one keeps no other, and the newer of the
 /// two files gives the age.
