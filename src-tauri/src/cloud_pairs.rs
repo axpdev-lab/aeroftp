@@ -282,6 +282,13 @@ where
     let _lock = crate::cloud_config::SettingsFileLock::acquire_with(&PAIRS_WRITE_LOCK, path)?;
     let mut config = load_cloud_pairs_config_strict_at(path)?;
     let before = serde_json::to_value(&config).ok();
+    let setups = |list: &CloudPairsConfig| -> Vec<_> {
+        list.pairs
+            .iter()
+            .map(CloudPathPair::to_cloud_config)
+            .collect()
+    };
+    let stored = setups(&config);
     let off: Vec<_> = config
         .pairs
         .iter()
@@ -294,6 +301,7 @@ where
     // bytes, and a save that would fail cannot fail a no-op.
     if before.is_none() || serde_json::to_value(&config).ok() != before {
         save_cloud_pairs_config_unlocked_at(&config, path)?;
+        crate::cloud_open_items::forget_ended(&stored, &setups(&config));
     }
     Ok((out, config))
 }

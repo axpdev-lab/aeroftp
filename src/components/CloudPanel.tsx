@@ -169,6 +169,9 @@ interface SyncResult {
     file_details?: { path: string; direction: string; size: number }[];
 }
 
+/** What the cycles of a pair left open, the errors by file and kind (`cloud_open_items` in Rust). */
+type OpenItems = { conflicts: string[]; errors: Record<string, string> };
+
 type PairTarget = { profile: string; local: string; remote: string };
 
 /**
@@ -417,15 +420,29 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
     const [reviewByScope, setReviewByScope] = useState<Record<string, CloudSkippedEntry[]>>({});
     const reviewFiles = Object.values(reviewByScope).flat();
-    const [errorsByScope, setErrorsByScope] = useState<Record<string, string[]>>({});
+    const [eventErrors, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
     // Why the last Disable was refused. Not the status, which the next cycle
     // replaces and which would hide Resume while paused.
     const [disableError, setDisableError] = useState<string | null>(null);
-    const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     // The files left as conflicts, by pair. A cycle says only what it met: a
     // quick pass on other files, or the cycle of another pair, ends `idle`.
-    const [conflictsByScope, setConflictsByScope] = useState<Record<string, string[]>>({});
+    const [eventConflicts, setConflictsByScope] = useState<Record<string, string[]>>({});
+    // The events are lost when the app restarts: what they left open is read
+    // again from its file. An error there has only its kind, so the one an
+    // event gave for the same file is shown in its place.
+    const [storedItems, setStoredItems] = useState<[string, OpenItems][]>([]);
+    const conflictsByScope = { ...eventConflicts };
+    const errorsByScope = { ...eventErrors };
+    for (const [name, items] of storedItems) {
+        const scope = pairOfScope(name);
+        const errors = eventErrors[scope] ?? [];
+        conflictsByScope[scope] = [...new Set([...(eventConflicts[scope] ?? []), ...items.conflicts])];
+        errorsByScope[scope] = [...errors, ...Object.entries(items.errors)
+            .filter(([path]) => !errors.some(error => error.startsWith(`${path}: `)))
+            .map(([path, kind]) => `${path}: ${t(`syncPanel.errorKind.${kind}`)}`)];
+    }
+    const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     const [hasCloudPairs, setHasCloudPairs] = useState<boolean | null>(null);
     // The pairs that are on, `null` while they are not known.
     const [pairsOn, setPairsOn] = useState<PairTarget[] | null>(null);
@@ -714,6 +731,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 setStatus(prev => refresh && sameAccount && sts.type === 'idle'
                     && (prev.type === 'has_conflicts' || prev.type === 'error' || prev.type === 'syncing') ? prev : sts);
             }
+            const stored = await invoke<[string, OpenItems][]>('get_cloud_open_items').catch(() => []);
+            if (disowned()) return;
+            setStoredItems(stored);
         } catch (error) {
             console.error('Failed to load cloud config:', error);
         } finally {

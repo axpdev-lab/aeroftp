@@ -37,7 +37,7 @@ use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// The most paths that need the remote one incremental pass takes on while a
 /// full scan is allowed. Past it one listing of the folder costs less than a
@@ -1712,7 +1712,9 @@ impl CloudService {
             })
             .await;
         }
-        self.emit_completion_events(&config, &result, false, false)
+        let paths = comparisons.iter().map(|c| &*c.relative_path);
+        let paths = paths.chain(failed.iter().map(|f| &*f.key)).collect();
+        self.report_cycle(&config, &result, paths, false, false)
             .await;
         Ok((IncrementalRun::Done(result, failed), saved))
     }

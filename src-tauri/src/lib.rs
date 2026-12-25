@@ -112,6 +112,7 @@ pub(crate) mod bridge_import_scan;
 pub mod bridge_shared;
 mod chat_history;
 pub mod cloud_config;
+mod cloud_open_items;
 pub mod cloud_pairs;
 pub mod cloud_provider_factory;
 mod cloud_scan_schedule;
@@ -28207,6 +28208,19 @@ fn get_cloud_pairs_config_blocking() -> Result<cloud_pairs::CloudPairsConfig, St
     cloud_pairs::load_cloud_pairs_config_strict()
 }
 
+/// What the last cycles left open, for each pair of this account that is on:
+/// the pair as the event of a cycle names it, and its items.
+#[tauri::command]
+async fn get_cloud_open_items() -> Result<Vec<(String, cloud_open_items::OpenItems)>, String> {
+    let of_pair = |config: &cloud_config::CloudConfig| {
+        let scope = cloud_service::CloudService::review_scope(config);
+        (scope, cloud_open_items::load(config))
+    };
+    tokio::task::spawn_blocking(move || enabled_cloud_configs().iter().map(of_pair).collect())
+        .await
+        .map_err(|err| format!("get_cloud_open_items task failed: {err}"))
+}
+
 #[tauri::command]
 async fn save_cloud_pairs_config_cmd(
     config: cloud_pairs::CloudPairsConfig,
@@ -42820,6 +42834,7 @@ pub fn run() {
             save_cloud_config_cmd,
             // AeroCloud pairs (Task 4)
             get_cloud_pairs_config,
+            get_cloud_open_items,
             save_cloud_pairs_config_cmd,
             add_cloud_pair,
             remove_cloud_pair,

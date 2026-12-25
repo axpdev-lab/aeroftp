@@ -5254,10 +5254,10 @@ impl CloudService {
             .await;
         }
 
-        // Emit sync complete + preserved backup recovery events (including Sync Now).
-        self.emit_completion_events(
+        self.report_cycle(
             &config,
             &result,
+            comparisons.iter().map(|c| &*c.relative_path).collect(),
             plan.inventory_complete && result.errors.is_empty(),
             all_compared && plan.inventory_complete,
         )
@@ -5282,6 +5282,39 @@ impl CloudService {
         }
     }
 
+    /// Keep what the cycle left open for the next start of the app, then tell
+    /// the window how it ended.
+    async fn report_cycle(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        paths: std::collections::HashSet<&str>,
+        complete: bool,
+        all_compared: bool,
+    ) {
+        let conflicts = self
+            .conflicts
+            .read()
+            .await
+            .iter()
+            .map(|c| c.relative_path.clone())
+            .collect();
+        crate::cloud_open_items::record(config, result, &paths, conflicts, complete, all_compared);
+        self.emit_completion_events(config, result, complete, all_compared)
+            .await;
+    }
+
+    /// The pair of `config`, as the event that ends its cycles names it.
+    pub(crate) fn review_scope(config: &CloudConfig) -> String {
+        serde_json::json!([
+            config.server_profile_id,
+            config.server_profile,
+            config.local_folder,
+            config.remote_folder
+        ])
+        .to_string()
+    }
+
     /// Scope review inventory to one pair; partial watcher events cannot clear other warnings.
     pub(crate) fn completion_payload(
         config: &CloudConfig,
@@ -5290,14 +5323,7 @@ impl CloudService {
         preserved_backups: &[(String, String)],
     ) -> serde_json::Value {
         let mut value = serde_json::json!(result);
-        value["review_scope"] = serde_json::json!([
-            config.server_profile_id,
-            config.server_profile,
-            config.local_folder,
-            config.remote_folder
-        ])
-        .to_string()
-        .into();
+        value["review_scope"] = Self::review_scope(config).into();
         value["review_inventory_complete"] = serde_json::json!(complete);
         if !preserved_backups.is_empty() {
             let items: Vec<serde_json::Value> = preserved_backups

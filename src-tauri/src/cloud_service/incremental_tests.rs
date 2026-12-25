@@ -7940,3 +7940,43 @@ fn a_chosen_folder_that_ends_with_a_slash_names_the_same_objects() {
         }
     });
 }
+
+/// The panel reads the open conflicts from here after a restart: a full cycle
+/// records the one it leaves, and the next one that no longer finds it takes
+/// the file away.
+#[test]
+fn a_conflict_left_open_is_recorded_until_a_full_cycle_no_longer_finds_it() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            setup_id: Some("one".to_string()),
+            ..pair(root.path())
+        };
+        let doc = root.path().join("doc.txt");
+        let mut remote = MemRemote::new();
+        remote.put("/remote/doc.txt", b"v1", SYNCED_AT);
+        for (step, conflicts) in [("synced", 0), ("changed on both sides", 1), ("settled", 0)] {
+            if conflicts == 1 {
+                std::fs::write(&doc, b"local edit").unwrap();
+                set_mtime(&doc, SYNCED_AT + 300);
+                remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+            } else if step == "settled" {
+                std::fs::write(&doc, b"remote edit!").unwrap();
+                set_mtime(&doc, SYNCED_AT + 500);
+            }
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let result = svc.perform_full_sync_with_provider(&mut remote).await;
+            let result = result.unwrap();
+            assert!(result.errors.is_empty(), "{step}: {:?}", result.errors);
+            assert_eq!(result.conflicts, conflicts, "{step}");
+            let open = crate::cloud_open_items::load(&config).conflicts;
+            let expected: &[&str] = if conflicts == 1 { &["doc.txt"] } else { &[] };
+            assert!(open.iter().eq(expected), "{step}: {open:?}");
+        }
+        let files = std::fs::read_dir(crate::sync::sync_index_dir().unwrap()).unwrap();
+        let left =
+            files.filter(|f| f.as_ref().unwrap().path().extension() == Some("open".as_ref()));
+        assert_eq!(left.count(), 0, "nothing open leaves no file");
+    });
+}

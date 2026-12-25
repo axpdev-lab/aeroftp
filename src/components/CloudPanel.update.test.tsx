@@ -254,6 +254,52 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             await cycle(MAIN, { complete: true });
             expect(green()).toBe(true);
         });
+
+        // The app starts again: no event yet, only what the file of each pair holds.
+        const restart = async (items: [string, { conflicts: string[]; errors: Record<string, string> }][] | Error, pairs: unknown[] = []) => {
+            let stored = items;
+            await open(pairs);
+            const base = mocks.invoke.getMockImplementation()!;
+            mocks.invoke.mockImplementation(async (command: string) => {
+                if (command !== 'get_cloud_open_items') return base(command);
+                if (stored instanceof Error) throw stored;
+                return stored;
+            });
+            await React.act(async () => mocks.closePairsEditor!());
+            return (next: typeof items) => { stored = next; };
+        };
+
+        it('stays away after a restart while a conflict is open, until a full cycle no longer finds it', async () => {
+            const store = await restart([[MAIN, { conflicts: ['a.txt'], errors: {} }]]);
+            expect(icon()).toBe('status-has_conflicts');
+            expect(text()).toContain('cloud.conflictsCount');
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            store([]);
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('stays away after a restart while a file is in error, named once with the words of the latest cycle', async () => {
+            const store = await restart([[MAIN, { conflicts: [], errors: { 'bad.txt': 'timeout' } }]]);
+            expect(green()).toBe(false);
+            expect(host.textContent).toContain('bad.txt: syncPanel.errorKind.timeout');
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            expect(host.textContent).toContain('bad.txt: refused');
+            expect(host.textContent).not.toContain('bad.txt: syncPanel.errorKind.timeout');
+            store([]);
+            await cycle(MAIN, { moved: ['bad.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('is shown after a restart with nothing open, or when that cannot be read', async () => {
+            await restart([]);
+            expect(green()).toBe(true);
+            await React.act(async () => root!.unmount());
+            host.remove();
+            await restart(new Error('unreadable'));
+            expect(green()).toBe(true);
+        });
     });
     it('keeps per-pair warnings across partial watcher events and retires only a complete inventory', async () => {
         await mount([]);
@@ -1201,6 +1247,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             if (command === 'get_cloud_config') return ENABLED;
             if (command === 'get_cloud_status') return { type: 'idle' };
             if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            if (command === 'get_cloud_open_items') return [];
             if (command === 'disable_aerocloud') return null;
             return 'done';
         });
@@ -1227,7 +1274,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             if (command === 'get_cloud_pairs_config') return { pairs: [] };
             if (command === 'save_cloud_config_cmd') return null;
             if (command === 'get_sync_schedule_cmd') return new Promise(resolve => { releaseSchedule = resolve; });
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await render();
@@ -1782,6 +1829,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["cfg = await invoke<CloudConfig>('get_cloud_config');", 'if (superseded()) return;'],
         ["const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
         ["const sts = await invoke<CloudSyncStatus>('get_cloud_status');", 'if (disowned()) return;'],
+        ["const stored = await invoke<[string, OpenItems][]>('get_cloud_open_items')", 'if (disowned()) return;'],
         ['await startBackgroundSync();', ASKED],
         ["const result = await invoke<string>('trigger_cloud_sync');", ASKED],
         // The runner's `finally` releases the latch and the pending count,
@@ -1912,7 +1960,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 return { ...disk };
             }
             if (command === 'get_cloud_status') return { type: 'idle' };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
@@ -1943,7 +1991,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
             };
             if (command === 'get_cloud_status') return { type };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -1963,7 +2011,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_status') return { type: 'paused' };
             if (command === 'resume_aerocloud') return { ...cfg, paused: false };
             if (command === 'pause_aerocloud') return cfg;
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -1990,7 +2038,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_status') return hold ? new Promise(resolve => { late = resolve; }) : { type: 'idle' };
             if (command === 'pause_aerocloud') return { ...cfg, paused: true };
             if (command === 'resume_aerocloud') return cfg;
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2022,7 +2070,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_config') return cfg;
             if (command === 'get_cloud_status') return { type: 'idle' };
             if (command === 'pause_aerocloud') return { ...cfg, paused: true };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2061,7 +2109,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 // folder not edited since the read is the one on disk.
                 return { ...asked.config, remote_folder: asked.config.remote_folder === asked.readAs.remote_folder ? disk.remote_folder : asked.config.remote_folder };
             }
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2115,7 +2163,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 state.disk = { ...config, ...(moved ? { setup_id: `new-${++next}` } : {}) };
                 return { ...state.disk };
             }
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         return state;
     };

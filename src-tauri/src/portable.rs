@@ -285,7 +285,7 @@ pub(crate) fn set_test_pending_legacy(path: Option<PathBuf>) {
 }
 
 #[cfg(test)]
-fn test_data_root_override() -> Option<PathBuf> {
+pub(crate) fn test_data_root_override() -> Option<PathBuf> {
     TEST_DATA_ROOT
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
