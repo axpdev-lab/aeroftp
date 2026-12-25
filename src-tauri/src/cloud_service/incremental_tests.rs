@@ -3838,6 +3838,7 @@ async fn a_new_twin_of_a_mapped_implicit_parent_waits_for_the_full_scan() {
     .await;
     let (result, _) = done(run);
     assert_eq!(result.skipped, 1);
+    assert!(result.skipped_details[0].deferred);
     assert_eq!(result.uploaded, 0);
     assert_eq!(
         remote.state().files["/remote/café/new.txt"].0,

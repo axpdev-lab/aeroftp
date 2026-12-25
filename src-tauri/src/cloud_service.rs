@@ -218,6 +218,10 @@ pub struct SkippedEntry {
     /// than once: no copy was compared, so the pair cannot be called identical.
     #[serde(default)]
     pub left_out: bool,
+    /// Something to sync that this cycle left for a later one: the two sides
+    /// still differ. Not set for what a stop of the user held back.
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 impl SkippedEntry {
@@ -229,6 +233,7 @@ impl SkippedEntry {
             is_dir: is_dir.unwrap_or(false),
             needs_review: false,
             left_out: true,
+            deferred: false,
         }
     }
 
@@ -5353,6 +5358,10 @@ impl CloudService {
                 let needs_review = UpdatePolicy::untracked_destination(config, comparison)
                     || changed_reason.is_some()
                     || runtime_reason.as_ref().is_some_and(|(_, review)| *review);
+                let deferred = !needs_review
+                    && runtime_reason
+                        .as_ref()
+                        .is_some_and(|(reason, _)| reason != Self::STOPPED_BEFORE_DELETE);
                 let reason = if let Some((reason, _)) = runtime_reason {
                     reason
                 } else if let Some(reason) = changed_reason {
@@ -5371,6 +5380,7 @@ impl CloudService {
                     is_dir: comparison.is_dir,
                     needs_review,
                     left_out: false,
+                    deferred,
                 });
             }
             SyncAction::AskUser => {}
@@ -6314,6 +6324,9 @@ impl CloudService {
         false
     }
 
+    const STOPPED_BEFORE_DELETE: &'static str =
+        "AeroCloud was stopped before this delete; kept for the next cycle";
+
     /// True, and the delete withheld, when AeroCloud was stopped after this
     /// cycle began ([`StopSignal`]): a file deleted once AeroCloud reads as
     /// stopped is the user's own, on that side alone. Its baseline entry stays, so the next
@@ -6321,10 +6334,7 @@ impl CloudService {
     fn withhold_delete_after_stop(&self, comparison: &FileComparison) -> bool {
         let stopped = self.stop.as_ref().is_some_and(|stopped| stopped());
         if stopped {
-            self.withhold_update(
-                comparison,
-                "AeroCloud was stopped before this delete; kept for the next cycle",
-            );
+            self.withhold_update(comparison, Self::STOPPED_BEFORE_DELETE);
         }
         stopped
     }
@@ -21120,6 +21130,13 @@ pub(crate) mod baseline_tests {
                 assert!(stopped.load(Ordering::SeqCst), "{case}");
                 assert!(cycle.errors.is_empty(), "{case}: {:?}", cycle.errors);
                 assert_eq!((cycle.uploaded, cycle.deleted), (1, 0), "{case}");
+                let kept: Vec<_> = cycle
+                    .skipped_details
+                    .iter()
+                    .filter(|row| row.path == "off.txt")
+                    .map(|row| row.deferred)
+                    .collect();
+                assert_eq!(kept, [false], "{case}: the user stopped it, no warning");
                 assert_eq!(here.exists(), !deleted_locally, "{case}");
                 assert_eq!(
                     provider.stored.contains_key(&there),
@@ -22391,10 +22408,9 @@ pub(crate) mod baseline_tests {
                 assert!(first.errors.is_empty(), "{case}: {:?}", first.errors);
                 assert_eq!(first.downloaded, 0, "{case}");
                 assert!(
-                    first
-                        .skipped_details
-                        .iter()
-                        .any(|row| row.path == name && row.reason.starts_with("Changed during")),
+                    first.skipped_details.iter().any(|row| row.path == name
+                        && row.reason.starts_with("Changed during")
+                        && row.deferred),
                     "{case}: {:?}",
                     first.skipped_details
                 );

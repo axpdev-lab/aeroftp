@@ -1088,6 +1088,27 @@ async fn a_bulk_download_into_a_folder_in_use_waits() {
             svc.withheld_updates.lock().unwrap()[name].0,
             CloudService::STAGE_BUSY
         );
+        let mut result = crate::cloud_service::SyncOperationResult {
+            uploaded: 0,
+            downloaded: 0,
+            deleted: 0,
+            skipped: 0,
+            skipped_details: vec![],
+            conflicts: 0,
+            errors: vec![],
+            duration_secs: 0,
+            file_details: vec![],
+        };
+        svc.record_sync_action(
+            &mut result,
+            &config(local.path()),
+            row,
+            outcome.as_ref().unwrap(),
+        );
+        assert!(
+            result.skipped_details[0].deferred,
+            "{name}: the panel says so"
+        );
     }
     let remote = provider.remote();
     assert!(remote.bulk_downloads.is_empty() && remote.singles.is_empty());

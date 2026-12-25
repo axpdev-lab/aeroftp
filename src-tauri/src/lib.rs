@@ -35161,6 +35161,7 @@ mod background_sync_quit_guard_tests {
             is_dir: false,
             needs_review: false,
             left_out,
+            deferred: false,
         };
         let mut result = empty_sync_result();
         result.uploaded = 2;

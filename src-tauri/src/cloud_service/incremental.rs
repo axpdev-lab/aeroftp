@@ -1287,6 +1287,7 @@ impl CloudService {
                     is_dir: local.as_ref().is_some_and(|info| info.is_dir),
                     needs_review: false,
                     left_out: false,
+                    deferred: true,
                 });
                 continue;
             };
@@ -1367,6 +1368,7 @@ impl CloudService {
                                 is_dir: info.is_dir,
                                 needs_review: false,
                                 left_out: false,
+                                deferred: true,
                             });
                             continue;
                         }
@@ -1396,6 +1398,7 @@ impl CloudService {
                             is_dir: false,
                             needs_review: false,
                             left_out: false,
+                            deferred: true,
                         });
                         continue;
                     }
@@ -1524,6 +1527,7 @@ impl CloudService {
                 is_dir: c.is_dir,
                 needs_review: false,
                 left_out: false,
+                deferred: true,
             });
         }
 

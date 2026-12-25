@@ -114,6 +114,35 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(partial.text).not.toContain('cloud.synced');
         expect(host.textContent).toContain('album/link');
     });
+    it('does not say "Synced" while a file waits for a later cycle, until that file is synced or a full scan ends', async () => {
+        await mount([]);
+        const cycle = async (skipped: string[], complete: boolean, moved: string[] = [], deferred = true) => {
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                errors: [], uploaded: moved.length, downloaded: 0, skipped: skipped.length, deleted: 0, conflicts: 0,
+                review_scope: 'pair', review_inventory_complete: complete,
+                file_details: moved.map(path => ({ path, direction: 'upload', size: 1 })),
+                skipped_details: skipped.map(path => ({ path, is_dir: false, reason: 'kept for the next cycle', deferred })),
+            } }));
+            await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'idle' } }));
+            return {
+                synced: host.querySelector('.status-text')!.textContent!.includes('cloud.synced'),
+                green: host.querySelector('.status-indicator')!.className.includes('status-idle'),
+                named: host.textContent!.includes('cut.bin: kept for the next cycle'),
+            };
+        };
+        const waits = { synced: false, green: false, named: true };
+        const settled = { synced: true, green: true, named: false };
+        expect(await cycle(['cut.bin'], true)).toEqual(waits);
+        expect(await cycle([], false, ['other.txt'])).toEqual(waits);
+        expect(await cycle([], false, ['cut.bin'])).toEqual(settled);
+        expect(await cycle(['cut.bin'], true)).toEqual(waits);
+        expect(await cycle([], true)).toEqual(settled);
+        // An ordinary skip, or a delete held back by the user's own stop.
+        expect(await cycle(['cut.bin'], true, [], false)).toEqual(settled);
+        await cycle(['cut.bin'], true, [], false);
+        await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'paused' } }));
+        expect(host.querySelector('.status-text')!.textContent).toContain('cloud.paused');
+    });
     it('keeps per-pair warnings across partial watcher events and retires only a complete inventory', async () => {
         await mount([]);
         const complete = async (scope: string | undefined, entries: string[], inventory: boolean) => {
@@ -1390,6 +1419,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
         };
         expect(await cycle([{ left_out: false }])).toBe('cloud.syncComplete 1 0');
         expect(await cycle([{ left_out: true }, { left_out: true }])).toBe('cloud.syncComplete 1 0. syncPanel.leftOut 2');
+        expect(await cycle([{ deferred: true }])).toBe('cloud.syncComplete 1 0. syncPanel.reportSkipped : 1');
     });
 
     it('writes the settings baseline and its ref in one call, at every write', () => {

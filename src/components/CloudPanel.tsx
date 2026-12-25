@@ -177,7 +177,7 @@ const CloudDashboard: React.FC<{
     status: CloudSyncStatus;
     /** Paused, with the transfers of the running cycle still ending. */
     stopping?: boolean;
-    /** The last scan left something out: no green check, nor "Synced". */
+    /** The last scan left something out, or for later: no green check, nor "Synced". */
     leftOut?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
@@ -544,8 +544,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         if (result.review_scope !== undefined) {
             const scope = result.review_scope;
             setReviewByScope(previous => {
-                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out);
-                const kept = result.review_inventory_complete ? [] : (previous[scope] ?? []);
+                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out || entry.deferred);
+                // A quick pass that moved a file left for later has settled it.
+                const moved = new Set((result.file_details ?? []).map(file => file.path));
+                const kept = result.review_inventory_complete ? []
+                    : (previous[scope] ?? []).filter(entry => !entry.deferred || !moved.has(entry.path));
                 const byPath = new Map(kept.map(entry => [entry.path, entry]));
                 incoming.forEach(entry => byPath.set(entry.path, entry));
                 return { ...previous, [scope]: [...byPath.values()] };
@@ -1208,7 +1211,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudDashboard
                     config={config}
                     status={status}
-                    leftOut={reviewFiles.some(entry => entry.left_out)}
+                    leftOut={reviewFiles.some(entry => entry.left_out || entry.deferred)}
                     stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}

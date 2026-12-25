@@ -384,7 +384,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       uploaded: number;
       downloaded: number;
       errors: string[];
-      skipped_details?: { left_out?: boolean }[];
+      skipped_details?: { left_out?: boolean; deferred?: boolean }[];
       file_details?: { path: string; direction: string; size: number }[];
       preserved_backups?: { originalPath: string; backupPath: string }[];
     }>('cloud_sync_complete', (event) => {
@@ -400,7 +400,12 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         ? tr('cloud.syncError', { count: result.errors.length.toString() })
         : tr('cloud.syncComplete', { uploaded: result.uploaded.toString(), downloaded: result.downloaded.toString() });
       const leftOut = (result.skipped_details ?? []).filter(entry => entry.left_out).length;
-      const msg = leftOut > 0 ? `${outcome}. ${tr('syncPanel.leftOut', { count: leftOut.toString() })}` : outcome;
+      const deferred = (result.skipped_details ?? []).filter(entry => entry.deferred).length;
+      const msg = [
+        outcome,
+        ...(deferred > 0 ? [`${tr('syncPanel.reportSkipped')}: ${deferred}`] : []),
+        ...(leftOut > 0 ? [tr('syncPanel.leftOut', { count: leftOut.toString() })] : []),
+      ].join('. ');
 
       if (cloudSyncLogId) {
         al.updateEntry(cloudSyncLogId, {

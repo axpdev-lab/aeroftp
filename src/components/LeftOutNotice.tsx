@@ -5,7 +5,7 @@ import { AlertTriangle } from 'lucide-react';
 import { useTranslation } from '../i18n';
 
 /** A home folder can hold thousands of links: the count says them all. */
-const MAX_LEFT_OUT_ROWS = 80;
+export const MAX_LEFT_OUT_ROWS = 80;
 
 /**
  * Names what a sync or a compare left out (links, paths it could not read).
