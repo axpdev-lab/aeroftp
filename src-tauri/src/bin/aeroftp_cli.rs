@@ -82733,7 +82733,7 @@ fn known_ai_base_url(provider: &str) -> &'static str {
         "cerebras" => "https://api.cerebras.ai/v1",
         "sambanova" => "https://api.sambanova.ai/v1",
         "perplexity" => "https://api.perplexity.ai",
-        "cohere" => "https://api.cohere.com/compatibility",
+        "cohere" => "https://api.cohere.com/compatibility/v1",
         "ai21" => "https://api.ai21.com/studio/v1",
         "kimi" | "moonshot" => "https://api.moonshot.cn/v1",
         "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -93564,6 +93564,28 @@ mod tests {
             assert!(graph.transfer.len() > 1);
             assert_eq!(graph.profile.max_chunk_slots as usize, requested);
         }
+    }
+
+    /// The CLI cannot read the presets of the app: it has its own copy.
+    #[test]
+    fn the_known_addresses_are_the_ones_of_the_app() {
+        let presets = include_str!("../../../src/types/ai.ts")
+            .split_once("PROVIDER_PRESETS")
+            .unwrap()
+            .1;
+        let mut compared = 0;
+        for preset in presets.split("type: '").skip(1) {
+            let (provider, rest) = preset.split_once('\'').unwrap();
+            let known = known_ai_base_url(provider);
+            // Alibaba has one address per region, and the two copies differ.
+            if known.is_empty() || provider == "qwen" {
+                continue;
+            }
+            let address = rest.split_once("baseUrl: '").unwrap().1;
+            assert_eq!(address.split_once('\'').unwrap().0, known, "{provider}");
+            compared += 1;
+        }
+        assert!(compared > 10, "only {compared} addresses compared");
     }
 
     #[test]
