@@ -1764,11 +1764,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             return true;
         };
         // Shows a failure in the chat and hands the model the same reason.
-        const failTool = (reason: string, shown = reason): ToolOutcome => publishToolMessage({
+        const failTool = (reason: string, shown = reason, refusedTools?: string[]): ToolOutcome => publishToolMessage({
             id: crypto.randomUUID(),
             role: 'assistant',
             content: shown,
             toolName: toolCall.toolName,
+            refusedTools,
             timestamp: new Date(),
         }) ? toolFailed(reason) : TOOL_CANCELLED;
         if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
@@ -1971,7 +1972,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             }
             if (error instanceof ToolDeniedError) {
                 if (options.macroState) options.macroState.failed = true;
-                return failTool(errorStr, `Tool failed: ${errorStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
+                return failTool(errorStr, `Tool failed: ${errorStr}`, [toolCall.toolName]) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
             }
             const strategy = analyzeToolError(toolCall.toolName, toolCall.args, errorStr);
 
@@ -2025,7 +2026,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     }
                     // The new try asked for its own approval, and the user said no.
                     if (retryError instanceof ToolDeniedError) {
-                        return failTool(exhaustedStr, `Tool failed: ${exhaustedStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
+                        return failTool(exhaustedStr, `Tool failed: ${exhaustedStr}`, [toolCall.toolName]) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
                     }
                     return failTool(exhaustedStr, `Tool failed after retries: ${exhaustedStr}\n\n**Suggestion**: ${strategy.suggestion}`);
                 }
@@ -3598,6 +3599,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                         id: crypto.randomUUID(),
                                         role: 'assistant',
                                         content: 'Operation cancelled.',
+                                        refusedTools: pendingToolCalls.map(call => call.toolName),
                                         timestamp: new Date(),
                                     };
                                     setMessages(prev => [...prev, rejectedMsg]);
@@ -3655,6 +3657,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                         id: crypto.randomUUID(),
                                         role: 'assistant',
                                         content: 'All operations cancelled.',
+                                        refusedTools: pendingToolCalls.map(call => call.toolName),
                                         timestamp: new Date(),
                                     };
                                     setMessages(prev => [...prev, rejectedMsg]);

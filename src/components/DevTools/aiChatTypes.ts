@@ -388,6 +388,8 @@ export interface Message {
     thinkingDuration?: number;
     webSearchUsed?: boolean;
     toolName?: string;
+    /** The tools the user refused with this message, one for each call. */
+    refusedTools?: string[];
     modelInfo?: {
         modelName: string;
         providerName: string;

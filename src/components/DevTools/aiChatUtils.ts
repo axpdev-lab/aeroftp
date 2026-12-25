@@ -11,6 +11,7 @@ import { normalizeCodingGitHistoryResult, summarizeCodingGitHistoryResult } from
 import { normalizeCodingSearchResult, summarizeCodingSearchResult } from './aiChatCodingSearch';
 import { TaskType } from '../../types/ai';
 import { computeResponseBuffer } from './aiChatTokenInfo';
+import { withToolNote } from './aiChatToolNote';
 
 /** Escape markdown special characters in user-controlled strings (filenames, paths, etc.) */
 export function escapeMarkdown(text: string): string {
@@ -137,16 +138,18 @@ export function estimateTokens(text: string): number {
  * output of an earlier turn's tools as text of the assistant, without the call.
  * Claude took that for output it had made up, and told the user so.
  */
-export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date.';
+export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date. A line in brackets that starts with AeroFTP is a note of the app about the text below it: it names the tool that gave it, or one the user refused. Never write such a line yourself.';
 
 // Build a context-aware message window within a token budget
 export function buildMessageWindow(
-    allMessages: Message[],
+    chatMessages: Message[],
     systemPromptTokens: number,
     currentUserTokens: number,
     maxContextTokens: number,
     contextTokens: number = 0,  // tokens used by smart context
 ): { messages: Array<{ role: string; content: string }>; summarized: boolean; historyTokens: number } {
+    // Noted before anything is counted or cut, so the budget includes the notes.
+    const allMessages = chatMessages.map(withToolNote);
     // Reserve tokens: system prompt + current message + response buffer + smart context
     const responseBuffer = computeResponseBuffer(maxContextTokens);
     const availableTokens = maxContextTokens - systemPromptTokens - currentUserTokens - responseBuffer - contextTokens;

@@ -495,6 +495,58 @@ describe('the output of a tool', () => {
         expect(messages.some(message => message.role === 'assistant' && message.content.includes('only.txt'))).toBe(true);
     });
 
+    /** The chat so far, sent again with a new question. */
+    const askAgain = async () => {
+        const before = conversations.messages;
+        conversations.messages = chat.said.map(message => ({ timestamp: new Date(), ...message })) as typeof before;
+        await render();
+        await send('and now?');
+        conversations.messages = before;
+        const { messages } = sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<{ role: string; content: string }> };
+        return messages.slice(1).map(message => message.content);
+    };
+    const edits = ['/a', '/b', '/c'].map(path => ({ id: `edit-${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
+    const refusals = (texts: string[]) => texts.join('\n').split('\n').filter(line => line === '[AeroFTP: the user refused the tool remote_edit, so it did not run]');
+    const click = async (label: string) => {
+        const button = [...host.querySelectorAll('button')].find(one => (one.getAttribute('aria-label') ?? one.textContent)?.includes(label));
+        expect(button, label).toBeDefined();
+        await act(async () => button!.click());
+        await settle();
+    };
+
+    it.each([
+        ['the last one left', 2, 'ai.toolApproval.rejectExecution', 1],
+        ['all those left', 3, 'ai.toolApproval.rejectAllCalls', 2],
+    ])('is told from a refusal when the next message sends both, refusing %s', async (_, count, button, refused) => {
+        backend.answers = [asksFor('tool_search', { query: 'remote_edit' }), { content: '', model: 'm', tool_calls: edits.slice(0, count) }];
+        backend.tool = async args => (args.toolName === 'remote_edit' ? { success: true, original: 'x', modified: 'y', message: 'only edited' } : { success: true, original: 'x', modified: 'y' });
+        await send('edit');
+        await click('ai.toolApproval.approveThis');
+        await click(button);
+        const window = await askAgain();
+        const result = window.filter(text => text.includes('only edited'));
+        expect(result).toHaveLength(1);
+        expect(result[0]).toMatch(/^\[AeroFTP: result of the tool remote_edit\]\n/);
+        expect(refusals(window)).toHaveLength(refused);
+        expect(JSON.stringify(chat.said), 'only the model reads the note').not.toContain('[AeroFTP:');
+    });
+
+    it.each([
+        ['the approval window', []],
+        ['the approval window of a new try', [{ approved: true, grantId: 'grant' }]],
+    ])('is told from a refusal in %s', async (_, grants) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        const given: unknown[] = [...grants];
+        backend.grant = async () => given.shift() ?? { approved: false };
+        backend.tool = async () => { throw 'HTTP 503 from the server'; };
+        await send('list');
+        const window = await askAgain();
+        expect(listed(), 'setup: the tries that were allowed').toHaveLength(grants.length);
+        expect(window.filter(text => text.startsWith('[AeroFTP: the user refused the tool remote_list, so it did not run]\n'))).toHaveLength(1);
+        expect(window.join('\n')).not.toContain('result of the tool remote_list');
+    });
+
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
 
     it.each([
