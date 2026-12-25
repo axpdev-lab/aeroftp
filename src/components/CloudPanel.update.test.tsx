@@ -502,6 +502,95 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(saved[0].update_only).toBe(false);
     });
 
+    describe('the date of the last sync', () => {
+        const base = { enabled: true, sync_direction: 'local_to_remote', update_only: true, local_folder: '/local', server_profile: 'nas', protocol_type: 'sftp', remote_folder: '/remote', exclude_patterns: [], excluded_folders: [] };
+        let disk: Record<string, unknown>;
+        let reads: number;
+        const start = async (isOpen: boolean) => {
+            (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+            disk = { ...base, last_sync: null };
+            reads = 0;
+            mocks.invoke.mockImplementation(async (command: string) => {
+                if (command === 'get_cloud_config') { reads += 1; return disk; }
+                // As the app answers: from the file, never how a cycle ended.
+                if (command === 'get_cloud_status') return { type: 'idle' };
+                if (command === 'get_cloud_pairs_config') return { pairs: [] };
+                if (command === 'trigger_cloud_sync') { await cycle({ type: 'has_conflicts', count: 1 }); return 'done'; }
+                return [];
+            });
+            host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+            await show(isOpen);
+        };
+        const show = (isOpen: boolean) => React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={vi.fn()} />));
+        const cycle = async (status: unknown, errors: string[] = []) => {
+            disk = { ...disk, last_sync: new Date().toISOString() };
+            mocks.listeners.get('cloud_status_change')!({ payload: status });
+            mocks.listeners.get('cloud_sync_complete')!({ payload: { errors, uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [] } });
+        };
+        const lastSync = () => [...host.querySelectorAll('.label')].find(label => label.textContent === 'cloud.lastSync')!.nextElementSibling!.textContent;
+        const statusText = () => host.querySelector('.status-text')!.textContent;
+
+        it('is read at the first opening of a panel mounted closed', async () => {
+            await start(false);
+            await React.act(async () => cycle({ type: 'idle' }));
+            expect(reads).toBe(1);
+            await show(true);
+            expect(lastSync()).toBe('cloud.justNow');
+        });
+
+        it('is read once by a panel mounted open', async () => {
+            await start(true);
+            expect(reads).toBe(1);
+        });
+
+        it('moves when an automatic cycle ends with the panel open', async () => {
+            await start(true);
+            expect(lastSync()).toBe('cloud.never');
+            await React.act(async () => cycle({ type: 'idle' }));
+            expect(lastSync()).toBe('cloud.justNow');
+        });
+
+        it.each([
+            [{ type: 'has_conflicts', count: 2 }, 'cloud.conflictsCount'],
+            [{ type: 'error', message: '4 errors during sync' }, '4 errors during sync'],
+        ])('moves without hiding how the cycle ended (%j)', async (status, text) => {
+            await start(true);
+            await React.act(async () => cycle(status));
+            expect(lastSync()).toBe('cloud.justNow');
+            expect(statusText()).toContain(text);
+            await show(false);
+            await show(true);
+            expect(statusText()).toContain(text);
+            await React.act(async () => cycle({ type: 'idle' }));
+            expect(statusText()).toContain('cloud.synced');
+        });
+
+        it('moves without hiding the conflicts of a Sync Now', async () => {
+            await start(true);
+            await React.act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('cloud.syncNow'))!.click());
+            expect(lastSync()).toBe('cloud.justNow');
+            expect(statusText()).toContain('cloud.conflictsCount');
+        });
+
+        it('moves under an open settings draft, which stays as typed', async () => {
+            await start(true);
+            await React.act(async () => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!.click());
+            const remoteFolder = () => host.querySelector<HTMLInputElement>('input[placeholder="/cloud/"]');
+            await React.act(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(remoteFolder(), '/typed');
+                remoteFolder()!.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            // Opening the settings reads the file too.
+            const before = reads;
+            await React.act(async () => cycle({ type: 'idle' }));
+            expect(reads).toBe(before + 1);
+            expect(remoteFolder()?.value).toBe('/typed');
+            await React.act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === 'common.cancel')!.click());
+            expect(lastSync()).toBe('cloud.justNow');
+            expect(host.textContent).toContain('/remote');
+        });
+    });
+
     it('drops a read still in flight when the panel closes, and reads the file again on reopen', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         const base = { enabled: true, sync_direction: 'local_to_remote', update_only: true, local_folder: '/local', server_profile: 'nas', protocol_type: 'sftp', exclude_patterns: [], excluded_folders: [] };

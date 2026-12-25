@@ -519,13 +519,16 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         loadConfig();
     }, []);
 
-    // A reopened panel reads what changed while it was closed; closing drops
-    // the replies still in flight.
-    const openedOnce = useRef(false);
+    // An opened panel reads what changed while it was closed, the first time
+    // too: the app mounts it closed when it starts, and cycles run before it
+    // is opened. A panel mounted open has the load above. Closing drops the
+    // replies still in flight.
+    const mounted = useRef(false);
     useEffect(() => {
+        const loadedByMount = !mounted.current;
+        mounted.current = true;
         if (!isOpen) return;
-        if (openedOnce.current) void loadConfig(true);
-        openedOnce.current = true;
+        if (!loadedByMount) void loadConfig(true);
         return () => { latestRead.current += 1; };
     }, [isOpen]);
 
@@ -562,6 +565,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 `Synced: ↑${result.uploaded} ↓${result.downloaded} files`
             );
         }
+        // The cycle saved a new last_sync. A closed panel reads it when opened.
+        if (isOpen) void loadConfig(true);
     });
 
     useTauriListener<{ provider: string; reason: string; message: string }>('cloud-reauth-required', (event) => {
@@ -659,8 +664,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (cfg.enabled) {
                 const sts = await invoke<CloudSyncStatus>('get_cloud_status');
                 if (disowned()) return;
-                // The status from Rust already has the correct type
-                setStatus(sts);
+                // The reply is read from the file, which knows a pause but not
+                // how the last cycle ended nor that one is running: over the
+                // same setup its `idle` leaves what the events said.
+                setStatus(prev => refresh && sameAccount && sts.type === 'idle'
+                    && (prev.type === 'has_conflicts' || prev.type === 'error' || prev.type === 'syncing') ? prev : sts);
             }
         } catch (error) {
             console.error('Failed to load cloud config:', error);
@@ -695,7 +703,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const result = await invoke<string>('trigger_cloud_sync');
             logger.debug('Sync result:', result);
             if (asked !== configIdentity.current) return;
-            setStatus({ type: 'idle' });
+            // The cycle's own events say how it ended: conflicts and errors stay.
+            setStatus(prev => prev.type === 'syncing' ? { type: 'idle' } : prev);
             // Reload config to update last_sync: a refresh, not a new
             // configuration: an open settings draft must survive it.
             loadConfig(true);
