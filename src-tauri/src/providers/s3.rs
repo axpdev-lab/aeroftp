@@ -9113,6 +9113,10 @@ impl S3Provider {
                                 current_token.push_str(&ch);
                             } else if inside_etag {
                                 current_etag.push_str(&ch);
+                            } else if inside_size {
+                                current_size.push_str(&ch);
+                            } else if inside_modified {
+                                current_modified.push_str(&ch);
                             }
                         }
                     }
