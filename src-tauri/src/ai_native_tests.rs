@@ -280,6 +280,15 @@ async fn anthropic_thinking_sent_back_does_not_block_a_turn_that_loads_tools() {
                 Some("thinking-binding-controls-2026-08-01")
             );
         }
+        // A model that does not tie its thinking gets the request it got before.
+        let mut older = request("anthropic", "claude-opus-5");
+        older.api_key = Some("fixture".into());
+        older.messages.push(assistant(&older, payload.clone()));
+        older.messages.push(result("a", "loaded"));
+        let body = anthropic_body(&older, true).unwrap();
+        assert_eq!(body["messages"][1]["content"], payload);
+        assert!(body["thinking"].get("block_binding").is_none());
+        assert_eq!(beta(&older, &body), None);
     }
 }
 

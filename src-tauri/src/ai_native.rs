@@ -686,6 +686,18 @@ pub(crate) fn gemini_turn(
 /// The Anthropic beta that adds `thinking.block_binding`, refused without it.
 const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
+/// The models of [`ANTHROPIC_NATIVE_MODELS`] that tie their thinking to what
+/// came before it. The others do not check, so their request stays as it was.
+const THINKING_BOUND_MODELS: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5-1",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+];
+
 /// Whether the messages hold thinking that goes back to Claude.
 fn sends_thinking_back(messages: &[Value]) -> bool {
     messages
@@ -712,7 +724,7 @@ pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value,
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut body = json!({"model":request.model,"messages":messages,"max_tokens":request.max_tokens.unwrap_or(4096),"stream":stream,"thinking":{"type":"adaptive","display":"summarized"}});
-    if thinking_back {
+    if thinking_back && THINKING_BOUND_MODELS.contains(&request.model.as_str()) {
         // Claude ties its thinking to the tools of the request that produced it,
         // and answers 400 when it comes back under another list. `tool_search`
         // loads tools in the middle of a turn, so the older thinking is left out.
