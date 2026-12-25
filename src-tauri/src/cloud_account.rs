@@ -411,6 +411,33 @@ pub fn bind_pair_to_active(
     Ok(())
 }
 
+/// Bind a pair added to the list. The page offers the configuration as the
+/// first pair: such a copy keeps the account and the server of the
+/// configuration, and waits as it does when they are not the active account's.
+/// A pair of any other server was given one of the active account's list.
+pub(crate) fn bind_added_pair(
+    store: Option<&CredentialStore>,
+    pair: &mut CloudPathPair,
+) -> Result<(), String> {
+    // The page sends no parameters as an empty object.
+    let params = |given: &serde_json::Value| given.as_object().cloned().unwrap_or_default();
+    let copied = cloud_config::load_cloud_config_strict()
+        .ok()
+        .filter(|main| {
+            main.enabled
+                && main.server_profile == pair.server_profile
+                && main.server_profile_id == pair.server_profile_id
+                && params(&main.connection_params) == params(&pair.connection_params)
+        });
+    match copied {
+        Some(main) => {
+            pair.account = main.account;
+            Ok(())
+        }
+        None => bind_pair_to_active(store, pair),
+    }
+}
+
 /// The marks the receipts of `entry` carry: digests of the folders and of the
 /// server the files were transferred with.
 fn receipt_marks(entry: &CloudConfig) -> Result<HashSet<String>, String> {
@@ -1304,6 +1331,52 @@ pub(crate) mod tests {
             assert_eq!(moved.server_profile_id.as_deref(), Some("srv_mine"));
             assert_eq!(moved.protocol_type, "sftp");
             assert_ne!(moved.setup_id, added.setup_id);
+        });
+    }
+
+    /// The page offers the configuration as the first pair. In another account
+    /// than its own, or when its account is not known, the pair is what the
+    /// configuration is, whether it is added at once or saved with the list,
+    /// and nothing of it reaches the active account's server of that name.
+    /// Given another server first, it is the active account's.
+    #[test]
+    fn a_pair_copied_from_the_configuration_keeps_its_account() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            for account in [bench.key(bench.first), None] {
+                let mut main = bench.old_config(account.as_ref().map(|_| "srv_a"));
+                main.account = account.clone();
+                save(&main);
+                bench.activate(bench.second);
+                for saved_with_the_list in [false, true] {
+                    save_pairs(vec![]);
+                    let mut pair = CloudPathPair::from_legacy(&main);
+                    pair.id = "p1".to_string();
+                    pair.account = None;
+                    if saved_with_the_list {
+                        let read_as = cloud_pairs::load_cloud_pairs_config();
+                        let mut draft = read_as.clone();
+                        draft.pairs.push(pair.clone());
+                        crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+                    } else {
+                        crate::add_cloud_pair_blocking(pair.clone()).unwrap();
+                    }
+                    let added = stored_pair();
+                    let case = format!("{account:?}, with the list: {saved_with_the_list}");
+                    assert_eq!(added.account, account, "{case}");
+                    assert_eq!(added.server_profile_id, main.server_profile_id, "{case}");
+                    let config = added.to_cloud_config();
+                    assert_ne!(bench.standing(&config), Standing::Active, "{case}");
+                    let synced = sync_one_config(config, Some(&bench.store), None, false, None);
+                    assert!(synced.await.is_err(), "{case}");
+                    assert!(!contacted(&bench.second_server), "{case}");
+
+                    save_pairs(vec![]);
+                    pair.server_profile_id = Some("srv_b".to_string());
+                    crate::add_cloud_pair_blocking(pair).unwrap();
+                    assert_eq!(stored_pair().account, bench.key(bench.second), "{case}");
+                }
+            }
         });
     }
 

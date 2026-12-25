@@ -27892,10 +27892,13 @@ fn save_cloud_pairs_config_cmd_blocking(
     let mut config = config;
     let store = credential_store::CredentialStore::from_cache();
     for pair in &mut config.pairs {
-        // A pair added, or given another profile, is the active account's.
-        let read = read_as.pairs.iter().find(|read| read.id == pair.id);
-        if read.is_none_or(|read| cloud_account::server_chosen(read, pair)) {
-            cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+        // A pair given another profile is the active account's.
+        match read_as.pairs.iter().find(|read| read.id == pair.id) {
+            None => cloud_account::bind_added_pair(store.as_ref(), pair)?,
+            Some(read) if cloud_account::server_chosen(read, pair) => {
+                cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+            }
+            Some(_) => {}
         }
     }
     if let Some(store) = store {
@@ -27939,8 +27942,10 @@ fn add_cloud_pair_blocking(
     let mut pair = pair;
     pair.setup_id = Some(cloud_config::new_setup_id());
     let store = credential_store::CredentialStore::from_cache();
-    cloud_account::bind_pair_to_active(store.as_ref(), &mut pair)?;
-    if let Some(store) = store {
+    cloud_account::bind_added_pair(store.as_ref(), &mut pair)?;
+    // The active account's list speaks for its own pairs only.
+    if let Some(store) = store.filter(|store| !cloud_account::waits(store, &pair.to_cloud_config()))
+    {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
     cloud_pairs::edit_cloud_pairs(|config| {

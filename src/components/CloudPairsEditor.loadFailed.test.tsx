@@ -291,6 +291,24 @@ describe('CloudPairsEditor saves', () => {
     });
 });
 
+describe('CloudPairsEditor with a configuration to import', () => {
+    // The backend tells a copy of the configuration, which keeps its account,
+    // from a pair of another server by the server the page sends.
+    it.each(['cloud.pairsAdd', 'cloud.importLegacy'])('sends the server of the configuration with %s', async button => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_pairs_config' || command === 'add_cloud_pair') return { pairs: [], parallel_pairs: false };
+            if (command === 'get_cloud_config') return { enabled: true, local_folder: '/l', remote_folder: '/r', server_profile: 'nas', server_profile_id: 'srv_a' };
+            return undefined;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPairsEditor isOpen onClose={vi.fn()} />));
+        await React.act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes(button))!.click());
+        const [, args] = mocks.invoke.mock.calls.find(([command]) => command === 'add_cloud_pair')!;
+        expect(args.pair).toMatchObject({ server_profile: 'nas', server_profile_id: 'srv_a' });
+    });
+});
+
 describe('CloudPairsEditor when a pair cannot be turned on', () => {
     it('puts the switch back and shows why', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
