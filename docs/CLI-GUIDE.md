@@ -1599,7 +1599,7 @@ The model comes from `--model <id>`, else from the default saved for that provid
 
 When the model does not support tools, the agent warns on stderr and `--json` gives `"tools_refused": true`: the answer is text only and nothing was done on your files or servers. The exit code stays 0.
 
-`neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you. Without `--provider` the agent picks Neon by itself only when both are set; with the token alone, pass `--provider neon`, and the address comes from the desktop settings.
+`neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you. Without `--provider` the agent picks Neon by itself only when both are set. A key from the environment never goes to an address saved in AeroFTP desktop, because nothing says that the two belong together: with the token alone, `--provider neon` stops with exit code 5 and asks for `NEON_AI_GATEWAY_BASE_URL`. The same holds for `--provider custom` with `CUSTOM_API_KEY`, which has no variable for the address: save the key and its Base URL in AeroFTP desktop (Settings > AI) and unset the variable.
 
 Runs AeroAgent through the shared Rust backend. It supports one-shot prompts, interactive runs, orchestration mode, and MCP server mode for external agent clients.
 
