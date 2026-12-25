@@ -305,7 +305,7 @@ impl<'a> Disk<'a> {
     /// proofs without triggering artificial divergence during execution.
     fn read_local_with_proof(&mut self, key: &str, path: &Path, name: String) -> Local {
         let captured_proof = if CloudService::should_collect_verified_proofs() {
-            CloudService::capture_local_proof(path)
+            CloudService::capture_scan_proof(path)
         } else {
             None
         };
@@ -1199,7 +1199,7 @@ impl CloudService {
                     // concurrent local modification.
                     match (
                         work_proofs.get(key).copied(),
-                        Self::capture_local_proof(Path::new(&info.path)),
+                        Self::capture_scan_proof(Path::new(&info.path)),
                     ) {
                         (Some(planned), Some(current))
                             if planned == current

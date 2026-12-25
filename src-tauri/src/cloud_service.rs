@@ -534,6 +534,8 @@ pub struct CloudService {
     fail_keepboth_fence_begin: bool,
     #[cfg(test)]
     fail_keepboth_rename: bool,
+    #[cfg(test)]
+    fail_keepboth_placement: bool,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
     #[cfg(test)]
@@ -673,6 +675,38 @@ const SEND_QUIET_BOUND: std::time::Duration = std::time::Duration::from_secs(10)
 /// can run ahead (on Unix its change time comes from the server too).
 const AHEAD_READ_AS_NOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The Microsoft Store branch of the proof code, for the test thread that holds
+/// this. `AEROFTP_TEST_STORE_PROOFS=1` takes it in every test, to run the same
+/// tests on both branches.
+#[cfg(test)]
+pub(crate) struct StoreProofs(bool);
+
+#[cfg(test)]
+thread_local! {
+    static STORE_PROOFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl StoreProofs {
+    pub(crate) fn hold() -> Self {
+        Self(STORE_PROOFS.replace(true))
+    }
+
+    fn on() -> bool {
+        static EVERY_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        STORE_PROOFS.get()
+            || *EVERY_TEST
+                .get_or_init(|| std::env::var("AEROFTP_TEST_STORE_PROOFS").is_ok_and(|v| v == "1"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoreProofs {
+    fn drop(&mut self) {
+        STORE_PROOFS.set(self.0);
+    }
+}
+
 impl CloudService {
     /// Create a new cloud service
     pub fn new() -> Self {
@@ -712,6 +746,8 @@ impl CloudService {
             fail_keepboth_fence_begin: false,
             #[cfg(test)]
             fail_keepboth_rename: false,
+            #[cfg(test)]
+            fail_keepboth_placement: false,
             receipt_root_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_root_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -749,8 +785,15 @@ impl CloudService {
         }
     }
 
+    /// Whether each synced file leaves a proof for its Explorer state, which
+    /// only the Microsoft Store package shows. A test runs without, as every
+    /// other install does, unless it holds a [`StoreProofs`].
     pub(crate) fn should_collect_verified_proofs() -> bool {
-        crate::windows_packaging::is_packaged() || cfg!(test)
+        #[cfg(test)]
+        if StoreProofs::on() {
+            return true;
+        }
+        crate::windows_packaging::is_packaged()
     }
 
     #[cfg(not(windows))]
@@ -821,6 +864,21 @@ impl CloudService {
         }
     }
 
+    /// [`Self::capture_local_proof`] for a scan or a plan, which on Windows
+    /// reads no content. Elsewhere, in tests only, it is the same.
+    pub(crate) fn capture_scan_proof(
+        path: &Path,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        #[cfg(windows)]
+        {
+            crate::cloud_filter_packaged::capture_scan_proof(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::capture_local_proof(path)
+        }
+    }
+
     /// Snapshot a destination path in tests when exercising the low-level
     /// transactional installer directly. Production downloads NEVER re-snapshot
     /// disk right before download; they carry the original planning/scan proof
@@ -861,6 +919,7 @@ impl CloudService {
     ///   the local file.
     fn expected_download_destination_proof(
         &self,
+        config: &CloudConfig,
         comparison: &FileComparison,
         local_rel: &str,
     ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
@@ -868,7 +927,24 @@ impl CloudService {
             return Ok(None);
         };
         match self.lookup_local_proof(local_rel) {
-            Some(proof) if Self::proof_matches_file_info(&proof, scanned_info) => Ok(Some(proof)),
+            Some(proof) if Self::proof_matches_file_info(&proof, scanned_info) => {
+                if proof.can_authorize_a_replacement() {
+                    return Ok(Some(proof));
+                }
+                // No USN on this volume: the content takes its place, read now
+                // from the file that still has the scan's identity and version.
+                Self::capture_local_proof(&config.local_folder.join(local_rel))
+                    .filter(|now| {
+                        now.can_authorize_a_replacement()
+                            && proof.matches_identity_and_version(now)
+                    })
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "Download destination '{local_rel}' changed after the scan or cannot be read; local file preserved"
+                        )
+                    })
+            }
             _ => Err(format!(
                 "Missing original scan/planning proof for download destination '{}'; local file preserved",
                 local_rel
@@ -1292,6 +1368,10 @@ impl CloudService {
         &self,
         entry: crate::cloud_filter_packaged_policy::VerifiedLocalEntry,
     ) {
+        // Without a USN nothing can be marked in sync: it is no proof of that.
+        if cfg!(windows) && !entry.proof.has_authoritative_windows_proof() {
+            return;
+        }
         let mut entries = self
             .cycle_verified_entries
             .lock()
@@ -5259,7 +5339,7 @@ impl CloudService {
                 }
 
                 let captured_proof = if local_proofs.is_some() {
-                    CloudService::capture_local_proof(&path)
+                    CloudService::capture_scan_proof(&path)
                 } else {
                     None
                 };
@@ -5490,16 +5570,30 @@ impl CloudService {
         })
     }
 
-    /// Process a single file comparison using any StorageProvider
-    /// What an upload the remote now holds leaves for the baseline, from the
-    /// remote entry read right after it (a `stat`, or the listing of its
-    /// folder after a bulk) and the local state `sent` that went up, unchanged
-    /// since. `exact_sizes` is the provider's type when it reports the size of
-    /// what it stores exactly.
+    /// Move a staged KeepBoth download to the path its local copy was moved
+    /// away from. A file saved there during the download is not replaced: this
+    /// fails with `AlreadyExists`.
+    fn place_keepboth_download(&self, staged: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_keepboth_placement {
+            return Err(std::io::Error::other("injected placement failure"));
+        }
+        match crate::rename_no_replace(staged, to) {
+            // A volume with no such step (exFAT, some network mounts).
+            Err(e) if crate::is_no_replace_unavailable(&e) => {
+                if std::fs::symlink_metadata(to).is_ok() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                std::fs::rename(staged, to)
+            }
+            placed => placed,
+        }
+    }
+
     /// Authoritatively confirm that `remote_path` already exists as a real
     /// directory on `provider` after a failed `mkdir`, without changing cwd.
     /// Rejects same-name files, missing entries, empty lists, or virtual
-    /// prefixes.
+    /// prefixes. A server may list the name in another Unicode form.
     async fn confirm_remote_directory_exists<P: StorageProvider + ?Sized>(
         provider: &mut P,
         remote_path: &str,
@@ -5520,7 +5614,12 @@ impl CloudService {
         }
         let parent_dir = if parent.is_empty() { "/" } else { parent };
         match provider.list(parent_dir).await {
-            Ok(entries) => entries.iter().any(|e| e.is_dir && e.name == name),
+            Ok(entries) => {
+                let name = crate::sync::nfc_path(name);
+                entries.iter().any(|entry| {
+                    entry.is_dir && crate::sync::nfc_path(entry.name.trim_end_matches('/')) == name
+                })
+            }
             Err(_) => false,
         }
     }
@@ -5650,6 +5749,11 @@ impl CloudService {
         }
     }
 
+    /// What an upload the remote now holds leaves for the baseline, from the
+    /// remote entry read right after it (a `stat`, or the listing of its
+    /// folder after a bulk) and the local state `sent` that went up, unchanged
+    /// since. `exact_sizes` is the provider's type when it reports the size of
+    /// what it stores exactly.
     #[allow(clippy::too_many_arguments)]
     fn settle_upload(
         &self,
@@ -5991,9 +6095,17 @@ impl CloudService {
                                 remote_path,
                                 e
                             );
+                        } else if matches!(e, ProviderError::NotSupported(_)) {
+                            // This remote has no folders at all: the files
+                            // still go up, and no cycle fails for it.
+                            self.withhold_update(
+                                comparison,
+                                &format!("Folder not created on the remote: {e}"),
+                            );
+                            return Ok(SyncAction::Skip);
                         } else {
                             return Err(format!(
-                                "Failed to create remote directory {}: {}",
+                                "Failed to create remote directory {}: {} (the server shows no folder there)",
                                 remote_path, e
                             ));
                         }
@@ -6121,13 +6233,17 @@ impl CloudService {
                 let local_path = config.local_folder.join(local_rel);
 
                 if comparison.is_dir {
-                    // Create local directory; propagate failures so a failed
-                    // `create_dir_all` never reports success or records a
-                    // false local filesystem mutation.
+                    // A folder this computer cannot hold (its name, a parent
+                    // that is read-only) is reported and left out of the
+                    // baseline. It is no error: the rest of the cycle is saved.
                     let existed = local_path.is_dir();
-                    std::fs::create_dir_all(&local_path).map_err(|e| {
-                        format!("Failed to create directory {}: {}", local_path.display(), e)
-                    })?;
+                    if let Err(e) = std::fs::create_dir_all(&local_path) {
+                        let reason =
+                            format!("Failed to create directory {}: {}", local_path.display(), e);
+                        tracing::warn!("{reason}");
+                        self.withhold_update(comparison, &reason);
+                        return Ok(SyncAction::Skip);
+                    }
                     if !existed {
                         self.note_local_mutation();
                     }
@@ -6187,15 +6303,16 @@ impl CloudService {
                         // destination proof (including Absent = None) all the way
                         // to transactional installation so concurrent local edits
                         // or creations since scan/planning are NEVER overwritten.
-                        let expected_pre =
-                            match self.expected_download_destination_proof(comparison, local_rel) {
-                                Ok(expected) => expected,
-                                Err(e) => {
-                                    self.note_pending_reconciliation();
-                                    self.note_retry_full_scan();
-                                    return Err(e);
-                                }
-                            };
+                        let expected_pre = match self
+                            .expected_download_destination_proof(config, comparison, local_rel)
+                        {
+                            Ok(expected) => expected,
+                            Err(e) => {
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                                return Err(e);
+                            }
+                        };
                         let staging_path = local_path.with_file_name(format!(
                             ".aeroftp_dl_{}.aerotmp",
                             uuid::Uuid::new_v4().simple()
@@ -6522,7 +6639,7 @@ impl CloudService {
                                 if Self::should_collect_verified_proofs() {
                                     staged_kb_proof = Self::capture_local_proof(&staging_path);
                                 }
-                                match std::fs::rename(&staging_path, &local_path) {
+                                match self.place_keepboth_download(&staging_path, &local_path) {
                                     Ok(()) => {
                                         self.note_local_mutation();
                                         let root_after_rename =
@@ -6538,10 +6655,14 @@ impl CloudService {
                                     }
                                     Err(e) => {
                                         let _ = std::fs::remove_file(&staging_path);
-                                        Err(format!(
-                                            "KeepBoth downloaded file missing from captured root: {}",
-                                            e
-                                        ))
+                                        Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                            "KeepBoth download not put in place: a file was saved there meanwhile".to_string()
+                                        } else {
+                                            format!(
+                                                "KeepBoth downloaded file missing from captured root: {}",
+                                                e
+                                            )
+                                        })
                                     }
                                 }
                             }
@@ -6600,11 +6721,8 @@ impl CloudService {
                         });
                     }
                     // The original path now holds the remote copy, as after a
-                    // Download: it keeps the remote time, and the baseline
-                    // records it (see `baseline_entry_for`).
-                    if let Some(ref mtime) = remote_info.modified {
-                        crate::preserve_remote_mtime_dt(&local_path, Some(*mtime));
-                    }
+                    // Download, with the remote time it was given while staged:
+                    // put on it here, that time could cover a save made since.
                     // Record landing metadata BEFORE retiring the pre-rename
                     // active recovery fence, and retire the fence ONLY if
                     // `note_landed_at` verified the file on the captured root
