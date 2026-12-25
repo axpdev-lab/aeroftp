@@ -1633,6 +1633,9 @@ fn map_remote(
                 );
             }
 
+            let no_workspace = provider_id == "dosya-webdav"
+                && crate::providers::webdav::names_no_dosya_workspace(&url, None);
+
             Ok(MappedProfile {
                 protocol: "webdav".to_string(),
                 provider_id: Some(provider_id.to_string()),
@@ -1649,7 +1652,11 @@ fn map_remote(
                 oauth_token: None,
                 jotta_refresh: None,
                 proton_session: None,
-                credential_warning: None,
+                credential_warning: no_workspace.then(|| {
+                    "Dosya needs your workspace in the address: edit the imported profile to \
+                     https://api.dosya.dev/webdav/<workspace id or name>/All/"
+                        .to_string()
+                }),
             })
         }
 
@@ -6423,6 +6430,7 @@ pub fn export_rclone(
                 })
                 .flatten();
 
+                let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
                     let endpoint = with_http_scheme(endpoint.trim_end_matches('/'));
                     body.push_str(&format!("endpoint = {}\n", endpoint));
@@ -6502,6 +6510,27 @@ pub fn export_rclone(
                     // vendor's rclone page documents the flag.
                     if provider_id == "dosya-s3" {
                         body.push_str("sign_accept_encoding = false\n");
+                    }
+                }
+
+                // How the vendor behind the endpoint takes an upload, from the
+                // table the app sizes its own with: rclone's 200 MiB cutoff
+                // sends Dosya one body its gateway refuses, and Telnyx
+                // eu-central-1 a multipart upload it does not have.
+                let limits = crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(
+                    exported_endpoint.as_deref(),
+                );
+                if !limits.multipart {
+                    // 5 GiB is the highest cutoff rclone takes; the switch also
+                    // covers a larger file and the multi-thread copy (rclone 1.76.1).
+                    body.push_str("upload_cutoff = 5Gi\nuse_multipart_uploads = false\n");
+                } else {
+                    let mib = |bytes: usize| bytes / (1024 * 1024);
+                    if let Some(cutoff) = limits.multipart_threshold {
+                        body.push_str(&format!("upload_cutoff = {}Mi\n", mib(cutoff)));
+                    }
+                    if let Some(part) = limits.part_size {
+                        body.push_str(&format!("chunk_size = {}Mi\n", mib(part)));
                     }
                 }
 
@@ -10765,6 +10794,103 @@ region = pl-waw
             1,
             "{section}"
         );
+    }
+
+    /// rclone uploads as the app does where a vendor takes less than its
+    /// defaults: by the endpoint, so a Custom S3 profile is covered too.
+    #[test]
+    fn an_exported_s3_remote_keeps_the_upload_limits_of_its_vendor() {
+        let section = |provider_id: &str, endpoint: &str| {
+            let servers = vec![RcloneExportServer {
+                id: "s".into(),
+                name: "s".into(),
+                host: endpoint.into(),
+                port: 443,
+                username: "AK".into(),
+                protocol: Some("s3".into()),
+                options: Some(serde_json::json!({ "bucket": "photos" })),
+                provider_id: Some(provider_id.into()),
+            }];
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rclone.conf");
+            export_rclone(&servers, &HashMap::new(), &path).unwrap();
+            std::fs::read_to_string(path).unwrap()
+        };
+        for id in ["dosya-s3", "custom-s3"] {
+            let conf = section(id, "https://api.dosya.dev/s3");
+            assert!(conf.contains("upload_cutoff = 64Mi\n"), "{conf}");
+            assert!(conf.contains("chunk_size = 16Mi\n"), "{conf}");
+        }
+        for id in ["telnyx", "custom-s3"] {
+            let conf = section(id, "https://eu-central-1.telnyxcloudstorage.com");
+            assert!(conf.contains("upload_cutoff = 5Gi\n"), "{conf}");
+            assert!(conf.contains("use_multipart_uploads = false\n"), "{conf}");
+            // The other regions have multipart, and rclone's defaults fit.
+            let conf = section(id, "https://us-central-1.telnyxcloudstorage.com");
+            assert!(!conf.contains("upload_cutoff"), "{conf}");
+            assert!(!conf.contains("use_multipart_uploads"), "{conf}");
+        }
+        let conf = section("custom-s3", "https://s3.example.com");
+        assert!(!conf.contains("upload_cutoff"), "{conf}");
+    }
+
+    /// STRG on its `.com` domain: the endpoint names the region, which an
+    /// import without one stores and an export writes back.
+    #[test]
+    fn a_strg_com_endpoint_gives_its_region_on_import_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.conf");
+        std::fs::write(
+            &path,
+            "[strg]\ntype = s3\nprovider = Other\naccess_key_id = AK\n\
+             secret_access_key = SK\nendpoint = https://s3.us-east-1.strg.com\n",
+        )
+        .unwrap();
+        let imported = import_rclone(&path).unwrap().servers.remove(0);
+        assert_eq!(imported.provider_id.as_deref(), Some("strg"));
+        assert_eq!(imported.options.as_ref().unwrap()["region"], "us-east-1");
+
+        // Exported with a stored region that is not the endpoint's.
+        let servers = vec![RcloneExportServer {
+            id: "s".into(),
+            name: "s".into(),
+            host: "https://s3.us-east-1.strg.com".into(),
+            port: 443,
+            username: "AK".into(),
+            protocol: Some("s3".into()),
+            options: Some(serde_json::json!({ "bucket": "b", "region": "eu-central-1" })),
+            provider_id: Some("strg".into()),
+        }];
+        let out = dir.path().join("out.conf");
+        export_rclone(&servers, &HashMap::new(), &out).unwrap();
+        let conf = std::fs::read_to_string(out).unwrap();
+        assert!(conf.contains("region = us-east-1\n"), "{conf}");
+        assert!(!conf.contains("region = eu-central-1"), "{conf}");
+    }
+
+    /// A Dosya remote on the bare gateway names its workspace per command in
+    /// rclone, and a profile cannot: the import says what to add.
+    #[test]
+    fn a_dosya_webdav_import_without_a_workspace_says_so() {
+        for (url, warned) in [
+            ("https://api.dosya.dev/webdav/", true),
+            ("https://api.dosya.dev/webdav/ws_1/All/", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("in.conf");
+            std::fs::write(
+                &path,
+                format!("[dosya]\ntype = webdav\nvendor = other\nurl = {url}\nuser = a\n"),
+            )
+            .unwrap();
+            let result = import_rclone(&path).unwrap();
+            assert_eq!(result.servers.len(), 1);
+            let said = result
+                .warnings
+                .iter()
+                .any(|w| w.reason.contains("/webdav/<workspace id or name>/All/"));
+            assert_eq!(said, warned, "{url}");
+        }
     }
 
     /// A plain WebDAV preset exports as `vendor = other`, which names no

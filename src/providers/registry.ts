@@ -2795,6 +2795,11 @@ export const getStableProviders = () => providerRegistry.getStable();
  */
 const MEGA_S4_LEGACY_REGIONS = new Set(['eu-central-1', 'eu-central-2', 'ca-central-1', 'ca-west-1']);
 const MEGA_S4_LEGACY_ENDPOINT_TEMPLATE = 's3.{region}.s4.mega.io';
+/**
+ * STRG serves the same regions on `strg.com` as on the preset's `strg.net`.
+ * Mirrored in `src-tauri/src/profile_loader.rs`.
+ */
+const STRG_COM_ENDPOINT_TEMPLATE = 's3.{region}.strg.com';
 
 /**
  * Resolve the S3 endpoint for a provider based on its endpointTemplate.
@@ -2918,6 +2923,7 @@ const regionFromS3Endpoint = (providerId: string | undefined, endpoint: string):
     // imports. The current template does not match that host, and mega-s4
     // has no defaults.region, so a miss here signs us-east-1.
     if (providerId === 'mega-s4') return regionFromS3Template(MEGA_S4_LEGACY_ENDPOINT_TEMPLATE, endpoint);
+    if (providerId === 'strg') return regionFromS3Template(STRG_COM_ENDPOINT_TEMPLATE, endpoint);
     return undefined;
 };
 

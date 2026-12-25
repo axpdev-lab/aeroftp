@@ -1098,7 +1098,7 @@ fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInf
 /// write there with 404, so a profile without its workspace looked connected
 /// to an empty account. The start folder counts when it names the workspace,
 /// and may repeat the `/webdav/` of the address.
-fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
+pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
