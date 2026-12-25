@@ -102,6 +102,32 @@ pub fn sanitize_error_message(msg: &str) -> String {
     result
 }
 
+/// Whether a server refused the sign-in. Its own words can then repeat the
+/// password (`530 Login incorrect: hunter2`), where no pattern can tell it from
+/// the rest. The app asks the same in `signInRefused`
+/// (`src/components/DevTools/aiChatToolOutcome.ts`): change both.
+fn sign_in_refused(reason: &str) -> bool {
+    static REFUSALS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"(?i)(?:authentication|log-?in|sign-?in) (?:failed|incorrect|rejected|refused)|AuthenticationFailed",
+            // The codes of HTTP, FTP and SMTP for it, where a code stands: `a.ts:401:7` is a line.
+            r"\[(?:401|530|535)\]|(?:^|:\s+|\()(?:401|530|535)(?:$|[\s:)-])",
+            r"(?i)\b(?:status|code|error|https?(?:/[\d.]+)?)[\s:=]+(?:401|530|535)\b",
+        ])
+        .expect("the sign-in patterns compile")
+    });
+    REFUSALS.is_match(reason)
+}
+
+/// The error of a tool as a model may read it: without the credentials a pattern
+/// can find, and with none of the server's words when it refused the sign-in.
+pub fn safe_tool_error(reason: &str) -> String {
+    if sign_in_refused(reason) {
+        return "The server refused the sign-in. Check the user name and the password or key saved for it.".to_string();
+    }
+    sanitize_error_message(reason)
+}
+
 /// The `anthropic-version` header of every Anthropic API call. Anthropic
 /// accepts only the versions it publishes; `2023-06-01` is the current one, and
 /// prompt caching, extended thinking and tool use all work with it. The
@@ -2012,6 +2038,41 @@ mod authorization_tests {
 #[cfg(test)]
 mod api_key_tests {
     use super::*;
+
+    /// The cases of `aiChatToolOutcome.test.ts`: the password is in plain words,
+    /// as a server that echoes it sends it.
+    #[test]
+    fn a_refused_sign_in_reaches_the_model_without_the_words_of_the_server() {
+        for reason in [
+            "530 Login incorrect: FIXTUREWORD",
+            "Authentication failed: no user with FIXTUREWORD",
+            "Failed to connect: Invalid response: [530] FIXTUREWORD is wrong",
+            "HTTP/1.1 401 FIXTUREWORD",
+            "upload failed (401): FIXTUREWORD",
+            "SMTP error: 535 5.7.8 FIXTUREWORD",
+            "HTTP 401, FIXTUREWORD",
+        ] {
+            let said = safe_tool_error(reason);
+            assert!(said.contains("refused the sign-in"), "{reason}: {said}");
+            assert!(!said.contains("FIXTUREWORD"), "{reason}: {said}");
+        }
+        for reason in [
+            "Permission denied on /a",
+            "550 /docs/401.txt: no such file",
+            "src/a.ts:401:7 unexpected token",
+            "a.ts(401,7): error TS1005",
+            "Invalid response: [553] name not allowed",
+            "copied 401 of 500 files, then the disk was full",
+        ] {
+            assert_eq!(safe_tool_error(reason), reason);
+        }
+        // Any other error still loses the keys in it.
+        let key = "sk-Ab3dEf6hIj9kLm2nOp5qRs8t";
+        assert_eq!(
+            safe_tool_error(&format!("bad key {key}")),
+            "bad key [REDACTED]"
+        );
+    }
 
     #[test]
     fn bare_nvidia_and_xai_keys_are_redacted_from_error_text() {

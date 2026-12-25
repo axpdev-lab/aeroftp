@@ -84318,11 +84318,12 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
                         eprint!("\r                                        \r");
                         eprintln!("  \x1b[31m✗\x1b[0m {} failed: {}", tc.name, e);
                     }
-                    // MCP-02: scrub token-bearing provider/tool error
-                    // strings before they enter the model conversation.
+                    // MCP-02: scrub token-bearing provider/tool error strings, and
+                    // the words of a server that refused the sign-in, before they
+                    // enter the model conversation.
                     format!(
                         "Error: {}",
-                        ftp_client_gui_lib::ai::sanitize_error_message(&e.to_string())
+                        ftp_client_gui_lib::ai::safe_tool_error(&e.to_string())
                     )
                 }
             }
