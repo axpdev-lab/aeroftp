@@ -20007,7 +20007,7 @@ mod tests {
         (outcome, lines)
     }
 
-    const HELLO_MD5: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
+    const HELLO_ETAG: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
     const OTHER_MD5: &str = "\"7d793037a0760186574b0282f2f435e7\"";
     const NOT_STORED: &str =
         "<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code></Error>";
@@ -20020,7 +20020,7 @@ mod tests {
     async fn a_replace_by_transfer_that_was_not_stored_keeps_its_source() {
         for (source, old) in [
             // The older file is fresh: only its MD5 tells it apart.
-            (HELLO_MD5, &[(OTHER_MD5, 0)]),
+            (HELLO_ETAG, &[(OTHER_MD5, 0)]),
             (
                 "\"0f343b0931126a20f133d67c2b018a3b-3\"",
                 &[(OTHER_MD5, 86400)],
@@ -20047,16 +20047,16 @@ mod tests {
         const PARTS: &str = "\"0f343b0931126a20f133d67c2b018a3b-3\"";
         let cases: [(&str, &'static [(&'static str, i64)], usize); 3] = [
             // An old date: only the ETag proves this one.
-            ("the same ETag", &[(HELLO_MD5, 86400)], 1),
+            ("the same ETag", &[(HELLO_ETAG, 86400)], 1),
             ("in parts", &[(PARTS, 0)], 1),
             (
                 "at the second read",
-                &[(OTHER_MD5, 86400), (HELLO_MD5, 0)],
+                &[(OTHER_MD5, 86400), (HELLO_ETAG, 0)],
                 2,
             ),
         ];
         for (case, found, reads) in cases {
-            let (replaced, log) = replace_by_transfer(false, HELLO_MD5, "", found).await;
+            let (replaced, log) = replace_by_transfer(false, HELLO_ETAG, "", found).await;
             assert!(replaced.is_ok(), "{case}: {replaced:?}");
             assert!(log.iter().any(|l| l == "DELETE src.md"), "{case}: {log:?}");
             let at = |line: &str| log.iter().position(|l| l.starts_with(line));
@@ -20073,13 +20073,13 @@ mod tests {
     #[tokio::test]
     async fn a_filelu_replace_deletes_its_source_only_once_it_is_stored() {
         let (replaced, log) =
-            replace_by_transfer(true, HELLO_MD5, NOT_STORED, &[(OTHER_MD5, 0)]).await;
+            replace_by_transfer(true, HELLO_ETAG, NOT_STORED, &[(OTHER_MD5, 0)]).await;
         assert!(log.iter().any(|l| l == "PUT dst.md"), "{log:?}");
         let message = replaced.expect_err("not stored").to_string();
         assert!(message.contains("was not deleted"), "{message}");
         assert!(!log.iter().any(|l| l.starts_with("DELETE")), "{log:?}");
 
-        let (replaced, log) = replace_by_transfer(true, HELLO_MD5, "", &[(HELLO_MD5, 0)]).await;
+        let (replaced, log) = replace_by_transfer(true, HELLO_ETAG, "", &[(HELLO_ETAG, 0)]).await;
         assert!(replaced.is_ok(), "{replaced:?}");
         assert!(log.iter().any(|l| l == "DELETE src.md"), "{log:?}");
     }
