@@ -1182,11 +1182,12 @@ impl CryptOverlayProvider {
 
     /// Map a type-agnostic caller target (stat/rename/chmod take no is_dir) to
     /// its on-wire path. The file-form and dir-form encodings are identical in
-    /// every mode except rclone `off` with a name suffix; when they differ,
-    /// probe the file form and fall back to the directory form, so a directory
-    /// target stops being addressed as `name.bin`. Returns the resolved on-wire
-    /// path and whether the directory form was the one that resolved. Costs an
-    /// extra `exists` round trip only in the off+suffix mode.
+    /// every mode except rclone `off` with a name suffix. There a file `d` is
+    /// `d.bin` on the wire and a folder `d` is `d`, so the server is asked
+    /// which of the two it holds: a target that is both is refused, because
+    /// taking either would act on an item nobody named. Returns the resolved
+    /// on-wire path and whether it is the directory form. The extra round trips
+    /// are paid only in the off+suffix mode.
     async fn map_existing(
         &mut self,
         plain: &str,
@@ -1197,14 +1198,53 @@ impl CryptOverlayProvider {
         if enc_dir == enc_file {
             return Ok((enc_file, false));
         }
-        match self.inner.exists(&enc_file).await {
-            Ok(true) => Ok((enc_file, false)),
-            _ => match self.inner.exists(&enc_dir).await {
-                Ok(true) => Ok((enc_dir, true)),
-                // Neither form exists (or the probe errored): keep the file
-                // form so the caller surfaces the provider's own error.
-                _ => Ok((enc_file, false)),
-            },
+        let at_file = self.kind_on_wire(&enc_file).await?;
+        let is_file = at_file == Some(false);
+        let mut at_dir = self.kind_on_wire(&enc_dir).await?;
+        if is_file && at_dir.is_none() && self.is_prefix_folder(&enc_dir).await? {
+            at_dir = Some(true);
+        }
+        match at_dir {
+            Some(true) if is_file => Err(ProviderError::InvalidPath(format!(
+                "{plain} is both a file and a folder in this encrypted folder: rename one of them \
+                 with the overlay off, where the file is {enc_file} and the folder is {enc_dir}"
+            ))),
+            Some(true) => Ok((enc_dir, true)),
+            _ if is_file => Ok((enc_file, false)),
+            // An item of the other kind: a name without the suffix that is no
+            // folder, or a folder whose own name ends in the suffix, which is
+            // not the target.
+            Some(false) => Ok((enc_dir, true)),
+            None if at_file.is_some() => Ok((enc_dir, true)),
+            // Neither form exists: the caller surfaces the provider's error.
+            None => Ok((enc_file, false)),
+        }
+    }
+
+    /// Whether the item at the on-wire path is a folder; `None` when nothing
+    /// is there. A probe that failed says neither, and is returned.
+    async fn kind_on_wire(&mut self, wire: &str) -> Result<Option<bool>, ProviderError> {
+        match self.inner.stat(wire).await {
+            Ok(entry) => Ok(Some(entry.is_dir)),
+            Err(ProviderError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `wire`, which `stat` did not find, is a folder of an object
+    /// store: it is there as a marker with a trailing slash, or only as the
+    /// beginning of other keys.
+    async fn is_prefix_folder(&mut self, wire: &str) -> Result<bool, ProviderError> {
+        match self.inner.stat(&format!("{wire}/")).await {
+            Ok(marker) if marker.is_dir => return Ok(true),
+            Err(error) if error.is_recoverable() => return Err(error),
+            // Not there, or a server that takes no path with a slash at the end.
+            _ => {}
+        }
+        match self.inner.list(wire).await {
+            Ok(children) => Ok(!children.is_empty()),
+            Err(ProviderError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -2473,7 +2513,8 @@ impl StorageProvider for CryptOverlayProvider {
         path: &str,
     ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
         self.settle_scope_alias().await?;
-        let (enc, _) = self.map_existing(path, AccessKind::Read).await?;
+        // Only a file has a digest.
+        let enc = self.map(path, false, AccessKind::Read)?;
         self.inner.stored_checksum(&enc).await
     }
 
@@ -2483,7 +2524,8 @@ impl StorageProvider for CryptOverlayProvider {
         algorithm: &str,
     ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
         self.settle_scope_alias().await?;
-        let (enc, _) = self.map_existing(path, AccessKind::Read).await?;
+        // Only a file has a digest.
+        let enc = self.map(path, false, AccessKind::Read)?;
         self.inner.stored_checksum_for(&enc, algorithm).await
     }
 
@@ -5653,6 +5695,78 @@ pub(crate) mod tests {
         let mut raw = MemProvider::new();
         let found = physical_existing_path(&mut raw, "/Vault/a").await.unwrap();
         assert_eq!(found, "/Vault/a");
+    }
+
+    /// rclone `off`+suffix: a folder `d` and a file `d` (`d.bin` on the wire)
+    /// read as one name. What is told only the name acts on neither, and what
+    /// is told the kind still reaches each. The folder is there as an entry of
+    /// its own, as the marker of an object store, or only as the beginning of
+    /// other keys.
+    #[tokio::test]
+    async fn a_name_that_is_both_a_file_and_a_folder_is_refused() {
+        for folder in ["entry", "marker", "prefix"] {
+            let mut mem = MemProvider::new();
+            mem.seed_raw_file("/Vault/d.bin", b"x");
+            match folder {
+                "entry" => mem.seed_raw_dir("/Vault/d"),
+                "marker" => mem.seed_raw_dir("/Vault/d/"),
+                _ => mem.seed_raw_file("/Vault/d/in.bin", b"y"),
+            }
+            let keys = rclone_keys(FilenameEncryption::Off, true, ".bin");
+            let mut p = CryptOverlayProvider::new(Box::new(mem), keys, "/Vault");
+            let refusals = [
+                physical_existing_path(&mut p, "/Vault/d").await.map(drop),
+                p.stat("/Vault/d").await.map(drop),
+                p.rename("/Vault/d", "/Vault/e").await,
+                p.replace("/Vault/d", "/Vault/e").await,
+                p.chmod("/Vault/d", 0o600).await,
+                crate::providers::delete_non_recursive(&mut p, "/Vault/d").await,
+                crate::providers::delete_recursive(&mut p, "/Vault/d").await,
+            ];
+            for (n, refusal) in refusals.into_iter().enumerate() {
+                assert!(
+                    matches!(&refusal, Err(ProviderError::InvalidPath(why))
+                        if why.contains("both a file and a folder") && why.contains("/Vault/d.bin")),
+                    "{folder}, call {n}: {refusal:?}"
+                );
+            }
+            let raw = |p: &mut CryptOverlayProvider| {
+                let mem = p.inner.as_any_mut().downcast_mut::<MemProvider>().unwrap();
+                mem.raw_bytes("/Vault/d.bin")
+            };
+            assert_eq!(raw(&mut p).as_deref(), Some(&b"x"[..]), "{folder}");
+            p.delete("/Vault/d").await.unwrap();
+            assert!(raw(&mut p).is_none(), "{folder}: told that it is a file");
+        }
+    }
+
+    /// The same mode: only the kind of what is there makes a name two things.
+    /// A folder `d.bin` is not the file `d`, and a plain file `d` left there
+    /// without the suffix does not stand in the way of the encrypted one.
+    #[tokio::test]
+    async fn a_name_is_two_things_only_when_both_kinds_are_there() {
+        let mut mem = MemProvider::new();
+        mem.seed_raw_dir("/Vault/d");
+        mem.seed_raw_dir("/Vault/d.bin");
+        mem.seed_raw_file("/Vault/f", b"plain");
+        mem.seed_raw_file("/Vault/f.bin", b"x");
+        mem.seed_raw_dir("/Vault/only.bin");
+        let keys = rclone_keys(FilenameEncryption::Off, true, ".bin");
+        let mut p = CryptOverlayProvider::new(Box::new(mem), keys, "/Vault");
+        for (path, wire) in [
+            ("/Vault/d", "/Vault/d"),
+            ("/Vault/f", "/Vault/f.bin"),
+            // Nothing is called `only`: not the folder `only.bin`.
+            ("/Vault/only", "/Vault/only"),
+        ] {
+            let found = physical_existing_path(&mut p, path).await.unwrap();
+            assert_eq!(found, wire);
+        }
+        // A listing that failed does not say that the folder is not there.
+        let mem = p.inner.as_any_mut().downcast_mut::<MemProvider>().unwrap();
+        mem.seed_raw_file("/Vault/g.bin", b"x");
+        mem.listing_error = Some(|| ProviderError::ConnectionLost("gone".into()));
+        assert!(physical_existing_path(&mut p, "/Vault/g").await.is_err());
     }
 
     /// EF-01 Mixed mode (Option B, owner-signed): a Write to a target that is
