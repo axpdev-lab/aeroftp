@@ -40,6 +40,8 @@ interface ChatMessageRowProps {
     isExpanded: boolean;
     isCopied: boolean;
     isExecutingPlan: boolean;
+    /** No branch while an answer or a plan is under way. */
+    forkDisabled?: boolean;
     editorFilePath?: string;
     editorFileName?: string;
     editorFileIsRemote?: boolean;
@@ -75,6 +77,7 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
     isExpanded,
     isCopied,
     isExecutingPlan,
+    forkDisabled,
     editorFilePath,
     editorFileName,
     editorFileIsRemote,
@@ -231,7 +234,8 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                     {isAssistant && (
                         <button
                             onClick={() => onFork(message.id)}
-                            className={`p-0.5 ${ct.textMuted} hover:text-purple-400 transition-colors`}
+                            disabled={forkDisabled}
+                            className={`p-0.5 ${ct.textMuted} hover:text-purple-400 transition-colors disabled:opacity-30 disabled:cursor-not-allowed`}
                             title={t('ai.branch.fork') || 'Fork here'}
                         >
                             <GitBranch size={10} />
@@ -273,6 +277,7 @@ function rowsEqual(prev: ChatMessageRowProps, next: ChatMessageRowProps): boolea
         prev.isExpanded === next.isExpanded &&
         prev.isCopied === next.isCopied &&
         prev.isExecutingPlan === next.isExecutingPlan &&
+        prev.forkDisabled === next.forkDisabled &&
         prev.ct === next.ct &&
         prev.t === next.t &&
         prev.editorFilePath === next.editorFilePath &&

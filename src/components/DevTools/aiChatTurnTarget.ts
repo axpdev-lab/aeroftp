@@ -83,6 +83,10 @@ export function createAccountHistory() {
             before = own;
             return own;
         },
+        /** `to` is a copy of the message `from`, as a branch makes: said under the same account. */
+        copied(from: string, to: string): void {
+            before = before.then(() => { if (withheld.has(from)) withheld.add(to); });
+        },
     };
 }
 export const accountHistory = createAccountHistory();

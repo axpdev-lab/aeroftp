@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { cleanupHistory, clearAllHistory } from '../../utils/chatHistory';
 import type { Message } from './aiChatTypes';
+import { accountHistory, reviewedPlans } from './aiChatTurnTarget';
 import { useAIChatConversations } from './useAIChatConversations';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -24,6 +25,11 @@ const upsert = (rows: Row[], { id, content }: Row) => {
     const row = rows.find((one) => one.id === id);
     if (row) row.content = content; else rows.push({ id, content });
 };
+/** The rows of every branch share one table: an id already there is updated where it is. */
+const upsertInBranch = (branch: Row[], row: Row) => {
+    const rows = [...db.sessions.values()].flatMap((one) => [...one.branches.values()]);
+    upsert(rows.find((one) => one.some(({ id }) => id === row.id)) ?? branch, row);
+};
 const backend = async (command: string, args: Record<string, unknown> = {}): Promise<unknown> => {
     if (command === failing) throw new Error('database is locked');
     const { id, sessionId, branchId, title, message, messages } = args as { id: string; sessionId: string; branchId: string; title: string; message: Row; messages: Row[] };
@@ -39,11 +45,12 @@ const backend = async (command: string, args: Record<string, unknown> = {}): Pro
             return upsert(session.messages, message);
         case 'chat_history_create_branch':
             if (!session || session.branches.has(branchId)) throw new Error('constraint failed');
-            return void session.branches.set(branchId, messages.map((row) => ({ ...row })));
+            session.branches.set(branchId, []);
+            return messages.forEach((row) => upsertInBranch(session.branches.get(branchId)!, row));
         case 'chat_history_save_branch_message': {
             const branch = [...db.sessions.values()].map((one) => one.branches.get(branchId)).find(Boolean);
             if (!branch) throw new Error('Save branch message: FOREIGN KEY constraint failed');
-            return upsert(branch, message);
+            return upsertInBranch(branch, message);
         }
         case 'chat_history_switch_branch': return session?.branches.get(branchId) ?? [];
         case 'chat_history_get_session':
@@ -143,7 +150,10 @@ describe('the open conversation and the history on disk', () => {
     });
 
     describe('on a branch', () => {
-        const branch = () => ids([...db.sessions.get(chat.activeConversationId!)!.branches.values()][0]);
+        const texts = (rows?: { content: string }[]) => rows?.map((row) => row.content);
+        const branch = () => texts([...db.sessions.get(chat.activeConversationId!)!.branches.values()][0]);
+        const next = (id: number) => persist([...chat.messages, ...said(id)]);
+        const forkAt = async (index: number) => { await act(async () => chat.forkConversation(chat.messages[index].id)); return chat.activeBranchId!; };
         beforeEach(async () => { await act(async () => chat.forkConversation('m2')); });
 
         it.each([
@@ -152,14 +162,52 @@ describe('the open conversation and the history on disk', () => {
             ['the backup has a shorter branch', () => { db.sessions.forEach((session) => session.branches.forEach((rows) => rows.pop())); }],
         ])('goes back whole when %s', async (_, replace) => {
             replace();
-            await persist(said(1, 2, 5));
-            expect(branch()?.sort()).toEqual(['m1', 'm2', 'm5']);
+            await next(5);
+            expect(branch()?.sort()).toEqual(['text 1', 'text 2', 'text 5']);
             expect(chat.historyUnsaved).toBe(false);
+        });
+
+        it.each([['the main line', true], ['the first branch', false]])('keeps whole a second one made from %s', async (_, fromMain) => {
+            const first = chat.activeBranchId!;
+            await next(5);
+            if (fromMain) await act(async () => chat.switchBranch(null));
+            const second = await forkAt(1);
+            await next(6);
+            await act(async () => chat.switchBranch(first));
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 2', 'text 5']);
+            await act(async () => chat.switchBranch(second));
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 2', 'text 6']);
+            await act(async () => chat.deleteBranch(first));
+            await act(async () => chat.switchBranch(second));
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 2', 'text 6']);
+        });
+
+        it('withholds from the next account what the one before said', async () => {
+            const sentUnder = async (account: string) => texts(await accountHistory.of(chat.messages, Promise.resolve(account)));
+            expect(await sentUnder('A')).toEqual(['text 1', 'text 2']);
+            expect(await sentUnder('B')).toEqual([]);
+            await forkAt(1);
+            expect(await sentUnder('B')).toEqual([]);
+        });
+
+        it('keeps the server a transfer plan was reviewed for', async () => {
+            reviewedPlans.set(chat.messages[1].id, { target: 7 });
+            await forkAt(1);
+            expect(reviewedPlans.get(chat.messages[1].id)).toEqual({ target: 7 });
+        });
+
+        it('keeps what is said while it is being made', async () => {
+            await act(async () => {
+                const made = chat.forkConversation(chat.messages[0].id);
+                chat.setMessages((prev) => [...prev, ...said(8)]);
+                await made;
+            });
+            expect(texts(chat.messages)).toEqual(['text 1', 'text 8']);
         });
 
         it('does not bring back a branch the user deleted', async () => {
             const { persistConversation } = chat;
-            await act(async () => { await Promise.all([chat.deleteBranch(chat.activeBranchId!), persistConversation(said(1, 2, 5))]); });
+            await act(async () => { await Promise.all([chat.deleteBranch(chat.activeBranchId!), persistConversation([...chat.messages, ...said(5)])]); });
             expect(db.sessions.get(chat.activeConversationId!)!.branches.size).toBe(0);
             expect(chat.historyUnsaved).toBe(false);
         });

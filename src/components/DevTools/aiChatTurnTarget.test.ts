@@ -249,6 +249,19 @@ describe('what of the chat goes to the model again', () => {
         expect(await sent('ab', '2:2')).toBe('b');
     });
 
+    it('takes a copy of a message for what the message is, also while an account is being read', async () => {
+        const history = createAccountHistory();
+        const under = async (text: string, account: string | Promise<string>) => (await history.of(chat(text), Promise.resolve(account))).map(({ id }) => id).join('');
+        await under('a', '1:1');
+        let read = (_: string) => {};
+        const next = under('a', new Promise<string>(resolve => { read = resolve; }));
+        history.copied('a', 'x');
+        history.copied('b', 'y');
+        read('2:2');
+        expect(await next).toBe('');
+        expect(await under('xy', '2:2')).toBe('y');
+    });
+
     it('goes on after an account whose read failed', async () => {
         const history = createAccountHistory();
         expect(await history.of(chat(''), Promise.reject(new Error('STORE_NOT_READY')))).toEqual([]);

@@ -2149,8 +2149,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     // PERF-02: stable callbacks for the memoized ChatMessageRow. The row's
     // comparator deliberately ignores callback identity, so these read the latest
     // hook closures via a ref to stay current without changing identity.
-    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan });
-    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan }; }, [forkConversation, executeTransferPlan]);
+    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan, isLoading });
+    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan, isLoading }; }, [forkConversation, executeTransferPlan, isLoading]);
     const handleToggleExpand = useCallback((id: string, expand: boolean) => {
         setExpandedMessages(prev => {
             const s = new Set(prev);
@@ -2165,6 +2165,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         }, () => undefined);
     }, []);
     const handleForkMessage = useCallback((id: string) => {
+        // The answer or the plan under way looks for its message by the id it has
+        // here, and a branch gives its copies new ones.
+        if (rowHandlersRef.current.isLoading) return;
         cancelActiveStream();
         setPendingToolCalls([]);
         rowHandlersRef.current.forkConversation(id);
@@ -3461,6 +3464,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                 isExpanded={expandedMessages.has(message.id)}
                                 isCopied={copiedId === message.id}
                                 isExecutingPlan={executingTransferPlanId === message.id}
+                                forkDisabled={isLoading}
                                 editorFilePath={editorFilePath}
                                 editorFileName={editorFileName}
                                 editorFileIsRemote={editorFileIsRemote}

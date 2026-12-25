@@ -16,6 +16,7 @@ import {
 } from '../../utils/chatHistory';
 import { Message } from './aiChatTypes';
 import { bindTokenUsage } from './aiChatTokenUsage';
+import { accountHistory, reviewedPlans } from './aiChatTurnTarget';
 
 // `chat_history_get_session` answers this many messages at most.
 const STORED_MESSAGES_LIMIT = 2000;
@@ -393,10 +394,18 @@ export function useAIChatConversations() {
         const branchId = `branch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const branchName = `Branch ${(conversationsRef.current.find(c => c.id === activeConversationIdRef.current)?.branches?.length || 0) + 1}`;
 
-        // Messages up to fork point
-        const branchMessages: BranchMessage[] = messagesRef.current
-            .slice(0, messageIdx + 1)
-            .map(m => toBranchRow(branchId, m));
+        // Messages up to fork point, as copies with ids of their own: the rows of
+        // all branches share one table, so with the same id a second branch would
+        // not get them. What goes by the id of a message follows the copy.
+        const before = new Set(messagesRef.current.map(m => m.id));
+        const sliced = messagesRef.current.slice(0, messageIdx + 1).map(m => {
+            const id = crypto.randomUUID();
+            accountHistory.copied(m.id, id);
+            const reviewedFor = reviewedPlans.get(m.id);
+            if (reviewedFor) reviewedPlans.set(id, reviewedFor);
+            return { ...m, id };
+        });
+        const branchMessages: BranchMessage[] = sliced.map(m => toBranchRow(branchId, m));
 
         await createBranchApi(
             activeConversationIdRef.current,
@@ -408,9 +417,9 @@ export function useAIChatConversations() {
 
         // Update local state
         setActiveBranchId(branchId);
-        const sliced = messagesRef.current.slice(0, messageIdx + 1);
         savedMessageContentRef.current = new Map(sliced.map(m => [m.id, m.content]));
-        setMessages(sliced);
+        // With what was said while the branch was being saved.
+        setMessages(prev => [...sliced, ...prev.filter(m => !before.has(m.id))]);
 
         // Update conversations list with new branch
         setConversations(prev => {
