@@ -1155,6 +1155,7 @@ pub mod agent_session;
 mod ai_approval_window;
 pub mod dedupe;
 mod file_associations;
+mod file_identity;
 mod file_tags;
 mod file_watcher;
 mod filesystem;

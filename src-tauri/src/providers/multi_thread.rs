@@ -759,7 +759,7 @@ impl ClaimedTemp {
     /// Remove the temporary, unless its name is another download's by now;
     /// the claim is released afterwards, with `self`.
     fn remove(self) {
-        if crate::providers::atomic_write::may_remove(&self.path, self.file()) {
+        if crate::providers::atomic_write::is_still_at(&self.path, self.file()) {
             let _ = std::fs::remove_file(&self.path);
         }
     }

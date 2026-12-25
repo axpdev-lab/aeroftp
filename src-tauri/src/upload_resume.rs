@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::credential_store::{lock_file_waiting, FileLockError, HeldLock};
 use crate::providers::types::{is_session_closed_error_message, ProviderError};
 use crate::providers::StorageProvider;
 use crate::transfer_dag::{
@@ -55,6 +56,14 @@ const MAX_RECORDS: usize = 256;
 /// for. Shorter in the unit tests, which wait it out.
 const LOCK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 const LOCK_RETRY: Duration = Duration::from_millis(100);
+
+/// The file whose lock covers every step that opens, locks or removes a
+/// record. It is never removed itself, so nobody can lock a record that is
+/// being removed while another upload makes a new one of the same name.
+const GUARD: &str = "guard";
+
+/// How long to wait for [`GUARD`]: it is held for a few file operations.
+const GUARD_WAIT: Duration = Duration::from_secs(2);
 
 /// What the remote held before the upload that wrote the record started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,11 +144,18 @@ pub struct UploadTicket {
 impl UploadTicket {
     /// The upload finished: the record has done its job and is removed.
     pub fn completed(self) {
-        // Removed while the lock is held, so no other process can take the
-        // record in between; one that already opened it finds, once it has the
-        // lock, that the path names another file (`open_record_lock`). std
-        // opens files on Windows with delete sharing, so this works there too.
-        let _ = fs::remove_file(&self.record_path);
+        // std opens files on Windows with delete sharing, so a held record can
+        // be removed there too.
+        match lock_guard(&self.record_path, GUARD_WAIT) {
+            Ok(Some(_guard)) => {
+                let _ = fs::remove_file(&self.record_path);
+            }
+            // Emptied, it proves nothing. The next upload to this place, or a
+            // prune, takes the file.
+            _ => {
+                let _ = self._lock.set_len(0);
+            }
+        }
     }
 }
 
@@ -203,6 +219,9 @@ impl UploadResumeStore {
     /// Remove records past the TTL and, past [`MAX_RECORDS`], the oldest.
     /// A locked record is never removed: its upload is still running.
     fn prune(&self) {
+        let Ok(Some(_guard)) = lock_guard(&self.dir.join(GUARD), GUARD_WAIT) else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -234,7 +253,8 @@ impl UploadResumeStore {
                 continue;
             }
             let removed = match OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => remove_unlocked(&path, file),
+                // The lock goes with `file` at the end.
+                Ok(file) => file.try_lock().is_ok() && fs::remove_file(&path).is_ok(),
                 Err(_) => false,
             };
             if !removed {
@@ -264,14 +284,16 @@ fn is_record_name(path: &Path) -> bool {
         })
 }
 
-/// Remove the record `file` was opened from, unless an upload holds it or the
-/// path names another file by now. Every removal happens under the lock of the
-/// file the path names, so once both checks pass nobody else can replace it
-/// before the removal. The lock goes with `file` at the end.
-fn remove_unlocked(path: &Path, file: File) -> bool {
-    file.try_lock().is_ok()
-        && matches!(path_names(path, &file), Ok(Some(true)))
-        && fs::remove_file(path).is_ok()
+/// Take the lock of the [`GUARD`] next to `beside`, or `None` while someone
+/// else has it, for longer than `wait`.
+fn lock_guard(beside: &Path, wait: Duration) -> Result<Option<HeldLock>, String> {
+    match lock_file_waiting(&beside.with_file_name(GUARD), wait) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(FileLockError::Busy) => Ok(None),
+        Err(FileLockError::Open(e) | FileLockError::Lock(e)) => {
+            Err(format!("cannot lock the upload-resume records: {e}"))
+        }
+    }
 }
 
 /// The outcome of the resume checks.
@@ -348,9 +370,6 @@ pub struct UploadReservation {
 
 /// The locked record, with what identifies the two sides of the upload.
 struct HeldRecord {
-    /// The volume says that the locked file is the one at `record_path`. Where
-    /// it cannot, nothing is appended on the word of the record.
-    provable: bool,
     record_path: PathBuf,
     lock: File,
     local_path: String,
@@ -473,10 +492,8 @@ pub async fn reserve_upload(
             return Ok(UploadReservation::without_record(true));
         }
     };
-    let provable = matches!(path_names(&record_path, &lock), Ok(Some(true)));
     Ok(UploadReservation {
         held: Some(HeldRecord {
-            provable,
             record_path,
             lock,
             local_path: local_path.to_string(),
@@ -533,9 +550,6 @@ impl UploadReservation {
         let Some(held) = self.held.as_mut() else {
             return ResumeCheck::Whole;
         };
-        if !held.provable {
-            return ResumeCheck::Whole;
-        }
         let Some(record) = read_record(&mut held.lock) else {
             return ResumeCheck::Whole;
         };
@@ -655,12 +669,14 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
 }
 
 /// Open the record file (creating it) and take a non-blocking exclusive
-/// lock. `Ok(None)` is a busy lock, or a record removed between the open and
-/// the lock: a lock on a file its path no longer names excludes nobody. A
-/// volume that cannot tell the two files apart gives the lock all the same: it
-/// keeps out whoever opens the path from now on. Any I/O failure is a store
-/// failure.
+/// lock. `Ok(None)` is a busy lock. Any I/O failure is a store failure.
+///
+/// Both steps are under the [`GUARD`], and so is every removal of a record: a
+/// lock is always on the file its path names, whatever the disk says of it.
 fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
+    let Some(_guard) = lock_guard(path, Duration::ZERO)? else {
+        return Ok(None);
+    };
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -673,14 +689,7 @@ fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
         .open(path)
         .map_err(|e| format!("cannot open upload-resume record {}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => match path_names_if_known(path, &file) {
-            Ok(Some(false)) => Ok(None),
-            Ok(Some(true) | None) => Ok(Some(file)),
-            Err(e) => Err(format!(
-                "cannot read upload-resume record {}: {e}",
-                path.display()
-            )),
-        },
+        Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(format!(
             "cannot lock upload-resume record {}: {e}",
@@ -759,85 +768,6 @@ pub async fn append_and_check(
 /// Whether the open file is the one identified, unchanged since.
 fn is_source(file: &File, checked: &CheckpointSourceIdentity) -> bool {
     source_identity(file, &checked.local_path).is_some_and(|current| same_source(checked, &current))
-}
-
-/// Whether `path` still names the open file, or `None` where the volume does
-/// not identify its files, as some of Windows.
-pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
-    #[cfg(test)]
-    if NO_FILE_ID_HERE.get() {
-        return Ok(None);
-    }
-    let named = match File::open(path) {
-        Ok(named) => named,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
-        // Removed, and named until its last handle closes: `file` was just
-        // opened there, so nothing else refuses this.
-        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Ok(Some(false))
-        }
-        Err(e) => return Err(e),
-    };
-    let ids = file_number(&named).zip(file_number(file));
-    Ok(ids.map(|(named, held)| named == held))
-}
-
-/// [`path_names`], and `None` also where the volume gives a file another number
-/// at every look, as some network disks do: another number there is not another
-/// file. Not for a caller that removes what the path names.
-pub(crate) fn path_names_if_known(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
-    let named = path_names(path, file)?;
-    if named == Some(false) {
-        // Both open together: a number is not given again while it is in use.
-        if let (Ok(one), Ok(two)) = (File::open(path), File::open(path)) {
-            if file_number(&one) != file_number(&two) {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(named)
-}
-
-/// What tells the open file from the others of its volume.
-fn file_number(file: &File) -> Option<(u64, u64)> {
-    #[cfg(test)]
-    if NEW_FILE_ID_HERE.get() {
-        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let look = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Some((0, look));
-    }
-    held_file_id(file)
-}
-
-#[cfg(test)]
-type VolumeFlag = std::thread::LocalKey<std::cell::Cell<bool>>;
-
-#[cfg(test)]
-thread_local! {
-    /// The volume of this test thread does not identify its files.
-    pub(crate) static NO_FILE_ID_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// It gives a file another number at every look.
-    pub(crate) static NEW_FILE_ID_HERE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// The volume of this test thread is what the flag says, until this is dropped.
-#[cfg(test)]
-pub(crate) struct VolumeIs(&'static VolumeFlag);
-
-#[cfg(test)]
-impl VolumeIs {
-    pub(crate) fn new(flag: &'static VolumeFlag) -> Self {
-        flag.set(true);
-        Self(flag)
-    }
-}
-
-#[cfg(test)]
-impl Drop for VolumeIs {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
 }
 
 /// The record behind the held lock, or `None` when it is absent, empty or
@@ -1342,7 +1272,10 @@ mod tests {
 
     fn record_files(store: &UploadResumeStore) -> Vec<PathBuf> {
         std::fs::read_dir(store.directory())
-            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .map(|entries| {
+                let paths = entries.flatten().map(|e| e.path());
+                paths.filter(|path| is_record_name(path)).collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1753,66 +1686,6 @@ mod tests {
         );
         let plan = plan.expect("the record is free again");
         assert!(matches!(plan.action, UploadAction::Resume { offset, .. } if offset == r as u64));
-    }
-
-    /// A volume that does not identify its files cannot say whether a lock is
-    /// on the record its path names. That is no other upload: this one starts at
-    /// once. It holds the lock all the same, so a second one to the same place
-    /// is declined while it runs.
-    #[tokio::test(start_paused = true)]
-    async fn a_record_volume_without_file_ids_still_excludes_a_second_upload() {
-        for flag in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
-            let _no_id = VolumeIs::new(flag);
-            let local_dir = tempfile::tempdir().unwrap();
-            let store_dir = tempfile::tempdir().unwrap();
-            let local = local_file(local_dir.path(), "big.bin", &content(18 * 1024 * 1024, 3));
-            let store = UploadResumeStore::new(store_dir.path());
-            let (mut provider, _) = MockProvider::new(true);
-
-            let start = tokio::time::Instant::now();
-            let running = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
-                .await
-                .expect("taken for another upload");
-            assert!(matches!(running.action, UploadAction::Whole));
-            assert_eq!(start.elapsed(), Duration::ZERO, "it waited");
-
-            let declined = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
-                .await
-                .expect_err("two uploads to one place");
-            assert!(
-                matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
-                "{declined:?}"
-            );
-            drop(running);
-        }
-    }
-
-    /// There a partial is not resumed: the record that vouches for it may be
-    /// another file than the locked one.
-    #[tokio::test]
-    async fn a_record_volume_without_file_ids_never_resumes() {
-        let bytes = content(18 * 1024 * 1024, 3);
-        for volume in [None, Some(&NO_FILE_ID_HERE), Some(&NEW_FILE_ID_HERE)] {
-            let identified = volume.is_none();
-            let local_dir = tempfile::tempdir().unwrap();
-            let store_dir = tempfile::tempdir().unwrap();
-            let local = local_file(local_dir.path(), "big.bin", &bytes);
-            let store = UploadResumeStore::new(store_dir.path());
-            let (mut provider, state) = MockProvider::new(true);
-            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
-            let partial = bytes[..1024 * 1024].to_vec();
-            state
-                .lock()
-                .unwrap()
-                .files
-                .insert("/big.bin".to_string(), partial);
-            let _no_id = volume.map(VolumeIs::new);
-            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
-                .await
-                .expect("plan");
-            let resumed = matches!(plan.action, UploadAction::Resume { .. });
-            assert_eq!(resumed, identified, "identified: {identified}");
-        }
     }
 
     /// Two files sent to one destination: the second waits for the first, and
@@ -2341,21 +2214,58 @@ mod tests {
         assert_eq!(parsed.schema_version, UPLOAD_RESUME_SCHEMA_VERSION);
     }
 
-    /// A process that opened the record just before the upload holding it
-    /// completed gets the lock on a file the path no longer names. That lock
-    /// excludes nobody, so it must not count as held.
+    /// CodeRabbit 5051091377 on #1789: an upload that opened the record of one
+    /// that was ending got the lock of a file already removed, next to a third
+    /// upload that held the new record. Records come and go here while others
+    /// ask for them; one at a time has the destination.
     #[test]
-    fn a_record_removed_before_the_lock_is_not_held() {
+    fn a_destination_has_one_upload_at_a_time_while_its_record_comes_and_goes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a".repeat(64));
-        let first = open_record_lock(&path).expect("open").expect("free");
-        let names = |file: &File| path_names(&path, file).unwrap();
-        assert_eq!(names(&first), Some(true));
-        std::fs::remove_file(&path).expect("remove");
-        assert_eq!(names(&first), Some(false), "the path names nothing");
-        let second = open_record_lock(&path).expect("open").expect("free");
-        assert_eq!(names(&second), Some(true));
-        assert_eq!(names(&first), Some(false), "the path names another file");
+        let (holders, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while taken.load(Ordering::SeqCst) < 400 {
+                        let Some(lock) = open_record_lock(&path).expect("the store works") else {
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        let others = holders.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                        taken.fetch_add(1, Ordering::SeqCst);
+                        UploadTicket {
+                            record_path: path.clone(),
+                            _lock: lock,
+                        }
+                        .completed();
+                        assert_eq!(others, 0, "two uploads to one place");
+                    }
+                });
+            }
+        });
+        assert!(!path.exists(), "the last upload leaves its record");
+    }
+
+    /// While another process has the guard, a finished upload cannot remove its
+    /// record. It leaves one that proves nothing.
+    #[test]
+    fn a_record_that_cannot_be_removed_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a".repeat(64));
+        let mut lock = open_record_lock(&path).unwrap().expect("free");
+        lock.write_all(b"{}").unwrap();
+        let guard = lock_guard(&path, Duration::ZERO).unwrap().expect("free");
+        assert!(open_record_lock(&path).unwrap().is_none(), "without it");
+        UploadTicket {
+            record_path: path.clone(),
+            _lock: lock,
+        }
+        .completed();
+        drop(guard);
+        assert_eq!(std::fs::metadata(&path).expect("it stays").len(), 0);
     }
 
     #[test]
@@ -2383,33 +2293,6 @@ mod tests {
         assert!(!old.exists(), "an expired unlocked record is pruned");
         assert!(locked.exists(), "a locked record is never pruned");
         assert!(fresh.exists(), "a fresh record is kept");
-    }
-
-    /// A record replaced while the prune had the old one open belongs to an
-    /// upload that just started.
-    #[test]
-    fn prune_leaves_a_record_that_took_the_place_of_the_old_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a".repeat(64));
-        std::fs::write(&path, b"old").expect("write record");
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("open the old record");
-        // Renamed, not removed: Windows keeps a removed name while it is open.
-        std::fs::rename(&path, dir.path().join("moved")).expect("move the old record");
-        std::fs::write(&path, b"new").expect("write the new record");
-
-        assert!(!remove_unlocked(&path, opened));
-        assert_eq!(std::fs::read(&path).expect("the new record"), b"new");
-        let current = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("open the new record");
-        assert!(remove_unlocked(&path, current));
-        assert!(!path.exists());
     }
 
     #[test]

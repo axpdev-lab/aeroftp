@@ -35,6 +35,8 @@ struct Remote {
     /// A local file rewritten while the bulk sends it.
     edited_while_sent: Option<PathBuf>,
     edited_mtime: Option<i64>,
+    /// Swapped once files have been sent, in the bulk or alone.
+    swapped_while_sent: Option<Twin>,
     /// By remote path, the local files saved just before its download, in the
     /// bulk or alone, writes what it brought.
     saved_during_download: HashMap<String, PathBuf>,
@@ -45,6 +47,47 @@ struct Remote {
     listed_size: HashMap<String, u64>,
     /// Names listed with this size claimed by their uploader.
     claimed: HashMap<String, u64>,
+}
+
+/// A folder with the files of another one, the same in name, size and date and
+/// with other contents. Its files are older by their change time, so once it is
+/// renamed over the first folder only their number tells them apart.
+struct Twin {
+    folder: PathBuf,
+    prepared: PathBuf,
+    away: PathBuf,
+}
+
+impl Twin {
+    fn of(folder: PathBuf, elsewhere: &Path) -> Self {
+        let prepared = elsewhere.join("twin");
+        std::fs::create_dir(&prepared).unwrap();
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let time = |path| {
+                filetime::FileTime::from_last_modification_time(&std::fs::metadata(path).unwrap())
+            };
+            let modified = time(&path);
+            let twin = prepared.join(path.file_name().unwrap());
+            let size = std::fs::metadata(&path).unwrap().len() as usize;
+            std::fs::write(&twin, "T".repeat(size)).unwrap();
+            filetime::set_file_mtime(&twin, modified).unwrap();
+            // Past the clock tick of the twin's own change.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            filetime::set_file_mtime(&path, modified).unwrap();
+            assert_eq!(time(&path), time(&twin), "setup: the same date");
+        }
+        Self {
+            folder,
+            prepared,
+            away: elsewhere.join("away"),
+        }
+    }
+
+    fn swap(&self) {
+        std::fs::rename(&self.folder, &self.away).unwrap();
+        std::fs::rename(&self.prepared, &self.folder).unwrap();
+    }
 }
 
 #[derive(Clone)]
@@ -127,6 +170,9 @@ impl BulkMemory {
                 BulkTransferOutcome::Completed
             })
             .collect();
+        if let Some(twin) = remote.swapped_while_sent.take() {
+            twin.swap();
+        }
         if let Some(path) = remote.edited_while_sent.take() {
             std::fs::write(&path, b"edited while it went up").unwrap();
             if let Some(time) = remote.edited_mtime {
@@ -213,6 +259,9 @@ impl StorageProvider for BulkMemory {
         remote.singles.push(format!("up {remote_path}"));
         let bytes = std::fs::read(local_path).map_err(|e| ProviderError::Other(e.to_string()))?;
         remote.files.insert(remote_path.to_string(), bytes);
+        if let Some(twin) = remote.swapped_while_sent.take() {
+            twin.swap();
+        }
         Ok(())
     }
     async fn mkdir(&mut self, _: &str) -> Result<(), ProviderError> {
@@ -524,6 +573,66 @@ async fn a_file_edited_while_the_bulk_sent_it_goes_again_alone() {
         remote.files["/remote/docs/f1.txt"],
         b"edited while it went up"
     );
+}
+
+/// CodeRabbit 5051091362 on #1789: a folder put in the place of the one being
+/// sent, its files the same in size and date, was recorded as sent although
+/// its contents never were.
+#[tokio::test]
+async fn a_folder_swapped_while_its_files_went_up_is_sent_again() {
+    for bulk in [true, false] {
+        let local = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let comparisons = new_local_files(local.path(), 3);
+        let mut provider = BulkMemory::new(bulk);
+        let twin = Twin::of(local.path().join("docs"), elsewhere.path());
+        provider.remote().swapped_while_sent = Some(twin);
+        let (_, outcomes) = cycle(&mut provider, &config(local.path()), &comparisons).await;
+        assert!(outcomes.iter().all(|o| matches!(o, Ok(SyncAction::Upload))));
+        let remote = provider.remote();
+        assert!(remote.swapped_while_sent.is_none(), "setup: swapped");
+        for i in 0..3 {
+            let sent = &remote.files[&format!("/remote/docs/f{i}.txt")];
+            assert_eq!(sent, b"TTTTTT", "bulk: {bulk}, f{i}: the old contents");
+        }
+    }
+}
+
+/// The same finding, for the file a download is about to replace: the one in
+/// the folder brought there meanwhile is kept.
+#[tokio::test]
+async fn a_download_keeps_the_files_of_a_folder_swapped_after_the_first_look() {
+    for bulk in [true, false] {
+        let local = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(bulk);
+        let names = ["docs/a.txt", "docs/b.txt"];
+        let rows =
+            names.map(|rel| changed_on_the_server(&provider, local.path(), rel, Some("old")));
+        let twin = Twin::of(local.path().join("docs"), elsewhere.path());
+        let twin = Mutex::new(Some(twin));
+        let mut svc = CloudService::new();
+        svc.after_local_archive = Some(Arc::new(move || {
+            if let Some(twin) = twin.lock().unwrap().take() {
+                twin.swap();
+            }
+        }));
+        let config = config(local.path());
+        let outcomes = cycle_of(&svc, &mut provider, &config, &rows).await;
+        // Alone, the second file is looked at after the swap: it is a download
+        // like any other.
+        let kept = if bulk { 2 } else { 1 };
+        for (index, name) in names.iter().enumerate() {
+            let (content, outcome) = if index < kept {
+                ("TTT", SyncAction::Skip)
+            } else {
+                ("from the server", SyncAction::Download)
+            };
+            let here = std::fs::read_to_string(local.path().join(name)).unwrap();
+            assert_eq!(here, content, "bulk: {bulk}, {name}");
+            assert_eq!(outcomes[index].as_ref().unwrap(), &outcome, "{name}");
+        }
+    }
 }
 
 /// A file the program may have sent is not sent again in the cycle, and

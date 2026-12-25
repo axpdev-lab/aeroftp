@@ -14,12 +14,18 @@
 //! again, and what a crash left is found and removed. Scans and watchers skip
 //! it ([`crate::providers::atomic_write::is_download_staging_dir_name`]).
 //!
-//! A [`LOCK`] file in the folder says it is AeroCloud's, and the system's lock
-//! on it, which ends with the process, that a download is using it: the app and
-//! the CLI can sync the same folder at once. Nothing is removed from a folder
-//! without that file, or while another process holds it.
+//! A [`LOCK`] file in the folder says it is AeroCloud's. The app and the CLI
+//! can sync the same folder at once, and so can another computer that shares
+//! the disk, so a download holds the folder in two ways, both of which end with
+//! its process: its name is reserved on this computer
+//! ([`crate::providers::temp_reservation`]), and the lock file is locked, which
+//! the other computers see. Some disks have no lock to ask (NFS) or do not say
+//! which file is locked. There each computer writes in a folder of its own
+//! inside this one, and leaves the rest alone. Nothing is removed from a folder
+//! without the lock file, or while another process holds it.
 
 use super::LocalFileState;
+use crate::providers::temp_reservation::{self, Reservation};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
@@ -55,7 +61,7 @@ impl Destination {
     /// it and says why.
     pub(super) fn read(path: &Path) -> std::io::Result<Self> {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) => Ok(Self::Held(LocalFileState::of(&meta))),
+            Ok(meta) => Ok(Self::Held(LocalFileState::of(path, &meta))),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
                 Ok(Self::Absent)
             }
@@ -77,16 +83,20 @@ impl Destination {
 /// interrupted download.
 pub(super) struct Stage {
     dir: PathBuf,
+    /// Where the downloads are: `dir`, or this computer's folder in it.
+    files: PathBuf,
     /// Open for as long as the folder is in use: the lock is on it.
     lock: Option<File>,
+    /// Whether the lock is known to hold the folder against every computer.
+    /// Without it nothing outside `files` is removed.
+    locked: bool,
+    /// The folder's name on this computer, given back after everything else.
+    reserved: Reservation,
 }
 
 /// What asking for the folder gave.
 enum Taken {
-    /// The folder, and whether the system's lock is known to hold it: where
-    /// the volume has no locks (see [`lock_may_wait`]) or does not identify its
-    /// files, nobody knows of the others, and nothing is removed.
-    Ours(Stage, bool),
+    Ours(Stage),
     /// Another process is using it.
     Busy,
     /// It holds something, and not our lock file.
@@ -104,10 +114,15 @@ impl Stage {
         for _ in 0..10 {
             create_private_dir(&dir)?;
             match Self::take(&dir, true)? {
-                Taken::Ours(stage, locked) => {
-                    if locked {
-                        remove_leftovers(&dir, false);
+                Taken::Ours(stage) => {
+                    if !stage.locked {
+                        match create_private_dir(&stage.files) {
+                            // Its last user removed the folder around it.
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            made => made?,
+                        }
                     }
+                    stage.remove_leftovers(false);
                     return Ok(Some(stage));
                 }
                 Taken::Busy => return Ok(None),
@@ -130,6 +145,9 @@ impl Stage {
     /// Ask for the folder `dir`; one without our lock file only if `make_it`
     /// is set and it is empty, as a crash right after its creation leaves it.
     fn take(dir: &Path, make_it: bool) -> std::io::Result<Taken> {
+        let Some(reserved) = temp_reservation::reserve(dir)? else {
+            return Ok(Taken::Busy);
+        };
         let path = dir.join(LOCK);
         let file = match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => return Ok(Taken::NotOurs),
@@ -155,7 +173,7 @@ impl Stage {
             false
         } else {
             match file.try_lock() {
-                Ok(()) => match crate::upload_resume::path_names_if_known(&path, &file)? {
+                Ok(()) => match crate::file_identity::path_names(&path, &file)? {
                     // Locked after its last user removed it, it guards nothing.
                     Some(false) => return Ok(Taken::Gone),
                     Some(true) => true,
@@ -170,22 +188,48 @@ impl Stage {
                 Err(TryLockError::Error(e)) => return Err(e),
             }
         };
-        let stage = Self {
+        Ok(Taken::Ours(Self {
             dir: dir.to_path_buf(),
+            files: if locked {
+                dir.to_path_buf()
+            } else {
+                dir.join(this_computer())
+            },
             lock: Some(file),
-        };
-        Ok(Taken::Ours(stage, locked))
+            locked,
+            reserved,
+        }))
+    }
+
+    /// Whether no other process has `files`.
+    fn alone(&self) -> bool {
+        self.locked || self.reserved.excludes_other_processes()
+    }
+
+    /// See [`remove_leftovers`]. Nothing goes that another process may use.
+    fn remove_leftovers(&self, old_parts: bool) {
+        if self.alone() {
+            remove_leftovers(&self.files, old_parts);
+        }
     }
 
     /// Where the provider writes the file meant for `destination`. The name is
     /// the same: a bulk download finds each file by it.
     pub(super) fn path_for(&self, destination: &Path) -> PathBuf {
-        self.dir.join(destination.file_name().unwrap_or_default())
+        self.files.join(destination.file_name().unwrap_or_default())
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        if !self.locked {
+            // Only a folder with nothing in it goes; the one around it can be
+            // in use by another computer.
+            if self.alone() {
+                let _ = std::fs::remove_dir(&self.files);
+            }
+            return;
+        }
         let lock = self.dir.join(LOCK);
         let only_the_lock = std::fs::read_dir(&self.dir).is_ok_and(|mut entries| {
             entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == LOCK))
@@ -240,6 +284,25 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// The name of this computer's own folder in the one several computers use. It
+/// stays the same, so that a resume finds its part, and does not say the name
+/// of the computer to whoever reads the disk.
+fn this_computer() -> String {
+    #[cfg(unix)]
+    let name = {
+        let mut name = [0u8; 256];
+        // SAFETY: `name` is writable for the length given, one byte short of
+        // its own, so what is written always ends with a zero.
+        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+        name.to_vec()
+    };
+    #[cfg(not(unix))]
+    let name = std::env::var_os("COMPUTERNAME")
+        .unwrap_or_default()
+        .into_encoded_bytes();
+    blake3::hash(&name).to_hex()[..16].to_string()
+}
+
 /// Whether a lock asked for without waiting can wait all the same, for as long
 /// as a server does not answer: NFS. There the folder is used without a lock.
 fn lock_may_wait(dir: &Path) -> bool {
@@ -275,8 +338,8 @@ thread_local! {
 /// the parts nobody came back for. One another process is using, and one that
 /// is not AeroCloud's, stay as they are.
 pub(super) fn sweep(dir: &Path) {
-    if let Ok(Taken::Ours(stage, true)) = Stage::take(dir, false) {
-        remove_leftovers(&stage.dir, true);
+    if let Ok(Taken::Ours(stage)) = Stage::take(dir, false) {
+        stage.remove_leftovers(true);
     }
 }
 

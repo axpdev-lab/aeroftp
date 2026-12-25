@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+//! Whether two looks were at the same file, by one rule for every caller.
+//!
+//! - The same number is the same file, while one of the two is held open: a
+//!   number is not given again while its file is in use.
+//! - Another number is another file only on a disk known to keep the number of
+//!   a file ([`keeps_numbers`]). FAT, exFAT, network and FUSE disks make one
+//!   up, and may give the same file another one when it comes back into memory.
+//! - A held file that no name leads to any more was removed, on any disk.
+//! - Everything else is unknown (`None`), and each caller takes the side that
+//!   loses nothing: it compares size and date, refuses no work, and removes
+//!   nothing it is not sure of.
+
+use crate::transfer_dag::checkpoint::held_file_id;
+use std::fs::{File, Metadata};
+use std::path::Path;
+
+/// Whether `path` names the open file `file`; `None` where nobody can say.
+pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
+    let named = match File::open(path) {
+        Ok(named) => named,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+        // Removed, and named until its last handle closes: `file` was just
+        // opened there, so nothing else refuses this.
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(Some(false))
+        }
+        Err(e) => return Err(e),
+    };
+    if number_of(&named)
+        .zip(number_of(file))
+        .is_some_and(|(named, held)| named == held)
+    {
+        return Ok(Some(true));
+    }
+    let another = has_no_name(file) || keeps_numbers_of(file);
+    Ok(another.then_some(false))
+}
+
+/// The number of the file `meta` was read from at `path`, or `None` on a disk
+/// that may give the same file another one, and on Windows, whose metadata has
+/// none (the creation time tells two files apart there).
+pub(crate) fn kept_number(path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A link is on the disk of its folder, not on the one it leads to.
+        let on = match path.parent() {
+            Some(folder) if meta.is_symlink() => folder,
+            _ => path,
+        };
+        keeps_numbers(on).then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
+/// What tells the open file from the others of its volume, if anything.
+fn number_of(file: &File) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    {
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if NO_FILE_ID_HERE.get() {
+            return None;
+        }
+        if NEW_FILE_ID_HERE.get() {
+            let look = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some((u64::MAX, look));
+        }
+    }
+    held_file_id(file)
+}
+
+/// Whether the open file was removed from every name it had. A disk that keeps
+/// a removed file under a hidden name (NFS, FUSE) does not say so.
+fn has_no_name(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|meta| meta.nlink() == 0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` is an open handle for the whole call, and `info` is a
+        // writable structure of the type the call fills.
+        let read = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) };
+        read.is_ok() && info.nNumberOfLinks == 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Whether the disk `file` is on keeps the number of a file.
+fn keeps_numbers_of(file: &File) -> bool {
+    #[cfg(test)]
+    if NO_FILE_ID_HERE.get() || NEW_FILE_ID_HERE.get() {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rustix::fs::fstatfs(file).is_ok_and(|stat| disk_keeps_numbers(&stat))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        let mut name = [0u16; 32];
+        // SAFETY: `file` is an open handle for the whole call, and `name` is a
+        // writable buffer whose length the call is given.
+        let read = unsafe {
+            GetVolumeInformationByHandleW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut name),
+            )
+        };
+        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        read.is_ok()
+            && matches!(
+                String::from_utf16_lossy(&name[..end]).as_str(),
+                "NTFS" | "ReFS"
+            )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// [`keeps_numbers_of`] for what is at `path`.
+#[cfg(unix)]
+fn keeps_numbers(path: &Path) -> bool {
+    #[cfg(test)]
+    if NO_FILE_ID_HERE.get() || NEW_FILE_ID_HERE.get() {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rustix::fs::statfs(path).is_ok_and(|stat| disk_keeps_numbers(&stat))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The local disks that store the number of a file with it. One that is not
+/// listed is taken for one that makes it up: a file read as replaced at every
+/// look would never settle, a replaced one still shows by its size and dates.
+#[cfg(target_os = "linux")]
+fn disk_keeps_numbers(stat: &rustix::fs::StatFs) -> bool {
+    // A filesystem magic is 32 bits, whatever the width of `f_type`.
+    matches!(
+        stat.f_type as u32,
+        0xEF53            // ext2, ext3, ext4
+            | 0x5846_5342 // XFS
+            | 0x9123_683E // Btrfs
+            | 0xF2F5_2010 // F2FS
+            | 0x2FC1_2FC1 // ZFS
+            | 0xCA45_1A4E // bcachefs
+            | 0x3153_464A // JFS
+            | 0x7366_746E // NTFS, the kernel's driver
+            | 0xF15F      // eCryptfs, those of the disk under it
+            | 0x0102_1994 // tmpfs, whose files stay in memory
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn disk_keeps_numbers(stat: &rustix::fs::StatFs) -> bool {
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .map(|c| *c as u8)
+        .take_while(|c| *c != 0)
+        .collect();
+    matches!(name.as_slice(), b"apfs" | b"hfs")
+}
+
+#[cfg(test)]
+type VolumeFlag = std::thread::LocalKey<std::cell::Cell<bool>>;
+
+#[cfg(test)]
+thread_local! {
+    /// The volume of this test thread does not identify its files.
+    pub(crate) static NO_FILE_ID_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It gives a file another number at every look.
+    pub(crate) static NEW_FILE_ID_HERE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The volume of this test thread is what the flag says, until this is dropped.
+#[cfg(test)]
+pub(crate) struct VolumeIs(&'static VolumeFlag);
+
+#[cfg(test)]
+impl VolumeIs {
+    pub(crate) fn new(flag: &'static VolumeFlag) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+#[cfg(test)]
+impl Drop for VolumeIs {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file held open, and what its path names once it was moved away, with
+    /// another put there or not.
+    #[test]
+    fn another_number_is_another_file_only_where_the_disk_keeps_it() {
+        let (known, unknown) = (Some(false), None);
+        for (case, volume, itself, moved) in [
+            ("a disk that keeps the numbers", None, Some(true), known),
+            ("no numbers", Some(&NO_FILE_ID_HERE), unknown, unknown),
+            ("made up numbers", Some(&NEW_FILE_ID_HERE), unknown, unknown),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("record");
+            std::fs::write(&path, "held").unwrap();
+            let held = File::open(&path).unwrap();
+            assert!(
+                keeps_numbers_of(&held),
+                "setup: this disk is not one of the list"
+            );
+            let _volume = volume.map(VolumeIs::new);
+            let names = || path_names(&path, &held).unwrap();
+            assert_eq!(names(), itself, "{case}: itself");
+            std::fs::rename(&path, dir.path().join("moved")).unwrap();
+            assert_eq!(names(), Some(false), "{case}: nothing there");
+            std::fs::write(&path, "another").unwrap();
+            assert_eq!(names(), moved, "{case}: another file");
+        }
+    }
+
+    /// CodeRabbit 5051091377 on #1789: a removed file is no path's file, also
+    /// where the numbers say nothing and another file has its name by now.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_file_is_not_the_one_its_path_names_on_any_disk() {
+        for volume in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("record");
+            std::fs::write(&path, "held").unwrap();
+            let held = File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "another").unwrap();
+            let _volume = VolumeIs::new(volume);
+            assert_eq!(path_names(&path, &held).unwrap(), Some(false));
+        }
+    }
+
+    /// A link has the number of its own disk, and one that leads nowhere has
+    /// one all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_number_is_given_only_where_the_disk_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("file"), dir.path().join("link"));
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for path in [&file, &link] {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            assert!(kept_number(path, &meta).is_some(), "{}", path.display());
+            let _volume = VolumeIs::new(&NEW_FILE_ID_HERE);
+            assert!(kept_number(path, &meta).is_none(), "{}", path.display());
+        }
+    }
+}

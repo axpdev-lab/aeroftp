@@ -553,6 +553,8 @@ struct Landed {
 struct LocalFileState {
     len: u64,
     modified: Option<DateTime<Utc>>,
+    /// Its number, where the disk keeps it (`crate::file_identity`).
+    number: Option<(u64, u64)>,
     /// When it was created, on Windows.
     created: u64,
     /// Its change time, on Unix.
@@ -560,7 +562,7 @@ struct LocalFileState {
 }
 
 impl LocalFileState {
-    fn of(meta: &std::fs::Metadata) -> Self {
+    fn of(path: &Path, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let (created, changed) = {
             use std::os::unix::fs::MetadataExt;
@@ -577,19 +579,22 @@ impl LocalFileState {
         Self {
             len: meta.len(),
             modified: meta.modified().ok().map(DateTime::<Utc>::from),
+            number: crate::file_identity::kept_number(path, meta),
             created,
             changed,
         }
     }
 
-    /// Whether nobody saved the file between this look at its path and `now`,
-    /// a later one. A save moves the change time on, also one that renames a
-    /// new file over the old one. The inode is not compared: FAT, exFAT and
-    /// some network disks make one up, and give the same file another when it
-    /// comes back into memory. Nor is a change time that goes back: exFAT does
-    /// not store it, and reads the modification time in its place.
+    /// Whether nobody saved or replaced the file between this look at its path
+    /// and `now`, a later one. A save moves the change time on, also one that
+    /// renames a new file over the old one. A change time that goes back is not
+    /// one: exFAT does not store it, and reads the modification time in its
+    /// place. Another file with an earlier one, brought there with its folder,
+    /// shows by its number; on a disk that makes the numbers up, and on none
+    /// other, it does not if its size and its date are the same.
     fn is_kept_by(&self, now: &Self) -> bool {
-        (self.len, self.modified, self.created) == (now.len, now.modified, now.created)
+        (self.len, self.modified, self.created, self.number)
+            == (now.len, now.modified, now.created, now.number)
             && now.changed <= self.changed
     }
 }
@@ -755,7 +760,7 @@ impl CloudService {
     fn local_file_state(path: &Path) -> Option<LocalFileState> {
         std::fs::metadata(path)
             .ok()
-            .map(|meta| LocalFileState::of(&meta))
+            .map(|meta| LocalFileState::of(path, &meta))
     }
 
     /// Whether the file at `path` is still the one read as `sent`.

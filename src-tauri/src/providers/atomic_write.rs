@@ -414,18 +414,39 @@ mod part_settlement {
             .map(|result| result.map_err(Arc::new))
             .boxed()
             .shared();
-        let mut abandoned = Abandoned {
+        let abandoned = Abandoned {
             key,
             completion: Some(completion.clone()),
         };
         let result = completion.await;
-        abandoned.completion = None;
+        abandoned.no_more();
         result.map_err(|error| super::copy_io_error(&error))
     }
 
-    struct Abandoned {
+    /// Work that goes on when whoever awaits it is dropped: from then on the
+    /// next measurement, open or hand-over of the part waits for its end.
+    pub(super) struct Abandoned {
         key: PathBuf,
         completion: Option<Completion>,
+    }
+
+    impl Abandoned {
+        /// `end` is awaited only if this is dropped before [`Self::no_more`].
+        pub(super) fn when_dropped(
+            key: &Path,
+            end: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+        ) -> Self {
+            let completion = end.map(|ended| ended.map_err(Arc::new)).boxed().shared();
+            Self {
+                key: key.to_path_buf(),
+                completion: Some(completion),
+            }
+        }
+
+        /// It was awaited to its end.
+        pub(super) fn no_more(mut self) {
+            self.completion = None;
+        }
     }
 
     impl Drop for Abandoned {
@@ -2499,56 +2520,66 @@ async fn claimed(
 ///
 /// A download dropped meanwhile does not stop this work, and has no writer yet
 /// that would remove the file: [`NewTemp`] owns it from the moment it exists.
+/// The next download of the file (`key`) then waits until it is gone, and does
+/// not take it for an interrupted part.
 async fn claimed_new(
+    key: &Path,
     temp: &Path,
     record: &Path,
     create: fn(&Path) -> std::io::Result<temp_claim::Claimed>,
 ) -> std::io::Result<ClaimedWriter> {
     let (temp, record) = (temp.to_path_buf(), record.to_path_buf());
-    tokio::task::spawn_blocking(move || {
+    // Ends with the work: when the file is made, or when nothing of it is left.
+    let (working, ended) = tokio::sync::oneshot::channel::<()>();
+    let abandoned = part_settlement::Abandoned::when_dropped(key, async move {
+        let _ = ended.await;
+        Ok(())
+    });
+    let new = tokio::task::spawn_blocking(move || {
         let new = NewTemp {
             claim: Some(create(&temp)?),
             temp,
+            _working: Some(working),
         };
         #[cfg(test)]
         inplace_open::delay::wait(&new.temp);
-        new.remove_record(&record);
+        new.remove_record(&record)?;
         Ok(new)
     })
-    .await
-    .map_err(std::io::Error::other)?
-    .map(NewTemp::into_writer)
+    .await;
+    abandoned.no_more();
+    new.map_err(std::io::Error::other)?
+        .map(NewTemp::into_writer)
 }
 
 /// A temporary just created, before the writer that takes it over: dropped, it
-/// removes the file, still claimed. A download on another computer that shares
-/// the disk can have put its own at that name: that one, and its record, stay.
+/// removes the file, still claimed, by the rule of a writer
+/// ([`is_still_at`]).
 struct NewTemp {
     /// Always present: taken only by [`Self::into_writer`].
     claim: Option<temp_claim::Claimed>,
     temp: PathBuf,
+    /// Dropped after the file and its claim: whoever waits for the end of this
+    /// work finds the name free.
+    _working: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl NewTemp {
-    /// Whether the name is another download's by now. A volume that does not
-    /// say leaves it this one's, whose claim still holds it.
-    /// One that gives a file another number at every look reads as replaced, and
-    /// nothing is removed on the word of it.
-    fn is_replaced(&self) -> bool {
-        self.claim.as_ref().is_some_and(|claim| {
-            let named = crate::upload_resume::path_names(&self.temp, claim.file());
-            matches!(named, Ok(Some(false)))
-        })
-    }
-
-    fn remove_record(&self, record: &Path) {
-        if self.is_replaced() {
-            return;
-        }
-        if let Err(e) = std::fs::remove_file(record) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!("could not remove {}: {e}", record.display());
-            }
+    /// Remove the record of an earlier part, or fail: next to the bytes of this
+    /// download it would vouch for another version of the file, and a resume
+    /// would join the two. The claim makes the name this download's on this
+    /// computer. A download on another one that shares the disk can lose its
+    /// record here, and its part is then started over, never resumed.
+    fn remove_record(&self, record: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} is left from an earlier download and cannot be removed: {e}",
+                    record.display()
+                ),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -2560,7 +2591,8 @@ impl NewTemp {
 
 impl Drop for NewTemp {
     fn drop(&mut self) {
-        if self.claim.is_some() && !self.is_replaced() {
+        let ours = |claim: &temp_claim::Claimed| is_still_at(&self.temp, claim.file());
+        if self.claim.as_ref().is_some_and(ours) {
             let _ = std::fs::remove_file(&self.temp);
         }
     }
@@ -2616,21 +2648,17 @@ impl ClaimedWriter {
         may_publish(temp, &self.handle()?)
     }
 
-    /// Whether to remove `temp`, by its name: not in doubt.
-    fn may_remove(&self, temp: &Path) -> bool {
-        self.handle().is_ok_and(|file| may_remove(temp, &file))
+    /// Whether the name `temp` is still this writer's file, to remove it.
+    fn is_at(&self, temp: &Path) -> bool {
+        self.handle().is_ok_and(|file| is_still_at(temp, &file))
     }
 }
 
 /// See [`ClaimedWriter::may_publish`]. The claim keeps the name from the other
 /// writers of this computer; one that shares the disk does not see it, and may
-/// have taken the temporary for a leftover. The number of a file alone does not
-/// say so: some network and FUSE disks change it by themselves, and every
-/// download there would end in this error. The size and the date then decide.
+/// have taken the temporary for a leftover.
 pub(crate) fn may_publish(temp: &Path, file: &std::fs::File) -> std::io::Result<()> {
-    if matches!(crate::upload_resume::path_names(temp, file), Ok(Some(true)))
-        || same_size_and_date(temp, file)
-    {
+    if is_still_at(temp, file) {
         return Ok(());
     }
     Err(std::io::Error::new(
@@ -2642,12 +2670,13 @@ pub(crate) fn may_publish(temp: &Path, file: &std::fs::File) -> std::io::Result<
     ))
 }
 
-/// See [`ClaimedWriter::may_remove`]. A temporary left there does not stop the
-/// next download, so another number is enough to leave it.
-pub(crate) fn may_remove(temp: &Path, file: &std::fs::File) -> bool {
-    match crate::upload_resume::path_names(temp, file) {
-        Ok(Some(ours)) => ours,
-        Ok(None) | Err(_) => same_size_and_date(temp, file),
+/// Whether `path` names the open file, so that it can be published or removed
+/// by that name. Where the disk does not say ([`crate::file_identity`]) the
+/// size and the date decide.
+pub(crate) fn is_still_at(path: &Path, file: &std::fs::File) -> bool {
+    match crate::file_identity::path_names(path, file) {
+        Ok(Some(named)) => named,
+        Ok(None) | Err(_) => same_size_and_date(path, file),
     }
 }
 
@@ -2867,7 +2896,7 @@ impl AtomicFile {
             ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
         } else {
             let record = part_record_path_for(&final_path);
-            claimed_new(&temp_path, &record, temp_claim::create).await?
+            claimed_new(&settlement_key, &temp_path, &record, temp_claim::create).await?
         };
 
         Ok(Self {
@@ -2930,7 +2959,7 @@ impl Drop for AtomicFile {
     fn drop(&mut self) {
         // Best-effort cleanup of temp file (skip in inplace mode: file is the
         // final path), before the claim on its name ends with `file`.
-        if !self.committed && !self.inplace && self.file.may_remove(&self.temp_path) {
+        if !self.committed && !self.inplace && self.file.is_at(&self.temp_path) {
             let _ = std::fs::remove_file(&self.temp_path);
         }
     }
@@ -3188,7 +3217,13 @@ impl ResumableFile {
             let file = if inplace {
                 ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
             } else {
-                claimed_new(&temp_path, &record_path, temp_claim::create).await?
+                claimed_new(
+                    &settlement_key,
+                    &temp_path,
+                    &record_path,
+                    temp_claim::create,
+                )
+                .await?
             };
             (file, 0, None, None)
         };
@@ -3241,7 +3276,13 @@ impl ResumableFile {
             // retry until the user removes it by hand: the claim replaces a
             // stale one, and refuses one another writer still holds.
             let record = part_record_path_for(&final_path_buf);
-            claimed_new(&temp_path, &record, temp_claim::create_fresh).await?
+            claimed_new(
+                &settlement_key,
+                &temp_path,
+                &record,
+                temp_claim::create_fresh,
+            )
+            .await?
         };
 
         Ok(Self {
@@ -3373,7 +3414,7 @@ impl ResumableFile {
             self.committed = true;
             self.file.shutdown().await?;
             let removed = if !self.inplace {
-                if self.file.may_remove(&self.temp_path) {
+                if self.file.is_at(&self.temp_path) {
                     remove_part_record(&self.record_path).await;
                     fs::remove_file(&self.temp_path).await
                 } else {
@@ -3609,19 +3650,21 @@ mod tests {
         }
     }
 
-    /// Where locks are not used, a download that starts over replaces the
-    /// temporary of a cancelled one still being created. The cancelled one then
-    /// removes its own only, not the newer file and record of the same names.
+    /// A download dropped while its temporary is made removes its own only, not
+    /// the one another computer on the same disk has put there. The record of
+    /// an earlier part goes in any case (CodeRabbit 5051091369 on #1789): kept
+    /// where the disk changes the number of a file, it vouched for the bytes of
+    /// the download that starts now.
     #[test]
-    fn a_cancelled_creation_leaves_the_temp_of_a_newer_download() {
-        use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
-        // Where the number of a file changes by itself, nothing is removed on
-        // the word of it.
-        for (case, replaced, volume, stays) in [
-            ("its own", false, None, false),
-            ("replaced", true, None, true),
-            ("no file ids", false, Some(&NO_FILE_ID_HERE), false),
-            ("new file ids", false, Some(&NEW_FILE_ID_HERE), true),
+    fn a_new_temporary_drops_the_earlier_record_and_leaves_another_computers_file() {
+        use crate::file_identity::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
+        for (case, replaced, volume) in [
+            ("its own", false, None),
+            ("replaced", true, None),
+            ("no file ids", false, Some(&NO_FILE_ID_HERE)),
+            ("replaced, no file ids", true, Some(&NO_FILE_ID_HERE)),
+            ("new file ids", false, Some(&NEW_FILE_ID_HERE)),
+            ("replaced, new file ids", true, Some(&NEW_FILE_ID_HERE)),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let temp = dir.path().join("file.bin.aerotmp");
@@ -3629,6 +3672,7 @@ mod tests {
             let cancelled = NewTemp {
                 claim: Some(temp_claim::create_fresh(&temp).unwrap()),
                 temp: temp.clone(),
+                _working: None,
             };
             std::fs::write(&record, "a record").unwrap();
             if replaced {
@@ -3636,10 +3680,74 @@ mod tests {
                 std::fs::write(&temp, "newer").unwrap();
             }
             let _volume = volume.map(VolumeIs::new);
-            cancelled.remove_record(&record);
-            assert_eq!(record.exists(), stays, "{case}: the record");
+            cancelled.remove_record(&record).unwrap();
+            assert!(!record.exists(), "{case}: the record stays");
             drop(cancelled);
-            assert_eq!(temp.exists(), stays, "{case}: the temporary");
+            assert_eq!(temp.exists(), replaced, "{case}: the temporary");
+        }
+    }
+
+    /// The same finding: with the earlier record still there, no download
+    /// starts. A folder at its name is one that no removal of a file takes.
+    #[tokio::test]
+    async fn a_download_is_refused_while_an_earlier_record_cannot_be_removed() {
+        for resumable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            let record = part_record_path_for(&target);
+            std::fs::create_dir(&record).unwrap();
+            let started = if resumable {
+                ResumableFile::fresh_at(target.clone(), false)
+                    .await
+                    .map(drop)
+            } else {
+                AtomicFile::new_in(target.to_str().unwrap(), false)
+                    .await
+                    .map(drop)
+            };
+            let refused = started.expect_err("it writes next to a record of other bytes");
+            assert!(refused.to_string().contains("earlier"), "{refused}");
+            let temp = AtomicFile::temp_path_for(&target);
+            assert!(!temp.exists(), "resumable: {resumable}: a temporary stays");
+        }
+    }
+
+    /// CodeRabbit 5051091373 on #1789: a retry found the temporary of a
+    /// download cancelled while it was made, took it for an interrupted part,
+    /// and lost it when the cancelled work removed it. The retry waits for the
+    /// end of that work, where locks are used and where they are not.
+    #[tokio::test]
+    async fn a_retry_waits_for_a_cancelled_creation_and_publishes() {
+        for locks in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let _no_locks = (!locks).then(|| temp_claim::NoLocksUnder::new(dir.path()));
+            let target = dir.path().join("file.bin");
+            let path = target.to_str().unwrap();
+            let temp = AtomicFile::temp_path_for(&target);
+            let held = inplace_open::delay::hold(&temp);
+            {
+                let mut creating = Box::pin(AtomicFile::new_in(path, false));
+                while !temp.exists() {
+                    tokio::select! {
+                        _ = &mut creating => panic!("setup: the held creation returned"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+            let mut retry = Box::pin(ResumableFile::open_resume_in(path, false));
+            tokio::select! {
+                opened = &mut retry => panic!(
+                    "locks: {locks}: it did not wait: {:?}",
+                    opened.map(|file| file.offset())
+                ),
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            drop(held);
+            let mut file = retry.await.expect("the retry is refused");
+            assert_eq!(file.offset(), 0, "locks: {locks}: a part of nothing");
+            file.write_all(b"whole").await.unwrap();
+            file.commit().await.expect("the retry lost its temporary");
+            assert_eq!(std::fs::read(&target).unwrap(), b"whole");
         }
     }
 
@@ -5199,7 +5307,7 @@ mod reserved_writer_tests {
     /// that alone is not another file, or every download there would fail.
     #[tokio::test]
     async fn a_disk_that_changes_the_number_of_a_file_still_gets_its_download() {
-        use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
+        use crate::file_identity::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
         for volume in [&NEW_FILE_ID_HERE, &NO_FILE_ID_HERE] {
             let setup = Setup::new();
             let _volume = VolumeIs::new(volume);

@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use super::*;
-use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
+use crate::file_identity::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
 
 /// The folder `Stage::open` gives when nobody else uses it.
 fn open(parent: &Path) -> Stage {
@@ -123,17 +123,46 @@ fn a_finished_download_replaces_only_what_was_there_before() {
 /// FAT, exFAT and some network disks give a file another number when it comes
 /// back into memory, and exFAT its modification time as its change time: that
 /// is no save, neither for a download that takes its place nor for an upload.
-/// A folder renamed over another shows it on any disk: the same path, another
-/// number, and not one time of the file moves.
+/// On a disk that keeps the numbers it is another file. A folder renamed over
+/// another shows both: the same path, another number, and not one time of the
+/// file moves.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_file_with_another_number_is_not_a_saved_one() {
+fn a_file_with_another_number_is_another_one_where_the_disk_keeps_numbers() {
     use std::os::unix::fs::MetadataExt;
-    for (case, order, same) in [
-        ("the same change time", std::cmp::Ordering::Equal, true),
-        ("an earlier change time", std::cmp::Ordering::Less, true),
-        ("a later change time", std::cmp::Ordering::Greater, false),
+    for (case, order, kept_numbers, same) in [
+        (
+            "the same change time",
+            std::cmp::Ordering::Equal,
+            false,
+            true,
+        ),
+        (
+            "an earlier change time",
+            std::cmp::Ordering::Less,
+            false,
+            true,
+        ),
+        (
+            "a later change time",
+            std::cmp::Ordering::Greater,
+            false,
+            false,
+        ),
+        (
+            "kept, the same change time",
+            std::cmp::Ordering::Equal,
+            true,
+            false,
+        ),
+        (
+            "kept, an earlier change time",
+            std::cmp::Ordering::Less,
+            true,
+            false,
+        ),
     ] {
+        let _volume = (!kept_numbers).then(|| VolumeIs::new(&NEW_FILE_ID_HERE));
         let dir = tempfile::tempdir().unwrap();
         let docs = dir.path().join("docs");
         let (to, other) = (docs.join("note.txt"), dir.path().join("other"));
@@ -287,46 +316,99 @@ fn a_folder_without_the_lock_file_is_not_aeroclouds() {
     assert!(!stage.exists());
 }
 
-/// Where the volume has no lock to ask without waiting, the folder is used all
-/// the same, and nothing found in it is removed: it may be in use.
+/// The disks of these tests where nobody knows of the other computers: one
+/// with no lock to ask without waiting, one that does not identify its files,
+/// and one that gives them another number at every look. The folder is not "in
+/// use" for that, or it would be at every cycle.
+const UNKNOWN: [&std::thread::LocalKey<std::cell::Cell<bool>>; 3] =
+    [&NO_LOCK_HERE, &NO_FILE_ID_HERE, &NEW_FILE_ID_HERE];
+
+/// There a download goes in this computer's own folder, whose leftovers are
+/// removed as elsewhere. What is around it can be another computer's and stays.
 #[test]
-fn without_locks_the_folder_is_used_and_nothing_is_removed() {
-    let _no_lock = VolumeIs::new(&NO_LOCK_HERE);
-    used_and_nothing_removed();
+fn where_the_lock_proves_nothing_a_computer_uses_its_own_folder() {
+    for volume in UNKNOWN {
+        let _volume = VolumeIs::new(volume);
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(NAME);
+        let own = stage.join(this_computer());
+        std::fs::create_dir_all(&own).unwrap();
+        let files = [LOCK, "done.txt", "old.bin.aerotmp"];
+        for name in files {
+            std::fs::write(stage.join(name), "").unwrap();
+            age(&stage.join(name), 30);
+        }
+        for name in &files[1..] {
+            std::fs::write(own.join(name), "").unwrap();
+            age(&own.join(name), 30);
+        }
+        let theirs = || {
+            let mut names = names_in(&stage);
+            names.retain(|name| *name != this_computer());
+            names
+        };
+
+        let held = open(dir.path());
+        assert_eq!(held.path_for(Path::new("a/new.txt")), own.join("new.txt"));
+        assert_eq!(names_in(&own), ["old.bin.aerotmp"], "the part is kept");
+        assert_eq!(theirs(), files, "after a download asked for it");
+        drop(held);
+        sweep(&stage);
+        assert!(!own.exists(), "the old part and its folder stay");
+        assert_eq!(theirs(), files, "after a sweep");
+    }
 }
 
-/// The same where the volume locks a file and does not identify it, or gives it
-/// another number at every look: the lock may be on one that is gone. The folder is not "in use" for that, or it would
-/// be at every cycle; another process that holds the lock is still seen.
+/// CodeRabbit 5051091364 on #1789: with nothing but the lock file in it the
+/// folder was removed there too, under a computer that may just have made it.
 #[test]
-fn without_file_ids_the_folder_is_used_and_nothing_is_removed() {
-    for flag in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
-        let _no_id = VolumeIs::new(flag);
-        used_and_nothing_removed();
+fn where_the_lock_proves_nothing_the_folder_itself_stays() {
+    for volume in UNKNOWN {
+        let _volume = VolumeIs::new(volume);
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(NAME);
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join(LOCK), "").unwrap();
+        sweep(&stage);
+        assert_eq!(names_in(&stage), [LOCK], "after a sweep");
+        drop(open(dir.path()));
+        assert_eq!(names_in(&stage), [LOCK], "after a download");
+    }
+}
 
+/// The architecture finding of the same review: two syncs into one folder, the
+/// app and the CLI, wrote the same staged file where the disk has no lock, and
+/// one could publish the other's. The second waits, on any disk.
+#[test]
+fn two_downloads_of_one_computer_exclude_each_other_on_any_disk() {
+    for volume in UNKNOWN {
+        let _volume = VolumeIs::new(volume);
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(NAME);
+        let first = open(dir.path());
+        assert!(
+            Stage::open(dir.path()).unwrap().is_none(),
+            "in this process"
+        );
+        drop(first);
+        let elsewhere = temp_reservation::hold_as_another_process(&stage);
+        assert!(Stage::open(dir.path()).unwrap().is_none(), "in another one");
+        drop(elsewhere);
+        drop(open(dir.path()));
+    }
+}
+
+/// Where the disk locks a file and does not identify it, another computer that
+/// holds the lock is still seen.
+#[test]
+fn without_file_ids_a_lock_of_another_computer_is_seen() {
+    for volume in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
+        let _volume = VolumeIs::new(volume);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(NAME)).unwrap();
         let _other = in_use_elsewhere(dir.path());
         assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
     }
-}
-
-fn used_and_nothing_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let stage = dir.path().join(NAME);
-    std::fs::create_dir(&stage).unwrap();
-    let files = [LOCK, "done.txt", "old.bin.aerotmp"];
-    for name in files {
-        std::fs::write(stage.join(name), "").unwrap();
-        age(&stage.join(name), 30);
-    }
-    sweep(&stage);
-    assert_eq!(names_in(&stage), files, "after a sweep");
-    let held = Stage::open(dir.path())
-        .unwrap()
-        .expect("the folder reads as in use");
-    assert_eq!(names_in(&stage), files, "after a download asked for it");
-    assert_eq!(held.path_for(Path::new("a/new.txt")), stage.join("new.txt"));
 }
 
 /// Each interrupted download expires on its own, its part together with the
