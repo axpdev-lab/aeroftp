@@ -219,19 +219,24 @@ describe('crypt overlay deferred connect unlock', () => {
     const DECISION_START = 'const overlayBinding = isProvider ? rawActiveCryptOverlay() : null;';
     const DECISION_END = 'let reactivatedOverlayForNav = false;';
 
-    async function navigationDecisionFor(activeSession: { savedServerId?: string; cryptOverlayKind?: string | null }) {
+    async function navigationDecisionFor(
+        activeSession: { savedServerId?: string; cryptOverlayKind?: string | null },
+        at: { path?: string; from?: string; scope?: string; bound?: unknown; place?: (path: string) => Promise<string> } = {},
+    ) {
         const start = app.indexOf(DECISION_START);
         const end = app.indexOf(DECISION_END, start);
         if (start < 0 || end < 0) throw new Error('overlay navigation decision block not found in App.tsx');
         return execute(app.slice(start, end), {
             isProvider: true,
-            rawActiveCryptOverlay: () => null,
+            rawActiveCryptOverlay: () => at.bound ?? null,
             activeSession,
             resolveTargetDisplayPath: (_current: string, path: string) => path,
-            currentRemoteDisplayPath: '/',
-            path: '/Crypt',
+            placeRemotePath,
+            placeRemote: at.place ?? (async (path: string) => path),
+            currentRemoteDisplayPath: at.from ?? '/',
+            path: at.path ?? '/Crypt',
             plainPath: true,
-            activeBoundRemoteScope: '/Crypt',
+            activeBoundRemoteScope: at.scope ?? '/Crypt',
             isWithinCryptScope,
         }, 'return { crossingIn, crossingOut, providerNavPath };');
     }
@@ -249,6 +254,28 @@ describe('crypt overlay deferred connect unlock', () => {
             crossingIn: false,
             crossingOut: false,
             providerNavPath: '/Crypt',
+        });
+    });
+
+    // Requested 242: `cd` opens a short path on a Nextcloud whose files root was
+    // found at connect, so the window must read it as the backend does. Compared
+    // as typed, `/Vault` was outside the anchor: the overlay stayed locked on
+    // the way in, and was cleared on the way to one of its own folders.
+    it('reads a short path as the folder of the overlay the session opens', async () => {
+        const root = '/remote.php/dav/files/alice';
+        const scope = `${root}/Vault`;
+        const place = async (path: string) => path.startsWith(`${root}/`) ? path : `${root}${path}`;
+        const session = { savedServerId: 'srv_1', cryptOverlayKind: 'aerocrypt' };
+        expect(isWithinCryptScope(scope, '/Vault'), 'setup, the typed form does not compare').toBe(false);
+
+        await expect(navigationDecisionFor(session, { path: '/Vault', from: root, scope, place })).resolves.toEqual({
+            crossingIn: true, crossingOut: false, providerNavPath: scope,
+        });
+        await expect(navigationDecisionFor(session, { path: '/Vault/sub', from: scope, scope, place, bound: {} })).resolves.toEqual({
+            crossingIn: false, crossingOut: false, providerNavPath: '/Vault/sub',
+        });
+        await expect(navigationDecisionFor(session, { path: '/Other', from: scope, scope, place, bound: {} })).resolves.toEqual({
+            crossingIn: false, crossingOut: true, providerNavPath: `${root}/Other`,
         });
     });
 

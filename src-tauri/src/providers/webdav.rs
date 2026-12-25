@@ -1195,6 +1195,10 @@ pub struct WebDavProvider {
     /// Populated in every successful branch of `connect()`. `None` when
     /// disconnected. When `Some`, takes precedence over `config.initial_path`.
     server_root: Option<String>,
+    /// `server_root` is a files root this connect found by itself (Nextcloud /
+    /// ownCloud behind a bare server address), not the start folder the user
+    /// wrote. Only there does `cd` read a short path under the root.
+    root_found_at_connect: bool,
     /// Multi-thread concurrent-Range download (rclone `--multi-thread-streams`).
     /// `1` = disabled (default). Set via `set_multi_thread_download`.
     multi_thread_streams: usize,
@@ -2070,6 +2074,7 @@ impl WebDavProvider {
             connected: false,
             digest_auth: None,
             server_root: None,
+            root_found_at_connect: false,
             download_time: Default::default(),
             multi_thread_streams: 1,
             multi_thread_cutoff: 8 * 1024 * 1024,
@@ -2300,6 +2305,30 @@ impl WebDavProvider {
         } else {
             format!("{}/{}", base, rel)
         }
+    }
+
+    /// The folder a short absolute path (`/Documents`) names under a files
+    /// root found at connect, as `list` and every other verb read it. `None`
+    /// leaves the path to the boundary check of `cd` as written: a root that is
+    /// the start folder the user wrote keeps out what is not under it, a path
+    /// that starts from the root's own first step (`/remote.php/...`) is spelled
+    /// from the top of the server, and `.` or `..` steps could climb out.
+    fn short_path_under_found_root(&self, path: &str) -> Option<String> {
+        let first_step = |path: &str| {
+            path.split('/')
+                .find(|step| !step.is_empty())
+                .map(str::to_string)
+        };
+        let root = self
+            .server_root
+            .as_deref()
+            .filter(|_| self.root_found_at_connect)?;
+        let first = first_step(path).filter(|_| path.starts_with('/'))?;
+        let climbs = path.split('/').any(|step| step == "." || step == "..");
+        if climbs || Some(first) == first_step(root) {
+            return None;
+        }
+        Some(self.resolve_root(path))
     }
 
     /// The URL a profile's start folder is requested at (`build_url` of its
@@ -6563,6 +6592,7 @@ impl StorageProvider for WebDavProvider {
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.reset_infinity_memory();
+        self.root_found_at_connect = false;
         // #389: the Filen Desktop WebDAV bridge protocol (HTTP vs HTTPS) is a
         // user setting in the Filen app, independent of the scheme saved in
         // this profile. Reconcile the base URL against the live bridge so the
@@ -6884,6 +6914,7 @@ impl StorageProvider for WebDavProvider {
                             };
                             self.current_path = starting_path;
                             self.server_root = Some(wk_path.clone());
+                            self.root_found_at_connect = true;
                             return Ok(());
                         }
                     }
@@ -6927,6 +6958,7 @@ impl StorageProvider for WebDavProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.server_root = None;
+        self.root_found_at_connect = false;
         self.single_file_mode = None;
         Ok(())
     }
@@ -7043,7 +7075,12 @@ impl StorageProvider for WebDavProvider {
             .filter(|root| !root.is_empty())
             .unwrap_or("/")
             .to_string();
-        let path = if path == "/" { root.as_str() } else { path };
+        let under_found_root = self.short_path_under_found_root(path);
+        let path = match &under_found_root {
+            Some(composed) => composed.as_str(),
+            None if path == "/" => root.as_str(),
+            None => path,
+        };
         // The target and the boundary are compared in the spelling a request
         // names (`canonical_path` hands the overlay the short form under a URL
         // that carries the files root, and `/docs` for a start folder written
@@ -15353,6 +15390,117 @@ exit 1
             provider.cd_up().await.unwrap();
             assert_eq!(provider.current_path, "/Docs", "{outside}");
         }
+    }
+
+    /// The names alone: a listing spells its paths as the folder was asked for.
+    fn listed_names(entries: Vec<RemoteEntry>) -> Vec<String> {
+        let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+        names.sort();
+        names
+    }
+
+    fn refused_as_above_the_root(result: &Result<(), ProviderError>) -> bool {
+        matches!(result, Err(ProviderError::InvalidPath(m)) if m.starts_with("Cannot navigate above"))
+    }
+
+    /// Requested 242. A Nextcloud profile saved with the bare server address
+    /// finds its files root at connect: `cd /Documents` was refused as above
+    /// that root while `list /Documents` opened the folder.
+    #[tokio::test]
+    async fn a_short_path_opens_the_same_folder_with_cd_and_list_under_a_found_root() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[
+            ("Documents", true),
+            ("Documents/a.txt", false),
+            ("Documents/Sub", true),
+            ("other.txt", false),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        let folder = format!("{NC_ROOT}Documents");
+        let content = ["Sub", "a.txt"];
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        assert_eq!(
+            listed_names(provider.list("/Documents").await.unwrap()),
+            content,
+            "setup, list opens the short path"
+        );
+
+        for written in ["/Documents", folder.as_str()] {
+            provider
+                .cd(written)
+                .await
+                .unwrap_or_else(|e| panic!("cd {written}: {e}"));
+            assert_eq!(provider.pwd().await.unwrap(), folder, "{written}");
+            assert_eq!(
+                listed_names(provider.list(".").await.unwrap()),
+                content,
+                "{written}"
+            );
+            provider.cd_up().await.unwrap();
+            assert_eq!(
+                provider.pwd().await.unwrap().trim_end_matches('/'),
+                NC_ROOT.trim_end_matches('/'),
+                "up from {written}"
+            );
+        }
+    }
+
+    /// Requested 242. Under a found root, a folder above it, another user's
+    /// root and a path that climbs out stay refused, and nothing moves.
+    #[tokio::test]
+    async fn a_folder_above_a_found_root_stays_refused() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[("Documents", true)]).await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        for above in [
+            "/remote.php",
+            "/remote.php/dav/files",
+            "/remote.php/dav/files/someoneelse",
+            "/..",
+            "/../x",
+            "/Documents/../..",
+        ] {
+            let result = provider.cd(above).await;
+            assert!(refused_as_above_the_root(&result), "{above}: {result:?}");
+            assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "{above}");
+        }
+    }
+
+    /// Requested 242. A start folder the user wrote is a boundary: `cd` keeps
+    /// refusing an absolute folder outside it, also when a folder of that name
+    /// lies inside, and also after the provider found a root on its own.
+    #[tokio::test]
+    async fn a_start_folder_the_user_wrote_still_keeps_cd_inside() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        let server = NextcloudStandIn::start_plain(&[
+            ("Docs", true),
+            ("Docs/Other", true),
+            ("Docs/Other/in.txt", false),
+            ("Other", true),
+        ])
+        .await;
+        let mut provider = server.provider_at(&server.origin, Some("/Docs")).await;
+        provider.root_found_at_connect = true;
+        provider.disconnect().await.unwrap();
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.pwd().await.unwrap(),
+            "/Docs",
+            "setup, start folder"
+        );
+        assert_eq!(
+            listed_names(provider.list("/Other").await.unwrap()),
+            ["in.txt"],
+            "setup, list reads it under the start folder"
+        );
+
+        let result = provider.cd("/Other").await;
+        assert!(refused_as_above_the_root(&result), "{result:?}");
+        assert_eq!(provider.pwd().await.unwrap(), "/Docs");
+        provider.cd("/Docs/Other").await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/Docs/Other");
     }
 
     /// The boundary reads `.` and `..` steps as the request URL does.

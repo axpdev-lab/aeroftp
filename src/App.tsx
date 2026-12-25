@@ -12002,7 +12002,10 @@ const App: React.FC = () => {
       // entering; only a live vault can be cleared when leaving.
       const overlayBinding = isProvider ? rawActiveCryptOverlay() : null;
       const overlayCapable = !!overlayBinding || !!(isProvider && activeSession?.savedServerId && activeSession.cryptOverlayKind);
-      const targetDisplay = resolveTargetDisplayPath(currentRemoteDisplayPath, path, plainPath);
+      // The anchor is kept as the session spells it: a short path typed for a
+      // folder of the overlay (`/Vault` on Nextcloud) is that folder, not one outside it.
+      const placedPath = overlayCapable ? await placeRemotePath(path, placeRemote) ?? path : path;
+      const targetDisplay = resolveTargetDisplayPath(currentRemoteDisplayPath, placedPath, plainPath);
       const currentInScope = isWithinCryptScope(activeBoundRemoteScope, currentRemoteDisplayPath);
       const targetInScope = overlayCapable
         ? isWithinCryptScope(activeBoundRemoteScope, targetDisplay)

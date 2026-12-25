@@ -28550,8 +28550,22 @@ async fn walk_cloud_folder_tree(
         if depth > max_d {
             continue;
         }
-        if provider.cd(&path).await.is_err() {
-            continue;
+        if let Err(e) = provider.cd(&path).await {
+            // A folder below: its row is already shown, only its own folders
+            // are missing.
+            if !rel.is_empty() {
+                warn!("AeroCloud folder tree: the folders of {path} are not shown, it did not open: {e}");
+                continue;
+            }
+            // The synced folder itself: one that is not there yet is made by
+            // the first sync and has no folders. Any other refusal is an error
+            // the picker shows, never an empty tree.
+            if matches!(e, providers::ProviderError::NotFound(_))
+                || matches!(provider.exists(&path).await, Ok(false))
+            {
+                continue;
+            }
+            return Err(format!("Cannot open the remote folder {path}: {e}"));
         }
         let entries = provider
             .list(".")
@@ -47001,6 +47015,78 @@ mod legacy_ftp_walk_tests {
                 .collect();
             paths.sort();
             assert_eq!(paths, shape.folders, "{case}");
+        }
+    }
+
+    fn picker_paths(rows: Vec<serde_json::Value>) -> Vec<String> {
+        let mut paths: Vec<String> = rows
+            .iter()
+            .map(|row| row["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Requested 242. On a Nextcloud profile saved with the bare server
+    /// address the synced folder is `/cloud/`: `cd` refused it, the picker
+    /// skipped it, and the tree was empty.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_shows_a_short_folder_of_a_nextcloud() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        use crate::providers::StorageProvider;
+        let server = NextcloudStandIn::start(&[
+            ("cloud", true),
+            ("cloud/a", true),
+            ("cloud/a/b", true),
+            ("cloud/note.txt", false),
+            ("outside", true),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(
+            provider.list("/cloud").await.unwrap().len(),
+            2,
+            "setup, the synced folder is there"
+        );
+        // As the setup wizard saves it, with the slash at the end.
+        let rows = walk_cloud_folder_tree(&mut provider, "/cloud/", 3, &[])
+            .await
+            .unwrap();
+        assert_eq!(picker_paths(rows), ["a", "a/b"]);
+    }
+
+    /// Requested 242. A synced folder that is there and does not open is an
+    /// error the picker shows, not an empty tree; one that is not there yet
+    /// has no folders.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_says_when_the_synced_folder_does_not_open() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        use crate::providers::StorageProvider;
+        let server = NextcloudStandIn::start_plain(&[
+            ("Docs", true),
+            ("Docs/cloud", true),
+            ("Docs/cloud/a", true),
+        ])
+        .await;
+        let mut provider = server.provider_at(&server.origin, Some("/Docs")).await;
+        assert!(
+            provider.exists("/cloud").await.unwrap(),
+            "setup, the folder is there"
+        );
+        assert!(
+            provider.cd("/cloud").await.is_err(),
+            "setup, the start folder keeps cd inside"
+        );
+        let shown = walk_cloud_folder_tree(&mut provider, "/cloud", 3, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            shown.starts_with("Cannot open the remote folder /cloud: "),
+            "{shown}"
+        );
+        for missing in ["/missing", "/Docs/missing"] {
+            let rows = walk_cloud_folder_tree(&mut provider, missing, 3, &[]).await;
+            assert_eq!(rows, Ok(Vec::new()), "{missing}");
         }
     }
 
