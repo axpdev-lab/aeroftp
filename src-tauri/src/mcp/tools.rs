@@ -934,10 +934,11 @@ fn validate_sp(server: &str, path: Option<&str>) -> Result<(), String> {
 fn err(msg: String) -> (Value, bool) {
     // MCP-02: every tool error is serialized into the model-facing tool result
     // (`content[0].text`). Scrub API keys / bearer tokens / x-api-key reflections
-    // before they reach model context, matching the AI-stream and CLI-agent paths.
+    // and the words of a refused sign-in, which can repeat the password, before
+    // they reach model context, matching the AI-stream and CLI-agent paths.
     // This is the single chokepoint for all tool-result errors (the unified
     // dispatcher and every inline failure arm route through it).
-    let msg = crate::ai::sanitize_error_message(&msg);
+    let msg = crate::ai::safe_tool_error(&msg);
     let errors = json!([{ "message": msg.clone() }]);
     (json!({ "error": msg, "errors": errors }), true)
 }
@@ -1757,7 +1758,7 @@ pub async fn execute_tool(
                             .take(50)
                             .map(|e| {
                                 json!({
-                                    "message": e.message,
+                                    "message": crate::ai::safe_tool_error(&e.message),
                                     "path": e.rel_path,
                                     "operation": e.operation,
                                     "decision_policy": e.decision_policy.as_str(),
@@ -4576,6 +4577,14 @@ mod tests {
             !arr_msg.contains("sk-abcdefghijklmnopqrstuvwxyz123456"),
             "raw token leaked in errors[]: {arr_msg}"
         );
+    }
+
+    #[test]
+    fn err_envelope_leaves_out_the_words_of_a_refused_sign_in() {
+        let (payload, _) = super::err("530 Login incorrect: FIXTUREWORD".to_string());
+        let said = payload.to_string();
+        assert!(said.contains("refused the sign-in"), "{said}");
+        assert!(!said.contains("FIXTUREWORD"), "{said}");
     }
 
     #[test]

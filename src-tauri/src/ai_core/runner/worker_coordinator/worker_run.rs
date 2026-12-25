@@ -244,7 +244,7 @@ impl RunnerAdapter for WorkerAdapter<'_> {
         let result = match operation {
             Ok(result) => result,
             Err(error) if recoverable_tool_error(&error) => {
-                let safe: String = crate::ai::sanitize_error_message(&error)
+                let safe: String = crate::ai::safe_tool_error(&error)
                     .chars()
                     .take(1024)
                     .collect();
