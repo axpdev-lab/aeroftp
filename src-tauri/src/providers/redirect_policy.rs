@@ -333,13 +333,14 @@ mod tests {
         );
     }
 
-    /// The two shared AI clients carry `x-api-key` (Anthropic) and
+    /// The shared AI clients carry `x-api-key` (Anthropic) and
     /// `x-goog-api-key` (Gemini) on every call; they are the only reqwest
     /// clients `ai.rs` and `ai_stream.rs` build.
     #[tokio::test]
     async fn the_ai_clients_never_carry_an_api_key_to_another_origin() {
         for (name, client) in [
             ("AI_HTTP_CLIENT", &*crate::ai::AI_HTTP_CLIENT),
+            ("AI_REPLY_CLIENT", &*crate::ai::AI_REPLY_CLIENT),
             ("AI_STREAM_CLIENT", &*crate::ai::AI_STREAM_CLIENT),
         ] {
             let fx = fixture::spawn("x-goog-api-key").await;

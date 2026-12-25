@@ -2948,7 +2948,8 @@
                 "familyHintMistral": "Jarraibideak betetzera bideratua. Mantendu promptak egituratuta, zereginen deskribapen argiekin.",
                 "familyHintPhi": "Eredu trinkoa: mantendu jarraibideak laburrak. Egokiena zeregin zehatzetarako, ez testu luzeetarako.",
                 "familyHintGemma": "Google estiloko jarraibide-formatua. Ona laburpenetan eta analisian.",
-                "familyHintStarcoder": "Kodea osatzera bideratua. Emaitza onenak lortzeko, eman fitxategiaren testuingurua eta inportazioak."
+                "familyHintStarcoder": "Kodea osatzera bideratua. Emaitza onenak lortzeko, eman fitxategiaren testuingurua eta inportazioak.",
+                "maxResponseOrder": "Ereduan ezartzen duzun mugak lehentasuna du, eta gero balio honek. Ereduan mugarik ezarri ez baduzu eta balio hau 4096 bada, Claude eta Gemini zerbitzuek ereduaren gehienekoa erabiltzen dute, 32000 token arte, baina Anthropic eta Google-ra zuzenean konektatzean bakarrik."
             },
             "codeBlock": {
                 "copy": "Kopiatu",
@@ -6205,7 +6206,8 @@
                 "protectionNote": "Zure kontua Argon2id + AES-KW + AES-256-GCM zifratzearekin babestuta dago",
                 "users": "Erabiltzaileak",
                 "setup": "Konfigurazioa"
-            }
+            },
+            "changedReconnect": "Pasahitza aldatu da, baina irekitako konexioa ezin da gehiago erabili. Konektatu berriro zerbitzarira."
         },
         "aerocryptNative": {
             "title": "AeroCrypt gainjartzea",

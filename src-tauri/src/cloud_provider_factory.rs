@@ -588,31 +588,27 @@ async fn recheck_connecting_account() -> Result<(), String> {
     let Ok(captured) = CONNECTING_ACCOUNT.try_with(Clone::clone) else {
         return Ok(());
     };
-    crate::credential_store::off_async_worker(move || {
-        account_still(&captured, crate::user_partitions::gui_account_snapshot)
-    })
+    crate::credential_store::off_async_worker(move || account_unchanged(&captured))
 }
 
-/// [`account_unchanged`] against a given reader of the current account.
+/// [`account_unchanged`] against a given check of the current account.
 fn account_still(
     captured: &crate::user_partitions::GuiAccountSnapshot,
-    current: impl FnOnce() -> Result<crate::user_partitions::GuiAccountSnapshot, String>,
+    holds: impl FnOnce(&crate::user_partitions::GuiAccountSnapshot) -> Result<bool, String>,
 ) -> Result<(), String> {
-    if current()? != *captured {
+    if !holds(captured)? {
         return Err("The active account changed while connecting; retry the cycle".to_string());
     }
     Ok(())
 }
 
 /// Whether the active account is still the one `captured` describes: the same
-/// user, activation, key revision and session.
+/// user, activation, key revision and session. A change of its own password
+/// keeps it the same.
 pub(crate) fn account_unchanged(
     captured: &crate::user_partitions::GuiAccountSnapshot,
 ) -> Result<(), String> {
-    if crate::user_partitions::gui_account_snapshot()? != *captured {
-        return Err("The active account changed while connecting; retry the cycle".to_string());
-    }
-    Ok(())
+    account_still(captured, crate::user_partitions::gui_account_holds)
 }
 
 async fn open_cloud_connection(
@@ -2353,13 +2349,13 @@ mod tests {
     fn a_switch_between_the_reads_refuses_before_connecting() {
         use crate::user_partitions::gui_account_snapshot_for_test as snapshot;
         let captured = snapshot(Some(1), 4);
-        assert!(account_still(&captured, || Ok(snapshot(Some(1), 4))).is_ok());
-        assert!(account_still(&captured, || Ok(snapshot(Some(2), 5))).is_err());
+        assert!(account_still(&captured, |c| Ok(*c == snapshot(Some(1), 4))).is_ok());
+        assert!(account_still(&captured, |c| Ok(*c == snapshot(Some(2), 5))).is_err());
         assert!(
-            account_still(&captured, || Ok(snapshot(Some(1), 6))).is_err(),
+            account_still(&captured, |c| Ok(*c == snapshot(Some(1), 6))).is_err(),
             "A, B, A"
         );
-        assert!(account_still(&captured, || Err("db locked".into())).is_err());
+        assert!(account_still(&captured, |_| Err("db locked".into())).is_err());
     }
 
     /// Outside a connection there is nothing captured, and nothing to refuse.

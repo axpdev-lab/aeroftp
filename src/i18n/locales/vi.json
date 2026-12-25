@@ -2938,7 +2938,8 @@
                 "familyHintMistral": "Định hướng làm theo hướng dẫn. Giữ prompt có cấu trúc với mô tả tác vụ rõ ràng.",
                 "familyHintPhi": "Mô hình gọn nhẹ: giữ hướng dẫn ngắn gọn. Phù hợp nhất cho tác vụ tập trung, không dành cho văn bản dài.",
                 "familyHintGemma": "Định dạng hướng dẫn theo phong cách Google. Giỏi tóm tắt và phân tích.",
-                "familyHintStarcoder": "Tập trung vào hoàn thành mã. Cung cấp ngữ cảnh tệp và các import để có kết quả tốt nhất."
+                "familyHintStarcoder": "Tập trung vào hoàn thành mã. Cung cấp ngữ cảnh tệp và các import để có kết quả tốt nhất.",
+                "maxResponseOrder": "Giới hạn bạn đặt cho mô hình được ưu tiên, sau đó đến giá trị này. Nếu bạn không đặt giới hạn cho mô hình và giá trị này là 4096, Claude và Gemini dùng mức tối đa của mô hình, tối đa 32000 token, nhưng chỉ khi kết nối trực tiếp với Anthropic và Google."
             },
             "copy": "Sao chép",
             "attachImage": "Đính kèm hình ảnh",
@@ -6186,7 +6187,8 @@
                 "protectionNote": "Tài khoản của bạn được bảo vệ bằng mã hóa Argon2id + AES-KW + AES-256-GCM",
                 "users": "Người dùng",
                 "setup": "Thiết lập"
-            }
+            },
+            "changedReconnect": "Mật khẩu đã được đổi, nhưng kết nối đang mở không thể sử dụng được nữa. Hãy kết nối lại với máy chủ."
         },
         "aerocryptNative": {
             "title": "Lớp phủ AeroCrypt",

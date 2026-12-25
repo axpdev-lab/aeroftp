@@ -37,7 +37,7 @@ impl GuiOwnerContext {
 
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.vault_generation != CredentialStore::cache_generation()
-            || self.account_snapshot != crate::user_partitions::gui_account_snapshot()?
+            || !crate::user_partitions::gui_account_holds(&self.account_snapshot)?
         {
             return Err(changed());
         }
@@ -46,13 +46,16 @@ impl GuiOwnerContext {
 
     /// The owner of now, when it is this one after a lock and its unlock: the
     /// same vault open again and the same account with the same key, never
-    /// left for another. This owner itself stays refused. An owner captured
+    /// left for another, its password changed before the lock or not. This owner itself stays refused. An owner captured
     /// with no vault open has nothing to be recognized by.
     pub(crate) fn recaptured_after_unlock(&self) -> Result<Option<Self>, String> {
         let now = Self::capture()?;
         Ok((self.vault.is_some()
             && self.vault == now.vault
-            && self.account_snapshot.same_selection(&now.account_snapshot))
+            && self
+                .account_snapshot
+                .after_password_changes()
+                .same_selection(&now.account_snapshot))
         .then_some(now))
     }
 

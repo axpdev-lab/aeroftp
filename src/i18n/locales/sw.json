@@ -2938,7 +2938,8 @@
                 "familyHintMistral": "Imelenga kufuata maelekezo. Weka vidokezo vyenye muundo pamoja na maelezo wazi ya kazi.",
                 "familyHintPhi": "Modeli ndogo: weka maelekezo mafupi. Bora kwa kazi mahususi, si maandishi marefu.",
                 "familyHintGemma": "Muundo wa maelekezo wa mtindo wa Google. Nzuri katika muhtasari na uchambuzi.",
-                "familyHintStarcoder": "Imelenga ukamilishaji wa msimbo. Toa muktadha wa faili na uingizaji kwa matokeo bora."
+                "familyHintStarcoder": "Imelenga ukamilishaji wa msimbo. Toa muktadha wa faili na uingizaji kwa matokeo bora.",
+                "maxResponseOrder": "Kikomo unachoweka kwenye modeli kinatangulia, kisha thamani hii. Ikiwa hujaweka kikomo kwenye modeli na thamani hii ni 4096, Claude na Gemini hutumia kiwango cha juu cha modeli, hadi tokeni 32000, lakini tu zinapounganishwa moja kwa moja na Anthropic na Google."
             },
             "copy": "Nakili",
             "attachImage": "Ambatanisha picha",
@@ -6186,7 +6187,8 @@
                 "protectionNote": "Akaunti yako inalindwa kwa usimbaji wa Argon2id + AES-KW + AES-256-GCM",
                 "users": "Watumiaji",
                 "setup": "Usanidi"
-            }
+            },
+            "changedReconnect": "Nenosiri limebadilishwa, lakini muunganisho uliofunguliwa hauwezi kutumika tena. Unganisha tena kwa seva."
         },
         "aerocryptNative": {
             "title": "Tabaka la AeroCrypt",

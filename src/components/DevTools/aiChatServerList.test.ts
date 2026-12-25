@@ -48,10 +48,20 @@ describe('formatToolResult for server_list_saved', () => {
 
     it('says how to reach the rest when the backend returned one page of a longer list', () => {
         const servers = Array.from({ length: 50 }, (_, i) => server(i));
-        const out = formatToolResult('server_list_saved', { count: 120, limit: 50, offset: 0, servers });
+        const out = formatToolResult('server_list_saved', { count: 50, total_matched: 120, limit: 50, offset: 0, servers });
 
+        expect(out).toContain('**120 saved servers** (showing 1-50;');
+        expect(out).toContain('70 more not shown');
         expect(out).toMatch(/offset[^0-9]*50/);
         expect(out).toContain('name_contains');
+    });
+
+    it('counts every saved server on the last page as well', () => {
+        const servers = Array.from({ length: 20 }, (_, i) => server(i));
+        const out = formatToolResult('server_list_saved', { count: 20, total_matched: 120, limit: 50, offset: 100, servers });
+
+        expect(out).toContain('**120 saved servers** (showing 101-120;');
+        expect(out).not.toContain('more not shown');
     });
 });
 

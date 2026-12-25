@@ -187,12 +187,13 @@ export const lockUserSession = (): Promise<void> =>
 export const getUnlockStatus = (): Promise<UserUnlockStatus> =>
     invoke<UserUnlockStatus>('user_partitions_unlock_status');
 
+/** Resolves to whether the open connection is refused now and needs a reconnect. */
 export const changeUserPassphrase = (
     userId: number,
     oldPassphrase?: string | null,
     newPassphrase?: string | null,
-): Promise<void> =>
-    invoke<void>('user_partitions_change_passphrase', {
+): Promise<boolean> =>
+    invoke<boolean>('user_partitions_change_passphrase', {
         userId,
         oldPassphrase,
         newPassphrase,

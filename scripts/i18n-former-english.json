@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "4381d81cf13b8bfde0bcba1476f87ff54b4385acbb08cd77fb8dc4488a901bd7",
+    "enHash": "b3095d156d7131e158da96b920806516f74334ee983d8a20e973ffe5dd960756",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"

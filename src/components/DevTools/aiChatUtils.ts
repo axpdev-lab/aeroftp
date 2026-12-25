@@ -349,18 +349,19 @@ function serverField(value: unknown, max = 120): string {
 function formatServerList(r: Record<string, unknown>): string {
     const servers = r.servers as Array<Record<string, unknown>>;
     const offset = typeof r.offset === 'number' ? r.offset : 0;
-    const total = typeof r.count === 'number' ? r.count : servers.length;
+    // `count` is the size of this page; `total_matched` is how many there are.
+    const total = typeof r.total_matched === 'number' ? r.total_matched : offset + servers.length;
     const shown = servers.slice(0, SERVER_LIST_MAX_LINES);
     const lines = shown.map(s => {
         const protocol = serverField(s.protocolClass ?? s.protocol ?? '?', 24);
         const host = s.host ? serverField(s.host) : '-';
         return `- ${serverField(s.name ?? '(unnamed)')} | ${protocol} | ${host} | ${serverField(s.id ?? '', 64)}`;
     });
-    const first = total === 0 ? 0 : offset + 1;
+    const first = shown.length === 0 ? 0 : offset + 1;
     const last = offset + shown.length;
     const header = `**${total} saved servers** (showing ${first}-${last}; name | protocol | host | id)`;
     const out = [header, ...lines];
-    if (last < total) {
+    if (shown.length > 0 && last < total) {
         out.push(
             `_${total - last} more not shown: call server_list_saved again with offset=${last}, or narrow it with name_contains / protocol._`,
         );
@@ -809,7 +810,10 @@ export function formatProviderError(
     let hint = '';
     const errLower = rawErr.toLowerCase();
 
-    if (httpCode === 401 || httpCode === 403) {
+    if (errLower.includes('reached its token limit')) {
+        // The message already says what to change.
+        hint = '';
+    } else if (httpCode === 401 || httpCode === 403) {
         hint = t('ai.errorAuth');
     } else if (httpCode === 429) {
         hint = t('ai.errorRateLimit');
@@ -827,13 +831,13 @@ export function formatProviderError(
         hint = t('ai.errorTimeout');
     } else if (errLower.includes('tool use') || errLower.includes('tool_use') || errLower.includes('function calling') || errLower.includes('tools are not supported') || errLower.includes('does not support tools') || errLower.includes('does not support function')) {
         hint = t('ai.errorToolUse');
-    } else if (errLower.includes('tool') && (errLower.includes('not supported') || errLower.includes('not available') || errLower.includes('invalid'))) {
+    } else if (errLower.includes('tool') && (errLower.includes('not supported') || errLower.includes('not available'))) {
         hint = t('ai.errorToolUse');
     } else if (errLower.includes('unauthorized') || errLower.includes('auth')) {
         hint = t('ai.errorAuth');
     } else if (errLower.includes('quota') || errLower.includes('rate limit')) {
         hint = t('ai.errorRateLimit');
-    } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection')) {
+    } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection') || errLower.includes('stream ended before')) {
         hint = t('ai.errorNetwork');
     } else if (errLower.includes('unavailable') || errLower.includes('503')) {
         hint = t('ai.errorServiceUnavailable');
@@ -844,5 +848,19 @@ export function formatProviderError(
     // Build HTTP label (e.g. "429: ")
     const codeLabel = httpCode ? `${httpCode}: ` : '';
 
-    return `**Error**: ${codeLabel}${friendlyMsg}\n\n${hint}`;
+    return `**Error**: ${codeLabel}${friendlyMsg}${hint && `\n\n${hint}`}`;
+}
+
+/**
+ * The last chunk of a stream that failed holds the error the command is then
+ * rejected with; no other last chunk starts like this.
+ */
+export function streamFailure(chunk: { content: string; done: boolean }): string | null {
+    return chunk.done && chunk.content.startsWith('Error: ') ? chunk.content.slice('Error: '.length) : null;
+}
+
+/** What a reply that failed shows: the text that had arrived, then the error. */
+export function failedReply(arrived: string, rawErr: string, t: (key: string, params?: Record<string, string>) => string): string {
+    const error = formatProviderError(rawErr, t);
+    return arrived.trim() ? `${arrived.trimEnd()}\n\n${error}` : error;
 }
