@@ -29688,7 +29688,8 @@ async fn trigger_cloud_sync(
 
 /// "Sync now": a full scan of what the background worker syncs
 /// ([`enabled_cloud_configs`]), one after the other. One that fails does not
-/// hold the others back, and is named at the end.
+/// hold the others back, and is named at the end. What a pause cuts short or
+/// skips is scanned when AeroCloud starts again.
 async fn sync_now(app: Option<AppHandle>) -> Result<String, String> {
     // Before the config is read: a stop between the two counts.
     let stopped = Arc::new(stopped_after_now());
@@ -29713,16 +29714,20 @@ async fn sync_now(app: Option<AppHandle>) -> Result<String, String> {
     let mut preserved_backups: Vec<(String, String)> = Vec::new();
     let mut failed = Vec::new();
     let mut ran = false;
+    let mut left_by_stop = Vec::new();
     for config in configs {
         info!(
             "Config - local: {:?}, remote: {}, protocol: {}",
             config.local_folder, config.remote_folder, config.protocol_type
         );
-        let (stopped, running) = (stopped.clone(), config.clone());
-        let stop: cloud_service::StopSignal =
-            Arc::new(move || stopped() || !cloud_pairs::pair_setup_is_on(&running));
+        let setup = (config.pair_id.clone(), config.setup_id.clone());
+        let stop: cloud_service::StopSignal = {
+            let (stopped, running) = (stopped.clone(), config.clone());
+            Arc::new(move || stopped() || !cloud_pairs::pair_setup_is_on(&running))
+        };
         // Stopped, or this pair turned off, during the one before.
         if stop() {
+            left_by_stop.push(setup);
             continue;
         }
         let pair = config
@@ -29757,6 +29762,25 @@ async fn sync_now(app: Option<AppHandle>) -> Result<String, String> {
                 Some(folder) => format!("{}: {e}", folder.display()),
                 None => e,
             }),
+        }
+        // The stop came while it ran: it can have left something to do.
+        if stopped() {
+            left_by_stop.push(setup);
+        }
+    }
+
+    // As the background worker does. The request waits in the ledger, which only
+    // that worker reads. A pair turned off since, or of an AeroCloud that was
+    // disabled, is no longer on with the same setup and gets none.
+    if stopped() {
+        let mut left = enabled_cloud_configs();
+        left.retain(|now| left_by_stop.contains(&(now.pair_id.clone(), now.setup_id.clone())));
+        let mut ledger = cloud_scan_schedule::ledger();
+        for config in &left {
+            ledger.request_full_scan(
+                &cloud_scan_schedule::pair_key(config),
+                "AeroCloud was stopped during Sync now",
+            );
         }
     }
 
@@ -35538,13 +35562,14 @@ mod background_sync_quit_guard_tests {
         .unwrap();
     }
 
-    /// Run "Sync now" on `pairs`, stopped during its first upload when `stop`
-    /// says so. Returns how it ended, the files sent, the pairs that got a date
+    /// Run "Sync now" on `pairs`. With `stop` it is stopped during its first
+    /// upload, and `stop` is what the user does then. Returns how it ended, the
+    /// files sent, the pairs that got a date, those a full scan was asked for
     /// and the commands the server read.
     fn run_sync_now(
         pairs: &[(&str, bool)],
-        stop: bool,
-        check: impl FnOnce(Result<String, String>, Vec<String>, Vec<String>, String),
+        stop: Option<fn()>,
+        check: impl FnOnce(Result<String, String>, Vec<String>, Vec<String>, Vec<String>, String),
     ) {
         use cloud_service::baseline_tests::{
             open_test_vault, scripted_ftp_server, seed_ftp_profile, with_isolated_index,
@@ -35554,16 +35579,23 @@ mod background_sync_quit_guard_tests {
             let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
             as_at_startup().await;
             let ftp = scripted_ftp_server("/").await;
-            ftp.control.hold_upload_reply.store(stop, Ordering::SeqCst);
+            ftp.control
+                .hold_upload_reply
+                .store(stop.is_some(), Ordering::SeqCst);
             let (_vault_dir, store, _vault) = open_test_vault();
             seed_ftp_profile(&store, "srv_sync_now", ftp.port, None);
             let dir = tempfile::tempdir().unwrap();
             save_main_and_pairs(dir.path(), pairs);
+            let keys: Vec<_> = enabled_cloud_configs()
+                .into_iter()
+                .map(|c| (cloud_scan_schedule::pair_key(&c), c.pair_id))
+                .collect();
 
             let stopping = async {
-                if stop {
+                if let Some(then) = stop {
                     ftp.control.uploaded.notified().await;
                     stop_background_sync_worker(Duration::from_secs(5)).await;
+                    then();
                     ftp.control.release_upload_reply.notify_one();
                 }
             };
@@ -35578,10 +35610,15 @@ mod background_sync_quit_guard_tests {
             let list = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
             let dated = list.pairs.into_iter().filter(|p| p.last_sync.is_some());
             let dated = dated.map(|p| p.id).collect();
+            let asked = {
+                let ledger = cloud_scan_schedule::ledger();
+                let asked = keys.iter().filter(|k| ledger.has_pending_full_scan(&k.0));
+                asked.filter_map(|(_, pair)| pair.clone()).collect()
+            };
             let log = ftp.log.lock().unwrap().join("\n");
             as_at_startup().await;
             LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
-            check(ended.expect("the sync ends"), sent, dated, log);
+            check(ended.expect("the sync ends"), sent, dated, asked, log);
         });
     }
 
@@ -35596,19 +35633,20 @@ mod background_sync_quit_guard_tests {
             ("first", true),
             ("second", true),
         ];
-        run_sync_now(&pairs, false, |ended, sent, dated, _| {
+        run_sync_now(&pairs, None, |ended, sent, dated, asked, _| {
             let error = ended.unwrap_err();
             assert!(error.contains("gone: "), "{error}");
             assert!(!error.contains("first") && !error.contains("second"));
             assert_eq!(sent, ["first.txt", "second.txt"]);
             assert_eq!(dated, ["first", "second"]);
+            assert!(asked.is_empty(), "{asked:?}");
         });
     }
 
     /// Without pairs it is the main configuration, as before there were any.
     #[test]
     fn sync_now_without_pairs_runs_the_main_configuration() {
-        run_sync_now(&[], false, |ended, sent, _, _| {
+        run_sync_now(&[], None, |ended, sent, _, _, _| {
             assert!(ended.unwrap().starts_with("Sync complete: 1 uploaded"));
             assert_eq!(sent, ["main.txt"]);
         });
@@ -35617,7 +35655,7 @@ mod background_sync_quit_guard_tests {
     /// Pairs that are all off leave nothing to sync, and it says so.
     #[test]
     fn sync_now_with_every_pair_off_syncs_nothing() {
-        run_sync_now(&[("off", false)], false, |ended, sent, _, _| {
+        run_sync_now(&[("off", false)], None, |ended, sent, _, _, _| {
             assert!(ended
                 .unwrap_err()
                 .contains("No AeroCloud folder pair is on"));
@@ -35625,17 +35663,35 @@ mod background_sync_quit_guard_tests {
         });
     }
 
-    /// A stop during a pair does not start the next one, not even its scan.
+    /// A stop during a pair does not start the next one, not even its scan. Both
+    /// are scanned when AeroCloud starts again, unless the pair was turned off or
+    /// AeroCloud disabled.
     #[test]
     fn a_stop_during_sync_now_does_not_start_the_next_pair() {
-        run_sync_now(
-            &[("first", true), ("second", true)],
-            true,
-            |_, sent, _, log| {
-                assert_eq!(sent, ["first.txt"]);
-                assert!(!log.contains("/second"), "{log}");
-            },
-        );
+        let paused: fn() = || {};
+        let second_off: fn() = || {
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs[1].enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let disabled: fn() = || end_setup().unwrap();
+        for (then, scanned_later) in [
+            (paused, vec!["first", "second"]),
+            (second_off, vec!["first"]),
+            (disabled, vec![]),
+        ] {
+            run_sync_now(
+                &[("first", true), ("second", true)],
+                Some(then),
+                |_, sent, _, asked, log| {
+                    assert_eq!(sent, ["first.txt"]);
+                    assert!(!log.contains("/second"), "{log}");
+                    assert_eq!(asked, scanned_later);
+                },
+            );
+        }
     }
 
     /// "Sync now" runs outside the worker: a stop ends its deletes as well,
