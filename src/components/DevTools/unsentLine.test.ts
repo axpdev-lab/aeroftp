@@ -199,6 +199,35 @@ it('knows a command that goes on in tmux too, on its last row', async () => {
     expect(line.isEmpty()).toBe(true);
 });
 
+describe('on the last row of tmux, where a new prompt lands on the spot of the Enter', () => {
+    const TYPED = 'echo ' + 'x'.repeat(35);
+    beforeEach(async () => {
+        await shell(`\x1b[?1049h\x1b[10;1H${PROMPT}`);
+        await keys(TYPED);
+        line.input('\r');
+    });
+
+    it('is empty once the command has run', async () => {
+        expect(line.isEmpty()).toBe(false);
+        const { cursorX, cursorY } = term.buffer.active;
+        await shell(`\r\n${'x'.repeat(35)}\r\n${PROMPT}`);
+        expect([term.buffer.active.cursorX, term.buffer.active.cursorY]).toEqual([cursorX, cursorY]);
+        expect(line.isEmpty()).toBe(true);
+    });
+
+    it('is not empty while the row there shows something else', async () => {
+        await shell(`\r\n${'y'.repeat(12)}`);
+        expect(line.isEmpty()).toBe(false);
+    });
+});
+
+it('is not empty in tmux while the keys before Enter are not drawn yet', async () => {
+    await shell(`\x1b[?1049h\x1b[10;1H${PROMPT}`);
+    line.input('\x12');
+    line.input('\r');
+    expect(line.isEmpty()).toBe(false);
+});
+
 it('leaves what was typed in a program with the program', async () => {
     await keys('less notes\r', '\r\n\x1b[?1049h');
     await keys('/word');

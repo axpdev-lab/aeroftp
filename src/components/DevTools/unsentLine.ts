@@ -25,10 +25,10 @@ interface Line {
     /** A key whose effect only the shell knows: history, completion, search. */
     edited: boolean;
     /** Enter was the last key, with the cursor there: `below` counts the rows
-     *  from the first key. It may only have picked an entry of a menu, as in the
+     *  from the first key, `text` is what its row showed. It may only have picked an entry of a menu, as in the
      *  history search of fzf, or the shell may wait for the rest of the command,
      *  so the screen has to confirm it. */
-    entered?: { x: number; below: number; again: boolean };
+    entered?: { x: number; below: number; text: string; again: boolean };
     /** What was on the row before the first key. */
     prompt: string;
     /** Where the cursor was before the first key. The marker follows the row as
@@ -159,9 +159,10 @@ export class UnsentLine {
     }
 
     private enter(line: Line): void {
+        const { cursorX, cursorY, baseY } = this.term.buffer.active;
         line.entered = line.entered
             ? { ...line.entered, again: true }
-            : { x: this.term.buffer.active.cursorX, below: this.below(line), again: false };
+            : { x: cursorX, below: this.below(line), text: this.row(baseY + cursorY).text, again: false };
     }
 
     /** Drop the line once the screen shows that it is gone. */
@@ -180,9 +181,12 @@ export class UnsentLine {
 
     /** Whether a new prompt shows below the line. */
     private confirmed(line: Line, entered: NonNullable<Line['entered']>, x: number, cursor: number, below: number): boolean {
-        // The shell has drawn nothing since: the cursor is still in the menu.
-        if (below === entered.below && x === entered.x) return false;
         const { start, text } = this.row(cursor);
+        // The shell has drawn nothing since: the cursor is still in the menu.
+        // Unless the prompt of before the first key is back, on the last row of
+        // the alternate screen, where a new one lands on the same spot.
+        if (below === entered.below && x === entered.x
+            && (line.marker || text !== line.prompt || entered.text === line.prompt)) return false;
         // The alternate screen (tmux) scrolls with no marker to tell by.
         if (line.marker && below - (cursor - start) <= 0) return false;
         return !CONTINUATION.test(text) || (text === line.prompt && entered.again);
