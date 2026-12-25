@@ -80043,7 +80043,10 @@ async fn execute_cross_profile_plan(
                 Err(e) => {
                     last_error = e.to_string();
                     let code = provider_error_to_exit_code(&e);
-                    if !is_retryable_exit(code) || attempt == max_attempts {
+                    // The destination may already have the file: another copy
+                    // would be written over it.
+                    let settled = ftp_client_gui_lib::providers::was_applied(&e);
+                    if settled || !is_retryable_exit(code) || attempt == max_attempts {
                         if !quiet {
                             eprintln!("FAILED: {}", e);
                         }
