@@ -837,7 +837,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 - Workspace: the one the profile names, else the only one the key reaches; a key that reaches several asks for one and lists them
 - Uploads: up to 50 MiB in one request with its SHA-256 and the source modification time; larger files in the parts the server chooses, part 1 first. Empty files are refused (the API stores none)
 - Downloads follow the presigned link without the API key, with `Range` for a resume
-- Delete moves to the trash (`trash_only=1`); a permanent delete purges (`permanent=1`), never a bare `DELETE`. A large folder purge runs in passes until the server reports it complete
+- Delete moves to the trash (`trash_only=1`); a permanent delete purges the item where it is (`permanent=1`). An item of the trash is purged by a `DELETE` without a flag, which Dosya applies only to what is still in the trash: an item restored meanwhile is put back, not purged. A large folder purge runs in passes until the server reports it complete
 - Trash (list, restore, purge, empty), file versions (list, download, restore), share links (expiry, password), server-side copy, search and quota
 - Profiles import from and export to rclone's `dosya` backend (`api_key` in clear, `workspace_id`). A remote with a custom `api_url` is refused: only the standard `https://api.dosya.dev` imports
 - API: `https://api.dosya.dev/api`

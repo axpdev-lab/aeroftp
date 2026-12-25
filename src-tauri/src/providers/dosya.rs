@@ -21,9 +21,10 @@
 //!   storage URL, which is fetched WITHOUT the `Authorization` header (the
 //!   storage refuses a request that carries both, and the key must not leave
 //!   the API). The client follows no redirect at all.
-//! - Delete: always with an explicit flag, `trash_only=1` by default and
-//!   `permanent=1` for a purge. A bare `DELETE` purges an item that is
-//!   already in the trash, so it is never sent.
+//! - Delete: `trash_only=1` by default, and `permanent=1` for the purge of an
+//!   item where it is. An item of the trash is purged by a `DELETE` with no
+//!   flag, which Dosya applies in two stages: it purges what is in the trash
+//!   and only trashes what is not, so an item restored meanwhile survives.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -736,6 +737,19 @@ fn grant_scheme_allowed(url: &reqwest::Url, loopback_http: bool) -> bool {
 /// behind it did with the request.
 fn gateway_answer(status: StatusCode) -> bool {
     matches!(status.as_u16(), 502..=504 | 520..=527)
+}
+
+/// The refusal to purge an item that is not in the trash any more.
+fn restored_meanwhile(id: &str) -> ProviderError {
+    ProviderError::Other(format!(
+        "'{id}' is no longer in the Dosya trash (restored since the trash was listed), so it was not purged: refresh the trash"
+    ))
+}
+
+fn folder_delete_unfinished(id: &str) -> ProviderError {
+    ProviderError::ServerError(format!(
+        "Dosya did not finish deleting folder {id} within {FOLDER_DELETE_MAX_PASSES} passes"
+    ))
 }
 
 /// The refusal of a download whose bytes are not as many as Dosya lists.
@@ -1476,7 +1490,7 @@ impl DosyaProvider {
 
     // ─── Deletes ───
 
-    /// `DELETE /files/<id>` with the flag that says what it does: never bare.
+    /// `DELETE /files/<id>` with the flag that says what it does.
     async fn delete_file_id(&self, id: &str, permanent: bool) -> Result<(), ProviderError> {
         let flag = if permanent {
             "permanent=1"
@@ -1535,9 +1549,7 @@ impl DosyaProvider {
             }
             return Ok(());
         }
-        Err(ProviderError::ServerError(format!(
-            "Dosya did not finish deleting folder {id} within {FOLDER_DELETE_MAX_PASSES} passes"
-        )))
+        Err(folder_delete_unfinished(id))
     }
 
     // ─── Trash ───
@@ -1645,11 +1657,9 @@ impl DosyaProvider {
         if let Some(refusal) = trash_id_refusal(id, is_folder) {
             return Err(ProviderError::InvalidPath(refusal));
         }
-        // `permanent=1` purges a live item too: a list read before another
-        // client restored the item must not purge it from where it is now.
-        // The API has no conditional purge, so this covers a restore that
-        // lands before this read; one between the read and the DELETE is
-        // not seen.
+        // A list read before another client restored the item must not purge
+        // it from where it is now. A restore that lands before this read is
+        // refused here, with nothing sent; one after it, by the purge itself.
         let route = if is_folder { "folders" } else { "files" };
         let resp = self
             .send(
@@ -1674,22 +1684,41 @@ impl DosyaProvider {
         };
         match state {
             TrashState::Trashed => {}
-            TrashState::Live => {
-                return Err(ProviderError::Other(format!(
-                    "'{id}' is no longer in the Dosya trash (restored since the trash was listed), so it was not purged: refresh the trash"
-                )))
-            }
+            TrashState::Live => return Err(restored_meanwhile(id)),
             TrashState::Unknown => {
                 return Err(ProviderError::Other(format!(
                     "Dosya's answer for '{id}' does not say whether it is still in the trash, so it was not purged: nothing was deleted"
                 )))
             }
         }
-        if is_folder {
-            self.delete_folder_id(id, true).await
-        } else {
-            self.delete_file_id(id, true).await
+        self.purge_if_trashed(id, is_folder).await
+    }
+
+    /// Purge an item of the trash with a `DELETE` that carries no flag, sent
+    /// again while a large folder goes in passes. On an item restored
+    /// meanwhile it only sends it back to the trash and says so
+    /// (`permanent:false`): the item is then put back, and the request is
+    /// never repeated, since a second one would purge it.
+    async fn purge_if_trashed(&mut self, id: &str, is_folder: bool) -> Result<(), ProviderError> {
+        let route = if is_folder { "folders" } else { "files" };
+        let path = format!("/{route}/{}", urlencoding::encode(id));
+        for _ in 0..FOLDER_DELETE_MAX_PASSES {
+            let resp = self.send(Method::DELETE, &path, None, true, false).await?;
+            let accepted = resp.status() == StatusCode::ACCEPTED;
+            let reply: DeleteReply = Self::json(resp, id).await?;
+            if reply.permanent == Some(false) {
+                return Err(match self.restore_from_trash(id, is_folder).await {
+                    Ok(()) => restored_meanwhile(id),
+                    Err(e) => ProviderError::Other(format!(
+                        "'{id}' was restored while it was being purged: it was not purged, but it is in the Dosya trash again and could not be put back ({e})"
+                    )),
+                });
+            }
+            if reply.complete.unwrap_or(!accepted) {
+                return Ok(());
+            }
         }
+        Err(folder_delete_unfinished(id))
     }
 
     /// Purge every trash root there is now.
@@ -4718,7 +4747,9 @@ mod tests {
             return refused(404, "Folder not found");
         };
         let permanent = q.get("permanent").is_some_and(|v| v == "1");
-        if permanent && fs.purge_passes > 0 {
+        let trash_only = q.get("trash_only").is_some_and(|v| v == "1");
+        let purge = permanent || (!trash_only && fs.folders[i].deleted);
+        if purge && fs.purge_passes > 0 {
             fs.purge_passes -= 1;
             return reply(
                 202,
@@ -4733,7 +4764,7 @@ mod tests {
                 serde_json::json!({ "ok": true, "permanent": false, "complete": true }),
             );
         }
-        if permanent {
+        if purge {
             fs.folders.remove(i);
             fs.files
                 .retain(|f| f.folder.as_deref() != Some(id.as_str()));
@@ -4742,7 +4773,7 @@ mod tests {
         }
         reply(
             200,
-            serde_json::json!({ "ok": true, "permanent": permanent, "complete": true }),
+            serde_json::json!({ "ok": true, "permanent": purge, "complete": true }),
         )
     }
 
@@ -5233,6 +5264,12 @@ mod tests {
 
     fn log_of(state: &Shared) -> Vec<String> {
         state.lock().unwrap().log.clone()
+    }
+
+    /// Whether a `DELETE` that can purge was sent: any but a trash.
+    fn purge_sent(log: &[String]) -> bool {
+        log.iter()
+            .any(|l| l.starts_with("DELETE ") && !l.contains("trash_only=1"))
     }
 
     fn temp_with(data: &[u8]) -> tempfile::NamedTempFile {
@@ -5887,7 +5924,7 @@ mod tests {
             provider.permanently_delete_trash("file_gone", false).await,
             Err(ProviderError::NotFound(_))
         ));
-        assert!(!log_of(&state).iter().any(|l| l.contains("permanent=1")));
+        assert!(!purge_sent(&log_of(&state)));
         provider.permanently_delete_trash(&id, false).await.unwrap();
         assert!(state.lock().unwrap().files.is_empty());
     }
@@ -6400,10 +6437,8 @@ mod tests {
         assert!(fs.files.iter().any(|f| f.id == older && f.deleted));
         assert!(!fs.files.iter().any(|f| f.id == newer));
         let log = fs.log.clone();
-        assert!(log.contains(&format!("DELETE /api/files/{newer}?permanent=1")));
-        assert!(!log
-            .iter()
-            .any(|l| l.contains(&format!("/files/{older}?permanent"))));
+        assert!(log.contains(&format!("DELETE /api/files/{newer}")));
+        assert!(!log.contains(&format!("DELETE /api/files/{older}")));
     }
 
     /// D3: a 429 on `complete` is a refusal: sent again after its
@@ -6946,7 +6981,7 @@ mod tests {
                 );
                 let fs = state.lock().unwrap();
                 assert!(
-                    !fs.log.iter().any(|l| l.contains("permanent=1")),
+                    !purge_sent(&fs.log),
                     "folder {folder}, identity {with_identity}: {:?}",
                     fs.log
                 );
@@ -7037,11 +7072,84 @@ mod tests {
         let fs = state.lock().unwrap();
         assert_eq!(fs.files.len(), 1);
         assert_eq!(fs.folders.len(), 1);
-        assert!(
-            !fs.log.iter().any(|l| l.contains("permanent=1")),
-            "{:?}",
-            fs.log
+        assert!(!purge_sent(&fs.log), "{:?}", fs.log);
+    }
+
+    /// An item restored by another client after its last check, or between
+    /// two passes of a folder purge, survives the purge where it was put.
+    #[tokio::test]
+    async fn an_item_restored_as_its_purge_arrives_is_kept() {
+        for (folder, passes) in [(false, 0u32), (true, 0), (true, 1)] {
+            let (state, mut provider) = connected().await;
+            let id = if folder {
+                let id = add_folder(&state, "docs", None);
+                provider.rmdir_recursive("/docs").await.unwrap();
+                id
+            } else {
+                let id = add_file(&state, "a.txt", None, b"a");
+                provider.delete("/a.txt").await.unwrap();
+                id
+            };
+            let purge = format!(
+                "DELETE /api/{}/{id}",
+                if folder { "folders" } else { "files" }
+            );
+            {
+                let mut fs = state.lock().unwrap();
+                fs.purge_passes = passes;
+                let (at, restored) = (purge.clone(), id.clone());
+                fs.on_request = Some(Arc::new(move |line, fs| {
+                    if line.starts_with(&at) && fs.purge_passes == 0 {
+                        for f in fs.files.iter_mut().filter(|f| f.id == restored) {
+                            f.deleted = false;
+                        }
+                        for f in fs.folders.iter_mut().filter(|f| f.id == restored) {
+                            f.deleted = false;
+                        }
+                    }
+                }));
+            }
+            let purged = provider.permanently_delete_trash(&id, folder).await;
+            assert!(
+                matches!(purged, Err(ProviderError::Other(ref m)) if m.contains("no longer in the Dosya trash")),
+                "{purge}, {passes}: {purged:?}"
+            );
+            let fs = state.lock().unwrap();
+            assert!(
+                fs.files.iter().any(|f| f.id == id && !f.deleted)
+                    || fs.folders.iter().any(|f| f.id == id && !f.deleted),
+                "{purge}, {passes}: not where it was restored"
+            );
+            let sent = fs.log.iter().filter(|l| **l == purge).count();
+            assert_eq!(sent as u32, passes + 1, "{:?}", fs.log);
+        }
+    }
+
+    /// The same when the item cannot be put back: the error says where it is.
+    #[tokio::test]
+    async fn a_restored_item_trashed_again_by_its_purge_is_reported() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        provider.delete("/a.txt").await.unwrap();
+        let (purge, back) = (
+            format!("DELETE /api/files/{id}"),
+            format!("PUT /api/files/{id}"),
         );
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+            if line == purge {
+                fs.files[0].deleted = false;
+            } else if line == back {
+                fs.unavailable = 1;
+            }
+        }));
+        let said = provider
+            .permanently_delete_trash(&id, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("in the Dosya trash again"), "{said}");
+        let fs = state.lock().unwrap();
+        assert!(fs.files.iter().any(|f| f.id == id && f.deleted));
     }
 
     /// Gral R5: only an answer that says the item is not deleted reads as a
@@ -7110,11 +7218,7 @@ mod tests {
             assert!(message.contains("does not say"), "{message}");
         }
         let fs = state.lock().unwrap();
-        assert!(
-            !fs.log.iter().any(|l| l.contains("permanent=1")),
-            "{:?}",
-            fs.log
-        );
+        assert!(!purge_sent(&fs.log), "{:?}", fs.log);
     }
 
     /// D9: a restore is a write: a 5xx is not answered by sending it again.
