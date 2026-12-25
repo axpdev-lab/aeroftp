@@ -36,6 +36,16 @@ pub const UNCONFIRMED: &str = "AeroCloud could not confirm which account this pa
 pub const MOUNT_OF_ANOTHER_ACCOUNT: &str = "This mount belongs to another account. \
      Switch to that account to start it, or create the mount again in this one.";
 
+/// Refusal of a delete of a mount saved by an account that is not the active
+/// one.
+pub const DELETE_OF_ANOTHER_ACCOUNT: &str =
+    "This mount belongs to another account. Switch to that account to delete it.";
+
+/// Refusal of a pair turned on that is not the one whose account was
+/// confirmed any more.
+const PAIR_CHANGED: &str =
+    "This pair changed while its account was being confirmed. Turn it on again.";
+
 /// `error` with the way out of [`UNCONFIRMED`] as the CLI offers it.
 pub fn cli_text(error: &str) -> String {
     error.replace(
@@ -206,6 +216,23 @@ pub(crate) fn refuse_another_account(
     }
 }
 
+/// Whether `config`, which names a server of the account `user`, is of that
+/// account. One of no account that can be told is refused, not answered.
+pub(crate) fn is_of(
+    store: &CredentialStore,
+    config: &CloudConfig,
+    user: Option<i64>,
+) -> Result<bool, String> {
+    if config.account.is_some() {
+        return reads_for(config.account.as_deref(), user);
+    }
+    match standing(Some(store), config, user)? {
+        Standing::Active => Ok(true),
+        Standing::AnotherAccount => Ok(false),
+        Standing::Unknown => Err(UNCONFIRMED.to_string()),
+    }
+}
+
 /// Whether a list read for `reads` (`None`: the active account) may resolve
 /// an entry that records `recorded`. An entry that records none is not
 /// answered for here: the connection is ([`refuse_another_account`]).
@@ -228,14 +255,33 @@ pub(crate) fn active_account() -> Result<Option<String>, String> {
     active_key(&conn, active_user(&conn)?)
 }
 
-/// Refuse a mount that records an account which is not the active one: its
-/// profile name is another server in this account's list, or none.
-pub fn refuse_mount_of_another_account(recorded: Option<&str>) -> Result<(), String> {
-    if reads_for(recorded, None)? {
+/// Refuse a mount that records an account which is not `reads` (`None`: the
+/// active one), whose list its profile is looked up in: the name is another
+/// server there, or none.
+pub fn refuse_mount_of_another_account(
+    recorded: Option<&str>,
+    reads: Option<i64>,
+) -> Result<(), String> {
+    if reads_for(recorded, reads)? {
         Ok(())
     } else {
         Err(MOUNT_OF_ANOTHER_ACCOUNT.to_string())
     }
+}
+
+/// Refuse the delete of a mount that records another account, unless that
+/// account no longer exists: no one else could delete it.
+pub(crate) fn refuse_delete_of_another_account(recorded: Option<&str>) -> Result<(), String> {
+    if reads_for(recorded, None)? {
+        return Ok(());
+    }
+    let conn = user_partitions::open_or_init_cli()?;
+    for user in user_partitions::list_users(&conn)? {
+        if recorded == Some(account_key(&conn, user.id)?.as_str()) {
+            return Err(DELETE_OF_ANOTHER_ACCOUNT.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Whether two entries record different accounts.
@@ -282,6 +328,15 @@ fn enabled_entries() -> Vec<CloudConfig> {
         .collect()
 }
 
+/// Whether anything AeroCloud syncs belongs to the active account.
+pub(crate) fn syncs_for_active() -> bool {
+    CredentialStore::from_cache().is_some_and(|store| {
+        enabled_entries()
+            .iter()
+            .any(|entry| waits_as(&store, entry) == Standing::Active)
+    })
+}
+
 /// Whether AeroCloud shows as paused for want of its account: nothing it
 /// syncs belongs to the active account, or the account of something is not
 /// known and Resume settles it. Nothing is said while the vault is locked.
@@ -301,8 +356,12 @@ pub(crate) fn shows_as_paused() -> bool {
 /// where there is one answer. Only the account is written: the entry is the
 /// same setup, and keeps its sync index.
 pub fn record_known_accounts(store: &CredentialStore) -> Result<(), String> {
-    let missing =
-        |config: &CloudConfig| config.account.is_none() && !config.server_profile.is_empty();
+    // One set up before profiles were named has its connection instead.
+    let set_up = |config: &CloudConfig| {
+        let params = config.connection_params.as_object();
+        !config.server_profile.is_empty() || params.is_some_and(|params| !params.is_empty())
+    };
+    let missing = |config: &CloudConfig| config.account.is_none() && set_up(config);
     let config = cloud_config::load_cloud_config_strict()?;
     let pairs = cloud_pairs::load_cloud_pairs_config_strict()?;
     if !missing(&config) && !pairs.pairs.iter().any(|p| missing(&p.to_cloud_config())) {
@@ -379,17 +438,58 @@ pub fn bind_to_active(
     Ok(())
 }
 
-/// [`bind_to_active`] for a pair whose profile was just chosen, by name.
+/// Whether the edit of `pair`, read as `read`, chose its server. The page
+/// sends the id with the name, which other servers may have too. An id left
+/// under another name is of the server before, and goes.
+pub(crate) fn server_chosen(read: &CloudPathPair, pair: &mut CloudPathPair) -> bool {
+    if pair.server_profile_id.is_some() && pair.server_profile_id != read.server_profile_id {
+        return true;
+    }
+    let renamed = pair.server_profile != read.server_profile;
+    if renamed {
+        pair.server_profile_id = None;
+    }
+    renamed
+}
+
+/// [`bind_to_active`] for a pair whose profile was just chosen: by the id it
+/// carries, else by name.
 pub fn bind_pair_to_active(
     store: Option<&CredentialStore>,
     pair: &mut CloudPathPair,
 ) -> Result<(), String> {
     let mut config = pair.to_cloud_config();
-    config.server_profile_id = None;
     bind_to_active(store, &mut config)?;
     pair.account = config.account;
     pair.server_profile_id = config.server_profile_id;
     Ok(())
+}
+
+/// Bind a pair added to the list. The page offers the configuration as the
+/// first pair: such a copy keeps the account and the server of the
+/// configuration, and waits as it does when they are not the active account's.
+/// A pair of any other server was given one of the active account's list.
+pub(crate) fn bind_added_pair(
+    store: Option<&CredentialStore>,
+    pair: &mut CloudPathPair,
+) -> Result<(), String> {
+    // The page sends no parameters as an empty object.
+    let params = |given: &serde_json::Value| given.as_object().cloned().unwrap_or_default();
+    let copied = cloud_config::load_cloud_config_strict()
+        .ok()
+        .filter(|main| {
+            main.enabled
+                && main.server_profile == pair.server_profile
+                && main.server_profile_id == pair.server_profile_id
+                && params(&main.connection_params) == params(&pair.connection_params)
+        });
+    match copied {
+        Some(main) => {
+            pair.account = main.account;
+            Ok(())
+        }
+        None => bind_pair_to_active(store, pair),
+    }
 }
 
 /// The marks the receipts of `entry` carry: digests of the folders and of the
@@ -437,8 +537,9 @@ async fn receipts_are_of_our_server(
 
 /// `entry`, whose account is not known, as the active account's own: with its
 /// id there, and a new setup, because the index it had may be of another
-/// server. `None` when the active account has no such profile, or when the
-/// receipts of the entry are not all of that profile's server. An entry
+/// server. `None` when the active account has no such profile, and the entry
+/// does not connect without one, or when the receipts of the entry are not all
+/// of the server the active account reaches with it. An entry
 /// without receipts is taken only with `chosen`: the user pointed at it.
 async fn claim(
     store: &CredentialStore,
@@ -448,7 +549,9 @@ async fn claim(
     let bound = off_async_worker(|| {
         let mut bound = entry.clone();
         bound.account = None;
-        if crate::cloud_provider_factory::aerocloud_profile_id(store, &bound)?.is_none() {
+        if crate::cloud_provider_factory::aerocloud_profile_id(store, &bound)?.is_none()
+            && !crate::cloud_provider_factory::carries_its_own_app(&bound)
+        {
             return Ok(None);
         }
         bind_to_active(Some(store), &mut bound)?;
@@ -477,25 +580,27 @@ fn still_active(bound: &CloudConfig) -> Result<(), String> {
     }
 }
 
+/// Whether `stored` is still the entry `read` whose account was confirmed:
+/// the same setup, account, server and folders.
+fn same_entry(stored: &CloudConfig, read: &CloudConfig) -> bool {
+    stored.setup_id == read.setup_id
+        && stored.account == read.account
+        && stored.server_profile == read.server_profile
+        && stored.server_profile_id == read.server_profile_id
+        && stored.connection_params == read.connection_params
+        && stored.local_folder == read.local_folder
+        && stored.remote_folder == read.remote_folder
+}
+
 /// Save `bound` over `entry`, unless the entry changed since it was read.
 fn save_claim(entry: &CloudConfig, bound: &CloudConfig) -> Result<bool, String> {
-    let target = |config: &CloudConfig| {
-        (
-            config.setup_id.clone(),
-            config.account.clone(),
-            config.server_profile.clone(),
-            config.server_profile_id.clone(),
-            config.local_folder.clone(),
-            config.remote_folder.clone(),
-        )
-    };
     if cloud_pairs::load_cloud_pairs_config_strict()?
         .pairs
         .is_empty()
     {
         return cloud_config::with_cloud_config_mut(|stored| {
             still_active(bound)?;
-            let same = target(stored) == target(entry);
+            let same = same_entry(stored, entry);
             if same {
                 stored.account = bound.account.clone();
                 stored.server_profile_id = bound.server_profile_id.clone();
@@ -509,7 +614,7 @@ fn save_claim(entry: &CloudConfig, bound: &CloudConfig) -> Result<bool, String> 
         let found = stored
             .pairs
             .iter_mut()
-            .find(|pair| target(&pair.to_cloud_config()) == target(entry));
+            .find(|pair| same_entry(&pair.to_cloud_config(), entry));
         Ok(found.map(|pair| take_claim(pair, bound)).is_some())
     })
 }
@@ -593,22 +698,27 @@ pub async fn claim_pair_turned_on(
     }
 }
 
-/// Turn `id` on or off in the saved list, with what
-/// [`claim_pair_turned_on`] gave. False when there is no such pair.
+/// Turn `id` on or off in the saved list, with the pair given to
+/// [`claim_pair_turned_on`] and what it gave: a pair that changed meanwhile
+/// is not the one that was confirmed, and is refused. False when there is no
+/// such pair.
 pub fn set_pair_enabled(
     id: &str,
     enabled: bool,
-    bound: Option<&CloudConfig>,
+    claimed: Option<(&CloudPathPair, &CloudConfig)>,
 ) -> Result<bool, String> {
     cloud_pairs::with_cloud_pairs_mut(|stored| {
         let Some(pair) = stored.pairs.iter_mut().find(|pair| pair.id == id) else {
             return Ok(false);
         };
-        pair.enabled = enabled;
-        if let Some(bound) = bound {
+        if let Some((read, bound)) = claimed {
             still_active(bound)?;
+            if !same_entry(&pair.to_cloud_config(), &read.to_cloud_config()) {
+                return Err(PAIR_CHANGED.to_string());
+            }
             take_claim(pair, bound);
         }
+        pair.enabled = enabled;
         Ok(true)
     })
 }
@@ -622,8 +732,9 @@ pub(crate) async fn claim_pairs_turned_on(
     };
     let stored = off_async_worker(cloud_pairs::load_cloud_pairs_config_strict)?;
     for pair in draft.pairs.iter_mut().filter(|pair| pair.enabled) {
+        // One given another server by the same edit is bound to that one.
         let was = stored.pairs.iter().find(|was| {
-            was.id == pair.id && !was.enabled && was.server_profile == pair.server_profile
+            was.id == pair.id && !was.enabled && !server_chosen(was, &mut pair.clone())
         });
         if let Some(was) = was {
             if let Some(bound) = claim_pair_turned_on(&store, was).await? {
@@ -951,8 +1062,14 @@ pub(crate) mod tests {
                 bench.activate(user);
                 assert_eq!(resume_for_active().await, unconfirmed(), "two servers");
             }
+            assert!(!syncs_for_active(), "nothing goes on without it");
             save_receipts(&config, &[&of_first]);
             bench.activate(bench.first);
+            let mut known = old_pair(&bench, "p2");
+            known.account = bench.key(bench.first);
+            save_pairs(vec![pair.clone(), known]);
+            assert!(syncs_for_active(), "the other pair goes on");
+            save_pairs(vec![pair.clone()]);
             let refuse = &bench.first_server.control.reject_connections;
             refuse.store(true, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(resume_for_active().await, unconfirmed(), "no login");
@@ -1022,7 +1139,8 @@ pub(crate) mod tests {
                         let pair = &read_as.pairs[at];
                         assert!(needs_vault_to_tell(pair));
                         let bound = claim_pair_turned_on(store, pair).await?;
-                        set_pair_enabled(&pair.id, true, bound.as_ref()).map(|_| ())
+                        let claimed = bound.as_ref().map(|bound| (pair, bound));
+                        set_pair_enabled(&pair.id, true, claimed).map(|_| ())
                     }
                 };
 
@@ -1039,6 +1157,51 @@ pub(crate) mod tests {
                 assert_eq!(pairs[1].account, None, "the pair nobody turned on");
             }
             assert!(sent(&bench.first_server).is_empty() && sent(&bench.second_server).is_empty());
+        });
+    }
+
+    /// The login that confirms the account of a pair turned on takes a while. A
+    /// pair that got another folder or server meanwhile is not the one that was
+    /// confirmed: it is refused, and stays off as it is now. The page saves the
+    /// list, the CLI the one field.
+    #[test]
+    fn a_pair_changed_while_it_is_confirmed_stays_off() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let changes: [fn(&mut CloudPathPair); 2] = [
+                |pair| pair.remote_path = "/elsewhere".to_string(),
+                |pair| pair.server_profile_id = Some("srv_other".to_string()),
+            ];
+            for (at, change) in changes.iter().enumerate() {
+                for by_the_page in [true, false] {
+                    let mut pair = old_pair(&bench, "p1");
+                    pair.enabled = false;
+                    save_pairs(vec![pair]);
+                    let read_as = cloud_pairs::load_cloud_pairs_config();
+                    let pair = &read_as.pairs[0];
+                    let mut draft = read_as.clone();
+                    draft.pairs[0].enabled = true;
+                    let (draft, bound) = if by_the_page {
+                        (claim_pairs_turned_on(draft).await.unwrap(), None)
+                    } else {
+                        let bound = claim_pair_turned_on(&bench.store, pair).await.unwrap();
+                        (draft, Some(bound.expect("setup: the pair is claimed")))
+                    };
+                    cloud_pairs::with_cloud_pairs_mut(|stored| {
+                        change(&mut stored.pairs[0]);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let before = pairs_file();
+                    let refused = match &bound {
+                        Some(bound) => set_pair_enabled("p1", true, Some((pair, bound))).is_err(),
+                        None => crate::save_cloud_pairs_config_cmd_blocking(draft, read_as.clone())
+                            .is_err(),
+                    };
+                    assert_eq!(pairs_file(), before, "change {at}, page {by_the_page}");
+                    assert!(refused, "change {at}, page {by_the_page}");
+                }
+            }
         });
     }
 
@@ -1078,6 +1241,61 @@ pub(crate) mod tests {
                 assert_eq!(bench.standing(&config), Standing::Active);
                 assert!(!shows_as_paused());
             }
+        });
+    }
+
+    /// The old setup wizard saved the OAuth app in the entry and named no
+    /// profile, or one that is not saved. Such an entry is recorded while the
+    /// computer has one account. With two nobody takes it by itself, and the
+    /// account that turns it off and on again has it.
+    #[test]
+    fn an_entry_with_its_own_app_has_an_account_too() {
+        with_isolated_index(async {
+            let mut bench = Bench::new().await;
+            let of_the_wizard = |name: &str| {
+                let mut pair = old_pair(&bench, "p1");
+                pair.server_profile = name.to_string();
+                pair.protocol_type = "googledrive".to_string();
+                pair.connection_params =
+                    serde_json::json!({"client_id": "app", "client_secret": "of the user"});
+                pair
+            };
+            let pairs = ["", "My Drive"].map(of_the_wizard);
+            for pair in &pairs {
+                let name = &pair.server_profile;
+                save_pairs(vec![pair.clone()]);
+                let before = pairs_file();
+                record_known_accounts(&bench.store).unwrap();
+                assert_eq!(resume_for_active().await, unconfirmed(), "'{name}'");
+                assert_eq!(pairs_file(), before, "'{name}': never a guess");
+
+                set_pair_enabled("p1", false, None).unwrap();
+                let off = stored_pair();
+                let bound = claim_pair_turned_on(&bench.store, &off).await;
+                let bound = bound.unwrap_or_else(|e| panic!("'{name}': {e}"));
+                let claimed = bound.as_ref().map(|bound| (&off, bound));
+                assert_eq!(set_pair_enabled("p1", true, claimed), Ok(true));
+                let on = stored_pair();
+                assert_eq!(on.account, bench.key(bench.first), "'{name}'");
+                assert_ne!(on.setup_id.as_deref(), Some("setup-1"), "a new setup");
+                assert_eq!(bench.standing(&on.to_cloud_config()), Standing::Active);
+            }
+
+            user_partitions::delete_user(&mut bench.conn, bench.second)
+                .expect("setup: one account is left");
+            for pair in pairs {
+                save(&pair.to_cloud_config());
+                save_pairs(vec![pair]);
+                record_known_accounts(&bench.store).unwrap();
+                let only = bench.key(bench.first);
+                assert_eq!(cloud_config::load_cloud_config().account, only);
+                assert_eq!(stored_pair().account, only);
+                assert_eq!(stored_pair().setup_id.as_deref(), Some("setup-1"));
+            }
+            save(&CloudConfig::default());
+            record_known_accounts(&bench.store).unwrap();
+            let none = cloud_config::load_cloud_config();
+            assert_eq!(none.account, None, "AeroCloud was never set up");
         });
     }
 
@@ -1123,6 +1341,33 @@ pub(crate) mod tests {
                 bench.standing(&bench.old_config(Some("srv_c"))),
                 Standing::AnotherAccount
             );
+        });
+    }
+
+    /// The settings of a configuration that waits for its account can be saved,
+    /// and the view that gets the reply goes on showing that it waits. The file
+    /// records no pause: none was made.
+    #[test]
+    fn a_settings_save_goes_on_showing_what_waits() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let mut config = bench.old_config(None);
+            config.account = bench.key(bench.first);
+            save(&config);
+            for (user, waits) in [(bench.second, true), (bench.first, false)] {
+                bench.activate(user);
+                let read_as = crate::get_cloud_config_blocking().unwrap();
+                assert_eq!((read_as.paused, read_as.waits_for_account), (waits, waits));
+                let mut draft = read_as.clone();
+                draft.sync_interval_secs += 60;
+                let edited = draft.sync_interval_secs;
+                let shown = crate::save_cloud_config_cmd_blocking(draft, read_as).unwrap();
+                assert_eq!(shown.sync_interval_secs, edited);
+                assert_eq!((shown.paused, shown.waits_for_account), (waits, waits));
+                let stored = cloud_config::load_cloud_config();
+                assert_eq!(stored.sync_interval_secs, edited);
+                assert!(!stored.paused && !stored.waits_for_account);
+            }
         });
     }
 
@@ -1234,6 +1479,157 @@ pub(crate) mod tests {
         });
     }
 
+    /// The page offers the configuration as the first pair. In another account
+    /// than its own, or when its account is not known, the pair is what the
+    /// configuration is, whether it is added at once or saved with the list,
+    /// and nothing of it reaches the active account's server of that name.
+    /// Given another server first, it is the active account's.
+    #[test]
+    fn a_pair_copied_from_the_configuration_keeps_its_account() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            for account in [bench.key(bench.first), None] {
+                let mut main = bench.old_config(account.as_ref().map(|_| "srv_a"));
+                main.account = account.clone();
+                save(&main);
+                bench.activate(bench.second);
+                for saved_with_the_list in [false, true] {
+                    save_pairs(vec![]);
+                    let mut pair = CloudPathPair::from_legacy(&main);
+                    pair.id = "p1".to_string();
+                    pair.account = None;
+                    if saved_with_the_list {
+                        let read_as = cloud_pairs::load_cloud_pairs_config();
+                        let mut draft = read_as.clone();
+                        draft.pairs.push(pair.clone());
+                        crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+                    } else {
+                        crate::add_cloud_pair_blocking(pair.clone()).unwrap();
+                    }
+                    let added = stored_pair();
+                    let case = format!("{account:?}, with the list: {saved_with_the_list}");
+                    assert_eq!(added.account, account, "{case}");
+                    assert_eq!(added.server_profile_id, main.server_profile_id, "{case}");
+                    let config = added.to_cloud_config();
+                    assert_ne!(bench.standing(&config), Standing::Active, "{case}");
+                    let synced = sync_one_config(config, Some(&bench.store), None, false, None);
+                    assert!(synced.await.is_err(), "{case}");
+                    assert!(!contacted(&bench.second_server), "{case}");
+
+                    save_pairs(vec![]);
+                    pair.server_profile_id = Some("srv_b".to_string());
+                    crate::add_cloud_pair_blocking(pair).unwrap();
+                    assert_eq!(stored_pair().account, bench.key(bench.second), "{case}");
+                }
+            }
+        });
+    }
+
+    /// Two servers of one account, and one of another, have the same name: a
+    /// pair is of the one that was chosen, when it is added, when it gets
+    /// another, and when the same edit turns it on. A draft that chose none
+    /// keeps the server recorded since it was read.
+    #[test]
+    fn a_pair_is_of_the_server_chosen_among_servers_of_one_name() {
+        with_isolated_index(async {
+            let mut bench = Bench::new().await;
+            let ports = (bench.first_server.port, bench.second_server.port);
+            let two = [("srv_a", "nas", ports.0), ("srv_c", "nas", ports.1)];
+            bench.saves(bench.first, &two);
+            let mut pair = CloudPathPair::from_legacy(&bench.old_config(Some("srv_c")));
+            pair.id = "p1".to_string();
+            crate::add_cloud_pair_blocking(pair).unwrap();
+            assert_eq!(stored_pair().server_profile_id.as_deref(), Some("srv_c"));
+
+            for (user, id) in [(bench.first, "srv_a"), (bench.second, "srv_b")] {
+                bench.activate(user);
+                let before = stored_pair();
+                let read_as = cloud_pairs::load_cloud_pairs_config();
+                let mut draft = read_as.clone();
+                draft.pairs[0].server_profile_id = Some(id.to_string());
+                crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+                let moved = stored_pair();
+                assert_eq!(moved.server_profile_id.as_deref(), Some(id));
+                assert_eq!(moved.account, bench.key(user), "{id}");
+                assert_ne!(moved.setup_id, before.setup_id, "{id}: a new setup");
+            }
+
+            bench.activate(bench.first);
+            let mut off = old_pair(&bench, "p1");
+            off.enabled = false;
+            save_pairs(vec![off]);
+            let read_as = cloud_pairs::load_cloud_pairs_config();
+            let mut draft = read_as.clone();
+            draft.pairs[0].enabled = true;
+            draft.pairs[0].server_profile_id = Some("srv_c".to_string());
+            let draft = claim_pairs_turned_on(draft).await.unwrap();
+            crate::save_cloud_pairs_config_cmd_blocking(draft, read_as.clone()).unwrap();
+            let on = stored_pair();
+            assert!(on.enabled);
+            assert_eq!(on.server_profile_id.as_deref(), Some("srv_c"));
+
+            let mut stale = read_as.clone();
+            stale.pairs[0].name = "renamed".to_string();
+            crate::save_cloud_pairs_config_cmd_blocking(stale, read_as).unwrap();
+            let kept = stored_pair();
+            assert_eq!(kept.name, "renamed");
+            assert_eq!(kept.server_profile_id, on.server_profile_id);
+            assert_eq!(kept.account, on.account);
+        });
+    }
+
+    /// The login entry of a mount names the account and the server it had: it
+    /// goes when the mount is given to another account, before a new one is
+    /// written, and stays when the mount is only edited.
+    #[test]
+    fn a_mount_given_to_another_account_loses_its_login_entry() {
+        use crate::mount_manager::{upsert_config_revoking, MountConfig};
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let mountpoint = if cfg!(windows) { "Z:" } else { "/mnt/nas" };
+            let revoked = std::cell::RefCell::new(Vec::new());
+            let removal = std::cell::RefCell::new(Ok::<(), String>(()));
+            let try_save = |name: &str, auto_start: bool, server_chosen: bool| {
+                let draft: MountConfig = serde_json::from_value(serde_json::json!({
+                    "id": "m1", "name": name, "profile": "nas", "mountpoint": mountpoint,
+                    "auto_start": auto_start,
+                }))
+                .unwrap();
+                upsert_config_revoking(draft, server_chosen, |id| {
+                    revoked.borrow_mut().push(id.to_string());
+                    removal.borrow().clone()
+                })
+            };
+            let save = |name: &str, auto_start: bool, server_chosen: bool| {
+                try_save(name, auto_start, server_chosen).unwrap()
+            };
+            save("docs", true, true);
+            save("edited", true, true);
+            bench.activate(bench.second);
+            let renamed = save("renamed", true, false);
+            assert_eq!(renamed.account, bench.key(bench.first));
+            assert!(revoked.borrow().is_empty(), "the owner did not change");
+
+            // An entry that stays: the mount stays as it was, and the save can
+            // be tried again.
+            *removal.borrow_mut() = Err("not removed".to_string());
+            assert_eq!(try_save("mine", true, true).unwrap_err(), "not removed");
+            let kept = crate::mount_manager::load_registry().mounts.remove(0);
+            assert_eq!(kept.name, "renamed");
+            assert_eq!(kept.account, bench.key(bench.first));
+            *removal.borrow_mut() = Ok(());
+
+            let taken = save("mine", true, true);
+            assert_eq!(taken.account, bench.key(bench.second));
+            assert_eq!(*revoked.borrow(), ["m1", "m1"]);
+
+            save("mine", false, false);
+            bench.activate(bench.first);
+            save("back", false, true);
+            assert_eq!(revoked.borrow().len(), 2, "it had no login entry");
+        });
+    }
+
     /// A mount names a saved server, and another account may have another
     /// server under that name: it starts only in the account that saved it.
     /// Renaming it from another account does not take it; giving it another
@@ -1254,9 +1650,13 @@ pub(crate) mod tests {
                 "id": "m1", "name": "docs", "profile": "nas", "mountpoint": mountpoint,
             }))
             .unwrap();
-            assert_eq!(refuse_mount_of_another_account(None), Ok(()), "an old one");
+            assert_eq!(
+                refuse_mount_of_another_account(None, None),
+                Ok(()),
+                "an old one"
+            );
 
-            let saved = upsert_config(draft).expect("setup: the mount is saved");
+            let saved = upsert_config(draft, false).expect("setup: the mount is saved");
             assert_eq!(saved.account, bench.key(bench.first));
             assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
 
@@ -1266,21 +1666,44 @@ pub(crate) mod tests {
             if cfg!(target_os = "linux") {
                 assert_eq!(start_mount("m1").await.map(|_| ()), refused, "a start");
             }
-            let renamed = upsert_config(MountConfig {
-                name: "renamed".to_string(),
-                account: None,
-                ..saved.clone()
-            })
-            .unwrap();
+            let delete_refused = Err(DELETE_OF_ANOTHER_ACCOUNT.to_string());
+            let kept = || {
+                let mounts = crate::mount_manager::load_registry().mounts;
+                mounts.iter().any(|mount| mount.id == "m1")
+            };
+            let deleted = crate::mount_manager::stop_and_delete_config("m1").await;
+            assert_eq!(deleted, delete_refused, "a delete");
+            assert!(kept(), "the mount of the first account is still saved");
+            for deletable in [None, Some("an account that is gone")] {
+                assert_eq!(refuse_delete_of_another_account(deletable), Ok(()));
+            }
+            let rename = |server_chosen| {
+                let renamed = MountConfig {
+                    name: "renamed".to_string(),
+                    account: None,
+                    ..saved.clone()
+                };
+                upsert_config(renamed, server_chosen).unwrap()
+            };
+            let renamed = rename(false);
             assert_eq!(renamed.name, "renamed");
             assert_eq!(renamed.account, saved.account, "a new name, the same owner");
-            let moved = upsert_config(MountConfig {
-                profile: "another server".to_string(),
-                ..renamed
-            })
-            .unwrap();
-            assert_eq!(moved.account, bench.key(bench.second));
+            let chosen = rename(true);
+            assert_eq!(chosen.profile, saved.profile);
+            assert_eq!(chosen.account, bench.key(bench.second), "its own `nas`");
             assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
+
+            bench.activate(bench.first);
+            let another = MountConfig {
+                profile: "another server".to_string(),
+                ..chosen
+            };
+            let moved = upsert_config(another, false).unwrap();
+            assert_eq!(moved.account, bench.key(bench.first));
+            assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
+            let deleted = crate::mount_manager::stop_and_delete_config("m1").await;
+            assert_eq!(deleted, Ok(()), "by the account it is of");
+            assert!(!kept());
         });
     }
 }

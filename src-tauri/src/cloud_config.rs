@@ -872,7 +872,7 @@ where
 /// edit stays as stored: the remote folder a sync placed under the login
 /// folder, the time of the last sync, the pause. The placed folder and the
 /// last sync belong to the target they were written for: a draft that moves
-/// to another target (profile, local folder, protocol or connection
+/// to another target (profile, account, local folder, protocol or connection
 /// parameters) inherits neither. When the setup itself moved
 /// (AeroCloud enabled or disabled, another profile, local folder, protocol
 /// or connection parameters, or a setup started again on the same ones), the
@@ -901,7 +901,8 @@ pub fn settings_save(
     }
     let target = |config: &CloudConfig| {
         let (_, profile_id, profile, local, protocol, params) = setup(config);
-        (profile_id, profile, local, protocol, params)
+        let account = config.account.clone();
+        (profile_id, profile, local, protocol, params, account)
     };
     if target(&draft) == target(read_as) {
         if draft.remote_folder == read_as.remote_folder {
@@ -1963,6 +1964,7 @@ mod tests {
             remote_folder: "~/docs".to_string(),
             local_folder: "/sync".into(),
             last_sync: Some(synced - chrono::Duration::hours(1)),
+            account: Some("the first account".to_string()),
             ..Default::default()
         };
         let stored = CloudConfig {
@@ -1970,8 +1972,9 @@ mod tests {
             last_sync: Some(synced),
             ..read_as.clone()
         };
-        let moves: [fn(&mut CloudConfig); 5] = [
+        let moves: [fn(&mut CloudConfig); 6] = [
             |c| c.server_profile_id = Some("srv_b".to_string()),
+            |c| c.account = Some("the second account".to_string()),
             |c| c.server_profile = "other".to_string(),
             |c| c.local_folder = "/elsewhere".into(),
             |c| c.protocol_type = "ftp".to_string(),

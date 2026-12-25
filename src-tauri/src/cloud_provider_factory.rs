@@ -1762,6 +1762,17 @@ fn get_param<'a>(config: &'a CloudConfig, key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("Missing '{}' in connection_params", key))
 }
 
+/// Whether `config` carries its own OAuth app, as the old setup wizard wrote
+/// it: it connects with that one, and reads no saved profile ([`oauth_app`]).
+pub(crate) fn carries_its_own_app(config: &CloudConfig) -> bool {
+    [
+        ("client_id", "client_secret"),
+        ("consumer_key", "consumer_secret"),
+    ]
+    .iter()
+    .any(|(id, secret)| get_param(config, id).is_ok() && get_param(config, secret).is_ok())
+}
+
 /// The OAuth app an AeroCloud config connects with and the profile whose
 /// tokens it uses.
 struct OAuthApp {

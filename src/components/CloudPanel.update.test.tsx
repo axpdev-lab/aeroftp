@@ -1070,6 +1070,27 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(panelButton('cloud.pause')).toBeTruthy();
     });
 
+    // The folders of this account sync again, one of another account waits on:
+    // the panel says so, and Resume can be used again.
+    it('stays paused when Resume leaves a folder waiting for its account', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const paused = { ...ENABLED, paused: true };
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return paused;
+            if (command === 'resume_aerocloud') return { ...paused, waits_for_account: true };
+            if (command === 'get_cloud_status') return { type: 'paused' };
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            return [];
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await render();
+        const before = host.textContent;
+        await React.act(async () => { panelButton('cloud.resume')!.click(); await Promise.resolve(); await Promise.resolve(); });
+        expect(mocks.invoke.mock.calls.map(([command]) => command)).toContain('resume_aerocloud');
+        expect(panelButton('cloud.resume')!.disabled).toBe(false);
+        expect(host.textContent).toBe(before);
+    });
+
     it('drops the reason of a refused Disable with the setup it was about', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         let disk = ENABLED;
@@ -1664,22 +1685,28 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
         };
         let refuse = true;
+        let refusePause = false;
         mocks.invoke.mockImplementation(async (command: string) => {
             if (command === 'get_cloud_config') return cfg;
             if (command === 'get_cloud_status') return { type: 'paused' };
             if (command === 'resume_aerocloud') { if (refuse) throw 'could not confirm which account'; return { ...cfg, paused: false }; }
+            if (command === 'pause_aerocloud' && refusePause) throw 'the settings are locked';
             return null;
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const resume = () => React.act(async () => host!.querySelector<HTMLButtonElement>('button[title="cloud.resume"]')!.click());
+        const said = () => [...host!.querySelectorAll('[role="alert"]')].map(e => e.textContent);
         await resume();
-        expect(host.textContent).toContain('common.saveFailed');
+        expect(said()).toEqual(['cloud.resume: could not confirm which account']);
         expect(host.querySelector('button[title="cloud.resume"]')).toBeTruthy();
         refuse = false;
         await resume();
-        expect(host.textContent).not.toContain('common.saveFailed');
+        expect(said()).toEqual([]);
+        refusePause = true;
+        await React.act(async () => host!.querySelector<HTMLButtonElement>('button[title="cloud.pause"]')!.click());
+        expect(said()).toEqual(['cloud.pause: the settings are locked']);
         expect(host.querySelector('button[title="cloud.pause"]')).toBeTruthy();
         logged.mockRestore();
     });

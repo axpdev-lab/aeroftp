@@ -27803,12 +27803,16 @@ async fn get_cloud_config() -> Result<CloudConfig, String> {
 /// Strict: a file that exists but cannot be read is an error, never defaults
 /// an editor could later save over it.
 fn get_cloud_config_blocking() -> Result<CloudConfig, String> {
-    let mut config = cloud_config::load_cloud_config_strict()?;
+    cloud_config::load_cloud_config_strict().map(as_shown)
+}
+
+/// `config` as the app shows it: paused also while it waits for its account.
+fn as_shown(mut config: CloudConfig) -> CloudConfig {
     if config.enabled && !config.paused && cloud_account::shows_as_paused() {
         config.paused = true;
         config.waits_for_account = true;
     }
-    Ok(config)
+    config
 }
 
 /// Saves the settings edited from `read_as`, the configuration the settings
@@ -27839,7 +27843,8 @@ async fn save_cloud_config_cmd(
 
 /// The body of `save_cloud_config_cmd`, kept synchronous and run on the
 /// blocking pool ([`cloud_config::save_settings_edit`]): a file that cannot
-/// be read is an error and is not rewritten.
+/// be read is an error and is not rewritten. The view takes the reply for what
+/// it shows, so it is given as `get_cloud_config` gives it.
 fn save_cloud_config_cmd_blocking(
     config: CloudConfig,
     read_as: CloudConfig,
@@ -27849,7 +27854,7 @@ fn save_cloud_config_cmd_blocking(
         let store = credential_store::CredentialStore::from_cache();
         cloud_account::bind_to_active(store.as_ref(), &mut config)?;
     }
-    cloud_config::save_settings_edit(config, &read_as)
+    cloud_config::save_settings_edit(config, &read_as).map(as_shown)
 }
 
 // AeroCloud Pairs (Task 4 GUI): CRUD on the separate cloud_pairs.json store.
@@ -27892,10 +27897,13 @@ fn save_cloud_pairs_config_cmd_blocking(
     let mut config = config;
     let store = credential_store::CredentialStore::from_cache();
     for pair in &mut config.pairs {
-        // A pair added, or given another profile, is the active account's.
-        let read = read_as.pairs.iter().find(|read| read.id == pair.id);
-        if read.is_none_or(|read| read.server_profile != pair.server_profile) {
-            cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+        // A pair given another profile is the active account's.
+        match read_as.pairs.iter().find(|read| read.id == pair.id) {
+            None => cloud_account::bind_added_pair(store.as_ref(), pair)?,
+            Some(read) if cloud_account::server_chosen(read, pair) => {
+                cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+            }
+            Some(_) => {}
         }
     }
     if let Some(store) = store {
@@ -27939,8 +27947,10 @@ fn add_cloud_pair_blocking(
     let mut pair = pair;
     pair.setup_id = Some(cloud_config::new_setup_id());
     let store = credential_store::CredentialStore::from_cache();
-    cloud_account::bind_pair_to_active(store.as_ref(), &mut pair)?;
-    if let Some(store) = store {
+    cloud_account::bind_added_pair(store.as_ref(), &mut pair)?;
+    // The active account's list speaks for its own pairs only.
+    if let Some(store) = store.filter(|store| !cloud_account::waits(store, &pair.to_cloud_config()))
+    {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
     cloud_pairs::edit_cloud_pairs(|config| {
@@ -28760,6 +28770,44 @@ where
     Ok(config)
 }
 
+/// [`resume_aerocloud_with`] after `claimed`, the answer of
+/// [`cloud_account::resume_for_active`]. What still waits for its account
+/// refuses the Resume, except after a pause of the user when something else is
+/// the active account's (`others`): the worker starts for that, and the rest
+/// waits on. When the account was the only thing to wait for, or is already
+/// back, a worker that runs looks again at its next turn; one that cannot start
+/// for a folder given its account leaves AeroCloud paused, for another Resume.
+async fn resume_aerocloud_after<SetPaused, Start, StartFut>(
+    claimed: Result<bool, String>,
+    paused_by_user: bool,
+    others: bool,
+    mut set_paused: SetPaused,
+    start: Start,
+) -> Result<CloudConfig, String>
+where
+    SetPaused: FnMut(bool) -> Result<CloudConfig, String>,
+    Start: FnOnce() -> StartFut,
+    StartFut: std::future::Future<Output = Result<String, String>>,
+{
+    let ready = claimed.is_ok() && !paused_by_user;
+    let taken = match claimed {
+        Err(e) if !(paused_by_user && others) => return Err(e),
+        Err(e) => {
+            warn!("AeroCloud resumed, and something waits on for its account: {e}");
+            false
+        }
+        Ok(taken) => taken && !paused_by_user,
+    };
+    if ready && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
+        return set_paused(false);
+    }
+    let resumed = resume_aerocloud_with(&mut set_paused, start).await;
+    if resumed.is_err() && taken {
+        let _ = set_paused(true);
+    }
+    resumed
+}
+
 /// Resume AeroCloud after a pause. Clears the `paused` flag and starts the
 /// background sync worker if the config is enabled.
 #[tauri::command]
@@ -28767,20 +28815,19 @@ async fn resume_aerocloud(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
-    // Paused for want of its account: the worker was never stopped, and looks
-    // again at its next turn.
-    let taken = cloud_account::resume_for_active().await?;
-    let config = tokio::task::spawn_blocking(get_cloud_config_blocking)
+    let paused_by_user = tokio::task::spawn_blocking(cloud_config::load_cloud_config_strict)
         .await
-        .unwrap_or_else(|err| Err(format!("resume_aerocloud task failed: {err}")))?;
-    if taken && !config.paused {
-        if !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-            start_background_sync(app.clone(), state).await?;
-        }
-        tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-        return Ok(config);
-    }
-    let config = resume_aerocloud_with(
+        .unwrap_or_else(|err| Err(format!("resume_aerocloud task failed: {err}")))?
+        .paused;
+    let claimed = cloud_account::resume_for_active().await;
+    let others = tokio::task::spawn_blocking(cloud_account::syncs_for_active)
+        .await
+        .map_err(|err| format!("resume_aerocloud task failed: {err}"))?;
+    let tray = app.clone();
+    let config = resume_aerocloud_after(
+        claimed,
+        paused_by_user,
+        others,
         |paused| {
             cloud_config::with_cloud_config_mut(|config| {
                 if !config.enabled {
@@ -28806,6 +28853,12 @@ async fn resume_aerocloud(
         },
     )
     .await?;
+    let config = tokio::task::spawn_blocking(move || as_shown(config))
+        .await
+        .map_err(|err| format!("resume_aerocloud task failed: {err}"))?;
+    if !config.paused {
+        tray_badge::update_tray_badge(&tray, tray_badge::TrayBadgeState::Default);
+    }
 
     info!("AeroCloud resumed");
     Ok(config)
@@ -31815,6 +31868,105 @@ mod background_sync_quit_guard_tests {
 
         // cleanup
         let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// A folder whose account cannot be confirmed does not hold the others
+    /// back: after a pause of the user, Resume starts the worker. When there are
+    /// no others, or nothing but the account was waited for, it says what is
+    /// wrong and changes nothing.
+    #[tokio::test]
+    async fn resume_after_a_pause_starts_though_a_folder_waits_for_its_account() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        for (paused_by_user, others) in [(true, true), (true, false), (false, true)] {
+            let starts = paused_by_user && others;
+            let paused = AtomicBool::new(paused_by_user);
+            let started = AtomicBool::new(false);
+            let resumed = resume_aerocloud_after(
+                Err(cloud_account::UNCONFIRMED.to_string()),
+                paused_by_user,
+                others,
+                |now| {
+                    paused.store(now, Ordering::SeqCst);
+                    Ok(cloud_config::CloudConfig {
+                        enabled: true,
+                        paused: now,
+                        ..Default::default()
+                    })
+                },
+                || async {
+                    started.store(true, Ordering::SeqCst);
+                    Ok("started".to_string())
+                },
+            )
+            .await;
+            let case = format!("by the user: {paused_by_user}, others: {others}");
+            assert_eq!(started.load(Ordering::SeqCst), starts, "{case}");
+            let paused = paused.load(Ordering::SeqCst);
+            assert_eq!(paused, paused_by_user && !starts, "{case}");
+            if starts {
+                assert!(!resumed.expect("the others go on").paused);
+            } else {
+                assert_eq!(resumed.unwrap_err(), cloud_account::UNCONFIRMED);
+            }
+        }
+    }
+
+    /// Resume gave a folder its account while the worker of before is still
+    /// finishing: none can start, and AeroCloud is left paused, so that Resume
+    /// can be used again. A worker that runs needs no start, also when nothing
+    /// waits any more because the account is active again.
+    #[tokio::test]
+    async fn resume_of_a_waiting_folder_can_be_retried_when_no_worker_starts() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        let paused = AtomicBool::new(false);
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        let resume = |taken| {
+            resume_aerocloud_after(
+                Ok(taken),
+                false,
+                true,
+                |now| {
+                    paused.store(now, Ordering::SeqCst);
+                    Ok(cloud_config::CloudConfig::default())
+                },
+                || async {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Ok("started".to_string())
+                },
+            )
+        };
+        for taken in [true, false] {
+            resume(taken).await.expect("the worker runs");
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert!(!paused.load(Ordering::SeqCst));
+        }
+
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+        let err = resume(true).await.expect_err("the worker of before drains");
+        assert!(err.contains("still finishing"), "{err}");
+        assert!(paused.load(Ordering::SeqCst), "Resume can be used again");
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        resume(true).await.expect("the worker of before ended");
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(!paused.load(Ordering::SeqCst));
     }
 
     /// CodeRabbit #1685 (7AWzXu): if dispatching Quit onto the main thread
@@ -38142,8 +38294,14 @@ async fn mount_list() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn mount_save_config(
     config: mount_manager::MountConfig,
+    server_chosen: Option<bool>,
 ) -> Result<mount_manager::MountConfig, String> {
-    mount_manager::upsert_config(config)
+    // Removing a login entry waits for the system's service manager.
+    tokio::task::spawn_blocking(move || {
+        mount_manager::upsert_config(config, server_chosen.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

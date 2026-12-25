@@ -21,6 +21,7 @@ vi.mock('../utils/serverProfileStore', () => ({
 }));
 
 import { MountManagerDialog } from './MountManagerDialog';
+import { loadSavedServerProfiles } from '../utils/serverProfileStore';
 
 const mockedInvoke = vi.mocked(invoke);
 
@@ -229,6 +230,35 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
 
     it('writes no login entry for an edited mount without autostart', async () => {
         expect(await moveSavedMount(false)).toEqual([]);
+    });
+
+    // A server of this account can have the name of the one the mount was saved
+    // with by another account: the save says that it was picked here.
+    it.each([false, true])('says whether the server was picked in the edit: %s', async (picked) => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        const saves: unknown[] = [];
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [SAMPLE_MOUNT] };
+            if (cmd === 'mount_suggest_path') return '/tmp/office';
+            if (cmd === 'mount_save_config') { saves.push(args); return (args as { config: unknown }).config; }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const edit = () => click(container.querySelector('button[title="common.edit"]'));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? ''));
+        const save = () => click(button((text) => text === 'common.save'));
+        await edit();
+        if (picked) await click(button((text) => text.includes('office') && text.includes('sftp')));
+        await save();
+        // The next edit starts anew.
+        await edit();
+        await save();
+        expect(saves).toEqual([
+            { config: expect.objectContaining({ profile: 'office' }), serverChosen: picked },
+            { config: expect.objectContaining({ profile: 'office' }), serverChosen: false },
+        ]);
     });
 
     it('shows why the login entry was not written', async () => {
