@@ -20446,7 +20446,6 @@ mod tests {
     struct ScriptedRequest {
         line: String,
         headers: HashMap<String, String>,
-        body: String,
     }
 
     /// A path-style S3 double for `test-bucket` that answers each request,
@@ -20474,13 +20473,11 @@ mod tests {
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
                         .collect();
-                    let sent = axum::body::to_bytes(req.into_body(), 1 << 20)
-                        .await
-                        .unwrap_or_default();
+                    // The answer goes out once the whole request is in.
+                    let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
                     seen.lock().unwrap().push(ScriptedRequest {
                         line: line.clone(),
                         headers,
-                        body: String::from_utf8_lossy(&sent).into_owned(),
                     });
                     let (status, headers, body) = answer(&line);
                     let mut response = axum::http::Response::builder().status(status);
@@ -21246,9 +21243,10 @@ mod tests {
             assert_eq!(writes.count(), 1, "{case}: {log:?}");
             let at = |line: &str| log.iter().position(|l| l == line).unwrap();
             let (put, deleted) = (at("PUT dst.md"), at("DELETE src.md"));
-            // The reads that prove it, and the one right before the delete.
+            // The reads that prove it, the one that finds the copy there, and
+            // the one right before the delete.
             let read = log[put..deleted].iter().filter(|l| *l == "HEAD dst.md");
-            assert_eq!(read.count(), reads + 1, "{case}: {log:?}");
+            assert_eq!(read.count(), reads + 2, "{case}: {log:?}");
         }
     }
 
