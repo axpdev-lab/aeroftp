@@ -107,11 +107,9 @@ export const Checkbox: React.FC<CheckboxProps> = React.memo(({
     return (
         <label
             className={`inline-flex items-center gap-2 select-none ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'} ${labelClassName}`}
-            onClick={(e) => {
-                // Prevent double-fire if clicking the box itself
-                if ((e.target as HTMLElement).getAttribute('role') === 'checkbox') return;
-                handleClick();
-            }}
+            // The box has no click handler of its own, so this one fires once
+            // wherever the click lands: border, mark or text.
+            onClick={handleClick}
         >
             {box}
             {label}
