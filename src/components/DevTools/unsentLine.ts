@@ -14,15 +14,23 @@ const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
 const BRACKETED_PASTE = /^\x1b\[200~([\s\S]*?)(?:\x1b\[201~)?$/;
 // Ctrl+A, D, K, L, U and W leave an empty line empty.
 const HARMLESS_WHEN_EMPTY = '\x01\x04\x0b\x0c\x15\x17';
+// What a shell shows while it waits for the rest of a command: `> ` in bash and
+// sh, `quote> ` or `for> ` in zsh, `>> ` in PowerShell, `More? ` in cmd. fish
+// shows nothing, and a row with nothing on it is no prompt either.
+const CONTINUATION = /^(?:[\w ]*>{1,2}|More\?|\.{3})?\s*$/;
 
 interface Line {
     /** Characters typed and not erased. */
     typed: number;
     /** A key whose effect only the shell knows: history, completion, search. */
     edited: boolean;
-    /** Enter came after such a key. It may only have picked an entry of a menu,
-     *  as in the history search of fzf, so the screen has to confirm it. */
-    entered: boolean;
+    /** Enter was the last key, with the cursor there: `below` counts the rows
+     *  from the first key. It may only have picked an entry of a menu, as in the
+     *  history search of fzf, or the shell may wait for the rest of the command,
+     *  so the screen has to confirm it. */
+    entered?: { x: number; below: number; again: boolean };
+    /** What was on the row before the first key. */
+    prompt: string;
     /** Where the cursor was before the first key. The marker follows the row as
      *  the screen scrolls; the alternate screen has none. */
     x: number;
@@ -36,8 +44,9 @@ interface Line {
  * and from where the cursor is. In doubt the line counts as not empty: refusing
  * a command costs an Enter, joining it to `rm -rf build/` costs files.
  *
- * Not seen: the continuation of a command over more lines, whose first line
- * was submitted.
+ * A line is gone once a new prompt shows below it. A prompt that reads as the
+ * continuation of a command (`> `) confirms nothing by itself: there it takes
+ * a second Enter.
  */
 export class UnsentLine {
     private lines: { normal?: Line; alternate?: Line } = {};
@@ -87,13 +96,31 @@ export class UnsentLine {
     private begin(): Line {
         const { cursorX: x, cursorY, baseY } = this.term.buffer.active;
         const marker = this.screen === 'normal' ? this.term.registerMarker(0) : undefined;
-        return this.lines[this.screen] ??= { typed: 0, edited: false, entered: false, x, y: baseY + cursorY, marker };
+        return this.lines[this.screen] ??= { typed: 0, edited: false, prompt: this.row(baseY + cursorY).text, x, y: baseY + cursorY, marker };
+    }
+
+    /** The line of the screen that `row` is part of, which may wrap: where it
+     *  starts, and its text up to the cursor. */
+    private row(row: number): { start: number; text: string } {
+        const { active } = this.term.buffer;
+        const cursor = active.baseY + active.cursorY;
+        let start = row;
+        while (start > 0 && active.getLine(start)?.isWrapped) start--;
+        const text = active.getLine(start)?.translateToString(false, 0, start === cursor ? active.cursorX : undefined) ?? '';
+        return { start, text };
+    }
+
+    /** Rows from the first key to the cursor. */
+    private below(line: Line): number {
+        const { cursorY, baseY } = this.term.buffer.active;
+        // -1 once its row was cleared or scrolled out of the history.
+        return baseY + cursorY - (line.marker ? line.marker.line : line.y);
     }
 
     private type(count: number): void {
         const line = this.line ?? this.begin();
         line.typed += count;
-        line.entered = false;
+        line.entered = undefined;
     }
 
     private edit(): void {
@@ -106,16 +133,16 @@ export class UnsentLine {
             line.typed = typed;
         }
         line.edited = true;
-        line.entered = false;
+        line.entered = undefined;
     }
 
     private key(key: string): void {
         const line = this.line;
         if (key === '\r' || key === '\n' || key === '\x03') {
-            // Without a row to compare Enter is taken at its word, and so is a
-            // second one: whatever the first closed is closed.
-            if (!line?.edited || line.entered || !line.marker) this.clear();
-            else line.entered = true;
+            // Ctrl+C on a line only typed, and a second one after any key, leave
+            // the shell at a new prompt.
+            if (key === '\x03' && (!line?.edited || line.entered)) this.clear();
+            else if (line) this.enter(line);
         } else if (key === '\x7f' || key === '\b') {
             if (line) line.typed = Math.max(0, line.typed - 1);
         } else if (key === '\x15' && line) {
@@ -123,12 +150,18 @@ export class UnsentLine {
         } else if (key === '\x1a') {
             // Stops a program, which brings a new prompt, or undoes an edit.
             this.edit();
-            this.line!.entered = true;
+            this.enter(this.line!);
         } else if (!CONTROL.test(key)) {
             this.type(1);
         } else if (line || !HARMLESS_WHEN_EMPTY.includes(key)) {
             this.edit();
         }
+    }
+
+    private enter(line: Line): void {
+        line.entered = line.entered
+            ? { ...line.entered, again: true }
+            : { x: this.term.buffer.active.cursorX, below: this.below(line), again: false };
     }
 
     /** Drop the line once the screen shows that it is gone. */
@@ -138,13 +171,20 @@ export class UnsentLine {
         const line = this.line;
         if (!line) return;
         const { cursorX, cursorY, baseY } = this.term.buffer.active;
-        // -1 once its row was cleared or scrolled out of the history.
-        const start = line.marker ? line.marker.line : line.y;
-        let row = baseY + cursorY;
+        const below = this.below(line);
         // Erased to the first key. The position tells a shell that had
         // expanded an abbreviation, and shows more than was typed.
-        const erased = !line.edited && line.typed === 0 && cursorX === line.x && row === start;
-        while (row > 0 && this.term.buffer.active.getLine(row)?.isWrapped) row--;
-        if (erased || (line.entered && row > start)) this.clear();
+        const erased = !line.edited && line.typed === 0 && cursorX === line.x && below === 0;
+        if (erased || (line.entered && this.confirmed(line, line.entered, cursorX, baseY + cursorY, below))) this.clear();
+    }
+
+    /** Whether a new prompt shows below the line. */
+    private confirmed(line: Line, entered: NonNullable<Line['entered']>, x: number, cursor: number, below: number): boolean {
+        // The shell has drawn nothing since: the cursor is still in the menu.
+        if (below === entered.below && x === entered.x) return false;
+        const { start, text } = this.row(cursor);
+        // The alternate screen (tmux) scrolls with no marker to tell by.
+        if (line.marker && below - (cursor - start) <= 0) return false;
+        return !CONTINUATION.test(text) || (text === line.prompt && entered.again);
     }
 }

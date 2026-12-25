@@ -9,7 +9,7 @@
  */
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MyServersPanel } from './MyServersPanel';
 import type { ServerProfile } from '../../types';
 
@@ -18,8 +18,18 @@ const state = vi.hoisted(() => ({
     layout: 'compact' as 'compact' | 'detailed',
     healthColumn: true,
     scan: vi.fn(async (..._args: unknown[]) => {}),
+    started: [] as string[],
+    listeners: new Set<[event: string, listener: (event: { payload: object }) => void]>(),
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: async (name: string) => name === 'peer_friends_list' ? [] : undefined }));
+vi.mock('../../hooks/useTauriListener', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../../hooks/useTauriListener')>(),
+    createTauriListener: (event: string, listener: (event: { payload: object }) => void) => {
+        const entry: [string, typeof listener] = [event, listener];
+        state.listeners.add(entry);
+        return () => { state.listeners.delete(entry); };
+    },
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: async (name: string, args?: { scanId: string }) => { if (name === 'start_health_scan') state.started.push(args!.scanId); return name === 'peer_friends_list' ? [] : undefined; } }));
 vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }));
 vi.mock('../../utils/serverProfileStore', () => ({
     loadSavedServerProfiles: async () => state.profiles, loadSavedServerProfilesStrict: async () => state.profiles,
@@ -93,4 +103,61 @@ it.each([
     await mount();
     // One is the initial probe, which runs regardless of what is on screen.
     expect(state.scan).toHaveBeenCalledTimes(scans);
+});
+
+describe('the scan behind the column', () => {
+    type Health = ReturnType<typeof import('../../hooks/useProviderHealth').useProviderHealth>;
+    const target = (id: string) => ({ id, url: `https://${id}` });
+    const emit = (event: string, payload: object) => act(async () => { for (const [name, listener] of [...state.listeners]) if (name === event) listener({ payload }); });
+    const result = (scan: number, id: string, latency_ms: number) => emit('health-scan-result', { id, status: 'up', latency_ms, scan_id: state.started[scan] });
+    const complete = (scan: number) => emit('health-scan-complete', { scan_id: state.started[scan] });
+
+    /** The production hook, with an empty cache of its own for these servers. */
+    async function mount() {
+        const { useProviderHealth } = await vi.importActual<typeof import('../../hooks/useProviderHealth')>('../../hooks/useProviderHealth');
+        let health!: Health;
+        const Probe = () => { health = useProviderHealth(); return null; };
+        await act(async () => root.render(h(Probe)));
+        return () => health;
+    }
+    beforeEach(() => { state.started = []; state.listeners.clear(); });
+
+    it('keeps the answer of a server while another one is tried again', async () => {
+        const health = await mount();
+        await act(async () => { await health().scanItems([target('a1'), target('b1')]); });
+        await result(0, 'a1', 10);
+        await act(async () => { await health().scanItems([target('a1')], true); });
+        expect(health().getStatus('a1').status).toBe('pending');
+        await result(0, 'b1', 20);
+        expect(health().getStatus('b1')).toEqual({ status: 'up', latencyMs: 20 });
+        // The first scan is over, the second one is not.
+        await complete(0);
+        expect(health().scanning).toBe(true);
+        expect(health().getStatus('a1').status).toBe('pending');
+        await result(1, 'a1', 30);
+        await complete(1);
+        expect(health().getStatus('a1')).toEqual({ status: 'up', latencyMs: 30 });
+        expect(health().scanning).toBe(false);
+        expect(state.listeners.size).toBe(0);
+    });
+
+    it('scans the next servers while one is tried again', async () => {
+        const health = await mount();
+        await act(async () => { await health().scanItems([target('a2')], true); });
+        await act(async () => { await health().scanItems([target('b2')]); });
+        expect(state.started).toHaveLength(2);
+        // A second scan of a list still waits for the first.
+        await act(async () => { await health().scanItems([target('c2')]); });
+        expect(state.started).toHaveLength(2);
+    });
+
+    it('lets a server be tried again when its scan ended without an answer', async () => {
+        const health = await mount();
+        await act(async () => { await health().scanItems([target('a3'), target('b3')]); });
+        await result(0, 'a3', 10);
+        await complete(0);
+        expect(health().getStatus('b3').status).toBe('unknown');
+        await act(async () => { await health().scanItems([target('a3'), target('b3')]); });
+        expect(state.started).toHaveLength(2);
+    });
 });

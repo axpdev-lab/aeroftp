@@ -232,6 +232,9 @@ describe('crypt overlay deferred connect unlock', () => {
             activeSession,
             resolveTargetDisplayPath: (_current: string, path: string) => path,
             placeRemotePath,
+            normCryptScope,
+            navId: 1,
+            remoteNavCounter: { current: 1 },
             placeRemote: at.place ?? (async (path: string) => path),
             currentRemoteDisplayPath: at.from ?? '/',
             path: at.path ?? '/Crypt',
@@ -276,6 +279,14 @@ describe('crypt overlay deferred connect unlock', () => {
         });
         await expect(navigationDecisionFor(session, { path: '/Other', from: scope, scope, place, bound: {} })).resolves.toEqual({
             crossingIn: false, crossingOut: true, providerNavPath: `${root}/Other`,
+        });
+    });
+
+    // On an object store `a//b` and `a/b` are two prefixes, and `.` is a name.
+    it.each(['/plain/a//b', '/plain/./b'])('leaves the overlay for the folder as typed (%s)', async (path) => {
+        // S3 has no spelling of its own: it answers the path it is given.
+        await expect(navigationDecisionFor({ savedServerId: 'srv_1', cryptOverlayKind: 'aerocrypt' }, { path, from: '/Crypt', bound: {} })).resolves.toEqual({
+            crossingIn: false, crossingOut: true, providerNavPath: path,
         });
     });
 

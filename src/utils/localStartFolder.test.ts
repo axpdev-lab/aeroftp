@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import { localFolderHere, localRootOf } from './localStartFolder';
+import { localFolderHere, localRootOf, systemRoot } from './localStartFolder';
 
 describe('a saved local folder on this computer', () => {
     const windows = 'C:\\Users\\me';
@@ -32,7 +32,9 @@ describe('a saved local folder on this computer', () => {
 
     it('knows the root of each system', () => {
         expect(localRootOf(windows)).toBe('C:/');
-        expect(localRootOf('\\\\server\\homes\\me')).toBe('\\\\server\\homes\\me');
+        expect(localRootOf('\\\\server\\homes\\me')).toBe('\\\\server\\homes');
         expect(localRootOf('/home/me')).toBe('/');
+        expect(systemRoot('Win32')).toBe('C:/');
+        expect(systemRoot('Linux x86_64')).toBe('/');
     });
 });
