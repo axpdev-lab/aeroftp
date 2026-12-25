@@ -4762,6 +4762,55 @@ async fn incremental_rejects_same_size_same_mtime_replacement_during_remote_stat
     );
 }
 
+/// Review of #1749: the file a KeepBoth download puts in place is certified
+/// only with the content that was downloaded. An edit made right after, with the
+/// size and the date of the download, is not. Only on NTFS did it pass: any
+/// other disk compares the content anyway, so this is red on Windows alone.
+#[test]
+fn a_keepboth_download_edited_at_once_is_not_certified() {
+    let _store = StoreProofs::hold();
+    with_isolated_index(async {
+        for edited in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let plan = root.path().join("plan.txt");
+            let config = CloudConfig {
+                conflict_strategy: ConflictStrategy::KeepBoth,
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
+            std::fs::write(&plan, b"local edit").unwrap();
+            set_mtime(&plan, SYNCED_AT + 400);
+            remote.put("/remote/plan.txt", b"remote", SYNCED_AT + 500);
+            let mut svc = CloudService::new();
+            if edited {
+                svc.after_keepboth_placement = Some(|path| {
+                    let date = std::fs::metadata(path).unwrap().modified().unwrap();
+                    std::fs::write(path, b"edited").unwrap();
+                    filetime::set_file_mtime(path, filetime::FileTime::from_system_time(date))
+                        .unwrap();
+                });
+            }
+            svc.init(config.clone()).await;
+            svc.perform_incremental_sync_with_provider(
+                &mut remote,
+                work(prep(&config, &index, &["plan.txt"])),
+                None,
+            )
+            .await
+            .unwrap();
+            let expected: &[u8] = if edited { b"edited" } else { b"remote" };
+            assert_eq!(std::fs::read(&plan).unwrap(), expected, "setup");
+            let certified = svc
+                .take_cycle_verified_entries()
+                .iter()
+                .any(|entry| entry.relative_path == "plan.txt");
+            assert_eq!(certified, !edited, "edited {edited}");
+        }
+    });
+}
+
 /// P1 finding 3 regression: guarded staged download preserves both a
 /// concurrently created destination file (when pre-download was Absent) and a
 /// concurrently replaced file with identical size/mtime (when pre-download was
