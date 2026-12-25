@@ -186,8 +186,10 @@ export class UnsentLine {
         // Unless the prompt of before the first key is back, on the last row of
         // the alternate screen, where a new one lands on the same spot.
         if (below === entered.below && x === entered.x
-            && (line.marker || text !== line.prompt || entered.text === line.prompt)) return false;
-        // The alternate screen (tmux) scrolls with no marker to tell by.
+            && (line.marker || line.edited || text !== line.prompt || entered.text === line.prompt)) return false;
+        // The alternate screen (tmux) scrolls with no marker to tell by. There
+        // the same prompt with a text after it is the entry a menu left on it.
+        if (!line.marker && line.prompt.trim() && text !== line.prompt && text.startsWith(line.prompt)) return false;
         if (line.marker && below - (cursor - start) <= 0) return false;
         return !CONTINUATION.test(text) || (text === line.prompt && entered.again);
     }

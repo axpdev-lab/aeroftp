@@ -221,6 +221,26 @@ describe('on the last row of tmux, where a new prompt lands on the spot of the E
     });
 });
 
+it.each([['a short', 'rm -rf build/'], ['a wrapping', 'rm -rf build/' + 'z'.repeat(60)]])('is not empty in tmux when Enter only picked %s entry of a menu', async (_what, entry) => {
+    await shell(`\x1b[?1049h\x1b[3;1H${PROMPT}`);
+    await keys('\x12', '\r\n\r\n\r\n\x1b[2A> ');
+    await keys('rm');
+    line.input('\r');
+    await shell(`\x1b[G\x1b[J\x1b[A\r${PROMPT}${entry}`);
+    expect(line.isEmpty()).toBe(false);
+    await keys('\r', `\r\n${PROMPT}`);
+    expect(line.isEmpty()).toBe(true);
+});
+
+it('is not empty in tmux when the prompt of a menu comes back before the entry', async () => {
+    await shell(`\x1b[?1049h\x1b[10;1H${PROMPT}`);
+    // The menu takes the row, with its cursor where the prompt ended.
+    await keys('\x12', '\r\x1b[Kfind      > ');
+    line.input('\r');
+    await shell(`\r\x1b[K${PROMPT}`);
+    expect(line.isEmpty()).toBe(false);
+});
+
 it('is not empty in tmux while the keys before Enter are not drawn yet', async () => {
     await shell(`\x1b[?1049h\x1b[10;1H${PROMPT}`);
     line.input('\x12');
