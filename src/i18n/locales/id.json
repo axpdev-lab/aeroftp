@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt sistem kustom",
                 "downloadModel": "Unduh model",
                 "fetchModelsFilter": "Filter model...",
+                "fetchModelsShowUnfit": "Tampilkan juga model yang tidak cocok untuk AeroAgent ({count})",
                 "hideKey": "Sembunyikan",
                 "knownModelHint": "Model dikenal - spesifikasi terisi otomatis",
                 "macroParameters": "Parameter",
@@ -3037,7 +3038,8 @@
                 "title": "Waktu Habis Streaming",
                 "description": "Waktu maksimum menunggu respons streaming sebelum waktu habis.",
                 "seconds": "detik",
-                "hint": "Tingkatkan nilai ini saat menggunakan anggaran berpikir diperpanjang (50K+ token). Rentang: 30-600 detik."
+                "hint": "Tingkatkan nilai ini saat menggunakan anggaran berpikir diperpanjang (50K+ token). Rentang: 30-600 detik.",
+                "ollama": "Selama Anda belum mengubah nilai ini, Ollama mendapat 600 detik: model di CPU bisa memerlukan beberapa menit sebelum kata pertamanya."
             },
             "analyzeThisImage": "Analisis gambar ini",
             "error": {

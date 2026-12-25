@@ -5,7 +5,7 @@ import React, { useState, useRef, useEffect, useCallback, useMemo, useLayoutEffe
 import { Send, Bot, Sparkles, Mic, MicOff, ChevronDown, Trash2, MessageSquare, ImageIcon, X, ShieldAlert, AlertTriangle, FolderOpen, FileCode, Search, Archive, Terminal, Shield, RefreshCw, Brain, Eye, Key, Settings, Upload, Download, Square } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createTauriListener, useTauriListener } from '../../hooks/useTauriListener';
-import { GeminiIcon, OpenAIIcon, AnthropicIcon, XAIIcon, OpenRouterIcon, OllamaIcon, KimiIcon, AlibabaModelStudioIcon, DeepSeekIcon, MistralIcon, GroqIcon, PerplexityIcon, CohereIcon, TogetherIcon, AI21Icon, CerebrasIcon, SambaNovaIcon, FireworksIcon, NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, BedrockIcon } from './AIIcons';
+import { GeminiIcon, OpenAIIcon, AnthropicIcon, XAIIcon, OpenRouterIcon, OllamaIcon, KimiIcon, AlibabaModelStudioIcon, DeepSeekIcon, MistralIcon, GroqIcon, PerplexityIcon, CohereIcon, TogetherIcon, AI21Icon, CerebrasIcon, SambaNovaIcon, FireworksIcon, NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, NeonIcon, BedrockIcon } from './AIIcons';
 import { AISettingsPanel } from '../AISettings';
 import { AISettings, AIProviderType } from '../../types/ai';
 import { resolveModelContext, shouldUseOpenAIResponses } from '../../types/aiModelRegistry';
@@ -28,7 +28,7 @@ import { resolveRoutedModels } from './aiChatModelRouting';
 import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
-import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
+import { acceptsTextToolCalls, appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
 import { accountHistory, createTurnTargets, reviewedPlans } from './aiChatTurnTarget';
 import { analyzeToolError } from './aiChatToolRetry';
@@ -40,6 +40,7 @@ import { MCP_SERVERS_CHANGED, mcpSnapshotLoader, notifyMcpServersChanged, runMcp
 import { describeMcpError } from '../AISettings/mcpErrors';
 import { validateToolArgs } from './aiChatToolValidation';
 import { addTokenInfo, computeTokenInfo } from './aiChatTokenInfo';
+import { streamTimeoutSecs, watchSilence } from './aiChatStreamTimeout';
 import { delegationCardEntries } from './aiChatDelegationCards';
 import { useAIChatImages } from './useAIChatImages';
 import { useAIChatConversations } from './useAIChatConversations';
@@ -322,6 +323,7 @@ const getProviderIcon = (type: AIProviderType, size = 12): React.ReactNode => {
         case 'novita': return <NovitaIcon size={size} />;
         case 'yi': return <YiIcon size={size} />;
         case 'kilo': return <KiloIcon size={size} />;
+        case 'neon': return <NeonIcon size={size} />;
         case 'custom': return <Bot size={size} className="text-gray-400" />;
         default: return <Bot size={size} />;
     }
@@ -2260,7 +2262,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         })(),
                         id: tc.id || crypto.randomUUID(),
                     }));
-                } else if (!requiresNativeTurn(aiRequest)) {
+                } else if (acceptsTextToolCalls(aiRequest, messageHistory)) {
                     const fallbacks = parseToolCalls(response.content);
                     if (fallbacks.length > 0) allToolsParsedMS = fallbacks.map(fb => ({ ...fb, id: crypto.randomUUID() }));
                 }
@@ -2841,6 +2843,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     // Promise to track stream completion (fix H-003: unlisten race)
                     let resolveStream: () => void;
                     const streamDone = new Promise<void>(resolve => { resolveStream = resolve; });
+                    const timeoutSecs = streamTimeoutSecs(settings.advancedSettings?.streamingTimeoutSecs, aiRequest.provider_type);
+                    const watch = watchSilence(timeoutSecs);
 
                     // The backend tells of a failure twice, with the last chunk and by
                     // rejecting the command, in either order: the first one is shown,
@@ -2875,6 +2879,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         thinking_done?: boolean;
                     }>(`ai-stream-${streamId}`, (event) => {
                         if (autoStopRef.current || activeTurnRef.current !== turnScope) return;
+                        watch.heard();
                         const chunk = event.payload;
 
                         // Handle thinking blocks (Claude extended thinking)
@@ -2922,17 +2927,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         failStream(err instanceof Error ? err.message : String(err), err);
                     });
 
-                    // Wait for the done event with timeout, then unlisten.
-                    // The timeout handle is tracked so a successful stream clears it
-                    //: previously the setTimeout kept the runtime alive until its
-                    // full duration even when the stream had finished seconds earlier.
-                    const streamTimeoutMs = (settings.advancedSettings?.streamingTimeoutSecs ?? 120) * 1000;
-                    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-                    const timeoutPromise = new Promise<void>((_, reject) => {
-                        timeoutHandle = setTimeout(() => reject(new Error(`Stream timeout after ${Math.round(streamTimeoutMs / 1000)}s`)), streamTimeoutMs);
-                    });
+                    // Wait for the done event, or for a silence that is too long, then unlisten.
                     try {
-                        await Promise.race([streamDone, timeoutPromise]);
+                        await Promise.race([streamDone, watch.silence]);
                     } catch (timeoutErr) {
                         // Timeout occurred - add error message and clean up
                         if (!streamProduced) streamError = timeoutErr;
@@ -2941,15 +2938,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         // the provider: the primary would keep streaming, and
                         // billing, while the fallback request runs beside it.
                         invoke('ai_cancel_stream', { streamId }).catch(() => {});
-                        streamContent += `\n\n[Stream timeout - no response received for ${Math.round(streamTimeoutMs / 1000)} seconds]`;
+                        streamContent += `\n\n[Stream timeout - no response received for ${Math.round(timeoutSecs)} seconds]`;
                         setMessages(prev => prev.map(m =>
                             m.id === msgId ? { ...m, content: streamContent } : m
                         ));
                     } finally {
-                        if (timeoutHandle !== null) {
-                            clearTimeout(timeoutHandle);
-                            timeoutHandle = null;
-                        }
+                        watch.stop();
                     }
                     // A stop, an error or a timeout ends it without a last chunk.
                     endThinking();
@@ -2996,7 +2990,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             })(),
                             id: tc.id || crypto.randomUUID(),
                         }));
-                    } else if (!requiresNativeTurn(aiRequest)) {
+                    } else if (acceptsTextToolCalls(aiRequest, messageHistory)) {
                         const fallbacks = parseToolCalls(streamContent);
                         if (fallbacks.length > 0) allToolsParsed = fallbacks.map(fb => ({ ...fb, id: crypto.randomUUID() }));
                     }
@@ -3099,7 +3093,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             })(),
                             id: tc.id || crypto.randomUUID(),
                         }));
-                    } else if (!requiresNativeTurn(aiRequest)) {
+                    } else if (acceptsTextToolCalls(aiRequest, messageHistory)) {
                         const fallbacks = parseToolCalls(response.content);
                         if (fallbacks.length > 0) allToolsParsedNS = fallbacks.map(fb => ({ ...fb, id: crypto.randomUUID() }));
                     }

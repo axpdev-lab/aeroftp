@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "사용자 정의 시스템 프롬프트",
                 "downloadModel": "모델 다운로드",
                 "fetchModelsFilter": "모델 필터링...",
+                "fetchModelsShowUnfit": "AeroAgent에 적합하지 않은 모델도 표시 ({count})",
                 "hideKey": "숨기기",
                 "knownModelHint": "알려진 모델 - 사양 자동 입력됨",
                 "macroParameters": "매개변수",
@@ -3037,7 +3038,8 @@
                 "title": "스트리밍 시간 제한",
                 "description": "스트리밍 응답을 기다리는 최대 시간입니다.",
                 "seconds": "초",
-                "hint": "확장 사고 예산(50K+ 토큰)을 사용할 때 이 값을 늘리세요. 범위: 30-600초."
+                "hint": "확장 사고 예산(50K+ 토큰)을 사용할 때 이 값을 늘리세요. 범위: 30-600초.",
+                "ollama": "이 값을 변경하기 전까지 Ollama의 대기 시간은 600초입니다. CPU에서 실행되는 모델은 첫 단어가 나오기까지 몇 분이 걸릴 수 있습니다."
             },
             "analyzeThisImage": "이 이미지 분석",
             "error": {

@@ -2857,6 +2857,7 @@
                 "customSystemPrompt": "カスタムシステムプロンプト",
                 "downloadModel": "モデルをダウンロード",
                 "fetchModelsFilter": "モデルを絞り込み...",
+                "fetchModelsShowUnfit": "AeroAgent に適さないモデルも表示 ({count})",
                 "hideKey": "非表示",
                 "knownModelHint": "既知のモデル - スペック自動入力済み",
                 "macroParameters": "パラメータ",
@@ -3012,7 +3013,8 @@
                 "title": "ストリーミングタイムアウト",
                 "description": "ストリーミング応答をタイムアウトするまでの最大待機時間。",
                 "seconds": "秒",
-                "hint": "拡張思考予算（50K+トークン）を使う場合は値を増やしてください。範囲: 30-600秒。"
+                "hint": "拡張思考予算（50K+トークン）を使う場合は値を増やしてください。範囲: 30-600秒。",
+                "ollama": "この値を変更するまで、Ollama の待ち時間は 600 秒です。CPU で動くモデルは、最初の言葉を返すまでに数分かかることがあります。"
             },
             "analyzeThisImage": "この画像を分析",
             "error": {

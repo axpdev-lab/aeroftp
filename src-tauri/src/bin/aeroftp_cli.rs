@@ -31627,6 +31627,7 @@ fn list_ai_models(cli: &Cli, format: OutputFormat) -> i32 {
             "perplexity" => "PERPLEXITY_API_KEY",
             "cohere" => "COHERE_API_KEY",
             "together" => "TOGETHER_API_KEY",
+            "neon" => "NEON_AI_GATEWAY_TOKEN",
             _ => "",
         }
     };
@@ -31717,6 +31718,7 @@ fn list_ai_models(cli: &Cli, format: OutputFormat) -> i32 {
         ("perplexity", "Perplexity", "PERPLEXITY_API_KEY"),
         ("cohere", "Cohere", "COHERE_API_KEY"),
         ("together", "Together", "TOGETHER_API_KEY"),
+        ("neon", "Neon AI Gateway", "NEON_AI_GATEWAY_TOKEN"),
     ];
     for (ptype, label, env_key) in &env_providers {
         if seen_types.contains(*ptype) {
@@ -82575,6 +82577,12 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
             return Some((name.to_string(), key, base_url.to_string()));
         }
     }
+    if let (Some(key), Ok(base_url)) = (
+        ftp_client_gui_lib::ai::clean_api_key(std::env::var("NEON_AI_GATEWAY_TOKEN").ok()),
+        std::env::var("NEON_AI_GATEWAY_BASE_URL"),
+    ) {
+        return Some(("neon".to_string(), key, base_url));
+    }
     // Check Ollama (no API key needed)
     if std::env::var("OLLAMA_HOST").is_ok()
         || std::path::Path::new("/usr/local/bin/ollama").exists()
@@ -82648,29 +82656,6 @@ fn resolve_vault_ai_provider(
         "ai21",
     ];
 
-    let base_url_for = |ptype: &str| -> &str {
-        match ptype {
-            "anthropic" => "https://api.anthropic.com/v1",
-            "openai" => "https://api.openai.com/v1",
-            "google" => "https://generativelanguage.googleapis.com/v1beta",
-            "xai" => "https://api.x.ai/v1",
-            "openrouter" => "https://openrouter.ai/api/v1",
-            "deepseek" => "https://api.deepseek.com",
-            "mistral" => "https://api.mistral.ai/v1",
-            "groq" => "https://api.groq.com/openai/v1",
-            "perplexity" => "https://api.perplexity.ai",
-            "cohere" => "https://api.cohere.com/compatibility",
-            "together" => "https://api.together.xyz/v1",
-            "kimi" => "https://api.moonshot.cn/v1",
-            "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "fireworks" => "https://api.fireworks.ai/inference/v1",
-            "cerebras" => "https://api.cerebras.ai/v1",
-            "sambanova" => "https://api.sambanova.ai/v1",
-            "ai21" => "https://api.ai21.com/studio/v1",
-            _ => "https://api.openai.com/v1",
-        }
-    };
-
     // Build a list of (type, id, base_url, enabled) from settings
     let mut candidates: Vec<(String, String, String, bool)> = Vec::new();
     for p in providers {
@@ -82692,7 +82677,7 @@ fn resolve_vault_ai_provider(
         }
 
         let url = if custom_base.is_empty() {
-            base_url_for(ptype).to_string()
+            known_ai_base_url(ptype).to_string()
         } else {
             custom_base.to_string()
         };
@@ -82725,6 +82710,61 @@ fn resolve_vault_ai_provider(
     }
 
     None
+}
+
+/// The public address of a provider, by desktop type or CLI name. Empty when
+/// there is none to assume (Neon, custom endpoints, names not listed here): the
+/// key must never go to another provider's address.
+fn known_ai_base_url(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "https://api.anthropic.com/v1",
+        "openai" => "https://api.openai.com/v1",
+        "bedrock" => "https://bedrock-runtime.eu-north-1.amazonaws.com/openai/v1",
+        "gemini" | "google" => "https://generativelanguage.googleapis.com/v1beta",
+        "ollama" => "http://localhost:11434",
+        "groq" => "https://api.groq.com/openai/v1",
+        "mistral" => "https://api.mistral.ai/v1",
+        "deepseek" => "https://api.deepseek.com",
+        "xai" => "https://api.x.ai/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "kilo" => "https://api.kilo.ai/api/gateway",
+        "together" => "https://api.together.xyz/v1",
+        "fireworks" => "https://api.fireworks.ai/inference/v1",
+        "cerebras" => "https://api.cerebras.ai/v1",
+        "sambanova" => "https://api.sambanova.ai/v1",
+        "perplexity" => "https://api.perplexity.ai",
+        "cohere" => "https://api.cohere.com/compatibility",
+        "ai21" => "https://api.ai21.com/studio/v1",
+        "kimi" | "moonshot" => "https://api.moonshot.cn/v1",
+        "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        _ => "",
+    }
+}
+
+/// The Base URL saved in the desktop app for an enabled provider of this same
+/// type. Never another type's: the key would go to the wrong provider.
+fn saved_ai_address(settings: &serde_json::Value, provider: &str) -> Option<String> {
+    settings["providers"].as_array()?.iter().find_map(|entry| {
+        let same_type = entry["type"].as_str() == Some(saved_provider_type(provider));
+        let address = entry["baseUrl"].as_str().unwrap_or("").trim();
+        (same_type && entry["isEnabled"] == true && !address.is_empty())
+            .then(|| address.to_string())
+    })
+}
+
+/// Why no request can be sent to this provider yet, if its address is missing.
+fn missing_ai_address(provider: &str, base_url: &str) -> Option<String> {
+    if !base_url.trim().is_empty() {
+        return None;
+    }
+    let fix = if provider == "neon" {
+        "Set NEON_AI_GATEWAY_BASE_URL, or save the Base URL"
+    } else {
+        "Save its Base URL"
+    };
+    Some(format!(
+        "No address is set for provider '{provider}'. {fix} in AeroFTP desktop (Settings > AI)."
+    ))
 }
 
 /// The type the desktop app saves a provider under, for a name the CLI accepts.
@@ -82820,10 +82860,16 @@ fn choose_listed_model(provider: &str, mut listed: Vec<String>) -> Result<String
     Err(text)
 }
 
+/// A provider's error text can repeat the key it was sent.
+fn unreadable_model_list(provider: &str, error: &str) -> String {
+    let error = ftp_client_gui_lib::ai::sanitize_error_message(error);
+    format!("No model chosen for provider '{provider}', and its list could not be read: {error}")
+}
+
 /// The model the agent runs on: `--model`, else the one saved in the desktop
 /// app for this provider, else what the provider itself lists.
 async fn resolve_agent_model(
-    cli: &Cli,
+    settings: &serde_json::Value,
     model_override: Option<String>,
     provider: &str,
     base_url: &str,
@@ -82832,17 +82878,7 @@ async fn resolve_agent_model(
     if let Some(model) = model_override.filter(|m| !m.trim().is_empty()) {
         return Ok(model.trim().to_string());
     }
-    let saved = open_vault(cli)
-        .ok()
-        .and_then(|store| {
-            store
-                .get("config_ai_settings")
-                .or_else(|_| store.get("ai_settings"))
-                .ok()
-        })
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .and_then(|settings| saved_agent_model(&settings, provider, base_url));
-    if let Some(model) = saved {
+    if let Some(model) = saved_agent_model(settings, provider, base_url) {
         return Ok(model);
     }
     // Kilo's own router for its free models: a stable route, not a model id.
@@ -82855,9 +82891,7 @@ async fn resolve_agent_model(
         Some(api_key.to_string()),
     )
     .await
-    .map_err(|e| {
-        format!("No model chosen for provider '{provider}', and its list could not be read: {e}")
-    })?;
+    .map_err(|e| unreadable_model_list(provider, &e.to_string()))?;
     choose_listed_model(provider, listed)
 }
 
@@ -82885,6 +82919,7 @@ fn provider_type_from_name(name: &str) -> ftp_client_gui_lib::ai::AIProviderType
         "ai21" => AIProviderType::Ai21,
         "openrouter" => AIProviderType::OpenRouter,
         "kilo" => AIProviderType::Kilo,
+        "neon" => AIProviderType::Neon,
         _ => AIProviderType::Custom,
     }
 }
@@ -84619,35 +84654,19 @@ async fn cmd_agent(
     // The id of a provider of the desktop app, when the key is one of its own.
     let mut saved_provider: Option<String> = None;
     let (prov_name, api_key, base_url) = if let Some(ref name) = provider_name {
-        let env_key = if name == "bedrock" {
-            "AWS_BEARER_TOKEN_BEDROCK".to_string()
-        } else {
-            format!("{}_API_KEY", name.to_uppercase())
+        let env_key = match name.as_str() {
+            "bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+            "neon" => "NEON_AI_GATEWAY_TOKEN".to_string(),
+            _ => format!("{}_API_KEY", name.to_uppercase()),
         };
+        // Neon has one address per branch: there is no default to fall back to.
+        let neon_url = std::env::var("NEON_AI_GATEWAY_BASE_URL").unwrap_or_default();
         let key =
             ftp_client_gui_lib::ai::clean_api_key(std::env::var(&env_key).ok()).unwrap_or_default();
-        let url = match name.as_str() {
-            "anthropic" => "https://api.anthropic.com/v1",
-            "openai" => "https://api.openai.com/v1",
-            "bedrock" => "https://bedrock-runtime.eu-north-1.amazonaws.com/openai/v1",
-            "gemini" | "google" => "https://generativelanguage.googleapis.com/v1beta",
-            "ollama" => "http://localhost:11434",
-            "groq" => "https://api.groq.com/openai/v1",
-            "mistral" => "https://api.mistral.ai/v1",
-            "deepseek" => "https://api.deepseek.com",
-            "xai" => "https://api.x.ai/v1",
-            "openrouter" => "https://openrouter.ai/api/v1",
-            "kilo" => "https://api.kilo.ai/api/gateway",
-            "together" => "https://api.together.xyz/v1",
-            "fireworks" => "https://api.fireworks.ai/inference/v1",
-            "cerebras" => "https://api.cerebras.ai/v1",
-            "sambanova" => "https://api.sambanova.ai/v1",
-            "perplexity" => "https://api.perplexity.ai",
-            "cohere" => "https://api.cohere.com/compatibility",
-            "ai21" => "https://api.ai21.com/studio/v1",
-            "kimi" | "moonshot" => "https://api.moonshot.cn/v1",
-            "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            _ => "https://api.openai.com/v1",
+        let url = if name == "neon" {
+            neon_url.as_str()
+        } else {
+            known_ai_base_url(name)
         };
         // Ollama doesn't require API key; all others do
         if key.is_empty() && name != "ollama" {
@@ -84689,11 +84708,32 @@ async fn cmd_agent(
         .and_then(|store| vault_ai_settings(&store))
         .unwrap_or_default();
 
+    // A key from the environment comes without an address: use the saved one.
+    let base_url = if base_url.trim().is_empty() {
+        saved_ai_address(&ai_settings, &prov_name).unwrap_or_default()
+    } else {
+        base_url
+    };
+    if !mcp {
+        if let Some(reason) = missing_ai_address(&prov_name, &base_url) {
+            eprintln!("Error: {reason}");
+            return 5;
+        }
+    }
+
     // The MCP server runs no model of its own.
     let model = if mcp {
         String::new()
     } else {
-        match resolve_agent_model(_cli, model_override, &prov_name, &base_url, &api_key).await {
+        match resolve_agent_model(
+            &ai_settings,
+            model_override,
+            &prov_name,
+            &base_url,
+            &api_key,
+        )
+        .await
+        {
             Ok(model) => model,
             Err(reason) => {
                 eprintln!("Error: {reason}");
@@ -93524,6 +93564,56 @@ mod tests {
             assert!(graph.transfer.len() > 1);
             assert_eq!(graph.profile.max_chunk_slots as usize, requested);
         }
+    }
+
+    #[test]
+    fn a_provider_without_an_address_never_gets_another_ones() {
+        for provider in [
+            "neon",
+            "custom",
+            "nvidia",
+            "novita",
+            "zai",
+            "hyperbolic",
+            "unknown",
+        ] {
+            assert_eq!(known_ai_base_url(provider), "", "{provider}");
+            let reason = missing_ai_address(provider, known_ai_base_url(provider)).unwrap();
+            assert!(reason.contains(provider) && reason.contains("Base URL"));
+        }
+        assert_eq!(known_ai_base_url("openai"), "https://api.openai.com/v1");
+        assert!(missing_ai_address("openai", known_ai_base_url("openai")).is_none());
+        assert!(missing_ai_address("neon", "https://br-x.aws.neon.tech").is_none());
+    }
+
+    #[test]
+    fn a_missing_address_is_taken_only_from_the_same_saved_provider() {
+        let settings = serde_json::json!({"providers": [
+            {"type": "openai", "isEnabled": true, "baseUrl": "https://openai.example/v1"},
+            {"type": "nvidia", "isEnabled": false, "baseUrl": "https://off.example/v1"},
+            {"type": "nvidia", "isEnabled": true, "baseUrl": " "},
+            {"type": "nvidia", "isEnabled": true, "baseUrl": "https://nvidia.example/v1"},
+            {"type": "neon", "isEnabled": true, "baseUrl": ""},
+        ]});
+        let found = saved_ai_address(&settings, "nvidia").unwrap();
+        assert_eq!(found, "https://nvidia.example/v1");
+        assert!(missing_ai_address("nvidia", &found).is_none());
+        // Another type is saved, or this one without an address: stop.
+        for provider in ["neon", "novita", "custom"] {
+            assert_eq!(saved_ai_address(&settings, provider), None, "{provider}");
+        }
+        assert_eq!(saved_ai_address(&serde_json::json!({}), "nvidia"), None);
+    }
+
+    #[test]
+    fn a_failed_model_list_never_prints_the_key() {
+        let key = concat!("nt_live_", "Fake0fake_Fake1fake_Fake2fake_Fake3fake");
+        let text = unreadable_model_list("neon", &format!("HTTP 401: bad token {key}"));
+        assert!(text.contains("'neon'") && text.contains("HTTP 401"));
+        assert!(
+            text.contains("[REDACTED]") && !text.contains("Fake"),
+            "{text}"
+        );
     }
 
     /// `ai.rs` appends `/models/...` to the address, so without the API version

@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Sistemski poziv po meri",
                 "downloadModel": "Prenesi model",
                 "fetchModelsFilter": "Filtriraj modele...",
+                "fetchModelsShowUnfit": "Prikaži tudi modele, ki niso primerni za AeroAgent ({count})",
                 "hideKey": "Skrij",
                 "knownModelHint": "Znan model - specifikacije samodejno izpolnjene",
                 "macroParameters": "Parametri",
@@ -3037,7 +3038,8 @@
                 "title": "Časovna omejitev pretakanja",
                 "description": "Največji čas čakanja na pretočni odgovor pred iztekom.",
                 "seconds": "sekund",
-                "hint": "Povečajte to vrednost pri uporabi razširjenih proračunov razmišljanja (50K+ žetonov). Razpon: 30-600 sekund."
+                "hint": "Povečajte to vrednost pri uporabi razširjenih proračunov razmišljanja (50K+ žetonov). Razpon: 30-600 sekund.",
+                "ollama": "Dokler te vrednosti ne spremenite, ima Ollama 600 sekund: model, ki teče na procesorju, lahko do prve besede potrebuje več minut."
             },
             "analyzeThisImage": "Analiziraj to sliko",
             "error": {

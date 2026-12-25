@@ -3,7 +3,7 @@
 
 import { AIModel, AIModelNativeCapabilities, AIProviderType } from './ai';
 
-export const MODEL_REGISTRY_REVIEWED_AT = '2026-10-08';
+export const MODEL_REGISTRY_REVIEWED_AT = '2026-12-25';
 export const UNKNOWN_MODEL_CONTEXT_BUDGET = 8192;
 
 export type ModelCapabilitySource = 'registry' | 'provider' | 'user' | 'unknown';
@@ -270,6 +270,71 @@ export const MODEL_REGISTRY: Record<string, KnownModelSpec> = {
     // Anthropic. Current model table and Models API, reviewed 2026-09-02:
     // https://platform.claude.com/docs/en/models/overview
     // https://platform.claude.com/docs/en/api/models/retrieve
+    'claude-opus-5-6': {
+        displayName: 'Claude Opus 5.6',
+        maxTokens: 128000,
+        maxContextTokens: 1000000,
+        supportsStreaming: true,
+        supportsTools: true,
+        supportsVision: true,
+        supportsThinking: true,
+        supportsParallelTools: true,
+        toolCallQuality: 5,
+        bestFor: ['code', 'reasoning', 'analysis', 'vision', 'agent'],
+        metadataReviewedAt: '2026-12-25',
+        metadataSource: 'https://platform.claude.com/docs/en/models/opus-5-6/overview',
+        nativeCapabilities: {
+            adaptiveThinking: true,
+            thinkingAlwaysOn: true,
+            forcedToolChoice: false,
+            requiresFullAssistantReplay: true,
+            fixedSamplingParameters: true,
+        },
+    },
+    'claude-fable-5-2': {
+        displayName: 'Claude Fable 5.2',
+        maxTokens: 128000,
+        maxContextTokens: 1000000,
+        supportsStreaming: true,
+        supportsTools: true,
+        supportsVision: true,
+        supportsThinking: true,
+        supportsParallelTools: true,
+        toolCallQuality: 5,
+        bestFor: ['code', 'reasoning', 'analysis', 'vision', 'agent'],
+        metadataReviewedAt: '2026-12-25',
+        metadataSource: 'https://platform.claude.com/docs/en/models/fable-5-2/overview',
+        nativeCapabilities: {
+            thinkingAlwaysOn: true,
+            forcedToolChoice: false,
+            requiresFullAssistantReplay: true,
+            fixedSamplingParameters: true,
+            adaptiveThinking: true,
+            contextManagement: true,
+            modelCapabilitiesApi: true,
+        },
+    },
+    'claude-sonnet-5-6': {
+        displayName: 'Claude Sonnet 5.6',
+        maxTokens: 128000,
+        maxContextTokens: 1000000,
+        supportsStreaming: true,
+        supportsTools: true,
+        supportsVision: true,
+        supportsThinking: true,
+        supportsParallelTools: true,
+        toolCallQuality: 5,
+        bestFor: ['code', 'reasoning', 'analysis', 'vision', 'agent'],
+        metadataReviewedAt: '2026-12-25',
+        metadataSource: 'https://platform.claude.com/docs/en/models/sonnet-5-6/overview',
+        nativeCapabilities: {
+            adaptiveThinking: true,
+            thinkingAlwaysOn: true,
+            forcedToolChoice: false,
+            requiresFullAssistantReplay: true,
+            fixedSamplingParameters: true,
+        },
+    },
     'claude-opus-5-5': {
         displayName: 'Claude Opus 5.5',
         maxTokens: 128000,

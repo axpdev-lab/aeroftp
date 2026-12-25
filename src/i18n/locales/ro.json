@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt de sistem personalizat",
                 "downloadModel": "Descărcați model",
                 "fetchModelsFilter": "Filtrați modele...",
+                "fetchModelsShowUnfit": "Afișează și modelele nepotrivite pentru AeroAgent ({count})",
                 "hideKey": "Ascundeți",
                 "knownModelHint": "Model cunoscut - specificații completate automat",
                 "macroParameters": "Parametri",
@@ -3037,7 +3038,8 @@
                 "title": "Timp de expirare streaming",
                 "description": "Timpul maxim de așteptare pentru un răspuns streaming înainte de expirare.",
                 "seconds": "secunde",
-                "hint": "Creșteți această valoare când folosiți bugete de gândire extinse (50K+ tokeni). Interval: 30-600 secunde."
+                "hint": "Creșteți această valoare când folosiți bugete de gândire extinse (50K+ tokeni). Interval: 30-600 secunde.",
+                "ollama": "Până când modificați această valoare, Ollama are 600 de secunde: un model pe procesor poate avea nevoie de minute până la primul cuvânt."
             },
             "analyzeThisImage": "Analizează această imagine",
             "error": {

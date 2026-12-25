@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Anpassad systemprompt",
                 "downloadModel": "Ladda ner modell",
                 "fetchModelsFilter": "Filtrera modeller...",
+                "fetchModelsShowUnfit": "Visa även modeller som inte passar för AeroAgent ({count})",
                 "hideKey": "Dölj",
                 "knownModelHint": "Känd modell - specifikationer ifyllda automatiskt",
                 "macroParameters": "Parametrar",
@@ -3037,7 +3038,8 @@
                 "title": "Streaming-tidsgräns",
                 "description": "Maximal väntetid för ett streamingsvar innan timeout.",
                 "seconds": "sekunder",
-                "hint": "Öka detta värde vid användning av utökade tänkebudgetar (50K+ tokens). Intervall: 30-600 sekunder."
+                "hint": "Öka detta värde vid användning av utökade tänkebudgetar (50K+ tokens). Intervall: 30-600 sekunder.",
+                "ollama": "Tills du ändrar det här värdet får Ollama 600 sekunder: en modell på processorn kan behöva flera minuter före det första ordet."
             },
             "analyzeThisImage": "Analysera denna bild",
             "error": {

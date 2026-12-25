@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Benutzerdefinierter System-Prompt",
                 "downloadModel": "Modell herunterladen",
                 "fetchModelsFilter": "Modelle filtern...",
+                "fetchModelsShowUnfit": "Auch für AeroAgent ungeeignete Modelle anzeigen ({count})",
                 "hideKey": "Ausblenden",
                 "knownModelHint": "Bekanntes Modell - Spezifikationen automatisch ausgefüllt",
                 "macroParameters": "Parameter",
@@ -3037,7 +3038,8 @@
                 "title": "Streaming-Zeitlimit",
                 "description": "Maximale Wartezeit auf eine Streaming-Antwort bevor das Zeitlimit überschritten wird.",
                 "seconds": "Sekunden",
-                "hint": "Erhöhen Sie diesen Wert bei Verwendung erweiterter Denkbudgets (50K+ Token). Bereich: 30-600 Sekunden."
+                "hint": "Erhöhen Sie diesen Wert bei Verwendung erweiterter Denkbudgets (50K+ Token). Bereich: 30-600 Sekunden.",
+                "ollama": "Solange Sie diesen Wert nicht ändern, erhält Ollama 600 Sekunden: Ein Modell auf der CPU kann Minuten bis zum ersten Wort brauchen."
             },
             "analyzeThisImage": "Dieses Bild analysieren",
             "error": {

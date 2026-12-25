@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt système personnalisé",
                 "downloadModel": "Télécharger le modèle",
                 "fetchModelsFilter": "Filtrer les modèles...",
+                "fetchModelsShowUnfit": "Afficher aussi les modèles inadaptés à AeroAgent ({count})",
                 "hideKey": "Masquer",
                 "knownModelHint": "Modèle connu - spécifications remplies automatiquement",
                 "macroParameters": "Paramètres",
@@ -3037,7 +3038,8 @@
                 "title": "Délai d'expiration du streaming",
                 "description": "Temps d'attente maximum pour une réponse en streaming avant expiration.",
                 "seconds": "secondes",
-                "hint": "Augmentez cette valeur lors de l'utilisation de budgets de réflexion étendus (50K+ tokens). Plage : 30-600 secondes."
+                "hint": "Augmentez cette valeur lors de l'utilisation de budgets de réflexion étendus (50K+ tokens). Plage : 30-600 secondes.",
+                "ollama": "Tant que vous ne modifiez pas cette valeur, Ollama dispose de 600 secondes : un modèle sur le processeur peut mettre plusieurs minutes avant le premier mot."
             },
             "analyzeThisImage": "Analyser cette image",
             "error": {

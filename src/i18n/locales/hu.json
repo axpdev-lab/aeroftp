@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Egyéni rendszerprompt",
                 "downloadModel": "Modell letöltése",
                 "fetchModelsFilter": "Modellek szűrése...",
+                "fetchModelsShowUnfit": "Az AeroAgenthez nem alkalmas modellek megjelenítése is ({count})",
                 "hideKey": "Elrejtés",
                 "knownModelHint": "Ismert modell - specifikációk automatikusan kitöltve",
                 "macroParameters": "Paraméterek",
@@ -3037,7 +3038,8 @@
                 "title": "Streamelés időkorlát",
                 "description": "Maximális várakozási idő a streamelés válaszára.",
                 "seconds": "másodperc",
-                "hint": "Növelje ezt az értéket kiterjesztett gondolkodási költségvetések (50K+ token) használatakor. Tartomány: 30-600 mp."
+                "hint": "Növelje ezt az értéket kiterjesztett gondolkodási költségvetések (50K+ token) használatakor. Tartomány: 30-600 mp.",
+                "ollama": "Amíg nem módosítja ezt az értéket, az Ollama 600 másodpercet kap: a processzoron futó modellnek percekbe telhet az első szó."
             },
             "analyzeThisImage": "Kép elemzése",
             "error": {

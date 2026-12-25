@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { AIModel, AIProvider, AISettings } from './ai';
-import { normalizeModelCatalog, providerModelSnapshot, reconcileProviderNames, resolveProviderModel, withProviderEdit } from './aiModelDiscovery';
+import { normalizeModelCatalog, pickerModels, providerModelSnapshot, reconcileProviderNames, refreshUntouchedModel, resolveProviderModel, withProviderEdit } from './aiModelDiscovery';
 import { isModelStudioEndpoint, MODEL_STUDIO_MODELS } from './aiModelStudio';
 import { requiresNativeTurn } from '../components/DevTools/aiChatNativeTurn';
 import { resolveModelContext } from './aiModelRegistry';
@@ -123,5 +123,61 @@ describe('provider capability discovery', () => {
         const moved = withProviderEdit(typed, { ...router, baseUrl: 'https://private.example/v1' }, true).models[0];
         expect(moved.capabilityOverrides).toBeUndefined();
         expect(moved.providerCapabilities).toBeUndefined();
+    });
+});
+
+describe('model picker', () => {
+    const catalog = normalizeModelCatalog([{ id: 'chat-a' }, { id: 'chat-b' }, { id: 'voice-a', unfit: true }]);
+
+    it('hides what cannot run AeroAgent and says how many, until asked for all', () => {
+        expect(pickerModels(catalog, '', false)).toEqual({ shown: ['chat-a', 'chat-b'], hidden: 1 });
+        expect(pickerModels(catalog, '', true).shown).toEqual(['chat-a', 'chat-b', 'voice-a']);
+        expect(pickerModels(catalog, ' -A ', true).shown).toEqual(['chat-a', 'voice-a']);
+    });
+
+    it('takes the tools of an Ollama model from the server that runs it', () => {
+        const provider = { id: 'o', name: 'Ollama', type: 'ollama', baseUrl: 'http://localhost:11434' } as AIProvider;
+        const [listed] = normalizeModelCatalog([{ id: 'm:7b', supportsTools: true, supportsVision: false }]);
+        expect(resolveProviderModel({ name: 'm:7b' }, provider, listed)).toMatchObject({ supportsTools: true, capabilitySource: 'provider' });
+        // An older server lists names only: nothing is claimed.
+        expect(providerModelSnapshot(provider, 'm:7b', { id: 'm:7b' })).toBeUndefined();
+    });
+
+    describe('Detect on a saved Ollama model', () => {
+        const provider = { id: 'o', name: 'Ollama', type: 'ollama', baseUrl: 'http://localhost:11434' } as AIProvider;
+        const says = { id: 'm:7b', supportsTools: true, supportsVision: true, supportsThinking: false };
+        const start = {
+            id: '1', providerId: 'o', name: 'm:7b', maxTokens: 4096, supportsStreaming: true, supportsTools: false,
+            supportsVision: false, supportsThinking: false, supportsParallelTools: false, capabilitySource: 'unknown',
+        } as AIModel;
+        const save = (model: AIModel) => resolveProviderModel(model, provider);
+
+        it('teaches a model nobody has edited, also a second time', () => {
+            const learned = refreshUntouchedModel(start, provider, says);
+            expect(learned).toMatchObject({ supportsTools: true, supportsVision: true, capabilitySource: 'provider' });
+            expect(refreshUntouchedModel(learned, provider, { ...says, supportsTools: false }).supportsTools).toBe(false);
+        });
+
+        it.each([
+            ['context window', { maxContextTokens: 64000 }], ['tools', { supportsTools: true }], ['streaming', { supportsStreaming: false }],
+        ])('leaves a model alone whose %s the user has set', (_name, choice) => {
+            const chosen = { ...start, ...choice };
+            expect(refreshUntouchedModel(chosen, provider, { ...says, supportsTools: false })).toEqual(chosen);
+            expect(save(refreshUntouchedModel(chosen, provider, says))).toMatchObject(choice);
+        });
+
+        it('keeps what the user sets afterwards, through Save and another Detect', () => {
+            const learned = refreshUntouchedModel(start, provider, says);
+            const chosen = save({ ...learned, maxContextTokens: 64000, capabilityOverrides: { supportsTools: false, supportsStreaming: false } }) as AIModel;
+            expect(chosen).toMatchObject({ maxContextTokens: 64000, supportsTools: false, supportsStreaming: false });
+            expect(refreshUntouchedModel(chosen, provider, says)).toEqual(chosen);
+        });
+    });
+
+    it('never stores the mark in the saved capabilities', () => {
+        const provider = { id: 'n', name: 'Neon', type: 'neon', baseUrl: 'https://br-x.aws.neon.tech/v1' } as AIProvider;
+        const snapshot = providerModelSnapshot(provider, 'm', { id: 'm', supportsTools: false, unfit: true });
+        expect(snapshot).toMatchObject({ id: 'm', supportsTools: false, providerType: 'neon' });
+        expect(snapshot).not.toHaveProperty('unfit');
     });
 });

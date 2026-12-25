@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Mukautettu järjestelmäprompt",
                 "downloadModel": "Lataa malli",
                 "fetchModelsFilter": "Suodata malleja...",
+                "fetchModelsShowUnfit": "Näytä myös mallit, jotka eivät sovi AeroAgentille ({count})",
                 "hideKey": "Piilota",
                 "knownModelHint": "Tunnettu malli - tekniset tiedot täytetty automaattisesti",
                 "macroParameters": "Parametrit",
@@ -3037,7 +3038,8 @@
                 "title": "Suoratoiston aikakatkaisu",
                 "description": "Enimmäisaika suoratoistovasteen odottamiseen ennen aikakatkaisua.",
                 "seconds": "sekuntia",
-                "hint": "Kasvata arvoa käytettäessä laajoja ajattelubudjetteja (50K+ tokenia). Alue: 30-600 sekuntia."
+                "hint": "Kasvata arvoa käytettäessä laajoja ajattelubudjetteja (50K+ tokenia). Alue: 30-600 sekuntia.",
+                "ollama": "Kunnes muutat tätä arvoa, Ollama saa 600 sekuntia: suorittimella toimivalta mallilta voi kulua minuutteja ennen ensimmäistä sanaa."
             },
             "analyzeThisImage": "Analysoi tämä kuva",
             "error": {

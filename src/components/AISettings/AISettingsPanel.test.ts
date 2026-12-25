@@ -10,7 +10,7 @@ import { getDefaultAISettings, type AISettings } from '../../types/ai';
 import { updateAiSettingsBlob } from '../../utils/aiSettingsStore';
 
 const backend = vi.hoisted(() => ({ blob: '', key: 'FIXTURE-OLD', writes: [] as { account: string; password: string }[],
-    delayKey: undefined as Promise<void> | undefined, failKey: false, failPublic: false, configReadErrors: 0 }));
+    delayKey: undefined as Promise<void> | undefined, failKey: false, failPublic: false, configReadErrors: 0, models: [] as unknown[] }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: { account?: string; password?: string }) => {
     if (command === 'get_credential' && args?.account === 'config_ai_settings' && backend.configReadErrors > 0) {
         backend.configReadErrors--;
@@ -23,7 +23,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
         else if (write.account === 'config_ai_settings') { if (backend.failPublic) throw new Error('artificial public write failure'); backend.blob = write.password; }
         return;
     }
-    if (command === 'list_plugins' || command === 'ai_list_models') return [];
+    if (command === 'ai_list_models') return backend.models;
+    if (command === 'list_plugins' || command === 'ollama_list_running') return [];
     return undefined;
 }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
@@ -39,7 +40,7 @@ beforeEach(async () => {
     const settings: AISettings = getDefaultAISettings();
     settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'custom', baseUrl: 'http://127.0.0.1:1',
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
-    backend.blob = JSON.stringify(settings); backend.key = 'FIXTURE-OLD'; backend.writes = []; backend.delayKey = undefined; backend.failKey = false; backend.failPublic = false; backend.configReadErrors = 0;
+    backend.blob = JSON.stringify(settings); backend.key = 'FIXTURE-OLD'; backend.writes = []; backend.delayKey = undefined; backend.failKey = false; backend.failPublic = false; backend.configReadErrors = 0; backend.models = [];
     localStorage.clear();
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
     await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
@@ -195,4 +196,59 @@ it('keeps a dirty model editor draft on Escape until explicitly discarded', asyn
     expect(nameInput.value).toBe('sentinel-model');
     await act(async () => button('ai.settings.cancel').click());
     expect(editor()).toBeFalsy();
+});
+
+it.each([
+    ['ollama', 'ai.settings.fetchModels'], ['ollama', 'ai.settings.detectModels'], ['neon', 'ai.settings.fetchModels'],
+] as const)('%s: %s teaches an untouched model and keeps the choices of an edited one', async (type, press) => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type, baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    const start = { providerId: 'p', maxTokens: 4096, supportsStreaming: true, supportsTools: false, supportsVision: false,
+        supportsThinking: false, supportsParallelTools: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' as const };
+    const choices = { supportsTools: true, supportsStreaming: false, maxContextTokens: 64000 };
+    settings.models = [{ ...start, id: 'new', name: 'new:7b', displayName: 'New' }, { ...start, ...choices, id: 'own', name: 'own:7b', displayName: 'Own' }];
+    backend.blob = JSON.stringify(settings);
+    backend.models = [{ id: 'new:7b', supportsTools: true, supportsVision: true }, { id: 'own:7b', supportsTools: false, supportsVision: true }];
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await expand();
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(press))!.click());
+    await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+    const saved = Object.fromEntries((JSON.parse(backend.blob) as AISettings).models.map(m => [m.id, m]));
+    expect(saved.new).toMatchObject({ supportsTools: true, supportsVision: true });
+    expect(saved.own).toMatchObject({ ...choices, supportsVision: false });
+});
+
+it('Detect leaves off the tools the user switched off, on a model saved before the server was read', async () => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'ollama', baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: 'p', name: 'own:7b', displayName: 'Own', maxTokens: 4096, supportsStreaming: true, supportsTools: true,
+        supportsVision: false, supportsThinking: false, supportsParallelTools: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' }];
+    backend.blob = JSON.stringify(settings);
+    backend.models = [{ id: 'own:7b', supportsTools: true, supportsVision: true }];
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await until(() => host.textContent!.includes('Public Fixture'));
+    const saved = () => (JSON.parse(backend.blob) as AISettings).models[0];
+    const edit = async (change?: string) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[title="ai.settings.editModelTooltip"]')!.click());
+        if (change) await act(async () => [...host.querySelectorAll('span')].find(l => l.children.length === 0 && l.textContent!.includes(change) && l.closest('[role="dialog"]'))!.click());
+        backend.writes = [];
+        await act(async () => button('ai.settings.saveChanges').click());
+        await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+    };
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-models')!.click());
+    await edit('ai.settings.tools');
+    expect(saved().supportsTools).toBe(false);
+    // A later edit of something else must not forget it.
+    await edit();
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-providers')!.click());
+    await expand();
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes('ai.settings.detectModels'))!.click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+    expect(saved().supportsTools).toBe(false);
 });

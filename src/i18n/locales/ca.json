@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt de sistema personalitzat",
                 "downloadModel": "Descarregar model",
                 "fetchModelsFilter": "Filtrar models...",
+                "fetchModelsShowUnfit": "Mostra també els models no adequats per a AeroAgent ({count})",
                 "hideKey": "Amagar",
                 "knownModelHint": "Model conegut - especificacions autocompletades",
                 "macroParameters": "Paràmetres",
@@ -3037,7 +3038,8 @@
                 "title": "Temps d'espera de streaming",
                 "description": "Temps màxim d'espera per a una resposta de streaming abans que expiri.",
                 "seconds": "segons",
-                "hint": "Augmenti aquest valor quan utilitza pressupostos de reflexió ampliats (50K+ tokens). Rang: 30-600 segons."
+                "hint": "Augmenti aquest valor quan utilitza pressupostos de reflexió ampliats (50K+ tokens). Rang: 30-600 segons.",
+                "ollama": "Mentre no canvieu aquest valor, Ollama té 600 segons: un model a la CPU pot trigar minuts abans de la primera paraula."
             },
             "analyzeThisImage": "Analitzar aquesta imatge",
             "error": {

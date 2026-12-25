@@ -2,7 +2,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 //! Optional capability metadata from provider model discovery. Availability alone
-//! never grants tool/vision support. Only the documented OpenRouter schema is read.
+//! never grants tool/vision support. Only the OpenRouter schema is read, which
+//! Neon AI Gateway documents for its list too.
 use crate::ai::{AIError, AIProviderType};
 use serde::Serialize;
 use serde_json::Value;
@@ -55,12 +56,127 @@ fn parse_model(value: &Value) -> Option<ModelInfo> {
     })
 }
 
+/// Words that name what a model makes or does instead of chatting. Only for
+/// providers whose list is bare ids; they are kinds of model, not model names.
+const OTHER_KINDS: &[&str] = &[
+    "audio",
+    "dall",
+    "embed",
+    "embedding",
+    "embeddings",
+    "guard",
+    "image",
+    "images",
+    "imagine",
+    "live",
+    "moderation",
+    "ocr",
+    "realtime",
+    "rerank",
+    "reranker",
+    "safeguard",
+    "sora",
+    "speech",
+    "transcribe",
+    "transcription",
+    "tts",
+    "video",
+    "voice",
+    "whisper",
+];
+
+/// True when the provider's own entry, or failing that the model's name, says it
+/// cannot run AeroAgent, which needs text answers and tool calls. No evidence
+/// means it stays listed.
+pub(crate) fn unfit_for_agent(provider: &AIProviderType, model: &Value) -> bool {
+    let has = |list: &Value, name: &str| {
+        list.as_array()
+            .map(|l| l.iter().any(|v| v.as_str() == Some(name)))
+    };
+    let no = |flag: &Value| flag.as_bool() == Some(false);
+    let capabilities = &model["capabilities"];
+    let declared = [
+        // OpenRouter's schema, shared by Kilo and Neon.
+        match provider {
+            AIProviderType::OpenRouter | AIProviderType::Kilo | AIProviderType::Neon => {
+                has(&model["supported_parameters"], "tools").map(|tools| !tools)
+            }
+            AIProviderType::Novita => {
+                has(&model["features"], "function-calling").map(|tools| !tools)
+            }
+            AIProviderType::Google => {
+                has(&model["supportedGenerationMethods"], "generateContent").map(|chat| !chat)
+            }
+            _ => None,
+        },
+        // Mistral.
+        capabilities["completion_chat"]
+            .as_bool()
+            .map(|chat| !chat || no(&capabilities["function_calling"])),
+        // Fireworks, which marks embedding models as chat too.
+        model["supports_chat"].as_bool().map(|chat| {
+            !chat || no(&model["supports_tools"]) || model["kind"] == "EMBEDDING_MODEL"
+        }),
+        // Together.
+        model["type"].as_str().and_then(|kind| match kind {
+            "chat" => Some(false),
+            "image" | "embedding" | "moderation" | "rerank" | "audio" | "video" | "transcribe" => {
+                Some(true)
+            }
+            _ => None,
+        }),
+    ];
+    if declared.contains(&Some(true)) {
+        return true;
+    }
+    // Google lists its image and speech models as able to chat: names decide.
+    if *provider != AIProviderType::Google && declared.contains(&Some(false)) {
+        return false;
+    }
+    model["id"].as_str().is_some_and(|id| {
+        id.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| OTHER_KINDS.contains(&word))
+    })
+}
+
+fn catalog_entry(provider: &AIProviderType, entry: &Value) -> Option<Value> {
+    let mut info = if matches!(provider, AIProviderType::OpenRouter | AIProviderType::Neon) {
+        serde_json::to_value(parse_model(entry)?).ok()?
+    } else {
+        serde_json::json!({"id": entry["id"].as_str().filter(|id| !id.is_empty())?})
+    };
+    // Ollama names what each installed model can do; older servers do not.
+    if let (AIProviderType::Ollama, Some(can)) = (provider, entry["capabilities"].as_array()) {
+        for (name, flag) in [
+            ("tools", "supportsTools"),
+            ("vision", "supportsVision"),
+            ("thinking", "supportsThinking"),
+        ] {
+            info[flag] = can.iter().any(|c| c == name).into();
+        }
+    }
+    if unfit_for_agent(provider, entry) {
+        info["unfit"] = true.into();
+    }
+    Some(info)
+}
+
+fn public_catalog_entries(mut body: Value) -> Result<Vec<Value>, AIError> {
+    match body.get_mut("data").map(Value::take) {
+        Some(Value::Array(entries)) => Ok(entries),
+        _ => Err(AIError::InvalidResponse(
+            "Missing model catalog data".into(),
+        )),
+    }
+}
+
 pub(crate) async fn list(
     provider: AIProviderType,
     base_url: String,
     api_key: Option<String>,
 ) -> Result<Value, AIError> {
-    if provider == AIProviderType::OpenRouter
+    let entries = if provider == AIProviderType::OpenRouter
         && base_url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
     {
         // This catalog is public. Do not attach the user's credential to a public metadata request.
@@ -74,21 +190,14 @@ pub(crate) async fn list(
                 response.status()
             )));
         }
-        let body: Value = response.json().await?;
-        let entries = body["data"]
-            .as_array()
-            .ok_or_else(|| AIError::InvalidResponse("Missing model catalog data".into()))?;
-        Ok(serde_json::json!(entries
-            .iter()
-            .filter_map(parse_model)
-            .collect::<Vec<_>>()))
+        public_catalog_entries(response.json().await?)?
     } else {
-        let names = crate::ai::list_models(provider, base_url, api_key).await?;
-        Ok(serde_json::json!(names
-            .into_iter()
-            .map(|id| serde_json::json!({"id":id}))
-            .collect::<Vec<_>>()))
-    }
+        crate::ai::list_model_entries(&provider, &base_url, api_key).await?
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|entry| catalog_entry(&provider, entry))
+        .collect())
 }
 
 #[cfg(test)]
@@ -107,5 +216,120 @@ mod tests {
         assert_eq!(absent.supports_vision, None);
         assert_eq!(absent.max_context_tokens, None);
         assert!(parse_model(&serde_json::json!({"id":""})).is_none());
+    }
+
+    #[test]
+    fn each_provider_schema_marks_the_models_that_cannot_run_the_agent() {
+        use AIProviderType::*;
+        let unfit = |p: AIProviderType, m: serde_json::Value| unfit_for_agent(&p, &m);
+        use serde_json::json;
+        for p in [OpenRouter, Kilo, Neon] {
+            assert!(!unfit(
+                p.clone(),
+                json!({"id":"v/image-reader","supported_parameters":["tools"]})
+            ));
+            assert!(unfit(p, json!({"id":"v/m","supported_parameters":[]})));
+        }
+        let mistral = |chat: bool, tools: bool| json!({"id":"m","capabilities":{"completion_chat":chat,"function_calling":tools}});
+        assert!(!unfit(Mistral, mistral(true, true)));
+        assert!(unfit(Mistral, mistral(true, false)));
+        assert!(unfit(Mistral, mistral(false, false)));
+        assert!(!unfit(Together, json!({"id":"m","type":"chat"})));
+        assert!(unfit(Together, json!({"id":"m","type":"rerank"})));
+        assert!(!unfit(
+            Fireworks,
+            json!({"id":"m","supports_chat":true,"supports_tools":true,"kind":"HF_BASE_MODEL"})
+        ));
+        assert!(unfit(
+            Fireworks,
+            json!({"id":"m","supports_chat":true,"supports_tools":true,"kind":"EMBEDDING_MODEL"})
+        ));
+        assert!(!unfit(
+            Novita,
+            json!({"id":"m","features":["function-calling"]})
+        ));
+        assert!(unfit(
+            Google,
+            json!({"id":"m","supportedGenerationMethods":["embedContent"]})
+        ));
+        assert!(unfit(
+            Google,
+            json!({"id":"m-tts","supportedGenerationMethods":["generateContent"]})
+        ));
+        assert!(!unfit(
+            Google,
+            json!({"id":"m-pro","supportedGenerationMethods":["generateContent"]})
+        ));
+    }
+
+    #[test]
+    fn a_bare_list_is_judged_by_whole_words_only() {
+        let unfit =
+            |id: &str| unfit_for_agent(&AIProviderType::OpenAI, &serde_json::json!({"id": id}));
+        for id in [
+            "text-embedding-9-large",
+            "x-tts-hd",
+            "whisper-9",
+            "x-realtime",
+            "vendor/x-image-2",
+        ] {
+            assert!(unfit(id), "{id}");
+        }
+        // No evidence: listed. "olive" and "imagined" only contain a kind.
+        for id in ["chat-9", "vendor/olive-70b", "imagined-7b", "x-vision"] {
+            assert!(!unfit(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_catalog_keeps_unfit_models_and_says_so() {
+        let entry =
+            |id: &str| catalog_entry(&AIProviderType::OpenAI, &serde_json::json!({"id": id}));
+        assert_eq!(entry("chat-9"), Some(serde_json::json!({"id": "chat-9"})));
+        assert_eq!(
+            entry("x-tts"),
+            Some(serde_json::json!({"id": "x-tts", "unfit": true}))
+        );
+        assert_eq!(entry(""), None);
+    }
+
+    #[test]
+    fn ollama_says_which_installed_models_have_tools() {
+        let entry = |fields: Value| {
+            let mut entry = serde_json::json!({"id":"m:7b","name":"m:7b"});
+            for (key, value) in fields.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            catalog_entry(&AIProviderType::Ollama, &entry).unwrap()
+        };
+        assert_eq!(
+            entry(serde_json::json!({"capabilities":["completion","tools","thinking"]})),
+            serde_json::json!({"id":"m:7b","supportsTools":true,"supportsVision":false,"supportsThinking":true})
+        );
+        assert_eq!(
+            entry(serde_json::json!({"capabilities":["completion"]}))["supportsTools"],
+            false
+        );
+        assert_eq!(
+            entry(serde_json::json!({})),
+            serde_json::json!({"id":"m:7b"})
+        );
+    }
+
+    #[test]
+    fn a_public_catalog_of_the_wrong_shape_is_an_error_not_a_panic() {
+        use serde_json::json;
+        for odd in [
+            json!("ok"),
+            json!(1),
+            json!(true),
+            json!(null),
+            json!([]),
+            json!({"data": 1}),
+        ] {
+            assert!(public_catalog_entries(odd.clone()).is_err(), "{odd}");
+        }
+        let entries = public_catalog_entries(json!({"data": [{"id": "a"}]})).unwrap();
+        assert_eq!(entries, [json!({"id": "a"})]);
     }
 }

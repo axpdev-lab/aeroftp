@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt de sistema personalizado",
                 "downloadModel": "Descargar modelo",
                 "fetchModelsFilter": "Filtrar modelos...",
+                "fetchModelsShowUnfit": "Mostrar también los modelos no aptos para AeroAgent ({count})",
                 "hideKey": "Ocultar",
                 "knownModelHint": "Modelo conocido - especificaciones autocompletadas",
                 "macroParameters": "Parámetros",
@@ -3037,7 +3038,8 @@
                 "title": "Tiempo de espera de streaming",
                 "description": "Tiempo máximo de espera para una respuesta en streaming antes de expirar.",
                 "seconds": "segundos",
-                "hint": "Aumenta este valor al usar presupuestos de razonamiento extendidos (50K+ tokens). Rango: 30-600 segundos."
+                "hint": "Aumenta este valor al usar presupuestos de razonamiento extendidos (50K+ tokens). Rango: 30-600 segundos.",
+                "ollama": "Mientras no cambie este valor, Ollama dispone de 600 segundos: un modelo en la CPU puede tardar minutos antes de la primera palabra."
             },
             "analyzeThisImage": "Analizar esta imagen",
             "error": {

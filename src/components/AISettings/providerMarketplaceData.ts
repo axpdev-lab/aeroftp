@@ -265,6 +265,15 @@ export const MARKETPLACE_PROVIDERS: MarketplaceProvider[] = [
         highlight: 'Free models, no credits',
     },
     {
+        type: 'neon',
+        name: 'Neon AI Gateway',
+        description: 'Models from many labs through your Neon project. Prepaid credits.',
+        category: 'gateway',
+        features: ['streaming', 'tools', 'vision', 'thinking'],
+        pricingTier: 'paid',
+        highlight: 'One token, many labs',
+    },
+    {
         type: 'custom',
         name: 'Custom',
         description: 'Connect any OpenAI-compatible API endpoint.',

@@ -55,6 +55,7 @@ pub mod ai_core;
 pub mod ai_max_tokens;
 mod ai_model_catalog;
 pub mod ai_native;
+mod ai_ollama;
 pub mod ai_stream;
 mod ai_tool_owner;
 mod ai_tools;

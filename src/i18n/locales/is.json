@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Sérsniðin kerfisleiðbeining",
                 "downloadModel": "Hlaða niður módeli",
                 "fetchModelsFilter": "Sía módel...",
+                "fetchModelsShowUnfit": "Sýna einnig líkön sem henta ekki AeroAgent ({count})",
                 "hideKey": "Fela",
                 "knownModelHint": "Þekkt módel - tæknilýsingar sjálfkrafa útfylltar",
                 "macroParameters": "Breytur",
@@ -3037,7 +3038,8 @@
                 "title": "Tímamörk straumspilunar",
                 "description": "Hámarkstími til að bíða eftir straumsvarinu áður en tíminn rennur út.",
                 "seconds": "sekúndur",
-                "hint": "Auktu þetta gildi þegar notað er framlengt hugsunarhámark (50K+ tókar). Svið: 30-600 sekúndur."
+                "hint": "Auktu þetta gildi þegar notað er framlengt hugsunarhámark (50K+ tókar). Svið: 30-600 sekúndur.",
+                "ollama": "Þar til þú breytir þessu gildi fær Ollama 600 sekúndur: líkan sem keyrir á örgjörvanum getur þurft nokkrar mínútur fyrir fyrsta orðið."
             },
             "analyzeThisImage": "Greina þessa mynd",
             "error": {

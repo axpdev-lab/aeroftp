@@ -13,12 +13,12 @@ This overview targets AeroFTP v4.2.9; AeroAgent has its own product version (1.7
 
 ## Overview
 
-AeroAgent is an AI-powered assistant integrated into AeroFTP that can manage files, edit code, search content, interact with remote servers, and automate workflows - all through natural language conversation. It supports 25 AI providers and executes operations across local files plus the AeroFTP remote provider backends.
+AeroAgent is an AI-powered assistant integrated into AeroFTP that can manage files, edit code, search content, interact with remote servers, and automate workflows - all through natural language conversation. It supports 26 AI providers and executes operations across local files plus the AeroFTP remote provider backends.
 
 ### Key Capabilities
 
 - **Built-in provider-agnostic tools** spanning file management, code editing, archives, sync, and system operations
-- **25 AI providers**: OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Qwen, DeepSeek, Mistral, Groq, Perplexity, Cohere, Together AI, AI21, Cerebras, SambaNova, Fireworks AI, Nvidia, Z.AI, Hyperbolic, Novita, Kilo Gateway, Amazon Bedrock, Custom
+- **26 AI providers**: OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Qwen, DeepSeek, Mistral, Groq, Perplexity, Cohere, Together AI, AI21, Cerebras, SambaNova, Fireworks AI, Nvidia, Z.AI, Hyperbolic, Novita, Kilo Gateway, Neon AI Gateway, Amazon Bedrock, Custom
 - **Multi-step autonomous execution** with DAG-based parallel pipeline
 - **3-level safety system**: safe (auto-execute), medium (confirm), high (explicit approval)
 - **Vision/multimodal** support for models that accept images
@@ -229,6 +229,7 @@ Vision and thinking depend on the model. AeroAgent reads the available models fr
 | Hyperbolic | native | SSE | - | - |
 | Novita | native | SSE | - | - |
 | Kilo Gateway | native | SSE | by model | by model |
+| Neon AI Gateway | native | SSE | by model | by model |
 | Amazon Bedrock | native | SSE | by model | by model |
 | Kimi | native | SSE | by model | by model |
 | Qwen (Alibaba Model Studio) | native | SSE | by model | by model |

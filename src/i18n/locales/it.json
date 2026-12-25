@@ -3125,6 +3125,7 @@
                 "customSystemPrompt": "Prompt di Sistema Personalizzato",
                 "downloadModel": "Scarica Modello",
                 "fetchModelsFilter": "Filtra modelli...",
+                "fetchModelsShowUnfit": "Mostra anche i modelli non adatti ad AeroAgent ({count})",
                 "hideKey": "Nascondi",
                 "knownModelHint": "Modello riconosciuto - specifiche auto-compilate",
                 "macroParameters": "Parametri",
@@ -3275,7 +3276,8 @@
                 "title": "Timeout Streaming",
                 "description": "Tempo massimo di attesa per una risposta in streaming prima del timeout.",
                 "seconds": "secondi",
-                "hint": "Aumenta questo valore quando usi budget di ragionamento estesi (50K+ token). Intervallo: 30-600 secondi."
+                "hint": "Aumenta questo valore quando usi budget di ragionamento estesi (50K+ token). Intervallo: 30-600 secondi.",
+                "ollama": "Finché non cambi questo valore, Ollama ha 600 secondi: un modello sulla CPU può impiegare minuti prima della prima parola."
             },
             "error": {
                 "operationFailed": "Operazione fallita",

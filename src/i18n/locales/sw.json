@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Maelekezo Maalum ya Mfumo",
                 "downloadModel": "Pakua modeli",
                 "fetchModelsFilter": "Chuja modeli...",
+                "fetchModelsShowUnfit": "Onyesha pia modeli zisizofaa kwa AeroAgent ({count})",
                 "hideKey": "Ficha",
                 "knownModelHint": "Modeli inayojulikana - vipimo vimejazwa kiotomatiki",
                 "macroParameters": "Vigezo",
@@ -3037,7 +3038,8 @@
                 "title": "Muda wa Kuisha wa Utiririkaji",
                 "description": "Muda wa juu wa kusubiri jibu la utiririkaji kabla ya kuisha muda.",
                 "seconds": "sekunde",
-                "hint": "Ongeza thamani hii unapotumia bajeti za mawazo zilizopanuliwa (tokeni 50K+). Masafa: sekunde 30-600."
+                "hint": "Ongeza thamani hii unapotumia bajeti za mawazo zilizopanuliwa (tokeni 50K+). Masafa: sekunde 30-600.",
+                "ollama": "Hadi ubadilishe thamani hii, Ollama hupata sekunde 600: modeli inayotumia CPU inaweza kuchukua dakika kadhaa kabla ya neno lake la kwanza."
             },
             "analyzeThisImage": "Chambua picha hii",
             "error": {

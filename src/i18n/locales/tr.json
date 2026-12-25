@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Özel sistem promptu",
                 "downloadModel": "Modeli indir",
                 "fetchModelsFilter": "Modelleri filtrele...",
+                "fetchModelsShowUnfit": "AeroAgent için uygun olmayan modelleri de göster ({count})",
                 "hideKey": "Gizle",
                 "knownModelHint": "Bilinen model - özellikler otomatik dolduruldu",
                 "macroParameters": "Parametreler",
@@ -3037,7 +3038,8 @@
                 "title": "Akış Zaman Aşımı",
                 "description": "Bir akış yanıtı için zaman aşımına uğramadan önce beklenecek maksimum süre.",
                 "seconds": "saniye",
-                "hint": "Genişletilmiş düşünme bütçeleri (50K+ token) kullanırken bu değeri artırın. Aralık: 30-600 saniye."
+                "hint": "Genişletilmiş düşünme bütçeleri (50K+ token) kullanırken bu değeri artırın. Aralık: 30-600 saniye.",
+                "ollama": "Bu değeri değiştirene kadar Ollama'nın 600 saniyesi vardır: CPU üzerinde çalışan bir modelin ilk kelimesi dakikalar sürebilir."
             },
             "analyzeThisImage": "Bu görseli analiz et",
             "error": {

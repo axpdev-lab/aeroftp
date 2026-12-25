@@ -190,6 +190,9 @@ pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
 /// webview keeps the same list (`ANTHROPIC_NATIVE_MODELS` in
 /// `aiChatNativeTurn.ts`); a test holds the two equal.
 pub(crate) const ANTHROPIC_NATIVE_MODELS: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -326,22 +329,10 @@ pub(crate) fn effort(request: &AIRequest) -> Result<Option<String>, AIError> {
     Ok(Some(mapped.to_owned()))
 }
 
-pub(crate) fn chat_body(request: &AIRequest, stream: bool) -> Result<Value, AIError> {
-    validate_history(request)?;
-    let reasoning = effort(request)?;
-    let has_tools = request.tools.as_ref().is_some_and(|t| !t.is_empty());
-    if request.provider_type == AIProviderType::OpenAI
-        && has_tools
-        && (request.model == "gpt-6-astra" || reasoning.as_deref() != Some("none"))
-    {
-        return Err(invalid(
-            "This model requires Responses for reasoning with tools; enable OpenAI Responses",
-        ));
-    }
-    // Kimi K3 has no reviewed hosted search on either endpoint. The global
-    // web search toggle turns it off for this request instead of failing it.
-    let kimi_k3 = request.provider_type == AIProviderType::Kimi
-        || (model_studio(request) && request.model == "kimi-k3");
+/// The conversation in the Chat Completions dialect. A tool result carries the
+/// id of the call it answers, and the assistant turn that made the call lists
+/// it: without the pair, providers refuse the request or call the tool again.
+pub(crate) fn chat_messages(request: &AIRequest) -> Result<Vec<Value>, AIError> {
     let mut messages = Vec::new();
     for message in &request.messages {
         if let Some(turn) = &message.native_turn {
@@ -368,6 +359,26 @@ pub(crate) fn chat_body(request: &AIRequest, stream: bool) -> Result<Value, AIEr
                 .map(|r| json!({"role":"tool","tool_call_id":r.tool_call_id,"content":r.content})),
         );
     }
+    Ok(messages)
+}
+
+pub(crate) fn chat_body(request: &AIRequest, stream: bool) -> Result<Value, AIError> {
+    validate_history(request)?;
+    let reasoning = effort(request)?;
+    let has_tools = request.tools.as_ref().is_some_and(|t| !t.is_empty());
+    if request.provider_type == AIProviderType::OpenAI
+        && has_tools
+        && (request.model == "gpt-6-astra" || reasoning.as_deref() != Some("none"))
+    {
+        return Err(invalid(
+            "This model requires Responses for reasoning with tools; enable OpenAI Responses",
+        ));
+    }
+    // Kimi K3 has no reviewed hosted search on either endpoint. The global
+    // web search toggle turns it off for this request instead of failing it.
+    let kimi_k3 = request.provider_type == AIProviderType::Kimi
+        || (model_studio(request) && request.model == "kimi-k3");
+    let messages = chat_messages(request)?;
     let mut body = json!({"model":request.model,"messages":messages,"stream":stream});
     if let Some(max) = request.max_tokens {
         let key = if matches!(
@@ -414,8 +425,9 @@ pub(crate) fn chat_body(request: &AIRequest, stream: bool) -> Result<Value, AIEr
     Ok(body)
 }
 
-pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value, AIError> {
-    validate_history(request)?;
+/// The conversation in Anthropic's dialect: tool results are blocks of a user
+/// message, not messages of their own.
+pub(crate) fn anthropic_messages(request: &AIRequest) -> Result<Vec<Value>, AIError> {
     let mut messages: Vec<Value> = Vec::new();
     for message in request
         .messages
@@ -469,6 +481,211 @@ pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value,
             messages.push(json!({"role":"user","content":results.iter().map(|r| json!({"type":"tool_result","tool_use_id":r.tool_call_id,"content":r.content})).collect::<Vec<_>>()}));
         }
     }
+    Ok(messages)
+}
+
+enum Entry<'a> {
+    Message(&'a crate::ai::ChatMessage),
+    /// What one turn's calls returned, in the order of the calls.
+    Results(Vec<(&'a crate::ai::ToolCallEcho, &'a str)>),
+}
+
+fn gather_results<'a>(
+    entries: &mut Vec<Entry<'a>>,
+    calls: &'a [crate::ai::ToolCallEcho],
+    results: &mut Vec<(&'a str, &'a str)>,
+) -> Result<(), AIError> {
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut paired = Vec::new();
+    for call in calls {
+        if let Some(index) = results.iter().position(|(id, _)| *id == call.id) {
+            paired.push((call, results.remove(index).1));
+        }
+    }
+    if !results.is_empty() {
+        return Err(invalid("Unexpected tool result"));
+    }
+    entries.push(Entry::Results(paired));
+    Ok(())
+}
+
+/// The conversation with each turn's tool results gathered under their calls.
+/// Tools run side by side and their results are recorded as they finish, while
+/// Gemini and Ollama tell two calls to one function apart by position alone.
+fn paired_history(request: &AIRequest) -> Result<Vec<Entry<'_>>, AIError> {
+    let mut entries = Vec::new();
+    let mut calls: &[crate::ai::ToolCallEcho] = &[];
+    let mut results: Vec<(&str, &str)> = Vec::new();
+    for message in &request.messages {
+        if message.role == "tool" {
+            let id = message
+                .tool_call_id
+                .as_deref()
+                .ok_or_else(|| invalid("Missing tool result ID"))?;
+            results.push((id, &message.content));
+            continue;
+        }
+        gather_results(&mut entries, calls, &mut results)?;
+        calls = message.tool_calls_echo.as_deref().unwrap_or_default();
+        entries.push(Entry::Message(message));
+    }
+    for result in request.tool_results.iter().flatten() {
+        results.push((&result.tool_call_id, &result.content));
+    }
+    gather_results(&mut entries, calls, &mut results)?;
+    Ok(entries)
+}
+
+fn historical_arguments(call: &crate::ai::ToolCallEcho) -> Result<Value, AIError> {
+    tool_arguments(&call.arguments).ok_or_else(|| invalid("Invalid historical tool arguments"))
+}
+
+/// The conversation in Gemini's dialect. The results of one turn go back
+/// together in a user content, each under the name of the function it answers:
+/// Gemini refuses a conversation that ends with a `model` content.
+pub(crate) fn gemini_contents(request: &AIRequest) -> Result<Vec<Value>, AIError> {
+    let mut contents: Vec<Value> = Vec::new();
+    for entry in paired_history(request)? {
+        let message = match entry {
+            Entry::Message(message) if message.role == "system" => continue,
+            Entry::Message(message) => message,
+            Entry::Results(results) => {
+                let asked = contents.last().map(|turn| turn["parts"].clone());
+                let parts: Vec<Value> = results
+                    .iter()
+                    .map(|(call, text)| {
+                        let mut response = json!({"name":call.name,"response":{"result":text}});
+                        // Only an id Gemini gave: it does not know ours.
+                        if asked
+                            .iter()
+                            .flat_map(|parts| parts.as_array().into_iter().flatten())
+                            .any(|part| part["functionCall"]["id"] == call.id)
+                        {
+                            response["id"] = json!(call.id);
+                        }
+                        json!({"functionResponse":response})
+                    })
+                    .collect();
+                contents.push(json!({"role":"user","parts":parts}));
+                continue;
+            }
+        };
+        let parts = if let Some(turn) = &message.native_turn {
+            replay(request, turn)?["parts"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| invalid("Invalid native Gemini content"))?
+        } else {
+            let calls = message.tool_calls_echo.as_deref().unwrap_or_default();
+            let mut parts = message.to_gemini_parts();
+            if message.content.is_empty() && !calls.is_empty() {
+                parts.remove(0);
+            }
+            for call in calls {
+                let args = historical_arguments(call)?;
+                parts.push(json!({"functionCall":{"name":call.name,"args":args}}));
+            }
+            parts
+        };
+        let role = if message.role == "user" {
+            "user"
+        } else {
+            "model"
+        };
+        contents.push(json!({"role":role,"parts":parts}));
+    }
+    Ok(contents)
+}
+
+/// The conversation in the dialect of Ollama's `/api/chat`: arguments are an
+/// object, and a result names the tool it comes from.
+pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError> {
+    let mut messages = Vec::new();
+    for entry in paired_history(request)? {
+        match entry {
+            Entry::Message(message) => {
+                let mut value = message.to_ollama_json();
+                if let Some(calls) = &message.tool_calls_echo {
+                    let calls = calls
+                        .iter()
+                        .map(|call| {
+                            let arguments = historical_arguments(call)?;
+                            Ok(json!({"function":{"name":call.name,"arguments":arguments}}))
+                        })
+                        .collect::<Result<Vec<_>, AIError>>()?;
+                    value["tool_calls"] = json!(calls);
+                }
+                messages.push(value);
+            }
+            Entry::Results(results) => {
+                messages.extend(results.iter().map(
+                    |(call, text)| json!({"role":"tool","tool_name":call.name,"content":text}),
+                ))
+            }
+        }
+    }
+    Ok(messages)
+}
+
+/// Adds the tool calls of one chunk of an Ollama answer to those before it.
+pub(crate) fn ollama_calls(message: &Value, calls: &mut Vec<AIToolCall>) {
+    for call in message["tool_calls"].as_array().into_iter().flatten() {
+        let function = &call["function"];
+        let Some(name) = function["name"].as_str() else {
+            continue;
+        };
+        calls.push(AIToolCall {
+            id: match call["id"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => id.to_owned(),
+                None => format!("ollama_{name}_{}", calls.len() + 1),
+            },
+            name: name.to_owned(),
+            arguments: function
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        });
+    }
+}
+
+/// The tool calls in the parts of a Gemini answer, and the answer itself for
+/// the next request: the `thoughtSignature` beside a call has to go back with
+/// it, or the models that think refuse the tool's result.
+pub(crate) fn gemini_turn(
+    request: &AIRequest,
+    mut parts: Vec<Value>,
+) -> (Option<Vec<AIToolCall>>, Option<NativeTurn>) {
+    parts.retain(|part| part["thought"] != true);
+    let calls: Vec<AIToolCall> = parts
+        .iter()
+        .filter_map(|part| part.get("functionCall"))
+        .enumerate()
+        .filter_map(|(index, call)| {
+            let name = call["name"].as_str()?;
+            Some(AIToolCall {
+                id: match call["id"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => id.to_owned(),
+                    None => format!("gemini_{name}_{}", index + 1),
+                },
+                name: name.to_owned(),
+                // Left out for a function called without arguments.
+                arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
+            })
+        })
+        .collect();
+    if calls.is_empty() {
+        return (None, None);
+    }
+    let ids: Vec<Value> = calls.iter().map(|call| json!({"id":call.id})).collect();
+    let turn = capture(request, json!({"parts":parts,"tool_calls":ids}));
+    (Some(calls), turn)
+}
+
+pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value, AIError> {
+    validate_history(request)?;
+    let messages = anthropic_messages(request)?;
     let system = request
         .messages
         .iter()

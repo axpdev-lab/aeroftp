@@ -10,8 +10,10 @@ export interface DiscoveredModelInfo extends Partial<CapabilityFlags> {
     id: string;
     maxContextTokens?: number;
     maxTokens?: number;
+    /** The provider lists it, but it cannot run AeroAgent (images, voice, embeddings, no tools). */
+    unfit?: boolean;
 }
-export interface ProviderCapabilitySnapshot extends DiscoveredModelInfo {
+export interface ProviderCapabilitySnapshot extends Omit<DiscoveredModelInfo, 'unfit'> {
     providerType: AIProvider['type'];
     baseUrl: string;
     sourceUrl: string;
@@ -29,6 +31,7 @@ export function normalizeModelCatalog(catalog: unknown): DiscoveredModelInfo[] {
         for (const key of ['maxContextTokens', 'maxTokens'] as const) {
             if (Number.isSafeInteger(item[key]) && item[key] > 0) model[key] = item[key];
         }
+        if (item.unfit === true) model.unfit = true;
         return [model];
     });
 }
@@ -55,7 +58,9 @@ const MODEL_STUDIO_PROFILES: Record<string, { vision: boolean; context: number; 
 };
 export const CAPABILITY_KEYS: Array<keyof CapabilityFlags> = ['supportsStreaming', 'supportsTools', 'supportsVision', 'supportsThinking', 'supportsParallelTools'];
 
-export function providerModelSnapshot(provider: AIProvider, name: string, info?: DiscoveredModelInfo): ProviderCapabilitySnapshot | undefined {
+export function providerModelSnapshot(provider: AIProvider, name: string, listed?: DiscoveredModelInfo): ProviderCapabilitySnapshot | undefined {
+    const info = listed && { ...listed };
+    delete info?.unfit;
     const baseUrl = normalizedUrl(provider.baseUrl);
     const studio = usesModelStudioContract(provider.type, baseUrl, name) ? MODEL_STUDIO_PROFILES[name] : undefined;
     if (studio) return {
@@ -77,6 +82,13 @@ export function providerModelSnapshot(provider: AIProvider, name: string, info?:
         && CAPABILITY_KEYS.some(key => typeof info[key] === 'boolean')) return {
         ...info, providerType: provider.type, baseUrl,
         sourceUrl: 'https://openrouter.ai/api/v1/models', reviewedAt: new Date().toISOString().slice(0, 10),
+    };
+    // Read from the user's own Neon branch or Ollama server.
+    const ownList = provider.type === 'neon' ? 'https://neon.com/docs/ai-gateway/models'
+        : provider.type === 'ollama' ? 'https://docs.ollama.com/api/tags' : undefined;
+    if (info?.id === name && ownList && CAPABILITY_KEYS.some(key => typeof info[key] === 'boolean')) return {
+        ...info, providerType: provider.type, baseUrl,
+        sourceUrl: ownList, reviewedAt: new Date().toISOString().slice(0, 10),
     };
     return undefined;
 }
@@ -107,7 +119,7 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
         ...model,
         maxTokens: Math.min(model.maxTokens && model.maxTokens > 0 ? model.maxTokens : 4096, snapshot.maxTokens || Number.MAX_SAFE_INTEGER),
         maxContextTokens: snapshot.maxContextTokens && model.maxContextTokens && model.maxContextTokens > 0
-            ? Math.min(model.maxContextTokens, snapshot.maxContextTokens) : snapshot.maxContextTokens,
+            ? Math.min(model.maxContextTokens, snapshot.maxContextTokens) : snapshot.maxContextTokens ?? model.maxContextTokens,
         providerCapabilities: snapshot,
         capabilitySource: 'provider',
         capabilitiesVerifiedAt: snapshot.reviewedAt,
@@ -116,6 +128,17 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
     };
     for (const key of CAPABILITY_KEYS) resolved[key] = model.capabilityOverrides?.[key] ?? snapshot[key] ?? (key === 'supportsStreaming');
     return resolved;
+}
+
+/** What a server says now, for a saved model nobody has edited. A model with a
+ *  single value that is not the starting one keeps them all. */
+export function refreshUntouchedModel(model: AIModel, provider: AIProvider, info?: DiscoveredModelInfo): AIModel {
+    const start = model.providerCapabilities;
+    const untouched = !Object.keys(model.capabilityOverrides ?? {}).length
+        && model.maxTokens === Math.min(4096, start?.maxTokens || 4096)
+        && (model.maxContextTokens || undefined) === start?.maxContextTokens
+        && CAPABILITY_KEYS.every(key => (model[key] ?? key === 'supportsStreaming') === (start?.[key] ?? key === 'supportsStreaming'));
+    return untouched ? resolveProviderModel(model, provider, info) as AIModel : model;
 }
 
 export function reconcileProviderModels(models: AIModel[] | undefined, providers: AIProvider[]): AIModel[] {
@@ -134,4 +157,13 @@ export function withProviderEdit(settings: AISettings, provider: AIProvider, com
 export function reconcileProviderNames(providers: AIProvider[]): AIProvider[] {
     return providers.map(provider => provider.type === 'qwen' && provider.name === 'Qwen (Alibaba)'
         ? { ...provider, name: 'Alibaba Model Studio' } : provider);
+}
+
+/** What the model picker shows: the models fit for AeroAgent first, the others only on request. */
+export function pickerModels(catalog: DiscoveredModelInfo[], filter: string, showAll: boolean): { shown: string[]; hidden: number } {
+    const query = filter.trim().toLowerCase();
+    return {
+        shown: catalog.filter(m => (showAll || !m.unfit) && m.id.toLowerCase().includes(query)).map(m => m.id),
+        hidden: catalog.filter(m => m.unfit).length,
+    };
 }

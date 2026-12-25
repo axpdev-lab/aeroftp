@@ -49,7 +49,10 @@ async fn read_request_with_head(socket: &mut tokio::net::TcpStream) -> (String, 
             key.eq_ignore_ascii_case("content-length")
                 .then(|| value.trim().parse().unwrap())
         })
-        .unwrap();
+        .unwrap_or(0);
+    if length == 0 {
+        return (headers, Value::Null);
+    }
     while bytes.len() < end + length {
         let mut buf = [0; 4096];
         let n = socket.read(&mut buf).await.unwrap();
@@ -99,6 +102,129 @@ async fn cli_runner_replays_denied_tool_and_accounts_real_stream_usage() {
         let usage = cfg.usage.lock().unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (30, 5, 35));
     }).await.unwrap();
+}
+
+/// The next model request. Ollama is asked about its context window first.
+async fn next_model_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, Value) {
+    loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (head, body) = read_request_with_head(&mut socket).await;
+        if head.starts_with("GET /api/ps") || head.starts_with("POST /api/show") {
+            respond(&mut socket, "200 OK", "{}").await;
+            continue;
+        }
+        return (socket, body);
+    }
+}
+
+/// The streaming adapters outside the native contracts, through the real loop:
+/// the second request has to pair the result with its call in each dialect.
+#[tokio::test]
+async fn cli_runner_returns_a_tool_result_in_each_streaming_dialect() {
+    use ftp_client_gui_lib::ai::AIProviderType;
+    let chat_call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","type":"function",
+        "function":{"name":"local_read","arguments":"{\"path\":\"/never-open\"}"}}]}}]});
+    let gemini_call = json!({"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"opaque",
+        "functionCall":{"name":"local_read","args":{"path":"/never-open"}}}]},"finishReason":"STOP"}]});
+    let cases = [
+        (
+            AIProviderType::Mistral,
+            "fixture",
+            format!("data: {chat_call}\n\ndata: [DONE]\n\n"),
+            format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":"ok"}}]})),
+        ),
+        (
+            AIProviderType::Google,
+            "fixture",
+            format!("data: {gemini_call}\n\n"),
+            format!("data: {}\n\n", json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]})),
+        ),
+        (
+            AIProviderType::Anthropic,
+            "claude-sonnet-4-6",
+            [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-A","name":"local_read"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/never-open\"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_stop"}),
+            ]
+            .map(|event| format!("data: {event}\n\n"))
+            .concat(),
+            [
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"message_stop"}),
+            ]
+            .map(|event| format!("data: {event}\n\n"))
+            .concat(),
+        ),
+        (
+            AIProviderType::Ollama,
+            "fixture",
+            [
+                json!({"message":{"content":"","tool_calls":[{"id":"call-A","function":{"index":0,
+                    "name":"local_read","arguments":{"path":"/never-open"}}}]},"done":false}),
+                json!({"message":{"content":""},"done":true}),
+            ]
+            .map(|line| format!("{line}\n"))
+            .concat(),
+            format!("{}\n", json!({"message":{"content":"ok"},"done":true})),
+        ),
+    ];
+    for (provider, model, call, answer) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = AgentConfig {
+            provider_type: provider.clone(),
+            model: model.into(),
+            ..config(format!("http://{}", listener.local_addr().unwrap()))
+        };
+        let server = async {
+            let (mut socket, _) = next_model_request(&listener).await;
+            respond(&mut socket, "200 OK", &call).await;
+            let (mut socket, request) = next_model_request(&listener).await;
+            respond(&mut socket, "200 OK", &answer).await;
+            request
+        };
+        let mut messages =
+            vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
+        let (result, request) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "ok", "{provider:?}");
+        let denied = "Tool call denied by user.";
+        match provider {
+            AIProviderType::Google => assert_eq!(
+                request["contents"].as_array().unwrap()[1..],
+                [
+                    json!({"role":"model","parts":[{"thoughtSignature":"opaque",
+                        "functionCall":{"name":"local_read","args":{"path":"/never-open"}}}]}),
+                    json!({"role":"user","parts":[{"functionResponse":
+                        {"name":"local_read","response":{"result":denied}}}]})
+                ]
+            ),
+            AIProviderType::Anthropic => {
+                assert_eq!(request["messages"][1]["content"][0]["id"], "call-A");
+                assert_eq!(request["messages"][2]["role"], "user");
+                let block = &request["messages"][2]["content"][0];
+                assert_eq!(block["tool_use_id"], "call-A");
+                assert_eq!(block["content"], denied);
+            }
+            AIProviderType::Ollama => assert_eq!(
+                request["messages"].as_array().unwrap()[2..],
+                [
+                    json!({"role":"assistant","content":"","tool_calls":[{"function":
+                        {"name":"local_read","arguments":{"path":"/never-open"}}}]}),
+                    json!({"role":"tool","tool_name":"local_read","content":denied})
+                ]
+            ),
+            _ => {
+                assert_eq!(request["messages"][2]["tool_calls"][0]["id"], "call-A");
+                assert_eq!(request["messages"][3]["tool_call_id"], "call-A");
+                assert_eq!(request["messages"][3]["content"], denied);
+            }
+        }
+    }
 }
 
 fn usage_response(

@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Pasirinktinė sistemos užklausa",
                 "downloadModel": "Atsisiųsti modelį",
                 "fetchModelsFilter": "Filtruoti modelius...",
+                "fetchModelsShowUnfit": "Rodyti ir „AeroAgent“ netinkamus modelius ({count})",
                 "hideKey": "Slėpti",
                 "knownModelHint": "Žinomas modelis - specifikacijos automatiškai užpildytos",
                 "macroParameters": "Parametrai",
@@ -3037,7 +3038,8 @@
                 "title": "Srautinio siuntimo laiko limitas",
                 "description": "Maksimalus srautinio atsakymo laukimo laikas, kuriam praėjus laukimas nutraukiamas.",
                 "seconds": "sekundžių",
-                "hint": "Padidinkite šią reikšmę naudojant išplėstinius mąstymo biudžetus (50K+ žetonų). Diapazonas: 30-600 sekundžių."
+                "hint": "Padidinkite šią reikšmę naudojant išplėstinius mąstymo biudžetus (50K+ žetonų). Diapazonas: 30-600 sekundžių.",
+                "ollama": "Kol nepakeisite šios reikšmės, Ollama turi 600 sekundžių: procesoriuje veikiančiam modeliui iki pirmojo žodžio gali prireikti kelių minučių."
             },
             "analyzeThisImage": "Analizuoti šį vaizdą",
             "error": {

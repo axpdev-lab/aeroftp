@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "自定义系统提示词",
                 "downloadModel": "下载模型",
                 "fetchModelsFilter": "筛选模型...",
+                "fetchModelsShowUnfit": "同时显示不适合 AeroAgent 的模型 ({count})",
                 "hideKey": "隐藏",
                 "knownModelHint": "已知模型 - 规格已自动填充",
                 "macroParameters": "参数",
@@ -3037,7 +3038,8 @@
                 "title": "流式传输超时",
                 "description": "等待流式响应的最大时间。",
                 "seconds": "秒",
-                "hint": "使用扩展思考预算（50K+ 令牌）时请增大此值。范围：30-600 秒。"
+                "hint": "使用扩展思考预算（50K+ 令牌）时请增大此值。范围：30-600 秒。",
+                "ollama": "在您更改此值之前，Ollama 的等待时间为 600 秒：在 CPU 上运行的模型可能需要几分钟才会给出第一个字。"
             },
             "analyzeThisImage": "分析此图片",
             "error": {

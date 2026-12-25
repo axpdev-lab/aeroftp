@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Custom na system prompt",
                 "downloadModel": "I-download ang modelo",
                 "fetchModelsFilter": "I-filter ang mga modelo...",
+                "fetchModelsShowUnfit": "Ipakita rin ang mga modelong hindi angkop sa AeroAgent ({count})",
                 "hideKey": "Itago",
                 "knownModelHint": "Kilalang modelo - specs awtomatikong napunan",
                 "macroParameters": "Mga parameter",
@@ -3037,7 +3038,8 @@
                 "title": "Streaming Timeout",
                 "description": "Pinakamataas na oras ng paghihintay para sa streaming response bago mag-timeout.",
                 "seconds": "segundo",
-                "hint": "Dagdagan ang halaga na ito kapag gumagamit ng extended thinking budget (50K+ token). Saklaw: 30-600 segundo."
+                "hint": "Dagdagan ang halaga na ito kapag gumagamit ng extended thinking budget (50K+ token). Saklaw: 30-600 segundo.",
+                "ollama": "Hangga't hindi mo binabago ang halagang ito, may 600 segundo ang Ollama: maaaring abutin ng ilang minuto ang isang modelo sa CPU bago ang unang salita nito."
             },
             "analyzeThisImage": "Suriin ang larawang ito",
             "error": {

@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Pielāgots sistēmas uzaicinājums",
                 "downloadModel": "Lejupielādēt modeli",
                 "fetchModelsFilter": "Filtrēt modeļus...",
+                "fetchModelsShowUnfit": "Rādīt arī AeroAgent nepiemērotus modeļus ({count})",
                 "hideKey": "Paslēpt",
                 "knownModelHint": "Zināms modelis - specifikācijas aizpildītas automātiski",
                 "macroParameters": "Parametri",
@@ -3037,7 +3038,8 @@
                 "title": "Straumes noildže",
                 "description": "Maksimālais laiks straumes atbildes gaidīšanai pirms noildžes.",
                 "seconds": "sekundes",
-                "hint": "Palielinājiet šo vērtību, lietojot paplašinātus domāšanas budžetus (50K+ marķieru). Diapazons: 30-600 sekundes."
+                "hint": "Palielinājiet šo vērtību, lietojot paplašinātus domāšanas budžetus (50K+ marķieru). Diapazons: 30-600 sekundes.",
+                "ollama": "Kamēr nemaināt šo vērtību, Ollama ir 600 sekundes: modelim, kas darbojas uz procesora, līdz pirmajam vārdam var paiet vairākas minūtes."
             },
             "analyzeThisImage": "Analizēt šo attēlu",
             "error": {

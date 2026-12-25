@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt hệ thống tùy chỉnh",
                 "downloadModel": "Tải mô hình",
                 "fetchModelsFilter": "Lọc mô hình...",
+                "fetchModelsShowUnfit": "Hiển thị cả các mô hình không phù hợp với AeroAgent ({count})",
                 "hideKey": "Ẩn",
                 "knownModelHint": "Mô hình đã biết - thông số được tự động điền",
                 "macroParameters": "Tham số",
@@ -3037,7 +3038,8 @@
                 "title": "Thời gian chờ phát trực tuyến",
                 "description": "Thời gian tối đa chờ phản hồi phát trực tuyến trước khi hết thời gian.",
                 "seconds": "giây",
-                "hint": "Tăng giá trị này khi sử dụng ngân sách suy nghĩ mở rộng (50K+ token). Phạm vi: 30-600 giây."
+                "hint": "Tăng giá trị này khi sử dụng ngân sách suy nghĩ mở rộng (50K+ token). Phạm vi: 30-600 giây.",
+                "ollama": "Cho đến khi bạn thay đổi giá trị này, Ollama có 600 giây: một mô hình chạy trên CPU có thể mất vài phút trước từ đầu tiên."
             },
             "analyzeThisImage": "Phân tích hình ảnh này",
             "error": {

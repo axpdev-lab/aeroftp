@@ -3,7 +3,7 @@
 
 // AI Provider and Model Types for AeroFTP AI Agent
 
-export type AIProviderType = 'openai' | 'anthropic' | 'google' | 'xai' | 'openrouter' | 'ollama' | 'custom' | 'kimi' | 'qwen' | 'deepseek' | 'mistral' | 'groq' | 'perplexity' | 'cohere' | 'together' | 'ai21' | 'cerebras' | 'sambanova' | 'fireworks' | 'nvidia' | 'zai' | 'hyperbolic' | 'novita' | 'yi' | 'kilo' | 'bedrock';
+export type AIProviderType = 'openai' | 'anthropic' | 'google' | 'xai' | 'openrouter' | 'ollama' | 'custom' | 'kimi' | 'qwen' | 'deepseek' | 'mistral' | 'groq' | 'perplexity' | 'cohere' | 'together' | 'ai21' | 'cerebras' | 'sambanova' | 'fireworks' | 'nvidia' | 'zai' | 'hyperbolic' | 'novita' | 'yi' | 'kilo' | 'neon' | 'bedrock';
 
 export interface AIProvider {
     id: string;
@@ -278,6 +278,14 @@ export const PROVIDER_PRESETS: Omit<AIProvider, 'id' | 'apiKey' | 'createdAt' | 
         isDefault: false,
     },
     {
+        // One address per Neon branch: the user pastes it from the console.
+        name: 'Neon AI Gateway',
+        type: 'neon',
+        baseUrl: '',
+        isEnabled: false,
+        isDefault: false,
+    },
+    {
         name: 'Custom',
         type: 'custom',
         baseUrl: '',
@@ -313,6 +321,7 @@ export const DEFAULT_MODELS: Record<AIProviderType, Omit<AIModel, 'id' | 'provid
     novita: [],
     yi: [],
     kilo: [],
+    neon: [],
     custom: [],
 };
 

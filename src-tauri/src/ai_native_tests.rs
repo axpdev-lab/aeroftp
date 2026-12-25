@@ -1065,6 +1065,9 @@ fn anthropic_models_that_refuse_sampling_take_the_native_contract() {
         "claude-haiku-5-5",
         "claude-opus-5-5",
         "claude-fable-5-1",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-fable-5-2",
     ] {
         assert!(modern_anthropic(&request("anthropic", model)), "{model}");
         assert_eq!(
@@ -1101,4 +1104,181 @@ fn the_webview_and_the_backend_agree_on_the_native_anthropic_models() {
     let backend: std::collections::BTreeSet<&str> =
         ANTHROPIC_NATIVE_MODELS.iter().copied().collect();
     assert_eq!(webview, backend);
+}
+
+/// One finished round in the neutral form the agent loop keeps: a call, its
+/// result, then a second call answered through `tool_results`.
+fn round(provider: &str, model: &str) -> AIRequest {
+    let mut req = request(provider, model);
+    for (role, extra) in [
+        (
+            "assistant",
+            json!({"tool_calls_echo":[
+                {"id":"a","name":"inspect","arguments":"{\"path\":\"/x\"}"},
+                {"id":"b","name":"measure","arguments":"{}"}]}),
+        ),
+        ("tool", json!({"content":"first","tool_call_id":"a"})),
+    ] {
+        let mut message = json!({"role":role,"content":""});
+        for (key, value) in extra.as_object().unwrap() {
+            message[key] = value.clone();
+        }
+        req.messages.push(serde_json::from_value(message).unwrap());
+    }
+    req.tool_results =
+        Some(serde_json::from_value(json!([{"tool_call_id":"b","content":"second"}])).unwrap());
+    req
+}
+
+#[test]
+fn every_dialect_pairs_a_tool_result_with_its_call() {
+    let chat = chat_messages(&round("mistral", "m")).unwrap();
+    assert_eq!(
+        chat[1]["tool_calls"][0],
+        json!({"id":"a","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"/x\"}"}})
+    );
+    assert_eq!(
+        chat[2..],
+        [
+            json!({"role":"tool","content":"first","tool_call_id":"a"}),
+            json!({"role":"tool","content":"second","tool_call_id":"b"})
+        ]
+    );
+
+    let anthropic = anthropic_messages(&round("anthropic", "claude-sonnet-4-6")).unwrap();
+    assert_eq!(
+        anthropic[1]["content"][0],
+        json!({"type":"tool_use","id":"a","name":"inspect","input":{"path":"/x"}})
+    );
+    assert!(anthropic.iter().all(|m| m["role"] != "tool"));
+
+    let gemini = gemini_contents(&round("google", "g")).unwrap();
+    assert_eq!(
+        gemini[1..],
+        [
+            json!({"role":"model","parts":[
+                {"functionCall":{"name":"inspect","args":{"path":"/x"}}},
+                {"functionCall":{"name":"measure","args":{}}}]}),
+            // Both results in one content: Gemini counts them against the calls.
+            json!({"role":"user","parts":[
+                {"functionResponse":{"name":"inspect","response":{"result":"first"}}},
+                {"functionResponse":{"name":"measure","response":{"result":"second"}}}]})
+        ]
+    );
+
+    let ollama = ollama_messages(&round("ollama", "m")).unwrap();
+    assert_eq!(
+        ollama[1..],
+        [
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"inspect","arguments":{"path":"/x"}}},
+                {"function":{"name":"measure","arguments":{}}}]}),
+            json!({"role":"tool","tool_name":"inspect","content":"first"}),
+            json!({"role":"tool","tool_name":"measure","content":"second"})
+        ]
+    );
+}
+
+/// Tools of one level run side by side: three reads of three files finish in
+/// any order, and without an id only the position says which answer is whose.
+#[test]
+fn results_go_back_in_the_order_of_their_calls() {
+    let mut req = request("google", "g");
+    let turn = json!([
+        {"functionCall":{"name":"read","args":{"path":"/a"}}},
+        {"functionCall":{"name":"read","args":{"path":"/b"}}}]);
+    let (calls, native) = gemini_turn(&req, turn.as_array().unwrap().clone());
+    let calls = calls.unwrap();
+    let mut message = assistant(&req, json!(null));
+    message.native_turn = native;
+    message.tool_calls_echo = Some(
+        calls
+            .iter()
+            .map(|call| {
+                let echo =
+                    json!({"id":call.id,"name":call.name,"arguments":call.arguments.to_string()});
+                serde_json::from_value(echo).unwrap()
+            })
+            .collect(),
+    );
+    req.messages.extend([
+        message,
+        result(&calls[1].id, "B"),
+        result(&calls[0].id, "A"),
+    ]);
+    let gemini = gemini_contents(&req).unwrap();
+    assert_eq!(
+        gemini[2]["parts"],
+        json!([
+            {"functionResponse":{"name":"read","response":{"result":"A"}}},
+            {"functionResponse":{"name":"read","response":{"result":"B"}}}])
+    );
+    let ollama = ollama_messages(&req).unwrap();
+    assert_eq!(
+        (&ollama[2]["content"], &ollama[3]["content"]),
+        (&json!("A"), &json!("B"))
+    );
+}
+
+#[test]
+fn gemini_gets_its_signature_back_and_never_its_thoughts() {
+    let mut req = request("google", "g");
+    let signed = json!({"functionCall":{"id":"own","name":"inspect"},"thoughtSignature":"opaque"});
+    let unsigned = json!({"functionCall":{"name":"measure","args":{"n":1}}});
+    let (calls, turn) = gemini_turn(
+        &req,
+        vec![
+            json!({"text":"private","thought":true}),
+            signed.clone(),
+            unsigned.clone(),
+        ],
+    );
+    let calls = calls.unwrap();
+    // The first call has no arguments; the second no id of Gemini's.
+    assert_eq!(
+        (calls[0].id.as_str(), &calls[0].arguments),
+        ("own", &json!({}))
+    );
+    assert_eq!(calls[1].id, "gemini_measure_2");
+    let mut message = assistant(&req, json!(null));
+    message.native_turn = turn;
+    message.tool_calls_echo = Some(
+        serde_json::from_value(json!([
+            {"id":"own","name":"inspect","arguments":"{}"},
+            {"id":"gemini_measure_2","name":"measure","arguments":"{\"n\":1}"}]))
+        .unwrap(),
+    );
+    req.messages.extend([
+        message,
+        result("own", "one"),
+        result("gemini_measure_2", "two"),
+    ]);
+    validate_history(&req).unwrap();
+    let contents = gemini_contents(&req).unwrap();
+    assert_eq!(
+        contents[1],
+        json!({"role":"model","parts":[signed, unsigned]})
+    );
+    assert_eq!(
+        contents[2]["parts"],
+        json!([
+            {"functionResponse":{"id":"own","name":"inspect","response":{"result":"one"}}},
+            {"functionResponse":{"name":"measure","response":{"result":"two"}}}])
+    );
+}
+
+#[test]
+fn a_gemini_answer_without_calls_carries_no_native_state() {
+    let (calls, turn) = gemini_turn(&request("google", "g"), vec![json!({"text":"done"})]);
+    assert!(calls.is_none() && turn.is_none());
+}
+
+/// Single precision turned 0.3 into 0.30000001192092896 on the wire. A model
+/// that accepts one value only then refused it without naming the field, and
+/// the request never went out again without it.
+#[test]
+fn sampling_values_go_out_as_the_user_wrote_them() {
+    let body = chat_body(&request("nvidia", "m"), true).unwrap();
+    assert_eq!(body["temperature"].to_string(), "0.3");
+    assert_eq!(body["top_p"].to_string(), "0.4");
 }

@@ -264,7 +264,7 @@ Other Plan controls: direction, speed mode, verification after each transfer, ca
             'budget', 'detect', 'pull model', 'configure ai', 'setup ai',
             'kimi', 'moonshot', 'qwen', 'deepseek',
         ],
-        compact: 'AI Settings: 25 providers (OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Alibaba Model Studio, DeepSeek, Mistral, Groq, Z.AI, NVIDIA NIM, Amazon Bedrock, Custom and more). Configure API keys, add models, set temperature/tokens in Settings > AI.',
+        compact: 'AI Settings: 26 providers (OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Alibaba Model Studio, DeepSeek, Mistral, Groq, Z.AI, NVIDIA NIM, Amazon Bedrock, Custom and more). Configure API keys, add models, set temperature/tokens in Settings > AI.',
         full: `AI provider and model configuration (Settings icon in AeroAgent header → AI Settings):
 
 **7 tabs**: Providers, Models, Advanced, MCP Servers, Plugins, System Prompt, Macros
@@ -279,6 +279,7 @@ Other Plan controls: direction, speed mode, verification after each transfer, ca
 - **Kimi** (Moonshot AI): API key from platform.moonshot.cn. Chinese LLM provider.
 - **Qwen** (Alibaba): API key from dashscope-intl.aliyuncs.com.
 - **DeepSeek**: API key from platform.deepseek.com.
+- **Neon AI Gateway**: Token with the ai_gateway:invoke scope from the Neon Console (project Settings > Credentials). The base URL is different for every branch: copy it from AI Gateway > any model > Get started. Needs prepaid Neon credits.
 - **Custom**: Any OpenAI-compatible endpoint. Set base URL + API key.
 
 **Models**: The available models come from the provider: save the API key, then use the Models button on the provider to fetch its current list and pick from it. Never quote model names from memory, they change often.

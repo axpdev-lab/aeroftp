@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Tilpasset systemprompt",
                 "downloadModel": "Last ned modell",
                 "fetchModelsFilter": "Filtrer modeller...",
+                "fetchModelsShowUnfit": "Vis også modeller som ikke egner seg for AeroAgent ({count})",
                 "hideKey": "Skjul",
                 "knownModelHint": "Kjent modell - spesifikasjoner automatisk utfylt",
                 "macroParameters": "Parametere",
@@ -3037,7 +3038,8 @@
                 "title": "Strømmingstidsavbrudd",
                 "description": "Maksimal ventetid for et strømmingssvar før tidsavbrudd.",
                 "seconds": "sekunder",
-                "hint": "Øk denne verdien når du bruker utvidede tenkebudsjetter (50K+ tokens). Område: 30-600 sekunder."
+                "hint": "Øk denne verdien når du bruker utvidede tenkebudsjetter (50K+ tokens). Område: 30-600 sekunder.",
+                "ollama": "Til du endrer denne verdien, får Ollama 600 sekunder: en modell på CPU-en kan bruke flere minutter før det første ordet."
             },
             "analyzeThisImage": "Analyser dette bildet",
             "error": {

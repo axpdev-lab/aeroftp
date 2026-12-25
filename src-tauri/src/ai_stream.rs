@@ -134,25 +134,33 @@ mod reply_end_tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
         );
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            // The whole request first: closing on unread bytes resets the connection.
-            let mut request = Vec::new();
-            let mut part = [0; 4096];
-            loop {
-                let read = socket.read(&mut part).await.unwrap();
-                request.extend_from_slice(&part[..read]);
-                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                let Some((head, sent)) = text.split_once("\r\n\r\n") else {
-                    continue;
+            let mut socket = loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // The whole request first: closing on unread bytes resets the connection.
+                let mut request = Vec::new();
+                let mut part = [0; 4096];
+                let head = loop {
+                    let read = socket.read(&mut part).await.unwrap();
+                    request.extend_from_slice(&part[..read]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let Some((head, sent)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = head
+                        .split_once("content-length: ")
+                        .and_then(|(_, rest)| rest.lines().next()?.trim().parse().ok())
+                        .unwrap_or(0);
+                    if read == 0 || sent.len() >= length {
+                        break head.to_string();
+                    }
                 };
-                let length: usize = head
-                    .split_once("content-length: ")
-                    .and_then(|(_, rest)| rest.lines().next()?.trim().parse().ok())
-                    .unwrap();
-                if read == 0 || sent.len() >= length {
-                    break;
+                // Ollama is asked about its context window before the chat.
+                if !head.contains("/api/ps") && !head.contains("/api/show") {
+                    break socket;
                 }
-            }
+                let nothing = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                socket.write_all(nothing.as_bytes()).await.unwrap();
+            };
             socket.write_all(answer.as_bytes()).await.unwrap();
             // The reader may have left already, when it refuses the reply.
             let _ = socket.shutdown().await;
@@ -444,7 +452,7 @@ pub struct StreamChunk {
     pub tool_calls: Option<Vec<AIToolCall>>,
     pub input_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
-    /// Extended thinking delta text (Anthropic only)
+    /// Reasoning text, from the providers that send it apart
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     /// True when a thinking block has finished
@@ -500,6 +508,7 @@ pub async fn ai_chat_stream_with_sink(
 
     // Clamp top_p to [0.0, 1.0], top_k to [1, 500], and thinking_budget to [0, 128000]
     let mut request = request;
+    request.base_url = crate::ai::provider_base_url(&request.provider_type, &request.base_url);
     request.top_p = request.top_p.map(|v| v.clamp(0.0, 1.0));
     request.top_k = request.top_k.map(|v| v.clamp(1, 500));
     request.thinking_budget = request.thinking_budget.map(|v| v.clamp(0, 128_000));
@@ -769,18 +778,14 @@ async fn stream_openai(
         #[serde(skip_serializing_if = "Option::is_none")]
         max_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        temperature: Option<f32>,
+        temperature: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<serde_json::Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        top_p: Option<f32>,
+        top_p: Option<f64>,
     }
 
-    let messages: Vec<serde_json::Value> = request
-        .messages
-        .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.to_openai_content() }))
-        .collect();
+    let messages = crate::ai_native::chat_messages(request)?;
 
     // Build tools with strict mode for providers that support structured outputs
     let supports_strict = matches!(
@@ -923,17 +928,12 @@ async fn stream_openai(
         }
     }
 
-    let response = client
-        .post(&url)
-        .headers(headers)
-        .json(&body)
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, truncate_safe(&body, 500)).into());
-    }
+    let response = match crate::ai::post_openai_chat(client, &url, headers, body).await? {
+        Ok(response) => response,
+        Err((status, error)) => {
+            return Err(format!("HTTP {}: {}", status, truncate_safe(&error, 500)).into())
+        }
+    };
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -1209,12 +1209,7 @@ async fn stream_anthropic(
     // Build base body: filter system messages from the messages array
     let mut body = serde_json::json!({
         "model": request.model,
-        "messages": request.messages.iter()
-            .filter(|m| m.role != "system")
-            .map(|m| serde_json::json!({
-                "role": m.role,
-                "content": m.to_anthropic_content(),
-            })).collect::<Vec<_>>(),
+        "messages": crate::ai_native::anthropic_messages(request)?,
         "max_tokens": request.max_tokens.unwrap_or(4096),
         "temperature": request.temperature,
         "stream": true,
@@ -1630,12 +1625,7 @@ async fn stream_gemini(
     let has_cache = request.cached_content.is_some();
 
     let mut body = serde_json::json!({
-        "contents": request.messages.iter()
-            .filter(|m| m.role != "system")
-            .map(|m| serde_json::json!({
-                "role": if m.role == "user" { "user" } else { "model" },
-                "parts": m.to_gemini_parts(),
-            })).collect::<Vec<_>>(),
+        "contents": crate::ai_native::gemini_contents(request)?,
         "generationConfig": gen_config,
     });
     if let Some(t) = &tools {
@@ -1674,8 +1664,7 @@ async fn stream_gemini(
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
-    let mut final_tool_calls: Vec<AIToolCall> = Vec::new();
-    let mut tool_call_counter: usize = 0;
+    let mut turn_parts: Vec<serde_json::Value> = Vec::new();
     let mut input_tokens: Option<u32> = None;
     let mut gemini_was_thinking = false;
     let mut ended = false;
@@ -1718,6 +1707,7 @@ async fn stream_gemini(
                     ended |= gemini_finished(&parsed);
                     // Extract text parts + code execution parts
                     if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
+                        turn_parts.extend(parts.iter().cloned());
                         for part in parts {
                             // Detect Gemini thinking/reasoning parts
                             let is_thought = part
@@ -1829,18 +1819,6 @@ async fn stream_gemini(
                                     },
                                 );
                             }
-                            if let Some(fc) = part.get("functionCall") {
-                                if let (Some(name), Some(args)) =
-                                    (fc["name"].as_str(), fc.get("args"))
-                                {
-                                    tool_call_counter += 1;
-                                    final_tool_calls.push(AIToolCall {
-                                        id: format!("gemini_{}_{}", name, tool_call_counter),
-                                        name: name.to_string(),
-                                        arguments: args.clone(),
-                                    });
-                                }
-                            }
                         }
                     }
                     // Usage metadata
@@ -1860,6 +1838,7 @@ async fn stream_gemini(
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= gemini_finished(&parsed);
                 if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
+                    turn_parts.extend(parts.iter().cloned());
                     for part in parts {
                         // Detect Gemini thinking/reasoning parts
                         if let Some(thought) = part.get("thought").and_then(|t| t.as_bool()) {
@@ -1950,17 +1929,6 @@ async fn stream_gemini(
                                 },
                             );
                         }
-                        if let Some(fc) = part.get("functionCall") {
-                            if let (Some(name), Some(args)) = (fc["name"].as_str(), fc.get("args"))
-                            {
-                                tool_call_counter += 1;
-                                final_tool_calls.push(AIToolCall {
-                                    id: format!("gemini_{}_{}", name, tool_call_counter),
-                                    name: name.to_string(),
-                                    arguments: args.clone(),
-                                });
-                            }
-                        }
                     }
                 }
                 if let Some(usage) = parsed.get("usageMetadata") {
@@ -1972,19 +1940,15 @@ async fn stream_gemini(
     }
 
     reply_end(ended, cancel)?;
-
+    let (tool_calls, native_turn) = crate::ai_native::gemini_turn(request, turn_parts);
     // Final done event (always emitted for Gemini)
     sink.emit_stream_chunk(
         stream_id,
         &StreamChunk {
-            native_turn: None,
+            native_turn,
             content: String::new(),
             done: true,
-            tool_calls: if final_tool_calls.is_empty() {
-                None
-            } else {
-                Some(final_tool_calls)
-            },
+            tool_calls,
             input_tokens,
             output_tokens,
             thinking: None,
@@ -1997,6 +1961,12 @@ async fn stream_gemini(
     Ok(())
 }
 
+/// The reasoning in a line of Ollama's reply, which comes apart from the text.
+fn thinking_of(line: &serde_json::Value) -> Option<String> {
+    let text = line["message"]["thinking"].as_str()?;
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 // Ollama streaming (/api/chat with stream:true, NDJSON)
 async fn stream_ollama(
     client: &Client,
@@ -2005,32 +1975,8 @@ async fn stream_ollama(
     stream_id: &str,
     cancel: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{}/api/chat", request.base_url);
-
-    let mut options = serde_json::json!({
-        "num_predict": request.max_tokens,
-        "temperature": request.temperature,
-    });
-    if let Some(top_p) = request.top_p {
-        options["top_p"] = serde_json::json!(top_p);
-    }
-    if let Some(top_k) = request.top_k {
-        options["top_k"] = serde_json::json!(top_k);
-    }
-
-    let body = serde_json::json!({
-        "model": request.model,
-        "messages": request.messages.iter().map(|m| m.to_ollama_json()).collect::<Vec<_>>(),
-        "stream": true,
-        "options": options,
-    });
-
-    let response = client.post(&url).json(&body).send().await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, truncate_safe(&body, 500)).into());
-    }
+    let response = crate::ai_ollama::send(client, request, true).await?;
+    let mut tool_calls: Vec<AIToolCall> = Vec::new();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -2070,6 +2016,7 @@ async fn stream_ollama(
 
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
                 let done = parsed["done"].as_bool().unwrap_or(false);
+                crate::ai_native::ollama_calls(&parsed["message"], &mut tool_calls);
                 let content = parsed["message"]["content"]
                     .as_str()
                     .unwrap_or("")
@@ -2081,7 +2028,8 @@ async fn stream_ollama(
                         native_turn: None,
                         content,
                         done,
-                        tool_calls: None,
+                        tool_calls: (done && !tool_calls.is_empty())
+                            .then(|| std::mem::take(&mut tool_calls)),
                         input_tokens: if done {
                             parsed["prompt_eval_count"].as_u64().map(|v| v as u32)
                         } else {
@@ -2092,7 +2040,7 @@ async fn stream_ollama(
                         } else {
                             None
                         },
-                        thinking: None,
+                        thinking: thinking_of(&parsed),
                         thinking_done: None,
                         cache_creation_input_tokens: None,
                         cache_read_input_tokens: None,
@@ -2110,6 +2058,7 @@ async fn stream_ollama(
         let line = buffer.trim().to_string();
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
             let done = parsed["done"].as_bool().unwrap_or(false);
+            crate::ai_native::ollama_calls(&parsed["message"], &mut tool_calls);
             let content = parsed["message"]["content"]
                 .as_str()
                 .unwrap_or("")
@@ -2121,7 +2070,8 @@ async fn stream_ollama(
                     native_turn: None,
                     content,
                     done,
-                    tool_calls: None,
+                    tool_calls: (done && !tool_calls.is_empty())
+                        .then(|| std::mem::take(&mut tool_calls)),
                     input_tokens: if done {
                         parsed["prompt_eval_count"].as_u64().map(|v| v as u32)
                     } else {
@@ -2132,7 +2082,7 @@ async fn stream_ollama(
                     } else {
                         None
                     },
-                    thinking: None,
+                    thinking: thinking_of(&parsed),
                     thinking_done: None,
                     cache_creation_input_tokens: None,
                     cache_read_input_tokens: None,

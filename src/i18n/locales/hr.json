@@ -2892,6 +2892,7 @@
                 "customSystemPrompt": "Prilagođeni prompt sustava",
                 "downloadModel": "Preuzmi model",
                 "fetchModelsFilter": "Filtriraj modele...",
+                "fetchModelsShowUnfit": "Prikaži i modele koji nisu prikladni za AeroAgent ({count})",
                 "hideKey": "Sakrij",
                 "knownModelHint": "Poznati model - specifikacije automatski popunjene",
                 "macroParameters": "Parametri",
@@ -3028,7 +3029,8 @@
                 "title": "Vremensko ograničenje prijenosa",
                 "description": "Maksimalno vrijeme čekanja na odgovor prijenosa prije isteka.",
                 "seconds": "sekundi",
-                "hint": "Povećajte ovu vrijednost kada koristite proširene proračune razmišljanja (50K+ tokena). Raspon: 30-600 sekundi."
+                "hint": "Povećajte ovu vrijednost kada koristite proširene proračune razmišljanja (50K+ tokena). Raspon: 30-600 sekundi.",
+                "ollama": "Dok ne promijenite ovu vrijednost, Ollama ima 600 sekundi: modelu na procesoru mogu trebati minute prije prve riječi."
             },
             "gpuMonitor": {
                 "title": "GPU monitor",

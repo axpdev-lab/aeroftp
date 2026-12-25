@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Vlastný systémový prompt",
                 "downloadModel": "Stiahnuť model",
                 "fetchModelsFilter": "Filtrovať modely...",
+                "fetchModelsShowUnfit": "Zobraziť aj modely nevhodné pre AeroAgent ({count})",
                 "hideKey": "Skryť",
                 "knownModelHint": "Známy model - špecifikácie automaticky vyplnené",
                 "macroParameters": "Parametre",
@@ -3037,7 +3038,8 @@
                 "title": "Časový limit streamovania",
                 "description": "Maximálny čas čakania na streamovanú odpoveď.",
                 "seconds": "sekúnd",
-                "hint": "Zvýšte hodnotu pri použití rozšírených rozpočtov premýšľania (50K+ tokenov). Rozsah: 30-600 sekúnd."
+                "hint": "Zvýšte hodnotu pri použití rozšírených rozpočtov premýšľania (50K+ tokenov). Rozsah: 30-600 sekúnd.",
+                "ollama": "Kým túto hodnotu nezmeníte, má Ollama 600 sekúnd: modelu bežiacemu na procesore môže prvé slovo trvať aj niekoľko minút."
             },
             "analyzeThisImage": "Analyzovať tento obrázok",
             "error": {

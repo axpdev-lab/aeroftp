@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Niestandardowy prompt systemowy",
                 "downloadModel": "Pobierz model",
                 "fetchModelsFilter": "Filtruj modele...",
+                "fetchModelsShowUnfit": "Pokaż też modele nieodpowiednie dla AeroAgent ({count})",
                 "hideKey": "Ukryj",
                 "knownModelHint": "Znany model - specyfikacje wypełnione automatycznie",
                 "macroParameters": "Parametry",
@@ -3037,7 +3038,8 @@
                 "title": "Limit czasu strumieniowania",
                 "description": "Maksymalny czas oczekiwania na odpowiedź strumieniową.",
                 "seconds": "sekund",
-                "hint": "Zwiększ wartość przy korzystaniu z rozszerzonych budżetów myślenia (50K+ tokenów). Zakres: 30-600 sekund."
+                "hint": "Zwiększ wartość przy korzystaniu z rozszerzonych budżetów myślenia (50K+ tokenów). Zakres: 30-600 sekund.",
+                "ollama": "Dopóki nie zmienisz tej wartości, Ollama ma 600 sekund: model działający na procesorze może potrzebować kilku minut na pierwsze słowo."
             },
             "analyzeThisImage": "Analizuj ten obraz",
             "error": {

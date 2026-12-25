@@ -579,6 +579,7 @@
                 "fetchModelsEmpty": "No models found",
                 "fetchModelsError": "Failed to fetch models",
                 "fetchModelsFilter": "Filter models...",
+                "fetchModelsShowUnfit": "Also show models not suited to AeroAgent ({count})",
                 "fetchModelsTitle": "Available Models",
                 "fileAnalysis": "File Analysis",
                 "fileAnalysisDesc": "Analyzing file contents, understanding code",
@@ -698,7 +699,8 @@
                 "description": "Maximum time to wait for a streaming response before timing out.",
                 "hint": "Increase this value when using extended thinking budgets (50K+ tokens). Range: 30-600 seconds.",
                 "seconds": "seconds",
-                "title": "Streaming Timeout"
+                "title": "Streaming Timeout",
+                "ollama": "Until you change this value, Ollama gets 600 seconds: a model on the CPU can take minutes before its first word."
             },
             "tokens": {
                 "breakdown": "{input} input, {output} output, as counted by the provider",

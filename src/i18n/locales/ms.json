@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt sistem tersuai",
                 "downloadModel": "Muat turun model",
                 "fetchModelsFilter": "Tapis model...",
+                "fetchModelsShowUnfit": "Tunjukkan juga model yang tidak sesuai untuk AeroAgent ({count})",
                 "hideKey": "Sembunyi",
                 "knownModelHint": "Model dikenali - spesifikasi diisi automatik",
                 "macroParameters": "Parameter",
@@ -3037,7 +3038,8 @@
                 "title": "Tempoh Tamat Penstriman",
                 "description": "Masa maksimum untuk menunggu respons penstriman sebelum tamat tempoh.",
                 "seconds": "saat",
-                "hint": "Tingkatkan nilai ini apabila menggunakan bajet pemikiran lanjutan (50K+ token). Julat: 30-600 saat."
+                "hint": "Tingkatkan nilai ini apabila menggunakan bajet pemikiran lanjutan (50K+ token). Julat: 30-600 saat.",
+                "ollama": "Selagi anda tidak menukar nilai ini, Ollama mendapat 600 saat: model pada CPU boleh mengambil masa beberapa minit sebelum perkataan pertamanya."
             },
             "analyzeThisImage": "Analisis imej ini",
             "error": {

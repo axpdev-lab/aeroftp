@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Kohandatud süsteemiviip",
                 "downloadModel": "Laadi mudel alla",
                 "fetchModelsFilter": "Filtreeri mudeleid...",
+                "fetchModelsShowUnfit": "Kuva ka mudelid, mis AeroAgentile ei sobi ({count})",
                 "hideKey": "Peida",
                 "knownModelHint": "Tuntud mudel - spetsifikatsioonid automaatselt täidetud",
                 "macroParameters": "Parameetrid",
@@ -3037,7 +3038,8 @@
                 "title": "Voogedastuse aegumine",
                 "description": "Maksimaalne aeg voogedastuse vastuse ootamiseks enne aegumist.",
                 "seconds": "sekundit",
-                "hint": "Suurendage seda väärtust laiendatud mõtlemise eelarvete kasutamisel (50K+ tokenit). Vahemik: 30-600 sekundit."
+                "hint": "Suurendage seda väärtust laiendatud mõtlemise eelarvete kasutamisel (50K+ tokenit). Vahemik: 30-600 sekundit.",
+                "ollama": "Kuni te seda väärtust ei muuda, on Ollamal aega 600 sekundit: protsessoril töötaval mudelil võib esimese sõnani kuluda minuteid."
             },
             "analyzeThisImage": "Analüüsi seda pilti",
             "error": {

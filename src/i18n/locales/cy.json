@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Prompt system personol",
                 "downloadModel": "Lawrlwytho model",
                 "fetchModelsFilter": "Hidlo modelau...",
+                "fetchModelsShowUnfit": "Dangos hefyd fodelau nad ydynt yn addas i AeroAgent ({count})",
                 "hideKey": "Cuddio",
                 "knownModelHint": "Model adnabyddus - manylebau wedi'u llenwi'n awtomatig",
                 "macroParameters": "Paramedrau",
@@ -3037,7 +3038,8 @@
                 "title": "Terfyn Amser Ffrydio",
                 "description": "Yr amser uchaf i aros am ymateb ffrydio cyn dod i ben.",
                 "seconds": "eiliad",
-                "hint": "Cynyddwch y gwerth hwn wrth ddefnyddio cyllidebau meddwl estynedig (50K+ tocyn). Ystod: 30-600 eiliad."
+                "hint": "Cynyddwch y gwerth hwn wrth ddefnyddio cyllidebau meddwl estynedig (50K+ tocyn). Ystod: 30-600 eiliad.",
+                "ollama": "Nes i chi newid y gwerth hwn, mae Ollama yn cael 600 eiliad: gall model ar y CPU gymryd munudau cyn ei air cyntaf."
             },
             "analyzeThisImage": "Dadansoddi'r ddelwedd hon",
             "error": {
