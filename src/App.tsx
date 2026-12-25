@@ -1724,6 +1724,9 @@ const App: React.FC = () => {
       setShowDropboxTrash, setShowOneDriveTrash, setShowFileLuTrash, setShowKoofrTrash, setShowInternxtTrash,
       setShowB2Hidden, setShowOpenDriveTrash, setShowYandexTrash, setShowPCloudTrash, setShowS3Trash,
       setShowKDriveTrash, setShowDosyaTrash, setShowAzureTrash, setShowNextcloudTrash].forEach(show => show(false));
+    // An open still waiting for its generation was asked for the window just closed.
+    nextcloudTrashOpenSeqRef.current += 1;
+    dosyaTrashOpenSeqRef.current += 1;
   }, [activeSessionId, cloudConnectionOwner, isConnected, isAppLocked, accountLockState]);
   const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{

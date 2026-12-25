@@ -15,10 +15,18 @@ const windows = [...src.matchAll(/const \[show(\w*Trash|B2Hidden), setShow\1\] =
 describe('a trash window and the connection it was opened on', () => {
     it('is closed, whichever it is, when the connection on screen changes', () => {
         expect(windows.length).toBeGreaterThanOrEqual(19);
-        const closing = src.match(/useEffect\(\(\) => \{\s*\[(setShowZohoTrash[^\]]*)\]\.forEach\(show => show\(false\)\);\s*\}, \[([^\]]*)\]\);/);
+        const closing = src.match(/useEffect\(\(\) => \{\s*\[(setShowZohoTrash[^\]]*)\]\.forEach\(show => show\(false\)\);([^}]*)\}, \[([^\]]*)\]\);/);
         expect(closing).not.toBeNull();
         expect(closing![1].split(',').map(s => s.trim()).sort()).toEqual(windows.map(w => `setShow${w}`).sort());
-        expect(closing![2].split(',').map(s => s.trim())).toEqual(
+        // A window that opens after a wait must not open once this has run: its
+        // turn is taken here, and it looks at its turn before it shows.
+        const turns = [...src.matchAll(/const (\w+TrashOpenSeqRef) = useRef\(0\);/g)].map(m => m[1]);
+        expect(turns.sort()).toEqual(['dosyaTrashOpenSeqRef', 'nextcloudTrashOpenSeqRef']);
+        for (const turn of turns) {
+            expect(closing![2]).toContain(`${turn}.current += 1;`);
+            expect(src).toMatch(new RegExp(`if \\(seq !== ${turn}\\.current\\) return;[^}]*?if \\(queuedTargetProblem`));
+        }
+        expect(closing![3].split(',').map(s => s.trim())).toEqual(
             expect.arrayContaining(['activeSessionId', 'cloudConnectionOwner', 'isConnected', 'accountLockState']));
     });
 
