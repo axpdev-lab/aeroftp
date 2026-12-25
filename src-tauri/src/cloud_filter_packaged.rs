@@ -4048,7 +4048,8 @@ fn clear_leftover_pins(folder: &Path) {
 /// Even if the WinRT registration was already removed by a previous partial
 /// attempt, the Pinned attributes it left are cleared and any leftover
 /// AeroFTP-owned `desktop.ini` is still cleaned up, with its errors propagated
-/// so a retry cannot silently leave residues behind.
+/// so a retry cannot silently leave residues behind. A folder that is now in a
+/// sync root of another program keeps all it has, our icon file too.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -4059,6 +4060,13 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     }
     let removed_root = unregister_packaged_if_owned_inner(path)?;
     if !removed_root && path.is_dir() {
+        if let Ok(Some(info)) = query_sync_root_by_path(path) {
+            warn!(
+                "Leaving {path:?} as it is: it belongs to a sync root of {:?}",
+                info.provider_name
+            );
+            return Ok(());
+        }
         clear_leftover_pins(path);
         match remove_our_desktop_ini(path)? {
             DesktopIniRemoval::RemovedOurs => {
@@ -5485,7 +5493,8 @@ mod windows_tests {
     }
 
     /// Another program's root keeps its pins: asked on a folder inside it, and
-    /// on a plain folder that holds it.
+    /// on a plain folder that holds it. Disable leaves the icon file a setup of
+    /// ours left there, and the read-only mark that shows it.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn live_leftover_pins_of_another_root_are_not_touched() {
@@ -5498,6 +5507,9 @@ mod windows_tests {
         for file in [&plain, &kept] {
             std::fs::write(file, b"mine").unwrap();
         }
+        let icon = root_icon_resource(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+        let ini = theirs.join("desktop.ini");
+        std::fs::write(&ini, build_desktop_ini(&icon).unwrap()).unwrap();
         let _registered = LiveSyncRoot::register(&theirs);
         let attributes = |path: &Path| {
             let _exposed = exposed();
@@ -5517,6 +5529,17 @@ mod windows_tests {
         clear_leftover_pins(dir.path());
         assert_eq!(theirs_now(), before, "asked on a folder that holds it");
         assert_eq!(attributes(&plain) & PINNED, 0);
+
+        let marked = attributes(&theirs) | FILE_ATTRIBUTE_READONLY.0;
+        set_file_attributes(&theirs, marked).unwrap();
+        assert!(
+            is_our_desktop_ini_bytes(&std::fs::read(&ini).unwrap()),
+            "setup: the icon file is ours"
+        );
+        assert_eq!(disable_and_unregister_packaged_root(&theirs), Ok(()));
+        assert!(ini.exists(), "the icon file stays in their folder");
+        assert_eq!(attributes(&theirs), marked, "their folder is not changed");
+        set_file_attributes(&theirs, marked & !FILE_ATTRIBUTE_READONLY.0).unwrap();
     }
 
     /// When cloud items cannot be told from plain ones, no pin is cleared.
