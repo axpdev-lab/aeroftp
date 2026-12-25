@@ -2632,9 +2632,9 @@ pub(crate) async fn perform_upload(
         if let Some(batch) = delta_batch.as_deref_mut() {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             let local_path_buf = std::path::PathBuf::from(&local_path);
-            let result = crate::delta_sync_rsync::try_delta_transfer_with_batch(
+            let result = crate::delta_sync_rsync::try_delta_upload_with_batch(
+                &mut **provider,
                 batch,
-                crate::delta_sync_rsync::SyncDirection::Upload,
                 &local_path_buf,
                 &remote_path,
             )

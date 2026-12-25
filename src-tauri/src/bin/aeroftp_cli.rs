@@ -64165,9 +64165,7 @@ async fn cmd_sync(
     let mut leftover_upload_jobs: Vec<(String, String, String, u64)> = upload_jobs.clone();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_upload_jobs.is_empty() {
-        use ftp_client_gui_lib::delta_sync_rsync::{
-            open_delta_batch, try_delta_transfer_with_batch, SyncDirection as DeltaDir,
-        };
+        use ftp_client_gui_lib::delta_sync_rsync::{open_delta_batch, try_delta_upload_with_batch};
         let opened = match preflight_batch.take() {
             Some(batch) => Ok(batch),
             None => open_delta_batch(provider.as_mut()).await,
@@ -64191,9 +64189,9 @@ async fn cmd_sync(
                         continue;
                     }
                     let local_path = Path::new(&local_path_s);
-                    let res = try_delta_transfer_with_batch(
+                    let res = try_delta_upload_with_batch(
+                        provider.as_mut(),
                         batch.as_mut(),
-                        DeltaDir::Upload,
                         local_path,
                         &remote_path,
                     )
