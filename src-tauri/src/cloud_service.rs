@@ -21092,7 +21092,7 @@ pub(crate) mod baseline_tests {
     /// stop the rest: before, only the log said that it never came down.
     #[test]
     fn a_name_the_disk_refuses_is_named_and_left_on_the_server() {
-        with_scratch_index(async {
+        with_isolated_index(async {
             let local = tempfile::tempdir().unwrap();
             let (file, folder) = ("f".repeat(300), "g".repeat(300));
             for name in [&file, &folder] {
