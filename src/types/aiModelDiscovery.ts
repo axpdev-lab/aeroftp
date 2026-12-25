@@ -115,10 +115,11 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
         if (saved) return applyDiscoveredModelDefaults(model);
         return reconcilePersistedModel(model);
     }
-    // A limit that was the server's follows the server. One the user wrote, or a
-    // lower one, stays.
-    if (saved?.maxTokens && model.maxTokens === saved.maxTokens && !model.maxTokensChosen) model = { ...model, maxTokens: snapshot.maxTokens };
-    if (saved?.maxContextTokens && model.maxContextTokens === saved.maxContextTokens && !model.maxContextTokensChosen) model = { ...model, maxContextTokens: snapshot.maxContextTokens };
+    // A limit that was the server's follows the server, or the registry once the
+    // server no longer says. One the user wrote, or a lower one, stays.
+    const spec = lookupModelSpec(model.name);
+    if (saved?.maxTokens && model.maxTokens === saved.maxTokens && !model.maxTokensChosen) model = { ...model, maxTokens: snapshot.maxTokens ?? spec?.maxTokens };
+    if (saved?.maxContextTokens && model.maxContextTokens === saved.maxContextTokens && !model.maxContextTokensChosen) model = { ...model, maxContextTokens: snapshot.maxContextTokens ?? spec?.maxContextTokens };
     const resolved: Partial<AIModel> = {
         ...model,
         maxTokens: Math.min(model.maxTokens && model.maxTokens > 0 ? model.maxTokens : 4096, snapshot.maxTokens || Number.MAX_SAFE_INTEGER),

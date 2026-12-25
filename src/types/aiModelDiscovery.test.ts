@@ -6,7 +6,7 @@ import type { AIModel, AIProvider, AISettings } from './ai';
 import { normalizeModelCatalog, pickerModels, providerModelSnapshot, reconcileProviderNames, refreshUntouchedModel, resolveProviderModel, withProviderEdit } from './aiModelDiscovery';
 import { isModelStudioEndpoint, MODEL_STUDIO_MODELS } from './aiModelStudio';
 import { requiresNativeTurn } from '../components/DevTools/aiChatNativeTurn';
-import { applyDiscoveredModelDefaults, resolveModelContext } from './aiModelRegistry';
+import { applyDiscoveredModelDefaults, lookupModelSpec, resolveModelContext } from './aiModelRegistry';
 
 const nvidia = { id: 'n', type: 'nvidia', baseUrl: 'https://integrate.api.nvidia.com/v1' } as AIProvider;
 const router = { id: 'r', type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1' } as AIProvider;
@@ -205,6 +205,16 @@ describe('model picker', () => {
             expect(after(start, says(8000, 64000), says(2000, 16000))).toMatchObject({ maxTokens: 2000, maxContextTokens: 16000 });
             // A list that no longer says, and then does.
             expect(after(start, says(), says(8000, 64000))).toMatchObject({ maxContextTokens: 64000 });
+        });
+
+        it('are the registry ones while the list does not say, for a name it knows', () => {
+            const name = 'claude-opus-5-5';
+            const list = (maxTokens?: number, maxContextTokens?: number) => ({ ...says(maxTokens, maxContextTokens), id: name });
+            const spec = lookupModelSpec(name)!;
+            const known = resolveProviderModel({ name }, provider, list(1000, 32000)) as AIModel;
+            const silent = refresh({ ...known, maxTokens: 1000 }, provider, list()) as AIModel;
+            expect(silent).toMatchObject({ maxTokens: spec.maxTokens, maxContextTokens: spec.maxContextTokens });
+            expect(refresh(silent, provider, list(2000, 64000))).toMatchObject({ maxTokens: 2000, maxContextTokens: 64000 });
         });
 
         it.each([

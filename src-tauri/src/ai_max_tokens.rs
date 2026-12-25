@@ -69,6 +69,8 @@ pub struct SavedLimits {
     pub context_chosen: bool,
     /// The context window the provider gave for this model.
     pub server_context: Option<u32>,
+    /// The provider told what this model can do, so the catalog does not count.
+    pub server_read: bool,
 }
 
 fn positive(value: &Value) -> Option<u32> {
@@ -132,6 +134,7 @@ impl SavedLimits {
             context: positive(&entry["maxContextTokens"]),
             context_chosen: entry["maxContextTokensChosen"] == true,
             server_context: positive(&entry["providerCapabilities"]["maxContextTokens"]),
+            server_read: entry["providerCapabilities"].is_object(),
         }
     }
 }
@@ -191,7 +194,8 @@ pub fn resolve_max_tokens(
 }
 
 /// The context window of a model: the smaller of the saved one and the
-/// catalog's, or `None` when neither says. The catalog says nothing of a model
+/// catalog's, or `None` when neither says. For a model read from its provider
+/// it is the saved one, as in the app. The catalog says nothing of a model
 /// behind a custom address: there its figure, saved by the app when the model
 /// was added, counts only when the user or the server gave it too.
 pub fn context_tokens(
@@ -206,6 +210,9 @@ pub fn context_tokens(
                 || limits.context == limits.server_context
                 || limits.context != table
         });
+    }
+    if limits.server_read {
+        return limits.context;
     }
     table.into_iter().chain(limits.context).min()
 }
@@ -316,6 +323,7 @@ mod tests {
                 context: Some(200000),
                 context_chosen: true,
                 server_context: Some(300000),
+                server_read: true,
             }
         );
         // The local server is one, however its address was written in the app.
@@ -354,6 +362,7 @@ mod tests {
                 context: positive(&case["context"]),
                 context_chosen: case["chosen"] == true,
                 server_context: positive(&case["server"]),
+                server_read: case["read"] == true,
                 ..SavedLimits::default()
             };
             let got = context_tokens(&provider, case["model"].as_str().unwrap(), &limits);
