@@ -837,7 +837,7 @@ export function formatProviderError(
         hint = t('ai.errorAuth');
     } else if (errLower.includes('quota') || errLower.includes('rate limit')) {
         hint = t('ai.errorRateLimit');
-    } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection')) {
+    } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection') || errLower.includes('stream ended before')) {
         hint = t('ai.errorNetwork');
     } else if (errLower.includes('unavailable') || errLower.includes('503')) {
         hint = t('ai.errorServiceUnavailable');
@@ -849,4 +849,18 @@ export function formatProviderError(
     const codeLabel = httpCode ? `${httpCode}: ` : '';
 
     return `**Error**: ${codeLabel}${friendlyMsg}${hint && `\n\n${hint}`}`;
+}
+
+/**
+ * The last chunk of a stream that failed holds the error the command is then
+ * rejected with; no other last chunk starts like this.
+ */
+export function streamFailure(chunk: { content: string; done: boolean }): string | null {
+    return chunk.done && chunk.content.startsWith('Error: ') ? chunk.content.slice('Error: '.length) : null;
+}
+
+/** What a reply that failed shows: the text that had arrived, then the error. */
+export function failedReply(arrived: string, rawErr: string, t: (key: string, params?: Record<string, string>) => string): string {
+    const error = formatProviderError(rawErr, t);
+    return arrived.trim() ? `${arrived.trimEnd()}\n\n${error}` : error;
 }

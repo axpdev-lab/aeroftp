@@ -21,6 +21,14 @@ describe('the hint of a provider error', () => {
     });
 
     it.each([
+        'The connection closed before the reply was complete',
+        'Stream ended before provider completion',
+        'Responses stream ended before response.completed',
+    ])('points at the connection for a reply that broke off: %s', error => {
+        expect(hint(error)).toBe('ai.errorNetwork');
+    });
+
+    it.each([
         'This model does not support tools',
         'tools are not supported by this model',
         'tool use is not available for this model',

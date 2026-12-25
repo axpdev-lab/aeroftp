@@ -106,6 +106,152 @@ mod stream_registration_tests {
     }
 }
 
+#[cfg(test)]
+mod reply_end_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct Chunks(Mutex<Vec<StreamChunk>>);
+    impl EventSink for Chunks {
+        fn emit_stream_chunk(&self, _: &str, chunk: &StreamChunk) {
+            self.0.lock().unwrap().push(chunk.clone());
+        }
+        fn emit_tool_progress(&self, _: &crate::ai_core::ToolProgress) {}
+        fn emit_app_control(&self, _: &str, _: &serde_json::Value) {}
+    }
+
+    /// The outcome and the chunks of a reply whose body is `body`, after which
+    /// the server closes the connection.
+    async fn reply(provider: &str, body: &str) -> (Result<(), String>, Vec<StreamChunk>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // The whole request first: closing on unread bytes resets the connection.
+            let mut request = Vec::new();
+            let mut part = [0; 4096];
+            loop {
+                let read = socket.read(&mut part).await.unwrap();
+                request.extend_from_slice(&part[..read]);
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let Some((head, sent)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length: usize = head
+                    .split_once("content-length: ")
+                    .and_then(|(_, rest)| rest.lines().next()?.trim().parse().ok())
+                    .unwrap();
+                if read == 0 || sent.len() >= length {
+                    break;
+                }
+            }
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let request: AIRequest = serde_json::from_value(serde_json::json!({
+            "provider_type": provider, "model": "fixture", "api_key": "fixture-key",
+            "base_url": format!("http://{address}"),
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .unwrap();
+        let sink = Chunks::default();
+        let id = format!("reply-end-test-{}", uuid::Uuid::new_v4());
+        let result = ai_chat_stream_with_sink(&sink, request, &id).await;
+        server.await.unwrap();
+        (result, sink.0.into_inner().unwrap())
+    }
+
+    const CUT: &str = "The connection closed before the reply was complete";
+
+    /// The text of a reply in each format, then what its provider ends it with.
+    const FORMATS: [(&str, &str, &str); 6] = [
+        (
+            "custom",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n",
+            "data: [DONE]\n",
+        ),
+        // Without the last event some servers leave out, and without a last newline.
+        (
+            "custom",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+        ),
+        (
+            "custom",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n",
+            "data: [DONE]",
+        ),
+        (
+            "anthropic",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n",
+        ),
+        (
+            "google",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n",
+        ),
+        (
+            "ollama",
+            "{\"message\":{\"content\":\"half\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"\"},\"done\":true}\n",
+        ),
+    ];
+
+    /// The chat showed a reply whose connection had closed half way as if it
+    /// were whole, or an empty one, without a word.
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_is_an_error_and_a_whole_one_is_not() {
+        for (provider, text, end) in FORMATS {
+            let (result, chunks) = reply(provider, text).await;
+            assert_eq!(result, Err(CUT.to_string()), "{provider}: {text}");
+            assert_eq!(chunks[0].content, "half", "{provider}");
+            let last = chunks.last().unwrap();
+            assert!(last.done, "{provider}");
+            assert_eq!(last.content, format!("Error: {CUT}"), "{provider}");
+
+            let (result, chunks) = reply(provider, &format!("{text}{end}")).await;
+            assert_eq!(result, Ok(()), "{provider}: {end}");
+            let said: String = chunks.iter().map(|chunk| chunk.content.as_str()).collect();
+            assert_eq!(said, "half", "{provider}: {end}");
+            // Without a last chunk the chat waits until its timeout.
+            assert_eq!(
+                chunks.iter().filter(|chunk| chunk.done).count(),
+                1,
+                "{provider}: {end}"
+            );
+        }
+    }
+
+    /// Its arguments did not parse, and the call ran with none.
+    #[tokio::test]
+    async fn a_tool_call_that_breaks_off_is_not_run() {
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"local_list\",\"arguments\":\"{\\\"path\\\": \\\"/a\"}}]}}]}\n";
+        let (result, chunks) = reply("custom", call).await;
+        assert_eq!(result, Err(CUT.to_string()));
+        assert!(chunks.iter().all(|chunk| chunk.tool_calls.is_none()));
+        let (result, chunks) = reply("custom", &format!("{call}data: [DONE]\n")).await;
+        assert_eq!(result, Ok(()));
+        assert!(chunks.iter().any(|chunk| chunk.tool_calls.is_some()));
+    }
+
+    #[test]
+    fn a_reply_the_user_stopped_or_gemini_blocked_did_not_break_off() {
+        assert!(reply_end(false, &AtomicBool::new(true)).is_ok());
+        assert!(reply_end(false, &AtomicBool::new(false)).is_err());
+        assert!(gemini_finished(
+            &serde_json::json!({"promptFeedback": {"blockReason": "SAFETY"}})
+        ));
+        assert!(!gemini_finished(
+            &serde_json::json!({"candidates": [{"finishReason": ""}]})
+        ));
+    }
+}
+
 /// Maximum SSE buffer size (50 MB) to prevent unbounded memory growth
 const MAX_BUFFER_SIZE: usize = 50 * 1024 * 1024;
 
@@ -373,6 +519,31 @@ async fn stream_openai_responses(
     crate::openai_responses::responses_stream_end(cancelled, state.completed()).map_err(Into::into)
 }
 
+/// A provider names why a reply ended in its last event; before that the field
+/// is missing, null or empty.
+fn says_finished(reason: &serde_json::Value) -> bool {
+    reason.as_str().is_some_and(|reason| !reason.is_empty())
+}
+
+/// A prompt Gemini blocks is answered without a candidate that could end.
+fn gemini_finished(event: &serde_json::Value) -> bool {
+    says_finished(&event["candidates"][0]["finishReason"])
+        || says_finished(&event["promptFeedback"]["blockReason"])
+}
+
+/// `ended`: the provider said that the reply was over. A body that stops before
+/// that is a connection closed early: it is an error, and no tool call it had
+/// begun is run.
+fn reply_end(
+    ended: bool,
+    cancel: &AtomicBool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if ended || cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    Err("The connection closed before the reply was complete".into())
+}
+
 // OpenAI-compatible SSE streaming (OpenAI, xAI, OpenRouter, Custom)
 async fn stream_openai(
     client: &Client,
@@ -576,6 +747,7 @@ async fn stream_openai(
     let mut raw_buffer: Vec<u8> = Vec::new();
     let mut accumulated_tool_calls: Vec<PartialToolCall> = Vec::new();
     let mut done_emitted = false;
+    let mut ended = false;
     let mut had_reasoning = false;
     let mut stream_input_tokens: Option<u32> = None;
     let mut stream_output_tokens: Option<u32> = None;
@@ -616,6 +788,7 @@ async fn stream_openai(
                     cache_read_input_tokens: None,
                 },
             );
+            ended = true;
             break;
         }
 
@@ -674,12 +847,14 @@ async fn stream_openai(
                         },
                     );
                     done_emitted = true;
+                    ended = true;
                 }
                 continue;
             }
 
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                    ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -763,9 +938,10 @@ async fn stream_openai(
     if !buffer.trim().is_empty() {
         let line = buffer.trim().to_string();
         if line == "data: [DONE]" {
-            done_emitted = true;
+            ended = true;
         } else if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(
@@ -788,6 +964,8 @@ async fn stream_openai(
             }
         }
     }
+
+    reply_end(ended, cancel)?;
 
     // Ensure done is always emitted even if stream closes without [DONE]
     if !done_emitted {
@@ -970,6 +1148,7 @@ async fn stream_anthropic(
     let mut cache_read_input_tokens: Option<u32> = None;
     let mut is_thinking = false;
     let mut done_emitted = false;
+    let mut ended = false;
 
     loop {
         let chunk = tokio::select! {
@@ -1007,6 +1186,7 @@ async fn stream_anthropic(
                     cache_read_input_tokens: None,
                 },
             );
+            ended = true;
             break;
         }
 
@@ -1134,6 +1314,7 @@ async fn stream_anthropic(
                             current_tool_index = None;
                         }
                         "message_delta" => {
+                            ended |= says_finished(&event["delta"]["stop_reason"]);
                             if let Some(usage) = event["usage"].as_object() {
                                 output_tokens = usage
                                     .get("output_tokens")
@@ -1190,6 +1371,7 @@ async fn stream_anthropic(
                                 },
                             );
                             done_emitted = true;
+                            ended = true;
                         }
                         _ => {}
                     }
@@ -1205,7 +1387,7 @@ async fn stream_anthropic(
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
                 let event_type = event["type"].as_str().unwrap_or("");
                 if event_type == "message_stop" {
-                    done_emitted = true;
+                    ended = true;
                 }
                 // Emit final text delta if present
                 if event_type == "content_block_delta" {
@@ -1230,6 +1412,8 @@ async fn stream_anthropic(
             }
         }
     }
+
+    reply_end(ended, cancel)?;
 
     // Ensure done is always emitted even if stream closes without message_stop
     if !done_emitted {
@@ -1390,6 +1574,7 @@ async fn stream_gemini(
     let mut tool_call_counter: usize = 0;
     let mut input_tokens: Option<u32> = None;
     let mut gemini_was_thinking = false;
+    let mut ended = false;
     let mut output_tokens: Option<u32> = None;
 
     loop {
@@ -1428,6 +1613,7 @@ async fn stream_gemini(
                     cache_read_input_tokens: None,
                 },
             );
+            ended = true;
             break;
         }
 
@@ -1441,6 +1627,7 @@ async fn stream_gemini(
 
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                    ended |= gemini_finished(&parsed);
                     // Extract text parts + code execution parts
                     if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
                         for part in parts {
@@ -1583,6 +1770,7 @@ async fn stream_gemini(
         let line = buffer.trim().to_string();
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
+                ended |= gemini_finished(&parsed);
                 if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
                     for part in parts {
                         // Detect Gemini thinking/reasoning parts
@@ -1695,6 +1883,8 @@ async fn stream_gemini(
         }
     }
 
+    reply_end(ended, cancel)?;
+
     // Final done event (always emitted for Gemini)
     sink.emit_stream_chunk(
         stream_id,
@@ -1794,6 +1984,7 @@ async fn stream_ollama(
                     cache_read_input_tokens: None,
                 },
             );
+            done_emitted = true;
             break;
         }
 
@@ -1880,6 +2071,8 @@ async fn stream_ollama(
             }
         }
     }
+
+    reply_end(done_emitted, cancel)?;
 
     // Ensure done is always emitted even if stream closes prematurely
     if !done_emitted {

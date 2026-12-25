@@ -23,7 +23,7 @@ import { sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
-import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, isFailoverWorthy } from './aiChatUtils';
+import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 import { joinToolOutcomes, resultReportsFailure, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
@@ -2834,6 +2834,20 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     let resolveStream: () => void;
                     const streamDone = new Promise<void>(resolve => { resolveStream = resolve; });
 
+                    // The backend tells of a failure twice, with the last chunk and by
+                    // rejecting the command, in either order: the first one is shown,
+                    // under the text that had arrived.
+                    const failStream = (rawErr: string, error: unknown = rawErr) => {
+                        if (streamError === null) {
+                            streamError = error;
+                            streamContent = failedReply(streamContent, rawErr, t);
+                            setMessages(prev => prev.map(m =>
+                                m.id === msgId ? { ...m, content: streamContent } : m
+                            ));
+                        }
+                        resolveStream();
+                    };
+
                     // Listen for stream chunks (with thinking + tool calls support).
                     // createTauriListener returns a synchronous disposer and internally
                     // guards the late-resolution race: if the component unmounts or
@@ -2866,6 +2880,13 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         }
                         if (chunk.thinking_done || chunk.content || chunk.done) endThinking();
 
+                        const failure = streamFailure(chunk);
+                        if (failure !== null) {
+                            streamProduced = true;
+                            failStream(failure);
+                            return;
+                        }
+
                         // Handle content
                         if (chunk.content) {
                             streamProduced = true;
@@ -2891,13 +2912,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     // Fire the stream command (don't await its completion for unlisten)
                     invoke('ai_chat_stream', { request: aiRequest, streamId }).catch((err: unknown) => {
                         if (autoStopRef.current || activeTurnRef.current !== turnScope) { resolveStream(); return; }
-                        const rawErr = err instanceof Error ? err.message : String(err);
-                        streamError = err;
-                        streamContent = formatProviderError(rawErr, t);
-                        setMessages(prev => prev.map(m =>
-                            m.id === msgId ? { ...m, content: streamContent } : m
-                        ));
-                        resolveStream();
+                        failStream(err instanceof Error ? err.message : String(err), err);
                     });
 
                     // Wait for the done event with timeout, then unlisten.

@@ -15,7 +15,7 @@ const backend = vi.hoisted(() => ({
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
     /** The chunks of a streamed answer, and the listener they go to. */
-    stream: [] as Array<Record<string, unknown>>, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
+    stream: [] as Array<Record<string, unknown>>, streamError: undefined as string | undefined, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
 }));
 const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
@@ -43,7 +43,11 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'grant_ai_tool_approval') return backend.grant();
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
     if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
-    if (command === 'ai_chat_stream') { backend.stream.forEach(payload => backend.listener?.({ payload })); return undefined; }
+    if (command === 'ai_chat_stream') {
+        backend.stream.forEach(payload => backend.listener?.({ payload }));
+        if (backend.streamError) throw backend.streamError;
+        return undefined;
+    }
     if (command === 'execute_ai_tool') return backend.tool(args ?? {});
     if (command === 'ai_delegate_local') return backend.delegate();
     return undefined;
@@ -249,6 +253,31 @@ describe('the thinking time of a streamed answer', () => {
         await send('think');
         expect(reply().content).toBe('hi');
         expect(reply().thinkingDuration).toBeUndefined();
+    });
+});
+
+describe('a streamed answer that breaks off', () => {
+    const CUT = 'The connection closed before the reply was complete';
+    const SAID = `**Error**: ${CUT}\n\nai.errorNetwork`;
+    const last = { content: `Error: ${CUT}`, done: true };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        backend.settings = JSON.stringify(settings);
+        backend.streamError = CUT;
+    });
+    afterEach(() => { backend.streamError = undefined; });
+
+    it.each([
+        ['with the text that had arrived', [{ content: 'half ' }, { content: 'a reply' }, last], `half a reply\n\n${SAID}`],
+        ['when only the thinking had arrived', [{ content: '', thinking: 'hm' }, last], SAID],
+        ['when the command fails before its last chunk is read', [{ content: 'half' }], `half\n\n${SAID}`],
+    ])('says so once, %s', async (_, chunks, shown) => {
+        backend.stream = chunks;
+        await send('talk');
+        expect(chat.said.slice(-1)[0].content).toBe(shown);
+        expect(sent('ai_chat_stream')).toHaveLength(1);
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName !== 'rag_index')).toHaveLength(0);
     });
 });
 
