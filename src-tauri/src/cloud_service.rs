@@ -608,6 +608,9 @@ pub struct CloudService {
     fail_keepboth_rename: bool,
     #[cfg(test)]
     fail_keepboth_placement: bool,
+    /// Runs on the file a KeepBoth download has just put in place.
+    #[cfg(test)]
+    after_keepboth_placement: Option<fn(&Path)>,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
     #[cfg(test)]
@@ -871,6 +874,8 @@ impl CloudService {
             fail_keepboth_rename: false,
             #[cfg(test)]
             fail_keepboth_placement: false,
+            #[cfg(test)]
+            after_keepboth_placement: None,
             receipt_root_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_root_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -919,7 +924,6 @@ impl CloudService {
         crate::windows_packaging::is_packaged()
     }
 
-    #[cfg(not(windows))]
     fn hash_regular_file_sha256(path: &Path) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
@@ -983,8 +987,25 @@ impl CloudService {
                 file_index,
                 usn: None,
                 content_sha256,
+                change_time: None,
             })
         }
+    }
+
+    /// [`Self::capture_local_proof`] with the content read on every disk: two
+    /// looks at a file that was moved in between cannot compare their USN.
+    fn capture_content_proof(
+        path: &Path,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        let mut proof = Self::capture_local_proof(path)?;
+        if proof.content_sha256.is_none() {
+            let content = Self::hash_regular_file_sha256(path)?;
+            if !proof.is_unchanged_in(&Self::capture_local_proof(path)?) {
+                return None;
+            }
+            proof.content_sha256 = Some(content);
+        }
+        Some(proof)
     }
 
     /// [`Self::capture_local_proof`] for a scan or a plan, which on Windows
@@ -1055,11 +1076,11 @@ impl CloudService {
                     return Ok(Some(proof));
                 }
                 // No USN on this volume: the content takes its place, read now
-                // from the file that still has the scan's identity and version.
+                // from the file nothing was saved in since the scan, by its
+                // size, its date and, where the disk has one, its change time.
                 Self::capture_local_proof(&config.local_folder.join(local_rel))
                     .filter(|now| {
-                        now.can_authorize_a_replacement()
-                            && proof.matches_identity_and_version(now)
+                        now.can_authorize_a_replacement() && proof.is_unchanged_in(now)
                     })
                     .map(Some)
                     .ok_or_else(|| {
@@ -1643,6 +1664,18 @@ impl CloudService {
                 to_persist.push((relative_path.to_string(), bp));
             }
         }
+        self.announce_kept_backups(config, relative_path, to_persist);
+    }
+
+    /// Save the notice of each previous copy kept on disk, `(file, copy)`, so
+    /// it is shown until the user confirms it, after a restart too. One already
+    /// saved or confirmed is not repeated.
+    fn announce_kept_backups(
+        &self,
+        config: &CloudConfig,
+        relative_path: &str,
+        to_persist: Vec<(String, String)>,
+    ) {
         if !to_persist.is_empty() {
             let local_str = config.local_folder.to_string_lossy().into_owned();
             if let Err(e) = self.persist_recovery_notices_checked(
@@ -5940,7 +5973,12 @@ impl CloudService {
         if self.fail_keepboth_placement {
             return Err(std::io::Error::other("injected placement failure"));
         }
-        download_stage::publish(staged, to, &download_stage::Destination::Absent)
+        let placed = download_stage::publish(staged, to, &download_stage::Destination::Absent);
+        #[cfg(test)]
+        if let Some(hook) = self.after_keepboth_placement {
+            hook(to);
+        }
+        placed
     }
 
     /// Authoritatively confirm that `remote_path` already exists as a real
@@ -6902,6 +6940,17 @@ impl CloudService {
                                         }
                                     }
                                 }
+                                if let crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+                                    backup_path: Some(kept),
+                                    ..
+                                } = &err
+                                {
+                                    self.announce_kept_backups(
+                                        config,
+                                        &comparison.relative_path,
+                                        vec![(comparison.relative_path.clone(), kept.clone())],
+                                    );
+                                }
                                 self.note_pending_reconciliation();
                                 self.note_retry_full_scan();
                                 return Err(err.message().to_string());
@@ -7018,7 +7067,7 @@ impl CloudService {
                                     remote_info.modified,
                                 );
                                 if Self::should_collect_verified_proofs() {
-                                    staged_kb_proof = Self::capture_local_proof(&staging_path);
+                                    staged_kb_proof = Self::capture_content_proof(&staging_path);
                                 }
                                 match self.place_keepboth_download(&staging_path, &local_path) {
                                     Ok(false) => {
@@ -7158,7 +7207,7 @@ impl CloudService {
                         // Certify ONLY the verified downloaded remote copy at
                         // `local_rel`, never the unsynced conflict copy set aside.
                         if Self::should_collect_verified_proofs() {
-                            let installed_proof = Self::capture_local_proof(&local_path);
+                            let installed_proof = Self::capture_content_proof(&local_path);
                             if let (Some(staged), Some(installed)) =
                                 (staged_kb_proof, installed_proof)
                             {
@@ -14560,7 +14609,7 @@ pub(crate) mod baseline_tests {
 
     /// Whether a folder without permissions refuses a look inside. Not to root,
     /// which reads it anyway: a test that closes one has nothing to see there.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn a_folder_can_be_closed() -> bool {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();

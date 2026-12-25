@@ -1687,6 +1687,7 @@ fn version_proof_desktop_ini_hardlink_and_badge_ordering_gates() {
         file_index: Some(42),
         usn: Some(9001),
         content_sha256: None,
+        change_time: None,
     };
     assert!(valid.has_authoritative_windows_proof());
     assert!(!VerifiedLocalProof { usn: None, ..valid }.has_authoritative_windows_proof());
@@ -1822,6 +1823,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         file_index: Some(10),
         usn: Some(50),
         content_sha256: None,
+        change_time: None,
     };
     let staged = VerifiedLocalProof {
         size: 200,
@@ -1830,6 +1832,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         file_index: Some(20),
         usn: Some(60),
         content_sha256: None,
+        change_time: None,
     };
 
     #[derive(Default)]
@@ -2188,6 +2191,7 @@ fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
         file_index: Some(99),
         usn: None,
         content_sha256: Some(hash_a),
+        change_time: None,
     };
     let no_usn_b = VerifiedLocalProof {
         content_sha256: Some(hash_b),
@@ -2256,6 +2260,7 @@ fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
         file_index: Some(1),
         usn: Some(10),
         content_sha256: Some(hash_a),
+        change_time: None,
     };
     let proof_b = VerifiedLocalProof {
         size: 10,
@@ -2264,6 +2269,7 @@ fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
         file_index: Some(2),
         usn: Some(20),
         content_sha256: Some(hash_b),
+        change_time: None,
     };
     let mut acc = PackagedRootVerifiedEntryAccumulator::default();
     // Pair 1 verifies `shared.txt` at version A and `only1.txt`.
@@ -2387,4 +2393,85 @@ fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
     ));
     assert!(!acc_ntfs.has_diverged_paths());
     assert_eq!(acc_ntfs.into_verified_entries().len(), 1);
+}
+
+/// On a disk without NTFS USNs a file saved again after the scan, with the same
+/// size and the date put back, shows by its change time.
+#[test]
+fn a_save_after_the_scan_shows_without_a_usn() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::VerifiedLocalProof;
+    const SECOND: i128 = 1_000_000_000;
+    let date = 1_700_000_000 * SECOND;
+    let scanned = VerifiedLocalProof {
+        size: 4,
+        modified_nanos: Some(date),
+        volume_serial: Some(7),
+        file_index: Some(99),
+        usn: None,
+        content_sha256: None,
+        change_time: Some(500),
+    };
+    let read_now = VerifiedLocalProof {
+        content_sha256: Some([1; 32]),
+        ..scanned
+    };
+    assert!(scanned.is_unchanged_in(&read_now), "setup: the same file");
+    for changed in [Some(501), None] {
+        let saved = VerifiedLocalProof {
+            change_time: changed,
+            ..read_now
+        };
+        assert!(
+            scanned.matches_identity_and_version(&saved),
+            "setup: size and date say nothing"
+        );
+        assert!(!scanned.is_unchanged_in(&saved), "saved: {changed:?}");
+    }
+}
+
+/// Where the disk says nothing but the date, a file dated around the look may
+/// get the same date from the next save: its content has to be read.
+#[test]
+fn a_look_around_the_date_of_a_file_asks_for_its_content() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::VerifiedLocalProof;
+    const SECOND: i128 = 1_000_000_000;
+    let date = 1_700_000_000 * SECOND;
+    let only_a_date = VerifiedLocalProof {
+        size: 4,
+        modified_nanos: Some(date),
+        volume_serial: Some(7),
+        file_index: Some(99),
+        usn: None,
+        content_sha256: None,
+        change_time: None,
+    };
+    for (since_the_date, hides) in [
+        (0, true),
+        (2 * SECOND, true),
+        (-2 * SECOND, true),
+        (60 * SECOND, false),
+        (-60 * SECOND, false),
+    ] {
+        assert_eq!(
+            only_a_date.may_hide_a_later_save(date + since_the_date),
+            hides,
+            "looked at {since_the_date} ns after its date"
+        );
+    }
+    for says_more in [
+        VerifiedLocalProof {
+            change_time: Some(500),
+            ..only_a_date
+        },
+        VerifiedLocalProof {
+            content_sha256: Some([1; 32]),
+            ..only_a_date
+        },
+        VerifiedLocalProof {
+            usn: Some(9),
+            ..only_a_date
+        },
+    ] {
+        assert!(!says_more.may_hide_a_later_save(date), "{says_more:?}");
+    }
 }

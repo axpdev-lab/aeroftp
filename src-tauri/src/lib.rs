@@ -27943,6 +27943,10 @@ struct PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover, FRestart> 
     restart_after_refusal: FRestart,
 }
 
+/// How long a move of the root waits for a "Sync now" to end, as long as the
+/// stop of the background worker waits for that one.
+const SYNC_END_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Orchestrates a packaged (MSIX) AeroCloud settings save when moving or
 /// disabling an active sync root, strictly validating the current on-disk
 /// config before touching the worker or filesystem, completing old-root
@@ -28015,7 +28019,13 @@ where
         stopped?;
         let was_running = owed.is_some();
         let effective_old_root = stored.local_folder.clone();
+        // A "Sync now" runs outside the worker. The stop above tells it to end
+        // too, but not before the file it is on.
+        let no_sync = CloudSyncGuard::acquire_within(SYNC_END_WAIT).await.ok_or(
+            "A sync is still running; folder change not saved. Try again when it has ended",
+        )?;
         if let Err(restore_err) = restore_old_root(effective_old_root).await {
+            drop(no_sync);
             // Old config is still intact on disk. Re-activate if worker was running
             // so the user can retry cleanly or click Disable on the intact root,
             // surfacing any reload or reactivation error alongside `restore_err`.
@@ -28045,7 +28055,9 @@ where
 
         // Step 3: Commit the new config under the config file lock (which again
         // validates against any concurrent external edit).
-        match commit_save(config, read_as).await {
+        let committed = commit_save(config, read_as).await;
+        drop(no_sync);
+        match committed {
             Ok(saved) => Ok((saved, was_running)),
             Err(save_err) => {
                 // Save failed AFTER old-root restore succeeded: recover directly
@@ -29753,6 +29765,19 @@ impl CloudSyncGuard {
             SYNC_RUNS.fetch_add(1, Ordering::SeqCst);
             Some(CloudSyncGuard(()))
         }
+    }
+
+    /// [`Self::acquire`], waiting up to `wait` for the sync that runs to end.
+    async fn acquire_within(wait: std::time::Duration) -> Option<Self> {
+        let free = async {
+            loop {
+                if let Some(guard) = Self::acquire() {
+                    return guard;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(wait, free).await.ok()
     }
 }
 
@@ -31925,7 +31950,7 @@ async fn stop_background_sync_noting_epoch(
 mod background_sync_quit_guard_tests {
     use super::*;
 
-    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    pub(crate) static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
@@ -31953,12 +31978,29 @@ mod background_sync_quit_guard_tests {
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
     }
 
-    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    /// The state the app starts from: no worker, no restart owed, no stop since
+    /// the last one a test asked for. The barrier of the badges only goes up,
+    /// so the count does not start again from 0.
     async fn as_at_startup() {
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        let stops = sync_badge::current_packaged_stop_epoch_barrier();
+        BACKGROUND_SYNC_STOP_EPOCH.store(stops, Ordering::SeqCst);
         *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
         *restart_owed() = None;
+    }
+
+    /// The badges of a worker started after a stop are published, whatever the
+    /// tests before this one did.
+    #[tokio::test]
+    async fn a_worker_started_after_a_stop_publishes_its_badges() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        note_background_sync_stop();
+        note_background_sync_stop();
+        as_at_startup().await;
+        let epoch = note_background_sync_stop();
+        let root = format!("c:/test/after-a-stop-{}", uuid::Uuid::new_v4().simple());
+        let seq = sync_badge::record_packaged_badge_publication_seq(&root, Some(epoch));
+        assert_eq!(seq, 1);
     }
 
     /// Run a worker whose last transfer ends when the returned handle is notified.
@@ -32101,6 +32143,37 @@ mod background_sync_quit_guard_tests {
         assert!(restarted(recovery).await);
         assert_eq!(*restart_owed(), None);
         stop_what_runs().await;
+    }
+
+    /// A "Sync now" still on a file keeps the old root as it is: the move is
+    /// refused before the root is touched, and nothing is saved.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_move_does_not_touch_the_root_under_a_running_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let sync_now = CloudSyncGuard::acquire().expect("setup: no sync runs");
+        let touched = Err("the old root was touched".to_string());
+        let (moved, _) = move_the_root(std::time::Duration::from_secs(5), touched).await;
+        drop(sync_now);
+        let refusal = moved.unwrap_err();
+        assert!(refusal.contains("still running"), "{refusal}");
+    }
+
+    /// One that ends in time only delays the move, which leaves the way free
+    /// for the next sync.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_move_waits_for_a_sync_that_ends() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let sync_now = CloudSyncGuard::acquire().expect("setup: no sync runs");
+        let ended = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            drop(sync_now);
+        });
+        let (moved, _) = move_the_root(std::time::Duration::from_secs(5), Ok(())).await;
+        assert!(ended.is_finished(), "moved while the sync was running");
+        assert!(moved.is_ok(), "{moved:?}");
+        assert!(CloudSyncGuard::acquire().is_some(), "the way is free again");
     }
 
     /// The old root is not given back and its recovery fails too: AeroCloud is
@@ -35510,6 +35583,7 @@ mod background_sync_quit_guard_tests {
         use std::path::PathBuf;
         use std::sync::atomic::AtomicUsize;
 
+        let _serial = TEST_SERIALIZE.lock().await;
         let make_cfg = |folder: &str| CloudConfig {
             enabled: true,
             local_folder: PathBuf::from(folder),
@@ -35707,7 +35781,6 @@ mod background_sync_quit_guard_tests {
         //     draining worker handle is still held. The move MUST be refused
         //     and `restore_old_root` MUST NOT be called.
         {
-            let _serial = TEST_SERIALIZE.lock().await;
             let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
             {
                 let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
@@ -36206,6 +36279,8 @@ mod background_sync_quit_guard_tests {
         use std::path::Path;
         use std::time::{Duration, Instant};
 
+        // The move takes the sync guard, which the tests of this module share.
+        let _serial = TEST_SERIALIZE.lock().await;
         // 1. Holding CLOUD_LIFECYCLE_LOCK during a root move blocks a concurrent
         //    Start/Resume until the move finishes and commits the new root.
         let root_move_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
@@ -36581,6 +36656,7 @@ mod background_sync_quit_guard_tests {
             file_index: None,
             usn: None,
             content_sha256: Some([0x5a; 32]),
+            change_time: None,
         };
         let make_scope = |outcome: RootBadgeOutcome| PackagedSyncScopeSnapshot {
             rule_sets: Vec::new(),

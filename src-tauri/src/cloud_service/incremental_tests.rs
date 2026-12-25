@@ -4070,6 +4070,7 @@ fn record_aeroignore_raw_preserves_absent_and_empty_snapshots() {
         file_index: Some(1),
         usn: Some(10),
         content_sha256: None,
+        change_time: None,
     };
     let make_entry = |p: String| crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
         relative_path: p,
@@ -4358,21 +4359,23 @@ async fn incremental_identical_file_with_older_baseline_records_verified_proof()
     assert!(!svc.take_pending_reconciliation());
 }
 
-/// Serialize full-sync tests that touch the SQLite sync index against sibling
-/// tests that temporarily swap `XDG_CONFIG_HOME` under `crate::test_env::lock()`
-/// (without mutating the process environment itself, so unrelated tests running
-/// in parallel never observe a disappearing temporary config directory).
+/// [`with_isolated_index`] for a body given as a closure.
 fn run_with_isolated_sync_index<F, Fut>(f: F)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let _env = crate::test_env::lock();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(f());
+    with_isolated_index(async move { f().await });
+}
+
+/// The full syncs of these tests save their index in a folder of their own,
+/// never in the one of the user who runs them.
+#[test]
+fn the_index_of_an_isolated_test_is_in_a_temporary_folder() {
+    run_with_isolated_sync_index(|| async {
+        let index = crate::sync::sync_index_dir().unwrap();
+        assert!(index.starts_with(std::env::temp_dir()), "{index:?}");
+    });
 }
 
 /// Group 6 regression: a rejected remote `mkdir` on an empty local directory
@@ -4975,6 +4978,55 @@ async fn incremental_rejects_same_size_same_mtime_replacement_during_remote_stat
         svc.take_needs_retry_full_scan(),
         "diverged planning proof must request retry reconciliation"
     );
+}
+
+/// Review of #1749: the file a KeepBoth download puts in place is certified
+/// only with the content that was downloaded. An edit made right after, with the
+/// size and the date of the download, is not. Only on NTFS did it pass: any
+/// other disk compares the content anyway, so this is red on Windows alone.
+#[test]
+fn a_keepboth_download_edited_at_once_is_not_certified() {
+    let _store = StoreProofs::hold();
+    with_isolated_index(async {
+        for edited in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let plan = root.path().join("plan.txt");
+            let config = CloudConfig {
+                conflict_strategy: ConflictStrategy::KeepBoth,
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
+            std::fs::write(&plan, b"local edit").unwrap();
+            set_mtime(&plan, SYNCED_AT + 400);
+            remote.put("/remote/plan.txt", b"remote", SYNCED_AT + 500);
+            let mut svc = CloudService::new();
+            if edited {
+                svc.after_keepboth_placement = Some(|path| {
+                    let date = std::fs::metadata(path).unwrap().modified().unwrap();
+                    std::fs::write(path, b"edited").unwrap();
+                    filetime::set_file_mtime(path, filetime::FileTime::from_system_time(date))
+                        .unwrap();
+                });
+            }
+            svc.init(config.clone()).await;
+            svc.perform_incremental_sync_with_provider(
+                &mut remote,
+                work(prep(&config, &index, &["plan.txt"])),
+                None,
+            )
+            .await
+            .unwrap();
+            let expected: &[u8] = if edited { b"edited" } else { b"remote" };
+            assert_eq!(std::fs::read(&plan).unwrap(), expected, "setup");
+            let certified = svc
+                .take_cycle_verified_entries()
+                .iter()
+                .any(|entry| entry.relative_path == "plan.txt");
+            assert_eq!(certified, !edited, "edited {edited}");
+        }
+    });
 }
 
 /// P1 finding 3 regression: guarded staged download preserves both a
@@ -6129,6 +6181,66 @@ fn packaged_download_artifact_reservation_is_symmetric_and_leaves_unpackaged_int
     });
 }
 
+/// Review of #1749: on a volume without USNs the content of the file a download
+/// replaces is read when the download starts, and it stands for the scan only
+/// if nothing was saved since. A save that keeps size and date shows by the
+/// change time, and the download is refused.
+#[test]
+fn a_download_does_not_replace_a_file_saved_after_the_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let file = root.path().join("doc.txt");
+    std::fs::write(&file, b"edited").unwrap();
+    set_mtime(&file, SYNCED_AT);
+    let row = crate::sync::FileComparison {
+        relative_path: "doc.txt".to_string(),
+        local_info: Some(crate::sync::FileInfo {
+            name: "doc.txt".to_string(),
+            path: file.to_string_lossy().to_string(),
+            size: 6,
+            modified: std::fs::metadata(&file)
+                .unwrap()
+                .modified()
+                .ok()
+                .map(DateTime::<Utc>::from),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        }),
+        baseline_key: None,
+        recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
+        local_relative_path: None,
+        remote_relative_path: None,
+        name_match_blocked: false,
+        status: SyncStatus::RemoteNewer,
+        remote_info: None,
+        is_dir: false,
+        sync_reason: String::new(),
+        previously_synced: true,
+    };
+    let now = CloudService::capture_local_proof(&file).unwrap();
+    let svc = CloudService::new();
+    // What a scan of such a volume has: no USN and no content.
+    let scanned = |change_time| {
+        svc.record_local_proof(
+            "doc.txt",
+            crate::cloud_filter_packaged_policy::VerifiedLocalProof {
+                usn: None,
+                content_sha256: None,
+                change_time,
+                ..now
+            },
+        );
+        svc.expected_download_destination_proof(&config, &row, "doc.txt")
+    };
+    if now.usn.is_none() {
+        assert_eq!(scanned(now.change_time), Ok(Some(now)), "setup: unchanged");
+    }
+    let refused = scanned(Some(1)).expect_err("a file saved since is kept");
+    assert!(refused.contains("changed after the scan"), "{refused}");
+}
+
 /// N6 regression: when an `Identical` file (via `record_verified_identical_files`)
 /// OR an `Identical` directory (via full-scan `SyncStatus::Identical` skip branch)
 /// lacks a matching local proof (e.g. edited between metadata collection and
@@ -6157,6 +6269,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
             file_index: Some(42),
             usn: Some(10),
             content_sha256: None,
+            change_time: None,
         };
         svc.record_local_proof("doc.txt", stale_proof);
         let scanned_info = crate::sync::FileInfo {
@@ -7285,6 +7398,25 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
                 svc_post_fail.take_wrote_local_files(),
                 "successful promotion followed by verification failure MUST mark wrote_local_files=true"
             );
+            // The previous copy is announced from now on, not only once a later
+            // cycle settles the file.
+            let kept: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"old-local-copy"))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                kept.len(),
+                1,
+                "setup: the previous copy is on disk: {kept:?}"
+            );
+            assert_eq!(
+                crate::sync::list_pending_recovery_backup_notices(&local_str, &cfg.remote_folder)
+                    .unwrap(),
+                [("verify_fail.txt".to_string(), kept[0].clone())],
+                "the kept copy is announced"
+            );
 
             // 5c. Initially ABSENT destination whose promotion succeeds (backup_path: None)
             //     and post-install verification fails: must still mark wrote_local_files=true
@@ -7533,8 +7665,9 @@ fn round5_fallback_ack_filtering_and_keepboth_pre_promotion_mutations() {
         }
 
         // R5-2d: Download fails + rollback rename fails -> wrote_local_files == true, fence stays active.
+        // Not as root, which renames in a read-only folder anyway.
         #[cfg(unix)]
-        {
+        if crate::cloud_service::baseline_tests::a_folder_can_be_closed() {
             use std::os::unix::fs::PermissionsExt;
             let root = tempfile::tempdir().unwrap();
             let sub = root.path().join("sub");
