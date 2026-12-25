@@ -5594,6 +5594,8 @@ mod windows_tests {
     /// The app stopped while it was replacing a synced file: the user's version
     /// is left under its internal name, still a cloud item, and the next cycle
     /// marks it as left out. Disable gives it back as a plain file, unchanged.
+    /// This checks what the user gets, not our restore: on Windows Server 2022
+    /// it passes without it too, for a copy that nobody has open.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn live_a_recovery_copy_is_a_plain_file_after_disable() {
