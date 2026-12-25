@@ -29336,15 +29336,35 @@ fn emit_stop_status(app: &AppHandle, status: &'static str, message: &'static str
         while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        if a_later_run_reported(stopped_run) {
-            return;
-        }
-        let (event, badge) = stop_ended_event();
-        if let Some(badge) = badge {
-            tray_badge::update_tray_badge(&app, badge);
-        }
-        let _ = app.emit("cloud-sync-status", event);
+        report_stop_end(stopped_run, || {
+            let (event, badge) = stop_ended_event();
+            if let Some(badge) = badge {
+                tray_badge::update_tray_badge(&app, badge);
+            }
+            let _ = app.emit("cloud-sync-status", event);
+        });
     });
+}
+
+/// One report at a time, of a cycle or of a stop: the interface keeps the last
+/// one, so a stop that found nothing newer has to say so before a newer cycle
+/// speaks, not after it.
+static STATUS_REPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `report`, the end of the cycle that runs now.
+fn report_cycle_end(report: impl FnOnce()) {
+    let _one = STATUS_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    LAST_REPORTED_RUN.store(SYNC_RUNS.load(Ordering::SeqCst), Ordering::SeqCst);
+    report();
+}
+
+/// Run `report`, the end of the stop of `stopped_run`, unless a later cycle
+/// has reported since.
+fn report_stop_end(stopped_run: u64, report: impl FnOnce()) {
+    let _one = STATUS_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if !a_later_run_reported(stopped_run) {
+        report();
+    }
 }
 
 /// Whether a cycle that began after `stopped_run` has reported its end: what it
@@ -29418,8 +29438,10 @@ async fn finish_background_cycle(
         .await;
     }
 
-    LAST_REPORTED_RUN.store(SYNC_RUNS.load(Ordering::SeqCst), Ordering::SeqCst);
-    if let Some(app) = app {
+    report_cycle_end(|| {
+        let Some(app) = app else {
+            return;
+        };
         let (status, badge) = cycle_end_status(stopped, !result.errors.is_empty());
         tray_badge::update_tray_badge(app, badge);
 
@@ -29431,7 +29453,7 @@ async fn finish_background_cycle(
             }),
         );
         let _ = app.emit("cloud_sync_complete", result);
-    }
+    });
 }
 
 /// What one pair runs in a cycle of the background worker.
@@ -33319,6 +33341,28 @@ mod background_sync_quit_guard_tests {
             drop(second);
             assert!(a_later_run_reported(stopped_run), "a newer end is lost");
         });
+    }
+
+    /// CodeRabbit 5051091367 on #1789: the stop found no newer cycle, that
+    /// cycle ended and said so, and the stop spoke over it.
+    #[test]
+    fn a_newer_cycle_speaks_after_a_stop_that_is_speaking() {
+        let _serial = TEST_SERIALIZE.blocking_lock();
+        drop(CloudSyncGuard::acquire().expect("setup: no other sync"));
+        let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
+        let _newer = CloudSyncGuard::acquire().expect("setup: free again");
+        let said = std::sync::Mutex::new(Vec::new());
+        let say = |who| said.lock().unwrap().push(who);
+        std::thread::scope(|threads| {
+            report_stop_end(stopped_run, || {
+                threads.spawn(|| report_cycle_end(|| say("cycle")));
+                // Time for the cycle to speak first, if nothing holds it.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                say("stop");
+            });
+        });
+        report_stop_end(stopped_run, || say("a stop too late"));
+        assert_eq!(*said.lock().unwrap(), ["stop", "cycle"]);
     }
 
     /// The event that ends "Stopping" is never held back: with AeroCloud on
