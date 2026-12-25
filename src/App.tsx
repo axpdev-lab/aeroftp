@@ -1616,6 +1616,9 @@ const App: React.FC = () => {
   // Holds the connection (`quotaConnectionRef`) the unlock runs on: one left
   // behind does not hold back the unlock of the connection that took over.
   const overlayUnlockInFlightRef = useRef<number | false>(false);
+  // The connection whose pending unlock was asked from the badge: the panel
+  // stays on its folder, where a connect opens the Remote Path.
+  const overlayUnlockInPlaceRef = useRef<number | null>(null);
   // Moved when an unlock was left behind and its tab was not: it is tried again.
   const [overlayUnlockRetry, setOverlayUnlockRetry] = useState(0);
   // Activity-log entry id for the live "Opening encrypted overlay" -> green
@@ -5183,6 +5186,7 @@ const App: React.FC = () => {
           }
           // Fall back to the full re-derive + decrypt animation, exactly as before.
           overlayReloadedVaultRef.current = null;
+          overlayUnlockInPlaceRef.current = connection;
           setPendingOverlayUnlock(savedId);
         }
       })();
@@ -7686,7 +7690,10 @@ const App: React.FC = () => {
         // release here; on a no-op/failure we also stop waiting.
         if (overlayUnlockInFlightRef.current === connection) overlayUnlockInFlightRef.current = false;
         // A connect that found the tab already open keeps it, on a new count.
-        if (!isCurrent() && latestActiveSessionId() === tabId) setOverlayUnlockRetry((n) => n + 1);
+        if (!isCurrent() && latestActiveSessionId() === tabId) {
+          if (overlayUnlockInPlaceRef.current === connection) overlayUnlockInPlaceRef.current = quotaConnectionRef.current;
+          setOverlayUnlockRetry((n) => n + 1);
+        }
       }
       if (!cancelled && !activated && isCurrent()) {
         // No overlay (or unlock failed): undo anything maybeAutoUnlock armed AND
@@ -7801,8 +7808,14 @@ const App: React.FC = () => {
     const reloadScope = activeSess?.cryptOverlay?.remoteScope || null;
     const scopeNonEmpty = normCryptScope(reloadScope) !== '';
     const remotePath = activeSess?.serverInitialPath || '';
-    const initialLandingOpts = scopeNonEmpty
-      ? { initialLandingPath: remotePath }
+    // Unlocked from the badge, the panel stays where it is (#390): moved to the
+    // Remote Path, the next upload would land outside the encrypted folder, in
+    // the clear. Inside the folder the re-anchor decides; outside it, that is
+    // the folder on screen.
+    const inPlace = overlayUnlockInPlaceRef.current === quotaConnectionRef.current;
+    const landing = inPlace ? currentRemotePath : remotePath;
+    const initialLandingOpts = scopeNonEmpty && !(inPlace && isWithinCryptScope(reloadScope, currentRemotePath))
+      ? { initialLandingPath: landing }
       : undefined;
     void (async () => {
       try {

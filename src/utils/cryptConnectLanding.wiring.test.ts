@@ -50,7 +50,7 @@ async function landingFor(session: FakeSession): Promise<{ initialLandingPath?: 
     return execute(landingBlock(), {
         sessions: [session],
         activeSessionId: session.id,
-        normCryptScope,
+        normCryptScope, isWithinCryptScope, currentRemotePath: '/', overlayUnlockInPlaceRef: { current: null }, quotaConnectionRef: { current: 1 },
     }, 'return initialLandingOpts;');
 }
 
@@ -751,6 +751,7 @@ describe('the unlock after a connect', () => {
         const setOverlayUnlockRetry = vi.fn();
         const applied: string[] = [];
         const inFlight: { current: number | false } = { current: stillRunning };
+        const inPlace = { current: 4 };
         const maybeAutoUnlockProfileOverlay = vi.fn(async (profile: string, isCurrent?: () => boolean) => {
             during?.(live, inFlight);
             if (!isCurrent || isCurrent()) applied.push(profile);
@@ -758,12 +759,12 @@ describe('the unlock after a connect', () => {
         });
         await execute(PHASE_1, {
             useEffect: (effect: () => void) => { effect(); }, isConnected: true, pendingOverlayUnlock: 'p', aeroCryptVaultId: null, rcloneCryptVaultId: null,
-            overlayUnlockInFlightRef: inFlight, sessions: [active], activeSessionId: active.id, maybeAutoUnlockProfileOverlay,
+            overlayUnlockInFlightRef: inFlight, overlayUnlockInPlaceRef: inPlace, sessions: [active], activeSessionId: active.id, maybeAutoUnlockProfileOverlay,
             quotaConnectionRef: { get current() { return live.connection; } }, remoteConnectPhaseVersionRef: { get current() { return live.phase; } }, latestActiveSessionId: () => live.active,
             connectListingLogIdRef: { current: null }, overlaySuppressedRef: { current: false }, loadSavedServerProfiles: async () => [], overlayUnlockRetry: 0, setOverlayUnlockRetry, ...shown,
         }, '');
         await new Promise((resolve) => setTimeout(resolve, 0));
-        return { applied, shown, inFlight, setOverlayUnlockRetry };
+        return { applied, shown, inFlight, inPlace, setOverlayUnlockRetry };
     }
 
     it('opens the overlay of the tab that asked for it', async () => {
@@ -795,7 +796,9 @@ describe('the unlock after a connect', () => {
     });
 
     it('tries again when a connect found the tab already open and kept it', async () => {
-        const { applied, setOverlayUnlockRetry } = await afterConnect({ id: 'new', savedServerId: 'p' }, (live) => { live.connection++; });
+        const { applied, inPlace, setOverlayUnlockRetry } = await afterConnect({ id: 'new', savedServerId: 'p' }, (live) => { live.connection++; });
+        // Asked from the badge, it still leaves the panel where it is.
+        expect(inPlace.current).toBe(5);
         expect(applied).toEqual([]);
         expect(setOverlayUnlockRetry).toHaveBeenCalledOnce();
         expect(PHASE_1).toMatch(/rcloneCryptVaultId, overlayUnlockRetry\]\);/);
@@ -824,6 +827,59 @@ describe('the unlock after a connect', () => {
         const names = ['dropQuotaRefresh', 'setStorageQuota', 'setActiveSessionId', 'setIsSyncNavigation', 'setSyncBasePaths', 'setAeroVaultOverlaySession', 'setIsConnected'];
         await execute(app.slice(from, app.indexOf('\n  });', from)), { quotaVersionRef: { current: 0 }, quotaConnectionRef: { current: 0 }, ...Object.fromEntries(names.map((name) => [name, vi.fn()])), ...shown }, '');
         for (const setter of Object.values(shown)) expect(setter).toHaveBeenCalledExactlyOnceWith(null);
+    });
+});
+
+describe('the unlock from the badge once the key was cleared', () => {
+    const PHASE_2 = part('  // P3.3 (phase 2)', '  // Every FOREGROUND remote listing must show the spinner');
+    const TOGGLE = part('  const toggleActiveCryptOverlay = () => {', '  // While a transfer runs on this connection');
+    const POSITION = part('  const positionWrappedProviderAtScope = async (', '  // Cheap, side-effect-free probe');
+
+    /** A session on an encrypted `/Vault`, Remote Path `/`, its panel on `folder`. Answers the folder it is on once unlocked. */
+    async function unlockedOn(folder: string, by: 'badge' | 'connect', { inView = true, connections = [4, 4] } = {}) {
+        const [clicked, unlocked] = connections;
+        const session = { id: 'tab', savedServerId: 'p', cryptOverlayKind: 'aerocrypt', cryptOverlayScope: '/Vault', serverInitialPath: '/', cryptOverlay: { remoteScope: '/Vault' } };
+        const backend = { cwd: folder };
+        const pending = vi.fn();
+        const connection = { current: clicked };
+        const invoke = vi.fn(async (command: string, args?: { path: string }) => {
+            if (command === 'provider_rearm_cached_crypt_overlay') throw new Error('no key');
+            if (command === 'provider_change_dir') backend.cwd = args!.path;
+            if (command === 'provider_crypt_cwd_in_view') return inView && isWithinCryptScope('/Vault', backend.cwd);
+            return 7;
+        });
+        const context = {
+            invoke, sessions: [session], activeSessionId: 'tab', currentRemotePath: folder, quotaConnectionRef: connection, overlayUnlockInPlaceRef: { current: null as number | null },
+            normCryptScope, normLandingPath, isWithinCryptScope, isOverlayOfProfile, isTargetChangedRefusal: () => false, getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/Vault' }),
+            lockedOverlayProfile: null, overlayBadgeDecrypting: false, openAdHocCryptUnlock: vi.fn(), overlayReloadedVaultRef: { current: null as string | null },
+            useEffect: (effect: () => void) => { effect(); }, loadRemoteFiles: async () => ({ files: [], current_path: backend.cwd }), settleOverlayReloadLog: vi.fn(),
+            setPendingOverlayUnlock: pending, setLockedOverlayProfile: vi.fn(), setOverlayDecrypting: vi.fn(), aeroCryptVaultId: null as string | null, rcloneCryptVaultId: null,
+            applyProviderCryptOverlay: async () => '/Vault', cryptOverlaySentinel: () => 'v', setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), bindSessionCryptOverlay: vi.fn(), notify: { error: vi.fn() }, t: (key: string) => key,
+        };
+        if (by === 'badge') {
+            await execute(`${TOGGLE}\ntoggleActiveCryptOverlay();`, context, '');
+            await vi.waitFor(() => expect(pending).toHaveBeenCalledWith('p'));
+        }
+        connection.current = unlocked;
+        await execute(`${POSITION}\nawait activateProviderCryptOverlay({ savedServerId: 'p' }, { kind: 'aerocrypt' });\n${PHASE_2}`, { ...context, pendingOverlayUnlock: 'p', aeroCryptVaultId: 'v' }, '');
+        await vi.waitFor(() => expect(pending).toHaveBeenLastCalledWith(null));
+        return backend.cwd;
+    }
+
+    it.each(['/Vault', '/Vault/x1y2', '/Plain', '/'])('leaves the panel on %s', async (folder) => {
+        expect(await unlockedOn(folder, 'badge')).toBe(folder);
+    });
+
+    it('goes to the encrypted folder from one it hides', async () => {
+        expect(await unlockedOn('/Vault/in the clear', 'badge', { inView: false })).toBe('/Vault');
+    });
+
+    it('still opens a connect on the Remote Path', async () => {
+        expect(await unlockedOn('/Vault', 'connect')).toBe('/');
+    });
+
+    it('opens the Remote Path on a connection made after the click', async () => {
+        expect(await unlockedOn('/Vault', 'badge', { connections: [4, 5] })).toBe('/');
     });
 });
 
