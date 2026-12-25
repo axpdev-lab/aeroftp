@@ -2701,13 +2701,24 @@ async fn export_bridge_profiles_for_owner(
                     continue;
                 }
                 // The start folder as the profile opens it, for every source.
-                let filled_entry = match with_filled_start_folders(entry) {
+                let mut filled_entry = match with_filled_start_folders(entry) {
                     Ok(filled) => filled,
                     Err(reason) => {
                         skipped.push(json!({ "name": name, "reason": reason }));
                         continue;
                     }
                 };
+                // rclone opens it through an alias written from this option. A
+                // folder is no secret: it goes out without credentials and
+                // with the vault locked too.
+                if source == "rclone" && matches!(proto.as_str(), "kdrive" | "dosya") {
+                    let mut opts = filled_entry.get("options").cloned();
+                    let start = filled_entry.get("initialPath").and_then(|v| v.as_str());
+                    inject_rclone_path_export_options(&mut opts, &proto, start);
+                    if let Some(o) = opts {
+                        filled_entry["options"] = o;
+                    }
+                }
                 let entry = &filled_entry;
                 // #128-D: rclone OAuth-token exports need the vaulted token plus
                 // the BYO client_id/secret injected into `options` before the
@@ -2734,9 +2745,6 @@ async fn export_bridge_profiles_for_owner(
                         inject_rclone_proton_export_options(&mut opts, st, read_user, &proto, &id);
                         inject_rclone_onedrive_export_options(&mut opts, st, read_user, &proto, &id);
                         let initial_path = e.get("initialPath").and_then(|v| v.as_str());
-                        if proto == "kdrive" || proto == "dosya" {
-                            inject_rclone_path_export_options(&mut opts, &proto, initial_path);
-                        }
                         inject_rclone_zoho_export_options(&mut opts, &proto, initial_path);
                         if proto == "zohoworkdrive" {
                             ensure_zoho_rclone_root_folder(&mut opts, &id, read_user).await;
@@ -3753,6 +3761,67 @@ mod tests {
             let mut opts = Some(json!({ "bucket": "ws_team" }));
             inject_rclone_path_export_options(&mut opts, "dosya", root);
             assert!(opts.as_ref().unwrap().get("initial_path").is_none());
+        }
+    }
+
+    /// The start folder of a Dosya or kDrive profile is no secret: the file
+    /// holds it whether credentials were asked for or not, and whether the
+    /// vault is open or locked. rclone's kDrive remote cannot be written
+    /// without its token, so that one is exported with credentials only.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the test locks serialize the environment
+    async fn a_start_folder_is_exported_without_credentials_or_vault() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "bridge_commands::tests::a_start_folder_is_exported_without_credentials_or_vault",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("start-folder-export").unwrap();
+        CredentialStore::unlock_with_master("start-folder-export", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let profile = |id: &str, options: Value| {
+            json!([{
+                "id": id, "name": id, "host": "", "port": 443, "username": "api-key",
+                "protocol": id, "providerId": id, "initialPath": "/docs", "options": options
+            }])
+            .to_string()
+        };
+        let dosya = profile("dosya", json!({ "bucket": "ws_1" }));
+        let kdrive = profile("kdrive", json!({ "drive_id": "12345" }));
+        for (id, servers, credentials, vault) in [
+            ("dosya", &dosya, false, None),
+            ("dosya", &dosya, false, Some(&store)),
+            ("dosya", &dosya, true, None),
+            ("dosya", &dosya, true, Some(&store)),
+            ("kdrive", &kdrive, true, None),
+            ("kdrive", &kdrive, true, Some(&store)),
+        ] {
+            let case = format!("{id}, credentials {credentials}, vault {}", vault.is_some());
+            let path = dir.path().join(format!("{case}.conf"));
+            let out = export_bridge_profiles(
+                "rclone",
+                servers,
+                credentials,
+                &path.to_string_lossy(),
+                vault,
+                |_, _| Some("fixture-token".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["exported"], 1, "{case}: {out}");
+            let conf = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                conf.contains(&format!("type = alias\nremote = {id}:docs\n")),
+                "the start folder is missing: {case}: {conf}"
+            );
+            assert_eq!(conf.contains("fixture-token"), credentials, "{case}");
         }
     }
 
