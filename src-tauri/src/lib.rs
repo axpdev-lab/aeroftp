@@ -31757,7 +31757,7 @@ async fn stop_background_sync_noting_epoch(
 mod background_sync_quit_guard_tests {
     use super::*;
 
-    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    pub(crate) static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
@@ -31785,12 +31785,29 @@ mod background_sync_quit_guard_tests {
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
     }
 
-    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    /// The state the app starts from: no worker, no restart owed, no stop since
+    /// the last one a test asked for. The barrier of the badges only goes up,
+    /// so the count does not start again from 0.
     async fn as_at_startup() {
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        let stops = sync_badge::current_packaged_stop_epoch_barrier();
+        BACKGROUND_SYNC_STOP_EPOCH.store(stops, Ordering::SeqCst);
         *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
         *restart_owed() = None;
+    }
+
+    /// The badges of a worker started after a stop are published, whatever the
+    /// tests before this one did.
+    #[tokio::test]
+    async fn a_worker_started_after_a_stop_publishes_its_badges() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        note_background_sync_stop();
+        note_background_sync_stop();
+        as_at_startup().await;
+        let epoch = note_background_sync_stop();
+        let root = format!("c:/test/after-a-stop-{}", uuid::Uuid::new_v4().simple());
+        let seq = sync_badge::record_packaged_badge_publication_seq(&root, Some(epoch));
+        assert_eq!(seq, 1);
     }
 
     /// Run a worker whose last transfer ends when the returned handle is notified.

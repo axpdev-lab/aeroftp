@@ -1728,8 +1728,9 @@ mod stop_tests {
     /// stop while it still holds the lock, so it can end at its next file.
     #[test]
     fn a_commit_in_progress_learns_of_a_stop() {
-        let _env = crate::test_env::lock();
-        let epoch = current_packaged_stop_epoch_barrier() + 1;
+        // The stops of the tests are counted in one place, and they take turns.
+        let _serial = crate::background_sync_quit_guard_tests::TEST_SERIALIZE.blocking_lock();
+        let epoch = crate::note_background_sync_stop();
         assert!(
             !packaged_commit_is_stopped(Some(epoch)),
             "setup: no stop yet"
@@ -1737,7 +1738,7 @@ mod stop_tests {
         let guard = PACKAGED_BADGE_COMMIT_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let stop = std::thread::spawn(move || invalidate_packaged_badge_state_for_stop(epoch + 1));
+        let stop = std::thread::spawn(crate::note_background_sync_stop);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !packaged_commit_is_stopped(Some(epoch)) {
             assert!(
