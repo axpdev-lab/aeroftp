@@ -1819,9 +1819,22 @@ enum UploadAttemptFailure {
     Provider(crate::providers::ProviderError),
     TimedOut(u64),
     Cancelled,
+    /// Stopped or timed out once the provider had asked the server to end the
+    /// upload: the file may be there.
+    Unconfirmed,
 }
 
 impl UploadAttemptFailure {
+    /// Whether the file may be stored whatever stopped the upload, so a Stop
+    /// does not make it a plain cancellation.
+    fn is_unconfirmed(&self) -> bool {
+        match self {
+            Self::Unconfirmed => true,
+            Self::Provider(error) => crate::providers::was_applied(error),
+            Self::TimedOut(_) | Self::Cancelled => false,
+        }
+    }
+
     fn into_failure(self) -> TransferFailure {
         use crate::providers::ProviderError;
         let (mut failure, uncertain) = match self {
@@ -1831,6 +1844,11 @@ impl UploadAttemptFailure {
                     "Transfer cancelled by user",
                     false,
                 );
+            }
+            Self::Unconfirmed => {
+                let kind = crate::transfer_domain::TransferFailureKind::SessionUnconfirmed;
+                let message = crate::transfer_domain::user_facing_transfer_failure_message(&kind);
+                return TransferFailure::new(kind, message, false);
             }
             Self::Provider(error) => {
                 // Preserve typed redaction for permanent refusals. Classification
@@ -2011,7 +2029,7 @@ impl ProviderUploadExecutor {
                 TransferOutcome::Success
             }
             Err(error) => {
-                if self.cancel_token.is_cancelled() {
+                if self.cancel_token.is_cancelled() && !error.is_unconfirmed() {
                     return self.failed_upload(entry, "Transfer cancelled by user".into());
                 }
                 self.emit_upload_failure(entry, error.into_failure())
@@ -2123,7 +2141,10 @@ impl ProviderUploadExecutor {
                     fallback_reason: None,
                 });
             }));
+        // An upload clears the finish state of the one before it when it starts.
+        let mut started = false;
         let upload_fut = tokio::time::timeout(Duration::from_secs(eff_timeout), async {
+            started = true;
             if self.no_clobber {
                 provider
                     .upload_if_absent(&local_path, &remote_path, progress)
@@ -2132,7 +2153,7 @@ impl ProviderUploadExecutor {
                 provider.upload(&local_path, &remote_path, progress).await
             }
         });
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = cancel_race.cancelled() => Err(UploadAttemptFailure::Cancelled),
             res = upload_fut => match res {
@@ -2141,6 +2162,14 @@ impl ProviderUploadExecutor {
                 Ok(Err(error))=>Err(UploadAttemptFailure::Provider(error)),
                 Err(_) => Err(UploadAttemptFailure::TimedOut(eff_timeout)),
             },
+        };
+        match outcome {
+            Err(UploadAttemptFailure::Cancelled | UploadAttemptFailure::TimedOut(_))
+                if started && provider.finish_was_in_flight() =>
+            {
+                Err(UploadAttemptFailure::Unconfirmed)
+            }
+            outcome => outcome,
         }
     }
 
@@ -3790,6 +3819,7 @@ mod tests {
         cancel_during_prepare: Option<CancellationToken>,
         cancel_after_commit: Option<CancellationToken>,
         managed: bool,
+        finish_in_flight: bool,
     }
 
     /// What the fake's `stat` does when it has no scripted ranges.
@@ -4021,6 +4051,11 @@ mod tests {
                 }
             }
             Ok(())
+        }
+        fn finish_was_in_flight(&self) -> bool {
+            self.upload_script
+                .as_ref()
+                .is_some_and(|script| script.finish_in_flight)
         }
         fn supports_upload_if_absent(&self) -> bool {
             true
@@ -5314,6 +5349,49 @@ mod tests {
                 executor.take_transfer_attempts("flaky"),
                 (when != "before").then_some(1)
             );
+        }
+    }
+
+    /// A Stop or a timeout after the provider asked the server to end the
+    /// upload: the file may be there, so it is neither cancelled nor a plain
+    /// timeout. A Stop before the upload starts is a cancellation, whatever the
+    /// upload before it left behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_upload_stopped_while_it_ends_is_unconfirmed() {
+        use crate::transfer_domain::TransferFailureKind;
+        for when in ["stop", "timeout", "before"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = CancellationToken::new();
+            let mut provider = FlakyDownloadProvider::fail_first(0);
+            provider.upload_script = Some(UploadScript {
+                cancel_after_commit: (when == "stop").then(|| cancel.clone()),
+                stall_after_commit: when == "timeout",
+                finish_in_flight: true,
+                ..UploadScript::default()
+            });
+            let executor = retry_upload_executor(cancel.clone());
+            let entry = retry_entry(dir.path());
+            if when == "before" {
+                // Straight to the attempt: the check at the start would see it.
+                cancel.cancel();
+                let attempt = executor
+                    .upload_attempt(&mut provider, &entry, "flaky", 2)
+                    .await;
+                assert!(matches!(attempt, Err(UploadAttemptFailure::Cancelled)));
+                assert_eq!(provider.upload_calls, 0);
+                continue;
+            }
+            let outcome = executor.execute_with_provider(entry, &mut provider).await;
+            let TransferOutcome::Failed(failure) = outcome else {
+                panic!("{when}: {outcome:?}");
+            };
+            assert_eq!(
+                failure.kind,
+                TransferFailureKind::SessionUnconfirmed,
+                "{when}: {failure:?}"
+            );
+            assert!(!failure.retryable, "{when}");
+            assert_eq!(provider.upload_calls, 1, "{when}");
         }
     }
 

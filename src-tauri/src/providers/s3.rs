@@ -765,7 +765,9 @@ impl MultipartAbortGuard {
 
 impl Drop for MultipartAbortGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        // Dropped while the end of the upload is on its way, or is being looked
+        // for: the server may be making the object, so the upload stays.
+        if !self.armed || self.provider.finish_was_in_flight() {
             return;
         }
         let provider = self.provider.clone();
@@ -1198,6 +1200,13 @@ pub struct S3Provider {
     /// and does not name what it made. Shared like the sessions above, and
     /// dropped with the upload.
     multipart_starts: Arc<std::sync::Mutex<HashMap<String, (u64, std::time::Instant)>>>,
+    /// Whether the request that ends an upload in parts has left and its
+    /// outcome is not known. The object may be there already, so a Stop then
+    /// aborts nothing, and the upload is unconfirmed. One per transfer session
+    /// (`clone_for_transfer`), cleared when an upload begins.
+    finish_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// The flag of the batch executor, raised with the one above.
+    finish_dispatched: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Keys uploaded this session while directory markers are skipped, and when.
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
     /// write-back. Shared across clones of this provider.
@@ -2256,6 +2265,8 @@ impl S3Provider {
             connected: false,
             multipart_baselines: Arc::new(std::sync::Mutex::new(HashMap::new())),
             multipart_starts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            finish_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            finish_dispatched: Arc::new(std::sync::Mutex::new(None)),
             recent_markerless_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             marker_source_validations: HashMap::new(),
             #[cfg(test)]
@@ -4440,6 +4451,7 @@ impl S3Provider {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         carried: Option<&HashMap<String, String>>,
     ) -> Result<(), ProviderError> {
+        self.set_finish_in_flight(false);
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -6323,6 +6335,7 @@ impl S3Provider {
             extra_headers,
             None,
             &mut false,
+            None,
         )
         .await
     }
@@ -6339,7 +6352,8 @@ impl S3Provider {
     ///
     /// `unanswered` is set when the request left and no answer came, so the
     /// server may have acted on it. After any other error it stays as it was:
-    /// nothing was sent, or the server answered.
+    /// nothing was sent, or the server answered. `on_send` runs right before
+    /// each send, after the wait for the request limiter.
     #[allow(clippy::too_many_arguments)]
     async fn s3_request_bytes(
         &self,
@@ -6350,6 +6364,7 @@ impl S3Provider {
         extra_headers: &[(&str, &str)],
         budget: Option<&mut u32>,
         unanswered: &mut bool,
+        on_send: Option<&(dyn Fn() + Sync)>,
     ) -> Result<reqwest::Response, ProviderError> {
         use sha2::{Digest, Sha256};
 
@@ -6413,6 +6428,9 @@ impl S3Provider {
             self.sign_request(method.as_str(), &url, &mut headers, &payload_hash)?;
 
         let build_request = || {
+            if let Some(on_send) = on_send {
+                on_send();
+            }
             let mut request = self.client.request(method.clone(), &url);
             for (key, value) in headers.iter() {
                 request = request.header(key, value);
@@ -7495,6 +7513,7 @@ impl S3Provider {
                     &[],
                     Some(&mut remaining),
                     &mut false,
+                    None,
                 )
                 .await?;
             let status = response.status().as_u16();
@@ -7649,7 +7668,8 @@ impl S3Provider {
     /// there, so the destination is read ([`Self::confirm_upload_made`]): the
     /// end is the upload done, or an error that says it is unconfirmed
     /// ([`super::was_applied`]). The caller aborts the upload after any other
-    /// error, and leaves it alone after that one.
+    /// error, and leaves it alone after that one. `finish_in_flight` stays
+    /// raised from the send to that end, and after an unconfirmed one.
     async fn complete_multipart_upload_internal(
         &self,
         key: &str,
@@ -7657,27 +7677,51 @@ impl S3Provider {
         parts: &[(u32, String)],
         begun: Option<(u64, std::time::Instant)>,
     ) -> Result<Option<String>, S3DeltaError> {
-        let (accepted, why) = match self
-            .complete_multipart_upload_answered(key, upload_id, parts)
-            .await?
-        {
-            PartsDone::Confirmed(etag) => return Ok(etag),
-            PartsDone::Accepted(why) => (begun, why),
-            PartsDone::Unconfirmed(why) => (None, why),
-        };
-        self.confirm_upload_made(key, parts, accepted, &why).await?;
-        // The ETag stays unknown: what a later read names is no receipt.
-        Ok(None)
+        let ended: Result<Option<String>, S3DeltaError> = async {
+            let on_send = || self.set_finish_in_flight(true);
+            let (accepted, why) = match self
+                .complete_multipart_upload_answered(key, upload_id, parts, Some(&on_send))
+                .await?
+            {
+                PartsDone::Confirmed(etag) => return Ok(etag),
+                PartsDone::Accepted(why) => (begun, why),
+                PartsDone::Unconfirmed(why) => (None, why),
+            };
+            self.confirm_upload_made(key, parts, accepted, &why).await?;
+            // The ETag stays unknown: what a later read names is no receipt.
+            Ok(None)
+        }
+        .await;
+        if !matches!(&ended, Err(S3DeltaError::Provider(e)) if super::was_applied(e)) {
+            self.set_finish_in_flight(false);
+        }
+        ended
+    }
+
+    /// Raise or clear `finish_in_flight`. The batch executor clears its own
+    /// flag, once it knows what the end was.
+    fn set_finish_in_flight(&self, in_flight: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.finish_in_flight.store(in_flight, SeqCst);
+        let dispatched = self
+            .finish_dispatched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let (true, Some(flag)) = (in_flight, dispatched.as_ref()) {
+            flag.store(true, SeqCst);
+        }
     }
 
     /// CompleteMultipartUpload, and what its answer proves. When that is not
     /// the object made, the caller looks for it before it says anything: the
-    /// upload may be complete. A request that never left is an error.
+    /// upload may be complete. A request that never left is an error. `on_send`
+    /// runs right before it leaves.
     async fn complete_multipart_upload_answered(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
+        on_send: Option<&(dyn Fn() + Sync)>,
     ) -> Result<PartsDone, S3DeltaError> {
         // Build XML body
         let mut xml = String::from("<CompleteMultipartUpload>");
@@ -7699,6 +7743,7 @@ impl S3Provider {
                 &[],
                 None,
                 &mut unanswered,
+                on_send,
             )
             .await;
         let response = match sent {
@@ -8244,7 +8289,7 @@ impl S3Provider {
         // that of another client is not taken for the copy.
         let completed = 'end: {
             let (accepted, why) = match self
-                .complete_multipart_upload_answered(to_key, &upload_id, &parts)
+                .complete_multipart_upload_answered(to_key, &upload_id, &parts, None)
                 .await
             {
                 Ok(PartsDone::Confirmed(_)) => break 'end Ok(()),
@@ -8356,6 +8401,7 @@ impl S3Provider {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         verification: Option<Arc<super::s3_delta_baseline::PreparedDigests>>,
     ) -> Result<Option<S3DeltaCompleted>, S3DeltaError> {
+        self.set_finish_in_flight(false);
         let started = std::time::Instant::now();
         // Derived here and not taken as a parameter, the way
         // `upload_multipart_streaming` does it. The function already has
@@ -11088,6 +11134,7 @@ impl StorageProvider for S3Provider {
         if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
             return Err(refusal);
         }
+        self.set_finish_in_flight(false);
         let key = remote_path.trim_start_matches('/');
         // A full DAG put does not hash the delta grid and does not write a
         // new baseline. That grid only fills the local cache. The part
@@ -11323,8 +11370,29 @@ impl StorageProvider for S3Provider {
         8
     }
 
+    /// The end of an upload is known per session: with one flag for all, the
+    /// next upload of a sibling would clear it while this one still waits.
     fn clone_for_transfer(&self) -> Result<Box<dyn StorageProvider>, ProviderError> {
-        Ok(Box::new(self.clone()))
+        let mut session = self.clone();
+        session.finish_in_flight = Default::default();
+        session.finish_dispatched = Default::default();
+        Ok(Box::new(session))
+    }
+
+    fn finish_was_in_flight(&self) -> bool {
+        self.finish_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        true
+    }
+
+    fn set_finish_dispatch_signal(&mut self, signal: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        *self
+            .finish_dispatched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = signal;
     }
 
     fn list_executor_kind(&self) -> super::ProviderListExecutorKind {
@@ -24555,6 +24623,8 @@ mod tests {
         Answer(u16, &'static str),
         /// The request arrives and is never answered.
         Silence,
+        /// Not even the parts are answered: the end is never asked.
+        NoPart,
     }
 
     /// What that double then shows under the key of the upload.
@@ -24577,14 +24647,33 @@ mod tests {
         ending: Ending,
         shown: Shown,
     ) -> (S3Provider, Arc<std::sync::atomic::AtomicUsize>) {
+        let (provider, aborts, _) = logged_ending_uploads(ending, shown).await;
+        (provider, aborts)
+    }
+
+    /// [`ending_uploads`], with the method and the query of each request the
+    /// double got.
+    async fn logged_ending_uploads(
+        ending: Ending,
+        shown: Shown,
+    ) -> (
+        S3Provider,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = Arc::clone(&aborts);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = Arc::clone(&log);
         let app = axum::Router::new().fallback(axum::routing::any(
             move |req: axum::extract::Request| {
                 let seen = Arc::clone(&seen);
+                let requests = Arc::clone(&requests);
                 async move {
                     let method = req.method().clone();
-                    let starts = req.uri().query().unwrap_or("").starts_with("uploads");
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    requests.lock().unwrap().push(format!("{method} {query}"));
+                    let starts = query.starts_with("uploads");
                     let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
                     let reply = axum::http::Response::builder();
                     let body = match method.as_str() {
@@ -24614,7 +24703,7 @@ mod tests {
                             "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
                         }
                         "POST" => match ending {
-                            Ending::Silence => std::future::pending().await,
+                            Ending::Silence | Ending::NoPart => std::future::pending().await,
                             Ending::Answer(status, body) => {
                                 return reply
                                     .status(status)
@@ -24626,6 +24715,7 @@ mod tests {
                             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             ""
                         }
+                        "PUT" if matches!(ending, Ending::NoPart) => std::future::pending().await,
                         _ => "",
                     };
                     reply
@@ -24646,7 +24736,7 @@ mod tests {
                 .build()
                 .unwrap();
         }
-        (provider, aborts)
+        (provider, aborts, log)
     }
 
     /// The end of an upload in parts that gets no usable answer, or none, does
@@ -24719,6 +24809,11 @@ mod tests {
                 usize::from(expected == "refused"),
                 "{case}"
             );
+            assert_eq!(
+                provider.finish_was_in_flight(),
+                expected == "unconfirmed",
+                "{case}"
+            );
             let handle = provider
                 .begin_multipart_upload("/small", 4, None, None)
                 .await
@@ -24731,6 +24826,152 @@ mod tests {
             assert_eq!(named(&queued), expected, "{case}, queue: {queued:?}");
         });
         futures_util::future::join_all(runs).await;
+    }
+
+    /// The future `work` is dropped, as a Stop does, once the double got a
+    /// request that starts with `reached`.
+    async fn stopped_at<T: std::fmt::Debug>(
+        work: impl std::future::Future<Output = T>,
+        log: &std::sync::Mutex<Vec<String>>,
+        reached: &str,
+    ) {
+        let arrived = async {
+            while !log.lock().unwrap().iter().any(|r| r.starts_with(reached)) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = arrived => {}
+            ended = work => panic!("over before {reached:?}: {ended:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                panic!("no {reached:?}: {:?}", log.lock().unwrap())
+            }
+        }
+    }
+
+    /// A Stop, or a timeout, drops the upload of a file. While its parts are
+    /// sent the upload is aborted. Once its end was asked, and while the object
+    /// is looked for after a lost answer, the server may be making it: nothing
+    /// is aborted, and the session says so until the next upload.
+    #[tokio::test]
+    async fn a_stop_while_an_upload_in_parts_ends_aborts_nothing() {
+        for (ending, reached, aborted) in [
+            (Ending::NoPart, "PUT", true),
+            (Ending::Silence, "POST uploadId", false),
+            (Ending::Answer(504, "<html>late</html>"), "HEAD", false),
+        ] {
+            let (mut provider, aborts, log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let local = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(local.path(), b"data").unwrap();
+            let path = local.path().to_str().unwrap();
+            let upload = provider.upload_multipart_streaming("small", path, 4, None, None);
+            stopped_at(upload, &log, reached).await;
+            // An abort is spawned when the upload is dropped.
+            let mut waited = 0;
+            while aborts.load(std::sync::atomic::Ordering::SeqCst) == 0 && waited < 100 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert_eq!(
+                aborts.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(aborted),
+                "{ending:?}: {:?}",
+                log.lock().unwrap()
+            );
+            assert_eq!(provider.finish_was_in_flight(), !aborted, "{ending:?}");
+            assert!(
+                !provider
+                    .clone_for_transfer()
+                    .unwrap()
+                    .finish_was_in_flight(),
+                "{ending:?}: another session has an end of its own"
+            );
+            provider
+                .begin_multipart_upload("/next", 4, None, None)
+                .await
+                .unwrap();
+            assert!(!provider.finish_was_in_flight(), "{ending:?}: next upload");
+        }
+    }
+
+    /// The same Stop in the queue, whose executor holds the upload: it is told
+    /// the moment the end is asked, reports it as unconfirmed and keeps the
+    /// upload. A refused end is an error, and the upload can be aborted.
+    #[tokio::test]
+    async fn a_stop_while_the_queue_ends_an_upload_in_parts_is_unconfirmed() {
+        use crate::provider_transfer_executor::{
+            ProviderExecutorSessionModel, ProviderUploadExecutor,
+        };
+        use crate::transfer_domain::{TransferEntry, TransferFailureKind};
+        use crate::transfer_orchestrator::TransferExecutor;
+        use crate::transfer_settings::{ResolvedDownloadSegments, ResolvedTransferSettings};
+        const REFUSED: &str = "<Error><Code>InvalidPart</Code></Error>";
+        for (ending, reached) in [
+            (Ending::Silence, Some("POST uploadId")),
+            (Ending::Answer(504, "<html>late</html>"), Some("HEAD")),
+            (Ending::Answer(400, REFUSED), None),
+        ] {
+            let (provider, aborts, log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let stop = tokio_util::sync::CancellationToken::new();
+            let caps = provider.transfer_capabilities();
+            let executor = ProviderUploadExecutor::new(
+                Arc::new(crate::transfer_event_sink::NoopTransferSink),
+                Arc::new(tokio::sync::Mutex::new(Some(
+                    Box::new(provider) as Box<dyn StorageProvider>
+                ))),
+                ResolvedTransferSettings {
+                    requested_max_concurrent: 1,
+                    max_concurrent: 1,
+                    retry_count: 0,
+                    timeout_seconds: 30,
+                    download_segments: ResolvedDownloadSegments::explicit(1),
+                    sftp_download_preset: None,
+                },
+                None,
+                stop.clone(),
+                ProviderExecutorSessionModel::locked(Some(ProviderType::S3)),
+                caps,
+            );
+            let entry = TransferEntry {
+                id: "e1".to_string(),
+                display_name: "small".to_string(),
+                local_path: "small".to_string(),
+                remote_path: "/small".to_string(),
+                size: 4,
+                modified: None,
+            };
+            let handle = MultipartHandle {
+                upload_id: "u1".to_string(),
+                remote_path: "small".to_string(),
+            };
+            let parts = vec![UploadedPart {
+                part_number: 1,
+                etag: "\"8d777f385d3dfec8815d20f7496026dc\"".to_string(),
+            }];
+            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let end = executor.multipart_complete_tracked(&entry, handle, parts, Arc::clone(&sent));
+            let stopping = async {
+                let Some(reached) = reached else { return };
+                while !log.lock().unwrap().iter().any(|r| r.starts_with(reached)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                stop.cancel();
+            };
+            let (failure, ()) = tokio::join!(end, stopping);
+            let failure = failure.unwrap_err();
+            assert_eq!(
+                failure.kind == TransferFailureKind::SessionUnconfirmed,
+                reached.is_some(),
+                "{ending:?}: {failure:?}"
+            );
+            assert_eq!(
+                sent.load(std::sync::atomic::Ordering::SeqCst),
+                reached.is_some(),
+                "{ending:?}: the batch aborts what it drops while this is false"
+            );
+            assert_eq!(aborts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
     }
 
     /// An upload in parts taken up again after a restart does not know when it

@@ -3841,9 +3841,11 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
-    /// Whether aborting a multipart session after `complete_multipart_upload`
-    /// has been dispatched can undo a stored file (e.g. kDrive). Default
-    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    /// Whether a multipart session must be left alone once
+    /// `complete_multipart_upload` has been dispatched: the abort could undo a
+    /// stored file (kDrive), or the file may be there already, and a plain
+    /// `Cancelled` would deny it (S3). Default `false`: ordinary `Cancelled` and
+    /// abort.
     fn abort_after_finish_is_unsafe(&self) -> bool {
         false
     }

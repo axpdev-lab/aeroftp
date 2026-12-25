@@ -378,6 +378,10 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.is_connected()
     }
 
+    fn finish_was_in_flight(&self) -> bool {
+        self.inner.finish_was_in_flight()
+    }
+
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         // Names unchanged; sizes are wire (deferred) sizes. Sync will see
         // reports_exact_size=false and drop size-compare.
