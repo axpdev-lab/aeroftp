@@ -10,6 +10,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { logger } from './logger';
+import { listUsers } from './userPartitions';
 
 // ---------------------------------------------------------------------------
 // Types (mirroring Rust structs)
@@ -173,6 +174,40 @@ function sessionToConversation(data: SessionWithMessages): Conversation {
 // API functions
 // ---------------------------------------------------------------------------
 
+// What the user removed from the history, one conversation or many at a time: a
+// chat still open, or a save under way, does not bring it back.
+const deletedIds = new Set<string>();
+let bulkRemovals = 0;
+let bulkRemovalsRunning = 0;
+/** Moves when conversations are removed in bulk, for {@link removedFromHistory}. */
+export const bulkRemovalCount = (): number => bulkRemovals;
+/** Whether the user removed the conversation or the branch `id`, last seen in the history at the count `seenAt`. */
+export const removedFromHistory = (id: string, seenAt: number): boolean =>
+    deletedIds.has(id) || bulkRemovalsRunning > 0 || bulkRemovals !== seenAt;
+const removeInBulk = async (run: () => Promise<number>, removed: (count: number) => boolean): Promise<number> => {
+    bulkRemovalsRunning += 1;
+    try {
+        const count = await run();
+        if (removed(count)) bulkRemovals += 1;
+        return count;
+    } finally {
+        bulkRemovalsRunning -= 1;
+    }
+};
+
+/** Tells the active account apart from those of another computer, which number theirs alike. Null when it cannot be told. */
+export async function activeAccountKey(): Promise<string | null> {
+    try {
+        const users = await listUsers();
+        const active = users.find(user => user.isActive);
+        if (active) return `${active.id}:${active.createdAt}`;
+        return users.length === 0 ? 'no accounts' : null;
+    } catch (e) {
+        logger.error('Failed to read the active account:', e);
+        return null;
+    }
+}
+
 export async function loadHistory(): Promise<Conversation[]> {
     try {
         const sessions = await invoke<ChatSession[]>('chat_history_list_sessions', {
@@ -233,7 +268,7 @@ export async function saveMessage(
     msg: ConversationMessage,
     provider?: string,
     model?: string,
-): Promise<void> {
+): Promise<boolean> {
     try {
         const chatMsg: ChatMessage = {
             id: msg.id,
@@ -256,8 +291,10 @@ export async function saveMessage(
             provider: provider ?? msg.modelInfo?.providerType ?? null,
             model: model ?? msg.modelInfo?.modelName ?? null,
         });
+        return true;
     } catch (e) {
         logger.error('Failed to save message:', e);
+        return false;
     }
 }
 
@@ -270,9 +307,11 @@ export async function updateSessionTitle(sessionId: string, title: string): Prom
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
+    deletedIds.add(sessionId);
     try {
         await invoke('chat_history_delete_session', { sessionId });
     } catch (e) {
+        deletedIds.delete(sessionId);
         logger.error('Failed to delete session:', e);
     }
 }
@@ -291,7 +330,7 @@ export async function searchHistory(query: string, limit?: number): Promise<Sear
 
 export async function cleanupHistory(retentionDays: number): Promise<number> {
     try {
-        return await invoke<number>('chat_history_cleanup', { retentionDays });
+        return await removeInBulk(() => invoke<number>('chat_history_cleanup', { retentionDays }), count => count > 0);
     } catch (e) {
         logger.error('Failed to cleanup chat history:', e);
         return 0;
@@ -301,7 +340,7 @@ export async function cleanupHistory(retentionDays: number): Promise<number> {
 // F4: Dedicated clear-all, so clearing everything is not a bulk delete with no ids and age 0
 export async function clearAllHistory(): Promise<number> {
     try {
-        return await invoke<number>('chat_history_clear_all');
+        return await removeInBulk(() => invoke<number>('chat_history_clear_all'), () => true);
     } catch (e) {
         logger.error('Failed to clear all chat history:', e);
         return 0;
@@ -325,7 +364,7 @@ export async function createBranch(
     name: string,
     parentMessageId: string,
     messages: BranchMessage[],
-): Promise<void> {
+): Promise<boolean> {
     try {
         await invoke('chat_history_create_branch', {
             sessionId,
@@ -334,8 +373,10 @@ export async function createBranch(
             parentMessageId,
             messages,
         });
+        return true;
     } catch (e) {
         logger.error('Failed to create branch:', e);
+        return false;
     }
 }
 
@@ -355,14 +396,16 @@ export async function switchBranch(
 }
 
 export async function deleteBranch(sessionId: string, branchId: string): Promise<void> {
+    deletedIds.add(branchId);
     try {
         await invoke('chat_history_delete_branch', { sessionId, branchId });
     } catch (e) {
+        deletedIds.delete(branchId);
         logger.error('Failed to delete branch:', e);
     }
 }
 
-export async function saveBranchMessage(branchId: string, msg: ConversationMessage): Promise<void> {
+export async function saveBranchMessage(branchId: string, msg: ConversationMessage): Promise<boolean> {
     try {
         const branchMsg: BranchMessage = {
             id: msg.id,
@@ -383,8 +426,10 @@ export async function saveBranchMessage(branchId: string, msg: ConversationMessa
             branchId,
             message: branchMsg,
         });
+        return true;
     } catch (e) {
         logger.error('Failed to save branch message:', e);
+        return false;
     }
 }
 

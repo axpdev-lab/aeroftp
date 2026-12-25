@@ -1,0 +1,167 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { cleanupHistory, clearAllHistory } from '../../utils/chatHistory';
+import type { Message } from './aiChatTypes';
+import { useAIChatConversations } from './useAIChatConversations';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+
+/** `ai_chat.db` as the backend serves it: a message of a missing conversation is refused. */
+interface Row { id: string; content: string }
+interface Database { sessions: Map<string, { title: string; messages: Row[]; branches: Map<string, Row[]> }> }
+const empty = (): Database => ({ sessions: new Map() });
+let db: Database;
+let users: { id: number; createdAt: number; isActive: boolean }[];
+let failing: string | null;
+
+const upsert = (rows: Row[], { id, content }: Row) => {
+    const row = rows.find((one) => one.id === id);
+    if (row) row.content = content; else rows.push({ id, content });
+};
+const backend = async (command: string, args: Record<string, unknown> = {}): Promise<unknown> => {
+    if (command === failing) throw new Error('database is locked');
+    const { id, sessionId, branchId, title, message, messages } = args as { id: string; sessionId: string; branchId: string; title: string; message: Row; messages: Row[] };
+    const session = db.sessions.get(sessionId);
+    switch (command) {
+        case 'user_partitions_list_users': return users;
+        case 'chat_history_create_session':
+            if (db.sessions.has(id)) throw new Error('UNIQUE constraint failed');
+            db.sessions.set(id, { title, messages: [], branches: new Map() });
+            return {};
+        case 'chat_history_save_message':
+            if (!session) throw new Error('Insert message: FOREIGN KEY constraint failed');
+            return upsert(session.messages, message);
+        case 'chat_history_create_branch':
+            if (!session || session.branches.has(branchId)) throw new Error('constraint failed');
+            return void session.branches.set(branchId, messages.map((row) => ({ ...row })));
+        case 'chat_history_save_branch_message': {
+            const branch = [...db.sessions.values()].map((one) => one.branches.get(branchId)).find(Boolean);
+            if (!branch) throw new Error('Save branch message: FOREIGN KEY constraint failed');
+            return upsert(branch, message);
+        }
+        case 'chat_history_switch_branch': return session?.branches.get(branchId) ?? [];
+        case 'chat_history_get_session':
+            if (!session) throw new Error('Session not found');
+            return {
+                session: { id: sessionId, title: session.title, total_tokens: 0, created_at: 1, updated_at: 1 }, active_branch_id: null,
+                messages: session.messages.map((row) => ({ ...row, session_id: sessionId, role: 'user', tokens_in: 0, tokens_out: 0, model: null, created_at: 1 })),
+                branches: [...session.branches.keys()].map((branch) => ({ id: branch, name: branch, parent_message_id: 'm1', created_at: 1 })),
+            };
+        case 'chat_history_delete_branch': return void session?.branches.delete(branchId);
+        case 'chat_history_delete_session': return void db.sessions.delete(sessionId);
+        case 'chat_history_clear_all': return db.sessions.clear();
+        case 'chat_history_cleanup': { const count = db.sessions.size; db.sessions.clear(); return count; }
+        default: return null;
+    }
+};
+
+const said = (...ids: number[]): Message[] => ids.map((id) => ({ id: `m${id}`, role: 'user', content: `text ${id}`, timestamp: new Date(id) }));
+const ids = (rows?: Row[]) => rows?.map((row) => row.id);
+
+describe('the open conversation and the history on disk', () => {
+    let chat: ReturnType<typeof useAIChatConversations>;
+    let root: Root;
+    const persist = (messages: Message[]) => act(async () => { chat.setMessages(messages); await chat.persistConversation(messages); });
+    const stored = () => ids(db.sessions.get(chat.activeConversationId!)?.messages);
+
+    beforeEach(async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        vi.mocked(invoke).mockImplementation(backend as typeof invoke);
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        db = empty();
+        users = [{ id: 1, createdAt: 100, isActive: true }];
+        failing = null;
+        root = createRoot(document.createElement('div'));
+        const Probe = () => { chat = useAIChatConversations(); return null; };
+        await act(async () => root.render(createElement(Probe)));
+        await persist(said(1, 2));
+        expect(stored()).toEqual(['m1', 'm2']);
+    });
+    afterEach(async () => { await act(async () => root.unmount()); vi.restoreAllMocks(); });
+
+    it('saves again a message whose save failed, and says so until then', async () => {
+        failing = 'chat_history_save_message';
+        await persist(said(1, 2, 3));
+        expect(stored()).toEqual(['m1', 'm2']);
+        expect(chat.historyUnsaved).toBe(true);
+        failing = null;
+        await persist(said(1, 2, 3, 4));
+        expect(stored()).toEqual(['m1', 'm2', 'm3', 'm4']);
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('goes back whole into a history that an import replaced', async () => {
+        db = empty();
+        await persist(said(1, 2, 3));
+        expect(stored()).toEqual(['m1', 'm2', 'm3']);
+        expect(db.sessions.get(chat.activeConversationId!)?.title).toBe('text 1');
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('fills what a shorter copy in the backup lacks', async () => {
+        db.sessions.get(chat.activeConversationId!)!.messages = [{ id: 'm1', content: 'text 1' }];
+        await persist(said(1, 2, 3));
+        expect(stored()?.sort()).toEqual(['m1', 'm2', 'm3']);
+    });
+
+    it.each([
+        ['another person has the same number', () => { users = [{ id: 1, createdAt: 200, isActive: true }]; }],
+        ['no account is active', () => { users = [{ id: 1, createdAt: 100, isActive: false }]; }],
+        ['the accounts cannot be read', () => { failing = 'user_partitions_list_users'; }],
+    ])('does not go under an account that did not open it (%s)', async (_, change) => {
+        db = empty();
+        change();
+        await persist(said(1, 2, 3));
+        expect(db.sessions.size).toBe(0);
+        expect(chat.historyUnsaved).toBe(true);
+    });
+
+    it('does not come back once the user deleted it', async () => {
+        const { persistConversation } = chat;
+        const id = chat.activeConversationId!;
+        await act(async () => { await Promise.all([chat.handleDeleteConversation(id), persistConversation(said(1, 2, 3))]); });
+        expect(db.sessions.size).toBe(0);
+        expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it.each([['cleared', () => clearAllHistory()], ['cleaned up', () => cleanupHistory(30)]])('does not come back once the history was %s', async (_, remove) => {
+        await act(async () => { await remove(); });
+        await persist(said(1, 2, 3));
+        expect(db.sessions.size).toBe(0);
+        expect(chat.historyUnsaved).toBe(true);
+        // The next chat is saved as any other.
+        await act(async () => chat.startNewChat());
+        expect(chat.historyUnsaved).toBe(false);
+        await persist(said(7));
+        expect(stored()).toEqual(['m7']);
+    });
+
+    describe('on a branch', () => {
+        const branch = () => ids([...db.sessions.get(chat.activeConversationId!)!.branches.values()][0]);
+        beforeEach(async () => { await act(async () => chat.forkConversation('m2')); });
+
+        it.each([
+            ['the import replaced the history', () => { db = empty(); }],
+            ['the backup has the conversation without the branch', () => { db.sessions.forEach((session) => session.branches.clear()); }],
+            ['the backup has a shorter branch', () => { db.sessions.forEach((session) => session.branches.forEach((rows) => rows.pop())); }],
+        ])('goes back whole when %s', async (_, replace) => {
+            replace();
+            await persist(said(1, 2, 5));
+            expect(branch()?.sort()).toEqual(['m1', 'm2', 'm5']);
+            expect(chat.historyUnsaved).toBe(false);
+        });
+
+        it('does not bring back a branch the user deleted', async () => {
+            const { persistConversation } = chat;
+            await act(async () => { await Promise.all([chat.deleteBranch(chat.activeBranchId!), persistConversation(said(1, 2, 5))]); });
+            expect(db.sessions.get(chat.activeConversationId!)!.branches.size).toBe(0);
+            expect(chat.historyUnsaved).toBe(false);
+        });
+    });
+});

@@ -572,7 +572,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         messagesRef,
         persistConversation, startNewChat: startNewChatBase, switchConversation: switchConversationBase,
         handleDeleteConversation, loadChatHistory, exportConversation, conversationUsageKey,
-        activeBranchId, forkConversation, switchBranch, deleteBranch,
+        activeBranchId, forkConversation, switchBranch, deleteBranch, historyUnsaved,
     } = useAIChatConversations();
 
     // Image/vision handling (hook)
@@ -3645,6 +3645,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
             {/* Input Area - Antigravity Style - All inside one box */}
             <div className="p-3">
+                {historyUnsaved && (
+                    <div role="status" className="flex items-center gap-1.5 mb-2 text-xs text-amber-500">
+                        <AlertTriangle size={12} className="shrink-0" />
+                        {t('ai.chatHistory')}: {t('toast.saveFailed')}
+                    </div>
+                )}
                 <div className={`relative ${ct.inputBg} border rounded-lg focus-within:border-purple-500 transition-colors`} data-aichat-input>
                     {/* Phase 4: Prompt template selector (#75) */}
                     <PromptTemplateSelector
