@@ -2396,9 +2396,7 @@ fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
 }
 
 /// On a disk without NTFS USNs a file saved again after the scan, with the same
-/// size and the date put back, shows by its change time. Where there is none
-/// either, a file looked at within the step of its own date can be saved again
-/// under the same one: its content is read, and an older one's is not.
+/// size and the date put back, shows by its change time.
 #[test]
 fn a_save_after_the_scan_shows_without_a_usn() {
     use ftp_client_gui_lib::cloud_filter_packaged_policy::VerifiedLocalProof;
@@ -2429,10 +2427,23 @@ fn a_save_after_the_scan_shows_without_a_usn() {
         );
         assert!(!scanned.is_unchanged_in(&saved), "saved: {changed:?}");
     }
+}
 
+/// Where the disk says nothing but the date, a file dated around the look may
+/// get the same date from the next save: its content has to be read.
+#[test]
+fn a_look_around_the_date_of_a_file_asks_for_its_content() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::VerifiedLocalProof;
+    const SECOND: i128 = 1_000_000_000;
+    let date = 1_700_000_000 * SECOND;
     let only_a_date = VerifiedLocalProof {
+        size: 4,
+        modified_nanos: Some(date),
+        volume_serial: Some(7),
+        file_index: Some(99),
+        usn: None,
+        content_sha256: None,
         change_time: None,
-        ..scanned
     };
     for (since_the_date, hides) in [
         (0, true),
@@ -2448,8 +2459,14 @@ fn a_save_after_the_scan_shows_without_a_usn() {
         );
     }
     for says_more in [
-        scanned,
-        read_now,
+        VerifiedLocalProof {
+            change_time: Some(500),
+            ..only_a_date
+        },
+        VerifiedLocalProof {
+            content_sha256: Some([1; 32]),
+            ..only_a_date
+        },
         VerifiedLocalProof {
             usn: Some(9),
             ..only_a_date
