@@ -3772,50 +3772,44 @@ pub fn update_packaged_directory_state_for_publication(
                         }
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
-                    RootBadgeOutcome::Pending => {
+                    outcome @ (RootBadgeOutcome::Pending
+                    | RootBadgeOutcome::Conflict
+                    | RootBadgeOutcome::Error) => {
+                        let state = match outcome {
+                            RootBadgeOutcome::Conflict => SyncBadgeState::Conflict,
+                            RootBadgeOutcome::Error => SyncBadgeState::Error,
+                            _ => SyncBadgeState::New,
+                        };
+                        // The root first: it is not synced also when the rules
+                        // for what is in it cannot be read.
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                        publish_root_status(
+                            connection.connection_key,
+                            &root,
+                            provider_status_for_badge_state(state),
+                        )?;
+                        notify_explorer(&root);
+
                         let verified = &scope.verified_entries;
                         let left_out = crate::sync_badge::left_out_but_links();
-                        let filter = if verified.is_empty() && left_out.is_empty() {
-                            None
-                        } else {
-                            match CombinedSyncTreeFilter::load(&root, Some(scope)) {
-                                Ok(filter) => Some(filter).filter(|filter| !filter.fail_closed),
-                                Err(e) if verified.is_empty() => {
-                                    warn!("What was left out of {root:?} keeps its mark: {e}");
-                                    None
-                                }
-                                Err(e) => return Err(e),
+                        if verified.is_empty() && left_out.is_empty() {
+                            return Ok(PackagedBadgeCommitOutcome::Applied);
+                        }
+                        let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
+                            Ok(filter) => filter,
+                            Err(e) if verified.is_empty() => {
+                                warn!("What was left out of {root:?} keeps its mark: {e}");
+                                return Ok(PackagedBadgeCommitOutcome::Applied);
                             }
+                            Err(e) => return Err(e),
                         };
-                        if let Some(filter) = &filter {
+                        if !filter.fail_closed {
                             let id = root_identity.1;
-                            let _ = apply_verified_entries(&root, id, verified, filter, stopped);
+                            let _ = apply_verified_entries(&root, id, verified, &filter, stopped);
                             // After the proofs: a folder can be verified and
                             // still hold an item that was left out.
-                            mark_left_out_pending(&root, id, &left_out, filter, stopped);
+                            mark_left_out_pending(&root, id, &left_out, &filter, stopped);
                         }
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                        publish_root_status(
-                            connection.connection_key,
-                            &root,
-                            provider_status_for_badge_state(SyncBadgeState::New),
-                        )?;
-                        notify_explorer(&root);
-                        Ok(PackagedBadgeCommitOutcome::Applied)
-                    }
-                    RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
-                        let effective = if scope.root_outcome == RootBadgeOutcome::Conflict {
-                            SyncBadgeState::Conflict
-                        } else {
-                            SyncBadgeState::Error
-                        };
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                        publish_root_status(
-                            connection.connection_key,
-                            &root,
-                            provider_status_for_badge_state(effective),
-                        )?;
-                        notify_explorer(&root);
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
                     RootBadgeOutcome::Unchanged => Ok(PackagedBadgeCommitOutcome::Applied),
@@ -5232,6 +5226,109 @@ mod windows_tests {
                 assert_eq!(is_marked_in_sync(&root.join(name)), in_sync, "{name}");
             }
         }
+    }
+
+    /// On a connected root, a cycle that ended with a conflict or an error
+    /// still marks the files it verified and takes the mark off what was left
+    /// out, as one with work left does. When the rules cannot be read, only the
+    /// root is told: it is not synced.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_conflict_or_an_error_does_not_hold_back_the_other_marks() {
+        use crate::cloud_service::baseline_tests::{aerocloud_config, with_isolated_index};
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                crate::sync_badge::set_left_out(None, self.0, std::iter::empty());
+                if let Err(e) = disable_and_unregister_packaged_root(self.0) {
+                    eprintln!("cleanup: {e}");
+                }
+            }
+        }
+        with_isolated_index(async {
+            let dir = live_cloud_files_dir();
+            let root = dir.path();
+            std::fs::create_dir(root.join("album")).unwrap();
+            for name in ["verified.txt", "album/twice.txt"] {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+            crate::cloud_config::save_cloud_config(&aerocloud_config(root, "/r", "live")).unwrap();
+            let epoch = Some(crate::sync_badge::current_packaged_stop_epoch_barrier() + 1);
+            let _cleanup = Cleanup(root);
+            register_and_connect_root_for_epoch(root, None, "live marks", epoch, || true).unwrap();
+            crate::sync_badge::set_left_out(None, root, ["album/twice.txt"].into_iter());
+
+            let publish = |root_outcome, state| {
+                let proof = capture_local_proof(&root.join("verified.txt")).unwrap();
+                let scope = PackagedSyncScopeSnapshot {
+                    rule_sets: vec![PackagedExclusionRuleSet {
+                        excluded_folders: Vec::new(),
+                        exclude_patterns: Vec::new(),
+                    }],
+                    aeroignore_snapshots: Vec::new(),
+                    verified_entries: vec![VerifiedLocalEntry {
+                        relative_path: "verified.txt".to_string(),
+                        is_dir: false,
+                        proof,
+                    }],
+                    root_outcome,
+                };
+                let publication =
+                    crate::sync_badge::store_packaged_publication(root, state, epoch, Some(scope))
+                        .expect("setup: published");
+                update_packaged_directory_state_for_publication(root, &publication)
+            };
+            let marks = || {
+                ["verified.txt", "album", "album/twice.txt"]
+                    .map(|name| is_marked_in_sync(&root.join(name)))
+            };
+            let status = || {
+                let info = query_sync_root_by_path(root).unwrap().expect("a root");
+                info.provider_status
+            };
+            let before = |marks: [(&str, CF_IN_SYNC_STATE); 3]| {
+                for (name, state) in marks {
+                    set_in_sync_state(&root.join(name), state).unwrap();
+                }
+            };
+            for (outcome, state) in [
+                (RootBadgeOutcome::Pending, SyncBadgeState::New),
+                (RootBadgeOutcome::Conflict, SyncBadgeState::Conflict),
+                (RootBadgeOutcome::Error, SyncBadgeState::Error),
+            ] {
+                before([
+                    ("verified.txt", CF_IN_SYNC_STATE_NOT_IN_SYNC),
+                    ("album", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("album/twice.txt", CF_IN_SYNC_STATE_IN_SYNC),
+                ]);
+                assert_eq!(marks(), [false, true, true], "setup: {outcome:?}");
+                let published = publish(outcome, state);
+                assert_eq!(published, Ok(PackagedBadgeCommitOutcome::Applied));
+                assert_eq!(marks(), [true, false, false], "{outcome:?}");
+                assert_eq!(
+                    status(),
+                    provider_status_for_badge_state(state),
+                    "{outcome:?}"
+                );
+            }
+
+            // The root ends the loop above with an error: each status here is a
+            // new one.
+            let pairs = crate::cloud_pairs::get_pairs_path();
+            std::fs::write(&pairs, b"{ cut").unwrap();
+            for (outcome, state) in [
+                (RootBadgeOutcome::Pending, SyncBadgeState::New),
+                (RootBadgeOutcome::Conflict, SyncBadgeState::Conflict),
+            ] {
+                assert!(publish(outcome, state).is_err(), "{outcome:?}");
+                assert_eq!(
+                    status(),
+                    provider_status_for_badge_state(state),
+                    "{outcome:?}: the root"
+                );
+            }
+            std::fs::remove_file(&pairs).unwrap();
+        });
     }
 
     /// On a real sync root, what the rules leave out carries Windows' excluded
