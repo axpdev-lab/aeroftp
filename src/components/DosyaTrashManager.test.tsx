@@ -67,12 +67,12 @@ describe('the Dosya trash manager', () => {
         await selectSecondRow();
         click(button('contextMenu.permanentDelete'));
         await flush();
-        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+        expect(sent('dosya_empty_trash')).toEqual([]);
         // The confirmation's own button, the last one, sends.
         const confirm = [...host.querySelectorAll('[role="dialog"] button')].pop()!;
         click(confirm);
         await flush();
-        expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_2', isFolder: false, generation: 7 }]);
+        expect(sent('dosya_empty_trash')).toEqual([{ items: [{ id: 'file_2', isFolder: false, name: 'report.pdf' }], generation: 7 }]);
     });
 
     // Gral G7: a yes acts on the rows the confirmation was opened on. A
@@ -86,7 +86,7 @@ describe('the Dosya trash manager', () => {
         click(rows()[0]);
         await flush();
         expect([...host.querySelectorAll('[role="dialog"] button')].some(b => b.textContent === 'common.cancel')).toBe(false);
-        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+        expect(sent('dosya_empty_trash')).toEqual([]);
     });
 
     // Two copies of one file trashed at different times share their own date:
@@ -128,7 +128,9 @@ describe('the Dosya trash manager', () => {
         await flush();
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
         await flush();
-        expect(sent('dosya_permanently_delete_trash').map(args => args.id)).toEqual(['file_1', 'fld_inner', 'fld_outer']);
+        // One command for all: the backend goes on past an item its folder took.
+        expect(sent('dosya_empty_trash').map(args => args.items.map((i: { id: string }) => i.id)))
+            .toEqual([['file_1', 'fld_inner', 'fld_outer']]);
     });
 
     it('restores only the selected one of two trashed items sharing a path', async () => {
@@ -145,10 +147,9 @@ describe('the Dosya trash manager', () => {
         let left = TRASH;
         tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
             if (cmd === 'dosya_list_trash') return Promise.resolve(left);
-            if (cmd !== 'dosya_permanently_delete_trash') return Promise.resolve(undefined);
-            if (args?.id === 'file_2') return Promise.reject('refused by the server');
-            left = left.filter(item => item.metadata.id !== args?.id);
-            return Promise.resolve(undefined);
+            if (cmd !== 'dosya_empty_trash') return Promise.resolve(undefined);
+            left = left.filter(item => item.metadata.id === 'file_2');
+            return Promise.reject('refused by the server');
         });
         await selectSecondRow();
         act(() => { rows()[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
@@ -157,7 +158,7 @@ describe('the Dosya trash manager', () => {
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
         await flush();
         await flush();
-        expect(sent('dosya_permanently_delete_trash').map(args => args.id)).toEqual(['file_1', 'file_2']);
+        expect(sent('dosya_empty_trash').map(args => args.items.map((i: { id: string }) => i.id))).toEqual([['file_1', 'file_2']]);
         expect(host.textContent).toContain('refused by the server');
         expect(rows().map(row => row.getAttribute('data-file-name'))).toEqual(['file:file_2']);
     });
@@ -222,8 +223,9 @@ describe('the Dosya trash manager', () => {
         await flush();
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
         await flush();
-        expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_1', isFolder: false, generation: 7 }]);
+        expect(sent('dosya_empty_trash')).toEqual([{ items: [{ id: 'file_1', isFolder: false, name: 'report.pdf' }], generation: 7 }]);
 
+        tauri.invoke.mockClear();
         click(button('contextMenu.emptyTrash'));
         await flush();
         click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
@@ -307,7 +309,7 @@ describe('the Dosya trash manager', () => {
         await act(async () => { resolveRefresh?.([entry('file_1'), entry('file_2'), entry('file_3')]); });
         await flush();
         expect(host.querySelector('[aria-label="contextMenu.permanentDelete"]')).toBeNull();
-        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+        expect(sent('dosya_empty_trash')).toEqual([]);
     });
 
     // Multi-item restore puts shallower folders first, folders before

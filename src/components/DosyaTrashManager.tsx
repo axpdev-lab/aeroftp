@@ -223,6 +223,12 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
 
   const confirmPermanentDelete = async () => {
     const sel = pendingDeleteItems;
+  /** Purge these items and no other: the backend goes through the ids given. */
+  const purgeItems = (sel: RemoteFile[]) => invoke('dosya_empty_trash', {
+    items: [...sel].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
+    generation,
+  });
+
     setPendingDeleteItems(null);
     if (!sel || sel.length === 0) return;
     const selectedCount = sel.length;
@@ -230,9 +236,9 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
     setActionLoading('delete');
     setError(null);
     try {
-      for (const item of [...sel].sort(purgeOrder)) {
-        await invoke('dosya_permanently_delete_trash', { ...trashTarget(item), generation });
-      }
+      // One command for all of them: a folder takes what was trashed from
+      // inside it, and an item already gone with it does not stop the others.
+      await purgeItems(sel);
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'Dosya', count: selectedCount }) });
       await loadTrash();
       onRefreshFiles?.();
@@ -262,10 +268,7 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
     try {
       // The items captured when the confirmation opened, not a later listing:
       // what was trashed since the window was read was never shown, so it is not purged.
-      await invoke('dosya_empty_trash', {
-        items: [...snapshot].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
-        generation,
-      });
+      await purgeItems(snapshot);
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_empty_success', { provider: 'Dosya' }) });
       await loadTrash();
       onRefreshFiles?.();
