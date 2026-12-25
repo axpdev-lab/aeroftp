@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Trash2, RotateCcw, X, RefreshCw, Loader2, CheckSquare, Square } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
@@ -30,6 +31,8 @@ interface FileLuTrashManagerProps {
 export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManagerProps) {
   const t = useTranslation();
   const modalDrag = useDraggableModal();
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
   const humanLog = useHumanizedLog();
   const [items, setItems] = useState<DeletedFileEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -201,6 +204,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-[5vh] bg-black/50 backdrop-blur-sm">
       <div
+        ref={panelRef}
         {...modalDrag.panelProps}
         className="relative w-full max-w-xl mx-4 rounded-lg shadow-2xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 animate-scale-in"
         role="dialog"
