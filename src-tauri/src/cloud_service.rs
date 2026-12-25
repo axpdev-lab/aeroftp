@@ -5207,6 +5207,9 @@ impl CloudService {
         }) {
             tracing::warn!("Failed to persist cloud last_sync: {e}");
         }
+        if let Err(e) = crate::cloud_pairs::record_last_sync(&config, now) {
+            tracing::warn!("Failed to persist the last sync of a folder pair: {e}");
+        }
 
         // Persist the post-sync baseline (index) for delete propagation on next cycles.
         self.save_post_sync_index(&plan, &mut result, &config);

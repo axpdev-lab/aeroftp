@@ -1860,6 +1860,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["const cfg = await invoke<CloudPairsConfig>('get_cloud_pairs_config')", 'active()'],
         ['const servers = await loadSavedServerProfiles()', 'if (!active()) return;'],
         ["const leg = await invoke<any>('get_cloud_config')", 'if (!active()) return;'],
+        ["const stored = await invoke<CloudPairsConfig>('get_cloud_pairs_config').catch(", OPENING],
         ["const updated = await invoke<CloudPairsConfig>('add_cloud_pair', { pair: newPair });", OPENING],
         ["const updated = await invoke<CloudPairsConfig>('remove_cloud_pair', { pairId });", OPENING],
         ["const saved = await invoke<CloudPairsConfig>('save_cloud_pairs_config_cmd', {", OPENING],

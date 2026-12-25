@@ -29683,20 +29683,17 @@ async fn trigger_cloud_sync(
     app: AppHandle,
     _state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    sync_now(Some(app)).await
+}
+
+/// "Sync now": a full scan of what the background worker syncs
+/// ([`enabled_cloud_configs`]), one after the other. One that fails does not
+/// hold the others back, and is named at the end.
+async fn sync_now(app: Option<AppHandle>) -> Result<String, String> {
     // Before the config is read: a stop between the two counts.
-    let stopped = stopped_after_now();
-    let config = cloud_config::load_cloud_config();
-    let running = config.clone();
-    let stop: cloud_service::StopSignal =
-        Arc::new(move || stopped() || !cloud_pairs::main_setup_is_on(&running));
-
+    let stopped = Arc::new(stopped_after_now());
     info!("AeroCloud: manual sync started");
-    info!(
-        "Config - enabled: {}, local: {:?}, remote: {}, protocol: {}",
-        config.enabled, config.local_folder, config.remote_folder, config.protocol_type
-    );
-
-    if !config.enabled {
+    if !cloud_config::load_cloud_config().enabled {
         return Err("AeroCloud is not configured. Please set it up first.".to_string());
     }
 
@@ -29707,94 +29704,139 @@ async fn trigger_cloud_sync(
         None => return Err("A sync is already in progress".to_string()),
     };
 
-    // Resolve protocol (in case legacy single config) and delegate directly to the
-    // unified helper (dead perform_background_* wrappers removed per FIX-4).
+    let configs = enabled_cloud_configs();
+    if configs.is_empty() {
+        return Err("No AeroCloud folder pair is on with a folder chosen.".to_string());
+    }
     let store = credential_store::CredentialStore::from_cache();
-    let mut cfg = config;
-    if let Some(ref s) = store {
-        cloud_provider_factory::apply_saved_profile_protocol(s, &mut cfg);
+    let mut total = empty_sync_result();
+    let mut preserved_backups: Vec<(String, String)> = Vec::new();
+    let mut failed = Vec::new();
+    let mut ran = false;
+    for config in configs {
+        info!(
+            "Config - local: {:?}, remote: {}, protocol: {}",
+            config.local_folder, config.remote_folder, config.protocol_type
+        );
+        let (stopped, running) = (stopped.clone(), config.clone());
+        let stop: cloud_service::StopSignal =
+            Arc::new(move || stopped() || !cloud_pairs::pair_setup_is_on(&running));
+        // Stopped, or this pair turned off, during the one before.
+        if stop() {
+            continue;
+        }
+        let pair = config
+            .pair_id
+            .is_some()
+            .then(|| config.local_folder.clone());
+        let local_folder = config.local_folder.clone();
+        // "Sync now" is a full scan, which `sync_one_config_detailed` records
+        // for the background scheduler under the key of the folder it opened.
+        match cloud_service::sync_one_config_detailed(
+            config,
+            store.as_ref(),
+            app.clone(),
+            false,
+            Some(stop),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                ran = true;
+                if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
+                    recheck_pairs_sharing_the_folder(&local_folder, &outcome.scheduler_key).await;
+                }
+                for backup in outcome.preserved_backups {
+                    if !preserved_backups.contains(&backup) {
+                        preserved_backups.push(backup);
+                    }
+                }
+                add_sync_result(&mut total, outcome.result);
+            }
+            Err(e) => failed.push(match pair {
+                Some(folder) => format!("{}: {e}", folder.display()),
+                None => e,
+            }),
+        }
     }
-    // "Sync now" is a full scan, which `sync_one_config_detailed` records for
-    // the background scheduler under the key of the folder it opened.
-    let outcome = cloud_service::sync_one_config_detailed(
-        cfg.clone(),
-        store.as_ref(),
-        Some(app.clone()),
-        false,
-        Some(stop),
-    )
-    .await;
 
-    match outcome {
-        Ok(outcome) => {
-            let result = outcome.result;
-            // Update global last sync timestamp so watcher cooldown applies
-            LAST_SYNC_EPOCH.store(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                Ordering::SeqCst,
-            );
-            if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
-                let enabled_cfgs = enabled_cloud_configs();
-                let invalidated = {
-                    let mut guard = cloud_scan_schedule::ledger();
-                    invalidate_shared_root_siblings_for_manual_sync(
-                        true,
-                        &mut guard,
-                        &cfg.local_folder,
-                        &outcome.scheduler_key,
-                        &enabled_cfgs,
-                    )
-                };
-                if invalidated {
-                    let _ = sync_badge::update_directory_state_with_scope_for_epoch(
-                        &cfg.local_folder,
-                        sync_badge::SyncBadgeState::New,
-                        Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
-                        None,
-                    )
-                    .await;
-                }
-            }
-            let base_summary = format!(
-                "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
-                result.uploaded,
-                result.downloaded,
-                result.conflicts,
-                result.skipped,
-                result.errors.len()
-            );
-            let summary = if outcome.preserved_backups.is_empty() {
-                base_summary
-            } else {
-                let pairs_text = outcome
-                    .preserved_backups
-                    .iter()
-                    .map(|(orig, bak)| format!("{orig} -> {bak}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "{base_summary} (recovered with {} preserved backup(s): {pairs_text})",
-                    outcome.preserved_backups.len()
-                )
-            };
-            info!("{}", summary);
-            if !result.errors.is_empty() {
-                for err in &result.errors {
-                    warn!("Sync error: {}", err);
-                }
-            }
-            Ok(summary)
-        }
-        Err(e) => {
-            error!("Sync failed: {}", e);
-            Err(format!("Sync failed: {}", e))
-        }
+    if ran {
+        // Update global last sync timestamp so watcher cooldown applies
+        LAST_SYNC_EPOCH.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            Ordering::SeqCst,
+        );
     }
-    // _guard drops here on both arms -> store(false). No early return after acquire
-    // without clearing.
+    let mut summary = format!(
+        "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
+        total.uploaded,
+        total.downloaded,
+        total.conflicts,
+        total.skipped,
+        total.errors.len()
+    );
+    if !preserved_backups.is_empty() {
+        let kept: Vec<String> = preserved_backups
+            .iter()
+            .map(|(original, backup)| format!("{original} -> {backup}"))
+            .collect();
+        summary.push_str(&format!(
+            " (recovered with {} preserved backup(s): {})",
+            kept.len(),
+            kept.join(", ")
+        ));
+    }
+    info!("{}", summary);
+    for err in &total.errors {
+        warn!("Sync error: {}", err);
+    }
+    if !failed.is_empty() {
+        let failed = failed.join("; ");
+        error!("Sync failed: {}", failed);
+        return Err(format!("Sync failed: {}", failed));
+    }
+    Ok(summary)
+}
+
+/// "Sync now" wrote files in `local_folder` for the pair `key` (Store build):
+/// the other pairs of that folder are scanned again before it reads as synced.
+async fn recheck_pairs_sharing_the_folder(local_folder: &std::path::Path, key: &str) {
+    let enabled = enabled_cloud_configs();
+    let asked = invalidate_shared_root_siblings_for_manual_sync(
+        true,
+        &mut cloud_scan_schedule::ledger(),
+        local_folder,
+        key,
+        &enabled,
+    );
+    if asked {
+        let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+            local_folder,
+            sync_badge::SyncBadgeState::New,
+            Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
+            None,
+        )
+        .await;
+    }
+}
+
+/// Count the cycle of one pair in the total of its run.
+fn add_sync_result(
+    total: &mut cloud_service::SyncOperationResult,
+    r: cloud_service::SyncOperationResult,
+) {
+    total.uploaded += r.uploaded;
+    total.downloaded += r.downloaded;
+    total.deleted += r.deleted;
+    total.skipped += r.skipped;
+    total.skipped_details.extend(r.skipped_details);
+    total.conflicts += r.conflicts;
+    total.errors.extend(r.errors);
+    total.duration_secs += r.duration_secs;
+    total.file_details.extend(r.file_details);
 }
 // ============ Background Sync & Tray Commands =====
 use std::time::Duration;
@@ -31171,16 +31213,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     agg_preserved_backups.push(backup_entry);
                                 }
                             }
-                            let r = report.result;
-                            agg.uploaded += r.uploaded;
-                            agg.downloaded += r.downloaded;
-                            agg.deleted += r.deleted;
-                            agg.skipped += r.skipped;
-                            agg.skipped_details.extend(r.skipped_details);
-                            agg.conflicts += r.conflicts;
-                            agg.errors.extend(r.errors);
-                            agg.duration_secs += r.duration_secs;
-                            agg.file_details.extend(r.file_details);
+                            add_sync_result(&mut agg, report.result);
                         }
                         Some(Err(e)) => {
                             if crate::cloud_filter_packaged_policy::packaged_paths_equal(
@@ -35458,6 +35491,145 @@ mod background_sync_quit_guard_tests {
             save(false, false);
             is(true, false, "disabled", Tray::Default);
         });
+    }
+
+    /// Save a main configuration and the folder pairs `pairs`, on or off, each
+    /// with a file named after it. The pair "gone" names a profile not saved.
+    fn save_main_and_pairs(dir: &std::path::Path, pairs: &[(&str, bool)]) {
+        let folder = |name: &str| {
+            let local = dir.join(name);
+            std::fs::create_dir(&local).unwrap();
+            std::fs::write(local.join(format!("{name}.txt")), name).unwrap();
+            local
+        };
+        let main = cloud_service::baseline_tests::aerocloud_config(
+            &folder("main"),
+            "/main",
+            "srv_sync_now",
+        );
+        cloud_config::save_cloud_config(&main).unwrap();
+        let list: Vec<_> = pairs
+            .iter()
+            .map(|(name, on)| {
+                let profile = if *name == "gone" { "gone" } else { "nas" };
+                let mut pair = cloud_pairs::new_cloud_path_pair(
+                    name.to_string(),
+                    name.to_string(),
+                    folder(name),
+                    format!("/{name}"),
+                    profile.into(),
+                );
+                pair.enabled = *on;
+                pair.protocol_type = "ftp".into();
+                pair.connection_params = serde_json::json!({});
+                pair
+            })
+            .collect();
+        cloud_pairs::with_cloud_pairs_mut(|stored| {
+            stored.pairs = list;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Run "Sync now" on `pairs`, stopped during its first upload when `stop`
+    /// says so. Returns how it ended, the files sent, the pairs that got a date
+    /// and the commands the server read.
+    fn run_sync_now(
+        pairs: &[(&str, bool)],
+        stop: bool,
+        check: impl FnOnce(Result<String, String>, Vec<String>, Vec<String>, String),
+    ) {
+        use cloud_service::baseline_tests::{
+            open_test_vault, scripted_ftp_server, seed_ftp_profile, with_isolated_index,
+        };
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            ftp.control.hold_upload_reply.store(stop, Ordering::SeqCst);
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_sync_now", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            save_main_and_pairs(dir.path(), pairs);
+
+            let stopping = async {
+                if stop {
+                    ftp.control.uploaded.notified().await;
+                    stop_background_sync_worker(Duration::from_secs(5)).await;
+                    ftp.control.release_upload_reply.notify_one();
+                }
+            };
+            let run = async { tokio::join!(sync_now(None), stopping).0 };
+            let ended = tokio::time::timeout(Duration::from_secs(120), run).await;
+
+            let received = ftp.control.received.lock().unwrap().clone();
+            let sent = received
+                .iter()
+                .map(|(path, _)| path.rsplit('/').next().unwrap().to_string())
+                .collect();
+            let list = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
+            let dated = list.pairs.into_iter().filter(|p| p.last_sync.is_some());
+            let dated = dated.map(|p| p.id).collect();
+            let log = ftp.log.lock().unwrap().join("\n");
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+            check(ended.expect("the sync ends"), sent, dated, log);
+        });
+    }
+
+    /// "Sync now" runs the pairs that are on, as the background worker does. One
+    /// that cannot connect is named at the end and holds no other back, and only
+    /// those that synced get the date.
+    #[test]
+    fn sync_now_runs_every_pair_that_is_on() {
+        let pairs = [
+            ("gone", true),
+            ("off", false),
+            ("first", true),
+            ("second", true),
+        ];
+        run_sync_now(&pairs, false, |ended, sent, dated, _| {
+            let error = ended.unwrap_err();
+            assert!(error.contains("gone: "), "{error}");
+            assert!(!error.contains("first") && !error.contains("second"));
+            assert_eq!(sent, ["first.txt", "second.txt"]);
+            assert_eq!(dated, ["first", "second"]);
+        });
+    }
+
+    /// Without pairs it is the main configuration, as before there were any.
+    #[test]
+    fn sync_now_without_pairs_runs_the_main_configuration() {
+        run_sync_now(&[], false, |ended, sent, _, _| {
+            assert!(ended.unwrap().starts_with("Sync complete: 1 uploaded"));
+            assert_eq!(sent, ["main.txt"]);
+        });
+    }
+
+    /// Pairs that are all off leave nothing to sync, and it says so.
+    #[test]
+    fn sync_now_with_every_pair_off_syncs_nothing() {
+        run_sync_now(&[("off", false)], false, |ended, sent, _, _| {
+            assert!(ended
+                .unwrap_err()
+                .contains("No AeroCloud folder pair is on"));
+            assert!(sent.is_empty(), "{sent:?}");
+        });
+    }
+
+    /// A stop during a pair does not start the next one, not even its scan.
+    #[test]
+    fn a_stop_during_sync_now_does_not_start_the_next_pair() {
+        run_sync_now(
+            &[("first", true), ("second", true)],
+            true,
+            |_, sent, _, log| {
+                assert_eq!(sent, ["first.txt"]);
+                assert!(!log.contains("/second"), "{log}");
+            },
+        );
     }
 
     /// "Sync now" runs outside the worker: a stop ends its deletes as well,

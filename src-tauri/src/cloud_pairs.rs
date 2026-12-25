@@ -370,6 +370,22 @@ fn is_setup_of(pair: &CloudPathPair, running: &CloudConfig) -> bool {
         && pair.local_path == running.local_folder
 }
 
+/// Date the last sync of the pair `running` was read from, while it is still
+/// set up as it was. The main configuration is no pair: nothing is written.
+pub(crate) fn record_last_sync(running: &CloudConfig, at: DateTime<Utc>) -> Result<(), String> {
+    if running.pair_id.is_none() {
+        return Ok(());
+    }
+    with_cloud_pairs_mut(|list| {
+        for pair in &mut list.pairs {
+            if is_setup_of(pair, running) {
+                pair.last_sync = Some(at);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The pair `id` as it is on file now, for a run that takes several one after
 /// the other: `None` when it is gone, or off and not `asked_for` by its id.
 pub fn pair_to_sync(id: &str, asked_for: bool) -> Result<Option<CloudPathPair>, String> {
@@ -717,6 +733,44 @@ mod tests {
         std::fs::write(&path, b"{").unwrap();
         restore_setups_at(&path, &renewed);
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
+
+    /// The date of a sync goes to its pair alone, an editor opened before it
+    /// saves over the rest, and a pair set up again since keeps its own.
+    #[test]
+    fn the_date_of_a_sync_goes_to_its_pair_alone() {
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let pair = |id: &str| CloudPathPair {
+                id: id.to_string(),
+                local_path: format!("/{id}").into(),
+                setup_id: Some("one".to_string()),
+                ..CloudPathPair::from_legacy(&CloudConfig::default())
+            };
+            let load = || load_cloud_pairs_config_strict().unwrap();
+            let dates = || load().pairs.iter().map(|p| p.last_sync).collect::<Vec<_>>();
+            with_cloud_pairs_mut(|list| {
+                list.pairs = vec![pair("a"), pair("b")];
+                Ok(())
+            })
+            .unwrap();
+            let (read_as, running) = (load(), pair("a").to_cloud_config());
+            let at = Utc::now();
+            record_last_sync(&running, at).unwrap();
+            assert_eq!(dates(), [Some(at), None]);
+
+            let mut draft = read_as.clone();
+            draft.pairs[0].name = "renamed".to_string();
+            with_cloud_pairs_mut(|list| {
+                *list = pairs_save(list, &read_as, draft)?;
+                list.pairs[0].setup_id = Some("two".to_string());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(load().pairs[0].name, "renamed");
+            assert_eq!(dates(), [Some(at), None], "the editor kept it");
+            record_last_sync(&running, at + chrono::Duration::hours(1)).unwrap();
+            assert_eq!(dates(), [Some(at), None], "another setup");
+        });
     }
 
     /// A pair turned off and on again is a new setup, whoever writes it: the
