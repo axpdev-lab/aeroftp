@@ -82744,6 +82744,16 @@ fn known_ai_base_url(provider: &str) -> &'static str {
     }
 }
 
+/// The server an address means, for comparing it with another one. Nothing means
+/// the public address of the provider.
+fn ai_server(provider: &str, address: &str) -> String {
+    let address = match address.trim() {
+        "" => known_ai_base_url(provider),
+        address => address,
+    };
+    ftp_client_gui_lib::ai::address_to_compare(&provider_type_from_name(provider), address)
+}
+
 /// The different Base URLs saved in the desktop app for the enabled providers
 /// of this same type. Never another type's: the key would go to the wrong
 /// provider.
@@ -82756,7 +82766,9 @@ fn saved_ai_addresses(settings: &serde_json::Value, provider: &str) -> Vec<Strin
         if same_type
             && entry["isEnabled"] == true
             && !address.is_empty()
-            && !found.iter().any(|known| known == address)
+            && !found
+                .iter()
+                .any(|known| ai_server(provider, known) == ai_server(provider, address))
         {
             found.push(address.to_string());
         }
@@ -82860,7 +82872,8 @@ fn saved_agent_model(
             (ptype == wanted).then_some((id, url))
         })
         .collect();
-    let same_endpoint = |url: &str| url.trim_end_matches('/') == base_url.trim_end_matches('/');
+    let here = ai_server(provider, base_url);
+    let same_endpoint = |url: &str| ai_server(provider, url) == here;
     let own_models = matches!(wanted, "custom" | "ollama" | "neon");
     entries
         .iter()
@@ -92537,6 +92550,44 @@ mod tests {
             assert_eq!(model(Some("c"), "https://two.test"), None, "{kind}");
             assert_eq!(model(None, "https://three.test"), None, "{kind}");
         }
+        // The same server, however its address was written in the app.
+        let found = |kind: &str, saved: &str, used: &str| {
+            let settings = serde_json::json!({
+                "providers": [{"id": "a", "type": kind, "isEnabled": true, "baseUrl": saved}],
+                "models": [{"providerId": "a", "name": "m", "isEnabled": true}]
+            });
+            saved_agent_model(&settings, kind, None, used).is_some()
+        };
+        let local = "http://localhost:11434";
+        for saved in [
+            "",
+            "http://127.0.0.1:11434",
+            "http://[::1]:11434/",
+            "http://LOCALHOST:11434",
+        ] {
+            assert!(found("ollama", saved, local), "{saved}");
+        }
+        assert!(!found("ollama", "http://127.0.0.1:11435", local));
+        assert!(!found("ollama", "http://192.168.1.2:11434", local));
+        let branch = "https://br-one.neon.example";
+        assert!(found("neon", &format!("{branch}/v1"), branch));
+        assert!(found("neon", branch, &format!("{branch}/v1/")));
+        assert!(!found("neon", "https://br-two.neon.example", branch));
+        // No address is the public one, also beside a proxy of the same type.
+        let settings = serde_json::json!({
+            "providers": [
+                {"id": "proxy", "type": "openai", "isEnabled": true, "baseUrl": "https://proxy.test"},
+                {"id": "own", "type": "openai", "isEnabled": true, "baseUrl": ""}
+            ],
+            "models": [
+                {"providerId": "proxy", "name": "of-proxy", "isEnabled": true},
+                {"providerId": "own", "name": "of-own", "isEnabled": true}
+            ]
+        });
+        assert_eq!(
+            saved_agent_model(&settings, "openai", None, known_ai_base_url("openai")).as_deref(),
+            Some("of-own")
+        );
     }
 
     #[test]
@@ -93757,6 +93808,15 @@ mod tests {
             assert_eq!(
                 agent_ai_address(&same, kind, "", false).unwrap(),
                 "https://a.example/v1"
+            );
+            // Two ways of writing one address are one, and it stays as written.
+            let local = serde_json::json!({"providers": [
+                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "http://LocalHost:9/v1"},
+                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": "http://127.0.0.1:9/v1"},
+            ]});
+            assert_eq!(
+                agent_ai_address(&local, kind, "", false).unwrap(),
+                "http://LocalHost:9/v1"
             );
             // An address of its own is never replaced.
             for saved_key in [true, false] {

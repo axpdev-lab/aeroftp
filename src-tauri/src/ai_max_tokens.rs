@@ -8,7 +8,7 @@
 //! `src/shared/max-tokens-cases.json`, so a rule changed on one side only turns
 //! the other side's test red.
 
-use crate::ai::AIProviderType;
+use crate::ai::{address_to_compare, AIProviderType};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -78,14 +78,6 @@ fn positive(value: &Value) -> Option<u32> {
         .filter(|number| *number > 0)
 }
 
-/// An address as written in two places: the case of the host and a last slash
-/// do not make it another one.
-fn address(url: &str) -> String {
-    let url = url.trim();
-    let parsed = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), String::from);
-    parsed.trim_end_matches('/').to_string()
-}
-
 fn host(url: &str) -> Option<String> {
     reqwest::Url::parse(url)
         .ok()?
@@ -106,7 +98,7 @@ impl SavedLimits {
         base_url: &str,
         model: &str,
     ) -> Self {
-        let here = address(base_url);
+        let here = address_to_compare(provider_type, base_url);
         let same_endpoint = |id: &Value| {
             if let Some(chosen) = provider_id {
                 return id == chosen;
@@ -119,7 +111,10 @@ impl SavedLimits {
                 .any(|provider| {
                     AIProviderType::deserialize(&provider["type"])
                         .is_ok_and(|saved_type| saved_type == *provider_type)
-                        && address(provider["baseUrl"].as_str().unwrap_or("")) == here
+                        && address_to_compare(
+                            provider_type,
+                            provider["baseUrl"].as_str().unwrap_or(""),
+                        ) == here
                 })
         };
         let entry = settings["models"]
@@ -323,6 +318,16 @@ mod tests {
                 server_context: Some(300000),
             }
         );
+        // The local server is one, however its address was written in the app.
+        for saved in ["", "http://127.0.0.1:11434/"] {
+            let settings = json!({
+                "providers": [{"id": "o", "type": "ollama", "isEnabled": true, "baseUrl": saved}],
+                "models": [{"providerId": "o", "name": "m", "maxTokens": 9000}],
+            });
+            let (ollama, url) = (AIProviderType::Ollama, "http://localhost:11434");
+            let limits = SavedLimits::from_settings(&settings, None, &ollama, url, "m");
+            assert_eq!(limits.saved, Some(9000), "{saved}");
+        }
         // Another model, or no settings at all, leaves the next in the order.
         assert_eq!(
             read("https://api.anthropic.com/v1", "claude-sonnet-5-5"),

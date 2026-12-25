@@ -1428,6 +1428,23 @@ pub(crate) fn provider_base_url(provider_type: &AIProviderType, base_url: &str) 
     }
 }
 
+/// An address as written in two places, made equal: the case of the host, a last
+/// slash, the names of this computer, the `/v1` of Neon, and nothing for the
+/// usual Ollama. Only to compare: a key goes to the address as it was saved.
+pub fn address_to_compare(provider_type: &AIProviderType, address: &str) -> String {
+    let address = match address.trim() {
+        "" if *provider_type == AIProviderType::Ollama => "http://localhost:11434",
+        address => address,
+    };
+    let Ok(mut url) = reqwest::Url::parse(&provider_base_url(provider_type, address)) else {
+        return address.trim_end_matches('/').to_string();
+    };
+    if matches!(url.host_str(), Some("localhost" | "[::1]")) {
+        let _ = url.set_host(Some("127.0.0.1"));
+    }
+    String::from(url).trim_end_matches('/').to_string()
+}
+
 /// What an error is about: the parameter it names, else the words of the
 /// provider behind a router, else its message. The rest of a JSON body can repeat
 /// the whole request. Text that is not JSON is read whole.
