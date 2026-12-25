@@ -2801,6 +2801,13 @@ async fn export_bridge_profiles_for_owner(
                     include_credentials,
                     secret.as_deref(),
                 ) {
+                    Some((access_key, _)) if include_credentials && access_key.is_empty() => {
+                        skipped.push(json!({
+                            "name": name,
+                            "reason": crate::bridge_shared::TELNYX_KEY_MISSING,
+                        }));
+                        continue;
+                    }
                     Some((access_key, telnyx_secret)) => {
                         entry["username"] = Value::String(access_key);
                         telnyx_secret
@@ -7495,5 +7502,30 @@ mod telnyx_bridge_tests {
         assert!(!conf.contains("KEY123"), "{conf}");
         assert!(!conf.contains(&label), "{conf}");
         assert!(!conf.contains("secret_access_key"), "{conf}");
+    }
+
+    /// With credentials asked for and no key to write, the profile is reported
+    /// and not counted: its remote could never sign in.
+    #[tokio::test]
+    async fn a_telnyx_profile_without_its_key_is_not_counted_as_exported() {
+        for secret in [None, Some(crate::providers::TELNYX_PLACEHOLDER_SECRET)] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = export_bridge_profiles(
+                "rclone",
+                &telnyx_saved_profiles(),
+                true,
+                &dir.path().join("rclone.conf").to_string_lossy(),
+                None,
+                |_, _| secret.map(str::to_string),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["exported"], 0, "{out}");
+            assert_eq!(
+                out["skipped"],
+                json!([{ "name": "telnyx", "reason": crate::bridge_shared::TELNYX_KEY_MISSING }]),
+                "{out}"
+            );
+        }
     }
 }

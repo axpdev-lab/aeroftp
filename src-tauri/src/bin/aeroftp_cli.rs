@@ -46612,19 +46612,17 @@ fn export_vault_secret(
             .unwrap_or_default()
     } else {
         match read_server_cred(store, uid, &format!("server_{}", id)) {
-            Some(stored) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stored) {
-                    v.get("password")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(stored.trim_matches('"'))
-                        .to_string()
-                } else {
-                    stored
-                }
-            }
+            Some(stored) => exported_secret(&stored),
             None => String::new(),
         }
     }
+}
+
+/// The secret in a stored credential, read as a connection reads it: a
+/// structured record (`{"api_key": ...}` from `--credential-json`) gives its
+/// value, never its JSON text.
+fn exported_secret(stored: &str) -> String {
+    ftp_client_gui_lib::profile_loader::parse_server_credential(stored, "").1
 }
 
 /// [`collect_export_scaffold`] with each profile's secret read by
@@ -46743,6 +46741,13 @@ fn collect_export_scaffold_with(
             true,
             Some(secret.as_str()),
         ) {
+            Some((access_key, _)) if access_key.is_empty() => {
+                out.skipped.push((
+                    name.to_string(),
+                    ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string(),
+                ));
+                continue;
+            }
             Some((access_key, telnyx_secret)) => (access_key, telnyx_secret.unwrap_or_default()),
             None => (username, secret),
         };
@@ -49072,6 +49077,43 @@ mod telnyx_bridge_cli_tests {
         assert_eq!(
             collected.passwords.get("w").map(String::as_str),
             Some("secret")
+        );
+    }
+
+    /// `profile-add --credential-json '{"api_key":"KEY..."}'` stores the
+    /// record: the export writes the key in it, not the JSON text. A profile
+    /// left with the placeholder alone is reported, not exported.
+    #[test]
+    fn a_cli_export_reads_the_key_in_a_structured_credential() {
+        let collect = |stored: &'static str| {
+            let profiles = serde_json::json!([{
+                "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+                "port": 443, "username": "telnyx-0123456789ab", "providerId": "telnyx",
+                "options": { "bucket": "photos", "region": "us-central-1" }
+            }]);
+            let supported = ftp_client_gui_lib::bridge_shared::bridge_supported_protocols("rclone");
+            collect_export_scaffold_with(&profiles, None, "rclone", supported, &[], |_, _| {
+                super::exported_secret(stored)
+            })
+            .unwrap()
+        };
+        for stored in [
+            r#"{"api_key":"KEY123"}"#,
+            r#"{"password":"KEY123"}"#,
+            r#""KEY123""#,
+            "KEY123",
+        ] {
+            let collected = collect(stored);
+            assert_eq!(collected.profiles[0].username, "KEY123", "{stored}");
+        }
+        let collected = collect("telnyx");
+        assert!(collected.profiles.is_empty());
+        assert_eq!(
+            collected.skipped,
+            vec![(
+                "telnyx".to_string(),
+                ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string()
+            )]
         );
     }
 }

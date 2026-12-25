@@ -2014,7 +2014,7 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
 // name out reads it through `shown_profile_username` or
 // `shown_config_username`, never from the field.
 
-const TELNYX_PROVIDER_ID: &str = "telnyx";
+pub(crate) const TELNYX_PROVIDER_ID: &str = "telnyx";
 const TELNYX_LABEL_PREFIX: &str = "telnyx-";
 
 /// The non-secret `username` an imported Telnyx profile is saved with:
@@ -2197,6 +2197,12 @@ pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
     true
 }
 
+/// Why an export with credentials leaves out a Telnyx profile that
+/// [`telnyx_export_credentials`] gives an empty access key: the remote would
+/// be written, and counted, without the key it signs in with.
+pub const TELNYX_KEY_MISSING: &str =
+    "no Telnyx API key to write: the vault holds none for this profile, or its endpoint is not telnyxcloudstorage.com";
+
 /// The access key id and secret a third-party export writes for a Telnyx S3
 /// profile, or `None` for any other profile. With credentials and the API key
 /// from the vault, the access key is the API key and the secret is the
@@ -2216,8 +2222,20 @@ pub fn telnyx_export_credentials(
     ) {
         return None;
     }
+    // As a connection does, the key goes only next to a Telnyx address: the
+    // endpoint option, else the host, else the preset's own.
+    let address = [endpoint_option(entry.get("options")), field("host")]
+        .into_iter()
+        .flatten()
+        .find(|address| !address.trim().is_empty());
+    let include_credentials = include_credentials
+        && (address.is_none()
+            || crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(address)
+                .access_key_is_secret);
+    // The placeholder alone, as an export without credentials leaves it, is no
+    // key.
     let api_key = telnyx_api_key(field("username").unwrap_or_default(), vault_secret)
-        .filter(|_| include_credentials);
+        .filter(|key| include_credentials && *key != crate::providers::TELNYX_PLACEHOLDER_SECRET);
     Some(match api_key {
         Some(key) => (
             key.to_string(),
@@ -3489,6 +3507,15 @@ mod tests {
         for secret in [None, Some("  ")] {
             assert_eq!(
                 telnyx_export_credentials(&entry("telnyx", "", &label), true, secret),
+                Some((String::new(), None))
+            );
+        }
+        // The preset with another address: the key is not written next to it.
+        let mut elsewhere = entry("telnyx", "", &label);
+        elsewhere["options"] = serde_json::json!({ "endpoint": "https://s3.example.com" });
+        for elsewhere in [elsewhere, entry("telnyx", "s3.example.com", "KEY123")] {
+            assert_eq!(
+                telnyx_export_credentials(&elsewhere, true, Some("KEY123")),
                 Some((String::new(), None))
             );
         }
