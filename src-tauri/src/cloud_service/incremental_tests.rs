@@ -7449,8 +7449,9 @@ fn round5_fallback_ack_filtering_and_keepboth_pre_promotion_mutations() {
         }
 
         // R5-2d: Download fails + rollback rename fails -> wrote_local_files == true, fence stays active.
+        // Not as root, which renames in a read-only folder anyway.
         #[cfg(unix)]
-        {
+        if crate::cloud_service::baseline_tests::a_folder_can_be_closed() {
             use std::os::unix::fs::PermissionsExt;
             let root = tempfile::tempdir().unwrap();
             let sub = root.path().join("sub");

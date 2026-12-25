@@ -14483,7 +14483,7 @@ pub(crate) mod baseline_tests {
 
     /// Whether a folder without permissions refuses a look inside. Not to root,
     /// which reads it anyway: a test that closes one has nothing to see there.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn a_folder_can_be_closed() -> bool {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
