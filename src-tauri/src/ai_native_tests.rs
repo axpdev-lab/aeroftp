@@ -1604,3 +1604,95 @@ async fn the_calls_of_a_chat_answer_go_back_as_they_came() {
         }
     }
 }
+
+/// The calls of a Chat Completions reply, and the message that goes back with
+/// their results.
+async fn chat_turn(streamed: bool, reply: String) -> Result<(Vec<AIToolCall>, Value), String> {
+    let mut req = request("custom", "m");
+    req.api_key = Some("fixture-key".into());
+    let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+    req.base_url = base;
+    let (calls, turn) = if streamed {
+        let sink = Sink::default();
+        crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "one-turn").await?;
+        let last = sink.0.lock().unwrap().last().unwrap().clone();
+        (last.tool_calls, last.native_turn)
+    } else {
+        let answer = crate::ai::call_ai(req).await.map_err(|e| e.to_string())?;
+        (answer.tool_calls, answer.native_turn)
+    };
+    server.await.unwrap();
+    Ok((
+        calls.unwrap_or_default(),
+        turn.map(|turn| turn.payload).unwrap_or_default(),
+    ))
+}
+
+/// Every gateway has its own place for the signature of Gemini, and refuses the
+/// next request without it: Databricks, behind Neon, writes `thoughtSignature`
+/// beside the call, and Kilo `reasoning_details` beside the message.
+#[tokio::test]
+async fn what_a_server_adds_to_a_call_goes_back_with_it() {
+    let call = |index: u64, id: &str| {
+        json!({"index":index,"id":id,"type":"function","unset":null,"thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}","provider_specific_fields":{"of":id}}})
+    };
+    let echo = |id: &str| {
+        json!({"id":id,"type":"function","thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}","provider_specific_fields":{"of":id}}})
+    };
+    let details = json!([
+        {"type":"reasoning.text","text":"both ","index":0},
+        {"type":"reasoning.encrypted","data":"opaque","id":"one"},
+    ]);
+    // Indexes that do not start from zero leave no empty call before the first.
+    let whole = json!({"choices":[{"message":{"content":null,"reasoning_details":details,
+        "tool_calls":[call(1, "one"), call(2, "two")]},"finish_reason":"tool_calls"}]});
+    let pieces = [
+        json!({"reasoning_details":[details[0]]}),
+        json!({"reasoning_details":[details[1]],"tool_calls":[call(1, "one")]}),
+        // The rest of a call can say again, empty, what came before.
+        json!({"tool_calls":[{"index":1,"id":"","thoughtSignature":"","function":{"name":"","arguments":""}}, call(2, "two")]}),
+    ]
+    .map(|delta| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]})))
+    .concat();
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("{pieces}data: [DONE]\n\n")),
+    ] {
+        let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+        let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"], "{streamed}");
+        assert_eq!(
+            message,
+            json!({"role":"assistant","content":"","reasoning_details":details,"tool_calls":[echo("one"), echo("two")]}),
+            "{streamed}"
+        );
+    }
+}
+
+/// No tool answers to no name, and a provider can refuse the call when it comes back.
+#[tokio::test]
+async fn a_call_without_a_name_ends_the_reply() {
+    let calls =
+        json!([{"index":0,"id":"one","type":"function","function":{"name":"","arguments":"{}"}}]);
+    let whole = json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let piece = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("data: {piece}\n\n")),
+    ] {
+        let error = chat_turn(streamed, reply).await.expect_err("no name");
+        assert!(error.contains("did not arrive whole"), "{error}");
+    }
+}
+
+/// A server can close without the last newline: the call in that line was lost.
+#[tokio::test]
+async fn a_call_in_the_last_line_of_a_stream_is_read() {
+    let piece = json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
+        {"index":0,"id":"one","type":"function","function":{"name":"inspect","arguments":"{}"}}]}}]});
+    let (calls, message) = chat_turn(true, format!("data: {piece}")).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(message["tool_calls"][0]["id"], "one");
+}

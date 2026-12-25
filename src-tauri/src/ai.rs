@@ -1135,7 +1135,7 @@ mod openai_compat {
             .map_err(AIError::InvalidResponse)?;
         let mut turn = crate::ai_native::ChatTurn::default();
         let whole: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        turn.add(&whole["choices"][0]["message"]);
+        turn.add_whole(&whole["choices"][0]["message"]);
 
         Ok(AIResponse {
             native_turn: turn.finish(request, tool_calls.as_mut()),

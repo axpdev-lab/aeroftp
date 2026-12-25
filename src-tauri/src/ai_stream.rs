@@ -7,7 +7,7 @@
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::AppHandle;
@@ -804,15 +804,15 @@ fn reply_end(
 
 /// The calls of a finished reply. One whose arguments are not whole stops them
 /// all, and a reply the user stopped runs none.
-fn finished_calls(
-    calls: &[PartialToolCall],
+fn finished_calls<'a>(
+    calls: impl IntoIterator<Item = &'a PartialToolCall>,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<AIToolCall>>, String> {
-    if calls.is_empty() || cancel.load(Ordering::Relaxed) {
+    let mut calls = calls.into_iter().peekable();
+    if calls.peek().is_none() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
     calls
-        .iter()
         .map(|call| {
             Ok(AIToolCall {
                 id: call.id.clone(),
@@ -822,6 +822,25 @@ fn finished_calls(
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
+}
+
+/// Adds a piece of a Chat Completions reply to the calls it belongs to.
+fn add_calls(calls: &mut BTreeMap<u64, PartialToolCall>, delta: &serde_json::Value) {
+    for (place, piece) in crate::ai_native::call_places(delta) {
+        let call = calls.entry(place).or_default();
+        // Some servers repeat both, empty, in every later piece.
+        for (kept, said) in [
+            (&mut call.id, &piece["id"]),
+            (&mut call.name, &piece["function"]["name"]),
+        ] {
+            if let Some(said) = said.as_str().filter(|said| !said.is_empty()) {
+                *kept = said.to_string();
+            }
+        }
+        if let Some(arguments) = piece["function"]["arguments"].as_str() {
+            call.arguments.push_str(arguments);
+        }
+    }
 }
 
 // OpenAI-compatible SSE streaming (OpenAI, xAI, OpenRouter, Custom)
@@ -1021,7 +1040,7 @@ async fn stream_openai(
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
-    let mut accumulated_tool_calls: Vec<PartialToolCall> = Vec::new();
+    let mut accumulated_tool_calls = BTreeMap::new();
     let mut done_emitted = false;
     let mut ended = false;
     let mut had_reasoning = false;
@@ -1077,7 +1096,7 @@ async fn stream_openai(
                             },
                         );
                     }
-                    let mut tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
+                    let mut tool_calls = finished_calls(accumulated_tool_calls.values(), cancel)?;
                     sink.emit_stream_chunk(
                         stream_id,
                         &StreamChunk {
@@ -1102,7 +1121,8 @@ async fn stream_openai(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
-                    turn.add(&parsed["choices"][0]["delta"]);
+                    turn.add_delta(&parsed["choices"][0]["delta"]);
+                    add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"]);
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -1158,24 +1178,6 @@ async fn stream_openai(
                                 );
                             }
                         }
-                        // Tool call chunks
-                        if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-                            for tc in tcs {
-                                let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                                while accumulated_tool_calls.len() <= idx {
-                                    accumulated_tool_calls.push(PartialToolCall::default());
-                                }
-                                if let Some(id) = tc["id"].as_str() {
-                                    accumulated_tool_calls[idx].id = id.to_string();
-                                }
-                                if let Some(name) = tc["function"]["name"].as_str() {
-                                    accumulated_tool_calls[idx].name = name.to_string();
-                                }
-                                if let Some(args) = tc["function"]["arguments"].as_str() {
-                                    accumulated_tool_calls[idx].arguments.push_str(args);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1190,7 +1192,8 @@ async fn stream_openai(
         } else if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
-                turn.add(&parsed["choices"][0]["delta"]);
+                turn.add_delta(&parsed["choices"][0]["delta"]);
+                add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"]);
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(
@@ -1236,7 +1239,7 @@ async fn stream_openai(
                 },
             );
         }
-        let mut tool_calls = finished_calls(&accumulated_tool_calls, cancel)?;
+        let mut tool_calls = finished_calls(accumulated_tool_calls.values(), cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {

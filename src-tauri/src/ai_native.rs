@@ -49,9 +49,10 @@ pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
     };
     match parsed {
         Some(Value::Null) => Ok(json!({})),
-        Some(arguments) if arguments.is_object() => Ok(arguments),
+        Some(arguments) if arguments.is_object() && !tool.is_empty() => Ok(arguments),
         _ => Err(format!(
-            "The call to {tool} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps."
+            "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",
+            if tool.is_empty() { "a tool" } else { tool }
         )),
     }
 }
@@ -640,15 +641,62 @@ pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError
 /// A Chat Completions answer, whole or in pieces. What has to go back with its
 /// calls stays beside them: DeepSeek and Kimi refuse a call that comes back
 /// without the thinking before it, Gemini one without its signature.
+///
+/// Every gateway has its own field for that signature, so a call keeps all the
+/// fields its server gave it. A message does not: there a server also writes
+/// notes for the reader, and Mistral refuses a field it does not know.
 #[derive(Default)]
 pub(crate) struct ChatTurn {
     content: String,
     thinking: Option<(&'static str, String)>,
-    signatures: std::collections::BTreeMap<u64, Value>,
+    details: Vec<Value>,
+    /// The calls by their place, without what `finish` writes.
+    calls: std::collections::BTreeMap<u64, Value>,
+}
+
+/// The calls in a piece of a stream, each with its place among all of them: the
+/// one it says, else the one it has in the piece.
+pub(crate) fn call_places(delta: &Value) -> impl Iterator<Item = (u64, &Value)> {
+    let calls = delta["tool_calls"].as_array().into_iter().flatten();
+    (0..)
+        .zip(calls)
+        .map(|(position, call)| (call["index"].as_u64().unwrap_or(position), call))
+}
+
+/// Adds to `kept` the fields of `sent` that say something. A later piece can
+/// repeat a field, but not take it back.
+fn keep_fields(kept: &mut Value, sent: &Value, except: &[&str]) {
+    for (name, value) in sent.as_object().into_iter().flatten() {
+        if !except.contains(&name.as_str()) && !value.is_null() && value != "" {
+            kept[name] = value.clone();
+        }
+    }
 }
 
 impl ChatTurn {
-    pub(crate) fn add(&mut self, message: &Value) {
+    /// A whole message. Its calls go by their order, whatever index they say.
+    pub(crate) fn add_whole(&mut self, message: &Value) {
+        self.add_text(message);
+        let calls = message["tool_calls"].as_array().into_iter().flatten();
+        (0..)
+            .zip(calls)
+            .for_each(|(place, call)| self.add_call(place, call));
+    }
+
+    pub(crate) fn add_delta(&mut self, delta: &Value) {
+        self.add_text(delta);
+        call_places(delta).for_each(|(place, call)| self.add_call(place, call));
+    }
+
+    fn add_call(&mut self, place: u64, call: &Value) {
+        let empty = || json!({"function":{}});
+        let kept = self.calls.entry(place).or_insert_with(empty);
+        keep_fields(kept, call, &["index", "id", "type", "function"]);
+        let function = &call["function"];
+        keep_fields(&mut kept["function"], function, &["name", "arguments"]);
+    }
+
+    fn add_text(&mut self, message: &Value) {
         self.content += message["content"].as_str().unwrap_or_default();
         for field in ["reasoning_content", "reasoning"] {
             if let Some(text) = message[field].as_str().filter(|text| !text.is_empty()) {
@@ -659,13 +707,8 @@ impl ChatTurn {
                 }
             }
         }
-        let calls = message["tool_calls"].as_array();
-        for (position, call) in (0..).zip(calls.into_iter().flatten()) {
-            if !call["extra_content"].is_null() {
-                let index = call["index"].as_u64().unwrap_or(position);
-                self.signatures.insert(index, call["extra_content"].clone());
-            }
-        }
+        let details = message["reasoning_details"].as_array();
+        self.details.extend(details.into_iter().flatten().cloned());
     }
 
     /// The turn `calls` belong to; nothing without calls. A call the server gave
@@ -679,20 +722,24 @@ impl ChatTurn {
         let calls = calls.filter(|calls| !calls.is_empty())?;
         let mut ids = std::collections::BTreeSet::new();
         let mut echoes = Vec::new();
-        for (index, call) in (0..).zip(calls.iter_mut()) {
+        for (call, kept) in calls.iter_mut().zip(self.calls.values()) {
             if call.id.is_empty() || ids.contains(&call.id) {
                 call.id = uuid::Uuid::new_v4().simple().to_string()[..9].to_owned();
             }
             ids.insert(call.id.clone());
-            let mut echo = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}});
-            if let Some(signature) = self.signatures.get(&index) {
-                echo["extra_content"] = signature.clone();
-            }
+            let mut echo = kept.clone();
+            echo["id"] = json!(call.id);
+            echo["type"] = json!("function");
+            echo["function"]["name"] = json!(call.name);
+            echo["function"]["arguments"] = json!(call.arguments.to_string());
             echoes.push(echo);
         }
         let mut message = json!({"role":"assistant","content":self.content,"tool_calls":echoes});
         if let Some((field, thinking)) = &self.thinking {
             message[*field] = json!(thinking);
+        }
+        if !self.details.is_empty() {
+            message["reasoning_details"] = json!(self.details);
         }
         capture(request, message)
     }
