@@ -16,10 +16,15 @@ import { useHumanizedLog } from '../hooks/useHumanizedLog';
 import { isTargetChangedRefusal } from '../utils/targetChanged';
 import type { RemoteFile } from '../types';
 
+/** How the backend's refusal of a folder whose own folder is still in the trash
+ *  starts (`restore_error_text` in dosya.rs): nothing was sent to Dosya. */
+const HOLDER_IN_TRASH_MARKER = 'PARENT_IN_TRASH:';
+const isHolderInTrash = (err: unknown): boolean => String(err).startsWith(HOLDER_IN_TRASH_MARKER);
+
 /** A command's error as shown: the backend's refusal once another connection
- *  holds the slot is said in words, not as its marker. */
+ *  holds the slot is said in words, and no marker is shown. */
 function trashErrorText(err: unknown, t: (key: string) => string): string {
-  return isTargetChangedRefusal(err) ? t('toast.remoteTargetChanged') : String(err);
+  return isTargetChangedRefusal(err) ? t('toast.remoteTargetChanged') : String(err).replace(`${HOLDER_IN_TRASH_MARKER} `, '');
 }
 
 /** The id and kind a Dosya trash command names an item by: a restored or
@@ -157,46 +162,58 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
     setActionLoading('restore');
     setError(null);
     try {
-      let pending = [...sel].sort(restoreOrder);
-      let failed: RemoteFile[] = [];
-      let failedFolderPaths: string[] = [];
-      let failedFolderIds = new Set<string>();
-      let firstError: string | null = null;
-      const isUnderFailedFolder = (item: RemoteFile): boolean => {
+      const ordered = [...sel].sort(restoreOrder);
+      // What was not restored, for good, and why.
+      const failed: RemoteFile[] = [];
+      const reason = { first: null as string | null, connectionChanged: false };
+      const isUnder = (item: RemoteFile, folders: RemoteFile[]): boolean => {
         const parentId = item.metadata?.parent_id || item.metadata?.folder_id;
-        if (parentId && failedFolderIds.has(parentId)) return true;
-        return failedFolderPaths.some(folderPath => isDescendantPath(item.path, folderPath));
+        return folders.some(folder => trashTarget(folder).isFolder
+          && ((!!parentId && trashTarget(folder).id === parentId) || isDescendantPath(item.path, folder.path)));
       };
-      // Dosya refuses a folder while the one that held it is in the trash, and
-      // two trashed at the same moment may come inner first: what failed is
-      // tried again as long as a round restores something.
-      let connectionChanged = false;
-      for (;;) {
-        failed = [];
-        failedFolderPaths = [];
-        failedFolderIds = new Set();
-        firstError = null;
-        for (const item of pending) {
-          const target = trashTarget(item);
-          if (!isUnderFailedFolder(item)) {
-            try {
-              await invoke('dosya_restore_from_trash', { ...target, generation });
+      /** Send each item once. Returns the folders to try again, those whose
+       *  own folder is still in the trash, and whether any item went back. */
+      const attempt = async (batch: RemoteFile[]) => {
+        const held: RemoteFile[] = [];
+        let heldReason: string | null = null;
+        let progress = false;
+        for (const item of batch) {
+          if (isUnder(item, failed)) { failed.push(item); continue; }
+          if (isUnder(item, held)) { held.push(item); continue; }
+          try {
+            await invoke('dosya_restore_from_trash', { ...trashTarget(item), generation });
+            progress = true;
+          } catch (err) {
+            if (isHolderInTrash(err)) {
+              held.push(item);
+              heldReason ??= String(err);
               continue;
-            } catch (err) {
-              if (firstError === null) firstError = String(err);
-              connectionChanged = isTargetChangedRefusal(err);
             }
-          }
-          failed.push(item);
-          if (connectionChanged) break;
-          if (target.isFolder) {
-            failedFolderPaths.push(item.path);
-            if (target.id) failedFolderIds.add(target.id);
+            failed.push(item);
+            if (isTargetChangedRefusal(err)) {
+              reason.first = String(err);
+              reason.connectionChanged = true;
+              break;
+            }
+            reason.first ??= String(err);
           }
         }
-        if (connectionChanged || failed.length === 0 || failed.length === pending.length) break;
-        pending = failed;
+        return { held, heldReason, progress };
+      };
+      // Two folders trashed at the same moment may come inner first: the inner
+      // one is tried again as long as a round restores something. No other
+      // failure is, since its restore may have gone through.
+      let round = await attempt(ordered.filter(item => trashTarget(item).isFolder));
+      while (round.held.length > 0 && round.progress && !reason.connectionChanged) {
+        round = await attempt(round.held);
       }
+      failed.push(...round.held);
+      reason.first ??= round.heldReason;
+      // The files go last, so each is sent once, with its folder back.
+      if (!reason.connectionChanged) {
+        await attempt(ordered.filter(item => !trashTarget(item).isFolder));
+      }
+      const firstError = reason.first;
       const failedCount = failed.length;
       if (failedCount === 0) {
         humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_restore_success', { provider: 'Dosya', count: selectedCount }) });

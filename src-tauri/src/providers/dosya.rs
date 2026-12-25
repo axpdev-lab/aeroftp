@@ -687,6 +687,23 @@ fn name_refusal(name: &str, folder: bool) -> Option<String> {
     None
 }
 
+/// How the refusal of [`DosyaProvider::refuse_restore_under_trashed`] opens
+/// when it found the folder above in the trash. Nothing was sent then.
+const HOLDER_IN_TRASH: &str = "The folder that held it is still in the Dosya trash";
+
+/// The error of a restore for the trash window. `PARENT_IN_TRASH:` before it
+/// is the one failure the window tries again, once it has restored another
+/// folder (`HOLDER_IN_TRASH_MARKER` in DosyaTrashManager.tsx, which does not
+/// show it): any other may have been applied, or stays refused.
+pub(crate) fn restore_error_text(error: &ProviderError) -> String {
+    match error {
+        ProviderError::Other(why) if why.starts_with(HOLDER_IN_TRASH) => {
+            format!("PARENT_IN_TRASH: {why}")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Why a copy into the folder `parent` was given up.
 fn folder_moved(parent: &str) -> String {
     format!("the folder '{parent}' was moved or replaced during the copy")
@@ -1782,7 +1799,7 @@ impl DosyaProvider {
             TrashState::Trashed => {
                 let name = parent.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 Err(ProviderError::Other(format!(
-                    "The folder that held it ('{name}') is still in the Dosya trash, on its own or inside another folder: restore that folder first"
+                    "{HOLDER_IN_TRASH} ('{name}'), on its own or inside another folder: restore that folder first"
                 )))
             }
         }
@@ -6426,8 +6443,19 @@ mod tests {
                 assert!(!folder.deleted && folder.parent == home, "{case}");
                 continue;
             }
-            let said = restored.expect_err(case).to_string();
+            let error = restored.expect_err(case);
+            let said = error.to_string();
             assert!(folder.deleted && !sent, "{case}: {:?}", fs.log);
+            // The trash window tries again only what carries this mark.
+            assert!(
+                include_str!("../../../src/components/DosyaTrashManager.tsx")
+                    .contains("const HOLDER_IN_TRASH_MARKER = 'PARENT_IN_TRASH:';")
+            );
+            assert_eq!(
+                restore_error_text(&error).starts_with("PARENT_IN_TRASH: "),
+                case == "trashed",
+                "{case}: {said}"
+            );
             if case == "trashed" {
                 assert!(said.contains("('docs')"), "{said}");
                 assert!(said.contains("restore that folder first"), "{said}");

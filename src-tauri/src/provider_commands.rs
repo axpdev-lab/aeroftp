@@ -19415,7 +19415,7 @@ async fn dosya_restore_from_trash_of(
     dosya_provider(provider)?
         .restore_from_trash(id, is_folder)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| crate::providers::dosya::restore_error_text(&e))
 }
 
 async fn dosya_empty_trash_of(
