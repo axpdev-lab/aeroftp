@@ -282,7 +282,7 @@ Other Plan controls: direction, speed mode, verification after each transfer, ca
 - **Neon AI Gateway**: Token with the ai_gateway:invoke scope from the Neon Console (project Settings > Credentials). The base URL is different for every branch: copy it from AI Gateway > any model > Get started. Needs prepaid Neon credits.
 - **Custom**: Any OpenAI-compatible endpoint. Set base URL + API key.
 
-**Models**: The available models come from the provider: save the API key, then use the Models button on the provider to fetch its current list and pick from it. Never quote model names from memory, they change often.
+**Models**: The available models come from the provider: save the API key, then use the Models button on the provider to fetch its current list and pick from it. Amazon Bedrock at a bedrock-runtime address has no list and no Models button: add the model by its id in the Models tab, with Add Custom Model. Never quote model names from memory, they change often.
 
 **Models tab**: Add/remove models per provider. Set context window size. Enable vision support.
 

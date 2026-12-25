@@ -203,9 +203,9 @@ The system prompt is dynamically composed from:
 
 ## AI Provider Support
 
-### 25 Providers
+### 26 Providers
 
-Vision and thinking depend on the model. AeroAgent reads the available models from the provider with your API key, so this table names none.
+Vision and thinking depend on the model. AeroAgent reads the available models from the provider with your API key (the Models button of the provider in AI Settings), so this table names none. Amazon Bedrock is the exception: its `bedrock-runtime` address has no list and no Models button, so add the model by its id in the Models tab, with Add Custom Model.
 
 | Provider | Tool Format | Streaming | Vision | Thinking |
 | -------- | ----------- | --------- | ------ | -------- |
