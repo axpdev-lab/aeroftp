@@ -709,6 +709,13 @@ fn folder_moved(parent: &str) -> String {
     format!("the folder '{parent}' was moved or replaced during the copy")
 }
 
+/// A copy that was made, in a folder that could not be read again after it.
+fn copied_folder_unread(to_abs: &str, error: &ProviderError) -> ProviderError {
+    super::applied_unconfirmed(format!(
+        "'{to_abs}' was copied, but its folder could not be read again ({error}): list it before trying again"
+    ))
+}
+
 /// The name a copy holds until the file it replaces is in the trash, within
 /// the length the server stores.
 fn temp_copy_name(name: &str) -> String {
@@ -2829,9 +2836,26 @@ impl DosyaProvider {
                     folder_moved(parent)
                 )))
             }
-            Err(e) => Err(super::applied_unconfirmed(format!(
-                "'{to_abs}' was copied, but its folder could not be read again ({e}): list it before trying again"
+            Err(e) => Err(copied_folder_unread(to_abs, &e)),
+        }
+    }
+
+    /// The end of a copy that took a name already used: the swap works by id,
+    /// so in a folder moved meanwhile it was done at another path. It is not
+    /// undone, since the file replaced was the one of that folder.
+    async fn settle_replacing_copy(
+        &mut self,
+        parent: &str,
+        parent_id: Option<&str>,
+        to_abs: &str,
+    ) -> Result<(), ProviderError> {
+        match self.is_folder_still(parent, parent_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ProviderError::Other(format!(
+                "{}: the new file is in the folder that moved, not at '{to_abs}', and the one it replaced is in the Dosya trash",
+                folder_moved(parent)
             ))),
+            Err(e) => Err(copied_folder_unread(to_abs, &e)),
         }
     }
 
@@ -3909,8 +3933,10 @@ impl StorageProvider for DosyaProvider {
                         Err(e) => Err(e),
                     };
                     if !matches!(there, Ok(true)) {
+                        self.place_copy(there, parent_id.as_deref(), &copy, &temp, &to_abs)
+                            .await?;
                         return self
-                            .place_copy(there, parent_id.as_deref(), &copy, &temp, &to_abs)
+                            .settle_free_copy(&to_parent, parent_id.as_deref(), &copy, &to_abs)
                             .await;
                     }
                     let trash = self.delete_file_id(&old.id, false).await;
@@ -3919,21 +3945,20 @@ impl StorageProvider for DosyaProvider {
                         Ok(()) => self.rename_file_id(&copy, &to_name, &to_abs).await,
                         Err(e) => Err(e),
                     };
-                    match swapped {
-                        Ok(()) => Ok(()),
-                        Err(e) => {
-                            self.undo_overwrite(
-                                parent_id.as_deref(),
-                                &to_abs,
-                                &temp,
-                                &copy,
-                                &old.id,
-                                trashed,
-                                e,
-                            )
-                            .await
-                        }
+                    if let Err(e) = swapped {
+                        self.undo_overwrite(
+                            parent_id.as_deref(),
+                            &to_abs,
+                            &temp,
+                            &copy,
+                            &old.id,
+                            trashed,
+                            e,
+                        )
+                        .await?;
                     }
+                    self.settle_replacing_copy(&to_parent, parent_id.as_deref(), &to_abs)
+                        .await
                 })
                 .await?;
             }
@@ -8392,6 +8417,57 @@ mod tests {
                 expected.insert(0, ("dst.txt", b"old".as_slice()));
             }
             assert_eq!(live, expected, "taken: {taken}");
+        }
+    }
+
+    /// The destination folder moved, and made again, between the trash of the
+    /// old file and the name of the copy: the copy is not reported as done.
+    /// The error says where the new file and the old one are; a copy that
+    /// replaced nothing is taken back.
+    #[tokio::test]
+    async fn a_server_copy_whose_folder_moved_during_the_swap_is_not_a_success() {
+        for replaces in [true, false] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "src.txt", None, b"new");
+            let a = add_folder(&state, "a", None);
+            let old = add_file(&state, "dst.txt", Some(&a), b"old");
+            let (folder, moved) = (a.clone(), old.clone());
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line.ends_with("/copy") && !replaces {
+                    let i = fs.live_file(&moved).unwrap();
+                    fs.files[i].folder = None;
+                } else if line.ends_with("/rename") {
+                    let there = fs.folders.iter_mut().find(|f| f.id == folder);
+                    there.unwrap().name = "b".into();
+                    fs.folders.push(Folder {
+                        id: "fld_again".into(),
+                        name: "a".into(),
+                        parent: None,
+                        deleted: false,
+                    });
+                }
+            }));
+            let said = provider
+                .server_copy("/src.txt", "/a/dst.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("'/a' was moved or replaced"), "{said}");
+            assert_eq!(
+                said.contains("not at '/a/dst.txt', and the one it replaced is in the Dosya trash"),
+                replaces,
+                "{said}"
+            );
+            let fs = state.lock().unwrap();
+            let kept = fs.files.iter().find(|f| f.id == old).unwrap();
+            assert_eq!(kept.deleted, replaces);
+            let copies: Vec<_> = fs
+                .files
+                .iter()
+                .filter(|f| f.folder.as_deref() == Some(a.as_str()) && f.id != old)
+                .map(|f| (f.name.as_str(), f.deleted))
+                .collect();
+            assert_eq!(copies, [("dst.txt", !replaces)]);
         }
     }
 
