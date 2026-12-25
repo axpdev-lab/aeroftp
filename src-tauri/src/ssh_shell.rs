@@ -10,6 +10,7 @@
 
 use crate::providers::sftp::{ssh_login_over, SshHandler};
 use crate::providers::types::SftpConfig;
+use crate::providers::ProviderError;
 use russh::client::{self, Config, Handle, Handler, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use secrecy::ExposeSecret;
@@ -316,8 +317,8 @@ fn login_config(
     }
 }
 
-/// Connect, log in and get a shell from the server.
-async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+/// Connect and log in as SFTP does.
+async fn log_in_once(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
     let addr = format!("{}:{}", config.host, config.port);
     let (opening, dropped) = Opening::new();
     let handle = ssh_login_over(
@@ -328,8 +329,31 @@ async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
         Default::default(),
         |ssh_config, handler| connect(ssh_config, addr, handler, dropped),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
+    Ok((handle, opening))
+}
+
+/// [`log_in_once`], and once more with the profile's password alone when the
+/// key did not log in: it could not be read, or the server refused it or hung
+/// up on it. The second connection checks the host key again. A refused host
+/// key, and a server that cannot be reached, are other errors and end here.
+async fn log_in(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
+    match log_in_once(config).await {
+        Err(ProviderError::AuthenticationFailed(why))
+            if config.private_key_path.is_some() && config.password.is_some() =>
+        {
+            tracing::info!("SSH terminal: the key did not log in ({why}), trying the password");
+            let mut with_password = config.clone();
+            with_password.private_key_path = None;
+            log_in_once(&with_password).await
+        }
+        done => done,
+    }
+}
+
+/// Connect, log in and get a shell from the server.
+async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+    let (handle, opening) = log_in(config).await.map_err(|e| e.to_string())?;
 
     // Open shell channel with PTY
     let mut channel = handle
@@ -863,9 +887,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
-                let _ = running.await;
+            // A terminal whose key fails connects again with its password.
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (config, answers) = (config.clone(), answers.clone());
+                tokio::spawn(async move {
+                    if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
+                        let _ = running.await;
+                    }
+                });
             }
         });
         address
@@ -1403,6 +1433,32 @@ mod tests {
                     assert!(message.contains(refusal), "{case}: {message}");
                 }
             }
+        }
+    }
+
+    /// A key the server refuses, one that cannot be read and one that is not
+    /// there give way to the profile's password, which must be right.
+    #[tokio::test]
+    async fn the_terminal_falls_back_to_the_password_when_the_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = dir.path().join("refused");
+        let text = random_key().to_openssh(keys::ssh_key::LineEnding::LF);
+        std::fs::write(&refused, text.unwrap().as_bytes()).unwrap();
+        let unreadable = dir.path().join("unreadable");
+        std::fs::write(&unreadable, "not a key").unwrap();
+        let missing = dir.path().join("missing");
+        let accepts = Accepts::Password("right");
+        for path in [&refused, &unreadable, &missing] {
+            let key = Some((path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, Some("right"), key).await;
+            assert_eq!(opened, Ok(()), "{}", path.display());
+            let wrong = open_terminal(accepts, Saved::ItsOwn, Some("wrong"), key).await;
+            let message = wrong.expect_err("the password is wrong");
+            assert!(message.contains("Authentication rejected"), "{message}");
+            // The server's key is checked before either.
+            let elsewhere = open_terminal(accepts, Saved::Another, Some("right"), key).await;
+            let message = elsewhere.expect_err("another host key");
+            assert!(message.contains("a different key"), "{message}");
         }
     }
 
