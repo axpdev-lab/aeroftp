@@ -112,6 +112,24 @@ fn carried_object_headers(
     Ok(carried)
 }
 
+/// How many tags a HEAD says its object has; `None` when it names none.
+fn tag_count(headers: &reqwest::header::HeaderMap) -> Option<usize> {
+    let count = headers.get("x-amz-tagging-count")?.to_str().ok()?;
+    count.trim().parse().ok().filter(|count| *count > 0)
+}
+
+/// `tags` as the `x-amz-tagging` header of an upload, which stores them in the
+/// same step as the object.
+fn tagging_header(tags: &HashMap<String, String>) -> String {
+    let encoded = |text: &str| urlencoding::encode(text).into_owned();
+    let mut pairs: Vec<String> = tags
+        .iter()
+        .map(|(key, value)| format!("{}={}", encoded(key), encoded(value)))
+        .collect();
+    pairs.sort();
+    pairs.join("&")
+}
+
 /// What the answer to the DELETE of a rename source says. Only a 412
 /// confirms the source was kept. A 5xx, a 408 or a 429 that outlived the
 /// retries may come after a gateway passed the DELETE on, so like an
@@ -1522,6 +1540,8 @@ struct CopyMade {
     key: String,
     etag: Option<String>,
     facts: ObjectFacts,
+    /// How many tags it was stored with.
+    tags: Option<usize>,
 }
 
 impl CopyMade {
@@ -1530,6 +1550,7 @@ impl CopyMade {
             key: key.to_string(),
             etag: single_etag_quoted(headers),
             facts: ObjectFacts::of_head(headers),
+            tags: tag_count(headers),
         }
     }
 
@@ -4020,11 +4041,13 @@ impl S3Provider {
     /// against it when that ETag is the content MD5 (so a corrupt read fails
     /// here), and goes up again under the new key with the content type, the
     /// metadata (the modification time is part of it) and the tags of the
-    /// source. The answer to the upload is not the proof that it was stored:
-    /// the destination is read back and must show the new copy
-    /// ([`Self::confirm_copy_made`]) before the tags are written and before the
-    /// caller hears that the copy exists, because a rename deletes its source
-    /// right after, and a replace finds an older object there.
+    /// source. The tags go with the upload: written on their own afterwards,
+    /// they could land on an object another client put there meanwhile. The
+    /// answer to the upload is not the proof that it was stored: the
+    /// destination is read back and must show the new copy
+    /// ([`Self::confirm_copy_made`]), with as many tags as the source, before
+    /// the caller hears that the copy exists, because a rename deletes its
+    /// source right after, and a replace finds an older object there.
     ///
     /// Only a rename comes here, and it deletes the source afterwards: the
     /// source ETag is read before the download and recorded, so that delete
@@ -4045,10 +4068,7 @@ impl S3Provider {
         // is, and only an answer without one is the refusal below.
         let head = self.s3_request(Method::HEAD, &from_key, None, None).await?;
         let opaque = response_declares_opaque_etag(head.headers());
-        let tagged = head
-            .headers()
-            .get("x-amz-tagging-count")
-            .is_some_and(|count| count.as_bytes() != b"0");
+        let tagged = tag_count(head.headers());
         let carried = carried_object_headers(head.headers(), &self.sent_secrets());
         let etag = match head.status() {
             StatusCode::OK => single_strong_etag(head.headers()),
@@ -4065,13 +4085,13 @@ impl S3Provider {
                  prove the source unchanged before deleting it: nothing was copied"
             )));
         };
-        let carried = carried?;
+        let mut carried = carried?;
         // Read before anything is written: tags that cannot be read would be
         // lost with the source.
-        let tags = match tagged {
-            true => self.get_object_tags(from).await?,
-            false => HashMap::new(),
-        };
+        if tagged.is_some() {
+            let tags = self.get_object_tags(from).await?;
+            carried.insert("x-amz-tagging".to_string(), tagging_header(&tags));
+        }
         // Down to a temporary file with the GET bound to that ETag, then up
         // under the new key, as `copy_fallback::copy_via_download_upload`
         // does for the other providers.
@@ -4133,15 +4153,14 @@ impl S3Provider {
                 "the answer to an upload does not prove it",
             )
             .await?;
-        // From here the destination exists: a failure says so.
-        if !tags.is_empty() {
+        // From here the destination exists: a failure says so. Some servers
+        // take the tags of an upload and drop them without a word.
+        if tagged.is_some() && copy.tags != tagged {
             let shown_to = shown_path(to, &self.sent_secrets());
-            self.set_object_tags(to, &tags).await.map_err(|e| {
-                ProviderError::Other(format!(
-                    "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
-                     is kept, so the object now exists under both names"
-                ))
-            })?;
+            return Err(ProviderError::Other(format!(
+                "{shown} was copied to {shown_to}, but the server does not show its tags there: \
+                 the source is kept, so the object now exists under both names"
+            )));
         }
         self.marker_source_validations.insert(
             from_key.clone(),
@@ -19908,13 +19927,13 @@ mod tests {
     /// given as `METHOD key?query`, with what `answer` returns: a status,
     /// headers and a body. Returns the provider and the requests.
     async fn scripted_s3(
-        answer: fn(&str) -> ScriptedAnswer,
+        answer: impl Fn(&str) -> ScriptedAnswer + Clone + Send + Sync + 'static,
     ) -> (S3Provider, Arc<std::sync::Mutex<Vec<ScriptedRequest>>>) {
         let log: Arc<std::sync::Mutex<Vec<ScriptedRequest>>> = Arc::default();
         let seen = Arc::clone(&log);
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
-                let seen = Arc::clone(&seen);
+                let (seen, answer) = (Arc::clone(&seen), answer.clone());
                 async move {
                     let target = req.uri().to_string();
                     let line = format!(
@@ -19983,6 +20002,7 @@ mod tests {
                 vec![
                     ("content-length", "5"),
                     ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("x-amz-tagging-count", "1"),
                 ],
                 "",
             ),
@@ -20003,14 +20023,90 @@ mod tests {
             ("cache-control", "no-cache"),
             ("x-amz-meta-mtime", "1600000000.5"),
             ("x-amz-meta-owner", "ale"),
+            ("x-amz-tagging", "team=blue"),
         ] {
             assert_eq!(put.headers.get(name).map(String::as_str), Some(value));
         }
-        assert!(
-            log.iter()
-                .any(|r| r.line.starts_with("PUT dst.bin?tagging")),
-            "{log:?}"
-        );
+        // Only the upload writes: by then the key may be another client's.
+        let written: Vec<&str> = log
+            .iter()
+            .map(|r| r.line.as_str())
+            .filter(|line| !line.starts_with("HEAD") && !line.starts_with("GET"))
+            .collect();
+        assert_eq!(written, ["PUT dst.bin"]);
+    }
+
+    /// CodeRabbit on #1771: a server can take the tags sent with an upload and
+    /// store none, or not all: the copy is then not whole and the source stays.
+    #[tokio::test]
+    async fn a_rename_by_transfer_whose_copy_shows_other_tags_keeps_its_source() {
+        for shown in [None, Some("0"), Some("1")] {
+            let (mut provider, log) = scripted_s3(move |line| {
+                let head = |count: Option<&'static str>| {
+                    let mut headers = vec![
+                        ("content-length", "5"),
+                        ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ];
+                    headers.extend(count.map(|count| ("x-amz-tagging-count", count)));
+                    headers
+                };
+                match line {
+                    "HEAD src.md" => (200, head(Some("2")), ""),
+                    "GET src.md" => (200, head(Some("2")), "hello"),
+                    "GET src.md?tagging=" => (
+                        200,
+                        vec![],
+                        "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag>\
+                         <Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Tagging>",
+                    ),
+                    "HEAD dst.md" => (200, head(shown), ""),
+                    _ => (200, vec![], ""),
+                }
+            })
+            .await;
+            let copied = provider
+                .copy_by_transfer("/src.md", "/dst.md", 5, &NoopServerCopyObserver)
+                .await;
+            let message = copied.expect_err("tags are missing").to_string();
+            assert!(message.contains("does not show its tags"), "{message}");
+            assert!(message.contains("source is kept"), "{message}");
+            // Nothing is recorded for a delete of the source.
+            assert!(provider.marker_source_validations.is_empty(), "{shown:?}");
+            let log = log.lock().unwrap().clone();
+            assert!(!log.iter().any(|r| r.line.starts_with("DELETE")), "{log:?}");
+        }
+    }
+
+    /// A source without tags sends the requests it always did, and no tags.
+    #[tokio::test]
+    async fn a_copy_by_transfer_without_tags_asks_and_sends_none() {
+        for count in [None, Some("0")] {
+            let (mut provider, log) = scripted_s3(move |line| {
+                let mut headers = vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                ];
+                headers.extend(count.map(|count| ("x-amz-tagging-count", count)));
+                match line {
+                    "HEAD src.md" | "HEAD dst.md" => (200, headers, ""),
+                    "GET src.md" => (200, headers, "hello"),
+                    _ => (200, vec![], ""),
+                }
+            })
+            .await;
+            provider
+                .copy_by_transfer("/src.md", "/dst.md", 5, &NoopServerCopyObserver)
+                .await
+                .expect("copy");
+            let log = log.lock().unwrap().clone();
+            let lines: Vec<&str> = log.iter().map(|r| r.line.as_str()).collect();
+            assert_eq!(
+                lines,
+                ["HEAD src.md", "GET src.md", "PUT dst.md", "HEAD dst.md"],
+                "{count:?}"
+            );
+            assert!(!log[2].headers.contains_key("x-amz-tagging"), "{count:?}");
+        }
     }
 
     /// A rename deletes its source after the copy, so every tag arrives as it
@@ -20038,6 +20134,7 @@ mod tests {
                 vec![
                     ("content-length", "5"),
                     ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("x-amz-tagging-count", "2"),
                 ],
                 "",
             ),
@@ -20049,16 +20146,14 @@ mod tests {
             .await
             .expect("copy");
         let log = log.lock().unwrap().clone();
-        let written = log
+        let put = log
             .iter()
-            .find(|r| r.line.starts_with("PUT dst.md?tagging"))
-            .unwrap_or_else(|| panic!("no tags written: {log:?}"));
-        for tag in [
-            "<Tag><Key> team </Key><Value> a &amp; b </Value></Tag>",
-            "<Tag><Key>empty</Key><Value></Value></Tag>",
-        ] {
-            assert!(written.body.contains(tag), "{tag}: {}", written.body);
-        }
+            .find(|r| r.line == "PUT dst.md")
+            .unwrap_or_else(|| panic!("no upload: {log:?}"));
+        assert_eq!(
+            put.headers.get("x-amz-tagging").map(String::as_str),
+            Some("%20team%20=%20a%20%26%20b%20&empty=")
+        );
     }
 
     /// A replace on a server without CopyObject, or on FileLu, over a file of
@@ -20193,7 +20288,7 @@ mod tests {
 
     /// A replace that was stored deletes its source: the copy has the ETag of
     /// the source, or another one (uploaded in parts) and a new date, or shows
-    /// only at the second read. The tags follow the read that proves it.
+    /// only at the second read. Its tags came with it: no other write follows.
     #[tokio::test]
     async fn a_replace_by_transfer_that_was_stored_deletes_its_source() {
         const PARTS: &str = "\"0f343b0931126a20f133d67c2b018a3b-3\"";
@@ -20213,11 +20308,13 @@ mod tests {
             let (replaced, log) = replace_by_transfer(false, HELLO_ETAG, "", found).await;
             assert!(replaced.is_ok(), "{case}: {replaced:?}");
             assert!(log.iter().any(|l| l == "DELETE src.md"), "{case}: {log:?}");
-            let at = |line: &str| log.iter().position(|l| l.starts_with(line));
-            let (put, tagged) = (at("PUT dst.md").unwrap(), at("PUT dst.md?tagging"));
-            let tagged = tagged.unwrap_or_else(|| panic!("{case}: no tags: {log:?}"));
-            let read = log[put..tagged].iter().filter(|l| *l == "HEAD dst.md");
-            assert_eq!(read.count(), reads, "{case}: {log:?}");
+            let writes = log.iter().filter(|l| l.starts_with("PUT"));
+            assert_eq!(writes.count(), 1, "{case}: {log:?}");
+            let at = |line: &str| log.iter().position(|l| l == line).unwrap();
+            let (put, deleted) = (at("PUT dst.md"), at("DELETE src.md"));
+            // The reads that prove it, and the one right before the delete.
+            let read = log[put..deleted].iter().filter(|l| *l == "HEAD dst.md");
+            assert_eq!(read.count(), reads + 1, "{case}: {log:?}");
         }
     }
 
@@ -22598,6 +22695,7 @@ mod tests {
             key: "dst".into(),
             etag: Some(copy.into()),
             facts: ObjectFacts::default(),
+            tags: None,
         };
         SourceValidation::Transferred(tagged(etag.into()), copy)
     }
