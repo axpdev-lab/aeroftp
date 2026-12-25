@@ -3525,10 +3525,11 @@ impl S3Provider {
     /// still there. It is read again first, so a server that
     /// ignores `If-Match` still keeps a version written during the copy; the
     /// DELETE then carries the ETag, so one that honors it refuses a write
-    /// landing after that read too. A copy by CopyObject goes without
-    /// `If-Match`, which some servers refuse, and so does the second DELETE
-    /// after a 501, which says the condition is not implemented: the key is
-    /// read once more right before it.
+    /// landing after that read too. One that answers 501, for a condition it
+    /// does not implement, deleted nothing, and the source stays: a delete
+    /// without the condition could remove a version written after the read.
+    /// A copy by CopyObject goes without `If-Match`, which some servers
+    /// refuse.
     async fn delete_validated_source(
         &mut self,
         key: &str,
@@ -3544,14 +3545,20 @@ impl S3Provider {
             validation,
             SourceValidation::EmptyMarker(_) | SourceValidation::Transferred(..)
         );
-        let mut status = self.delete_if_match(key, validation, conditional).await?;
+        let status = self.delete_if_match(key, validation, conditional).await?;
+        let sent = self.sent_secrets();
+        let shown = listed_key_text(key, &sent);
         if conditional && status == StatusCode::NOT_IMPLEMENTED {
-            if !self.rename_source_is_unchanged(key, validation).await? {
-                return Ok(());
-            }
-            status = self.delete_if_match(key, validation, false).await?;
+            let copy = match validation {
+                SourceValidation::Transferred(_, copy) => listed_key_text(&copy.key, &sent),
+                _ => "the new folder".to_string(),
+            };
+            return Err(ProviderError::Other(format!(
+                "{shown} was copied to {copy}, but the original was not deleted: this server \
+                 cannot delete an object only while it is unchanged (HTTP 501). If the copy is \
+                 good, delete the original yourself"
+            )));
         }
-        let shown = listed_key_text(key, &self.sent_secrets());
         match rename_source_delete_outcome(status, shown, validation) {
             // Removed between that HEAD and the DELETE: the destination holds
             // the copy and the source is gone, which is the rename done.
@@ -20327,11 +20334,11 @@ mod tests {
         assert_eq!(deletes, 1, "{log:?}");
     }
 
-    /// Review A3: a server that does not implement `If-Match` on DELETE
-    /// answers 501 and deletes nothing. The source is read once more and
-    /// deleted without the condition, whichever way it was copied.
+    /// A server that does not implement `If-Match` on DELETE answers 501 and
+    /// deletes nothing. The source stays, whichever way it was copied: without
+    /// the condition a version written after the last read would be lost.
     #[tokio::test]
-    async fn a_server_without_conditional_deletes_still_finishes_a_rename() {
+    async fn a_server_without_conditional_deletes_keeps_the_source_of_a_rename() {
         for validation in [
             transferred("\"abc\"", "\"abc\""),
             SourceValidation::EmptyMarker("\"abc\"".into()),
@@ -20355,12 +20362,36 @@ mod tests {
                 SourceValidation::EmptyMarker(_) => SourceValidation::EmptyMarker(etag),
                 _ => transferred(&etag, &etag),
             };
-            provider
-                .delete_validated_source("src", &now)
-                .await
-                .expect("delete");
+            let kept = provider.delete_validated_source("src", &now).await;
             server.abort();
-            assert!(!objects.lock().unwrap().contains_key("src"));
+            let message = kept.expect_err("not deleted").to_string();
+            assert!(message.contains("original was not deleted"), "{message}");
+            assert_eq!(objects.lock().unwrap()["src"], b"v1");
+        }
+    }
+
+    /// The whole rename there, of a file and of a folder: the copy is made,
+    /// the original stays, and the message names both.
+    #[tokio::test]
+    async fn a_rename_by_transfer_answered_501_leaves_both_names() {
+        for (seed, from, to, copy) in [
+            ("src.txt", "/src.txt", "/dst.txt", "dst.txt"),
+            ("src/d/a.txt", "/src/d", "/moved", "moved/a.txt"),
+        ] {
+            let mut late = LateWrite::on_put("", "", b"");
+            late.refuse_conditional_delete = true;
+            let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(late)).await;
+            let mut provider = no_copy_provider(&endpoint, &objects, &[(seed, b"v1")]).await;
+            let renamed = provider.rename(from, to).await;
+            server.abort();
+            let store = objects.lock().unwrap().clone();
+            assert_eq!(store[seed], b"v1", "{store:?}");
+            assert_eq!(store[copy], b"v1", "{store:?}");
+            let message = renamed.expect_err("the original is there").to_string();
+            assert!(
+                message.contains(&format!("{seed} was copied to {copy}")),
+                "{message}"
+            );
         }
     }
 
