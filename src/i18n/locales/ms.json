@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Berorientasikan pematuhan arahan. Pastikan prompt berstruktur dengan penerangan tugasan yang jelas.",
                 "familyHintPhi": "Model padat: pastikan arahan ringkas. Terbaik untuk tugasan berfokus, bukan teks panjang.",
                 "familyHintGemma": "Format arahan gaya Google. Bagus dalam meringkaskan dan menganalisis.",
-                "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik."
+                "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik.",
+                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Jika anda tidak menetapkan had pada model dan nilai ini ialah 4096, Claude dan Gemini menggunakan maksimum model, sehingga 32000 token, tetapi hanya apabila disambung terus ke Anthropic dan Google."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan imej",
@@ -6185,7 +6186,8 @@
                 "protectionNote": "Akaun anda dilindungi dengan penyulitan Argon2id + AES-KW + AES-256-GCM",
                 "users": "Pengguna",
                 "setup": "Persediaan"
-            }
+            },
+            "changedReconnect": "Kata laluan telah ditukar, tetapi sambungan yang terbuka tidak boleh digunakan lagi. Sambung semula ke pelayan."
         },
         "aerocryptNative": {
             "title": "Tindanan AeroCrypt",

@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Miðað að því að fylgja leiðbeiningum. Hafðu kvaðningar skipulegar með skýrum verklýsingum.",
                 "familyHintPhi": "Nett líkan: hafðu leiðbeiningar hnitmiðaðar. Best í afmörkuð verkefni, ekki langa texta.",
                 "familyHintGemma": "Leiðbeiningasnið í Google-stíl. Gott í samantektum og greiningu.",
-                "familyHintStarcoder": "Miðað að kóðaútfyllingu. Gefðu samhengi skrárinnar og innflutning til að ná bestum árangri."
+                "familyHintStarcoder": "Miðað að kóðaútfyllingu. Gefðu samhengi skrárinnar og innflutning til að ná bestum árangri.",
+                "maxResponseOrder": "Takmörk sem þú setur á líkanið hafa forgang, síðan þetta gildi. Ef þú hefur ekki sett takmörk á líkanið og þetta gildi er 4096 nota Claude og Gemini hámark líkansins, allt að 32000 tóka, en aðeins þegar tengst er beint við Anthropic og Google."
             },
             "copy": "Afrita",
             "attachImage": "Hengja mynd við",
@@ -6204,7 +6205,8 @@
                 "protectionNote": "Reikningurinn þinn er varinn með Argon2id + AES-KW + AES-256-GCM dulkóðun",
                 "users": "Notendur",
                 "setup": "Uppsetning"
-            }
+            },
+            "changedReconnect": "Lykilorðinu var breytt, en ekki er lengur hægt að nota opnu tenginguna. Tengstu netþjóninum aftur."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-yfirlag",

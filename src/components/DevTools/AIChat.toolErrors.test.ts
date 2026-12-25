@@ -1,0 +1,393 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { act, createElement as h } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AIChat } from './AIChat';
+import { getDefaultAISettings } from '../../types/ai';
+
+type Call = { command: string; args?: Record<string, unknown> };
+const backend = vi.hoisted(() => ({
+    calls: [] as Call[], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', settingsRead: undefined as Promise<void> | undefined, approval: { approvalRequired: false } as Record<string, unknown>,
+    grant: (): Promise<unknown> => new Promise(() => {}),
+    tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
+    delegate: (async () => undefined) as () => Promise<unknown>,
+    /** The chunks of a streamed answer, and the listener they go to. */
+    stream: [] as Array<Record<string, unknown>>, streamError: undefined as string | undefined, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
+const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
+const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
+const conversations = vi.hoisted(() => ({
+    // One message, so the list with the approvals is on screen instead of the welcome page.
+    messages: [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }] as Array<{ id: string; role: string; content: string; timestamp: Date }>, conversations: [], activeConversationId: null,
+    showHistory: false, showExportMenu: false, expandedMessages: new Set<string>(), activeBranchId: null,
+    messagesRef: { current: [] }, conversationsRef: { current: [] },
+    setMessages: (update: unknown) => { if (typeof update === 'function') chat.said = update(chat.said); },
+    setConversations: vi.fn(), setShowHistory: vi.fn(), setShowExportMenu: vi.fn(),
+    setExpandedMessages: vi.fn(), persistConversation: vi.fn(), startNewChat: vi.fn(), switchConversation: vi.fn(),
+    handleDeleteConversation: vi.fn(), loadChatHistory: vi.fn(), exportConversation: vi.fn(), conversationUsageKey: () => 'test',
+    forkConversation: vi.fn(), switchBranch: vi.fn(), deleteBranch: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    backend.calls.push({ command, args });
+    if (command === 'get_credential' && args?.account === 'config_ai_settings') await backend.settingsRead;
+    if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
+    if (command === 'list_plugins') return [];
+    if (command === 'provider_gui_owner') {
+        if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
+        return { target: backend.epoch, owner: backend.owner, holds: backend.holds, account: backend.account };
+    }
+    if (command === 'prepare_ai_tool_approval') return backend.approval;
+    if (command === 'grant_ai_tool_approval') return backend.grant();
+    if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
+    if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
+    if (command === 'ai_chat_stream') {
+        backend.stream.forEach(payload => backend.listener?.({ payload }));
+        if (backend.streamError) throw backend.streamError;
+        return undefined;
+    }
+    if (command === 'execute_ai_tool') return backend.tool(args ?? {});
+    if (command === 'ai_delegate_local') return backend.delegate();
+    return undefined;
+}) }));
+vi.mock('../../i18n', () => {
+    const t = (key: string) => key;
+    return { useTranslation: () => t, useI18n: () => ({ t }) };
+});
+vi.mock('../../hooks/useTauriListener', () => ({ createTauriListener: (name: string, listener: typeof backend.listener) => {
+    if (name.startsWith('ai-stream-')) backend.listener = listener;
+    return () => {};
+}, useTauriListener: () => {} }));
+vi.mock('./useAIChatConversations', () => ({ useAIChatConversations: () => conversations }));
+vi.mock('./useAIChatImages', () => ({ useAIChatImages: () => ({
+    attachedImages: [], handleImagePick: vi.fn(), handlePaste: vi.fn(), removeImage: vi.fn(), clearImages: vi.fn(),
+}) }));
+vi.mock('./useAgentMemory', () => ({ useAgentMemory: () => ({ memory: '', searchMemory: async () => '', refreshMemory: vi.fn() }) }));
+vi.mock('./useKeyboardShortcuts', () => ({ useKeyboardShortcuts: () => {}, getDefaultShortcuts: () => ({}) }));
+vi.mock('./aiChatMcp', () => ({
+    MCP_SERVERS_CHANGED: 'mcp-servers-changed', mcpSnapshotLoader: () => ({ load: vi.fn(), reset: mcp.reset, stop: vi.fn() }),
+    notifyMcpServersChanged: vi.fn(), runMcpTool: vi.fn(),
+}));
+// The retry itself, without the seconds it waits between two tries.
+vi.mock('./aiChatUtils', async original => {
+    const actual = await original<typeof import('./aiChatUtils')>();
+    return { ...actual, withRetry: (run: () => Promise<unknown>, attempts?: number) => actual.withRetry(run, attempts, 0) };
+});
+vi.mock('../AISettings', () => ({ AISettingsPanel: () => null }));
+vi.mock('./AIChatHeader', () => ({ AIChatHeader: () => null }));
+vi.mock('./ChatSearchOverlay', () => ({ ChatSearchOverlay: () => null }));
+vi.mock('./ChatHistoryManager', () => ({ ChatHistoryManager: () => null }));
+vi.mock('./PromptTemplateSelector', () => ({ default: () => null }));
+vi.mock('./TokenBudgetIndicator', () => ({ TokenBudgetIndicator: () => null }));
+
+const sent = (command: string) => backend.calls.filter(call => call.command === command);
+const asksFor = (name: string, args: Record<string, unknown>) =>
+    ({ content: '', model: 'm', tool_calls: [{ id: `call-${name}`, name, arguments: args }] });
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+let fixtures = 0;
+let root: Root;
+let host: HTMLDivElement;
+const render = () => act(async () => root.render(h(AIChat, {})));
+async function send(text: string) {
+    const input = host.querySelector('textarea')!;
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await settle();
+}
+
+beforeEach(async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => window.setTimeout(callback, 0));
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id));
+    Element.prototype.scrollIntoView = () => {};
+    localStorage.clear();
+    const settings = getDefaultAISettings();
+    // Its own provider: the messages of a minute are counted for each.
+    const provider = `p${++fixtures}`;
+    settings.providers = [{ id: provider, name: 'Fixture Provider', type: 'custom', baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: provider, name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
+        maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], stream: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), settingsRead: undefined, tool: async () => ({ success: true }) });
+    chat.said = [];
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    await render();
+});
+afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+});
+
+/** What the model was sent by the last call. */
+const seen = () => JSON.stringify(sent('ai_chat').slice(-1)[0]?.args);
+const listed = () => sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_list');
+
+describe('a tool that fails', () => {
+    it('reaches the model with its own error, without the credentials in it', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { throw 'Permission denied on /private/a, password=FIXTUREWORD'; };
+        await send('list');
+        expect(sent('ai_chat')).toHaveLength(2);
+        expect(seen()).toContain('Permission denied on /private/a');
+        expect(seen()).not.toContain('was not approved');
+        expect(seen()).not.toContain('FIXTUREWORD');
+        // The chat goes to the model again with the next message.
+        expect(JSON.stringify(chat.said)).toContain('Permission denied on /private/a');
+        expect(JSON.stringify(chat.said)).not.toContain('FIXTUREWORD');
+    });
+
+    it('gives its error after the retries too', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { throw 'HTTP 503 from the server'; };
+        await send('list');
+        expect(seen()).toContain('HTTP 503 from the server');
+        // The first call and the three tries.
+        expect(listed()).toHaveLength(4);
+    });
+
+    it('is run again until it works', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { if (listed().length < 3) throw 'HTTP 503 from the server'; return { success: true, entries: [] }; };
+        await send('list');
+        expect(listed()).toHaveLength(3);
+        expect(seen()).not.toContain('HTTP 503 from the server');
+    });
+
+    it.each([
+        ['an error', async () => { throw '530 Login incorrect: FIXTUREWORD'; }],
+        ['a result', async () => ({ success: false, message: '530 Login incorrect: FIXTUREWORD' })],
+    ])('says nothing of what the server wrote when it refused the sign-in, as %s', async (_, tool) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = tool;
+        await send('list');
+        expect(seen()).toContain('refused the sign-in');
+        expect(seen()).not.toContain('FIXTUREWORD');
+        expect(JSON.stringify(chat.said)).not.toContain('FIXTUREWORD');
+    });
+
+    it('is told apart from one the user denied', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => ({ approved: false });
+        await send('list');
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_list')).toHaveLength(0);
+        expect(seen()).toContain('The user denied this tool call. Do not try it again');
+    });
+});
+
+describe('the circuit breaker', () => {
+    const steps = (count: number) => Array.from({ length: count }, (_, i) => asksFor('remote_list', { path: `/${i}` }));
+    const tripped = () => chat.said.some(message => message.content.startsWith('Circuit breaker triggered'));
+
+    it('does not trip on good results that contain the word error', async () => {
+        backend.answers = steps(4);
+        backend.tool = async () => ({ success: true, entries: [{ name: 'error.log', is_dir: false }, { name: 'failed', is_dir: true }] });
+        await send('list');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
+    });
+
+    it.each([
+        ['throw', async () => { throw 'Permission denied'; }],
+        ['say so in their result', async () => ({ success: false, message: 'locked' })],
+    ])('still trips on three steps in a row that %s', async (_, tool) => {
+        backend.answers = steps(6);
+        backend.tool = tool;
+        await send('list');
+        expect(tripped()).toBe(true);
+        expect(sent('ai_chat').length).toBeLessThan(6);
+    });
+
+    it('does not count a new try the user denied', async () => {
+        backend.answers = steps(4);
+        // Each step is approved, fails for a moment, and its new try is denied.
+        let asked = 0;
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => (asked++ % 2 === 0 ? { approved: true, grantId: 'grant' } : { approved: false });
+        backend.tool = async () => { throw 'Connection timeout'; };
+        await send('list');
+        expect(listed(), 'setup: each step ran once').toHaveLength(4);
+        expect(seen()).toContain('The user denied this tool call. Do not try it again');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
+    });
+
+    it('does not count what the user denied', async () => {
+        backend.answers = steps(4);
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => ({ approved: false });
+        await send('list');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
+    });
+});
+
+describe('the Max Tokens of a request', () => {
+    const asked = () => sent('ai_chat').map(call => (call.args?.request as { max_tokens?: number }).max_tokens);
+    /** The model as saved, on a provider of its own type. */
+    const use = (provider: { type: string; baseUrl: string }, model: Record<string, unknown>) => {
+        const settings = JSON.parse(backend.settings);
+        Object.assign(settings.providers[0], provider);
+        Object.assign(settings.models[0], model);
+        backend.settings = JSON.stringify(settings);
+    };
+    const claude = { type: 'anthropic', baseUrl: 'https://api.anthropic.com/v1' };
+
+    it('is the one of the model, at every step', async () => {
+        use(claude, { name: 'claude-haiku-4-5-20251001', maxTokens: 16000 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        await send('list');
+        expect(asked()).toEqual([16000, 16000]);
+    });
+
+    it('is the general setting where the model has none of its own', async () => {
+        use({ type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1' }, { name: 'vendor/model', maxTokens: 4096 });
+        const settings = JSON.parse(backend.settings);
+        settings.advancedSettings.maxTokens = 12000;
+        backend.settings = JSON.stringify(settings);
+        await send('hello');
+        expect(asked()).toEqual([12000]);
+    });
+
+    it('leaves room for what the tools answered', async () => {
+        use(claude, { name: 'claude-not-in-the-catalog', maxTokens: 100_000, maxContextTokens: 200_000 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: Array.from({ length: 4000 }, (_, i) => ({ name: `${'x'.repeat(100)}${i}`, is_dir: true })) });
+        await send('read');
+        const [first, second] = asked();
+        expect(first).toBeGreaterThan(50_000);
+        expect(second).toBeLessThan(first!);
+        expect(second).toBeGreaterThanOrEqual(1024);
+    });
+});
+
+describe('the thinking time of a streamed answer', () => {
+    const reply = () => chat.said.slice(-1)[0] as unknown as { content: string; thinking?: string; thinkingDuration?: number };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        backend.settings = JSON.stringify(settings);
+    });
+
+    it.each([
+        ['the provider says so', [{ content: '', thinking: 'hm' }, { content: '', thinking_done: true }, { content: 'hi' }, { content: '', done: true }]],
+        ['the answer begins', [{ content: '', thinking: 'hm' }, { content: 'hi' }, { content: '', done: true }]],
+        ['the stream ends', [{ content: '', thinking: 'hm' }, { content: '', done: true }]],
+    ])('ends when %s', async (_, chunks) => {
+        backend.stream = chunks;
+        await send('think');
+        expect(reply().thinking).toBe('hm');
+        expect(reply().thinkingDuration).toBe(0);
+    });
+
+    it('is not invented for a provider that closes a thinking it never showed', async () => {
+        backend.stream = [{ content: '', thinking_done: true }, { content: 'hi' }, { content: '', done: true }];
+        await send('think');
+        expect(reply().content).toBe('hi');
+        expect(reply().thinkingDuration).toBeUndefined();
+    });
+});
+
+describe('a streamed answer that breaks off', () => {
+    const CUT = 'The connection closed before the reply was complete';
+    const SAID = `**Error**: ${CUT}\n\nai.errorNetwork`;
+    const last = { content: `Error: ${CUT}`, done: true };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        backend.settings = JSON.stringify(settings);
+        backend.streamError = CUT;
+    });
+    afterEach(() => { backend.streamError = undefined; });
+
+    it.each([
+        ['with the text that had arrived', [{ content: 'half ' }, { content: 'a reply' }, last], `half a reply\n\n${SAID}`],
+        ['when only the thinking had arrived', [{ content: '', thinking: 'hm' }, last], SAID],
+        ['when the command fails before its last chunk is read', [{ content: 'half' }], `half\n\n${SAID}`],
+        ['and does not run the call it was writing', [{ content: 'half' }, { ...last, tool_calls: [{ id: 'c', name: 'remote_list', arguments: '{"path": "/a' }] }], `half\n\n${SAID}`],
+    ])('says so once, %s', async (_, chunks, shown) => {
+        backend.stream = chunks;
+        await send('talk');
+        expect(chat.said.slice(-1)[0].content).toBe(shown);
+        expect(sent('ai_chat_stream')).toHaveLength(1);
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName !== 'rag_index')).toHaveLength(0);
+    });
+});
+
+describe('the second model of a route', () => {
+    const DOWN = 'HTTP 503 Service Unavailable';
+    const last = { content: `Error: ${DOWN}`, done: true };
+    beforeEach(async () => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        settings.models.push({ ...settings.models[0], id: 'second', name: 'second-model', displayName: 'Second', isDefault: false, supportsStreaming: false });
+        settings.autoRouting = { enabled: true, rules: [{ taskType: 'general', preferredModelId: 'm', fallbackModelId: 'second' }] };
+        backend.settings = JSON.stringify(settings);
+        backend.streamError = DOWN;
+        // The route answers only when no model is picked: the page picks one, and Auto drops it.
+        const click = (label: string) => act(async () => [...host.querySelectorAll('button')].find(button => button.textContent!.includes(label))!.click());
+        await click('Fixture');
+        await settle();
+        await click('ai.autoSmartRouting');
+    });
+    afterEach(() => { backend.streamError = undefined; });
+
+    it.each([
+        ['answers when only the error had arrived', [last], 1],
+        ['answers when the thinking had arrived too', [{ content: '', thinking: 'hm' }, last], 1],
+        ['stays out of an answer already begun', [{ content: 'half' }, last], 0],
+    ])('%s', async (_, chunks, answers) => {
+        backend.stream = chunks;
+        await send('talk');
+        expect(sent('ai_chat_stream')).toHaveLength(1);
+        expect(sent('ai_chat')).toHaveLength(answers);
+    });
+});
+
+describe('the token count of a reply', () => {
+    const counted = () => (chat.said.slice(-1)[0] as unknown as { tokenInfo?: { totalTokens?: number } }).tokenInfo?.totalTokens;
+    const step = (path: string, input_tokens: number) => ({ ...asksFor('remote_list', { path }), input_tokens, output_tokens: 10 });
+
+    it('is the one of the whole turn, and starts again with the next', async () => {
+        backend.answers = [step('/a', 100), step('/b', 200), { content: 'done', model: 'm', input_tokens: 300, output_tokens: 10 }];
+        await send('list');
+        expect(chat.said.slice(-1)[0].content).toBe('done');
+        expect(counted()).toBe(630);
+        backend.answers = [{ content: 'again', model: 'm', input_tokens: 50, output_tokens: 5 }];
+        await send('and now');
+        expect(counted()).toBe(55);
+    });
+});
+
+describe('the output of a tool', () => {
+    it('is named as such when it stands in for an answer', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' }), asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+        await send('list');
+        const shown = chat.said.slice(-1)[0] as unknown as { content: string; toolName?: string; modelInfo?: object };
+        expect(shown.content).toContain('only.txt');
+        expect(shown.modelInfo, 'setup: the message of the model').toBeTruthy();
+        expect(shown.toolName).toBe('remote_list');
+    });
+
+    const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
+
+    it.each([
+        ['it failed', async () => { throw 'Permission denied on /a'; }],
+        ['it reported a failure', async () => ({ success: false, message: 'no such folder' })],
+        ['a retry went well', (() => { let tries = 0; return async () => { if (tries++ === 0) throw 'Connection timeout'; return { success: true }; }; })()],
+    ])('carries the name of the tool when %s', async (_, tool) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = tool;
+        await send('list');
+        expect(named()).toEqual(['remote_list']);
+    });
+});
