@@ -2526,10 +2526,36 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
 fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
     let task = task_name_for_slot(slot);
     // #351: hidden_command avoids a console window flash on Windows.
-    let _ = crate::hidden_command("schtasks")
+    let output = crate::hidden_command("schtasks")
         .args(["/Delete", "/TN", &task, "/F"])
-        .output();
-    Ok(())
+        .output()
+        .map_err(|e| format!("schtasks invocation failed: {}", e))?;
+    let refused = (!output.status.success()).then(|| {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        format!("schtasks /Delete failed: {}", reason.trim())
+    });
+    login_task_removed(refused, std::fs::metadata(login_task_file(&task)))
+}
+
+/// Where Windows keeps a task of the root folder.
+#[cfg(windows)]
+fn login_task_file(task: &str) -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windows).join(r"System32\Tasks").join(task)
+}
+
+/// The outcome of a removal that Windows `refused`, given what is left of the
+/// task. `schtasks` fails with the same code for a task that is not there,
+/// which is nothing to remove, and for one it may not delete. The words of its
+/// error follow the language of Windows, so the file of the task decides, and
+/// only a file that is surely missing is a task that is gone.
+#[cfg(any(windows, test))]
+fn login_task_removed<T>(refused: Option<String>, left: std::io::Result<T>) -> Result<(), String> {
+    match (refused, left) {
+        (None, _) => Ok(()),
+        (Some(_), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        (Some(reason), _) => Err(reason),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -2576,6 +2602,48 @@ mod tests {
     /// Serialize tests that touch global `ACTIVE`, `STOPPING`, or `stop_all()`
     /// so parallel `cargo test` runs never interfere with each other's mounts.
     static TEST_ACTIVE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
+    /// A mount kept its old login task while the app said that it was removed.
+    #[test]
+    fn a_login_task_that_windows_does_not_delete_is_an_error() {
+        use std::io::{Error, ErrorKind};
+        let refused = || Some("Access is denied".to_string());
+        assert!(login_task_removed(None, Ok(())).is_ok());
+        assert!(login_task_removed::<()>(refused(), Err(Error::from(ErrorKind::NotFound))).is_ok());
+        assert_eq!(
+            login_task_removed(refused(), Ok(())),
+            Err(refused().unwrap())
+        );
+        // A task that cannot even be read is still there.
+        let hidden = Err(Error::from(ErrorKind::PermissionDenied));
+        assert!(login_task_removed::<()>(refused(), hidden).is_err());
+    }
+
+    /// The same on a real Windows: the file of the task tells if it is there.
+    #[cfg(windows)]
+    #[test]
+    fn a_login_task_is_removed_and_one_that_is_not_there_is_no_error() {
+        let slot = format!("test-{}", uuid::Uuid::new_v4());
+        let task = task_name_for_slot(&slot);
+        uninstall_autostart_slot_platform(&slot).expect("nothing to remove");
+        let made = crate::hidden_command("schtasks")
+            .args([
+                "/Create", "/TN", &task, "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+            ])
+            .args(["/TR", "cmd /c exit"])
+            .output()
+            .expect("setup: schtasks runs");
+        assert!(made.status.success(), "setup: {made:?}");
+        let there = login_task_file(&task).exists();
+        let removed = uninstall_autostart_slot_platform(&slot);
+        assert!(
+            there,
+            "{} is where Windows keeps it",
+            login_task_file(&task).display()
+        );
+        removed.expect("the task goes");
+        assert!(!login_task_file(&task).exists());
+    }
 
     #[test]
     fn packaged_autostart_uses_the_windowsapps_alias() {
