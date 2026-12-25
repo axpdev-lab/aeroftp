@@ -9247,6 +9247,58 @@ mod tests {
         }
     }
 
+    /// The two Dosya limits, through the provider: `api.dosya.dev` is made to
+    /// answer from a loopback stub, which counts what reaches it.
+    #[tokio::test]
+    async fn the_dosya_limits_are_refused_before_any_request() {
+        const OK: &str = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base, hits) = spawn_http_stub(vec![OK]).await;
+        let stub: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        let make = |path: &str| {
+            let mut config = test_config(&format!("http://api.dosya.dev:{}{path}", stub.port()));
+            config.provider_id = Some("dosya-webdav".to_string());
+            let mut provider = WebDavProvider::new(config).unwrap();
+            provider.client = Client::builder()
+                .no_proxy()
+                .resolve("api.dosya.dev", stub)
+                .build()
+                .unwrap();
+            provider
+        };
+
+        let no_workspace = make("/webdav/").connect().await;
+        assert!(
+            matches!(&no_workspace, Err(ProviderError::InvalidConfig(said)) if said.contains("workspace")),
+            "{no_workspace:?}"
+        );
+
+        let mut provider = make("/webdav/ws_1/All/");
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let local = path.to_str().unwrap();
+        // Sparse: a length and no bytes on the disk.
+        let max = 95 * 1024 * 1024;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(max + 1).unwrap();
+        let refused = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::FileTooLarge(_))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // At the limit the upload is sent; how the stub takes 95 MiB is not
+        // this test's business.
+        file.set_len(max).unwrap();
+        let sent = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            !matches!(sent, Err(ProviderError::FileTooLarge(_))),
+            "{sent:?}"
+        );
+        assert!(hits.load(Ordering::SeqCst) > 0, "{sent:?}");
+    }
+
     /// A window the connection drops is resumed from its mark: a body cut
     /// halfway was a `TransferFailed`, which failed the download.
     #[tokio::test]

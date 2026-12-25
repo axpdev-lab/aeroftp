@@ -10317,6 +10317,26 @@ mod tests {
         }
     }
 
+    /// The gateway that removes a folder with its content is asked for an
+    /// empty one only: the provider refuses the other before the RMDIR.
+    #[tokio::test]
+    async fn an_rmdir_on_the_dosya_gateway_never_reaches_a_folder_with_content() {
+        const LISTINGS: Listings = &[("/x", &["a.txt"]), ("/empty", &[])];
+        let (mut provider, removed) = provider_on_a_tree_server(LISTINGS).await;
+        provider.config.host = "sftp.dosya.dev".to_string();
+        let refused = provider.rmdir("/x").await;
+        assert!(
+            matches!(refused, Err(ProviderError::DirectoryNotEmpty(_))),
+            "{refused:?}"
+        );
+        assert!(removed.lock().unwrap().is_empty(), "{removed:?}");
+        provider
+            .rmdir("/empty")
+            .await
+            .expect("an empty folder goes");
+        assert_eq!(removed.lock().unwrap().len(), 1, "{removed:?}");
+    }
+
     /// The folder searched fails as a listing of it fails. A folder under it
     /// that is gone leaves the rest of the search.
     #[tokio::test]
