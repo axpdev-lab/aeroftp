@@ -30741,11 +30741,17 @@ fn cmd_proton_mode_switch(
         return 0;
     }
 
-    let busy = switch::cli_aerocloud_refusal(&source);
-    let plan = match switch::plan(&source, to, busy) {
+    // The account the profile was read from, which `--user` chooses: its
+    // AeroCloud folders are the ones the switch is about.
+    let mut targets = switch::DiskTargets {
+        store: &store,
+        user_id: Some(target.id),
+    };
+    let busy = switch::cli_aerocloud_refusal(&source, &targets);
+    let plan = match switch::plan(&source, to, busy, &targets) {
         Ok(plan) => plan,
         Err(e) => {
-            print_error(format, &e, 5);
+            print_error(format, &ftp_client_gui_lib::cloud_account::cli_text(&e), 5);
             return 5;
         }
     };
@@ -30778,14 +30784,11 @@ fn cmd_proton_mode_switch(
             }
         }
     }
-    let mut targets = switch::DiskTargets {
-        store: &store,
-        user_id: Some(target.id),
-    };
-    let busy = switch::cli_aerocloud_refusal(&source);
+    let busy = switch::cli_aerocloud_refusal(&source, &targets);
     let plan = match switch::apply(&source, to, busy, &mut targets) {
         Ok(plan) => plan,
         Err(e) => {
+            let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
             print_error(format, &format!("switch refused: {e}"), 5);
             return 5;
         }

@@ -216,6 +216,23 @@ pub(crate) fn refuse_another_account(
     }
 }
 
+/// Whether `config`, which names a server of the account `user`, is of that
+/// account. One of no account that can be told is refused, not answered.
+pub(crate) fn is_of(
+    store: &CredentialStore,
+    config: &CloudConfig,
+    user: Option<i64>,
+) -> Result<bool, String> {
+    if config.account.is_some() {
+        return reads_for(config.account.as_deref(), user);
+    }
+    match standing(Some(store), config, user)? {
+        Standing::Active => Ok(true),
+        Standing::AnotherAccount => Ok(false),
+        Standing::Unknown => Err(UNCONFIRMED.to_string()),
+    }
+}
+
 /// Whether a list read for `reads` (`None`: the active account) may resolve
 /// an entry that records `recorded`. An entry that records none is not
 /// answered for here: the connection is ([`refuse_another_account`]).
