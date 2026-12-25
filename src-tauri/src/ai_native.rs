@@ -49,6 +49,8 @@ pub(crate) fn arguments_text(tool: &str, so_far: &str, sent: &Value) -> Result<S
         Value::String(text) => Ok(text.clone()),
         // Says nothing: a call can open with it and its text come after.
         Value::Object(fields) if fields.is_empty() => Ok(String::new()),
+        // The empty object, as PHP writes it.
+        Value::Array(items) if items.is_empty() => Ok(String::new()),
         Value::Object(_) if so_far.is_empty() => Ok(sent.to_string()),
         _ => Err(format!(
             "The arguments of the call to {} cannot be read, so it was not run.",
@@ -57,16 +59,28 @@ pub(crate) fn arguments_text(tool: &str, so_far: &str, sent: &Value) -> Result<S
     }
 }
 
+/// Whether `sent` says again all the arguments a call has `so_far`, as text or
+/// as an object: some servers may end a stream with the whole call.
+pub(crate) fn repeats_arguments(so_far: &str, sent: &Value) -> bool {
+    let object = |text: &str| serde_json::from_str(text).ok().filter(Value::is_object);
+    let said = match sent {
+        Value::String(text) => object(text),
+        sent => Some(sent.clone()).filter(Value::is_object),
+    };
+    said.is_some() && said == object(so_far)
+}
+
 /// The arguments a tool can run with. Arguments that were cut are an error: a
 /// call that ran without them would act on its defaults.
 pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
-    // Some servers encode the object twice, and write `null` when there is none.
+    // Some servers encode the object twice, and write `null` when there is none;
+    // the empty object of PHP is `[]`.
     let parsed = match tool_arguments(raw) {
         Some(Value::String(inner)) => tool_arguments(&inner),
         parsed => parsed,
     };
     match parsed.filter(|_| !tool.is_empty()) {
-        Some(Value::Null) => Ok(json!({})),
+        Some(none) if none.is_null() || none == json!([]) => Ok(json!({})),
         Some(arguments) if arguments.is_object() => Ok(arguments),
         _ => Err(format!(
             "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",

@@ -1805,11 +1805,19 @@ async fn arguments_written_as_an_object_reach_the_tool() {
         (Some(&path), &path),
         (Some(&text), &path),
         (Some(&Value::Null), &json!({})),
+        // The empty object of PHP.
+        (Some(&json!([])), &json!({})),
+        (Some(&json!("[]")), &json!({})),
         (None, &json!({})),
     ] {
         let call = of(sent);
         // Some servers repeat the call in a last piece that has nothing more to say.
-        let nothing = [of(Some(&json!(""))), of(None), of(Some(&Value::Null))];
+        let nothing = [
+            of(Some(&json!(""))),
+            of(None),
+            of(Some(&Value::Null)),
+            of(Some(&json!([]))),
+        ];
         let repeated = [&[call.clone()], nothing.as_slice()].concat();
         let opened = [of(Some(&json!({}))), call.clone(), of(Some(&json!({})))];
         for (streamed, reply) in [
@@ -1826,21 +1834,45 @@ async fn arguments_written_as_an_object_reach_the_tool() {
         }
     }
 
+    // All of them said again adds nothing, however each time is written.
+    let two = json!({"path":"/x","depth":2});
+    let written = json!("{ \"depth\": 2, \"path\": \"/x\" }");
+    for pieces in [
+        [&written, &two],
+        [&two, &written],
+        [&two, &two],
+        [&written, &written],
+    ] {
+        let mut said = pieces.map(|piece| of(Some(piece)));
+        for id in [json!("one"), json!(""), Value::Null] {
+            said[1]["id"] = id;
+            let reply = stream(&said);
+            let (calls, _) = chat_turn(true, reply.clone()).await.expect(&reply);
+            assert_eq!((calls.len(), &calls[0].arguments), (1, &two), "{reply}");
+        }
+    }
+
     // Any other type is no call, and two halves are never made one.
     let mut refused = Vec::new();
-    for odd in [json!(["/x"]), json!(7), json!(true)] {
+    for odd in [json!(["/x"]), json!("[\"/x\"]"), json!(7), json!(true)] {
         refused.push((false, whole(&of(Some(&odd)))));
         refused.push((true, stream(&[of(Some(&odd))])));
     }
     let (open, close) = (json!("{\"path\":"), json!("}"));
     for pieces in [
-        vec![&path, &path],
-        vec![&path, &text],
-        vec![&text, &path],
+        vec![&path, &two],
+        vec![&path, &written],
+        vec![&text, &two],
         vec![&open, &path, &close],
     ] {
         let pieces: Vec<Value> = pieces.into_iter().map(|piece| of(Some(piece))).collect();
         refused.push((true, stream(&pieces)));
+    }
+    // Another id is another call, which a repeat would hide.
+    for (first, second) in [(&path, &path), (&path, &text), (&text, &path)] {
+        let mut other = of(Some(second));
+        other["id"] = json!("two");
+        refused.push((true, stream(&[of(Some(first)), other])));
     }
     for (streamed, reply) in refused {
         let error = chat_turn(streamed, reply.clone()).await.expect_err(&reply);

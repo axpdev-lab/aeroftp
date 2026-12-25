@@ -430,6 +430,43 @@ mod reply_end_tests {
         assert!(finished_calls(&calls, &AtomicBool::new(false)).is_err());
     }
 
+    /// Stops its reply at the first text, with the rest of it already arrived.
+    #[derive(Default)]
+    struct Stopping(Chunks);
+    impl EventSink for Stopping {
+        fn emit_stream_chunk(&self, id: &str, chunk: &StreamChunk) {
+            if let Some(cancel) = ACTIVE_STREAMS.lock().unwrap().get(id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.0.emit_stream_chunk(id, chunk);
+        }
+        fn emit_tool_progress(&self, _: &crate::ai_core::ToolProgress) {}
+        fn emit_app_control(&self, _: &str, _: &serde_json::Value) {}
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_be_read_is_no_error_after_a_stop() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n";
+        let odd = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"local_list\",\"arguments\":7}}]}}]}";
+        for body in [
+            format!("{text}{odd}\ndata: [DONE]\n"),
+            format!("{text}{odd}"),
+        ] {
+            let (request, server) = asked("custom", "fixture", &body).await;
+            let sink = Stopping::default();
+            let id = format!("stopped-test-{}", uuid::Uuid::new_v4());
+            let result = ai_chat_stream_with_sink(&sink, request, &id).await;
+            server.await.unwrap();
+            assert_eq!(result, Ok(()), "{body}");
+            let chunks = sink.0 .0.into_inner().unwrap();
+            let said: String = chunks.iter().map(|chunk| chunk.content.as_str()).collect();
+            assert_eq!(said, "half", "{body}");
+            assert!(chunks.iter().all(|chunk| chunk.tool_calls.is_none()));
+            // Without the stop it is an error.
+            assert!(reply("custom", &body).await.0.is_err(), "{body}");
+        }
+    }
+
     /// The error was sent as the text of a reply that had ended well, with the
     /// calls it had begun.
     #[tokio::test]
@@ -824,13 +861,21 @@ fn finished_calls<'a>(
         .map(Some)
 }
 
-/// Adds a piece of a Chat Completions reply to the calls it belongs to.
+/// Adds a piece of a Chat Completions reply to the calls it belongs to. A reply
+/// the user stopped runs none, so what is wrong in its calls is no error.
 fn add_calls(
     calls: &mut BTreeMap<u64, PartialToolCall>,
     delta: &serde_json::Value,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     for (place, piece) in crate::ai_native::call_places(delta) {
         let call = calls.entry(place).or_default();
+        // Another id is another call, also when its arguments are the same.
+        let id = piece["id"].as_str().unwrap_or_default();
+        let same_call = id.is_empty() || call.id.is_empty() || id == call.id;
         // Some servers repeat both, empty, in every later piece.
         for (kept, said) in [
             (&mut call.id, &piece["id"]),
@@ -841,6 +886,9 @@ fn add_calls(
             }
         }
         let sent = &piece["function"]["arguments"];
+        if same_call && crate::ai_native::repeats_arguments(&call.arguments, sent) {
+            continue;
+        }
         call.arguments += &crate::ai_native::arguments_text(&call.name, &call.arguments, sent)?;
     }
     Ok(())
@@ -1125,7 +1173,11 @@ async fn stream_openai(
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                     turn.add_delta(&parsed["choices"][0]["delta"]);
-                    add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"])?;
+                    add_calls(
+                        &mut accumulated_tool_calls,
+                        &parsed["choices"][0]["delta"],
+                        cancel,
+                    )?;
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -1196,7 +1248,11 @@ async fn stream_openai(
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                 turn.add_delta(&parsed["choices"][0]["delta"]);
-                add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"])?;
+                add_calls(
+                    &mut accumulated_tool_calls,
+                    &parsed["choices"][0]["delta"],
+                    cancel,
+                )?;
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(
