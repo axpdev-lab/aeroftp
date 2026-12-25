@@ -35731,15 +35731,10 @@ fn prepare_import(
     // holds it there: it is stored as the profile's secret, and the report,
     // which the webview reads, shows the key's label. One that brings a label
     // and a key gets the label of that key: with another account's label it
-    // would put its key in that account's profile.
+    // would put its key in that account's profile. One that brings only the
+    // placeholder brings no secret, so the saved key stays.
     for server in &mut servers {
-        let mut shown = server.clone();
-        bridge_shared::drop_telnyx_key_from_username(&mut shown);
-        if shown.username != server.username
-            || bridge_shared::is_telnyx_profile_label(server.username.trim())
-        {
-            bridge_shared::normalize_telnyx_import(server);
-        }
+        bridge_shared::normalize_telnyx_backup(server);
     }
 
     // An imported file is untrusted: an option that turns a check off (TLS

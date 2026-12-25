@@ -2150,8 +2150,10 @@ pub fn drop_telnyx_key_from_username(server: &mut crate::profile_export::ServerP
 /// [`telnyx_api_key`]) and puts its label in `username`; the other value is
 /// ignored by Telnyx and dropped. A label next to a key must be that key's: the
 /// label of another one would pass this account off as that other account, so it
-/// is replaced. A profile that holds no key, or its key and its own label, is
-/// left as it is. Returns whether the profile changed.
+/// is replaced. The placeholder without a key is no credential and is dropped:
+/// stored, it would take the place of the key the profile already has. A
+/// profile that holds no key, or its key and its own label, is left as it is.
+/// Returns whether the profile changed.
 pub fn move_telnyx_key_into_credential(
     username: &mut String,
     credential: &mut Option<String>,
@@ -2161,7 +2163,7 @@ pub fn move_telnyx_key_into_credential(
     };
     // An export without credentials can leave the placeholder alone.
     if key == crate::providers::TELNYX_PLACEHOLDER_SECRET {
-        return false;
+        return drop_telnyx_placeholder(credential);
     }
     let label = telnyx_profile_label(&key);
     if username.trim() == label {
@@ -2170,6 +2172,35 @@ pub fn move_telnyx_key_into_credential(
     *username = label;
     *credential = Some(key);
     true
+}
+
+/// Drops the secret of a Telnyx profile when it is only the placeholder, which
+/// Telnyx ignores. Returns whether it was.
+fn drop_telnyx_placeholder(credential: &mut Option<String>) -> bool {
+    credential
+        .take_if(|secret| secret.trim() == crate::providers::TELNYX_PLACEHOLDER_SECRET)
+        .is_some()
+}
+
+/// Readies the Telnyx profile of a backup for the import; other profiles are
+/// untouched. A key kept as the user name, or beside the label of a key, goes
+/// where [`move_telnyx_key_into_credential`] puts it; a name the user typed
+/// stays. The placeholder is never kept as the secret, whatever the name: the
+/// import would store it over the key saved in the profile it overwrites.
+pub fn normalize_telnyx_backup(server: &mut crate::profile_export::ServerProfileExport) {
+    if !is_telnyx_s3_profile(
+        server.provider_id.as_deref(),
+        server.protocol.as_deref(),
+        [Some(&server.host), endpoint_option(server.options.as_ref())],
+    ) {
+        return;
+    }
+    let name = server.username.trim();
+    if name.starts_with("KEY") || is_telnyx_profile_label(name) {
+        move_telnyx_key_into_credential(&mut server.username, &mut server.credential);
+    } else {
+        drop_telnyx_placeholder(&mut server.credential);
+    }
 }
 
 /// [`move_telnyx_key_into_credential`] for a typed import record; other
@@ -3440,16 +3471,13 @@ mod tests {
         assert!(!normalize_telnyx_import(&mut server));
         assert_eq!(server.username, label);
         assert_eq!(server.credential.as_deref(), Some("KEY123"));
-        // A label alone, or beside the placeholder of an export without
-        // credentials, brings no key to check it against.
-        for credential in [None, Some("telnyx")] {
-            let mut server = telnyx_import(&label, credential);
-            assert!(!normalize_telnyx_import(&mut server));
-            assert_eq!(server.username, label);
-            assert_eq!(server.credential.as_deref(), credential);
-        }
+        // A label alone brings no key to check it against.
+        let mut server = telnyx_import(&label, None);
+        assert!(!normalize_telnyx_import(&mut server));
+        assert_eq!(server.username, label);
+        assert_eq!(server.credential, None);
         // No key to move.
-        for credential in [None, Some(" "), Some("telnyx")] {
+        for credential in [None, Some(" ")] {
             let mut server = telnyx_import("", credential);
             assert!(!normalize_telnyx_import(&mut server));
             assert_eq!(server.username, "");
@@ -3464,6 +3492,42 @@ mod tests {
         server.protocol = Some("webdav".into());
         assert!(!normalize_telnyx_import(&mut server));
         assert_eq!(server.credential.as_deref(), Some("secret"));
+    }
+
+    /// The placeholder without a key is no secret, so an import has none to
+    /// store; beside a key it gives way to it, as before.
+    #[test]
+    fn a_telnyx_placeholder_without_a_key_is_no_credential() {
+        let label = telnyx_profile_label("KEY123");
+        for name in [label.as_str(), ""] {
+            let mut server = telnyx_import(name, Some(" telnyx "));
+            assert!(normalize_telnyx_import(&mut server), "{name}");
+            assert_eq!(server.username, name);
+            assert_eq!(server.credential, None, "{name}");
+        }
+        for (name, credential, stored) in [
+            (label.as_str(), Some("telnyx"), None),
+            ("", Some("telnyx"), None),
+            // A name the user typed stays, with the key beside it if any.
+            ("mine", Some("telnyx"), None),
+            ("mine", Some("KEY123"), Some("KEY123")),
+            ("KEY123", Some("telnyx"), Some("KEY123")),
+        ] {
+            let mut server = telnyx_import(name, credential);
+            normalize_telnyx_backup(&mut server);
+            assert_eq!(server.credential.as_deref(), stored, "{name}");
+            let shown = if name == "KEY123" {
+                label.as_str()
+            } else {
+                name
+            };
+            assert_eq!(server.username, shown);
+        }
+        // Another provider's secret of that name is a secret.
+        let mut server = telnyx_import("AKID", Some("telnyx"));
+        server.provider_id = Some("wasabi".into());
+        normalize_telnyx_backup(&mut server);
+        assert_eq!(server.credential.as_deref(), Some("telnyx"));
     }
 
     /// The label of one key beside another key names the account of neither

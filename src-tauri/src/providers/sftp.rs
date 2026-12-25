@@ -1236,6 +1236,9 @@ pub(crate) enum SshAuthMethod {
     /// asks for both wants them. The delta login gives one credential, so
     /// such a session gets no delta transport either.
     PrivateKeyAndPassword,
+    /// The same, with the password taken only as the answer to a
+    /// keyboard-interactive prompt.
+    PrivateKeyAndKeyboardInteractive,
 }
 
 /// The refusal of a server that wants a credential when the profile has
@@ -2242,6 +2245,7 @@ impl SftpProvider {
                 SshAuthMethod::NoCredential
                     | SshAuthMethod::PasswordKeyboardInteractive
                     | SshAuthMethod::PrivateKeyAndPassword
+                    | SshAuthMethod::PrivateKeyAndKeyboardInteractive
             )
         ) {
             // Both delta adapters open a separate SSH login and neither is
@@ -2836,7 +2840,9 @@ where
         true
     } else if matches!(
         method,
-        SshAuthMethod::PrivateKey | SshAuthMethod::PrivateKeyAndPassword
+        SshAuthMethod::PrivateKey
+            | SshAuthMethod::PrivateKeyAndPassword
+            | SshAuthMethod::PrivateKeyAndKeyboardInteractive
     ) {
         // Try key-based authentication
         let key = captured_key(config, &private_key)?;
@@ -2850,9 +2856,10 @@ where
                 Some(password) => {
                     tracing::info!("SSH: key accepted, the server also asks for the password");
                     after_key = true;
-                    authenticate_with_password(config, &mut handle, password)
-                        .await?
-                        .is_some()
+                    let login = authenticate_with_password(config, &mut handle, password).await?;
+                    via_keyboard_interactive =
+                        matches!(login, Some(PasswordLogin::KeyboardInteractive));
+                    login.is_some()
                 }
                 None => {
                     let refusal = PASSWORD_ALSO_WANTED.to_string();
@@ -2861,14 +2868,9 @@ where
             },
         }
     } else if let Some(password) = &config.password {
-        match authenticate_with_password(config, &mut handle, password).await? {
-            Some(PasswordLogin::Password) => true,
-            Some(PasswordLogin::KeyboardInteractive) => {
-                via_keyboard_interactive = true;
-                true
-            }
-            None => false,
-        }
+        let login = authenticate_with_password(config, &mut handle, password).await?;
+        via_keyboard_interactive = matches!(login, Some(PasswordLogin::KeyboardInteractive));
+        login.is_some()
     } else {
         return Err(ProviderError::AuthenticationFailed(
             NO_CREDENTIAL_CONFIGURED.to_string(),
@@ -2882,7 +2884,8 @@ where
     }
 
     // Record the method that really got in: a password the server took only
-    // as a keyboard-interactive answer is not a `password` login.
+    // as a keyboard-interactive answer is not a `password` login, alone or
+    // after the key.
     let succeeded = if matches!(
         method,
         SshAuthMethod::Password | SshAuthMethod::PasswordKeyboardInteractive
@@ -2893,11 +2896,15 @@ where
             SshAuthMethod::Password
         }
     } else if after_key {
-        SshAuthMethod::PrivateKeyAndPassword
-    } else if method == SshAuthMethod::PrivateKeyAndPassword {
-        SshAuthMethod::PrivateKey
-    } else {
+        if via_keyboard_interactive {
+            SshAuthMethod::PrivateKeyAndKeyboardInteractive
+        } else {
+            SshAuthMethod::PrivateKeyAndPassword
+        }
+    } else if method == SshAuthMethod::NoCredential {
         method
+    } else {
+        SshAuthMethod::PrivateKey
     };
     // A redial must get in the way the session did: another method (the
     // server now takes the password only as a keyboard-interactive answer,
@@ -8342,14 +8349,22 @@ mod tests {
             .unwrap()
             .pinned_auth_method = Some(SshAuthMethod::PrivateKey);
         assert!(provider.rsync_config_for_delta(None).is_none());
-        // Neither does a server that wanted the key and the password: the
-        // delta login gives one of them.
-        provider
-            .connection_spec
-            .as_mut()
-            .unwrap()
-            .pinned_auth_method = Some(SshAuthMethod::PrivateKeyAndPassword);
-        assert!(provider.rsync_config_for_delta(None).is_none());
+        // Neither does a server that wanted the key and the password, however
+        // it took the password: the delta login gives one of them.
+        for method in [
+            SshAuthMethod::PrivateKeyAndPassword,
+            SshAuthMethod::PrivateKeyAndKeyboardInteractive,
+        ] {
+            provider
+                .connection_spec
+                .as_mut()
+                .unwrap()
+                .pinned_auth_method = Some(method);
+            assert!(
+                provider.rsync_config_for_delta(None).is_none(),
+                "{method:?}"
+            );
+        }
         provider
             .connection_spec
             .as_mut()

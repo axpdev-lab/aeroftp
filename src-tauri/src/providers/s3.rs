@@ -120,6 +120,132 @@ fn has_tags(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|count| count.as_bytes() != b"0")
 }
 
+/// How many tags a HEAD says its object has; `None` when it does not say,
+/// which on some servers happens with tags too.
+fn tag_count(headers: &reqwest::header::HeaderMap) -> Option<usize> {
+    let count = headers.get("x-amz-tagging-count")?.to_str().ok()?;
+    count.trim().parse().ok()
+}
+
+/// The tags of a `GetObjectTagging` answer.
+fn tag_set(body: &str) -> Result<HashMap<String, String>, ProviderError> {
+    // <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
+    let mut tags = HashMap::new();
+    let mut reader = Reader::from_str(body);
+    // No trim_text, and no trim at the end either: a tag's key and value
+    // are exact, spaces included, and a rename writes them again before
+    // it deletes the source.
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_value: Option<String> = None;
+    let mut in_key = false;
+    let mut in_value = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "Key" => {
+                    in_key = true;
+                    current_key = Some(String::new());
+                }
+                "Value" => {
+                    in_value = true;
+                    current_value = Some(String::new());
+                }
+                _ => {}
+            },
+            // `<Value/>` is an empty value, as `<Value></Value>` is.
+            Ok(Event::Empty(ref e)) if e.name().as_ref() == "Value" => {
+                current_value = Some(String::new());
+            }
+            Ok(Event::Text(ref e)) => {
+                let text = e.as_ref();
+                // Skip indentation-only fragments, but preserve
+                // whitespace while a <Key>/<Value> element is open:
+                // there it is payload (e.g. `a&amp; &amp;b`).
+                if text.trim().is_empty() && !in_key && !in_value {
+                    buf.clear();
+                    continue;
+                }
+                if in_key {
+                    if let Some(ref mut k) = current_key {
+                        k.push_str(text);
+                    }
+                }
+                if in_value {
+                    if let Some(ref mut v) = current_value {
+                        v.push_str(text);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                    if in_key {
+                        if let Some(ref mut k) = current_key {
+                            k.push_str(&ch);
+                        }
+                    }
+                    if in_value {
+                        if let Some(ref mut v) = current_value {
+                            v.push_str(&ch);
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "Key" => in_key = false,
+                "Value" => in_value = false,
+                "Tag" => {
+                    if let (Some(k), Some(v)) = (current_key.take(), current_value.take()) {
+                        tags.insert(k, v);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ProviderError::ParseError(format!("xml: {e}"))),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(tags)
+}
+
+/// Whether a `GetObjectTagging` answer says that the object has tags. `None`
+/// when it says neither: a refused or failed request, or a 200 that is not a
+/// whole tag set, as from a gateway that sends the object instead.
+fn answer_names_tags(status: StatusCode, body: &str) -> Option<bool> {
+    if status == StatusCode::OK {
+        let body = body.trim();
+        let whole = body.ends_with("</Tagging>") || body.ends_with("/>");
+        if !whole || !body.contains("<Tagging") {
+            return None;
+        }
+        return tag_set(body).ok().map(|tags| !tags.is_empty());
+    }
+    // This object has no tag set, or this server has no tags at all.
+    let none = status == StatusCode::NOT_IMPLEMENTED
+        || matches!(
+            s3_error_code(body),
+            Some("NoSuchTagSet" | "NoSuchTagSetError" | "NotImplemented")
+        );
+    none.then_some(false)
+}
+
+/// `tags` as the `x-amz-tagging` header of an upload, which stores them in the
+/// same step as the object.
+fn tagging_header(tags: &HashMap<String, String>) -> String {
+    let encoded = |text: &str| urlencoding::encode(text).into_owned();
+    let mut pairs: Vec<String> = tags
+        .iter()
+        .map(|(key, value)| format!("{}={}", encoded(key), encoded(value)))
+        .collect();
+    pairs.sort();
+    pairs.join("&")
+}
+
 /// What the answer to the DELETE of a rename source says. Only a 412
 /// confirms the source was kept. A 5xx, a 408 or a 429 that outlived the
 /// retries may come after a gateway passed the DELETE on, so like an
@@ -1559,6 +1685,8 @@ struct CopyMade {
     key: String,
     etag: Option<String>,
     facts: ObjectFacts,
+    /// How many tags it was stored with.
+    tags: Option<usize>,
 }
 
 impl CopyMade {
@@ -1567,6 +1695,7 @@ impl CopyMade {
             key: key.to_string(),
             etag: single_etag_quoted(headers),
             facts: ObjectFacts::of_head(headers),
+            tags: tag_count(headers),
         }
     }
 
@@ -4093,11 +4222,13 @@ impl S3Provider {
     /// against it when that ETag is the content MD5 (so a corrupt read fails
     /// here), and goes up again under the new key with the content type, the
     /// metadata (the modification time is part of it) and the tags of the
-    /// source. The answer to the upload is not the proof that it was stored:
-    /// the destination is read back and must show the new copy
-    /// ([`Self::confirm_copy_made`]) before the tags are written and before the
-    /// caller hears that the copy exists, because a rename deletes its source
-    /// right after, and a replace finds an older object there.
+    /// source. The tags go with the upload: written on their own afterwards,
+    /// they could land on an object another client put there meanwhile. The
+    /// answer to the upload is not the proof that it was stored: the
+    /// destination is read back and must show the new copy
+    /// ([`Self::confirm_copy_made`]), with as many tags as the source, before
+    /// the caller hears that the copy exists, because a rename deletes its
+    /// source right after, and a replace finds an older object there.
     ///
     /// Only a rename comes here, and it deletes the source afterwards: the
     /// source ETag is read before the download and recorded, so that delete
@@ -4118,7 +4249,7 @@ impl S3Provider {
         // is, and only an answer without one is the refusal below.
         let head = self.s3_request(Method::HEAD, &from_key, None, None).await?;
         let opaque = response_declares_opaque_etag(head.headers());
-        let tagged = has_tags(head.headers());
+        let tagged = tag_count(head.headers());
         let carried = carried_object_headers(head.headers(), &self.sent_secrets());
         let etag = match head.status() {
             StatusCode::OK => single_strong_etag(head.headers()),
@@ -4135,13 +4266,17 @@ impl S3Provider {
                  prove the source unchanged before deleting it: nothing was copied"
             )));
         };
-        let carried = carried?;
+        let mut carried = carried?;
         // Read before anything is written: tags that cannot be read would be
         // lost with the source.
-        let tags = match tagged {
-            true => self.get_object_tags(from).await?,
-            false => HashMap::new(),
-        };
+        match tagged {
+            Some(0) => {}
+            Some(_) => {
+                let tags = self.get_object_tags(from).await?;
+                carried.insert("x-amz-tagging".to_string(), tagging_header(&tags));
+            }
+            None => self.refuse_uncounted_tags(&from_key).await?,
+        }
         // Down to a temporary file with the GET bound to that ETag, then up
         // under the new key, as `copy_fallback::copy_via_download_upload`
         // does for the other providers.
@@ -4203,8 +4338,15 @@ impl S3Provider {
                 "the answer to an upload does not prove it",
             )
             .await?;
-        // From here the destination exists: a failure says so.
-        self.tag_the_copy(from, to, &tags).await?;
+        // From here the destination exists: a failure says so. Some servers
+        // take the tags of an upload and drop them without a word.
+        if tagged.is_some_and(|count| count > 0) && copy.tags != tagged {
+            let shown_to = shown_path(to, &self.sent_secrets());
+            return Err(ProviderError::Other(format!(
+                "{shown} was copied to {shown_to}, but the server does not show its tags there: \
+                 the source is kept, so the object now exists under both names"
+            )));
+        }
         self.marker_source_validations.insert(
             from_key.clone(),
             SourceValidation::Transferred(
@@ -4217,6 +4359,40 @@ impl S3Provider {
         );
         self.log_copied_key(&from_key, to.trim_start_matches('/'));
         Ok(())
+    }
+
+    /// Refuse a rename by transfer that would lose tags unseen: a server can
+    /// keep them and not count them in HEAD, so the copy could not be checked
+    /// before the source is deleted. Only an answer that says there are none
+    /// lets the rename go on. The vendors the table knows to have no
+    /// CopyObject (Telnyx, Altare) have no tags either, and are not asked.
+    async fn refuse_uncounted_tags(&self, from_key: &str) -> Result<(), ProviderError> {
+        if !self.vendor_limits().server_copy {
+            return Ok(());
+        }
+        const MAX_TAG_SET: u64 = 256 * 1024;
+        let shown = listed_key_text(from_key, &self.sent_secrets());
+        let response = self
+            .s3_request(Method::GET, from_key, Some(&[("tagging", "")]), None)
+            .await?;
+        let status = response.status();
+        let body = super::response_bytes_with_limit(response, MAX_TAG_SET).await;
+        let named = match &body {
+            Ok(body) => answer_names_tags(status, &String::from_utf8_lossy(body)),
+            Err(_) => None,
+        };
+        match named {
+            Some(false) => Ok(()),
+            Some(true) => Err(ProviderError::Other(format!(
+                "{shown} has tags, and this server does not show them on a copy: a rename could \
+                 lose them, so nothing was copied or deleted"
+            ))),
+            None => Err(ProviderError::Other(format!(
+                "the server did not say whether {shown} has tags (HTTP {}): a rename could lose \
+                 them, so nothing was copied or deleted",
+                status.as_u16()
+            ))),
+        }
     }
 
     /// The upload of a file; with `carried`, as a copy of the object those
@@ -4477,6 +4653,10 @@ impl S3Provider {
                     .to_string(),
             ));
         };
+        // A marker is written anew, so tags on it would be lost as well.
+        if record_validation {
+            self.refuse_uncounted_tags(from_key).await?;
+        }
         stop_before_write(observer)?;
         self.put_folder_marker_as_copy(to_key).await?;
         if record_validation {
@@ -12341,88 +12521,7 @@ impl S3Provider {
             )));
         }
 
-        // Parse <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
-        let mut tags = HashMap::new();
-        let mut reader = Reader::from_str(&body);
-        // No trim_text, and no trim at the end either: a tag's key and value
-        // are exact, spaces included, and a rename writes them again before
-        // it deletes the source.
-        reader.config_mut().trim_text(false);
-        let mut buf = Vec::new();
-        let mut current_key: Option<String> = None;
-        let mut current_value: Option<String> = None;
-        let mut in_key = false;
-        let mut in_value = false;
-
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                    "Key" => {
-                        in_key = true;
-                        current_key = Some(String::new());
-                    }
-                    "Value" => {
-                        in_value = true;
-                        current_value = Some(String::new());
-                    }
-                    _ => {}
-                },
-                // `<Value/>` is an empty value, as `<Value></Value>` is.
-                Ok(Event::Empty(ref e)) if e.name().as_ref() == "Value" => {
-                    current_value = Some(String::new());
-                }
-                Ok(Event::Text(ref e)) => {
-                    let text = e.as_ref();
-                    // Skip indentation-only fragments, but preserve
-                    // whitespace while a <Key>/<Value> element is open:
-                    // there it is payload (e.g. `a&amp; &amp;b`).
-                    if text.trim().is_empty() && !in_key && !in_value {
-                        buf.clear();
-                        continue;
-                    }
-                    if in_key {
-                        if let Some(ref mut k) = current_key {
-                            k.push_str(text);
-                        }
-                    }
-                    if in_value {
-                        if let Some(ref mut v) = current_value {
-                            v.push_str(text);
-                        }
-                    }
-                }
-                Ok(Event::GeneralRef(ref e)) => {
-                    if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
-                        if in_key {
-                            if let Some(ref mut k) = current_key {
-                                k.push_str(&ch);
-                            }
-                        }
-                        if in_value {
-                            if let Some(ref mut v) = current_value {
-                                v.push_str(&ch);
-                            }
-                        }
-                    }
-                }
-                Ok(Event::End(ref e)) => match e.name().as_ref() {
-                    "Key" => in_key = false,
-                    "Value" => in_value = false,
-                    "Tag" => {
-                        if let (Some(k), Some(v)) = (current_key.take(), current_value.take()) {
-                            tags.insert(k, v);
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(ProviderError::ParseError(format!("xml: {e}"))),
-                _ => {}
-            }
-            buf.clear();
-        }
-
-        Ok(tags)
+        tag_set(&body)
     }
 
     /// Set tags on an S3 object. Max 10 tags per AWS limits.
@@ -17764,6 +17863,9 @@ mod tests {
     async fn a_stop_during_the_download_of_a_refused_copy_uploads_nothing() {
         use crate::providers::copy_stop::{fixture, stoppable};
         let (base, seen) = fixture::serve(|request, _| {
+            if request.contains("?tagging") {
+                return fixture::reply(501, "");
+            }
             let source = request.contains("/src/a.txt");
             if request.starts_with("HEAD") || (request.starts_with("GET") && source) {
                 if !source && !request.contains("/dst/a.txt") {
@@ -17801,7 +17903,8 @@ mod tests {
         let mut provider = make_provider(Some(&base));
         provider.connected = true;
         for folder in [false, true] {
-            for stop in [Some("GET /test-bucket/src/a.txt"), None] {
+            // The space ends the address: the look for tags is another request.
+            for stop in [Some("GET /test-bucket/src/a.txt "), None] {
                 seen.stop_on(stop);
                 let outcome = if folder {
                     let copy = provider.server_side_copy_observed("/src/", "/dst/", seen.as_ref());
@@ -17812,7 +17915,7 @@ mod tests {
                     stoppable(seen.as_ref(), copy).await
                 };
                 let uploads = seen.count("PUT /test-bucket/dst/a.txt hello");
-                assert_eq!(seen.count("GET /test-bucket/src/a.txt"), 1, "{folder}");
+                assert_eq!(seen.count("GET /test-bucket/src/a.txt "), 1, "{folder}");
                 if stop.is_some() {
                     assert!(
                         matches!(outcome, Err(ProviderError::Cancelled)),
@@ -17835,6 +17938,9 @@ mod tests {
     async fn a_stop_during_the_check_of_an_empty_marker_writes_nothing() {
         use crate::providers::copy_stop::fixture;
         let (base, seen) = fixture::serve(|request, _| {
+            if request.contains("?tagging") {
+                return fixture::reply(501, "");
+            }
             let mut answer = fixture::reply(200, "");
             if request.starts_with("HEAD") {
                 for (name, value) in [("content-length", "0"), ("etag", "\"marker\"")] {
@@ -20339,13 +20445,13 @@ mod tests {
     /// given as `METHOD key?query`, with what `answer` returns: a status,
     /// headers and a body. Returns the provider and the requests.
     async fn scripted_s3(
-        answer: fn(&str) -> ScriptedAnswer,
+        answer: impl Fn(&str) -> ScriptedAnswer + Clone + Send + Sync + 'static,
     ) -> (S3Provider, Arc<std::sync::Mutex<Vec<ScriptedRequest>>>) {
         let log: Arc<std::sync::Mutex<Vec<ScriptedRequest>>> = Arc::default();
         let seen = Arc::clone(&log);
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
-                let seen = Arc::clone(&seen);
+                let (seen, answer) = (Arc::clone(&seen), answer.clone());
                 async move {
                     let target = req.uri().to_string();
                     let line = format!(
@@ -20414,6 +20520,7 @@ mod tests {
                 vec![
                     ("content-length", "5"),
                     ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("x-amz-tagging-count", "1"),
                 ],
                 "",
             ),
@@ -20434,14 +20541,227 @@ mod tests {
             ("cache-control", "no-cache"),
             ("x-amz-meta-mtime", "1600000000.5"),
             ("x-amz-meta-owner", "ale"),
+            ("x-amz-tagging", "team=blue"),
         ] {
             assert_eq!(put.headers.get(name).map(String::as_str), Some(value));
         }
-        assert!(
-            log.iter()
-                .any(|r| r.line.starts_with("PUT dst.bin?tagging")),
-            "{log:?}"
-        );
+        // Only the upload writes: by then the key may be another client's.
+        let written: Vec<&str> = log
+            .iter()
+            .map(|r| r.line.as_str())
+            .filter(|line| !line.starts_with("HEAD") && !line.starts_with("GET"))
+            .collect();
+        assert_eq!(written, ["PUT dst.bin"]);
+    }
+
+    /// CodeRabbit on #1771: a server can take the tags sent with an upload and
+    /// store none, or not all: the copy is then not whole and the source stays.
+    #[tokio::test]
+    async fn a_rename_by_transfer_whose_copy_shows_other_tags_keeps_its_source() {
+        for shown in [None, Some("0"), Some("1")] {
+            let (mut provider, log) = scripted_s3(move |line| {
+                let head = |count: Option<&'static str>| {
+                    let mut headers = vec![
+                        ("content-length", "5"),
+                        ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ];
+                    headers.extend(count.map(|count| ("x-amz-tagging-count", count)));
+                    headers
+                };
+                match line {
+                    "HEAD src.md" => (200, head(Some("2")), ""),
+                    "GET src.md" => (200, head(Some("2")), "hello"),
+                    "GET src.md?tagging=" => (
+                        200,
+                        vec![],
+                        "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag>\
+                         <Tag><Key>b</Key><Value>2</Value></Tag></TagSet></Tagging>",
+                    ),
+                    "HEAD dst.md" => (200, head(shown), ""),
+                    _ => (200, vec![], ""),
+                }
+            })
+            .await;
+            let copied = provider
+                .copy_by_transfer("/src.md", "/dst.md", 5, &NoopServerCopyObserver)
+                .await;
+            let message = copied.expect_err("tags are missing").to_string();
+            assert!(message.contains("does not show its tags"), "{message}");
+            assert!(message.contains("source is kept"), "{message}");
+            // Nothing is recorded for a delete of the source.
+            assert!(provider.marker_source_validations.is_empty(), "{shown:?}");
+            let log = log.lock().unwrap().clone();
+            assert!(!log.iter().any(|r| r.line.starts_with("DELETE")), "{log:?}");
+        }
+    }
+
+    /// A source without tags sends the requests it always did, and no tags:
+    /// on a server that counts none, or on a vendor that has none.
+    #[tokio::test]
+    async fn a_copy_by_transfer_without_tags_asks_and_sends_none() {
+        for count in [None, Some("0")] {
+            let (mut provider, log) = scripted_s3(move |line| {
+                let mut headers = vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                ];
+                headers.extend(count.map(|count| ("x-amz-tagging-count", count)));
+                match line {
+                    "HEAD src.md" | "HEAD dst.md" => (200, headers, ""),
+                    "GET src.md" => (200, headers, "hello"),
+                    _ => (200, vec![], ""),
+                }
+            })
+            .await;
+            provider.force_vendor_limits = Some(super::super::s3_vendor_limits::S3VendorLimits {
+                server_copy: count.is_some(),
+                ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+            });
+            provider
+                .copy_by_transfer("/src.md", "/dst.md", 5, &NoopServerCopyObserver)
+                .await
+                .expect("copy");
+            let log = log.lock().unwrap().clone();
+            let lines: Vec<&str> = log.iter().map(|r| r.line.as_str()).collect();
+            assert_eq!(
+                lines,
+                ["HEAD src.md", "GET src.md", "PUT dst.md", "HEAD dst.md"],
+                "{count:?}"
+            );
+            assert!(!log[2].headers.contains_key("x-amz-tagging"), "{count:?}");
+        }
+    }
+
+    /// A rename on a server that refuses CopyObject and counts no tags in
+    /// HEAD: `answer` is what it says when asked for the tags of `src.md`.
+    async fn rename_without_a_tag_count(
+        answer: (u16, &'static str),
+    ) -> (Result<(), ProviderError>, Vec<String>) {
+        let copied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut provider, log) = scripted_s3(move |line| {
+            use std::sync::atomic::Ordering::SeqCst;
+            let found = || {
+                vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                ]
+            };
+            match line {
+                "GET src.md?tagging=" => (answer.0, vec![], answer.1),
+                "HEAD src.md" => (200, found(), ""),
+                "GET src.md" => (200, found(), "hello"),
+                "HEAD dst.md" if copied.load(SeqCst) => (200, found(), ""),
+                "HEAD dst.md" => (404, vec![], ""),
+                // The first PUT is the CopyObject, the second the upload.
+                "PUT dst.md" if !copied.swap(true, SeqCst) => {
+                    (501, vec![], "<Error><Code>NotImplemented</Code></Error>")
+                }
+                "DELETE src.md" => (204, vec![], ""),
+                line if line.starts_with("GET ?") => (
+                    200,
+                    vec![],
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                ),
+                _ => (200, vec![], ""),
+            }
+        })
+        .await;
+        let renamed = provider.rename("/src.md", "/dst.md").await;
+        let log = log.lock().unwrap().iter().map(|r| r.line.clone()).collect();
+        (renamed, log)
+    }
+
+    /// Without CopyObject and without a tag count, the rename asks once for
+    /// the tags: it goes on only when the server says there are none.
+    #[tokio::test]
+    async fn a_rename_by_transfer_goes_on_when_the_server_says_there_are_no_tags() {
+        for answer in [
+            (200, "<Tagging><TagSet></TagSet></Tagging>"),
+            (200, "<Tagging><TagSet/></Tagging>"),
+            (404, "<Error><Code>NoSuchTagSet</Code></Error>"),
+            (400, "<Error><Code>NotImplemented</Code></Error>"),
+            (501, ""),
+        ] {
+            let (renamed, log) = rename_without_a_tag_count(answer).await;
+            assert!(renamed.is_ok(), "{answer:?}: {renamed:?} {log:?}");
+            assert!(log.iter().any(|l| l == "DELETE src.md"), "{answer:?}");
+            let asked = log.iter().filter(|l| *l == "GET src.md?tagging=");
+            assert_eq!(asked.count(), 1, "{answer:?}: {log:?}");
+        }
+    }
+
+    /// Tags the server keeps but does not count would be lost with the
+    /// source: the rename is refused before anything is written.
+    #[tokio::test]
+    async fn a_rename_by_transfer_is_refused_when_uncounted_tags_are_found() {
+        let (renamed, log) = rename_without_a_tag_count((
+            200,
+            "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>",
+        ))
+        .await;
+        let message = renamed.expect_err("tags would be lost").to_string();
+        assert!(message.contains("src.md has tags"), "{message}");
+        assert_only_the_refused_copy_was_written(&log);
+    }
+
+    /// An answer that says nothing about tags is not "no tags": no rights, a
+    /// server error, or the object itself in place of its tags.
+    #[tokio::test]
+    async fn a_rename_by_transfer_is_refused_when_the_tags_cannot_be_read() {
+        for answer in [
+            (403, "<Error><Code>AccessDenied</Code></Error>"),
+            (404, "<Error><Code>NoSuchKey</Code></Error>"),
+            // A 5xx that is not sent again, so the test does not wait.
+            (505, "<Error><Code>InternalError</Code></Error>"),
+            (200, "hello"),
+            (200, ""),
+        ] {
+            let (renamed, log) = rename_without_a_tag_count(answer).await;
+            let message = renamed.expect_err("nothing is known").to_string();
+            assert!(message.contains("did not say whether"), "{message}");
+            assert!(message.contains(&format!("HTTP {}", answer.0)), "{message}");
+            assert_only_the_refused_copy_was_written(&log);
+        }
+    }
+
+    /// The marker of a folder is written anew on such a server, so tags on it
+    /// would be lost as well: its rename is refused too.
+    #[tokio::test]
+    async fn a_marker_with_uncounted_tags_is_not_written_anew_by_a_rename() {
+        const TAGS: &str =
+            "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>";
+        for (answer, written) in [(TAGS, false), ("<Tagging><TagSet/></Tagging>", true)] {
+            let (mut provider, log) = scripted_s3(move |line| match line {
+                "HEAD src/" => (
+                    200,
+                    vec![("content-length", "0"), ("etag", "\"marker\"")],
+                    "",
+                ),
+                "GET src/?tagging=" => (200, vec![], answer),
+                _ => (200, vec![], ""),
+            })
+            .await;
+            let copied = provider
+                .copy_empty_marker_without_copy_object(
+                    "src/",
+                    "dst/",
+                    true,
+                    &NoopServerCopyObserver,
+                )
+                .await;
+            assert_eq!(copied.is_ok(), written, "{copied:?}");
+            let log = log.lock().unwrap().clone();
+            let puts = log.iter().filter(|r| r.line == "PUT dst/").count();
+            assert_eq!(puts, usize::from(written), "{log:?}");
+        }
+    }
+
+    fn assert_only_the_refused_copy_was_written(log: &[String]) {
+        let writes: Vec<&String> = log
+            .iter()
+            .filter(|l| !l.starts_with("GET") && !l.starts_with("HEAD"))
+            .collect();
+        assert_eq!(writes, ["PUT dst.md"], "{log:?}");
     }
 
     /// A server with an object of 6 GiB that has headers, metadata and tags,
@@ -20582,6 +20902,7 @@ mod tests {
                 vec![
                     ("content-length", "5"),
                     ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("x-amz-tagging-count", "2"),
                 ],
                 "",
             ),
@@ -20593,16 +20914,14 @@ mod tests {
             .await
             .expect("copy");
         let log = log.lock().unwrap().clone();
-        let written = log
+        let put = log
             .iter()
-            .find(|r| r.line.starts_with("PUT dst.md?tagging"))
-            .unwrap_or_else(|| panic!("no tags written: {log:?}"));
-        for tag in [
-            "<Tag><Key> team </Key><Value> a &amp; b </Value></Tag>",
-            "<Tag><Key>empty</Key><Value></Value></Tag>",
-        ] {
-            assert!(written.body.contains(tag), "{tag}: {}", written.body);
-        }
+            .find(|r| r.line == "PUT dst.md")
+            .unwrap_or_else(|| panic!("no upload: {log:?}"));
+        assert_eq!(
+            put.headers.get("x-amz-tagging").map(String::as_str),
+            Some("%20team%20=%20a%20%26%20b%20&empty=")
+        );
     }
 
     /// A replace on a server without CopyObject, or on FileLu, over a file of
@@ -20737,7 +21056,7 @@ mod tests {
 
     /// A replace that was stored deletes its source: the copy has the ETag of
     /// the source, or another one (uploaded in parts) and a new date, or shows
-    /// only at the second read. The tags follow the read that proves it.
+    /// only at the second read. Its tags came with it: no other write follows.
     #[tokio::test]
     async fn a_replace_by_transfer_that_was_stored_deletes_its_source() {
         const PARTS: &str = "\"0f343b0931126a20f133d67c2b018a3b-3\"";
@@ -20757,11 +21076,13 @@ mod tests {
             let (replaced, log) = replace_by_transfer(false, HELLO_ETAG, "", found).await;
             assert!(replaced.is_ok(), "{case}: {replaced:?}");
             assert!(log.iter().any(|l| l == "DELETE src.md"), "{case}: {log:?}");
-            let at = |line: &str| log.iter().position(|l| l.starts_with(line));
-            let (put, tagged) = (at("PUT dst.md").unwrap(), at("PUT dst.md?tagging"));
-            let tagged = tagged.unwrap_or_else(|| panic!("{case}: no tags: {log:?}"));
-            let read = log[put..tagged].iter().filter(|l| *l == "HEAD dst.md");
-            assert_eq!(read.count(), reads, "{case}: {log:?}");
+            let writes = log.iter().filter(|l| l.starts_with("PUT"));
+            assert_eq!(writes.count(), 1, "{case}: {log:?}");
+            let at = |line: &str| log.iter().position(|l| l == line).unwrap();
+            let (put, deleted) = (at("PUT dst.md"), at("DELETE src.md"));
+            // The reads that prove it, and the one right before the delete.
+            let read = log[put..deleted].iter().filter(|l| *l == "HEAD dst.md");
+            assert_eq!(read.count(), reads + 1, "{case}: {log:?}");
         }
     }
 
@@ -22300,6 +22621,12 @@ mod tests {
                         }
                     };
                     let reply = |status: u16| axum::http::Response::builder().status(status);
+                    // No object tags, as on Altare U3 (2026-12-25).
+                    if query.contains_key("tagging") {
+                        return reply(501)
+                            .body(axum::body::Body::from("<Error><Code>NotImplemented</Code></Error>"))
+                            .unwrap();
+                    }
                     // A read that answers late, before the store is locked.
                     let stalls = late
                         .as_ref()
@@ -23721,6 +24048,7 @@ mod tests {
             key: "dst".into(),
             etag: Some(copy.into()),
             facts: ObjectFacts::default(),
+            tags: None,
         };
         SourceValidation::Transferred(tagged(etag.into()), copy)
     }
