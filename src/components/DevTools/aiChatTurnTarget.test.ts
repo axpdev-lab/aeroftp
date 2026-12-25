@@ -238,6 +238,49 @@ describe('what of the chat goes to the model again', () => {
         expect(await sent('ab', '2:2')).toBe('b');
     });
 
+    it.each([
+        ['in the branch', 'xyz'],
+        ['in the chat the branch was made from', 'abc'],
+        ['in the chat closed since', 'pq'],
+    ])('is nothing of what the account before said %s, opened again', async (_, opened) => {
+        const history = createAccountHistory();
+        const send = async (text: string, account: string) =>
+            (await history.of(chat(text), Promise.resolve(account))).map(({ id }) => id).join('');
+        await send('p', '1:1');
+        history.left(chat('pq'));
+        await send('a', '1:1');
+        history.copied('a', 'x');
+        history.copied('b', 'y');
+        history.left(chat('abc'));
+        await send('xy', '1:1');
+        history.left(chat('xyz'));
+        expect(await send('n', '2:2')).toBe('');
+        expect(await send(opened, '2:2')).toBe('');
+        // What the second one says there goes on.
+        expect(await send(`${opened}w`, '2:2')).toBe('w');
+    });
+
+    it('is nothing of a copy whose source is withheld after it was made', async () => {
+        const history = createAccountHistory();
+        const send = async (text: string, account: string) =>
+            (await history.of(chat(text), Promise.resolve(account))).map(({ id }) => id).join('');
+        await send('a', '1:1');
+        history.copied('a', 'x');
+        expect(await send('a', '2:2')).toBe('');
+        expect(await send('x', '2:2')).toBe('');
+    });
+
+    it('is nothing of the copies made under another account than the one they were said under', async () => {
+        const history = createAccountHistory();
+        const send = async (text: string, account: string) =>
+            (await history.of(chat(text), Promise.resolve(account))).map(({ id }) => id).join('');
+        await send('', '1:1');
+        history.left(chat('ab'));
+        await send('', '2:2');
+        history.copied('a', 'x');
+        expect(await send('x', '2:2')).toBe('');
+    });
+
     it('goes by the order the messages were sent in, however late an account is read', async () => {
         const sent = start();
         let read = (_: string) => {};

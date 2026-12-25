@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useRef, useCallback, useLayoutEffect } from 'react';
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, type SetStateAction } from 'react';
 import { pickSave } from '../../utils/pickPath';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { AIProviderType } from '../../types/ai';
@@ -12,7 +12,7 @@ import {
     createBranch as createBranchApi, switchBranch as switchBranchApi,
     deleteBranch as deleteBranchApi, saveBranchMessage,
     createConversation, BranchMessage,
-    activeAccountKey, bulkRemovalCount, removedFromHistory,
+    activeAccountKey, bulkRemovalCount, deletedFromHistory, openedFromHistory, removedFromHistory,
 } from '../../utils/chatHistory';
 import { Message } from './aiChatTypes';
 import { bindTokenUsage } from './aiChatTokenUsage';
@@ -45,6 +45,29 @@ const toBranchRow = (branchId: string, m: Message): BranchMessage => ({
     created_at: m.timestamp.getTime(),
 });
 
+const fromStored = (m: ConversationMessage): Message => ({
+    ...m,
+    timestamp: new Date(m.timestamp),
+    modelInfo: m.modelInfo ? { ...m.modelInfo, providerType: m.modelInfo.providerType as AIProviderType } : undefined,
+});
+
+const fromBranchRow = (m: BranchMessage): Message => ({
+    id: m.id,
+    role: m.role as 'user' | 'assistant',
+    content: m.content,
+    timestamp: new Date(m.created_at),
+    modelInfo: m.model ? {
+        modelName: m.model,
+        providerName: '',
+        providerType: '' as AIProviderType,
+    } : undefined,
+    tokenInfo: (m.tokens_in > 0 || m.tokens_out > 0) ? {
+        inputTokens: m.tokens_in,
+        outputTokens: m.tokens_out,
+        totalTokens: m.tokens_in + m.tokens_out,
+    } : undefined,
+});
+
 const titleOf = (msgs: Message[]) => msgs.find(m => m.role === 'user')?.content.slice(0, 60) || 'New Chat';
 
 // The list comes without branches and ends after some conversations: puts in it
@@ -53,6 +76,10 @@ const withBranchesOf = (stored: Conversation) => (list: Conversation[]): Convers
     list.some(c => c.id === stored.id)
         ? list.map(c => (c.id === stored.id ? { ...c, branches: stored.branches } : c))
         : [...list, { ...stored, messages: [] }];
+
+/** The open conversation: the account that opened it, and the bulk removals and the number of messages it was last seen at in the history. */
+interface Opened { id: string; account: Promise<string | null>; removals: number; count: number }
+const opens = (id: string): Opened => ({ id, account: activeAccountKey(), removals: bulkRemovalCount(), count: 0 });
 
 export function useAIChatConversations() {
     const [messages, setMessages] = useState<Message[]>([]);
@@ -81,12 +108,24 @@ export function useAIChatConversations() {
     // Track whether title has been saved for current session
     const titleSavedRef = useRef(false);
 
-    // The account that opened the conversation, and the bulk removals it has
-    // outlived: what decides whether it may be put back in the history.
-    const openedRef = useRef<{ id: string; account: Promise<string | null>; removals: number } | null>(null);
-    const noteOpened = useCallback((id: string) => {
-        openedRef.current = { id, account: activeAccountKey(), removals: bulkRemovalCount() };
+    // What decides whether the open conversation may be put back in the history.
+    const openedRef = useRef<Opened | null>(null);
+    // What the user asked for last. It can still be being read: until it is on
+    // screen the messages, their conversation and their branch are the ones
+    // before, and it is not shown any more once something else is asked for.
+    const askedRef = useRef<{ id: string | null }>({ id: null });
+
+    // Puts other messages on screen, together with where they are kept.
+    // `onScreen` when not all of them are in the history yet.
+    const show = useCallback((convId: string, branchId: string | null, stored: Message[], onScreen: SetStateAction<Message[]> = stored) => {
+        accountHistory.left(messagesRef.current);
+        setActiveConversationId(convId);
+        setActiveBranchId(branchId);
+        setMessages(onScreen);
+        setHistoryUnsaved(false);
+        savedMessageContentRef.current = new Map(stored.map(m => [m.id, m.content]));
     }, []);
+    useEffect(() => () => accountHistory.left(messagesRef.current), []);
 
     // Saves what is new or changed since its last save (BUG-007: streaming). A
     // message counts as saved only once it is: the next save tries it again.
@@ -102,60 +141,78 @@ export function useAIChatConversations() {
         return done;
     }, []);
 
-    // An import replaces the history on disk under an open chat: the
-    // conversation can be gone from it, or be there in an older, shorter copy.
-    // Puts back what is on screen and not there. False when it did not.
-    const putBack = useCallback(async (convId: string, branchId: string | null, msgs: Message[], saved: Map<string, string>, done: boolean): Promise<boolean> => {
-        let stored = await loadSession(convId);
-        const opened = openedRef.current?.id === convId ? openedRef.current : null;
-        if (!stored) {
-            if (done) return true;
+    // Saves the open chat. An import replaces the history on disk under it: the
+    // conversation can be gone from it, or be there in an older copy, with fewer
+    // messages or an answer cut short. What was saved and is not there any more
+    // is put back, only under the account that opened the chat. False when some
+    // message is not in the history.
+    const saveChat = useCallback(async (opened: Opened, branchId: string | null, msgs: Message[], saved: Map<string, string>): Promise<boolean> => {
+        const convId = opened.id;
+        if (branchId && deletedFromHistory(branchId)) return true;
+        const sameAccount = async () => {
             const account = await activeAccountKey();
-            if (!opened || account === null || await opened.account !== account) return false;
+            return account !== null && await opened.account === account;
+        };
+        const before = new Map(saved);
+        const removals = bulkRemovalCount();
+        let stored = await loadSession(convId);
+        if (stored) {
+            opened.removals = removals;
+        } else {
+            // Not readable, or gone: nothing is saved in one that is gone.
+            if (await saveChanged(convId, branchId, msgs, saved)) return true;
             // Asked last, with no wait before the row is written.
-            if (removedFromHistory(convId, opened.removals)) return false;
+            if (!await sameAccount() || removedFromHistory(convId, opened.removals)) return false;
             const title = conversationsRef.current.find(c => c.id === convId)?.title ?? titleOf(msgs);
             await createSession(convId, title);
             stored = await loadSession(convId);
             if (!stored) return false;
-        } else if (opened) {
-            opened.removals = bulkRemovalCount();
         }
 
-        let there: string[] = stored.messages.map(m => m.id);
+        let rows: { id: string; content: string }[] = stored.messages;
+        // The first ones only, when they are too many for one answer: that some
+        // of the others are gone shows from how many there are.
+        let allRead = true;
         if (branchId) {
-            const branch = conversationsRef.current.find(c => c.id === convId)?.branches?.find(b => b.id === branchId);
             if (!stored.branches?.some(b => b.id === branchId)) {
-                if (!opened || removedFromHistory(branchId, opened.removals)) return false;
-                const rows = msgs.map(m => toBranchRow(branchId, m));
-                if (!await createBranchApi(convId, branchId, branch?.name ?? 'Branch 1', branch?.parentMessageId ?? msgs[0].id, rows)) return false;
+                if (!await sameAccount() || removedFromHistory(branchId, opened.removals)) return false;
+                const branch = conversationsRef.current.find(c => c.id === convId)?.branches?.find(b => b.id === branchId);
+                if (!await createBranchApi(convId, branchId, branch?.name ?? 'Branch 1', branch?.parentMessageId ?? msgs[0].id, msgs.map(m => toBranchRow(branchId, m)))) return false;
                 for (const m of msgs) saved.set(m.id, m.content);
                 const now = await loadSession(convId);
                 if (now) setConversations(withBranchesOf(now));
                 return true;
             }
             // Reading a branch also makes it the active one: only while it is.
-            if (activeBranchIdRef.current !== branchId) return done;
-            there = (await switchBranchApi(convId, branchId)).map(m => m.id);
-        } else if (there.length >= STORED_MESSAGES_LIMIT) {
-            return done;
+            if (activeConversationIdRef.current !== convId || activeBranchIdRef.current !== branchId) return saveChanged(convId, branchId, msgs, saved);
+            rows = await switchBranchApi(convId, branchId);
+        } else {
+            allRead = rows.length < STORED_MESSAGES_LIMIT || (stored.messageCount ?? 0) < opened.count;
         }
-        const known = new Set(there);
-        for (const m of msgs) if (!known.has(m.id)) saved.delete(m.id);
-        return saveChanged(convId, branchId, msgs, saved);
+        const there = new Map(rows.map(m => [m.id, m.content]));
+        const lost = msgs.filter(m => before.has(m.id) && (there.has(m.id) || allRead) && there.get(m.id) !== before.get(m.id));
+        if (lost.length > 0 && !await sameAccount()) return false;
+        for (const m of lost) saved.delete(m.id);
+        const done = await saveChanged(convId, branchId, msgs, saved);
+        if (!branchId) opened.count = (stored.messageCount ?? 0) + msgs.filter(m => !there.has(m.id) && (allRead || !before.has(m.id)) && saved.has(m.id)).length;
+        return done;
     }, [saveChanged]);
 
     // Save conversation after messages change: uses incremental per-message saves
     const persistConversation = useCallback(async (msgs: Message[]) => {
         if (msgs.length === 0) return;
 
+        // Where these messages are kept, read when they are saved: the panel saves
+        // once more as it closes, from its first render.
         let convId = activeConversationIdRef.current;
+        const branchId = activeBranchIdRef.current;
 
         // Create new session if needed
         if (!convId) {
             const newConv = createConversation(msgs[0]?.content);
             convId = newConv.id;
-            noteOpened(convId);
+            openedRef.current = opens(convId);
+            if (askedRef.current.id === null) askedRef.current.id = convId;
             setActiveConversationId(convId);
             activeConversationIdRef.current = convId;
             bindTokenUsage(newChatKeyRef.current, convId);
@@ -177,11 +234,14 @@ export function useAIChatConversations() {
             });
         }
 
+        const opened = openedRef.current;
+        // Another conversation is taking its place on the screen right now: what
+        // is saved and who opened it are already those of the other.
+        if (opened?.id !== convId) return;
         const savedContent = savedMessageContentRef.current;
         if (msgs.some(m => savedContent.get(m.id) !== m.content)) {
-            const done = await saveChanged(convId, activeBranchId, msgs, savedContent);
-            const allThere = await putBack(convId, activeBranchId, msgs, savedContent, done);
-            if (convId === activeConversationIdRef.current && (!activeBranchId || activeBranchId === activeBranchIdRef.current)) setHistoryUnsaved(!allThere);
+            const allThere = await saveChat(opened, branchId, msgs, savedContent);
+            if (convId === activeConversationIdRef.current && branchId === activeBranchIdRef.current) setHistoryUnsaved(!allThere);
         }
 
         // PERF-009: Only update title once per session
@@ -213,7 +273,7 @@ export function useAIChatConversations() {
             }
             return prev;
         });
-    }, [activeBranchId, noteOpened, putBack, saveChanged]);
+    }, [saveChat]);
 
     // The key this chat's token usage is counted under: its conversation id,
     // or, before the first save, the new chat's own key.
@@ -225,6 +285,8 @@ export function useAIChatConversations() {
     // Note: AIChat.tsx should wrap this to also clear pendingToolCalls.
     const startNewChat = useCallback(() => {
         newChatKeyRef.current = crypto.randomUUID();
+        askedRef.current = { id: null };
+        accountHistory.left(messagesRef.current);
         setMessages([]);
         setActiveConversationId(null);
         // At once: a save still under way is no longer of the open chat.
@@ -237,68 +299,29 @@ export function useAIChatConversations() {
 
     // Switch conversation: loads full messages from SQLite
     const switchConversation = useCallback(async (conv: Conversation) => {
-        setActiveConversationId(conv.id);
-        // At once: the list can be read again while this one is.
-        activeConversationIdRef.current = conv.id;
-        setHistoryUnsaved(false);
-        noteOpened(conv.id);
-        titleSavedRef.current = true; // Already has a title
+        const asked = askedRef.current = { id: conv.id };
+        const opened = opens(conv.id);
 
-        // Load full session data from SQLite
         const fullSession = await loadSession(conv.id);
+        // BUG-012: If active branch, load branch messages from backend. Only one of
+        // its own: an earlier version could leave there one of another conversation.
+        const activeId = fullSession?.branches?.find(b => b.id === fullSession.activeBranchId)?.id;
+        const branchMsgs = activeId ? await switchBranchApi(conv.id, activeId) : [];
+        if (askedRef.current !== asked) return;
+
+        openedRef.current = opened;
+        titleSavedRef.current = true; // Already has a title
         if (fullSession) {
-            const loadedMessages = fullSession.messages.map(m => ({
-                ...m,
-                timestamp: new Date(m.timestamp),
-                modelInfo: m.modelInfo ? { ...m.modelInfo, providerType: m.modelInfo.providerType as AIProviderType } : undefined,
-            }));
-
-            setActiveBranchId(fullSession.activeBranchId || null);
+            opened.count = fullSession.messageCount ?? 0;
+            openedFromHistory(conv.id, ...(fullSession.branches ?? []).map(b => b.id));
             setConversations(withBranchesOf(fullSession));
-
-            // BUG-012: If active branch, load branch messages from backend
-            if (fullSession.activeBranchId) {
-                const branchMsgs = await switchBranchApi(conv.id, fullSession.activeBranchId);
-                if (branchMsgs.length > 0) {
-                    const mapped = branchMsgs.map(m => ({
-                        id: m.id,
-                        role: m.role as 'user' | 'assistant',
-                        content: m.content,
-                        timestamp: new Date(m.created_at),
-                        modelInfo: m.model ? {
-                            modelName: m.model,
-                            providerName: '',
-                            providerType: '' as AIProviderType,
-                        } : undefined,
-                        tokenInfo: (m.tokens_in > 0 || m.tokens_out > 0) ? {
-                            inputTokens: m.tokens_in,
-                            outputTokens: m.tokens_out,
-                            totalTokens: m.tokens_in + m.tokens_out,
-                        } : undefined,
-                    }));
-                    setMessages(mapped);
-                    savedMessageContentRef.current = new Map(mapped.map(m => [m.id, m.content]));
-                } else {
-                    setMessages(loadedMessages);
-                    savedMessageContentRef.current = new Map(loadedMessages.map(m => [m.id, m.content]));
-                }
-            } else {
-                setMessages(loadedMessages);
-                savedMessageContentRef.current = new Map(loadedMessages.map(m => [m.id, m.content]));
-            }
-        } else {
-            // Fallback: use what we have in-memory
-            const fallbackMsgs = conv.messages.map(m => ({
-                ...m,
-                timestamp: new Date(m.timestamp),
-                modelInfo: m.modelInfo ? { ...m.modelInfo, providerType: m.modelInfo.providerType as AIProviderType } : undefined,
-            }));
-            setMessages(fallbackMsgs);
-            savedMessageContentRef.current = new Map(fallbackMsgs.map(m => [m.id, m.content]));
         }
+        if (activeId && branchMsgs.length > 0) show(conv.id, activeId, branchMsgs.map(fromBranchRow));
+        // Fallback: use what we have in-memory
+        else show(conv.id, null, (fullSession ?? conv).messages.map(fromStored));
 
         setShowHistory(false);
-    }, [noteOpened]);
+    }, [show]);
 
     // Delete conversation
     const handleDeleteConversation = useCallback(async (convId: string) => {
@@ -308,7 +331,7 @@ export function useAIChatConversations() {
             conversationsRef.current = updated;
             return updated;
         });
-        if (convId === activeConversationIdRef.current) {
+        if (convId === askedRef.current.id) {
             startNewChat();
         }
     }, [startNewChat]);
@@ -324,9 +347,9 @@ export function useAIChatConversations() {
             let openId: string | null;
             let open: Conversation | null;
             do {
-                openId = activeConversationIdRef.current;
+                openId = askedRef.current.id;
                 open = openId ? await loadSession(openId) : null;
-            } while (openId !== activeConversationIdRef.current);
+            } while (openId !== askedRef.current.id);
             const listed = open ? withBranchesOf(open)(history) : history;
             setConversations(listed);
             conversationsRef.current = listed;
@@ -408,13 +431,14 @@ export function useAIChatConversations() {
 
     // Fork conversation at a specific message
     const forkConversation = useCallback(async (messageId: string) => {
-        if (!activeConversationIdRef.current) return;
+        const convId = activeConversationIdRef.current;
+        if (!convId) return;
 
         const messageIdx = messagesRef.current.findIndex(m => m.id === messageId);
         if (messageIdx < 0) return;
 
         const branchId = `branch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const branchName = `Branch ${(conversationsRef.current.find(c => c.id === activeConversationIdRef.current)?.branches?.length || 0) + 1}`;
+        const branchName = `Branch ${(conversationsRef.current.find(c => c.id === convId)?.branches?.length || 0) + 1}`;
 
         // Messages up to fork point, as copies with ids of their own: the rows of
         // all branches share one table, so with the same id a second branch would
@@ -429,23 +453,20 @@ export function useAIChatConversations() {
         });
         const branchMessages: BranchMessage[] = sliced.map(m => toBranchRow(branchId, m));
 
-        await createBranchApi(
-            activeConversationIdRef.current,
-            branchId,
-            branchName,
-            messageId,
-            branchMessages,
-        );
+        const asked = askedRef.current = { id: convId };
+        const created = await createBranchApi(convId, branchId, branchName, messageId, branchMessages);
+        if (!created) {
+            // The chat stays whole on screen, and says that this was not saved.
+            if (askedRef.current === asked) setHistoryUnsaved(true);
+            return;
+        }
 
-        // Update local state
-        setActiveBranchId(branchId);
-        savedMessageContentRef.current = new Map(sliced.map(m => [m.id, m.content]));
         // With what was said while the branch was being saved.
-        setMessages(prev => [...sliced, ...prev.filter(m => !before.has(m.id))]);
+        if (askedRef.current === asked) show(convId, branchId, sliced, prev => [...sliced, ...prev.filter(m => !before.has(m.id))]);
 
         // Update conversations list with new branch
         setConversations(prev => {
-            const idx = prev.findIndex(c => c.id === activeConversationIdRef.current);
+            const idx = prev.findIndex(c => c.id === convId);
             if (idx >= 0) {
                 const updated = [...prev];
                 const conv = updated[idx];
@@ -465,59 +486,34 @@ export function useAIChatConversations() {
             }
             return prev;
         });
-    }, []);
+    }, [show]);
 
     // Switch between branches
     const switchBranch = useCallback(async (branchId: string | null) => {
-        if (!activeConversationIdRef.current) return;
+        const convId = activeConversationIdRef.current;
+        if (!convId) return;
+        const asked = askedRef.current = { id: convId };
 
-        if (branchId !== null) {
-            // An import can have replaced the history since the list was read.
-            const stored = await loadSession(activeConversationIdRef.current);
-            if (stored) setConversations(withBranchesOf(stored));
-            if (!stored?.branches?.some(b => b.id === branchId)) return;
-        }
+        // An import can have replaced the history since the list was read.
+        const stored = await loadSession(convId);
+        if (askedRef.current !== asked || !stored) return;
+        setConversations(withBranchesOf(stored));
+        if (branchId !== null && !stored.branches?.some(b => b.id === branchId)) return;
 
-        const branchMsgs = await switchBranchApi(activeConversationIdRef.current, branchId);
-        setActiveBranchId(branchId);
-        setHistoryUnsaved(false);
-
+        const branchMsgs = await switchBranchApi(convId, branchId);
+        if (askedRef.current !== asked) return;
         if (branchId === null) {
-            // Switch to main: reload session messages
-            const fullSession = await loadSession(activeConversationIdRef.current);
-            if (fullSession) {
-                setMessages(fullSession.messages.map(m => ({
-                    ...m,
-                    timestamp: new Date(m.timestamp),
-                    modelInfo: m.modelInfo ? { ...m.modelInfo, providerType: m.modelInfo.providerType as AIProviderType } : undefined,
-                })));
-                savedMessageContentRef.current = new Map(fullSession.messages.map(m => [m.id, m.content]));
-            }
-        } else if (branchMsgs.length > 0) {
-            // Switch to branch messages
-            const mapped = branchMsgs.map(m => ({
-                id: m.id,
-                role: m.role as 'user' | 'assistant',
-                content: m.content,
-                timestamp: new Date(m.created_at),
-                modelInfo: m.model ? {
-                    modelName: m.model,
-                    providerName: '',
-                    providerType: '' as AIProviderType,
-                } : undefined,
-                tokenInfo: (m.tokens_in > 0 || m.tokens_out > 0) ? {
-                    inputTokens: m.tokens_in,
-                    outputTokens: m.tokens_out,
-                    totalTokens: m.tokens_in + m.tokens_out,
-                } : undefined,
-            }));
-            setMessages(mapped);
-            savedMessageContentRef.current = new Map(mapped.map(m => [m.id, m.content]));
+            show(convId, null, stored.messages.map(fromStored));
+        } else {
+            // A branch has at least the message it was made from: it was not read.
+            if (branchMsgs.length === 0) return;
+            openedFromHistory(branchId);
+            show(convId, branchId, branchMsgs.map(fromBranchRow));
         }
 
         // Update conversations list
         setConversations(prev => {
-            const idx = prev.findIndex(c => c.id === activeConversationIdRef.current);
+            const idx = prev.findIndex(c => c.id === convId);
             if (idx >= 0) {
                 const updated = [...prev];
                 updated[idx] = { ...updated[idx], activeBranchId: branchId ?? undefined };
@@ -526,47 +522,40 @@ export function useAIChatConversations() {
             }
             return prev;
         });
-    }, []);
+    }, [show]);
 
     // Delete a branch
     const deleteBranch = useCallback(async (branchId: string) => {
-        if (!activeConversationIdRef.current) return;
+        const convId = activeConversationIdRef.current;
+        if (!convId) return;
+        const wasOpen = activeBranchIdRef.current === branchId;
+        const asked = askedRef.current = wasOpen ? { id: convId } : askedRef.current;
 
-        await deleteBranchApi(activeConversationIdRef.current, branchId);
+        await deleteBranchApi(convId, branchId);
 
-        if (activeBranchId === branchId) {
+        if (wasOpen) {
             // Switch back to main
-            setActiveBranchId(null);
-            activeBranchIdRef.current = null;
-            setHistoryUnsaved(false);
-            const fullSession = await loadSession(activeConversationIdRef.current);
-            if (fullSession) {
-                setMessages(fullSession.messages.map(m => ({
-                    ...m,
-                    timestamp: new Date(m.timestamp),
-                    modelInfo: m.modelInfo ? { ...m.modelInfo, providerType: m.modelInfo.providerType as AIProviderType } : undefined,
-                })));
-                savedMessageContentRef.current = new Map(fullSession.messages.map(m => [m.id, m.content]));
-            }
+            const fullSession = await loadSession(convId);
+            if (askedRef.current === asked) show(convId, null, (fullSession?.messages ?? []).map(fromStored));
         }
 
         // Update conversations list
         setConversations(prev => {
-            const idx = prev.findIndex(c => c.id === activeConversationIdRef.current);
+            const idx = prev.findIndex(c => c.id === convId);
             if (idx >= 0) {
                 const updated = [...prev];
                 const conv = updated[idx];
                 updated[idx] = {
                     ...conv,
                     branches: (conv.branches || []).filter(b => b.id !== branchId),
-                    activeBranchId: activeBranchId === branchId ? undefined : conv.activeBranchId,
+                    activeBranchId: wasOpen ? undefined : conv.activeBranchId,
                 };
                 conversationsRef.current = updated;
                 return updated;
             }
             return prev;
         });
-    }, [activeBranchId]);
+    }, [show]);
 
     return {
         messages, setMessages,
