@@ -825,7 +825,10 @@ fn finished_calls<'a>(
 }
 
 /// Adds a piece of a Chat Completions reply to the calls it belongs to.
-fn add_calls(calls: &mut BTreeMap<u64, PartialToolCall>, delta: &serde_json::Value) {
+fn add_calls(
+    calls: &mut BTreeMap<u64, PartialToolCall>,
+    delta: &serde_json::Value,
+) -> Result<(), String> {
     for (place, piece) in crate::ai_native::call_places(delta) {
         let call = calls.entry(place).or_default();
         // Some servers repeat both, empty, in every later piece.
@@ -837,10 +840,10 @@ fn add_calls(calls: &mut BTreeMap<u64, PartialToolCall>, delta: &serde_json::Val
                 *kept = said.to_string();
             }
         }
-        if let Some(arguments) = piece["function"]["arguments"].as_str() {
-            call.arguments.push_str(arguments);
-        }
+        let sent = &piece["function"]["arguments"];
+        call.arguments += &crate::ai_native::arguments_text(&call.name, &call.arguments, sent)?;
     }
+    Ok(())
 }
 
 // OpenAI-compatible SSE streaming (OpenAI, xAI, OpenRouter, Custom)
@@ -1122,7 +1125,7 @@ async fn stream_openai(
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                     turn.add_delta(&parsed["choices"][0]["delta"]);
-                    add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"]);
+                    add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"])?;
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -1193,7 +1196,7 @@ async fn stream_openai(
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
                 turn.add_delta(&parsed["choices"][0]["delta"]);
-                add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"]);
+                add_calls(&mut accumulated_tool_calls, &parsed["choices"][0]["delta"])?;
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(

@@ -904,7 +904,8 @@ mod openai_compat {
     #[derive(Deserialize)]
     pub struct OpenAIFunctionCallResponse {
         pub name: String,
-        pub arguments: String,
+        #[serde(default)]
+        pub arguments: serde_json::Value,
     }
 
     #[derive(Deserialize)]
@@ -1126,7 +1127,8 @@ mod openai_compat {
                     .zip(whole["tool_calls"].as_array().into_iter().flatten())
                     .filter(|(_, call)| !crate::ai_native::empty_call(call))
                     .map(|(call, _)| {
-                        let (name, raw) = (call.function.name, call.function.arguments);
+                        let (name, sent) = (call.function.name, call.function.arguments);
+                        let raw = crate::ai_native::arguments_text(&name, "", &sent)?;
                         crate::ai_native::whole_arguments(&name, &raw).map(|arguments| AIToolCall {
                             id: call.id,
                             name,

@@ -1776,3 +1776,75 @@ async fn a_call_in_the_last_line_of_a_stream_is_read() {
     assert_eq!(calls.len(), 1);
     assert_eq!(message["tool_calls"][0]["id"], "one");
 }
+
+/// Some servers write the arguments as an object and not as its text. A stream
+/// lost them and ran the tool without any; a whole reply was refused.
+#[tokio::test]
+async fn arguments_written_as_an_object_reach_the_tool() {
+    let of = |arguments: Option<&Value>| {
+        let mut call =
+            json!({"index":0,"id":"one","type":"function","function":{"name":"inspect"}});
+        if let Some(arguments) = arguments {
+            call["function"]["arguments"] = arguments.clone();
+        }
+        call
+    };
+    let whole = |call: &Value| {
+        json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+            .to_string()
+    };
+    let stream = |calls: &[Value]| {
+        let pieces = calls.iter().map(|call| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let (path, text) = (json!({"path":"/x"}), json!("{\"path\":\"/x\"}"));
+    for (sent, want) in [
+        (Some(&path), &path),
+        (Some(&text), &path),
+        (Some(&Value::Null), &json!({})),
+        (None, &json!({})),
+    ] {
+        let call = of(sent);
+        // Some servers repeat the call in a last piece that has nothing more to say.
+        let nothing = [of(Some(&json!(""))), of(None), of(Some(&Value::Null))];
+        let repeated = [&[call.clone()], nothing.as_slice()].concat();
+        for (streamed, reply) in [
+            (false, whole(&call)),
+            (true, stream(&[call.clone()])),
+            (true, stream(&repeated)),
+        ] {
+            let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+            assert_eq!(calls[0].arguments, *want, "{sent:?}");
+            // They go back as text, the only form every server takes.
+            let back = message["tool_calls"][0]["function"]["arguments"].as_str();
+            assert_eq!(back, Some(want.to_string().as_str()), "{sent:?}");
+        }
+    }
+
+    // Any other type is no call, and two halves are never made one.
+    let mut refused = Vec::new();
+    for odd in [json!(["/x"]), json!(7), json!(true)] {
+        refused.push((false, whole(&of(Some(&odd)))));
+        refused.push((true, stream(&[of(Some(&odd))])));
+    }
+    let (open, close) = (json!("{\"path\":"), json!("}"));
+    for pieces in [
+        vec![&path, &path],
+        vec![&path, &text],
+        vec![&text, &path],
+        vec![&open, &path, &close],
+    ] {
+        let pieces: Vec<Value> = pieces.into_iter().map(|piece| of(Some(piece))).collect();
+        refused.push((true, stream(&pieces)));
+    }
+    for (streamed, reply) in refused {
+        let error = chat_turn(streamed, reply.clone()).await.expect_err(&reply);
+        assert!(
+            error.contains("inspect") && error.contains("not run"),
+            "{reply}: {error}"
+        );
+    }
+}

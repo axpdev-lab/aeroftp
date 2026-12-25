@@ -39,6 +39,22 @@ pub(crate) fn tool_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
+/// The text that `sent` adds to the arguments a call has `so_far`. Some servers
+/// write them as an object: it is all of them, so it is never joined to another
+/// piece. Any other type is an error, because a call that lost its arguments
+/// would act on the defaults of the tool.
+pub(crate) fn arguments_text(tool: &str, so_far: &str, sent: &Value) -> Result<String, String> {
+    match sent {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok(text.clone()),
+        Value::Object(_) if so_far.is_empty() => Ok(sent.to_string()),
+        _ => Err(format!(
+            "The arguments of the call to {} cannot be read, so it was not run.",
+            if tool.is_empty() { "a tool" } else { tool }
+        )),
+    }
+}
+
 /// The arguments a tool can run with. Arguments that were cut are an error: a
 /// call that ran without them would act on its defaults.
 pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
