@@ -518,6 +518,9 @@ async fn unless_stopped<T>(
     }
 }
 
+/// App-control event: the model runs without the tools it was offered.
+pub const TOOLS_REFUSED: &str = "ai-tools-refused";
+
 /// Stream chunk emitted to frontend
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StreamChunk {
@@ -2085,7 +2088,10 @@ async fn stream_ollama(
     let Some(answer) = unless_stopped(cancel, sink, stream_id, answer).await else {
         return Ok(());
     };
-    let response = answer?;
+    let (response, refused) = answer?;
+    if refused {
+        sink.emit_app_control(TOOLS_REFUSED, &serde_json::json!({"model": request.model}));
+    }
     let mut turn = crate::ai_native::OllamaTurn::default();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();

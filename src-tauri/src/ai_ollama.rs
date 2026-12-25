@@ -51,7 +51,7 @@ fn context_window(
         )));
     }
     // Three bytes a token to be on the safe side, and room for the whole reply.
-    let needed = size / 3 + u64::from(max_tokens.unwrap_or(2048).min(8192));
+    let needed = size / 3 + u64::from(max_tokens.unwrap_or(2048));
     let have = window.chosen.max(window.loaded);
     let asked = match have {
         Some(have) if needed <= have => have,
@@ -106,11 +106,12 @@ fn with_key(call: reqwest::RequestBuilder, request: &AIRequest) -> reqwest::Requ
     }
 }
 
+/// The answer, and whether the model refused the tools it was offered.
 pub(crate) async fn send(
     client: &Client,
     request: &AIRequest,
     stream: bool,
-) -> Result<Response, AIError> {
+) -> Result<(Response, bool), AIError> {
     let mut options = json!({
         "num_predict": request.max_tokens,
         "temperature": request.temperature,
@@ -139,6 +140,7 @@ pub(crate) async fn send(
     body["options"] = options;
 
     let url = format!("{}/api/chat", request.base_url.trim_end_matches('/'));
+    let mut refused = false;
     loop {
         let response = with_key(client.post(&url), request)
             .json(&body)
@@ -146,7 +148,7 @@ pub(crate) async fn send(
             .await?;
         let status = response.status();
         if status.is_success() {
-            return Ok(response);
+            return Ok((response, refused));
         }
         let error = response.text().await.unwrap_or_default();
         // A model without tools can still chat: ask once more without them.
@@ -157,6 +159,7 @@ pub(crate) async fn send(
                 .and_then(|body| body.remove("tools"))
                 .is_some()
         {
+            refused = true;
             continue;
         }
         return Err(AIError::Api(format!(
@@ -169,7 +172,7 @@ pub(crate) async fn send(
 
 /// The whole reply at once.
 pub(crate) async fn call(client: &Client, request: &AIRequest) -> Result<AIResponse, AIError> {
-    let reply: Value = send(client, request, false).await?.json().await?;
+    let reply: Value = send(client, request, false).await?.0.json().await?;
     let message = reply
         .get("message")
         .ok_or_else(|| AIError::InvalidResponse("Ollama reply without a message".into()))?;
@@ -211,7 +214,8 @@ mod tests {
         let agent = body(3_000, 12_000);
         assert_eq!(ask(&agent, 2048), Some(8192));
         assert_eq!(ask(&agent, 4096), Some(16_384));
-        assert_eq!(ask(&agent, 1_000_000), Some(16_384));
+        // The whole limit the user chose, or the reply is cut before it.
+        assert_eq!(ask(&agent, 30_000), Some(65_536));
         // The reasoning that goes back takes its room too.
         let thought = json!({"messages":[{"content":"","thinking":"x".repeat(30_000)}]});
         assert_eq!(ask(&thought, 2048), Some(16_384));
@@ -263,6 +267,8 @@ mod tests {
         };
         let ask = |text| context_window(&body(text, 0), None, small);
         assert_eq!(ask(15_000).unwrap(), Some(6_000));
+        let long = context_window(&body(300, 0), Some(1_000_000), small);
+        assert_eq!(long.unwrap(), Some(6_000));
         // It may still fit: the server gets it.
         assert_eq!(ask(30_000).unwrap(), Some(6_000));
         let error = ask(60_000).unwrap_err().to_string();
@@ -287,13 +293,18 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Sink(std::sync::Mutex<Vec<crate::ai_stream::StreamChunk>>);
+    struct Sink(
+        std::sync::Mutex<Vec<crate::ai_stream::StreamChunk>>,
+        std::sync::Mutex<Vec<String>>,
+    );
     impl crate::ai_core::EventSink for Sink {
         fn emit_stream_chunk(&self, _: &str, chunk: &crate::ai_stream::StreamChunk) {
             self.0.lock().unwrap().push(chunk.clone());
         }
         fn emit_tool_progress(&self, _: &crate::ai_core::ToolProgress) {}
-        fn emit_app_control(&self, _: &str, _: &Value) {}
+        fn emit_app_control(&self, name: &str, _: &Value) {
+            self.1.lock().unwrap().push(name.to_string());
+        }
     }
 
     /// A server that knows one model and gives `replies` to `/api/chat`, in
@@ -407,6 +418,7 @@ mod tests {
         let chunks = sink.0.into_inner().unwrap();
         let thinking: Vec<_> = chunks.iter().map(|c| c.thinking.as_deref()).collect();
         assert_eq!(thinking, [Some("hm"), None, Some(", yes"), None]);
+        assert!(sink.1.into_inner().unwrap().is_empty());
         let calls = chunks.iter().find_map(|c| c.tool_calls.clone()).unwrap();
         assert_eq!(calls[0].name, "inspect");
         assert_eq!(calls[0].arguments, json!({"path":"/x"}));
@@ -441,6 +453,11 @@ mod tests {
         let sent = server.await.unwrap();
         assert!(sent[0].get("tools").is_some() && sent[1].get("tools").is_none());
         assert_eq!(sink.0.into_inner().unwrap()[0].content, "hi");
+        // Whoever asked for tools learns that there were none.
+        assert_eq!(
+            sink.1.into_inner().unwrap(),
+            [crate::ai_stream::TOOLS_REFUSED]
+        );
     }
 
     /// The desktop chat asks for whole replies after the first tool.

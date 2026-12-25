@@ -21,6 +21,7 @@ fn config(base_url: String) -> AgentConfig {
         context_tokens: None,
         token_limit: None,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
+        tools_refused: AtomicBool::new(false),
     }
 }
 
@@ -224,6 +225,44 @@ async fn cli_runner_returns_a_tool_result_in_each_streaming_dialect() {
                 assert_eq!(request["messages"][3]["content"], denied);
             }
         }
+    }
+}
+
+/// A model without tools answers all the same, and the run says so.
+#[tokio::test]
+async fn cli_runner_says_when_the_model_refused_the_tools() {
+    for refuses in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = AgentConfig {
+            provider_type: ftp_client_gui_lib::ai::AIProviderType::Ollama,
+            model: "fixture".into(),
+            ..config(format!("http://{}", listener.local_addr().unwrap()))
+        };
+        let server = async {
+            let (mut socket, _) = next_model_request(&listener).await;
+            if refuses {
+                let error = json!({"error":"fixture does not support tools"}).to_string();
+                respond(&mut socket, "400 Bad Request", &error).await;
+                socket = next_model_request(&listener).await.0;
+            }
+            let answer = json!({"message":{"content":"ok"},"done":true});
+            respond(&mut socket, "200 OK", &format!("{answer}\n")).await;
+        };
+        let mut messages =
+            vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .unwrap();
+        let refused = cfg.tools_refused.load(Ordering::Relaxed);
+        assert_eq!(refused, refuses);
+        let mut out = Vec::new();
+        let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Json, true, refused);
+        assert_eq!(code, 0);
+        let status: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status["response"], "ok");
+        assert_eq!(status["tools_refused"], refuses);
     }
 }
 
@@ -513,7 +552,7 @@ async fn cli_interrupted_run_prints_partial_text_and_exits_130() {
             };
             let (outcome, ()) = tokio::join!(agent_run(&adapter, &mut messages, &cancel), interrupt);
             let mut out = Vec::new();
-            let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Text, true);
+            let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Text, true, false);
             assert_eq!(code, 130, "Ctrl-C is exit code 130 (Interrupted)");
             assert_eq!(String::from_utf8(out).unwrap(), "Partial answer\n");
         };
@@ -571,7 +610,7 @@ async fn cli_tty_step_limit_returns_failure_after_streamed_answer() {
             let mut messages = vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
             let outcome = agent_run(&adapter,&mut messages,&tokio_util::sync::CancellationToken::new()).await;
             assert!(matches!(&outcome,Err(AgentRunError::Failed(error)) if error.contains("limit")));
-            let mut out = Vec::new();assert_eq!(report_agent_oneshot(&mut out,outcome,OutputFormat::Json,false),1);
+            let mut out = Vec::new();assert_eq!(report_agent_oneshot(&mut out,outcome,OutputFormat::Json,false,false),1);
             let status: Value = serde_json::from_slice(&out).unwrap();assert_eq!(status["status"],"error");
         };
         tokio::join!(client,server);

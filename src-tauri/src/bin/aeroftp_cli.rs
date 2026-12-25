@@ -84245,6 +84245,7 @@ struct CollectingSinkState {
     cache_creation_input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
     error_seen: bool,
+    tools_refused: bool,
 }
 
 impl CollectingCliSink {
@@ -84355,8 +84356,13 @@ impl ftp_client_gui_lib::ai_core::EventSink for CollectingCliSink {
         // Tool progress is surfaced via agent_tool_loop's inline execution UI.
     }
 
-    fn emit_app_control(&self, _event_name: &str, _payload: &serde_json::Value) {
-        // CLI ignores GUI-only app control events.
+    /// The other app control events are for the GUI only.
+    fn emit_app_control(&self, event_name: &str, _payload: &serde_json::Value) {
+        if event_name == ftp_client_gui_lib::ai_stream::TOOLS_REFUSED {
+            if let Ok(mut state) = self.inner.lock() {
+                state.tools_refused = true;
+            }
+        }
     }
 }
 
@@ -84412,6 +84418,13 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
             self.streamed.clone(),
         );
         ftp_client_gui_lib::ai_stream::ai_chat_stream_with_sink(&sink, request, &stream_id).await?;
+        if sink.inner.lock().is_ok_and(|state| state.tools_refused)
+            && !self.cfg.tools_refused.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "Warning: this model does not support tools, so it answered without them and did nothing on your files or servers."
+            );
+        }
         Ok(sink.into_response(&self.cfg.model))
     }
 
@@ -84870,6 +84883,7 @@ async fn cmd_agent(
         context_tokens,
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
+        tools_refused: AtomicBool::new(false),
     };
 
     // MCP server mode
@@ -84928,6 +84942,8 @@ struct AgentConfig {
     context_tokens: Option<u32>,
     token_limit: Option<u64>,
     usage: Arc<Mutex<AgentUsage>>,
+    /// The model answered without the tools it was offered.
+    tools_refused: AtomicBool,
 }
 
 /// The agent's tokens, as the providers reported them. AeroFTP does not
@@ -84998,7 +85014,15 @@ async fn cmd_agent_oneshot(message: &str, cfg: &AgentConfig, format: OutputForma
     let outcome = agent_tool_loop(cfg, &mut messages, is_tty).await;
     // T4: when is_tty the final response was already streamed to stdout
     // token-by-token by the sink, so it is printed again only otherwise.
-    report_agent_oneshot(&mut io::stdout(), outcome, format, !is_tty || cfg.plan_only)
+    let tools_refused = cfg.tools_refused.load(Ordering::Relaxed);
+    let print_text = !is_tty || cfg.plan_only;
+    report_agent_oneshot(
+        &mut io::stdout(),
+        outcome,
+        format,
+        print_text,
+        tools_refused,
+    )
 }
 
 /// Print a one-shot agent outcome and return its exit code. `print_text` is
@@ -85008,6 +85032,7 @@ fn report_agent_oneshot(
     outcome: Result<String, AgentRunError>,
     format: OutputFormat,
     print_text: bool,
+    tools_refused: bool,
 ) -> i32 {
     match outcome {
         Ok(response) => {
@@ -85019,6 +85044,7 @@ fn report_agent_oneshot(
                         serde_json::json!({
                             "status": "ok",
                             "response": response,
+                            "tools_refused": tools_refused,
                         })
                     );
                 }
