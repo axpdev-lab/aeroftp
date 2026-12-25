@@ -1030,7 +1030,7 @@ pub(crate) fn apply_in(
     for pair in new_pairs
         .pairs
         .iter_mut()
-        .filter(|pair| bound_config(&pair.to_cloud_config(), &id, name))
+        .filter(|pair| bound_config(&pair.to_cloud_config(), &id, &name))
     {
         if let Some(target) =
             held_or_translated(&pair.remote_path, Some(&pair.id), from, to, &held_folders)

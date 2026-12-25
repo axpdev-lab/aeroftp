@@ -1010,22 +1010,19 @@ pub(crate) mod tests {
                     assert_eq!(set_pair_enabled(id, false, None), Ok(true));
                 }
                 bench.activate(bench.second);
-                let store = bench.store.clone();
-                let turn_on = |at: usize| {
-                    let store = store.clone();
-                    async move {
-                        let read_as = cloud_pairs::load_cloud_pairs_config();
-                        if by_the_page {
-                            let mut draft = read_as.clone();
-                            draft.pairs[at].enabled = true;
-                            let draft = claim_pairs_turned_on(draft).await?;
-                            crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).map(|_| ())
-                        } else {
-                            let pair = &read_as.pairs[at];
-                            assert!(needs_vault_to_tell(pair));
-                            let bound = claim_pair_turned_on(&store, pair).await?;
-                            set_pair_enabled(&pair.id, true, bound.as_ref()).map(|_| ())
-                        }
+                let store = &bench.store;
+                let turn_on = |at: usize| async move {
+                    let read_as = cloud_pairs::load_cloud_pairs_config();
+                    if by_the_page {
+                        let mut draft = read_as.clone();
+                        draft.pairs[at].enabled = true;
+                        let draft = claim_pairs_turned_on(draft).await?;
+                        crate::save_cloud_pairs_config_cmd_blocking(draft, read_as).map(|_| ())
+                    } else {
+                        let pair = &read_as.pairs[at];
+                        assert!(needs_vault_to_tell(pair));
+                        let bound = claim_pair_turned_on(store, pair).await?;
+                        set_pair_enabled(&pair.id, true, bound.as_ref()).map(|_| ())
                     }
                 };
 
