@@ -291,7 +291,7 @@ mod tests {
             "publish_without_replacing(",
         ];
         /// File, text of the line, and why it replaces no compared file.
-        const NOT_A_DOWNLOAD: [(&str, &str, &str); 8] = [
+        const NOT_A_DOWNLOAD: [(&str, &str, &str); 9] = [
             (
                 "providers/directory.rs",
                 "rename(&src, &dest)",
@@ -331,6 +331,11 @@ mod tests {
                 "providers/upload_cursor.rs",
                 "rename(aside, source)",
                 "a test server",
+            ),
+            (
+                "providers/s3.rs",
+                "rename(unnamed, dir.path().join(COPY_STAGING_LOCK))",
+                "the lock of a temporary folder",
             ),
         ];
         fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
