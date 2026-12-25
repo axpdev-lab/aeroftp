@@ -862,6 +862,27 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(remoteFolder()?.value).toBe('/other');
     });
 
+    it('shows the time of a background sync while it is open, and reads nothing once closed', async () => {
+        await mount([]);
+        expect(host.textContent, 'setup: no sync yet').toContain('cloud.never');
+        const saved = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_config'
+            ? { ...(await saved(command) as object), last_sync: new Date().toISOString() }
+            : saved(command));
+        const completed = () => React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: [], uploaded: 1, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0,
+        } }));
+        await completed();
+        expect(host.textContent).toContain('cloud.justNow');
+        expect(host.textContent).not.toContain('cloud.never');
+
+        await React.act(async () => root!.render(<CloudPanel isOpen={false} onClose={vi.fn()} />));
+        const reads = () => mocks.invoke.mock.calls.filter(([command]) => command === 'get_cloud_config').length;
+        const before = reads();
+        await completed();
+        expect(reads(), 'the reopened panel reads it').toBe(before);
+    });
+
     it('does not clear a full-scan refusal on an unrelated clean watcher completion', async () => {
         await mount([]);
         const completed = async (errors: string[], complete: boolean) => {

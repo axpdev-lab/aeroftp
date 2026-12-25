@@ -113,8 +113,14 @@ pub struct IncrementalPlan {
     renames: Vec<PlannedRename>,
     /// Relative key -> the local copy, `None` when it is gone.
     work: BTreeMap<String, Option<FileInfo>>,
+    /// Identity and version proofs captured AT PLANNING TIME for local paths
+    /// inspected by `Disk::entry`, so any replacement (even same-size/same-mtime)
+    /// during subsequent remote stats is rejected before certification.
+    work_proofs: HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
     /// The baseline, with the planned renames applied.
     index: SyncIndex,
+    /// Exact raw `.aeroignore` text read when planning this incremental pass.
+    plan_aeroignore_raw: Option<String>,
 }
 
 /// Invalidate prepared work on rule, profile or root changes; scan time is only bookkeeping.
@@ -245,6 +251,9 @@ struct Disk<'a> {
     resolved_root: Option<PathBuf>,
     /// Folder key -> whether it is a link or unreadable.
     blocked: HashMap<String, bool>,
+    /// Identity/version proofs captured at the exact moment `Disk::entry`
+    /// stated each local path during planning.
+    proofs: HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
 }
 
 impl<'a> Disk<'a> {
@@ -253,6 +262,7 @@ impl<'a> Disk<'a> {
             root,
             resolved_root: root.canonicalize().ok().filter(|resolved| resolved != root),
             blocked: HashMap::new(),
+            proofs: HashMap::new(),
         }
     }
 
@@ -288,11 +298,29 @@ impl<'a> Disk<'a> {
             return Local::Skipped;
         }
         let path = self.root.join(key);
-        match std::fs::symlink_metadata(&path) {
+        let name = key.rsplit('/').next().unwrap_or(key).to_string();
+        self.read_local_with_proof(key, &path, name)
+    }
+
+    /// Shared local metadata + identity/USN proof capture used by both
+    /// `Disk::entry` and `Disk::walk` so walked descendants carry planning-time
+    /// proofs without triggering artificial divergence during execution.
+    fn read_local_with_proof(&mut self, key: &str, path: &Path, name: String) -> Local {
+        let captured_proof = if CloudService::should_collect_verified_proofs() {
+            CloudService::capture_scan_proof(path)
+        } else {
+            None
+        };
+        match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => Local::Skipped,
             Ok(meta) => {
-                let name = key.rsplit('/').next().unwrap_or(key).to_string();
-                local_info(&path, &meta, name)
+                let local = local_info(path, &meta, name);
+                if let (Some(proof), Some(info)) = (captured_proof, local.info()) {
+                    if CloudService::proof_matches_file_info(&proof, info) {
+                        self.proofs.insert(key.to_string(), proof);
+                    }
+                }
+                local
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Local::Absent,
             Err(_) => Local::Skipped,
@@ -314,26 +342,23 @@ impl<'a> Disk<'a> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
+            let child = format!("{key}/{name}");
+            let local = self.read_local_with_proof(&child, &path, name.clone());
+            if matches!(local, Local::Skipped | Local::Absent) {
+                continue;
+            }
             // A bulk download stages its files beside their destination
             // (Proton, MEGAcmd): partial files there are never content, as
             // for the full scan and the watchers.
-            if meta.is_dir() && crate::providers::atomic_write::is_download_staging_dir_name(&name)
-            {
+            let is_dir = matches!(local, Local::Dir(_));
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                self.proofs.remove(&child);
                 continue;
             }
             *budget = budget.checked_sub(1).ok_or(())?;
-            let child = format!("{key}/{name}");
-            let local = local_info(&path, &meta, name);
-            let is_dir = matches!(local, Local::Dir(_));
             out.insert(child.clone(), local);
             if is_dir && scope.walks(&child) {
                 self.walk(&child, scope, out, budget)?;
@@ -432,6 +457,22 @@ fn plan(
     changes: &LocalChanges,
     hints: IncrementalHints,
 ) -> Result<IncrementalPrep, String> {
+    plan_with_packaged(
+        config,
+        index,
+        changes,
+        hints,
+        crate::windows_packaging::is_packaged(),
+    )
+}
+
+fn plan_with_packaged(
+    config: &CloudConfig,
+    index: Option<SyncIndex>,
+    changes: &LocalChanges,
+    hints: IncrementalHints,
+    packaged: bool,
+) -> Result<IncrementalPrep, String> {
     let root = config.local_folder.as_path();
     if !root.is_dir() {
         return Err(format!(
@@ -463,7 +504,7 @@ fn plan(
                 .to_string(),
         ));
     }
-    let scope = ScanScope::new(config)?;
+    let scope = ScanScope::new_with_packaged(config, packaged)?;
     let mut disk = Disk::new(root);
     let mut full_scan_wanted = None;
 
@@ -599,7 +640,9 @@ fn plan(
             account: None,
             renames,
             work,
+            work_proofs: disk.proofs,
             index,
+            plan_aeroignore_raw: scope.aeroignore_raw,
         }),
         full_scan_wanted,
     })
@@ -1144,6 +1187,7 @@ impl CloudService {
         let IncrementalPlan {
             renames,
             mut work,
+            work_proofs,
             mut index,
             root_identity,
             ..
@@ -1162,6 +1206,7 @@ impl CloudService {
             file_details: Vec::new(),
         };
         self.forget_landed();
+        self.reset_cycle_verification_state();
         self.set_status(CloudSyncStatus::Syncing {
             current_file: "Checking changed files...".to_string(),
             progress: 0.0,
@@ -1172,11 +1217,18 @@ impl CloudService {
 
         for rename in renames {
             match self.rename_on_remote(provider, &remote_root, &rename).await {
-                Ok(()) => tracing::info!(
-                    "AeroCloud: renamed '{}' to '{}' on the remote",
-                    rename.from,
-                    rename.to
-                ),
+                Ok(()) => {
+                    tracing::info!(
+                        "AeroCloud: renamed '{}' to '{}' on the remote",
+                        rename.from,
+                        rename.to
+                    );
+                    // A remote rename moves the remote entry without verifying
+                    // its content or descendants against disk: never certify
+                    // baseline-derived paths as IN_SYNC, and flag reconciliation.
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                }
                 Err(reason) => {
                     tracing::info!(
                         "AeroCloud: '{}' -> '{}' not renamed on the remote ({}); syncing the paths one by one",
@@ -1226,6 +1278,8 @@ impl CloudService {
                     &mut alias_listings,
                 )
             }) else {
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
                 result.skipped += 1;
                 result.skipped_details.push(SkippedEntry {
                     path: key.clone(),
@@ -1257,7 +1311,7 @@ impl CloudService {
                 }
                 Err(e) => Err(e),
             };
-            match state {
+            let remote_copy = match state {
                 Ok(Some(entry)) if entry.is_dir && !entry.is_walkable_dir() => {
                     left_alone.insert(remote_key.to_string(), Some(true));
                     continue;
@@ -1269,19 +1323,9 @@ impl CloudService {
                         let baseline = baseline.or_else(|| index.files.get(&remote_key));
                         date_as_listed(&mut info, &entry, baseline, modify_window);
                     }
-                    remotes.insert(remote_key.to_string(), info);
+                    Some(info)
                 }
-                Ok(None) if local.is_none() => {
-                    // The checked projection has no other local owner.
-                    // Retire only that one exact/legacy baseline, not twins.
-                    let baseline = if index.files.contains_key(key) {
-                        key
-                    } else {
-                        &remote_key
-                    };
-                    gone_on_both.push(baseline.to_string());
-                }
-                Ok(None) => {}
+                Ok(None) => None,
                 Err(e) => {
                     self.notify_reauth_if_token_revoked(&config.protocol_type, &e);
                     result
@@ -1293,9 +1337,84 @@ impl CloudService {
                     });
                     continue;
                 }
-            }
+            };
             if let Some(info) = local {
+                if Self::should_collect_verified_proofs() {
+                    // Use ONLY the identity/USN proof captured at planning time,
+                    // verifying disk has NOT diverged (even via a same-size,
+                    // same-mtime replacement) during the remote stat await.
+                    // Any divergent path is EXCLUDED immediately from comparison
+                    // so it can never trigger a Download/Upload/Delete over the
+                    // concurrent local modification.
+                    match (
+                        work_proofs.get(key).copied(),
+                        Self::capture_scan_proof(Path::new(&info.path)),
+                    ) {
+                        (Some(planned), Some(current))
+                            if planned == current
+                                && Self::proof_matches_file_info(&planned, info) =>
+                        {
+                            self.record_local_proof(key, planned);
+                        }
+                        _ => {
+                            projected.remove(key);
+                            self.note_pending_reconciliation();
+                            self.note_retry_full_scan();
+                            result.skipped += 1;
+                            result.skipped_details.push(SkippedEntry {
+                                path: key.clone(),
+                                reason: "Local path changed after incremental planning; deferred to full scan".to_string(),
+                                is_dir: info.is_dir,
+                                needs_review: false,
+                                left_out: false,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if let Some(remote) = remote_copy {
+                    remotes.insert(remote_key.to_string(), remote);
+                }
                 locals.insert(key.clone(), info.clone());
+            } else {
+                // Destination was absent at planning time: verify it is still
+                // absent before allowing comparison or baseline retirement.
+                if Self::should_collect_verified_proofs() {
+                    let local_path = config.local_folder.join(key);
+                    let still_absent = matches!(
+                        std::fs::symlink_metadata(&local_path),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if !still_absent {
+                        projected.remove(key);
+                        self.note_pending_reconciliation();
+                        self.note_retry_full_scan();
+                        result.skipped += 1;
+                        result.skipped_details.push(SkippedEntry {
+                            path: key.clone(),
+                            reason: "Local path appeared after incremental planning; deferred to full scan".to_string(),
+                            is_dir: false,
+                            needs_review: false,
+                            left_out: false,
+                        });
+                        continue;
+                    }
+                }
+                match remote_copy {
+                    Some(remote) => {
+                        remotes.insert(remote_key.to_string(), remote);
+                    }
+                    None => {
+                        // The checked projection has no other local owner.
+                        // Retire only that one exact/legacy baseline, not twins.
+                        let baseline = if index.files.contains_key(key) {
+                            key
+                        } else {
+                            &remote_key
+                        };
+                        gone_on_both.push(baseline.to_string());
+                    }
+                }
             }
         }
         let bound = Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
@@ -1305,18 +1424,30 @@ impl CloudService {
                 .into_iter()
                 .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
         );
+        if !left_out.is_empty() {
+            self.note_pending_reconciliation();
+        }
         result.skipped += left_out.len() as u32;
         result.skipped_details.extend(left_out);
 
         // The options the full plan compares with (`build_sync_plan_with_provider`).
+        let (exec_aeroignore, exec_aeroignore_raw) =
+            AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(exec_aeroignore_raw);
+        let packaged = self.use_packaged_download_guard();
         let options = CompareOptions {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
             compare_checksum: remotes.values().any(|f| f.checksum.is_some()),
-            exclude_patterns: config.exclude_patterns.clone(),
+            exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                packaged,
+            ),
             direction: config.sync_direction,
-            aeroignore: AeroIgnore::load(&config.local_folder).map(std::sync::Arc::new),
+            aeroignore: exec_aeroignore.map(std::sync::Arc::new),
             modify_window,
+            reserve_packaged_root_desktop_ini: packaged,
+            collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
         };
         if !options.modify_window.compares_times() {
@@ -1324,6 +1455,7 @@ impl CloudService {
         }
         self.remember_unsettled(Some(&index));
         let report = classify_with_summary(locals, remotes, &options, Some(&index));
+        self.record_verified_identical_files(&report.identical_local_files);
         let mut comparisons = report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
@@ -1386,6 +1518,7 @@ impl CloudService {
                 self.resolve_action(&config, c, update_policy) == SyncAction::DeleteLocal
             });
         for c in &deferred {
+            self.note_pending_reconciliation();
             result.skipped += 1;
             result.skipped_details.push(SkippedEntry {
                 path: c.relative_path.clone(),
@@ -1441,6 +1574,9 @@ impl CloudService {
         }
 
         let total = comparisons.len();
+        for comparison in &comparisons {
+            self.capture_observed_recovery_backups(&config, comparison);
+        }
         let mut done = Vec::with_capacity(total);
         let mut ahead = super::bulk::BulkAhead::new(update_policy);
         for (i, comparison) in comparisons.iter().enumerate() {
@@ -1462,6 +1598,36 @@ impl CloudService {
                 }
                 Ok(action) => {
                     self.record_sync_action(&mut result, &config, comparison, &action);
+                    self.finalize_completed_action(&config, comparison, &action);
+                    if action == SyncAction::Skip {
+                        if comparison.status == SyncStatus::Identical
+                            && !comparison.name_match_blocked
+                        {
+                            let local_rel = comparison
+                                .local_relative_path
+                                .as_deref()
+                                .unwrap_or(&comparison.relative_path);
+                            if Self::should_collect_verified_proofs() {
+                                if let Some(proof) = self.lookup_local_proof(local_rel) {
+                                    if comparison.is_dir
+                                        || comparison.local_info.as_ref().is_some_and(|info| {
+                                            Self::proof_matches_file_info(&proof, info)
+                                        })
+                                    {
+                                        self.record_verified_entry(
+                                            crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                                relative_path: local_rel.to_string(),
+                                                is_dir: comparison.is_dir,
+                                                proof,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        } else if comparison.status != SyncStatus::Identical {
+                            self.note_pending_reconciliation();
+                        }
+                    }
                     done.push(comparison.clone());
                 }
                 Err(e) => {
@@ -1544,12 +1710,7 @@ impl CloudService {
             })
             .await;
         }
-        if let Some(app) = &self.app_handle {
-            let _ = app.emit(
-                "cloud_sync_complete",
-                Self::completion_payload(&config, &result, false),
-            );
-        }
+        self.emit_completion_events(&config, &result, false);
         Ok((IncrementalRun::Done(result, failed), saved))
     }
 
@@ -1641,7 +1802,8 @@ pub async fn run_pair_incremental_cycle(
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
-    svc.init(config).await;
+    svc.init(config.clone()).await;
+    svc.record_aeroignore_raw(plan.plan_aeroignore_raw.clone());
     let work_limit = full_scan_allowed.then_some(REMOTE_WORK_LIMIT);
     let outcome = svc
         .perform_incremental_sync_with_provider(&mut *provider, plan, work_limit)
@@ -1653,6 +1815,12 @@ pub async fn run_pair_incremental_cycle(
             traits: Some(traits),
             failed_paths,
             placed_key: placed_key.clone(),
+            aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
+            verified_entries: svc.take_cycle_verified_entries(),
+            has_pending_reconciliation: svc.take_pending_reconciliation(),
+            needs_retry_full_scan: svc.take_needs_retry_full_scan(),
+            preserved_backups: svc.take_merged_preserved_backups(&config),
+            wrote_local_files: svc.take_wrote_local_files(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1660,13 +1828,7 @@ pub async fn run_pair_incremental_cycle(
             .map(|mut full| {
                 full.errors.splice(0..0, partial.errors);
                 full.duration_secs += partial.duration_secs;
-                PairCycleReport {
-                    result: full,
-                    ran_full_scan: true,
-                    traits: Some(traits),
-                    failed_paths: Vec::new(),
-                    placed_key: placed_key.clone(),
-                }
+                svc.build_full_cycle_report(&config, full, traits, placed_key.clone())
             }),
         Err(e) => Err(e),
     };

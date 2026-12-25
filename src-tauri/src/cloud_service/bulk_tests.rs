@@ -1107,3 +1107,76 @@ async fn only_a_claimed_size_tells_a_proton_file_from_what_was_sent() {
         }
     }
 }
+
+/// P1 finding 1 regression: native bulk downloads write directly to target
+/// paths without pre-install identity staging, so they MUST NOT certify
+/// downloaded files via a post-transfer path read (preventing a same-size
+/// concurrent local edit from receiving `IN_SYNC`).
+#[tokio::test]
+async fn bulk_download_never_certifies_post_transfer_path_read() {
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let mut comparisons = Vec::new();
+    for i in 0..2 {
+        let rel = format!("docs/dl_{i}.txt");
+        let remote_path = format!("/remote/{rel}");
+        provider
+            .remote()
+            .files
+            .insert(remote_path.clone(), b"abcd".to_vec());
+        comparisons.push(FileComparison {
+            relative_path: rel.clone(),
+            local_relative_path: Some(rel),
+            remote_relative_path: None,
+            name_match_blocked: false,
+            status: SyncStatus::RemoteOnly,
+            local_info: None,
+            remote_info: Some(FileInfo {
+                name: format!("dl_{i}.txt"),
+                path: remote_path,
+                size: 4,
+                modified: Some(server_time()),
+                is_dir: false,
+                checksum_alg: None,
+                checksum: None,
+            }),
+            is_dir: false,
+            sync_reason: String::new(),
+            previously_synced: false,
+            baseline_key: None,
+            recovery_fence_keys: Vec::new(),
+            recovery_fence_tokens: Vec::new(),
+        });
+    }
+    let (svc, outcomes) = cycle(&mut provider, &config(local.path()), &comparisons).await;
+    assert!(outcomes
+        .iter()
+        .all(|o| matches!(o, Ok(SyncAction::Download))));
+    assert!(
+        svc.take_cycle_verified_entries().is_empty(),
+        "bulk download must not certify files from post-transfer path reads"
+    );
+}
+
+/// A packaged build installs every download through the guarded single-file
+/// path, so nothing of it is handed to the native bulk. A new file is the case
+/// the bulk would take: the unguarded service shows that it does.
+#[tokio::test]
+async fn a_guarded_download_never_goes_through_the_bulk() {
+    for guarded in [false, true] {
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(true);
+        let rows: Vec<_> = ["one.txt", "two.txt"]
+            .iter()
+            .map(|rel| changed_on_the_server(&provider, local.path(), rel, None))
+            .collect();
+        let mut svc = CloudService::new();
+        svc.force_packaged_download_guard = guarded;
+        let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
+        assert!(outcomes
+            .iter()
+            .all(|o| matches!(o, Ok(SyncAction::Download))));
+        assert_eq!(provider.remote().bulk_downloads.is_empty(), guarded);
+        assert_eq!(provider.remote().singles.len(), if guarded { 2 } else { 0 });
+    }
+}

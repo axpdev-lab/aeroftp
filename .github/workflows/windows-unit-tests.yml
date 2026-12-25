@@ -229,6 +229,7 @@ jobs:
       # switch, because an environment difference can itself be a reason to
       # rebuild.
       - name: Confirm the test binary needs no rebuild
+        id: test-binary
         working-directory: src-tauri
         timeout-minutes: 15
         env:
@@ -268,6 +269,34 @@ jobs:
         # if this step dies it has to die naming itself.
         timeout-minutes: 45
         run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-fail-fast
+
+      # These tests register a Cloud Files sync root of their own for the
+      # runner's user, no MSIX package needed, so they are `#[ignore]`d for
+      # everybody else and refuse to run without the folder named here. They
+      # share the binary built above. A filter that matches nothing is green,
+      # so the count is checked too.
+      # The first activation comes first: it needs disks where nothing registered
+      # a cloud folder yet, one for each kind of install, and leaves them otherwise.
+      # A failed unit test does not hold them back; without the binary they
+      # would compile everything on their own budget.
+      - name: Cloud Files tests on a real sync root
+        if: ${{ !cancelled() && steps.test-binary.outcome == 'success' }}
+        working-directory: src-tauri
+        timeout-minutes: 10
+        env:
+          AEROFTP_EMBED_TEST_MANIFEST: "1"
+        run: |
+          $env:AEROFTP_CLOUD_FILES_LIVE_DIR = Join-Path $env:RUNNER_TEMP 'cloud-files'
+          New-Item -ItemType Directory -Force $env:AEROFTP_CLOUD_FILES_LIVE_DIR | Out-Null
+          $failed = $false
+          foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 5 })) {
+            cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
+            if ($LASTEXITCODE -ne 0 -or -not ($output -match "test result: ok\. $($run.tests) passed")) {
+              Write-Host "::error::expected $($run.tests) Cloud Files tests to pass for $($run.filter)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
 
       - name: Purge transient whisper-rs-sys build artifacts before cache save
         if: always()
