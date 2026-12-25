@@ -2317,7 +2317,12 @@ pub(crate) async fn create_temp_provider_expecting(
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connect_result = provider.connect().await;
+    let connect_result = provider.connect().await.map_err(|e| {
+        crate::providers::redact_secret_values(
+            &e.to_string(),
+            &crate::providers::config_secret_values(&provider_config),
+        )
+    });
     provider_config.zeroize_password();
     let provider = connect_result
         .map(|()| provider)
