@@ -1207,6 +1207,10 @@ pub struct S3Provider {
     finish_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// The flag of the batch executor, raised with the one above.
     finish_dispatched: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    /// The FileLu folders this session deleted something from, without slashes
+    /// around them: an empty object of such a name is the marker the folder
+    /// leaves, not an empty file. Shared by the clones.
+    filelu_emptied: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Keys uploaded this session while directory markers are skipped, and when.
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
     /// write-back. Shared across clones of this provider.
@@ -2267,6 +2271,7 @@ impl S3Provider {
             multipart_starts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             finish_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             finish_dispatched: Arc::new(std::sync::Mutex::new(None)),
+            filelu_emptied: Default::default(),
             recent_markerless_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             marker_source_validations: HashMap::new(),
             #[cfg(test)]
@@ -9069,6 +9074,36 @@ impl S3Provider {
         Ok(markers)
     }
 
+    /// Remember the folders above `key`, deleted by this session
+    /// (`filelu_emptied`).
+    fn note_filelu_delete(&self, key: &str) {
+        if !self.is_filelu_s3_endpoint() {
+            return;
+        }
+        let key = key.trim_matches('/');
+        self.filelu_emptied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(
+                key.match_indices('/')
+                    .map(|(cut, _)| key[..cut].to_string()),
+            );
+    }
+
+    /// Whether an empty object `name` on FileLu is the marker of a folder.
+    /// Once the last file of a folder is deleted, nothing tells a marker
+    /// without the directory type from an empty file, except that this session
+    /// deleted it. A client of `serve` can ask to remove a folder by the name
+    /// of a file, and an empty file nothing was deleted under stays.
+    async fn filelu_marks_a_folder(&mut self, name: &str) -> Result<bool, ProviderError> {
+        let emptied = self
+            .filelu_emptied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name);
+        Ok(emptied || !self.folder_marker_keys(name).await?.is_empty())
+    }
+
     /// Delete the FileLu folder marker `name` if it is still an empty object:
     /// bytes another client wrote there since are kept. The delete carries the
     /// ETag of the empty object. FileLu ignores that condition (measured live,
@@ -9093,7 +9128,14 @@ impl S3Provider {
             | StatusCode::NO_CONTENT
             | StatusCode::NOT_FOUND
             // Written since: a file now, as when the HEAD finds bytes.
-            | StatusCode::PRECONDITION_FAILED => Ok(()),
+            | StatusCode::PRECONDITION_FAILED => {
+                self.filelu_emptied
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(name);
+                self.note_filelu_delete(name);
+                Ok(())
+            }
             status => Err(kept(format!("the server answered HTTP {status}"))),
         }
     }
@@ -10437,7 +10479,10 @@ impl StorageProvider for S3Provider {
         let response = self.s3_request(Method::DELETE, key, None, None).await?;
 
         match response.status() {
-            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => Ok(()),
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => {
+                self.note_filelu_delete(key);
+                Ok(())
+            }
             StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
             status => Err(ProviderError::ServerError(format!(
                 "Delete failed with status: {}",
@@ -10473,6 +10518,13 @@ impl StorageProvider for S3Provider {
         if self.is_dosya_folder(&prefix).await? {
             return Err(dosya_keeps_folders(path, "nothing was changed"));
         }
+        if self.is_filelu_s3_endpoint() {
+            let name = path.trim_matches('/');
+            if self.filelu_marks_a_folder(name).await? {
+                self.delete_filelu_marker(name).await?;
+            }
+            return Ok(());
+        }
         let markers = self.folder_marker_keys(path.trim_matches('/')).await?;
         let objects: Vec<(String, Option<String>)> =
             markers.into_iter().map(|k| (k, None)).collect();
@@ -10504,9 +10556,11 @@ impl StorageProvider for S3Provider {
         // MinIO and some S3-compatible providers create this marker on mkdir
         // but list_keys_with_prefix may not return it as a regular key. That
         // of FileLu can have become a file: it goes below, on its own check.
-        let filelu = self.is_filelu_s3_endpoint();
-        if !filelu {
-            for marker in self.folder_marker_keys(path.trim_matches('/')).await? {
+        let name = path.trim_matches('/');
+        let filelu_marker =
+            self.is_filelu_s3_endpoint() && self.filelu_marks_a_folder(name).await?;
+        if !self.is_filelu_s3_endpoint() {
+            for marker in self.folder_marker_keys(name).await? {
                 if !keys.contains(&marker) {
                     keys.push(marker);
                 }
@@ -10523,8 +10577,8 @@ impl StorageProvider for S3Provider {
         // request. Delete the current version of each key (no version id).
         let objects: Vec<(String, Option<String>)> = keys.into_iter().map(|k| (k, None)).collect();
         self.batch_delete_objects(&objects).await?;
-        if filelu {
-            self.delete_filelu_marker(path.trim_matches('/')).await?;
+        if filelu_marker {
+            self.delete_filelu_marker(name).await?;
         }
         // A gateway can expose previously hidden children after deletion of
         // a conflicting object. Never report a complete purge with leftovers.
@@ -12368,7 +12422,11 @@ impl S3Provider {
                 }
             }
         }
-        batch_delete_result(&failures, requested)
+        batch_delete_result(&failures, requested)?;
+        for (key, _) in objects {
+            self.note_filelu_delete(key);
+        }
+        Ok(())
     }
 
     /// Delete the sources of a folder rename that one fresh listing has just
@@ -24199,6 +24257,71 @@ mod tests {
             assert_eq!(objects["moved"], (FILELU_FOLDER.to_string(), Vec::new()));
             assert_eq!(objects["moved/sub/b.txt"].1, b"b", "{case}");
         }
+    }
+
+    /// A removal that deletes the files one by one and then the folder (one
+    /// with a filter does) left a marker without the directory type behind, and
+    /// said it was done: with no file under it the marker looks like an empty
+    /// file. A folder that holds something is refused, and a file with bytes at
+    /// its name stays. The deletes can come from a clone of the session.
+    #[tokio::test]
+    async fn a_filelu_folder_emptied_file_by_file_is_removed() {
+        for (case, content_type, data, left) in [
+            ("mkdir", FILELU_FOLDER, b"".as_slice(), false),
+            ("no type", FILELU_PLAIN, b"".as_slice(), false),
+            ("a file", FILELU_PLAIN, b"a file".as_slice(), true),
+        ] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble::default(),
+                &[
+                    ("docs", content_type, data),
+                    ("docs/a.txt", FILELU_PLAIN, b"a"),
+                ],
+            )
+            .await;
+            assert!(provider.rmdir("/docs").await.is_err(), "{case}: not empty");
+            assert_eq!(filelu_names(&objects), ["docs", "docs/a.txt"], "{case}");
+            let mut worker = provider.clone_for_transfer().unwrap();
+            worker.delete("/docs/a.txt").await.unwrap();
+            provider.rmdir("/docs").await.unwrap();
+            server.abort();
+            assert_eq!(
+                objects
+                    .lock()
+                    .unwrap()
+                    .get("docs")
+                    .map(|(_, data)| data.as_slice()),
+                left.then_some(data),
+                "{case}"
+            );
+        }
+    }
+
+    /// The folders inside go first, and their markers have no type either.
+    /// An empty file nothing was deleted under is no folder: a client of
+    /// `serve` can ask to remove one by its name, and it stays.
+    #[tokio::test]
+    async fn a_filelu_folder_removal_never_takes_an_empty_file() {
+        let (mut provider, objects, server) = spawn_filelu_s3(
+            FileluDouble::default(),
+            &[
+                ("docs", FILELU_PLAIN, b""),
+                ("docs/empty.txt", FILELU_PLAIN, b""),
+                ("docs/sub", FILELU_PLAIN, b""),
+                ("docs/sub/b.txt", FILELU_PLAIN, b"b"),
+            ],
+        )
+        .await;
+        let _ = provider.rmdir("/docs/empty.txt").await;
+        let _ = provider.rmdir_recursive("/docs/empty.txt").await;
+        assert_eq!(filelu_names(&objects).len(), 4, "an empty file stays");
+        provider.delete("/docs/sub/b.txt").await.unwrap();
+        provider.rmdir("/docs/sub").await.unwrap();
+        assert_eq!(filelu_names(&objects), ["docs", "docs/empty.txt"]);
+        provider.delete("/docs/empty.txt").await.unwrap();
+        provider.rmdir("/docs").await.unwrap();
+        server.abort();
+        assert_eq!(filelu_names(&objects), Vec::<String>::new());
     }
 
     /// Another client writes a file at the name of a folder's marker after it
