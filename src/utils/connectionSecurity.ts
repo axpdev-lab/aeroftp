@@ -44,6 +44,11 @@ export const CERT_OPTION_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps'
  *  (`is_local_s3_endpoint` in Rust), as `URL` prints them. */
 const S3_DIRECT_NAMES: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/** The addresses whose certificate the S3 client accepts unchecked, whatever
+ *  the profile says (`is_local_s3_endpoint` in Rust; a test compares them). A
+ *  `.local` name can be another computer. */
+const S3_UNCHECKED_CERTIFICATE = /^(?:127\.0\.0\.1|\[::1\]|localhost|local\.s3\.filen\.io)$|\.(?:localhost|local)$/;
+
 const secure = (protocol: 'TLS' | 'HTTPS' | 'SSH' | 'E2EE'): ConnectionSecurity =>
     ({ level: 'secure', protocol, titleKey: 'statusBar.secureConnectionTitle', icon: ShieldCheck });
 const PASSWORD_IN_CLEAR: ConnectionSecurity =
@@ -96,11 +101,12 @@ const staysOnThisComputer = (token: string, address: string, source: Destination
 };
 
 /** Whether S3 requests carry a session token, which travels as it is next to
- *  the signature: one typed in, one saved in the vault, or a role's. */
-const sendsSessionToken = (source: DestinationSource): boolean => {
+ *  the signature: what the connection says of itself, else one typed in, one
+ *  saved in the vault, or a role's. */
+export const sendsSessionToken = (source: DestinationSource): boolean => {
     const options = (source.options ?? {}) as Record<string, unknown>;
     return !loadedOptionOn(options, 'anonymous')
-        && !!(source.hasStoredSessionToken || options.sessionToken || options.session_token || options.roleArn || options.role_arn);
+        && !!(source.sendsSessionToken ?? (source.hasStoredSessionToken || options.sessionToken || options.session_token || options.roleArn || options.role_arn));
 };
 
 /** Whether an Azure address or profile carries a SAS token: it travels in
@@ -156,7 +162,8 @@ function linkSecurity(token: string, address: string, source: DestinationSource)
         const signed = (token === 's3' && !sendsSessionToken(source)) || (token === 'azure' && !sendsSasToken(address, options));
         return signed ? filesInClear('settings.importSecurityPlainHttp') : PASSWORD_IN_CLEAR;
     }
-    if (CERT_OPTION_PROTOCOLS.has(token) && !loadedCertificateCheck(options)) {
+    if ((CERT_OPTION_PROTOCOLS.has(token) && !loadedCertificateCheck(options))
+        || (token === 's3' && S3_UNCHECKED_CERTIFICATE.test(hostNameOf(address)))) {
         return notEnforced('statusBar.insecureConnectionTitle');
     }
     return secure(ftp ? 'TLS' : 'HTTPS');

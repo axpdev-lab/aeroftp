@@ -904,10 +904,18 @@ struct ClientPolicy {
     /// Certificate checks off: the user's own choice for this server, or the
     /// self-signed certificate of the Filen bridge over HTTPS.
     accept_invalid_certs: bool,
-    /// The Filen Desktop WebDAV bridge our probe found on a loopback IP
-    /// during this connect, over HTTP or HTTPS: reached directly, never
-    /// through a system proxy, and never redirected to another origin.
-    filen_bridge: bool,
+}
+
+/// Whether this connection is to a bridge of this computer, Filen Desktop's or
+/// MEGAcmd's: reached directly, never through a system proxy, and never
+/// redirected to another origin. The address says it, whether the bridge
+/// answers or not: the app shows no cleartext warning for these two.
+fn is_own_bridge(config: &WebDavConfig) -> bool {
+    let preset = config.provider_id.as_deref();
+    (preset == Some("filen-desktop-webdav")
+        && crate::local_bridge::bridge_default_port(&config.url).is_some())
+        || (super::mega_df::is_megacmd_webdav_provider_id(preset)
+            && names_a_loopback_ip(&config.url))
 }
 
 /// Whether `url` names a loopback IP literally (127.0.0.1 or ::1), not a
@@ -1969,7 +1977,6 @@ impl WebDavProvider {
         }
         let client_policy = ClientPolicy {
             accept_invalid_certs: !config.verify_cert,
-            filen_bridge: false,
         };
         let client = Self::http_client(&config, client_policy)?;
 
@@ -2042,10 +2049,16 @@ impl WebDavProvider {
         if megacmd {
             client_builder = client_builder.pool_max_idle_per_host(0);
         }
-        // The app shows no cleartext warning for these two: neither a proxy nor
-        // a redirect may take them off this computer.
-        if policy.filen_bridge || (megacmd && names_a_loopback_ip(&config.url)) {
-            client_builder = client_builder.no_proxy().redirect(bridge_redirect_policy());
+        if is_own_bridge(config) {
+            client_builder = client_builder
+                .no_proxy()
+                .redirect(bridge_redirect_policy())
+                // The one name a bridge has that is not this computer's by
+                // itself: no DNS answer sends it elsewhere.
+                .resolve(
+                    "local.webdav.filen.io",
+                    (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                );
         }
 
         client_builder
@@ -6498,7 +6511,6 @@ impl StorageProvider for WebDavProvider {
             let policy = ClientPolicy {
                 accept_invalid_certs: !self.config.verify_cert
                     || (filen_bridge && self.config.url.starts_with("https://")),
-                filen_bridge,
             };
             if policy != self.client_policy {
                 self.client = Self::http_client(&self.config, policy)?;
@@ -17707,11 +17719,9 @@ mod filen_bridge_certificate_tests {
 
     const VERIFIED: ClientPolicy = ClientPolicy {
         accept_invalid_certs: false,
-        filen_bridge: false,
     };
     const BRIDGE_OVER_HTTPS: ClientPolicy = ClientPolicy {
         accept_invalid_certs: true,
-        filen_bridge: true,
     };
 
     /// A plain-HTTP WebDAV root on a free loopback port.
@@ -17763,13 +17773,7 @@ mod filen_bridge_certificate_tests {
         server.abort();
         outcome.expect("the HTTP bridge must connect");
         assert_eq!(provider.config.url, format!("http://127.0.0.1:{port}/"));
-        assert_eq!(
-            provider.client_policy,
-            ClientPolicy {
-                accept_invalid_certs: false,
-                filen_bridge: true,
-            }
-        );
+        assert_eq!(provider.client_policy, VERIFIED);
     }
 
     /// With a system proxy set, the Filen bridge on plain HTTP is reached
@@ -17810,6 +17814,41 @@ mod filen_bridge_certificate_tests {
         );
     }
 
+    /// CodeRabbit 5051091386 on #1789: with the bridge off its probe finds
+    /// nothing, and the request with the password went to the system proxy
+    /// while the app said it stays on this computer. A server of the user's
+    /// own behind the same preset keeps the proxy (the control).
+    #[tokio::test]
+    async fn a_filen_bridge_that_does_not_answer_is_not_asked_of_the_system_proxy() {
+        if !crate::local_bridge::proxied::in_child(
+            "providers::webdav::filen_bridge_certificate_tests::a_filen_bridge_that_does_not_answer_is_not_asked_of_the_system_proxy",
+        ) {
+            return;
+        }
+        let proxy = crate::local_bridge::proxied::RecordingProxy::start().await;
+        // A port with nothing behind it.
+        let (port, server) = plain_bridge().await;
+        stop(server).await;
+        crate::local_bridge::alias_test_port(port, 1900);
+        for host in ["127.0.0.1", "localhost", "local.webdav.filen.io"] {
+            let url = format!("http://{host}:{port}/");
+            let config = config(url, Some("filen-desktop-webdav"));
+            let mut bridge = WebDavProvider::new(config).unwrap();
+            assert!(bridge.connect().await.is_err(), "setup: nothing answers");
+            assert_eq!(proxy.lines().len(), 0, "{host}: {:?}", proxy.lines());
+        }
+        let config = config(
+            format!("http://dav.example.test:{port}/"),
+            Some("filen-desktop-webdav"),
+        );
+        let _ = WebDavProvider::new(config).unwrap().connect().await;
+        assert!(
+            proxy.saw("dav.example.test"),
+            "setup: no proxy in effect: {:?}",
+            proxy.lines()
+        );
+    }
+
     /// The MEGAcmd bridge is reached directly too, with a system proxy set.
     #[tokio::test]
     async fn the_megacmd_bridge_skips_the_system_proxy() {
@@ -17836,10 +17875,10 @@ mod filen_bridge_certificate_tests {
         server.abort();
     }
 
-    /// The MEGAcmd bridge on this computer is not followed to another server,
-    /// which would get the request in clear; a server that is no bridge is.
+    /// A bridge on this computer is not followed to another server, which would
+    /// get the request in clear; a server that is no bridge is.
     #[tokio::test]
-    async fn a_redirect_from_the_megacmd_bridge_to_another_server_is_not_followed() {
+    async fn a_redirect_from_a_bridge_to_another_server_is_not_followed() {
         let (other, other_server) = plain_bridge().await;
         let (port, server) = plain_server(format!(
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -17852,7 +17891,8 @@ mod filen_bridge_certificate_tests {
         };
         let followed = send(None).await.expect("setup: a plain server is followed");
         assert_eq!(followed.status().as_u16(), 207, "setup: the other server");
-        for preset in ["megacmd-webdav", "megacmd"] {
+        crate::local_bridge::alias_test_port(port, 1900);
+        for preset in ["megacmd-webdav", "megacmd", "filen-desktop-webdav"] {
             let refused = send(Some(preset)).await.expect_err("followed");
             assert!(left_the_bridge(&refused), "{preset}: {refused:?}");
         }

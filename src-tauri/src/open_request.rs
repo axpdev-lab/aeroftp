@@ -95,6 +95,10 @@ pub struct OpenRequest {
     /// Connection options a launch URL sets, in the app's spelling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<BTreeMap<String, serde_json::Value>>,
+    /// The AWS credentials behind `launchSecret` include a session token,
+    /// which every request carries as it is. Never the token itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_session_token: bool,
     /// A sign-in provider (OAuth and the like): `server` names the saved
     /// profile or account to open, and no secret is carried.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -320,6 +324,7 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
     // (`launch_url::launch_secret`), and provider_connect reads it again
     // there.
     let mut pending_inline: Option<String> = None;
+    let mut has_session_token = false;
     let (username, password, provider_id) = if protocol == "s3" {
         let credentials = target.s3_credentials();
         if let Some(region) = credentials.region {
@@ -332,6 +337,7 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
         // URL's own secret access key gets the same treatment.
         use crate::launch_url::aws::CredentialSource;
         use crate::launch_url::launch_secret::Provenance;
+        has_session_token = credentials.session_token.is_some();
         let provenance = match credentials.secret_source {
             Some(source) if source.is_aws_chain() => Some(Provenance::AwsChain {
                 access_key_id: credentials.access_key_id.clone(),
@@ -459,6 +465,7 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
         profile_name: None,
         provider_id,
         options: (!options.is_empty()).then_some(options),
+        has_session_token,
         sign_in: false,
         origin: LaunchOrigin::CommandLine,
     })
@@ -1494,6 +1501,48 @@ mod tests {
             }
         }
         result
+    }
+
+    /// CodeRabbit 5051091381 on #1789: a session token of the AWS tools goes in
+    /// clear with every request over HTTP, and the app could not say so: the
+    /// link tells it that there is one, never which.
+    #[test]
+    fn an_s3_link_says_whether_the_aws_tools_give_a_session_token() {
+        let _guard = crate::test_env::lock();
+        const KEYS: &str =
+            "[default]\naws_access_key_id = FILEKEY\naws_secret_access_key = filesecret\n";
+        let with_token = format!("{KEYS}aws_session_token = filetoken\n");
+        let url = "s3://minio.lan:9000/?bucket=b1";
+        let from_env = [
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+            ("AWS_SESSION_TOKEN", "envtoken"),
+        ];
+        for (case, files, env, expected) in [
+            ("files with a token", with_token.as_str(), &[][..], true),
+            ("files without one", KEYS, &[][..], false),
+            ("variables with a token", KEYS, &from_env[..], true),
+            // The token belongs to another secret, and is not sent.
+            (
+                "a secret of AeroFTP's own",
+                with_token.as_str(),
+                &[("AEROFTP_PASSWORD", "own")][..],
+                false,
+            ),
+        ] {
+            let request = with_aws_files(files, "", env, || parse_remote_url(url).unwrap());
+            assert!(
+                is_handle(&request.options.clone().unwrap()["launchSecret"]),
+                "setup: {case}"
+            );
+            let sent = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                sent.get("hasSessionToken").is_some_and(|v| v == true),
+                expected,
+                "{case}"
+            );
+            assert_never_serialized(&request, &["filetoken", "envtoken"]);
+        }
     }
 
     #[test]

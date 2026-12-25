@@ -10,7 +10,7 @@ import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, m
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { isSshProtocol } from '../types';
 import { savedPasswordStaysInRust } from './savedCredentialConnect';
-import { AEROCLOUD_OPEN_SUPERSEDED } from './liveConnection';
+import { AEROCLOUD_OPEN_SUPERSEDED, reusedForAeroCloud } from './liveConnection';
 import locationCases from '../shared/path-location-cases.json';
 import { LOCAL, REMOTE, fixture } from '../components/appTransfers.testkit';
 import { isDeletionCancelled } from './localTrash';
@@ -411,7 +411,7 @@ async function cloudTabApp(overrides: Record<string, unknown> = {}) {
     placeStartFolder: async (folder: string) => folder,
     normalizeProviderConnectionParams: (params: unknown) => params,
     isSameConnection: () => true,
-    mayReuseForAeroCloud: () => true,
+    mayReuseForAeroCloud: () => true, reusedForAeroCloud,
     liveSavedServerId: () => 'srv_a',
     remoteNavCounter: { current: 5 },
     remoteNavInFlightRef: { current: 0 },

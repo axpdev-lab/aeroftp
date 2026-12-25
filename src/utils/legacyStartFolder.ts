@@ -439,6 +439,8 @@ export interface DestinationSource {
     options?: object | null;
     /** An S3 session token of the saved profile, in the vault. */
     hasStoredSessionToken?: boolean;
+    /** Whether the S3 connection sends one, when it is known. */
+    sendsSessionToken?: boolean;
 }
 
 const protocolOf = (source: DestinationSource): string => (source.protocol || 'ftp').trim().toLowerCase();

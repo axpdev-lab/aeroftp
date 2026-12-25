@@ -37,6 +37,20 @@ describe('connectionSecurity', () => {
         expect([...CERT_OPTION_PROTOCOLS].sort()).toEqual(Object.values(tokens).flat().sort());
     });
 
+    // CodeRabbit 5051091395 on #1789: read from the backend, so a name it adds
+    // is not shown as a checked certificate.
+    it('knows every address whose certificate the S3 client accepts unchecked', () => {
+        const code = readFileSync('src-tauri/src/providers/s3.rs', 'utf8');
+        const from = code.indexOf('fn is_local_s3_endpoint(');
+        const names = [...code.slice(from, code.indexOf('\n}\n', from)).matchAll(/"([^"]+)"/g)].map(([, name]) => name);
+        expect(names).toContain('.local');
+        for (const name of names) {
+            const host = name.startsWith('.') ? `minio${name}` : name.includes(':') ? `[${name}]` : name;
+            const answer = connectionSecurity({ protocol: 's3', options: { endpoint: `https://${host}:9000` } });
+            expect(['warning', 'local'], host).toContain(answer?.level);
+        }
+    });
+
     it('says why a connection is not encrypted', () => {
         const title = (source: Parameters<typeof connectionSecurity>[0]) => {
             const answer = connectionSecurity(source);

@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import type { ConnectionParams } from '../types';
+import { sendsSessionToken } from './connectionSecurity';
 import { locationRefusal, savedLocationProblem } from './syncNavigationPath';
 
 /** The part of a session tab this resolution reads. */
@@ -228,6 +229,25 @@ export async function openAeroCloudFolder(
     const listed = await navigate(placed ?? (connectOpenedIt ? '' : remoteFolder));
     if (!ownsTheSession()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
     return listed;
+}
+
+/**
+ * The parameters of the AeroCloud tab on the connection `live` that it keeps:
+ * AeroCloud's own (`cloud`, its saved profile), with what the live login
+ * alone knows. A typed login stays the credential, since the profile's empty
+ * saved password would let a queued write bound to the saved account run on
+ * the typed one; a login with the saved credential is the one `cloud` names.
+ * Whether a session token is sent is the live login's too, whatever the
+ * profile keeps.
+ */
+export function reusedForAeroCloud(live: ConnectionParams, cloud: ConnectionParams): ConnectionParams {
+    return {
+        ...cloud,
+        ...(live.useSavedCredential === true
+            ? {}
+            : { password: live.password || '', useSavedCredential: live.useSavedCredential }),
+        sendsSessionToken: sendsSessionToken(live),
+    };
 }
 
 /** A cancelled listing, as the app's `isListingCancelled` reads it. */

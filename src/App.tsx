@@ -586,7 +586,7 @@ import { useLocalPanel } from './hooks/useLocalPanel';
 import { useTerminalCwd } from './hooks/useTerminalCwd';
 import { useUnifiedPanelController } from './hooks/useUnifiedPanelController';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from './utils/filenDesktopBridge';
-import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
+import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, reusedForAeroCloud, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
 import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarget';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
@@ -9997,6 +9997,7 @@ const App: React.FC = () => {
           savedServerId: effectiveParams.savedServerId,
           profileStart: effectiveParams.profileStart,
           hasStoredSessionToken: effectiveParams.hasStoredSessionToken,
+          sendsSessionToken: effectiveParams.sendsSessionToken,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
         };
@@ -11572,16 +11573,9 @@ const App: React.FC = () => {
             // The AeroCloud tab has no session of its own, so
             // with the tab deselected the form state is what names its
             // connection (resolveLiveConnectionParams): give it the cloud's
-            // params, as the reconnect below does. The live login's own
-            // credential identity stays, though: the cloud params describe
-            // the saved profile, and installing their empty saved password
-            // over a typed login would let a queued write bound to the
-            // saved account run on the typed one, whose backend connection
-            // this reuse keeps. A saved-credential login is the login the
-            // cloud params name, so they stand as built.
-            setConnectionParams(liveConnectionParams.useSavedCredential === true
-              ? connParams
-              : { ...connParams, password: liveConnectionParams.password || '', useSavedCredential: liveConnectionParams.useSavedCredential });
+            // params, as the reconnect below does, with what only the live
+            // login knows.
+            setConnectionParams(reusedForAeroCloud(liveConnectionParams, connParams));
           } else {
             logger.debug('The live backend changed while its older connects were cancelled, reconnecting to cloud server...');
           }
@@ -20994,6 +20988,7 @@ const App: React.FC = () => {
       displayName: req.server,
       providerId: req.providerId,
       options: launchOptions,
+      ...(req.hasSessionToken ? { sendsSessionToken: true } : {}),
     };
 
     // A link whose secret came from the environment has no password here by
