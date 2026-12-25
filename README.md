@@ -83,7 +83,7 @@ AeroFTP is an FTP client first. Full encryption support with configurable TLS mo
 
 ## Integrations
 
-<h3 align="center">78 storage backends, 87 connection methods</h3>
+<h3 align="center">78 storage backends, 88 connection methods</h3>
 
 AeroFTP organizes integrations on three tiers. The figures below are generated into [`docs/PROVIDER-INVENTORY.json`](docs/PROVIDER-INVENTORY.json) from the catalog and the registry, and CI fails when they drift from the code:
 
