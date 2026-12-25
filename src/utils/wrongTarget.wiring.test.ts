@@ -622,8 +622,9 @@ describe('a switch to another server while the overwrite question is open', () =
             // Retry is the user's own gesture: its guard takes the Stop count
             // when it starts (dispatchGuardForGesture), after the same target.
             // The row's dispatch carries the epoch its native cancel reset was
-            // made on (rearmNativeCancelForRow).
-            for (const call of writes) expect(call).toMatch(/'throw', undefined, (?:onQueuedDispatch(?:, expectedGuiTarget)?|onRowDispatch, rowEpoch)\)$/);
+            // made on (rearmNativeCancelForRow). An upload's answer to the
+            // overwrite question (Resume or not) comes after both.
+            for (const call of writes) expect(call).toMatch(/'throw', undefined, (?:onQueuedDispatch(?:, expectedGuiTarget(?:, resume|, overwriteResult\.action === 'resume')?)?|onRowDispatch, rowEpoch)\)$/);
             if (writes.length > 0) expect(body).toMatch(/const onQueuedDispatch = \(\) => \{\n\s+onQueuedTarget\(\);\n\s+if \(stopCountRef\.current !== stops\) throw/);
             for (const row of body.split('const onRowDispatch = ').slice(1)) {
                 expect(row.slice(0, row.indexOf(';'))).toBe('dispatchGuardForGesture(onQueuedTarget, stopCountRef)');

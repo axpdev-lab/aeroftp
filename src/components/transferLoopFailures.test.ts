@@ -59,7 +59,7 @@ const pickerEnd = app.indexOf('  // === Bulk Operations ===', pickerStart);
 const { code: pickerCode } = await transformWithOxc(
   app.slice(pickerStart, pickerEnd) + '\nreturn uploadMultipleFiles;', 'upload-picker.ts',
 );
-async function uploadPicked(f: ReturnType<typeof fixture>, circuit: ReturnType<typeof breaker>, picked = [`${LOCAL}/up.txt`], onPick = () => {}) {
+async function uploadPicked(f: ReturnType<typeof fixture>, circuit: ReturnType<typeof breaker>, picked = [`${LOCAL}/up.txt`], onPick = () => {}, runFileBatch?: unknown) {
   const context = {
     withBatchLatch: <T,>(fn: T) => fn, batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, isConnected: true, focusedLocalPanelId: 'local', currentRemotePath: REMOTE,
     getActiveLocalState: () => f.panels.local, resetOverwriteSettings: vi.fn(),
@@ -74,13 +74,67 @@ async function uploadPicked(f: ReturnType<typeof fixture>, circuit: ReturnType<t
     ...f.targetChecks,
     captureGuiTarget: async (check: () => void) => { check(); const epoch = await f.invoke('provider_gui_target_epoch'); check(); return epoch; },
     QueuedTargetChangedError: Error,
-    uploadFile: f.uploadFile, notify: f.notify, checkOverwrite: f.checkOverwrite,
+    uploadFile: f.uploadFile, notify: f.notify, checkOverwrite: f.checkOverwrite, ...(runFileBatch ? { runFileBatch } : {}),
     humanLog: f.humanLog, isCancelledTransferError, redactCredentialParams,
     joinRemotePath: (dir: string, name: string) => `${dir}/${name}`,
   };
   const run = new Function(...Object.keys(context), pickerCode)(...Object.values(context));
   await run();
 }
+
+/** The `resume` the backend was asked for, one value per upload sent. */
+const resumes = (f: ReturnType<typeof fixture>) =>
+  f.invoke.mock.calls.filter(([name]) => name === UPLOAD).map(([, args]) => args!.resume);
+
+// The loops ask about the conflict themselves and tell uploadFile not to: the
+// answer has to travel with the call, or "Resume" sends the whole file again.
+describe('a lone upload resumes only on the answer Resume', () => {
+  const answers = [
+    ['resume', { action: 'resume', destinationExists: true }, true],
+    ['overwrite', { action: 'overwrite', destinationExists: true }, null],
+    ['rename', { action: 'rename', newName: 'up (1).txt', destinationExists: true }, null],
+  ] as const;
+  const partial = { [LOCAL]: [local('up.txt', LOCAL, 100)], [REMOTE]: [remote('up.txt')] };
+
+  it.each(answers)('a selected file answered %s', async (_name, answer, resume) => {
+    const f = fixture({ folders: partial, breaker: breaker() });
+    f.checkOverwrite.mockResolvedValueOnce(answer);
+    await f.drop([local('up.txt', LOCAL, 100)], false, REMOTE, 'local');
+    expect(resumes(f)).toEqual([resume]);
+  });
+
+  it.each(answers)('a picked file answered %s', async (_name, answer, resume) => {
+    const f = fixture({ folders: partial, breaker: breaker() });
+    f.checkOverwrite.mockResolvedValueOnce(answer);
+    await uploadPicked(f, breaker());
+    expect(resumes(f)).toEqual([resume]);
+  });
+
+  it('a file sent without a question goes whole', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt', LOCAL, 100)] }, breaker: breaker(), policy: 'resume' });
+    await f.drop([local('up.txt', LOCAL, 100)], false, REMOTE, 'local');
+    await uploadPicked(f, breaker());
+    expect(resumes(f)).toEqual([null, null]);
+  });
+
+  // The dialog offers Resume, and the "resume" setting picks it, only for a
+  // source larger than the destination: a picked file needs its real size.
+  it.each([['one', 1], ['several', 2]] as const)('%s picked: the check gets the size and date on disk', async (_name, count) => {
+    const f = fixture({ folders: partial, breaker: breaker(), policy: 'resume' });
+    const inner = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (command, args) => command === 'get_file_properties'
+      ? { size: 100, modified: '2026-02-01T00:00:00Z' } as never : inner(command, args));
+    const batch = vi.fn(async () => ({ aborted: false, staged: false }));
+    await uploadPicked(f, breaker(), [`${LOCAL}/up.txt`, `${LOCAL}/b.txt`].slice(0, count), () => {}, batch);
+    if (count === 1) {
+      expect(f.checkOverwrite.mock.calls[0].slice(0, 3)).toEqual(['up.txt', 100, new Date('2026-02-01T00:00:00Z')]);
+      expect(resumes(f)).toEqual([true]);
+    } else {
+      expect((batch.mock.calls[0] as unknown[])[1]).toEqual(['up.txt', 'b.txt'].map(name =>
+        expect.objectContaining({ name, size: 100, modified: '2026-02-01T00:00:00Z' })));
+    }
+  });
+});
 
 describe('a failed file is seen by its queue row, the retry and the circuit breaker', () => {
   it('an upload in a session without a protocol retries a transient failure', async () => {
