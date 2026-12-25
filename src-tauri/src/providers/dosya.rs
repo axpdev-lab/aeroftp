@@ -2223,16 +2223,18 @@ impl DosyaProvider {
 
     /// The parts of the layout the server chose: part 1 alone, then the rest
     /// a few at a time, each read from the file and sent again on a refusal
-    /// or a 5xx (a part is idempotent per number), then `complete`. The
-    /// source is checked before `complete`, which makes the parts the current
-    /// version of the file: one rewritten meanwhile would be half old bytes
-    /// and half new.
+    /// or a 5xx (a part is idempotent per number), then `complete`. Every
+    /// part is read from `file`, opened when `source` was observed: a path
+    /// opened again could give the bytes of another file put there between
+    /// two parts. The source is checked before `complete`, which makes the
+    /// parts the current version of the file: one rewritten meanwhile would
+    /// be half old bytes and half new.
     #[allow(clippy::too_many_arguments)]
     async fn put_parts(
         &self,
         session: &str,
         source: &super::upload_source::UploadSource,
-        local_path: &str,
+        file: &tokio::sync::Mutex<tokio::fs::File>,
         part_size: u64,
         total_parts: u64,
         progress: &super::upload_progress::UploadProgress,
@@ -2247,7 +2249,7 @@ impl DosyaProvider {
             async move {
                 let offset = (n - 1) * part_size;
                 let len = part_size.min(size - offset);
-                let data = read_part(local_path, offset, len).await?;
+                let data = read_part(file, offset, len).await?;
                 let path = format!("/upload/{}/part/{n}", urlencoding::encode(session));
                 let resp = self
                     .send_bytes(Method::PUT, &path, data, &format!("{what} (part {n})"))
@@ -2271,6 +2273,9 @@ impl DosyaProvider {
             result?;
         }
         drop(rest);
+        source
+            .ensure_handle_unchanged(&file.lock().await, what)
+            .await?;
         source.ensure_unchanged(what).await?;
 
         let path = format!("/upload/{}/complete", urlencoding::encode(session));
@@ -2635,12 +2640,14 @@ impl PathCache {
     }
 }
 
-/// Read `len` bytes at `offset` of a local file, for one upload part.
-async fn read_part(local_path: &str, offset: u64, len: u64) -> Result<Bytes, ProviderError> {
+/// Read `len` bytes at `offset` of the open local file, for one upload part.
+async fn read_part(
+    file: &tokio::sync::Mutex<tokio::fs::File>,
+    offset: u64,
+    len: u64,
+) -> Result<Bytes, ProviderError> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = tokio::fs::File::open(local_path)
-        .await
-        .map_err(ProviderError::IoError)?;
+    let mut file = file.lock().await;
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(ProviderError::IoError)?;
@@ -3010,7 +3017,7 @@ impl StorageProvider for DosyaProvider {
                     self.put_parts(
                         &session,
                         &source,
-                        local_path,
+                        &tokio::sync::Mutex::new(file),
                         part_size,
                         total_parts,
                         &progress,
@@ -7005,6 +7012,39 @@ mod tests {
         assert!(!log.iter().any(|l| l.ends_with("/complete")), "{log:?}");
         assert_eq!(sent(&state, "DELETE /api/upload/"), 1, "{log:?}");
         assert!(state.lock().unwrap().files.is_empty());
+    }
+
+    /// Another file put at the path between two parts and taken away before
+    /// the last check gives none of its bytes: every part is read from the
+    /// file opened first.
+    #[tokio::test]
+    async fn a_source_swapped_and_put_back_gives_no_bytes_of_the_other_file() {
+        let (state, mut provider) = connected().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let aside = dir.path().join("aside.bin");
+        std::fs::write(&path, [1u8; 2_300]).unwrap();
+        let (at, kept) = (path.clone(), aside.clone());
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, _fs| {
+            if line.ends_with("/part/1") {
+                std::fs::rename(&at, &kept).unwrap();
+                std::fs::write(&at, [2u8; 2_300]).unwrap();
+            } else if line.ends_with("/part/6") {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::rename(&kept, &at).unwrap();
+            }
+        }));
+        provider
+            .upload(path.to_str().unwrap(), "/large.bin", None)
+            .await
+            .unwrap();
+        assert!(!aside.exists(), "the file was swapped and put back");
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert!(
+            fs.files[0].data.iter().all(|b| *b == 1),
+            "bytes of the other file were uploaded"
+        );
     }
 
     /// Bam D2: an overwriting copy whose last rename fails puts the old file
