@@ -294,12 +294,13 @@ describe('the Max Tokens of a request', () => {
 describe.each([
     ['a local model', 'ollama'],
     ['an OpenAI-compatible provider', 'custom'],
+    ['an older Claude model', 'anthropic'],
 ])('the calls of %s', (_, type) => {
     const edits = ['/a', '/b'].map(path => ({ id: `ollama_remote_edit_${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
     /** An answer as the backend gives it, with its turn. */
     const answer = (calls: typeof edits | ReturnType<typeof asksFor>['tool_calls']) => (request: Record<string, unknown>) => ({
         content: '', model: 'm', tool_calls: calls,
-        native_turn: { provider: type, model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
+        native_turn: { provider: type, model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: type === 'anthropic' ? 'anthropic' : 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
     });
     const messages = () => (sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<Record<string, unknown>> }).messages;
     const press = async (label: string) => {

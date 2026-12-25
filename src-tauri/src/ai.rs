@@ -1311,7 +1311,9 @@ mod anthropic {
             .send()
             .await?;
 
-        let anthropic_response: AnthropicResponse = response.json().await?;
+        let mut whole: serde_json::Value = response.json().await?;
+        let anthropic_response = AnthropicResponse::deserialize(&whole)
+            .map_err(|e| AIError::InvalidResponse(format!("JSON parse error: {e}")))?;
 
         if let Some(error) = anthropic_response.error {
             return Err(AIError::Api(error.message));
@@ -1374,8 +1376,13 @@ mod anthropic {
             _ => None,
         };
 
+        let native_turn = match whole["content"].take() {
+            serde_json::Value::Array(blocks) => crate::ai_native::claude_turn(request, blocks),
+            _ => None,
+        };
+
         Ok(AIResponse {
-            native_turn: None,
+            native_turn,
             content,
             model: request.model.clone(),
             tokens_used: total,

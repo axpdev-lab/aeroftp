@@ -1417,6 +1417,109 @@ fn sampling_values_go_out_as_the_user_wrote_them() {
     assert_eq!(body["top_p"].to_string(), "0.4");
 }
 
+/// The same for an older Claude model: with thinking on, Anthropic refuses a
+/// call that comes back without the signed thinking before it.
+#[tokio::test]
+async fn the_calls_of_an_older_claude_go_back_as_they_came() {
+    let thinking = json!({"type":"thinking","thinking":"both files","signature":"signed"});
+    let call = |id: &str, path: &str| json!({"type":"tool_use","id":id,"name":"inspect","input":{"path":path}});
+    let blocks = json!([thinking, {"type":"text","text":""}, call("one", "a"), call("two", "b")]);
+    let mut events = Vec::new();
+    for (index, block) in blocks.as_array().unwrap().iter().enumerate() {
+        let (mut start, deltas) = (
+            block.clone(),
+            match block["type"].as_str().unwrap() {
+                "thinking" => vec![
+                    json!({"type":"thinking_delta","thinking":"both files"}),
+                    json!({"type":"signature_delta","signature":"signed"}),
+                ],
+                "tool_use" => vec![
+                    json!({"type":"input_json_delta","partial_json":block["input"].to_string()}),
+                ],
+                _ => vec![],
+            },
+        );
+        for (field, empty) in [
+            ("thinking", json!("")),
+            ("signature", json!("")),
+            ("input", json!({})),
+        ] {
+            if start.get(field).is_some() {
+                start[field] = empty;
+            }
+        }
+        events.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+        events.extend(
+            deltas
+                .into_iter()
+                .map(|delta| json!({"type":"content_block_delta","index":index,"delta":delta})),
+        );
+        events.push(json!({"type":"content_block_stop","index":index}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}));
+    events.push(json!({"type":"message_stop"}));
+    let stream = |events: &[Value]| {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+    };
+    let mut odd = events.clone();
+    odd.insert(
+        1,
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"new_delta"}}),
+    );
+    let whole = json!({"content":blocks,"stop_reason":"tool_use"}).to_string();
+    for (streamed, holds, reply) in [
+        (false, true, whole),
+        (true, true, stream(&events)),
+        // A piece this version does not know: no turn rather than a wrong one.
+        (true, false, stream(&odd)),
+    ] {
+        let mut req = request("anthropic", "claude-haiku-4-5");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base;
+        let (calls, turn) = if streamed {
+            let sink = Sink::default();
+            crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "claude-turn")
+                .await
+                .unwrap();
+            let last = sink.0.lock().unwrap().last().unwrap().clone();
+            (last.tool_calls.unwrap(), last.native_turn)
+        } else {
+            let answer = crate::ai::call_ai(req.clone()).await.unwrap();
+            (answer.tool_calls.unwrap(), answer.native_turn)
+        };
+        server.await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(turn.is_some(), holds);
+        let Some(turn) = turn else { continue };
+        let mut message: crate::ai::ChatMessage =
+            serde_json::from_value(json!({"role":"assistant","content":""})).unwrap();
+        message.native_turn = Some(turn);
+        req.messages
+            .extend([message, result("one", "A"), result("two", "B")]);
+        validate_history(&req).unwrap();
+        // A later answer can come without its turn: its calls still pair.
+        let mut later = req.clone();
+        later.messages.push(
+            serde_json::from_value(json!({"role":"assistant","content":"","tool_calls_echo":[
+                {"id":"three","name":"inspect","arguments":"{}"}]}))
+            .unwrap(),
+        );
+        assert!(validate_history(&later).is_err());
+        later.messages.push(result("three", "C"));
+        validate_history(&later).unwrap();
+        let sent = anthropic_messages(&req).unwrap();
+        assert_eq!(
+            sent[1]["content"],
+            json!([thinking, call("one", "a"), call("two", "b")])
+        );
+        assert_eq!(sent[2]["content"].as_array().unwrap().len(), 2);
+    }
+}
+
 /// The providers behind the plain Chat Completions readers got their results
 /// back as text, without the calls: a model then repeated one, and read only
 /// the last of the results approved one by one.
@@ -1478,10 +1581,12 @@ async fn the_calls_of_a_chat_answer_go_back_as_they_came() {
         req.messages
             .extend(ids.iter().map(|id| result(id, "contents")));
         if streamed {
-            // Only what it sends matters here.
-            let _ =
-                crate::ai_stream::ai_chat_stream_with_sink(&Sink::default(), req.clone(), "back")
-                    .await;
+            // The answer is no stream, so it ends in an error, but not in ours.
+            let sink = Sink::default();
+            let error = crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "back")
+                .await
+                .unwrap_err();
+            assert!(!error.contains("Native turn"), "{error}");
         } else {
             crate::ai::call_ai(req.clone()).await.unwrap();
         }

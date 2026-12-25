@@ -166,6 +166,10 @@ pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
             if size > 16 * 1024 * 1024 {
                 return Err(invalid("Native foreground history exceeds 16 MiB"));
             }
+        } else if native_seen {
+            // An answer that came without its turn still has its calls answered.
+            let calls = message.tool_calls_echo.iter().flatten();
+            pending.extend(calls.map(|call| call.id.clone()));
         }
     }
     if native_seen {
@@ -784,6 +788,16 @@ pub(crate) fn gemini_turn(
     (Some(calls), turn)
 }
 
+/// The answer of an older Claude model, which `ai` and `ai_stream` read on their
+/// own, as it goes back with the results: its blocks as they came, the signed
+/// thinking included. Nothing without calls.
+pub(crate) fn claude_turn(request: &AIRequest, mut blocks: Vec<Value>) -> Option<NativeTurn> {
+    // Claude can open a text and leave it empty, but refuses it back.
+    blocks.retain(|block| block["type"] != "text" || block["text"] != "");
+    let calls = blocks.iter().any(|block| block["type"] == "tool_use");
+    calls.then(|| capture(request, json!(blocks))).flatten()
+}
+
 /// The Anthropic beta that adds `thinking.block_binding`, refused without it.
 const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
@@ -1161,6 +1175,14 @@ fn merge_delta(target: &mut Value, delta: &Value) -> Result<(), String> {
 }
 
 impl StreamState {
+    /// [`claude_turn`] of the streamed blocks, once they are all there.
+    pub(crate) fn claude_turn(&self, request: &AIRequest) -> Option<NativeTurn> {
+        let blocks = self.blocks.values().cloned().collect();
+        self.complete
+            .then(|| claude_turn(request, blocks))
+            .flatten()
+    }
+
     /// Returns display text and summarized thinking; opaque state stays private.
     pub(crate) fn ingest(
         &mut self,

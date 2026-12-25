@@ -1382,6 +1382,9 @@ async fn stream_anthropic(
     let mut cache_creation_input_tokens: Option<u32> = None;
     let mut cache_read_input_tokens: Option<u32> = None;
     let mut is_thinking = false;
+    // The turn that goes back with the results, unless an event does not fit it.
+    let mut turn = crate::ai_native::StreamState::default();
+    let mut turn_holds = true;
     let mut done_emitted = false;
     let mut ended = false;
 
@@ -1420,6 +1423,7 @@ async fn stream_anthropic(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
                     let event_type = event["type"].as_str().unwrap_or("");
+                    turn_holds &= turn.ingest(&event, true).is_ok();
 
                     match event_type {
                         "content_block_start" => {
@@ -1563,7 +1567,10 @@ async fn stream_anthropic(
                             sink.emit_stream_chunk(
                                 stream_id,
                                 &StreamChunk {
-                                    native_turn: None,
+                                    native_turn: tc
+                                        .as_ref()
+                                        .filter(|_| turn_holds)
+                                        .and_then(|_| turn.claude_turn(request)),
                                     content: String::new(),
                                     done: true,
                                     tool_calls: tc,
