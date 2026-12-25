@@ -224,6 +224,54 @@ it('resumes plaintext siblings immediately while encrypted entries wait for thei
     expect(fireRetryCallbacks).toHaveBeenLastCalledWith(['crypt'], 'A', true);
 });
 
+// The lock is possible with interrupted transfers in the queue, so a Resume can
+// come with the encrypted folder closed by hand on the connection in use.
+it('starts nothing of a folder locked by hand, and sends it through the overlay once it is open again', async () => {
+    const f = await fixture();
+    const overlay = { vaultId: 'vault-A', kind: 'aerocrypt' as const, remoteScope: '/vault' };
+    let sessions: Session[] = [{ id: 'A', savedServerId: 'profile-A', status: 'connected', cryptOverlay: overlay }];
+    const show = async (next: Session[]) => { sessions = next; await f.render({ isConnected: true, activeSessionId: 'A', sessions }); };
+    await show(sessions);
+    // The lock of the page, as App.tsx records it on the tab.
+    const lockCode = (await transformWithOxc(block('  const lockSessionCryptOverlay =', '  const cryptOverlaySentinel ='), 'lock-session.ts')).code;
+    const locked: Session[][] = [];
+    new Function('setSessions', 'sessionMatches', `${lockCode}; return lockSessionCryptOverlay;`)(
+        (update: (prev: Session[]) => Session[]) => { locked.push(update(sessions)); }, (session: Session, match: { sessionId?: string }) => session.id === match.sessionId,
+    )({ sessionId: 'A' });
+    await show(locked[0]);
+
+    const code = (await transformWithOxc(block('  const resumeRestoredTransfers =', '  // Two-level cancel:'), 'resume-locked.ts')).code;
+    const fireRetryCallbacks = vi.fn();
+    const clearRestoredFlags = vi.fn();
+    const notify = { error: vi.fn() };
+    const ctx = { unlockCount, unlocksSettled, groupIdsByProfileId: () => [{ profileId: 'profile-A', ids: ['row'] }], isConnected: true,
+        journalDescriptorsRef: { current: new Map([['row', { remote_path: '/vault/f.txt' }]]) },
+        loadSavedServerProfiles: async () => [{ id: 'profile-A', name: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } }],
+        restoredTransferLoginFolder: async () => null, restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path,
+        isLiveOnProfile: f.readFromOriginalRender, waitForLiveProfile: f.waitForLiveProfile, setConfirmDialog: vi.fn(), connectSavedProfileForResume: vi.fn(),
+        transferQueue: { clearRestoredFlags }, logResume: vi.fn(), fireRetryCallbacks, notify, t: (key: string) => key };
+    const resume = new Function(...Object.keys(ctx), `${code}; return resumeRestoredTransfers;`)(...Object.values(ctx));
+    vi.useFakeTimers();
+    try {
+        const pending = resume(['row']);
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(notify.error).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await pending;
+    } finally { vi.useRealTimers(); }
+    expect(fireRetryCallbacks).not.toHaveBeenCalled();
+    expect(clearRestoredFlags).not.toHaveBeenCalled();
+    expect(notify.error).toHaveBeenCalledExactlyOnceWith('transfer.restoredQueueTitle', 'transfer.queuedOverlayChanged');
+
+    // A new Resume waits, and goes on when the folder opens.
+    const again = resume(['row']);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(fireRetryCallbacks).not.toHaveBeenCalled();
+    await show([{ ...sessions[0], cryptOverlay: overlay }]);
+    await again;
+    expect(fireRetryCallbacks).toHaveBeenCalledExactlyOnceWith(['row'], 'profile-A', true);
+});
+
 // #1774 CodeRabbit: an unlock lets the open connection write again, so what was
 // clicked before the lock must not start after it.
 it('leaves a restored row for a new Resume when the app was unlocked while it waited', async () => {

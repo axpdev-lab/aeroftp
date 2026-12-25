@@ -273,7 +273,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { unlockCount, unlocksSettled } from './utils/unlockCount';
-import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
+import { createFileBatchDispatcher, dispatchGuardForGesture, isInterruptibleTransfer, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
@@ -5198,8 +5198,10 @@ const App: React.FC = () => {
 
   // While a transfer runs on this connection the overlay is not locked by
   // hand: the transfer is finished or stopped first. The sync of AeroCloud
-  // and the copies between local folders do not use this connection.
-  const overlayLockBlocked = hasActiveTransfer || transferQueue.hasActiveTransfers || aeroSyncBusy
+  // and the copies between local folders do not use this connection. A transfer
+  // interrupted in an earlier session does not run until Resume: same rule as
+  // the check at the click, below.
+  const overlayLockBlocked = hasActiveTransfer || transferQueue.items.some(isInterruptibleTransfer) || aeroSyncBusy
     ? t('transfer.crossProfile.transferInProgress') : undefined;
   // Closes the overlay of this connection with `command`. The badge, the tab
   // and the Activity Log say it is locked once the backend has done it: it can

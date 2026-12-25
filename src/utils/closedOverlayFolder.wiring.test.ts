@@ -7,6 +7,8 @@ import app from '../App.tsx?raw';
 import { LOCAL, REMOTE, fixture, local } from '../components/appTransfers.testkit';
 import aeroDialog from '../components/AeroCryptUnlock.tsx?raw';
 import rcloneDialog from '../components/RcloneCryptUnlock.tsx?raw';
+import type { TransferItem } from '../components/TransferQueue';
+import { isInterruptibleTransfer } from '../components/transferQueueActions';
 import { hasActiveTransfers } from './quitApp';
 import { isWithinCryptScope, knownCryptScope, resolveBoundCryptScope } from './cryptScope';
 
@@ -64,6 +66,15 @@ describe('a lock of the open overlay', () => {
     ];
     const all = [...wipes, ['the overlay toggle', `${TOGGLE} };\nconst press = toggleActiveCryptOverlay;`]];
 
+    type Row = Pick<TransferItem, 'status' | 'restored'>;
+    /** What the queue of the page answers with these rows. */
+    const queue = (items: Row[]) => ({
+        items,
+        hasActiveTransfers: items.some((row) => row.status === 'transferring' || row.status === 'pending'),
+        hasActiveTransfersNow: () => items.some(isInterruptibleTransfer),
+    });
+    const interrupted: Row = { status: 'pending', restored: true };
+
     /** The page with the overlay of tab `a` open, and a lock whose answer the test gives. */
     function page(answer: () => Promise<unknown> = async () => 5) {
         const { state, invoke: known } = backend();
@@ -82,11 +93,11 @@ describe('a lock of the open overlay', () => {
         const running = {
             activeTransferRef: { current: null as unknown }, batchOperationPendingRef: { current: null as unknown }, transfersInFlightRef: { current: 0 },
             syncRunnerPendingRef: { current: null as unknown }, aeroSyncBusyRef: { current: false },
-            transferQueue: { hasActiveTransfers: false, hasActiveTransfersNow: () => false },
+            transferQueue: queue([]),
             hasActiveTransfer: false, aeroSyncBusy: false,
         };
         const scope = {
-            invoke, notify, ...shown, ...running, hasActiveTransfers, lockSessionCryptOverlay, humanLog: { logRaw }, t: (key: string) => key, setTimeout,
+            invoke, notify, ...shown, ...running, hasActiveTransfers, isInterruptibleTransfer, lockSessionCryptOverlay, humanLog: { logRaw }, t: (key: string) => key, setTimeout,
             activeBoundRemoteScope: '/B', activeSessionId: 'a', latestActiveSessionId: () => live.tab, sessions: [{ id: 'a', cryptOverlayKind: 'aerocrypt' }],
             aeroCryptVaultId: 'v', quotaConnectionRef: { current: 1 }, useRef: <T,>(current: T) => ({ current }), overlayBadgeDecrypting: false,
             captureGuiTarget: async (check: () => void) => { check(); return invoke('provider_gui_target_epoch'); }, QueuedTargetChangedError: Error,
@@ -147,7 +158,10 @@ describe('a lock of the open overlay', () => {
     });
     it.each([
         ['hasActiveTransfer', { hasActiveTransfer: true }],
-        ['the queue', { transferQueue: { hasActiveTransfers: true } }],
+        ['a running row of the queue', { transferQueue: queue([{ status: 'transferring' }]) }],
+        ['a waiting row of the queue', { transferQueue: queue([{ status: 'pending' }]) }],
+        ['a row that runs next to an interrupted one', { transferQueue: queue([interrupted, { status: 'transferring' }]) }],
+        ['an interrupted row resumed', { transferQueue: queue([{ status: 'pending', restored: false }]) }],
         ['a sync', { aeroSyncBusy: true }],
     ])('is shown as not possible during %s, everywhere it can be pressed', async (_, during) => {
         const on = page();
@@ -159,6 +173,15 @@ describe('a lock of the open overlay', () => {
         const menu = part('  const showCryptBadgeMenu = ', "      if (kind === 'aerocrypt') {");
         expect(menu).toMatch(/action: \(\) => toggleActiveCryptOverlay\(\),\s+offDuringTransfer: lit,/);
         expect(menu).toMatch(/action: \(\) => void hardLockActiveCryptOverlay\(\),\s+offDuringTransfer: true,/);
+    });
+    // Seen live before 4.3.0: a transfer interrupted by closing the app is back
+    // in the queue, still, and the lock was off until Resume or Discard.
+    it('is possible, and shown so, with only transfers interrupted in an earlier session', async () => {
+        const on = page();
+        Object.assign(on.scope, { transferQueue: queue([interrupted, { status: 'staged' }, { status: 'completed' }, { status: 'error' }]) });
+        expect(await run(part('  const overlayLockBlocked = ', '  const cryptLockInFlightRef = '), 'return overlayLockBlocked;', on.scope)).toBeUndefined();
+        await press(all[3][1], on);
+        expect(on.live.locks).toEqual([['provider_lock_crypt_overlay', { expectedGuiTarget: 4 }]]);
     });
     it('pressed twice asks once', async () => {
         const on = page();
