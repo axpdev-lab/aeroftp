@@ -28655,7 +28655,8 @@ async fn walk_cloud_folder_tree(
             .await
             .map_err(|e| format!("List failed: {}", e))?;
         for entry in entries {
-            if !entry.is_dir {
+            // A link to a folder is left out of the sync, so it is no choice.
+            if !entry.is_walkable_dir() {
                 continue;
             }
             let child = format!("{}/{}", path.trim_end_matches('/'), entry.name);
@@ -47112,6 +47113,18 @@ mod legacy_ftp_walk_tests {
             assert_eq!(paths, ["a.txt", "d", "d/b.txt"], "{case}");
             assert_eq!(scan.list_errors, refused, "{case}: {scan:?}");
         }
+    }
+
+    /// AeroCloud leaves a link to a folder out of the sync, so the picker does
+    /// not offer it, nor what it leads to.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_does_not_go_into_a_link() {
+        let mut provider = crate::sync_core::scan::tests::folder_link_listing();
+        let rows = walk_cloud_folder_tree(&mut provider, "/root", 5, &[])
+            .await
+            .unwrap();
+        let paths: Vec<&str> = rows.iter().filter_map(|row| row["path"].as_str()).collect();
+        assert_eq!(paths, ["real"]);
     }
 
     /// The AeroCloud selective-sync picker builds each folder's path from the

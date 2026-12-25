@@ -785,6 +785,49 @@ async fn doubled_part<P: StorageProvider + ?Sized>(
     Ok(None)
 }
 
+/// The first folder above `key`, a path under `remote_root`, that is a link on
+/// the server. A request by path goes through it, to files that can lie outside
+/// the sync folder, so the pass leaves what is under it alone, as the full scan
+/// does. Asked only of the servers that have links, one `stat` per folder. The
+/// path itself is not asked about: the caller reads it anyway.
+async fn link_above<P: StorageProvider + ?Sized>(
+    provider: &mut P,
+    remote_root: &str,
+    key: &str,
+    asked: &mut HashMap<String, bool>,
+) -> Result<Option<String>, String> {
+    if !matches!(
+        provider.provider_type(),
+        ProviderType::Sftp
+            | ProviderType::Scp
+            | ProviderType::Ftp
+            | ProviderType::Ftps
+            | ProviderType::Local
+    ) {
+        return Ok(None);
+    }
+    for (end, _) in key.match_indices('/') {
+        let folder = &key[..end];
+        let is_link = match asked.get(folder) {
+            Some(is_link) => *is_link,
+            None => {
+                // Not there yet, so neither is anything under it.
+                let Some(entry) =
+                    remote_state(provider, &format!("{remote_root}/{folder}")).await?
+                else {
+                    return Ok(None);
+                };
+                asked.insert(folder.to_string(), entry.is_symlink);
+                entry.is_symlink
+            }
+        };
+        if is_link {
+            return Ok(Some(folder.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// The remote copy as the full scan's listing would describe it.
 fn remote_info(key: &str, path: &str, entry: &RemoteEntry) -> FileInfo {
     FileInfo {
@@ -1141,7 +1184,9 @@ impl CloudService {
         let remote_keys = crate::sync::RemoteKeyIndex::build(&index);
         let mut alias_listings = HashMap::new();
         let mut listed = DoubledNames::new();
-        let mut doubled: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        let mut folders = HashMap::new();
+        // What the pass leaves alone on both sides, and whether it is a folder.
+        let mut left_alone: BTreeMap<String, Option<bool>> = BTreeMap::new();
         for (key, local) in &work {
             // The watcher key is the local spelling. A file the baseline
             // already names is read at that object's spelling. A new child
@@ -1170,13 +1215,26 @@ impl CloudService {
             let remote_path = format!("{remote_root}/{remote_key}");
             let state = match doubled_part(provider, &remote_root, &remote_key, &mut listed).await {
                 Ok(Some((path, is_dir))) => {
-                    doubled.insert(path, is_dir);
+                    left_alone.insert(path, is_dir);
                     continue;
                 }
-                Ok(None) => remote_state(provider, &remote_path).await,
+                Ok(None) => {
+                    match link_above(provider, &remote_root, &remote_key, &mut folders).await {
+                        Ok(Some(link)) => {
+                            left_alone.insert(link, Some(true));
+                            continue;
+                        }
+                        Ok(None) => remote_state(provider, &remote_path).await,
+                        Err(e) => Err(e),
+                    }
+                }
                 Err(e) => Err(e),
             };
             match state {
+                Ok(Some(entry)) if entry.is_dir && !entry.is_walkable_dir() => {
+                    left_alone.insert(remote_key.to_string(), Some(true));
+                    continue;
+                }
                 Ok(Some(entry)) => {
                     remotes.insert(
                         remote_key.to_string(),
@@ -1213,7 +1271,7 @@ impl CloudService {
         let bound = Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
         let mut left_out = SkippedEntry::left_out_of(&bound, &Default::default());
         left_out.extend(
-            doubled
+            left_alone
                 .into_iter()
                 .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
         );
@@ -1479,7 +1537,11 @@ impl CloudService {
         let from = format!("{remote_root}/{}", rename.from);
         let to = format!("{remote_root}/{}", rename.to);
         let mut listed = DoubledNames::new();
+        let mut folders = HashMap::new();
         for key in [&rename.from, &rename.to] {
+            if let Some(link) = link_above(provider, remote_root, key, &mut folders).await? {
+                return Err(format!("'{link}' is a link on the server"));
+            }
             if let Some((path, _)) = doubled_part(provider, remote_root, key, &mut listed).await? {
                 return Err(format!("the server holds '{path}' more than once"));
             }
@@ -1497,6 +1559,9 @@ impl CloudService {
                 .map_err(|e| e.to_string())?;
         }
         match remote_state(provider, &from).await? {
+            Some(entry) if entry.is_dir && !entry.is_walkable_dir() => {
+                return Err("the remote copy is a link".to_string())
+            }
             Some(entry) if entry.is_dir == rename.is_dir => {}
             Some(_) => return Err("the remote copy is of another kind".to_string()),
             None => return Err("the remote copy is gone".to_string()),

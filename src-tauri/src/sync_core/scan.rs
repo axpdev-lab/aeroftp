@@ -4643,6 +4643,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// `/root` with a real folder and a link to a folder, one file in each.
+    pub(crate) fn folder_link_listing() -> WalkTreeProvider {
+        use crate::providers::RemoteEntry;
+        let file = |path: &str| RemoteEntry::file("f.txt".to_string(), path.to_string(), 4);
+        let dir = |name: &str| RemoteEntry::directory(name.to_string(), format!("/root/{name}"));
+        let mut link = dir("link");
+        link.is_symlink = true;
+        link.link_target = Some("/etc".to_string());
+        WalkTreeProvider::new(
+            std::collections::HashMap::from([
+                ("/root".to_string(), vec![dir("real"), link]),
+                ("/root/real".to_string(), vec![file("/root/real/f.txt")]),
+                ("/root/link".to_string(), vec![file("/root/link/f.txt")]),
+            ]),
+            false,
+        )
+    }
+
     /// The six defects: a folder listed inside itself (Swift's old
     /// listing), a folder listed as `/` (ImageKit's), a folder named twice,
     /// a file named twice, a folder outside the root and a file outside the

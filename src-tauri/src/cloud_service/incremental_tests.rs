@@ -50,6 +50,8 @@ struct RemoteState {
     /// Paths the server holds two objects at: `list` gives both, each with its
     /// id, and every other call reaches one.
     twice: BTreeSet<String>,
+    /// Folders in `dirs` that are links on the server.
+    links: BTreeSet<String>,
     uploads: Vec<String>,
     downloads: Vec<String>,
     deletes: Vec<String>,
@@ -315,7 +317,9 @@ impl StorageProvider for MemRemote {
                 .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string());
             Ok(entry)
         } else if state.dirs.contains(path) {
-            Ok(RemoteEntry::directory(name, path.to_string()))
+            let mut entry = RemoteEntry::directory(name, path.to_string());
+            entry.is_symlink = state.links.contains(path);
+            Ok(entry)
         } else {
             Err(not_found(path))
         }
@@ -2655,6 +2659,91 @@ async fn a_path_the_server_holds_twice_is_left_to_the_user() {
     sent.sort();
     assert_eq!(sent, ["/remote/new.txt", "/remote/single.txt"]);
     for key in ["edited.txt", "deleted.txt", "old.txt"] {
+        let entry = |index: &SyncIndex| {
+            let entry = &index.files[key];
+            (entry.size, entry.modified)
+        };
+        assert_eq!(entry(&saved), entry(&before), "{key}");
+    }
+}
+
+/// Between two full scans, a change under a folder that is a link on the
+/// server does not go through it: no upload, deletion or rename there, the link
+/// is named as left out, its baseline stays, and the rest of the pass goes on.
+#[tokio::test]
+async fn a_change_under_a_folder_link_on_the_server_stays_here() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    for key in ["linked/edited", "linked/deleted", "linked/old", "moved.txt"] {
+        synced(&mut index, &remote, root.path(), key, b"synced");
+    }
+    {
+        let mut state = remote.state();
+        for link in ["/remote/linked", "/remote/alone"] {
+            state.dirs.insert(link.into());
+            state.links.insert(link.into());
+        }
+        state.dirs.insert("/remote/real".into());
+    }
+    let before = index.clone();
+    let path = |name: &str| root.path().join(name);
+    std::fs::write(path("linked/edited"), b"edited here").unwrap();
+    std::fs::remove_file(path("linked/deleted")).unwrap();
+    std::fs::rename(path("linked/old"), path("linked/new")).unwrap();
+    std::fs::rename(path("moved.txt"), path("linked/moved.txt")).unwrap();
+    std::fs::create_dir(path("alone")).unwrap();
+    std::fs::create_dir(path("real")).unwrap();
+    std::fs::write(path("real/sent.txt"), b"sent").unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &[
+                "linked/edited",
+                "linked/deleted",
+                "linked/old",
+                "linked/new",
+                "moved.txt",
+                "linked/moved.txt",
+                "alone",
+                "real/sent.txt",
+            ],
+            &[
+                ("linked/old", "linked/new"),
+                ("moved.txt", "linked/moved.txt"),
+            ],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let (run, saved) = execute(&config, work(prep), &mut remote, None).await;
+    let (result, failed) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(failed.is_empty());
+    let named: Vec<&str> = result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(named, ["alone", "linked"]);
+    let state = remote.state();
+    assert_eq!(state.renames, Vec::<(String, String)>::new());
+    assert_eq!(state.uploads, ["/remote/real/sent.txt"]);
+    assert!(
+        state
+            .deletes
+            .iter()
+            .all(|p| !p.starts_with("/remote/linked/")),
+        "{:?}",
+        state.deletes
+    );
+    for key in ["linked/edited", "linked/deleted", "linked/old"] {
+        assert_eq!(state.files[&format!("/remote/{key}")].0, b"synced", "{key}");
         let entry = |index: &SyncIndex| {
             let entry = &index.files[key];
             (entry.size, entry.modified)

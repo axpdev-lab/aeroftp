@@ -4533,6 +4533,25 @@ impl CloudService {
                     }
                 }
 
+                // A link to a folder is not followed, as in every other walk:
+                // what it leads to can lie outside the sync folder, and a
+                // cycle would copy it here and write or delete in it there.
+                // The path stays out of the cycle on both sides, with what an
+                // earlier cycle synced through it.
+                if entry.is_dir && !entry.is_walkable_dir() && !is_excluded {
+                    tracing::warn!(
+                        "Remote scan: skipping link {} -> {}: not followed",
+                        relative_path,
+                        entry.link_target.as_deref().unwrap_or("?")
+                    );
+                    boundaries.links.push(crate::sync_core::scan::SkippedLink {
+                        rel_path: relative_path,
+                        link_target: entry.link_target,
+                        is_dir: Some(true),
+                    });
+                    continue;
+                }
+
                 // A walk-only directory is not listed; its children decide alone.
                 if decision == crate::sync_ignore::ScanDecision::Keep {
                     // P1-6: Cap file index at 100K to prevent unbounded memory growth.
@@ -12854,6 +12873,9 @@ pub(crate) mod baseline_tests {
         on_before_download: Option<Arc<dyn Fn() + Send + Sync>>,
         on_after_download: Option<Arc<dyn Fn() + Send + Sync>>,
         on_after_upload: Option<Arc<dyn Fn() + Send + Sync>>,
+        /// Folders listed as links: what `stored` holds under one is what the
+        /// link leads to.
+        links: Vec<String>,
     }
 
     impl MemoryProvider {
@@ -12933,7 +12955,10 @@ pub(crate) mod baseline_tests {
             }
             out.extend(folders.into_iter().map(|folder| {
                 let path = format!("{prefix}{folder}");
-                ProviderRemoteEntry::directory(folder, path)
+                let is_symlink = self.links.contains(&path);
+                let mut entry = ProviderRemoteEntry::directory(folder, path);
+                entry.is_symlink = is_symlink;
+                entry
             }));
             Ok(out)
         }
@@ -18815,6 +18840,116 @@ pub(crate) mod baseline_tests {
             assert!(!there("off.txt"), "setup: a real deletion propagates");
             assert!(there("moved.txt"), "a link here deleted the remote copy");
             assert!(local.path().join("moved.txt").is_symlink());
+        });
+    }
+
+    /// A link to a folder on the server is not followed: what it leads to is
+    /// not downloaded, and what an earlier version synced through it is not
+    /// read as deleted: nothing under it is replaced, deleted or sent on either
+    /// side, whichever way the pair syncs, and its baseline stays. The link is
+    /// named, in the preview and in the run. The sync folder may be a link
+    /// itself, and the rest of the cycle goes on, a real deletion included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_link_on_the_server_is_named_and_never_followed() {
+        with_scratch_index(async {
+            for direction in [
+                CompareDirection::Bidirectional,
+                CompareDirection::LocalToRemote,
+                CompareDirection::RemoteToLocal,
+            ] {
+                let case = format!("{direction:?}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                std::fs::create_dir(local.path().join("linked")).unwrap();
+                let behind_link = ["linked/edited", "linked/gone", "linked/same"];
+                for name in behind_link.iter().chain(&["keep.txt", "off.txt"]) {
+                    std::fs::write(local.path().join(name), name).unwrap();
+                }
+                let first =
+                    full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(first.errors.is_empty(), "{case}: {:?}", first.errors);
+                assert_eq!(first.file_details.len(), 5, "{case}");
+
+                let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+                provider.links = vec![GONE_REMOTE.into(), there("linked"), there("alone")];
+                provider.put(&there("alone/secret"), b"outside the sync folder");
+                provider.put(&there("linked/new"), b"new behind the link");
+                std::fs::remove_file(local.path().join("off.txt")).unwrap();
+                std::fs::remove_file(local.path().join("linked/gone")).unwrap();
+                std::fs::write(local.path().join("linked/edited"), b"edited here").unwrap();
+                std::fs::write(local.path().join("linked/created"), b"created here").unwrap();
+                let behind = |provider: &MemoryProvider| {
+                    let mut rows: Vec<_> = provider
+                        .stored
+                        .iter()
+                        .filter(|(path, _)| {
+                            path.starts_with(&there("linked/"))
+                                || path.starts_with(&there("alone/"))
+                        })
+                        .map(|(path, row)| (path.clone(), row.clone()))
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                let before = behind(&provider);
+
+                let config = CloudConfig {
+                    sync_direction: direction,
+                    preserve_remote_deletes: false,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                let svc = CloudService::new();
+                svc.init(config.clone()).await;
+                let preview = svc
+                    .preview_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                let run = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                // As after a restart, on the baseline the run saved.
+                let again = full_cycle(&mut provider, config).await;
+                for (step, result) in [("preview", &preview), ("run", &run), ("again", &again)] {
+                    assert!(
+                        result.errors.is_empty(),
+                        "{case} {step}: {:?}",
+                        result.errors
+                    );
+                    let mut named: Vec<&str> = result
+                        .skipped_details
+                        .iter()
+                        .filter(|entry| entry.left_out)
+                        .map(|entry| entry.path.as_str())
+                        .collect();
+                    named.sort();
+                    assert_eq!(named, ["alone", "linked"], "{case} {step}");
+                }
+                if direction == CompareDirection::Bidirectional {
+                    assert_eq!(run.deleted, 1, "only off.txt is a deletion");
+                    assert!(!provider.stored.contains_key(&there("off.txt")));
+                }
+                assert_eq!(behind(&provider), before, "{case}: went through the link");
+                for name in ["alone", "linked/new", "linked/gone"] {
+                    assert!(!local.path().join(name).exists(), "{case}: {name}");
+                }
+                for (name, content) in [
+                    ("linked/edited", "edited here"),
+                    ("linked/created", "created here"),
+                    ("linked/same", "linked/same"),
+                ] {
+                    let kept = std::fs::read_to_string(local.path().join(name)).unwrap();
+                    assert_eq!(kept, content, "{case}: {name}");
+                }
+                let root = local.path().to_string_lossy().into_owned();
+                let index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                for name in behind_link {
+                    assert!(index.files.contains_key(name), "{case}: baseline of {name}");
+                }
+            }
         });
     }
 
