@@ -242,12 +242,12 @@ it('leaves a restored row for a new Resume when the app was unlocked while it wa
 // Bam on #1774: a Resume covers several servers, and the count was taken anew
 // for each, so a group reached after the unlock started without a new click.
 describe('a Resume of several servers', () => {
-    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean, wait: () => boolean | Promise<boolean> = () => true, connect: () => boolean = () => true) => {
+    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean, wait: () => boolean | Promise<boolean> = () => true, connect: () => boolean = () => true, encrypted = false, rows = 1, screen = new Set(['A'])) => {
         const source = block('  const resumeRestoredTransfers =', '  // Two-level cancel:');
         const code = (await transformWithOxc(source, 'resume-all.ts')).code;
-        const live = new Set(['A']);
+        const live = screen;
         const fired: string[] = [];
-        const ctx = { unlockCount, unlocksSettled, groupIdsByProfileId: () => order.map(id => ({ profileId: id, ids: [`row-${id}`] })),
+        const ctx = { unlockCount, unlocksSettled, groupIdsByProfileId: () => order.map(id => ({ profileId: id, ids: Array(rows).fill(`row-${id}`) })),
             journalDescriptorsRef: { current: new Map(order.map(id => [`row-${id}`, { remote_path: '/f' }])) }, isConnected: true,
             loadSavedServerProfiles: async () => [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }], isLiveOnProfile: (id: string) => live.has(id),
             restoredTransferLoginFolder: async () => null, restoredTransferCryptScope: async () => null, restoredTransferRequiresOverlay: async () => false,
@@ -261,6 +261,7 @@ describe('a Resume of several servers', () => {
             },
             transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks: (ids: string[]) => { fired.push(...ids); },
             notify: { error: vi.fn() }, t: (key: string) => key };
+        Object.assign(ctx, { restoredTransferRequiresOverlay: async () => encrypted });
         await new Function(...Object.keys(ctx), `${code}; return resumeRestoredTransfers;`)(...Object.values(ctx))(order.map(id => `row-${id}`));
         return { fired, errors: ctx.notify.error.mock.calls };
     };
@@ -274,8 +275,22 @@ describe('a Resume of several servers', () => {
     // ran out, and the row stayed where it was without a word.
     it('says that a row was not started when the wait ran out after an unlock', async () => {
         expect(await resumeAll(['A'], 'cancel', false, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
-        expect(await resumeAll(['A'], 'cancel', false, () => false)).toEqual({ fired: [], errors: [] });
         expect(await resumeAll(['B'], 'connect', false, undefined, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
+    });
+    // Seen live before 4.3.0: a profile that opens outside its encrypted folder
+    // does not unlock it at connect, and the rows stayed there without a word.
+    it('says once why the rows of a server were not started when its overlay stayed locked', async () => {
+        const locked = [['transfer.restoredQueueTitle', 'transfer.queuedOverlayChanged']];
+        expect(await resumeAll(['A'], 'cancel', false, () => false, undefined, true, 3)).toEqual({ fired: [], errors: locked });
+        expect(await resumeAll(['B'], 'connect', false, () => false, undefined, true)).toEqual({ fired: [], errors: locked });
+    });
+    it('says that the connection changed when the server is no longer the one on screen', async () => {
+        const left = [['transfer.restoredQueueTitle', 'toast.remoteTargetChanged']];
+        for (const encrypted of [true, false]) {
+            const screen = new Set(['A']);
+            const leaves = () => { screen.clear(); return false; };
+            expect(await resumeAll(['A'], 'cancel', false, leaves, undefined, encrypted, 3, screen)).toEqual({ fired: [], errors: left });
+        }
     });
     // CodeRabbit on #1774: an account switch ends the Resume as well, and the
     // message named only the lock.
@@ -402,7 +417,8 @@ it('resumes a plaintext entry beside an island under the login folder without wa
         profile: { name: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', aeroCryptOverlay: { enabled: true, remoteScope: '' } },
         journalDescriptorsRef: { current: new Map([['crypt', { remote_path: '/home/u/docs/opaque' }], ['plain', { remote_path: '/home/u/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder, waitForLiveProfile,
-        transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks };
+        transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks,
+        isLiveOnProfile: () => true, notify: { error: vi.fn() }, t: (key: string) => key };
     await new Function(...Object.keys(ctx), `${code}; return resumeOwnedEntries;`)(...Object.values(ctx))();
     expect(waitForLiveProfile.mock.calls).toEqual(expect.arrayContaining([['S', true], ['S', false]]));
     expect(fireRetryCallbacks.mock.calls).toEqual([[['plain'], 'S', false]]);

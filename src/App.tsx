@@ -14052,6 +14052,7 @@ const App: React.FC = () => {
       const resumeOwnedEntries = async () => {
         const loginFolder = await restoredTransferLoginFolder(profile);
         const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
+        let notStarted = false;
         await Promise.all(groupIds.map(async id => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
@@ -14063,11 +14064,22 @@ const App: React.FC = () => {
             ended = true;
             return;
           }
-          if (!live) return;
+          if (!live) {
+            notStarted = true;
+            return;
+          }
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
         }));
+        // Once for the server: its rows stay restored, for a new Resume. On the
+        // server they are for, what was missing is its open encrypted folder.
+        if (notStarted && !ended) {
+          notify.error(
+            t('transfer.restoredQueueTitle'),
+            t(isLiveOnProfile(profileId) ? 'transfer.queuedOverlayChanged' : 'toast.remoteTargetChanged'),
+          );
+        }
       };
       if (isLiveOnProfile(profileId)) {
         await resumeOwnedEntries();
