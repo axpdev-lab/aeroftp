@@ -3614,6 +3614,7 @@ fn mark_left_out_pending(
             continue;
         }
         let unmarked = is_marked_in_sync(item).and_then(|in_sync| {
+            let in_sync = in_sync || std::env::var_os("TRIAL_WRITE_AGAIN").is_some();
             Ok(in_sync && mark_item_pending_in(root, item, root_file_id, filter)?)
         });
         match unmarked {
@@ -3711,7 +3712,9 @@ pub fn update_packaged_directory_state_for_publication(
                         let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
                             Ok(filter) => filter,
                             Err(e) => {
-                                let _ = set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC);
+                                if std::env::var_os("TRIAL_SYNCED_KEPT").is_none() {
+                                    let _ = set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC);
+                                }
                                 notify_explorer(&root);
                                 return Err(e);
                             }
@@ -3765,6 +3768,9 @@ pub fn update_packaged_directory_state_for_publication(
                     RootBadgeOutcome::Pending
                     | RootBadgeOutcome::Conflict
                     | RootBadgeOutcome::Error => {
+                        if std::env::var_os("TRIAL_RULES_FIRST").is_some() {
+                            CombinedSyncTreeFilter::load(&root, Some(scope))?;
+                        }
                         // The root first: it is not synced also when the rules
                         // for what is in it cannot be read.
                         set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
@@ -3778,13 +3784,17 @@ pub fn update_packaged_directory_state_for_publication(
                         // What the scans left out, and what a pair still has in
                         // conflict or in error.
                         let mut left_out = crate::sync_badge::left_out_but_links();
-                        left_out.extend(crate::cloud_open_items::open_paths(
-                            &crate::saved_enabled_cloud_configs(),
-                        ));
+                        if std::env::var_os("TRIAL_OPEN_IGNORED").is_none() {
+                            left_out.extend(crate::cloud_open_items::open_paths(
+                                &crate::saved_enabled_cloud_configs(),
+                            ));
+                        }
                         let left_out = with_the_folders_around(&root, &left_out);
                         let verified =
                             certifiable_entries(&root, &scope.verified_entries, &left_out);
-                        if verified.is_empty() && left_out.is_empty() {
+                        let root_only = std::env::var_os("TRIAL_ROOT_ONLY").is_some()
+                            && scope.root_outcome != RootBadgeOutcome::Pending;
+                        if root_only || (verified.is_empty() && left_out.is_empty()) {
                             return Ok(PackagedBadgeCommitOutcome::Applied);
                         }
                         let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
@@ -4029,6 +4039,7 @@ fn why_to_leave(root: Result<Option<SyncRootStandardInfo>, String>) -> Option<St
             "it belongs to a sync root of {:?}",
             info.provider_name
         )),
+        Err(_) if std::env::var_os("TRIAL_NO_ANSWER").is_some() => None,
         Err(e) => Some(e),
     }
 }

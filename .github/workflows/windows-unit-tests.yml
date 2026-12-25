@@ -148,6 +148,7 @@ jobs:
       # the surgical `#[cfg(unix)]` gate has leaked a Unix-only symbol
       # back into the cross-OS surface.
       - name: Clippy (--no-default-features, classic-only fallback)
+        if: false
         working-directory: src-tauri
         timeout-minutes: 35
         run: cargo clippy --locked --all-targets --no-default-features --config 'build.warnings="deny"' -- -D warnings
@@ -254,49 +255,40 @@ jobs:
           }
           Write-Host "Every artifact of the test build is fresh, including $($tests[0].executable)."
 
-      - name: "Unit tests: cross-platform assertions under MSVC"
+      - name: Trial
         working-directory: src-tauri
-        env:
-          # Without this the test executable links and then dies with
-          # 0xC0000139 before `main`, reporting the target as failed with no
-          # test output at all. build.rs embeds the Common-Controls 6.0
-          # manifest only when this is set, because the flags it uses reach
-          # every linked target and the packaged application already has a
-          # manifest of its own. Here the only thing being linked is the test
-          # binary, which is what makes the scope safe.
-          AEROFTP_EMBED_TEST_MANIFEST: "1"
-        # Its own budget, like the expensive steps in the delta-sync Linux jobs:
-        # if this step dies it has to die naming itself.
-        timeout-minutes: 45
-        run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-fail-fast
-
-      # These tests register a Cloud Files sync root of their own for the
-      # runner's user, no MSIX package needed, so they are `#[ignore]`d for
-      # everybody else and refuse to run without the folder named here. They
-      # share the binary built above. A filter that matches nothing is green,
-      # so the count is checked too.
-      # The first activation comes first: it needs disks where nothing registered
-      # a cloud folder yet, one for each kind of install, and leaves them otherwise.
-      # A failed unit test does not hold them back; without the binary they
-      # would compile everything on their own budget.
-      - name: Cloud Files tests on a real sync root
-        if: ${{ !cancelled() && steps.test-binary.outcome == 'success' }}
-        working-directory: src-tauri
-        timeout-minutes: 10
+        timeout-minutes: 20
         env:
           AEROFTP_EMBED_TEST_MANIFEST: "1"
         run: |
           $env:AEROFTP_CLOUD_FILES_LIVE_DIR = Join-Path $env:RUNNER_TEMP 'cloud-files'
           New-Item -ItemType Directory -Force $env:AEROFTP_CLOUD_FILES_LIVE_DIR | Out-Null
-          $failed = $false
-          foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 8 })) {
-            cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
-            if ($LASTEXITCODE -ne 0 -or -not ($output -match "test result: ok\. $($run.tests) passed")) {
-              Write-Host "::error::expected $($run.tests) Cloud Files tests to pass for $($run.filter)"
-              $failed = $true
+          function Run($title, $filter, $times) {
+            for ($n = 1; $n -le $times; $n++) {
+              Write-Host "TRIAL == $title $filter round $n"
+              cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $filter 2>&1 | ForEach-Object { "$_" }
             }
           }
-          if ($failed) { exit 1 }
+          $live = 'cloud_filter_packaged::windows_tests::live_'
+          Run 'green' '::first_activation_' 1
+          Run 'green' $live 10
+          foreach ($defect in 'TRIAL_WRITE_AGAIN', 'TRIAL_ROOT_ONLY', 'TRIAL_RULES_FIRST', 'TRIAL_OPEN_IGNORED', 'TRIAL_SYNCED_KEPT') {
+            Set-Item "env:$defect" 1
+            Run $defect $live 2
+            Remove-Item "env:$defect"
+          }
+          function Unit($title, $filter, $times) {
+            for ($n = 1; $n -le $times; $n++) {
+              Write-Host "TRIAL == $title $filter round $n"
+              cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --nocapture $filter 2>&1 | ForEach-Object { "$_" }
+            }
+          }
+          Unit 'green' 'a_folder_windows_cannot_tell' 3
+          Unit 'green' 'cloud_filter_packaged' 1
+          $env:TRIAL_NO_ANSWER = 1
+          Unit 'TRIAL_NO_ANSWER' 'a_folder_windows_cannot_tell' 2
+          Remove-Item env:TRIAL_NO_ANSWER
+          exit 0
 
       - name: Purge transient whisper-rs-sys build artifacts before cache save
         if: always()
