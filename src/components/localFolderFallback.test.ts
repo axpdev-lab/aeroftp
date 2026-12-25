@@ -7,7 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { transformWithOxc } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { localFolderHere, localRootOf } from '../utils/localStartFolder';
+import { localFolderHere, localRootOf, systemRoot } from '../utils/localStartFolder';
 
 /**
  * Which local folder a tab opens on, when the saved one is not of this
@@ -29,19 +29,21 @@ function section(from: string, to: string) {
 
 const startUp = section('  useEffect(() => {\n    // Guard: only run once: loadLocalFiles deps', '\n  // Reload local files when showHiddenFiles');
 const show = section('  const showLocalFolder =', '\n  // AeroFile toggle:');
+const settle = section('  const settleLocalFolder =', '\n  // `localOnly` leaves');
 const connect = section('  const safeChangeLocalDirectory =', '\n  // Handle sync nav dialog actions');
 
 const { code } = await transformWithOxc(`function Panel(props) {
-  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, api } = props;
+  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, loadLocalCallIdRef, api } = props;
   const localFilesInitStarted = useRef(false);
   const localFilesInitDone = useRef(false);
   const SETTINGS_KEY = 'settings';
-  const secureGetWithFallback = async () => settings;
+  const secureGetWithFallback = async () => { await props.settingsRead(); return settings; };
   const setLocalFilesBootstrapped = () => {};
   const signalAppReady = props.ready;
-  const { humanLog, addRecentPath, notify, t } = props;
+  const { humanLog, addRecentPath, notify, t, rememberLastFolder, updateAppSettings, setIsTrashView } = props;
 ${startUp}
 ${show}
+${settle}
 ${connect}
   api.show = showLocalFolder;
   api.connect = safeChangeLocalDirectory;
@@ -49,36 +51,48 @@ ${connect}
 }`, 'local-folder-fallback.ts');
 
 const HOME = 'C:\\Users\\me';
-const Panel = new Function('useCallback', 'useEffect', 'useRef', 'homeDir', 'downloadDir', 'localFolderHere', 'localRootOf', `${code}; return Panel;`)(
-  useCallback, useEffect, useRef, async () => HOME, async () => `${HOME}\\Downloads`, localFolderHere, localRootOf,
+const answers = { home: async () => HOME, downloads: async () => `${HOME}\\Downloads`, settings: async () => {} };
+/** What the system answers, which a test may replace. */
+const system: typeof answers = { ...answers };
+const Panel = new Function('useCallback', 'useEffect', 'useRef', 'homeDir', 'downloadDir', 'localFolderHere', 'localRootOf', 'systemRoot', `${code}; return Panel;`)(
+  useCallback, useEffect, useRef, () => system.home(), () => system.downloads(), localFolderHere, localRootOf, () => systemRoot('Win32'),
 ) as (props: Record<string, unknown>) => null;
 
 let root: Root | null = null;
-afterEach(async () => { await act(async () => root?.unmount()); root = null; });
+afterEach(async () => { await act(async () => root?.unmount()); root = null; Object.assign(system, answers); });
+
+/** The folder the panel shows. */
+const opened = { current: '' };
 
 /** Starts App's panel on Windows, where only the folders in `existing` open. */
 async function start(settings: Record<string, unknown>, existing: string[]) {
   const errors: string[] = [];
-  const currentLocalPathRef = { current: '' };
+  const currentLocalPathRef = opened;
+  opened.current = '';
+  const loadLocalCallIdRef = { current: 0 };
   const loadLocalFiles = vi.fn(async (path: string) => {
     if (!path) return false;
+    loadLocalCallIdRef.current += 1;
     if (!/^[A-Za-z]:[\\/]|^[\\/]{2}/.test(path)) errors.push('Path must be absolute');
     else if (!existing.includes(path)) errors.push('Path does not exist');
     else { currentLocalPathRef.current = path; return true; }
     return false;
   });
   const api = {} as { show: () => Promise<void>; connect: (path: string) => Promise<string> };
+  const updateAppSettings = vi.fn(async (change: (old: object) => object) => change({ theme: 'dark' }));
+  const setIsTrashView = vi.fn();
   const notify = { warning: vi.fn(() => 'id'), error: vi.fn() };
   const props = {
-    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: { current: null }, api, notify,
-    ready: vi.fn(), humanLog: { logNavigate: vi.fn() }, addRecentPath: vi.fn(), t: (key: string) => key,
+    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: { current: null }, loadLocalCallIdRef, api, notify,
+    updateAppSettings, setIsTrashView, rememberLastFolder: settings.rememberLastFolder === true,
+    settingsRead: () => system.settings(), ready: vi.fn(), humanLog: { logNavigate: vi.fn() }, addRecentPath: vi.fn(), t: (key: string) => key,
   };
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   root = createRoot(document.createElement('div'));
   const render = () => act(async () => root!.render(createElement(Panel, { ...props, currentLocalPath: currentLocalPathRef.current })));
   await render();
   await render();
-  return { api, errors, notify, folder: () => currentLocalPathRef.current };
+  return { api, errors, notify, loadLocalFiles, loadLocalCallIdRef, setIsTrashView, updateAppSettings, folder: () => currentLocalPathRef.current };
 }
 
 describe('the local folder of a new tab on Windows', () => {
@@ -114,6 +128,76 @@ describe('the local folder of a new tab on Windows', () => {
     panel.errors.length = 0;
     await panel.api.show();
     expect(panel.errors).toEqual(['Path does not exist']);
+  });
+
+  it('keeps the folder the user opened while the start-up reads the settings', async () => {
+    const saved = { rememberLastFolder: true, lastLocalPath: 'E:\\usb', defaultLocalPath: 'D:\\Work' };
+    system.settings = async () => { opened.current = 'F:\\Photos'; };
+    const panel = await start(saved, [HOME, 'E:\\usb', 'D:\\Work']);
+    expect(panel.folder()).toBe('F:\\Photos');
+    expect(panel.loadLocalFiles).not.toHaveBeenCalled();
+  });
+
+  it('keeps the folder the user opened while the start-up asks for Downloads', async () => {
+    system.downloads = async () => { opened.current = 'F:\\Photos'; return `${HOME}\\Downloads`; };
+    expect((await start({}, [`${HOME}\\Downloads`])).folder()).toBe('F:\\Photos');
+  });
+
+  it.each([
+    ['the folder of the server', 'D:\\Work', 'D:\\Work'], ['the home folder in its place', 'E:\\gone', HOME],
+  ])('leaves Trash and remembers %s', async (_, asked, shown) => {
+    const panel = await start({ rememberLastFolder: true }, [HOME, 'D:\\Work']);
+    await expect(panel.api.connect(asked)).resolves.toBe(shown);
+    expect(panel.setIsTrashView).toHaveBeenCalledExactlyOnceWith(false);
+    expect(panel.updateAppSettings).toHaveBeenCalledOnce();
+    await expect(panel.updateAppSettings.mock.results[0].value).resolves.toEqual({ theme: 'dark', lastLocalPath: shown });
+  });
+
+  it('remembers no folder when the setting is off', async () => {
+    const panel = await start({}, [HOME]);
+    await panel.api.connect(HOME);
+    expect(panel.setIsTrashView).toHaveBeenCalledWith(false);
+    expect(panel.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it('opens the share when a home folder on a server cannot be listed', async () => {
+    system.home = async () => '\\\\server\\homes\\me';
+    const panel = await start({}, ['\\\\server\\homes']);
+    await expect(panel.api.connect('E:\\gone')).resolves.toBe('\\\\server\\homes');
+    expect(panel.folder()).toBe('\\\\server\\homes');
+  });
+
+  it('leaves the folder the user opened while the one of the server was loading', async () => {
+    const panel = await start({ rememberLastFolder: true }, [HOME, 'D:\\Work']);
+    let answer = (_opened: boolean) => {};
+    panel.loadLocalFiles.mockClear();
+    panel.loadLocalFiles.mockImplementationOnce(() => { panel.loadLocalCallIdRef.current += 1; return new Promise(resolve => { answer = resolve; }); });
+    const connecting = panel.api.connect('D:\\Work');
+    await vi.waitFor(() => expect(panel.loadLocalFiles).toHaveBeenCalledOnce());
+    // The user's folder answers first, and App discards the older answer.
+    panel.loadLocalCallIdRef.current += 1;
+    opened.current = 'F:\\Photos';
+    answer(false);
+    await expect(connecting).resolves.toBe('F:\\Photos');
+    expect(panel.loadLocalFiles).toHaveBeenCalledOnce();
+    expect(panel.notify.warning).not.toHaveBeenCalled();
+    expect(panel.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it('reports the folder still shown when nothing opens', async () => {
+    const panel = await start({}, [HOME]);
+    panel.loadLocalFiles.mockResolvedValue(false);
+    await expect(panel.api.connect('E:\\gone')).resolves.toBe(HOME);
+    expect(panel.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it('asks only for folders of this system when it names no home folder', async () => {
+    system.home = async () => { throw new Error('no home'); };
+    const panel = await start({ rememberLastFolder: true, lastLocalPath: '/home/me' }, []);
+    await panel.api.show();
+    await panel.api.connect('/home/me/site');
+    expect(panel.loadLocalFiles.mock.calls.map(([path]) => path)).toContain('C:/');
+    expect(panel.errors).not.toContain('Path must be absolute');
   });
 
   it('has no other place that opens "/" for a missing folder', () => {

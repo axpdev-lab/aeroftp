@@ -317,6 +317,43 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             expect(server.done).toEqual([]);
         });
 
+        // The user's own navigation, which names no target.
+        it.each([
+            ['the path is placed', 'placeRemotePath', []],
+            ['the target is read', 'captureGuiTarget', []],
+            ['the overlay is taken off', 'provider_clear_crypt_overlay', ['provider_clear_crypt_overlay']],
+        ])('enters no folder once cancelled while %s', async (_, step, done) => {
+            const server = backend();
+            const names = scope(server, leaving);
+            const cancel = () => { names.remoteNavCounter.current += 1; names.remoteNavInFlightRef.current = 0; };
+            const navigate = await navigation({
+                ...names,
+                placeRemotePath: async (path: string) => { if (step === 'placeRemotePath') cancel(); return path; },
+                captureGuiTarget: async (check: () => void) => { if (step === 'captureGuiTarget') cancel(); check(); return server.open.epoch; },
+                invoke: async (command: string, args?: object) => { const answer = await server.invoke(command, args); if (command === step) cancel(); return answer; },
+            });
+            expect(await navigate('/a')).toBeNull();
+            expect(server.done).toEqual(done);
+            // Inside the folder, where the overlay stays on.
+            if (step === 'placeRemotePath') {
+                expect(await navigate('/enc/sub')).toBeNull();
+                expect(server.done).toEqual([]);
+            }
+            expect(names.notify.error).not.toHaveBeenCalled();
+        });
+
+        it('takes no overlay off a tab opened while it waits for the transfers', async () => {
+            const server = backend();
+            const navigate = await navigation(scope(server, {
+                ...leaving, invoke: async (command: string, args?: object) => {
+                    if (command === 'provider_clear_crypt_overlay') server.replaced();
+                    return server.invoke(command, args);
+                },
+            }));
+            expect(await navigate('/a')).toBeNull();
+            expect(server.done).toEqual([]);
+        });
+
         it('stops when the connection is replaced right after its own step', async () => {
             const server = backend();
             const navigate = await navigation(scope(server, {

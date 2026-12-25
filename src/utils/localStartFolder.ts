@@ -17,9 +17,16 @@ export function localFolderHere(path: string, home: string): string | null {
     return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(path) ? path : null;
 }
 
-/** The root to show when not even the home folder can be listed. */
+/** The root to show when not even the home folder can be listed. A home on a
+ *  server (`\\server\homes\me`) has the share as its root. */
 export function localRootOf(home: string): string {
     const drive = /^[A-Za-z]:/.exec(home);
     if (drive) return `${drive[0]}/`;
-    return isWindowsLocalPath(home) ? home : '/';
+    if (!isWindowsLocalPath(home)) return '/';
+    return /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(home)?.[0] ?? home;
 }
+
+/** The folder that stands for the home folder when the system names none: `/`
+ *  is no absolute path on Windows. */
+export const systemRoot = (platform: string = navigator.platform): string =>
+    platform.startsWith('Win') ? 'C:/' : '/';
