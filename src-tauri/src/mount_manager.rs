@@ -1850,6 +1850,26 @@ fn request_mount_sigterm(pid: u32, send: impl FnOnce(libc::pid_t)) {
     }
 }
 
+/// Look again at the drive of a mount whose process is gone, with `id` already
+/// in STOPPING, and drop its pending cleanup once the letter is free.
+async fn recheck_pending_unmap(id: &str, pending: PendingUnmap) -> Result<(), String> {
+    let unmap_res = match pending.drain_mapped_share().await {
+        Ok(mapped_share) => {
+            finish_post_exit_unmap(id, &pending.mountpoint, mapped_share.as_deref()).await
+        }
+        Err(e) => Err(e),
+    };
+    let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+    if unmap_res.is_ok() {
+        PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+    stopping.remove(id);
+    unmap_res
+}
+
 /// [`stop_mount`] with a structured outcome, so callers never classify a stop
 /// by searching the error text (a timeout error quotes the id).
 async fn stop_mount_outcome(id: &str) -> StopOutcome {
@@ -1904,29 +1924,9 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
         StopTarget::Active(entry) => entry,
         StopTarget::Immediate(outcome) => return outcome,
         StopTarget::PendingRetry(pending) => {
-            let unmap_res = match pending.drain_mapped_share().await {
-                Ok(mapped_share) => {
-                    finish_post_exit_unmap(id, &pending.mountpoint, mapped_share.as_deref()).await
-                }
-                Err(e) => Err(e),
-            };
-            return match unmap_res {
-                Ok(()) => {
-                    let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
-                    PENDING_UNMAP
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(id);
-                    stopping.remove(id);
-                    StopOutcome::Stopped
-                }
-                Err(e) => {
-                    STOPPING
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(id);
-                    StopOutcome::Failed(e)
-                }
+            return match recheck_pending_unmap(id, pending).await {
+                Ok(()) => StopOutcome::Stopped,
+                Err(e) => StopOutcome::Failed(e),
             };
         }
     };
@@ -2039,12 +2039,30 @@ pub async fn has_mounted_drives() -> bool {
         pending_unmap.keys().cloned().collect()
     };
     for id in pending {
-        // Its process is gone: this only looks at the drive letter again.
-        if !matches!(
-            stop_mount_outcome(&id).await,
-            StopOutcome::Stopped | StopOutcome::NotRunning
-        ) {
-            return true;
+        // Its process is gone: this only looks at the drive letter again. The
+        // same mount may have been freed and started meanwhile, so it is not
+        // left to `stop_mount_outcome`, which would end the new process.
+        let left = {
+            let active = ACTIVE.lock().await;
+            let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+            let starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+            if active.contains_key(&id) || stopping.contains(&id) || starting.contains(&id) {
+                return true;
+            }
+            let left = PENDING_UNMAP
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id)
+                .cloned();
+            if left.is_some() {
+                stopping.insert(id.clone());
+            }
+            left
+        };
+        if let Some(left) = left {
+            if recheck_pending_unmap(&id, left).await.is_err() {
+                return true;
+            }
         }
     }
     false
@@ -4201,6 +4219,58 @@ mod tests {
             kills.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "its process was not told to end"
+        );
+        assert!(mounted && kept, "mounted {mounted}, kept {kept}");
+    }
+
+    /// While one letter is looked at, the other mount is freed and started again.
+    #[tokio::test]
+    async fn asking_for_mounted_drives_does_not_stop_one_started_meanwhile() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let ids = ["t-drive-restart-a", "t-drive-restart-b"];
+        let reader = std::sync::Arc::new(AsyncMutex::new(None));
+        let held = reader.clone().lock_owned().await;
+        for id in ids {
+            set_letter(id, false);
+            PENDING_UNMAP.lock().unwrap().insert(
+                id.to_string(),
+                PendingUnmap {
+                    mountpoint: "Z:".to_string(),
+                    mapped_share: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                        "http://127.0.0.1:52222".to_string(),
+                    ))),
+                    share_reader: reader.clone(),
+                },
+            );
+        }
+        let asking = tokio::spawn(has_mounted_drives());
+        let restarted = loop {
+            tokio::task::yield_now().await;
+            let stopping = STOPPING.lock().unwrap();
+            if stopping.contains(ids[0]) {
+                break ids[1];
+            }
+            if stopping.contains(ids[1]) {
+                break ids[0];
+            }
+        };
+        PENDING_UNMAP.lock().unwrap().remove(restarted);
+        let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let child = MountChild::NeverResolves(kills.clone());
+        publish_active_mount(restarted, "D", mounted_letter(child))
+            .await
+            .expect("setup: start it again");
+        drop(held);
+        let mounted = asking.await.expect("the question ends");
+        let kept = ACTIVE.lock().await.remove(restarted).is_some();
+        for id in ids {
+            PENDING_UNMAP.lock().unwrap().remove(id);
+            TEST_UNMAP_BEHAVIOR.lock().unwrap().remove(id);
+        }
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the new process was not told to end"
         );
         assert!(mounted && kept, "mounted {mounted}, kept {kept}");
     }
