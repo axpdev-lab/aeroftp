@@ -2429,6 +2429,46 @@ fn a_save_after_the_scan_shows_without_a_usn() {
     }
 }
 
+/// The change time moves in steps of the system clock, up to about 16 ms on
+/// Windows: a save in the step of the look leaves it as it is. A look right
+/// after a change asks for the content, also when the date was put back.
+#[test]
+fn a_look_right_after_a_change_asks_for_the_content() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        filetime_ticks_to_unix_nanos, VerifiedLocalProof,
+    };
+    const SECOND: i128 = 1_000_000_000;
+    // 2023-11-14 22:13:20 UTC.
+    let changed = 133_444_736_000_000_000_i64;
+    let looked_at = 1_700_000_000 * SECOND;
+    assert_eq!(filetime_ticks_to_unix_nanos(changed), looked_at, "setup");
+    let old_date = VerifiedLocalProof {
+        size: 4,
+        modified_nanos: Some(looked_at - 1_000_000 * SECOND),
+        volume_serial: Some(7),
+        file_index: Some(99),
+        usn: None,
+        content_sha256: None,
+        change_time: Some(changed),
+    };
+    for (since_the_change, hides) in [(0, true), (15_000_000, true), (60 * SECOND, false)] {
+        assert_eq!(
+            old_date.may_hide_a_later_save(looked_at + since_the_change),
+            hides,
+            "looked at {since_the_change} ns after the change"
+        );
+    }
+    let changed_long_ago = VerifiedLocalProof {
+        modified_nanos: Some(looked_at),
+        change_time: Some(changed - 600_000_000),
+        ..old_date
+    };
+    assert!(
+        !changed_long_ago.may_hide_a_later_save(looked_at),
+        "the next save moves the change time"
+    );
+}
+
 /// Where the disk says nothing but the date, a file dated around the look may
 /// get the same date from the next save: its content has to be read.
 #[test]
