@@ -47,6 +47,8 @@ pub(crate) fn arguments_text(tool: &str, so_far: &str, sent: &Value) -> Result<S
     match sent {
         Value::Null => Ok(String::new()),
         Value::String(text) => Ok(text.clone()),
+        // Says nothing: a call can open with it and its text come after.
+        Value::Object(fields) if fields.is_empty() => Ok(String::new()),
         Value::Object(_) if so_far.is_empty() => Ok(sent.to_string()),
         _ => Err(format!(
             "The arguments of the call to {} cannot be read, so it was not run.",

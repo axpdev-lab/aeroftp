@@ -1811,10 +1811,12 @@ async fn arguments_written_as_an_object_reach_the_tool() {
         // Some servers repeat the call in a last piece that has nothing more to say.
         let nothing = [of(Some(&json!(""))), of(None), of(Some(&Value::Null))];
         let repeated = [&[call.clone()], nothing.as_slice()].concat();
+        let opened = [of(Some(&json!({}))), call.clone(), of(Some(&json!({})))];
         for (streamed, reply) in [
             (false, whole(&call)),
             (true, stream(&[call.clone()])),
             (true, stream(&repeated)),
+            (true, stream(&opened)),
         ] {
             let (calls, message) = chat_turn(streamed, reply).await.unwrap();
             assert_eq!(calls[0].arguments, *want, "{sent:?}");
