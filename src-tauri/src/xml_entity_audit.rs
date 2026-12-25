@@ -44,9 +44,18 @@ const ALLOWED: &[(&str, &str, &str)] = &[];
 
 /// `source` with comments, string and char literals blanked to spaces, so a
 /// comment or a string naming `Event::GeneralRef` neither hides nor fakes an
-/// arm. A string of one word stays: it is the tag a condition asks for. Byte
-/// offsets and line breaks are kept.
+/// arm. Byte offsets and line breaks are kept.
 pub(crate) fn code_only(source: &str) -> String {
+    blanked(source, false)
+}
+
+/// [`code_only`] with the strings of one word left in: they are the tags a
+/// condition asks for.
+fn code_and_tags(source: &str) -> String {
+    blanked(source, true)
+}
+
+fn blanked(source: &str, keep_tags: bool) -> String {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
@@ -69,7 +78,7 @@ pub(crate) fn code_only(source: &str) -> String {
             }
             let end = (j + 1).min(bytes.len());
             let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
-            if bytes[i + 1..j.min(bytes.len())].iter().all(word) {
+            if keep_tags && bytes[i + 1..j.min(bytes.len())].iter().all(word) {
                 i = end;
                 continue;
             }
@@ -405,7 +414,7 @@ fn writes(body: &str) -> Vec<(String, usize)> {
     out
 }
 
-/// (function, values) for the functions in `code` (already [`code_only`])
+/// (function, values) for the functions in `code` (already [`code_and_tags`])
 /// that have an `Event::GeneralRef` arm, and whose `Event::Text` arms write
 /// values none of their reference arms write, or write under a condition no
 /// reference arm that writes the same value covers.
@@ -455,7 +464,7 @@ fn values_missing_entity_refs(code: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// (file relative to `src/`, its non-test code through [`code_only`]) for
+/// (file relative to `src/`, its non-test code through [`code_and_tags`]) for
 /// every source outside the tests.
 fn sources() -> Vec<(String, String)> {
     let root = src_dir();
@@ -472,7 +481,7 @@ fn sources() -> Vec<(String, String)> {
         if source.trim_start().starts_with("#![cfg(test)]") || rel.ends_with("_tests.rs") {
             continue;
         }
-        out.push((rel, code_only(&strip_test_modules(&source))));
+        out.push((rel, code_and_tags(&strip_test_modules(&source))));
     }
     out.sort();
     out
@@ -551,7 +560,7 @@ fn outer() -> [u8; 4] {
 fn declared(x: u8);
 "##;
     assert_eq!(
-        functions_missing_entity_refs(&code_only(source)),
+        functions_missing_entity_refs(&code_and_tags(source)),
         vec!["inner", "listing"]
     );
 }
@@ -597,7 +606,7 @@ fn through_calls() {
 }
 "##;
     assert_eq!(
-        values_missing_entity_refs(&code_only(source)),
+        values_missing_entity_refs(&code_and_tags(source)),
         vec![
             ("partial".to_string(), vec!["size".to_string()]),
             ("through_calls".to_string(), vec!["kind".to_string()]),
@@ -630,7 +639,7 @@ fn the_value_check_compares_the_conditions_of_a_shared_buffer() {
         listing("split", by_tag, r#"=> { match tag { "path" => { buf.push_str(&r); } "size" => buf.push_str(&r), _ => {} } }"#),
     ]
     .concat();
-    let found = values_missing_entity_refs(&code_only(&source));
+    let found = values_missing_entity_refs(&code_and_tags(&source));
     let expected = [
         ("guard", "buf"),
         ("inner", "buf"),
