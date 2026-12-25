@@ -38294,8 +38294,9 @@ async fn mount_list() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn mount_save_config(
     config: mount_manager::MountConfig,
+    server_chosen: Option<bool>,
 ) -> Result<mount_manager::MountConfig, String> {
-    mount_manager::upsert_config(config)
+    mount_manager::upsert_config(config, server_chosen.unwrap_or(false))
 }
 
 #[tauri::command]

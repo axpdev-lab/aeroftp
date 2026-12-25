@@ -1034,16 +1034,18 @@ fn validate_mountpoint(mp: &str) -> Result<(), String> {
     }
 }
 
-/// Save (insert or update) a mount config. A new mount, or one that gets
-/// another profile, is of the active account.
-pub fn upsert_config(mut config: MountConfig) -> Result<MountConfig, String> {
+/// Save (insert or update) a mount config. A new mount, or one whose server
+/// was chosen by this edit, is of the active account: `server_chosen` says it
+/// when the name is the same, which servers of two accounts can share.
+pub fn upsert_config(mut config: MountConfig, server_chosen: bool) -> Result<MountConfig, String> {
     config.account = crate::cloud_account::active_account()?;
     let store = CredentialStore::from_cache();
-    upsert_config_at(config, &sidecar_path(), store.as_ref())
+    upsert_config_at(config, server_chosen, &sidecar_path(), store.as_ref())
 }
 
 fn upsert_config_at(
     mut config: MountConfig,
+    server_chosen: bool,
     sidecar: &Path,
     store: Option<&CredentialStore>,
 ) -> Result<MountConfig, String> {
@@ -1077,7 +1079,7 @@ fn upsert_config_at(
     let mut registry = load_registry_strict_at(sidecar, store)?;
     if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
         // Renamed or given other options, it still names the same server.
-        if slot.profile == config.profile {
+        if !server_chosen && slot.profile == config.profile {
             config.account = slot.account.clone();
         }
         *slot = config.clone();
@@ -2973,7 +2975,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sidecar = dir.path().join("mounts.json");
         let cfg = test_mount("t-del", dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
         assert!(load_registry_strict_at(&sidecar, None)
             .unwrap()
             .mounts
@@ -3004,7 +3006,7 @@ mod tests {
         // An id that would fool a substring match on "is not running".
         let id = "backup is not running";
         let cfg = test_mount(id, dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
 
         TEST_STOP_OUTCOME
             .lock()
@@ -3053,7 +3055,7 @@ mod tests {
         let sidecar = dir.path().join("mounts.json");
         let id = "t-pending-stop";
         let cfg = test_mount(id, dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
 
         #[cfg(unix)]
         let child = tokio::process::Command::new("sleep")
@@ -3179,7 +3181,7 @@ mod tests {
         let bytes = b"{ not json".as_slice();
         std::fs::write(&path, bytes).unwrap();
 
-        let err = upsert_config_at(test_mount("m1", data.path()), &path, None).unwrap_err();
+        let err = upsert_config_at(test_mount("m1", data.path()), false, &path, None).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
@@ -3400,7 +3402,7 @@ mod tests {
         };
 
         let mount = test_mount("m1", data.path());
-        let err = upsert_config_at(mount, &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(mount, false, &sidecar, Some(&store)).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         untouched();
 
@@ -3446,8 +3448,8 @@ mod tests {
             assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
         };
 
-        let err =
-            upsert_config_at(test_mount("m1", data.path()), &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(test_mount("m1", data.path()), false, &sidecar, Some(&store))
+            .unwrap_err();
         assert!(err.contains("vault read"), "{err}");
         untouched();
 
@@ -3480,7 +3482,7 @@ mod tests {
         )
         .unwrap();
 
-        upsert_config_at(test_mount("m1", data.path()), &sidecar, Some(&store)).unwrap();
+        upsert_config_at(test_mount("m1", data.path()), false, &sidecar, Some(&store)).unwrap();
         let in_vault = registry_from_vault_store(&store).unwrap();
         assert_eq!(in_vault.mounts.len(), 1);
 
@@ -3619,7 +3621,7 @@ mod tests {
         }
         let mut changed = mount;
         changed.remote_path = "/new".into();
-        assert!(upsert_config_at(changed, &sidecar, Some(&store)).is_err());
+        assert!(upsert_config_at(changed, false, &sidecar, Some(&store)).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(
@@ -3694,7 +3696,7 @@ mod tests {
             profile: "p1".into(),
             ..test_mount("", data.path())
         };
-        let err = upsert_config_at(config.clone(), &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(config.clone(), false, &sidecar, Some(&store)).unwrap_err();
         assert!(err.contains("Mount registry write"), "{err}");
         // The vault entry is byte-identical: nothing was committed.
         assert_eq!(store.get(VAULT_REGISTRY_KEY).unwrap(), before);
@@ -3702,7 +3704,7 @@ mod tests {
         // Retry after removing the obstacle: exactly m0 + the new mount.
         std::fs::remove_dir(sidecar.with_extension("tmp")).unwrap();
         config.id = String::new();
-        upsert_config_at(config, &sidecar, Some(&store)).unwrap();
+        upsert_config_at(config, false, &sidecar, Some(&store)).unwrap();
         let after = registry_from_vault_store(&store).unwrap();
         assert_eq!(after.mounts.len(), 2, "{:?}", after.mounts);
         assert!(after.mounts.iter().any(|m| m.id == "m0"));
@@ -3771,7 +3773,7 @@ mod tests {
                         profile: format!("p{i}"),
                         ..test_mount(&format!("m{i}"), &dir)
                     };
-                    upsert_config_at(config, &sidecar, None)
+                    upsert_config_at(config, false, &sidecar, None)
                 }));
             }
             for handle in handles {
@@ -4203,8 +4205,8 @@ mod tests {
         let sidecar = dir.path().join("mounts.json");
         let id = "t-pending-unmap-retry";
         let stopped_id = "t-unrelated-stopped";
-        upsert_config_at(test_mount(id, dir.path()), &sidecar, None).unwrap();
-        upsert_config_at(test_mount(stopped_id, dir.path()), &sidecar, None).unwrap();
+        upsert_config_at(test_mount(id, dir.path()), false, &sidecar, None).unwrap();
+        upsert_config_at(test_mount(stopped_id, dir.path()), false, &sidecar, None).unwrap();
 
         // 1) Deleting an unrelated stopped mount must never run unmap even if
         // TEST_UNMAP_FAIL would fail for its id (7AXqTx).
@@ -5524,7 +5526,7 @@ mod tests {
             let sidecar = dir.path().join("mounts.json");
             let mut mount = test_mount(id, dir.path());
             mount.account = bench.key(bench.first);
-            upsert_config_at(mount, &sidecar, None).unwrap();
+            upsert_config_at(mount, false, &sidecar, None).unwrap();
             let delete = || stop_and_delete_config_with(id, &sidecar, None, || (None, 0), false);
 
             bench.activate(bench.second);

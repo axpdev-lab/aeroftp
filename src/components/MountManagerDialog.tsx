@@ -243,6 +243,9 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
     const [error, setError] = useState<string | null>(null);
     const [busy, setBusy] = useState<string | null>(null); // mount id of in-flight action
     const [draft, setDraft] = useState<MountConfig | null>(null);
+    // The draft's server was picked in this edit: another account can have one
+    // of the same name, so the name alone does not say it.
+    const serverChosen = React.useRef(false);
     const [draftSaving, setDraftSaving] = useState(false);
     const [autostartBlocked, setAutostartBlocked] = useState<string | null>(null);
     const initialDraftAppliedRef = React.useRef(false);
@@ -364,6 +367,7 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
     };
 
     const startEditDraft = (cfg: MountConfig) => {
+        serverChosen.current = false;
         setDraft({ ...cfg });
     };
 
@@ -371,7 +375,7 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         if (!draft) return;
         setDraftSaving(true);
         try {
-            const saved = await invoke<MountConfig>('mount_save_config', { config: draft });
+            const saved = await invoke<MountConfig>('mount_save_config', { config: draft, serverChosen: serverChosen.current });
             // Sync autostart with the persisted state. The OS-level entry holds
             // the folder and the options of the mount, so every save writes it
             // again; only turning it on starts the mount now. Errors here are
@@ -410,6 +414,7 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
 
     const onProfileChange = async (profileName: string) => {
         if (!draft) return;
+        serverChosen.current = true;
         const selectedProfile = profiles.find(profile => profile.name === profileName);
         const updates: Partial<MountConfig> = {
             profile: profileName,

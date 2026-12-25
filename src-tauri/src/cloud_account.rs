@@ -1587,7 +1587,7 @@ pub(crate) mod tests {
                 "an old one"
             );
 
-            let saved = upsert_config(draft).expect("setup: the mount is saved");
+            let saved = upsert_config(draft, false).expect("setup: the mount is saved");
             assert_eq!(saved.account, bench.key(bench.first));
             assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
 
@@ -1608,20 +1608,29 @@ pub(crate) mod tests {
             for deletable in [None, Some("an account that is gone")] {
                 assert_eq!(refuse_delete_of_another_account(deletable), Ok(()));
             }
-            let renamed = upsert_config(MountConfig {
-                name: "renamed".to_string(),
-                account: None,
-                ..saved.clone()
-            })
-            .unwrap();
+            let rename = |server_chosen| {
+                let renamed = MountConfig {
+                    name: "renamed".to_string(),
+                    account: None,
+                    ..saved.clone()
+                };
+                upsert_config(renamed, server_chosen).unwrap()
+            };
+            let renamed = rename(false);
             assert_eq!(renamed.name, "renamed");
             assert_eq!(renamed.account, saved.account, "a new name, the same owner");
-            let moved = upsert_config(MountConfig {
+            let chosen = rename(true);
+            assert_eq!(chosen.profile, saved.profile);
+            assert_eq!(chosen.account, bench.key(bench.second), "its own `nas`");
+            assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
+
+            bench.activate(bench.first);
+            let another = MountConfig {
                 profile: "another server".to_string(),
-                ..renamed
-            })
-            .unwrap();
-            assert_eq!(moved.account, bench.key(bench.second));
+                ..chosen
+            };
+            let moved = upsert_config(another, false).unwrap();
+            assert_eq!(moved.account, bench.key(bench.first));
             assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
             let deleted = crate::mount_manager::stop_and_delete_config("m1").await;
             assert_eq!(deleted, Ok(()), "by the account it is of");
