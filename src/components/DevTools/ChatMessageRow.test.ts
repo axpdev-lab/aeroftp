@@ -61,6 +61,13 @@ describe('the thinking of a reply', () => {
         expect(host.textContent).toContain('ai.thinkingBlock.thoughtFor {"seconds":0}');
     });
 
+    it('claims no tokens of its own: the count is the one under the reply', async () => {
+        await show({ thinking: 'hm', thinkingDuration: 3, tokenInfo: { inputTokens: 7001, outputTokens: 402, totalTokens: 7403 } });
+        const header = [...host.querySelectorAll('button')].find(button => button.textContent!.includes('thoughtFor'))!;
+        expect(header, 'setup: the header of the thinking').toBeTruthy();
+        expect(header.textContent).toBe('ai.thinkingBlock.thoughtFor {"seconds":3}');
+    });
+
     it('is over when the reply is no longer arriving', async () => {
         await show({ thinking: 'hm' }, true);
         expect(host.textContent).toContain('ai.thinkingBlock.thinking');

@@ -134,8 +134,6 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                         content={message.thinking}
                         isComplete={message.thinkingDuration !== undefined || !isStreamingRow}
                         duration={message.thinkingDuration}
-                        thinkingTokens={message.tokenInfo?.outputTokens}
-                        responseTokens={message.tokenInfo?.inputTokens}
                     />
                 )}
                 {message.webSearchUsed && (
