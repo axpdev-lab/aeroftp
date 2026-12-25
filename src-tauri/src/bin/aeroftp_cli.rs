@@ -17674,9 +17674,10 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 }
                 let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
                 if stop() {
-                    if !cli.quiet {
-                        eprintln!("pair {target}: AeroCloud was paused meanwhile, not synced");
-                    }
+                    // Said in the result too: a script must not read it as synced.
+                    total.errors.push(format!(
+                        "{target}: paused, turned off or moved meanwhile, not synced"
+                    ));
                     continue;
                 }
                 match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, Some(stop))
