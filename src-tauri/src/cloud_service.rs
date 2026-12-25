@@ -12777,7 +12777,7 @@ pub(crate) mod baseline_tests {
         // Always restore so TempDir cleanup can remove the tree.
         let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
 
-        let (files, complete) = result.expect("scan should not hard-error");
+        let (files, complete, _) = result.expect("scan should not hard-error");
         assert!(
             !complete,
             "an unstattable local entry must mark the scan incomplete"
