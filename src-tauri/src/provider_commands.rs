@@ -37637,6 +37637,65 @@ mod password_change_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The account read from another thread with the new password written and
+    /// the session not yet following it: the connection opened on it and the
+    /// AeroCloud cycle begun on it go on after the change.
+    #[test]
+    fn an_account_read_half_way_through_the_change_is_not_refused_after_it() {
+        if !in_isolated_child(
+            "provider_commands::password_change_tests::\
+             an_account_read_half_way_through_the_change_is_not_refused_after_it",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, user) = open_first_account();
+        let state = connected();
+        let mut wrong = Vec::new();
+        for (step, passwords) in [
+            ("the first password", (None, Some("pass-one"))),
+            ("another password", (Some("pass-one"), Some("pass-two"))),
+            ("no password", (Some("pass-two"), None)),
+        ] {
+            let (captured, answer) = std::sync::mpsc::channel();
+            partitions::BEFORE_THE_SESSION_FOLLOWS.set(Some(Box::new(move || {
+                let (started, reading) = std::sync::mpsc::channel();
+                let (done, finished) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    let cycle = partitions::gui_account_snapshot();
+                    let owner = GuiOwnerContext::capture();
+                    let _ = captured.send((cycle, owner));
+                    let _ = done.send(());
+                });
+                reading.recv().unwrap();
+                // A read that does not wait for the change ends in this time.
+                // One that waits ends after it: the change goes on.
+                let _ = finished.recv_timeout(std::time::Duration::from_secs(1));
+            })));
+            assert_eq!(
+                change(&state, &conn, user, passwords, || {}),
+                Ok(false),
+                "{step}"
+            );
+            assert!(
+                partitions::BEFORE_THE_SESSION_FOLLOWS.take().is_none(),
+                "setup, {step} was not read half way"
+            );
+            let (cycle, owner) = answer
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the account was not read");
+            let cycle = cycle.expect("read the account of the cycle");
+            if let Err(error) = crate::cloud_provider_factory::account_unchanged(&cycle) {
+                wrong.push(format!("{step}, an AeroCloud cycle: {error}"));
+            }
+            if let Err(error) = owner.and_then(|owner| owner.validate()) {
+                wrong.push(format!("{step}, a connection: {error}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// The change is part of what an unlock recognizes: a connection of before
     /// a first password comes back after the next lock, as any other.
     #[test]

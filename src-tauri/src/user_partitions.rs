@@ -1038,8 +1038,14 @@ pub(crate) fn gui_account_snapshot_for_test(
     }
 }
 
+/// The account in use now. Read with the session held: a password change
+/// writes the row and then the session, and a snapshot with only one of the two
+/// is neither the account before the change nor the one after
+/// ([`PASSWORD_CHANGES`]), so what was captured on it would stay refused.
 pub(crate) fn gui_account_snapshot() -> Result<GuiAccountSnapshot, String> {
-    gui_account_snapshot_from(&open_or_init_cli()?)
+    let conn = open_or_init_cli()?;
+    let _session = hold_session()?;
+    gui_account_snapshot_from(&conn)
 }
 
 pub(crate) fn with_gui_account_snapshot<T>(
@@ -11949,6 +11955,10 @@ fn write_passphrase_change(
     let mut after = gui_account_snapshot_from(&tx)?;
     tx.commit()
         .map_err(|e| format!("Change user passphrase: {e}"))?;
+    #[cfg(test)]
+    if let Some(meanwhile) = BEFORE_THE_SESSION_FOLLOWS.take() {
+        meanwhile();
+    }
     if in_use {
         let dek = change.dek;
         session.replace(
@@ -11993,6 +12003,10 @@ pub(crate) fn change_own_passphrase(
 thread_local! {
     /// What a test makes happen before [`change_own_passphrase`] writes.
     pub(crate) static WHILE_KEYS_ARE_DERIVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// What a test makes happen with the new password written and the session
+    /// still the one of before ([`write_passphrase_change`]).
+    pub(crate) static BEFORE_THE_SESSION_FOLLOWS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
 
