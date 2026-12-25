@@ -267,6 +267,32 @@ mod tests {
         );
     }
 
+    /// The record writes a default for a field the saved profile leaves out,
+    /// so a call approved from the list was refused as changed. The profile
+    /// is the same one; a start folder or a preset set since is not.
+    #[test]
+    fn the_safe_record_of_a_profile_with_fields_left_out_keeps_its_identity() {
+        use crate::ai_core::credential_provider::{profile_identity, ServerProfile};
+        let saved = json!({"id": "p", "name": "plain", "host": "h.example.com"});
+        let approved = ServerProfile::from_safe_record(&super::safe_profile_record(&saved))
+            .expect("profile")
+            .connection_identity();
+        assert_eq!(Some(&approved), profile_identity(&saved).as_ref());
+        for (field, value) in [
+            ("initialPath", "/other"),
+            ("providerId", "aruba-ftp"),
+            ("protocol", "sftp"),
+        ] {
+            let mut edited = saved.clone();
+            edited[field] = json!(value);
+            assert_ne!(
+                Some(&approved),
+                profile_identity(&edited).as_ref(),
+                "{field}"
+            );
+        }
+    }
+
     /// The safe record is what `aeroftp://profiles` hands an MCP client. A
     /// Telnyx profile saved with its API key as the user name, its address
     /// only in the endpoint option, travels with the key's label. The profile

@@ -4369,6 +4369,9 @@ const App: React.FC = () => {
               : opts?.manualTotalBytes,
             prof?.protocol ?? liveCp.protocol, prof?.providerId ?? liveCp.providerId, prof?.host ?? liveCp.server, prof?.options ?? liveCp.options,
           );
+          // A saved 0/0 is a scan of an empty server, not a figure to show: it
+          // must not hide the manual cap.
+          const hasFigure = !!q && (q.used > 0 || q.total > 0);
           const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
           // After a refused usage call the cached figure may be the one the API
           // gave before, which is no scan: only a real scan counts as the
@@ -4376,7 +4379,7 @@ const App: React.FC = () => {
           const hasScanBaseline = !!q && (usageUnavailable
             ? q.usedSource === 'scan'
             : (q.usedSource === 'scan' || q.used > 0));
-          if (q && (q.used > 0 || q.total > 0)) {
+          if (q && hasFigure) {
             const eff = resolveEffectiveQuota(q.used, q.total, manualTotal);
             if (version === quotaVersionRef.current) {
               setStorageQuota({
@@ -4392,12 +4395,12 @@ const App: React.FC = () => {
             // The user explicitly opted in. Seed the manual cap first (when
             // present), then start the recursive walk so FTP/S3/WebDAV cards
             // get their first real `used` value on this connection.
-            if (manualTotal && manualTotal > 0 && version === quotaVersionRef.current && !q) {
+            if (manualTotal && manualTotal > 0 && version === quotaVersionRef.current && !hasFigure) {
               setStorageQuota({ used: 0, total: manualTotal, free: manualTotal });
             }
             void scanUsedStorage({ automatic: true, tab, connection });
             seeded = true;
-          } else if (manualTotal && manualTotal > 0 && !q) {
+          } else if (manualTotal && manualTotal > 0 && !hasFigure) {
             // A manual cap is configured but nothing scanned yet: show
             // "- / cap" instead of clearing the StatusBar to nothing.
             if (version === quotaVersionRef.current) {

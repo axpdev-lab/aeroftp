@@ -9,6 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { s3ProviderForEndpoint, s3ProviderForHost } from '../providers/s3HostMap';
 import { ServerProfile, telnyxProfileLabel } from '../types';
 import hostedNextcloudDedupCases from '../shared/hosted-nextcloud-dedup-cases.json';
 import {
@@ -1353,6 +1354,23 @@ describe('a generic Nextcloud profile on a hosted preset domain', () => {
         expect(getStorageDedupKey(make({ id: 'x', protocol: 'webdav', providerId: 'nextcloud',
             host: 'https://murena.io.evil.example', port: 443, username: 'alice' })))
             .toMatch(/^webdav:nextcloud:/);
+    });
+
+    // A host can come from an imported file: a long run of dots before another
+    // character took a time that grew with its square.
+    it('reads a host with many dots at once, and drops only the dots it ends in', () => {
+        const hostile = `${'.'.repeat(200_000)}x`;
+        const started = performance.now();
+        expect(s3ProviderForHost(hostile)).toBeUndefined();
+        expect(s3ProviderForEndpoint(hostile)).toBeUndefined();
+        expect(hostedNextcloudPresetForHost(hostile)).toBeUndefined();
+        expect(performance.now() - started).toBeLessThan(1000);
+
+        expect(s3ProviderForHost('us-central-1.telnyxcloudstorage.com..')).toBe('telnyx');
+        expect(s3ProviderForHost('..us-central-1.telnyxcloudstorage.com')).toBe('telnyx');
+        expect(s3ProviderForHost('us-central-1.telnyxcloudstorage.com.x')).toBeUndefined();
+        expect(s3ProviderForHost('...')).toBeUndefined();
+        expect(hostedNextcloudPresetForHost('https://murena.io../')).toBe('murena');
     });
 
     // The host a key names is the host the connection reaches: for each of

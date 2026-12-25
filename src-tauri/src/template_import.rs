@@ -16,13 +16,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::bridge_shared::MAX_IMPORT_FILE_BYTES;
 use crate::credential_store::CredentialStore;
 use crate::profile_export::{ProviderSecrets, ServerProfileExport};
 use crate::profile_import_plan::{
-    lay_import_over, same_target, write_secrets_and_commit, ExistingProfileMode, ImportedSecurity,
-    SecretCommit, SecretSlots, SecretWrite,
+    lay_import_over, same_target, vault_overwritten_telnyx_keys, write_secrets_and_commit,
+    ExistingProfileMode, ImportedSecurity, SecretCommit, SecretSlots, SecretWrite,
+    STORED_SECRET_FLAGS,
 };
 use crate::profile_security::{
     make_parts_safe, make_profile_safe, new_relaxations, security_relaxations_of, KeptRelaxation,
@@ -365,6 +367,21 @@ struct PlannedBlock {
     existing_target_digest: Option<String>,
     reset_target_secrets: bool,
     duplicate_in_template: bool,
+    /// Why the block cannot be imported over the profile of its name. It stops
+    /// the import only when the block is one of those chosen.
+    refusal: Option<String>,
+}
+
+/// Reads the secret saved for the profile of an id.
+type SavedSecret<'a> = dyn Fn(&str) -> Result<Option<Zeroizing<String>>, String> + 'a;
+
+/// The secret of profile `id` as its connection reads it.
+fn saved_secret_of(
+    store: &CredentialStore,
+    user: i64,
+    id: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    user_partitions::resolve_credential_for_user(store, user, &format!("server_{id}"))
 }
 
 fn build_plan(
@@ -372,7 +389,8 @@ fn build_plan(
     current: &[Value],
     existing_mode: ExistingProfileMode,
     relax_policy: &RelaxationPolicy,
-) -> Vec<PlannedBlock> {
+    saved_secret: &SavedSecret<'_>,
+) -> Result<Vec<PlannedBlock>, String> {
     let existing_name_strs: Vec<&str> = current
         .iter()
         .filter_map(|p| p.get("name").and_then(Value::as_str))
@@ -466,6 +484,17 @@ fn build_plan(
             }
         };
 
+        let same_account = match matched {
+            Some(existing) if action == TemplatePlannedAction::Replace => {
+                written_name_of_same_account(existing, &server, &template_username, saved_secret)
+            }
+            _ => Ok(None),
+        };
+        let (written_name, refusal) = match same_account {
+            Ok(name) => (name, None),
+            Err(why) => (None, Some(why)),
+        };
+
         let mut security = None;
         if action != TemplatePlannedAction::Skip {
             let mut relaxations = security_relaxations_of(
@@ -481,7 +510,7 @@ fn build_plan(
             if action == TemplatePlannedAction::Replace {
                 if let Some(existing) = matched {
                     let incoming = serde_json::to_value(&server).unwrap_or(Value::Null);
-                    if same_target_apart_from_relaxations(existing, &incoming, &template_username) {
+                    if same_target_apart_from_relaxations(existing, &incoming, written_name) {
                         relaxations = new_relaxations(relaxations, existing);
                     }
                 }
@@ -508,7 +537,7 @@ fn build_plan(
         let same_as_existing = action == TemplatePlannedAction::Replace
             && matched.is_some_and(|existing| {
                 let incoming_value = serde_json::to_value(&server).unwrap_or(Value::Null);
-                same_saved_target(existing, &incoming_value, &template_username)
+                same_saved_target(existing, &incoming_value, written_name)
             });
         let reset_target_secrets =
             action == TemplatePlannedAction::Replace && matched.is_some() && !same_as_existing;
@@ -523,7 +552,12 @@ fn build_plan(
                 (SecretDisposition::None, Some(note.to_string()))
             }
             TemplatePlannedAction::Replace => {
-                if matched.is_some() {
+                if refusal.is_some() {
+                    (
+                        SecretDisposition::None,
+                        Some("account not confirmed".to_string()),
+                    )
+                } else if matched.is_some() {
                     if server.credential.is_some() {
                         (
                             SecretDisposition::NewCredential,
@@ -599,6 +633,7 @@ fn build_plan(
             existing_target_digest,
             reset_target_secrets,
             duplicate_in_template,
+            refusal,
         });
     }
 
@@ -625,7 +660,7 @@ fn build_plan(
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
@@ -686,26 +721,74 @@ fn canonical_json_sha256(value: &Value) -> String {
 fn same_target_apart_from_relaxations(
     existing: &Value,
     incoming: &Value,
-    template_username: &str,
+    written_name: Option<&str>,
 ) -> bool {
     let safe = |profile: &Value| {
         let mut profile = profile.clone();
         make_profile_safe(&mut profile, &[]);
         profile
     };
-    same_saved_target(&safe(existing), &safe(incoming), template_username)
+    same_saved_target(&safe(existing), &safe(incoming), written_name)
 }
 
-/// [`same_target`], with the user name also as the template writes it. The key
-/// of a Telnyx block becomes the profile's secret and its label the user name;
-/// a profile saved with the block's own `access_key_id` beside that key (a name
-/// that is no key) is still the profile the template describes.
-fn same_saved_target(existing: &Value, incoming: &Value, template_username: &str) -> bool {
-    same_target(existing, incoming) || {
-        let mut as_written = incoming.clone();
-        as_written["username"] = Value::String(template_username.to_string());
-        same_target(existing, &as_written)
+/// [`same_target`], with the user name also as the template writes it, for a
+/// profile [`written_name_of_same_account`] found to hold the block's key.
+fn same_saved_target(existing: &Value, incoming: &Value, written_name: Option<&str>) -> bool {
+    same_target(existing, incoming)
+        || written_name.is_some_and(|name| {
+            let mut as_written = incoming.clone();
+            as_written["username"] = Value::String(name.to_string());
+            same_target(existing, &as_written)
+        })
+}
+
+/// The block's own `access_key_id`, when `existing` was saved with it beside
+/// the very key the template brings. That key becomes the secret of a Telnyx
+/// profile and its label the user name, so the two profiles name one account
+/// in two ways. A name that is no key proves no account by itself: the keys
+/// are compared, and another key is another account, whose import must not
+/// keep the secrets of this one. A saved key that cannot be read answers
+/// neither way, so the block is refused rather than delete secrets or leave
+/// them to another account; a profile that never had any is just another one.
+fn written_name_of_same_account<'a>(
+    existing: &Value,
+    server: &ServerProfileExport,
+    template_username: &'a str,
+    saved_secret: &SavedSecret<'_>,
+) -> Result<Option<&'a str>, String> {
+    let incoming = serde_json::to_value(server).unwrap_or(Value::Null);
+    if same_target_apart_from_relaxations(existing, &incoming, None)
+        || !same_target_apart_from_relaxations(existing, &incoming, Some(template_username))
+    {
+        return Ok(None);
     }
+    let id = existing.get("id").and_then(Value::as_str).unwrap_or("");
+    let why = match saved_secret(id) {
+        Ok(Some(saved)) => {
+            let key = crate::bridge_shared::telnyx_api_key(template_username, Some(saved.as_str()));
+            return Ok((key == server.credential.as_deref()).then_some(template_username));
+        }
+        Ok(None) => {
+            let holds_secrets = existing
+                .get("aeroCryptOverlay")
+                .is_some_and(|v| !v.is_null())
+                || STORED_SECRET_FLAGS
+                    .iter()
+                    .any(|flag| existing.get(*flag).and_then(Value::as_bool) == Some(true));
+            if !holds_secrets {
+                return Ok(None);
+            }
+            "it has none saved".to_string()
+        }
+        Err(e) => e,
+    };
+    Err(format!(
+        "The key of template block '{}' could not be compared with the one saved in the profile \
+         of that name ({why}), so they may be two accounts and it is not imported over that one. \
+         Leave the block out, save the key in that profile and try again, or import without \
+         overwriting.",
+        server.name
+    ))
 }
 
 fn existing_target_digest_projection(matched: &Value) -> String {
@@ -778,6 +861,7 @@ fn compute_plan_digest_sha256(
                 "needsSecretFormChoice": entry.row.needs_secret_form_choice,
                 "secretChoiceInherited": entry.row.secret_choice_inherited,
                 "resetTargetSecrets": entry.reset_target_secrets,
+                "refused": entry.refusal.is_some(),
                 "relaxationResetKeys": relaxation_reset_keys,
                 "relaxationKeptKeys": relaxation_kept_keys,
             })
@@ -792,10 +876,39 @@ fn compute_plan_digest_sha256(
 
 /// Preview what a configuration template would import against `current` without
 /// touching the vault or profile partition.
+///
+/// No saved secret is read: a block that can only be told from the profile it
+/// overwrites by its key gets a warning, and cannot be imported
+/// ([`preview_template_for_user`]).
 pub fn preview_template_with_current(
     input: &TemplateInput,
     options: &TemplatePreviewOptions,
     current: &[Value],
+) -> Result<TemplatePreviewReport, String> {
+    preview_with_secrets(input, options, current, &|_| {
+        Err("the vault is not open".to_string())
+    })
+}
+
+/// [`preview_template_with_current`] for `user`'s profiles, whose saved keys
+/// are read as the import reads them.
+pub fn preview_template_for_user(
+    store: &CredentialStore,
+    user: i64,
+    input: &TemplateInput,
+    options: &TemplatePreviewOptions,
+    current: &[Value],
+) -> Result<TemplatePreviewReport, String> {
+    preview_with_secrets(input, options, current, &|id| {
+        saved_secret_of(store, user, id)
+    })
+}
+
+fn preview_with_secrets(
+    input: &TemplateInput,
+    options: &TemplatePreviewOptions,
+    current: &[Value],
+    saved_secret: &SavedSecret<'_>,
 ) -> Result<TemplatePreviewReport, String> {
     let loaded = load_template_input(input)?;
     let secret_policy = build_secret_policy(
@@ -814,7 +927,8 @@ pub fn preview_template_with_current(
         current,
         options.existing,
         &RelaxationPolicy::ResetAll,
-    );
+        saved_secret,
+    )?;
     let plan_digest_sha256 = compute_plan_digest_sha256(options.existing, &planned);
 
     let mut secret_choice_blocks: Vec<String> = planned
@@ -829,8 +943,16 @@ pub fn preview_template_with_current(
     secret_choice_blocks.dedup();
 
     let mut security = Vec::new();
+    let mut warnings = eval.warnings;
     let mut rows = Vec::with_capacity(planned.len());
     for entry in planned {
+        if let Some(reason) = entry.refusal {
+            warnings.push(TemplateBlockWarning {
+                name: entry.row.block_name.clone(),
+                reason,
+                start_line: entry.row.start_line,
+            });
+        }
         if let Some(sec) = entry.security {
             security.push(sec);
         }
@@ -840,7 +962,7 @@ pub fn preview_template_with_current(
     Ok(TemplatePreviewReport {
         rows,
         skipped: eval.skipped,
-        warnings: eval.warnings,
+        warnings,
         parse_issues: eval.parse_issues,
         security,
         secret_choice_blocks,
@@ -948,6 +1070,7 @@ fn apply_eval_with_slots<S: SecretSlots>(
             .collect()
     });
 
+    let saved_secret = |id: &str| saved_secret_of(store, user, id);
     let mut replanned = false;
     loop {
         let (current, revision) =
@@ -965,7 +1088,8 @@ fn apply_eval_with_slots<S: SecretSlots>(
                 &current,
                 options.existing,
                 &RelaxationPolicy::ResetAll,
-            );
+                &saved_secret,
+            )?;
             let live_plan_digest = compute_plan_digest_sha256(options.existing, &baseline_planned);
             if live_plan_digest != expected_plan {
                 return Err(
@@ -974,7 +1098,13 @@ fn apply_eval_with_slots<S: SecretSlots>(
                 );
             }
         }
-        let planned = build_plan(&eval, &current, options.existing, relax_policy);
+        let planned = build_plan(
+            &eval,
+            &current,
+            options.existing,
+            relax_policy,
+            &saved_secret,
+        )?;
         let known_selection_ids: HashSet<String> = planned
             .iter()
             .map(|entry| entry.row.selection_id.clone())
@@ -1013,6 +1143,9 @@ fn apply_eval_with_slots<S: SecretSlots>(
                     skipped_unselected.push(entry.row.block_name.clone());
                     continue;
                 }
+            }
+            if let Some(refusal) = entry.refusal {
+                return Err(format!("{refusal} Nothing was imported."));
             }
             if entry.row.needs_secret_form_choice {
                 return Err(format!(
@@ -1129,6 +1262,10 @@ fn apply_eval_with_slots<S: SecretSlots>(
             commit_profiles.push(profile);
         }
         writes.extend(overlay_writes);
+        vault_overwritten_telnyx_keys(&current, &mut commit_profiles, &mut writes);
+        for (meta, profile) in meta_rows.iter_mut().zip(&commit_profiles) {
+            meta.has_stored_credential = profile["hasStoredCredential"] == true;
+        }
         let preserve_keys: Vec<String> = writes.iter().map(|w| w.key.clone()).collect();
         for id in &reset_target_ids {
             for key in crate::per_profile_vault_keys_for_target_reset(id, &preserve_keys) {
@@ -1246,8 +1383,13 @@ pub async fn preview_configuration_template(
             .ok_or_else(|| format!("{}: NO_ACTIVE_USER", crate::IMPORT_NEEDS_PARTITION))?;
         let (current, _) = user_partitions::cli_read_active_profiles_at_revision(&store, user.id)
             .map_err(|e| format!("{}: {e}", crate::IMPORT_NEEDS_PARTITION))?;
-        let mut report =
-            preview_template_with_current(&input, &options.unwrap_or_default(), &current)?;
+        let mut report = preview_template_for_user(
+            &store,
+            user.id,
+            &input,
+            &options.unwrap_or_default(),
+            &current,
+        )?;
         report.user_id = Some(user.id);
         Ok(report)
     })
@@ -2253,7 +2395,9 @@ no_check_certificate = true
                 &[existing_with_name],
                 ExistingProfileMode::Overwrite,
                 &RelaxationPolicy::Keep(keep),
-            );
+                &|_| Ok(None),
+            )
+            .unwrap();
             let expected_disp = if expected_keep {
                 SecretDisposition::KeptExisting
             } else {
@@ -2881,7 +3025,9 @@ user = alice
             &current,
             ExistingProfileMode::Skip,
             &RelaxationPolicy::ResetAll,
-        );
+            &|_| Ok(None),
+        )
+        .unwrap();
         assert_eq!(planned.len(), 3);
         assert_eq!(planned[0].row.action, TemplatePlannedAction::Skip);
         assert!(!planned[0].row.duplicate_in_template);
@@ -3294,6 +3440,316 @@ override.no_check_certificate = true
         assert!(!listed.contains("KEY123"), "{listed}");
     }
 
+    const TELNYX_ID: &str = "srv_telnyx";
+
+    fn telnyx_template(access_key: &str, secret_key: &str) -> TemplateInput {
+        let secret = match secret_key {
+            "" => String::new(),
+            key => format!("secret_access_key = {key}\n"),
+        };
+        TemplateInput::Text {
+            content: format!(
+                "[telnyx]\ntype = s3\nprovider = Other\naccess_key_id = {access_key}\n{secret}\
+                 endpoint = https://us-central-1.telnyxcloudstorage.com\n"
+            ),
+        }
+    }
+
+    fn overwriting() -> TemplateApplyOptions {
+        TemplateApplyOptions {
+            existing: ExistingProfileMode::Overwrite,
+            ..Default::default()
+        }
+    }
+
+    /// The profile `template` describes, saved under `saved_name` with an
+    /// overlay the user added, and the vault key of that overlay's password.
+    fn save_telnyx_profile(
+        env: &TestVaultEnv,
+        template: &TemplateInput,
+        saved_name: &str,
+    ) -> (Value, String) {
+        let first =
+            apply_template_for_user(&env.store, env.user_id, template, &overwriting()).unwrap();
+        let mut saved = first.stored[0].clone();
+        let key = env
+            .store
+            .get(&format!("server_{}", first.applied[0].profile_id))
+            .unwrap();
+        saved["id"] = Value::String(TELNYX_ID.to_string());
+        saved["username"] = Value::String(saved_name.to_string());
+        saved["aeroCryptOverlay"] = serde_json::json!({ "enabled": true, "salt": "abcd" });
+        saved["hasStoredAeroCryptPassword"] = Value::Bool(true);
+        store_only_profile(env, &saved);
+        let overlay_key = format!("aerocrypt_overlay_pw_{TELNYX_ID}");
+        assert!(
+            crate::per_profile_vault_keys_for_target_reset(TELNYX_ID, &[]).contains(&overlay_key),
+            "a reset would delete {overlay_key}"
+        );
+        let server_key = format!("server_{TELNYX_ID}");
+        for (slot, secret) in [(&overlay_key, "overlay-pass"), (&server_key, key.as_str())] {
+            user_partitions::store_imported_credential_for_user(
+                &env.store,
+                env.user_id,
+                slot,
+                None,
+                secret,
+            )
+            .unwrap();
+        }
+        (saved, overlay_key)
+    }
+
+    fn store_only_profile(env: &TestVaultEnv, profile: &Value) {
+        let (_, rev) =
+            user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id).unwrap();
+        user_partitions::cli_update_profiles_at_revision(&env.store, env.user_id, &rev, |list| {
+            *list = vec![profile.clone()]
+        })
+        .unwrap();
+    }
+
+    fn forget_telnyx_key(env: &TestVaultEnv) {
+        user_partitions::delete_imported_credential_for_user(
+            &env.store,
+            env.user_id,
+            &format!("server_{TELNYX_ID}"),
+        )
+        .unwrap();
+    }
+
+    /// The same `access_key_id` beside another Telnyx key is another account:
+    /// the secrets of the profile it overwrites are not left to it. So is another
+    /// key under the label of the saved one.
+    #[test]
+    fn a_telnyx_template_with_another_key_is_another_account() {
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        for name in ["mine", label.as_str()] {
+            let env = TestVaultEnv::new();
+            let (_, overlay_key) =
+                save_telnyx_profile(&env, &telnyx_template(name, "KEY123"), name);
+            let other = telnyx_template(name, "KEY124");
+            let (current, _) =
+                user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id)
+                    .unwrap();
+            // The preview reads the same key: its plan is the one imported.
+            let preview = preview_template_for_user(
+                &env.store,
+                env.user_id,
+                &other,
+                &TemplatePreviewOptions {
+                    existing: ExistingProfileMode::Overwrite,
+                    ..Default::default()
+                },
+                &current,
+            )
+            .unwrap();
+            let options = TemplateApplyOptions {
+                expected_plan_digest_sha256: Some(preview.plan_digest_sha256),
+                ..overwriting()
+            };
+            let again = apply_template_for_user(&env.store, env.user_id, &other, &options).unwrap();
+            assert_eq!(again.applied[0].profile_id, TELNYX_ID);
+            assert!(
+                env.store.get(&overlay_key).is_err(),
+                "{name}: the overlay password of the other account is gone"
+            );
+            let stored = &again.stored[0];
+            assert_ne!(stored["hasStoredAeroCryptPassword"], true);
+            assert!(stored["aeroCryptOverlay"].is_null(), "{stored}");
+            assert_eq!(
+                env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+                "KEY124"
+            );
+        }
+    }
+
+    /// With no key to compare, the block could be the same account or another:
+    /// nothing is imported and nothing deleted. A profile that holds no secret
+    /// has nothing to lose, and is overwritten.
+    #[test]
+    fn a_telnyx_template_is_refused_when_the_saved_key_cannot_be_compared() {
+        let env = TestVaultEnv::new();
+        let template = telnyx_template("mine", "KEY123");
+        let (saved, overlay_key) = save_telnyx_profile(&env, &template, "mine");
+        let unread = preview_template_with_current(
+            &template,
+            &TemplatePreviewOptions {
+                existing: ExistingProfileMode::Overwrite,
+                ..Default::default()
+            },
+            std::slice::from_ref(&saved),
+        )
+        .unwrap();
+        // The preview still opens, so the block can be left out.
+        assert_eq!(unread.warnings.len(), 1);
+        let reason = &unread.warnings[0].reason;
+        assert!(reason.contains("the vault is not open"), "{reason}");
+        assert_eq!(unread.rows[0].secret_disposition, SecretDisposition::None);
+
+        forget_telnyx_key(&env);
+        let refused = apply_template_for_user(&env.store, env.user_id, &template, &overwriting())
+            .unwrap_err();
+        assert!(refused.contains("Nothing was imported"), "{refused}");
+        assert!(!refused.contains("KEY123"), "{refused}");
+        assert_eq!(env.store.get(&overlay_key).unwrap(), "overlay-pass");
+        let (list, _) =
+            user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id).unwrap();
+        assert_eq!(list[0]["username"], "mine");
+        assert_eq!(list[0]["aeroCryptOverlay"], saved["aeroCryptOverlay"]);
+
+        let mut bare = saved;
+        for field in ["aeroCryptOverlay", "hasStoredAeroCryptPassword"] {
+            bare.as_object_mut().unwrap().remove(field);
+        }
+        bare["hasStoredCredential"] = Value::Bool(false);
+        store_only_profile(&env, &bare);
+        apply_template_for_user(&env.store, env.user_id, &template, &overwriting()).unwrap();
+        assert_eq!(
+            env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+            "KEY123"
+        );
+    }
+
+    /// The block that cannot be compared stops only an import it is part of:
+    /// left out, the others come in and its profile keeps every secret.
+    #[test]
+    fn a_refused_telnyx_block_left_out_does_not_stop_the_others() {
+        let env = TestVaultEnv::new();
+        let telnyx = telnyx_template("mine", "KEY123");
+        let (saved, overlay_key) = save_telnyx_profile(&env, &telnyx, "mine");
+        forget_telnyx_key(&env);
+        let TemplateInput::Text { content } = telnyx else {
+            unreachable!()
+        };
+        let both = TemplateInput::Text {
+            content: format!(
+                "{content}\n[nas]\ntype = sftp\nhost = nas.example.test\nuser = alice\n"
+            ),
+        };
+        let (current, _) =
+            user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id).unwrap();
+        let preview = preview_template_for_user(
+            &env.store,
+            env.user_id,
+            &both,
+            &TemplatePreviewOptions {
+                existing: ExistingProfileMode::Overwrite,
+                ..Default::default()
+            },
+            &current,
+        )
+        .unwrap();
+        assert_eq!(preview.warnings.len(), 1, "{:?}", preview.warnings);
+        let chosen = |blocks: &[&str]| TemplateApplyOptions {
+            selected_blocks: Some(blocks.iter().map(|b| b.to_string()).collect()),
+            expected_plan_digest_sha256: Some(preview.plan_digest_sha256.clone()),
+            ..overwriting()
+        };
+        let all = chosen(&["telnyx", "nas"]);
+        let refused = apply_template_for_user(&env.store, env.user_id, &both, &all).unwrap_err();
+        assert!(refused.contains("Nothing was imported"), "{refused}");
+
+        let done =
+            apply_template_for_user(&env.store, env.user_id, &both, &chosen(&["nas"])).unwrap();
+        assert_eq!(done.applied.len(), 1);
+        assert_eq!(done.applied[0].block_name, "nas");
+        assert_eq!(done.skipped_unselected, ["telnyx"]);
+        let kept = done.stored.iter().find(|p| p["id"] == TELNYX_ID).unwrap();
+        for field in ["username", "aeroCryptOverlay", "hasStoredAeroCryptPassword"] {
+            assert_eq!(kept[field], saved[field], "{field}");
+        }
+        assert_eq!(env.store.get(&overlay_key).unwrap(), "overlay-pass");
+    }
+
+    /// A profile that signs in with the Telnyx key kept as its user name,
+    /// overwritten by a file that brings only the key's label or the key in the
+    /// same place: the key moves to the vault, and the answer the webview gets
+    /// does not carry it.
+    #[test]
+    fn overwriting_a_telnyx_profile_leaves_its_key_out_of_the_report() {
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        let check = |env: &TestVaultEnv, case: &str, report: String, stored: &[Value]| {
+            assert!(!report.contains("KEY123"), "{case}: {report}");
+            assert_eq!(stored.len(), 1, "{case}");
+            assert_eq!(stored[0]["username"], label, "{case}");
+            assert_eq!(stored[0]["hasStoredCredential"], true, "{case}");
+            assert_eq!(
+                env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+                "KEY123",
+                "{case}: the profile still signs in"
+            );
+        };
+        // Saved with the key as the user name and no secret beside it, or with
+        // the placeholder other tools ask for.
+        for placeholder in [false, true] {
+            let env = TestVaultEnv::new();
+            let save = || {
+                let (mut saved, _) =
+                    save_telnyx_profile(&env, &telnyx_template("KEY123", "telnyx"), "KEY123");
+                forget_telnyx_key(&env);
+                saved["hasStoredCredential"] = Value::Bool(placeholder);
+                if placeholder {
+                    user_partitions::store_imported_credential_for_user(
+                        &env.store,
+                        env.user_id,
+                        &format!("server_{TELNYX_ID}"),
+                        None,
+                        "telnyx",
+                    )
+                    .unwrap();
+                }
+                store_only_profile(&env, &saved);
+                saved
+            };
+
+            save();
+            let template = telnyx_template(&label, "");
+            let done = apply_template_for_user(&env.store, env.user_id, &template, &overwriting())
+                .unwrap();
+            assert!(done.applied[0].has_stored_credential);
+            check(
+                &env,
+                "template",
+                serde_json::to_string(&done).unwrap(),
+                &done.stored,
+            );
+
+            for (case, username, credential) in [
+                ("backup without credentials", label.as_str(), None),
+                ("backup with the key", "KEY123", Some("telnyx".to_string())),
+            ] {
+                let saved = save();
+                let mut server: ServerProfileExport = serde_json::from_value(saved).unwrap();
+                server.username = username.to_string();
+                server.credential = credential;
+                let file = env.dir.path().join("telnyx.aeroftp");
+                crate::profile_export::export_profiles(
+                    vec![server],
+                    HashMap::new(),
+                    "pw-12345678",
+                    &file,
+                )
+                .unwrap();
+                let report = crate::import_server_profiles_blocking(
+                    file.to_string_lossy().into_owned(),
+                    "pw-12345678".to_string(),
+                    ExistingProfileMode::Overwrite,
+                    &RelaxationPolicy::ResetAll,
+                    None,
+                    env.user_id,
+                )
+                .unwrap();
+                check(
+                    &env,
+                    case,
+                    serde_json::to_string(&report).unwrap(),
+                    &report.stored,
+                );
+            }
+        }
+    }
+
     /// A profile saved with its Telnyx key as the user name is the same account
     /// as the template's: importing it again keeps the encryption overlay and
     /// every secret stored for the profile, and moves the key into its secret.
@@ -3303,50 +3759,10 @@ override.no_check_certificate = true
             [("KEY123", "KEY123", "telnyx"), ("mine", "mine", "KEY123")]
         {
             let env = TestVaultEnv::new();
-            let id = "srv_telnyx";
-            let template = TemplateInput::Text {
-                content: format!(
-                    "[telnyx]\ntype = s3\nprovider = Other\naccess_key_id = {access_key}\n\
-                     secret_access_key = {secret_key}\n\
-                     endpoint = https://us-central-1.telnyxcloudstorage.com\n"
-                ),
-            };
-            // The profile as the template describes it, saved with the names it
-            // writes and an overlay the user added.
-            let options = TemplateApplyOptions {
-                existing: ExistingProfileMode::Overwrite,
-                ..Default::default()
-            };
-            let first =
-                apply_template_for_user(&env.store, env.user_id, &template, &options).unwrap();
-            let mut saved = first.stored[0].clone();
-            saved["id"] = Value::String(id.to_string());
-            saved["username"] = Value::String(saved_name.to_string());
-            saved["aeroCryptOverlay"] = serde_json::json!({ "enabled": true, "salt": "abcd" });
-            saved["hasStoredAeroCryptPassword"] = Value::Bool(true);
-            let (_, rev) =
-                user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id)
-                    .unwrap();
-            user_partitions::cli_update_profiles_at_revision(
-                &env.store,
-                env.user_id,
-                &rev,
-                |list| *list = vec![saved.clone()],
-            )
-            .unwrap();
-            let overlay_key = format!("aerocrypt_overlay_pw_{id}");
-            assert!(
-                crate::per_profile_vault_keys_for_target_reset(id, &[]).contains(&overlay_key),
-                "a reset would delete {overlay_key}"
-            );
-            user_partitions::store_imported_credential_for_user(
-                &env.store,
-                env.user_id,
-                &overlay_key,
-                None,
-                "overlay-pass",
-            )
-            .unwrap();
+            let id = TELNYX_ID;
+            let template = telnyx_template(access_key, secret_key);
+            let options = overwriting();
+            let (saved, overlay_key) = save_telnyx_profile(&env, &template, saved_name);
 
             let again =
                 apply_template_for_user(&env.store, env.user_id, &template, &options).unwrap();

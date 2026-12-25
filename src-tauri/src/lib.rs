@@ -35727,6 +35727,20 @@ fn prepare_import(
         profile_import_plan::new_profile_id,
     );
     drop(candidates);
+    // A backup of a Telnyx profile saved with its API key as the user name
+    // holds it there: it is stored as the profile's secret, and the report,
+    // which the webview reads, shows the key's label. One that brings a label
+    // and a key gets the label of that key: with another account's label it
+    // would put its key in that account's profile.
+    for server in &mut servers {
+        let mut shown = server.clone();
+        bridge_shared::drop_telnyx_key_from_username(&mut shown);
+        if shown.username != server.username
+            || bridge_shared::is_telnyx_profile_label(server.username.trim())
+        {
+            bridge_shared::normalize_telnyx_import(server);
+        }
+    }
 
     // An imported file is untrusted: an option that turns a check off (TLS
     // certificate, SSH host key, PASV address, cleartext consent) comes in its
@@ -36049,8 +36063,8 @@ fn import_server_profiles_blocking(
         // Read before the writes replace it: the legacy singleton is this
         // profile's own when it holds the chain this profile held.
         let own_jotta_chains = own_jotta_chains(&store, &stored, &prepared.provider_secrets);
-        let writes = import_secret_writes(&stored, &prepared.provider_secrets);
-        let report_servers: Vec<serde_json::Value> = {
+        let mut writes = import_secret_writes(&stored, &prepared.provider_secrets);
+        let mut report_servers: Vec<serde_json::Value> = {
             let restored = restored_import_secrets(&stored, &prepared.provider_secrets);
             prepared
                 .plan
@@ -36064,6 +36078,11 @@ fn import_server_profiles_blocking(
                 })
                 .collect()
         };
+        profile_import_plan::vault_overwritten_telnyx_keys(
+            &current,
+            &mut report_servers,
+            &mut writes,
+        );
         let committed =
             profile_import_plan::write_secrets_and_commit(&slots, writes, !replanned, || {
                 #[cfg(test)]
@@ -37358,6 +37377,46 @@ mod import_security_tests {
             prepared.servers[0].options,
             Some(json!({"verifyCert": false, "timeout": 30}))
         );
+    }
+
+    /// A Telnyx backup is the account of its key, whatever label it carries:
+    /// with the key of another account under the saved label it does not land
+    /// in the saved profile, with its own key or without any it does.
+    #[test]
+    fn an_overwrite_with_another_telnyx_key_under_the_saved_label_is_refused() {
+        let label = bridge_shared::telnyx_profile_label("KEY123");
+        let current = vec![json!({
+            "id": "srv_a", "host": "", "port": 443, "username": label,
+            "protocol": "s3", "providerId": "telnyx", "options": {}
+        })];
+        for (key, lands) in [
+            (Some("KEY123"), true),
+            (None, true),
+            (Some("telnyx"), true),
+            (Some("KEY124"), false),
+        ] {
+            let mut server = relaxed("srv_a");
+            server.host = String::new();
+            server.port = 443;
+            server.username = label.clone();
+            server.protocol = Some("s3".into());
+            server.provider_id = Some("telnyx".into());
+            server.options = Some(json!({}));
+            server.credential = key.map(str::to_string);
+            let prepared = plan(
+                &[server],
+                ExistingProfileMode::Overwrite,
+                &RelaxationPolicy::ResetAll,
+                &current,
+            );
+            let outcome = if lands {
+                ImportOutcome::Overwritten
+            } else {
+                ImportOutcome::Skipped
+            };
+            assert_eq!(prepared.plan[0].outcome, outcome, "{key:?}");
+            assert_eq!(prepared.target_changed.is_empty(), lands, "{key:?}");
+        }
     }
 
     /// CodeRabbit on #1524: a kept backup that carries two spellings of one

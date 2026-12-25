@@ -10,6 +10,7 @@
 
 use crate::providers::sftp::{ssh_login_over, SshHandler};
 use crate::providers::types::SftpConfig;
+use crate::providers::ProviderError;
 use russh::client::{self, Config, Handle, Handler, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use secrecy::ExposeSecret;
@@ -316,8 +317,8 @@ fn login_config(
     }
 }
 
-/// Connect, log in and get a shell from the server.
-async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+/// Connect and log in as SFTP does.
+async fn log_in_once(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
     let addr = format!("{}:{}", config.host, config.port);
     let (opening, dropped) = Opening::new();
     let handle = ssh_login_over(
@@ -328,8 +329,31 @@ async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
         Default::default(),
         |ssh_config, handler| connect(ssh_config, addr, handler, dropped),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
+    Ok((handle, opening))
+}
+
+/// [`log_in_once`], and once more with the profile's password alone when the
+/// key did not log in: it could not be read, or the server refused it or hung
+/// up on it. The second connection checks the host key again. A refused host
+/// key, and a server that cannot be reached, are other errors and end here.
+async fn log_in(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
+    match log_in_once(config).await {
+        Err(ProviderError::AuthenticationFailed(why))
+            if config.private_key_path.is_some() && config.password.is_some() =>
+        {
+            tracing::info!("SSH terminal: the key did not log in ({why}), trying the password");
+            let mut with_password = config.clone();
+            with_password.private_key_path = None;
+            log_in_once(&with_password).await
+        }
+        done => done,
+    }
+}
+
+/// Connect, log in and get a shell from the server.
+async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+    let (handle, opening) = log_in(config).await.map_err(|e| e.to_string())?;
 
     // Open shell channel with PTY
     let mut channel = handle
@@ -688,6 +712,9 @@ mod tests {
         flood: usize,
         ends: bool,
         accepts: Accepts,
+        /// The key of [`Accepts::KeyThenPassword`] was given on this
+        /// connection: each one has its own copy of the answers.
+        key_given: bool,
     }
 
     /// Who may log in; with a credential, only the user `u`.
@@ -697,6 +724,8 @@ mod tests {
         Password(&'static str),
         /// The public half of an Ed25519 key.
         Key([u8; 32]),
+        /// That key, and then this password on the same connection.
+        KeyThenPassword([u8; 32], &'static str),
     }
 
     fn allow(yes: bool) -> russh::server::Auth {
@@ -717,6 +746,7 @@ mod tests {
                 flood: 0,
                 ends: false,
                 accepts: Accepts::Anyone,
+                key_given: false,
             }
         }
     }
@@ -747,7 +777,11 @@ mod tests {
         ) -> Result<russh::server::Auth, Self::Error> {
             Ok(allow(
                 user == "u"
-                    && matches!(self.accepts, Accepts::Password(right) if right == password),
+                    && match self.accepts {
+                        Accepts::Password(right) => right == password,
+                        Accepts::KeyThenPassword(_, right) => self.key_given && right == password,
+                        _ => false,
+                    },
             ))
         }
 
@@ -757,6 +791,13 @@ mod tests {
             key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
             let offered = key.public_key.key_data().ed25519().map(|key| key.0);
+            if let Accepts::KeyThenPassword(right, _) = self.accepts {
+                self.key_given = user == "u" && Some(right) == offered;
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: self.key_given,
+                });
+            }
             Ok(allow(
                 user == "u"
                     && matches!(self.accepts, Accepts::Key(right) if Some(right) == offered),
@@ -863,9 +904,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
-                let _ = running.await;
+            // A terminal whose key fails connects again with its password.
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
+                        let _ = running.await;
+                    }
+                });
             }
         });
         address
@@ -1396,6 +1443,68 @@ mod tests {
         ] {
             let case = format!("{}, passphrase {phrase:?}", path.display());
             let opened = open_terminal(accepts, Saved::ItsOwn, None, Some((path, phrase))).await;
+            match refusal {
+                None => assert_eq!(opened, Ok(()), "{case}"),
+                Some(refusal) => {
+                    let message = opened.expect_err(&case);
+                    assert!(message.contains(refusal), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    /// A key the server refuses, one that cannot be read and one that is not
+    /// there give way to the profile's password, which must be right.
+    #[tokio::test]
+    async fn the_terminal_falls_back_to_the_password_when_the_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = dir.path().join("refused");
+        let text = random_key().to_openssh(keys::ssh_key::LineEnding::LF);
+        std::fs::write(&refused, text.unwrap().as_bytes()).unwrap();
+        let unreadable = dir.path().join("unreadable");
+        std::fs::write(&unreadable, "not a key").unwrap();
+        let missing = dir.path().join("missing");
+        let accepts = Accepts::Password("right");
+        for path in [&refused, &unreadable, &missing] {
+            let key = Some((path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, Some("right"), key).await;
+            assert_eq!(opened, Ok(()), "{}", path.display());
+            let wrong = open_terminal(accepts, Saved::ItsOwn, Some("wrong"), key).await;
+            let message = wrong.expect_err("the password is wrong");
+            assert!(message.contains("Authentication rejected"), "{message}");
+            // The server's key is checked before either.
+            let elsewhere = open_terminal(accepts, Saved::Another, Some("right"), key).await;
+            let message = elsewhere.expect_err("another host key");
+            assert!(message.contains("a different key"), "{message}");
+        }
+    }
+
+    /// A server that wants the key and then the password on one connection:
+    /// both open the terminal, and neither does alone. A new connection for
+    /// the password would start from the key again.
+    #[tokio::test]
+    async fn the_terminal_gives_the_password_after_the_key_on_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, key: &keys::PrivateKey| {
+            let path = dir.path().join(name);
+            let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let key = random_key();
+        let public = key.public_key().key_data().ed25519().unwrap().0;
+        let accepts = Accepts::KeyThenPassword(public, "right");
+        let (right_key, other_key) = (write("right", &key), write("other", &random_key()));
+        for (path, password, refusal) in [
+            (Some(&right_key), Some("right"), None),
+            (Some(&right_key), Some("wrong"), Some("rejected by server")),
+            (Some(&right_key), None, Some("also asks for a password")),
+            (Some(&other_key), Some("right"), Some("rejected by server")),
+            (None, Some("right"), Some("rejected by server")),
+        ] {
+            let case = format!("{path:?}, {password:?}");
+            let key = path.map(|path| (path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, password, key).await;
             match refusal {
                 None => assert_eq!(opened, Ok(()), "{case}"),
                 Some(refusal) => {

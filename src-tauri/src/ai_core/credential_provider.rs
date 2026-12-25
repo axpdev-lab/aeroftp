@@ -67,14 +67,22 @@ impl ServerProfile {
     /// What the profile connects to, and nothing that only names or labels
     /// it: an approval is bound to this as well as to the id, because a
     /// profile edited to another host keeps its id.
+    ///
+    /// A field the saved profile leaves out counts as the default the listed
+    /// record writes in its place (`mcp::safe_profile_record`): approved from
+    /// the list, the profile was refused as changed when it was opened.
     pub fn connection_identity(&self) -> String {
+        let protocol = match self.protocol.as_str() {
+            "" => "ftp",
+            protocol => protocol,
+        };
         serde_json::json!([
-            self.protocol,
+            protocol,
             self.host,
             self.port,
             self.username,
-            self.initial_path,
-            self.provider_id,
+            self.initial_path.as_deref().unwrap_or("/"),
+            self.provider_id.as_deref().unwrap_or(""),
             self.crypt_overlay,
             self.destination,
             self.start_folder,

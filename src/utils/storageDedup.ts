@@ -26,6 +26,7 @@ import {
     isTelnyxS3Profile,
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
+import { withoutTrailingDots } from '../providers/s3HostMap';
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
@@ -402,7 +403,7 @@ const HOSTED_NEXTCLOUD_PRESET_DOMAINS: ReadonlyArray<readonly [string, string]> 
 /** The hosted Nextcloud preset whose domain `host` is on, the domain itself or a subdomain. */
 export const hostedNextcloudPresetForHost = (host: string | undefined): string | undefined => {
     const authority = normalizeHost(host);
-    const bare = authority.split(':')[0].replace(/\.+$/, '');
+    const bare = withoutTrailingDots(authority.split(':')[0]);
     return HOSTED_NEXTCLOUD_PRESET_DOMAINS
         .find(([domain]) => bare === domain || bare.endsWith(`.${domain}`))?.[1];
 };

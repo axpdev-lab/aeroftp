@@ -4090,10 +4090,11 @@ fn import_parsed_sections(
                 }
                 // Read here and not in `map_remote`: an alias or a crypt can name
                 // the workspace in its folder, which is the start folder by now.
+                let url = app_section.get("url").map(|url| url.trim());
                 let no_workspace = mapped.provider_id.as_deref() == Some("dosya-webdav")
-                    && app_section.get("url").is_some_and(|url| {
+                    && url.is_some_and(|url| {
                         crate::providers::webdav::names_no_dosya_workspace(
-                            url.trim(),
+                            url,
                             mapped.initial_path.as_deref(),
                         )
                     });

@@ -45887,8 +45887,11 @@ fn read_template_input_from_source(
     })
 }
 
+#[derive(Default)]
 struct ExistingProfilesCheck {
     profiles: Vec<serde_json::Value>,
+    /// The open vault and the account `profiles` was read from.
+    account: Option<(ftp_client_gui_lib::credential_store::CredentialStore, i64)>,
     profiles_checked: bool,
     note: Option<String>,
 }
@@ -45899,12 +45902,11 @@ fn read_existing_profiles_for_template_preview(cli: &Cli) -> ExistingProfilesChe
             Ok(Some(target)) => {
                 if !is_active_user(&store, target.id) {
                     ExistingProfilesCheck {
-                        profiles: Vec::new(),
-                        profiles_checked: false,
                         note: Some(
                             "selected user is not the active account; collision check skipped"
                                 .to_string(),
                         ),
+                        ..Default::default()
                     }
                 } else {
                     match ftp_client_gui_lib::user_partitions::cli_read_active_profiles_at_revision(
@@ -45912,36 +45914,33 @@ fn read_existing_profiles_for_template_preview(cli: &Cli) -> ExistingProfilesChe
                     ) {
                         Ok((list, _)) => ExistingProfilesCheck {
                             profiles: list,
+                            account: Some((store, target.id)),
                             profiles_checked: true,
                             note: None,
                         },
                         Err(e) => ExistingProfilesCheck {
-                            profiles: Vec::new(),
-                            profiles_checked: false,
                             note: Some(format!(
                                 "could not read active profiles ({e}); collision check skipped"
                             )),
+                            ..Default::default()
                         },
                     }
                 }
             }
             Ok(None) => ExistingProfilesCheck {
-                profiles: Vec::new(),
-                profiles_checked: false,
                 note: Some("no active user account; collision check skipped".to_string()),
+                ..Default::default()
             },
             Err(e) => ExistingProfilesCheck {
-                profiles: Vec::new(),
-                profiles_checked: false,
                 note: Some(format!(
                     "active user is locked or unreadable ({e}); collision check skipped"
                 )),
+                ..Default::default()
             },
         },
         Err(e) => ExistingProfilesCheck {
-            profiles: Vec::new(),
-            profiles_checked: false,
             note: Some(format!("vault unavailable ({e}); collision check skipped")),
+            ..Default::default()
         },
     }
 }
@@ -46181,8 +46180,8 @@ async fn cmd_import_template(
 ) -> i32 {
     use ftp_client_gui_lib::profile_security::KeptRelaxation;
     use ftp_client_gui_lib::template_import::{
-        apply_template_for_user, preview_template_with_current, TemplateApplyOptions,
-        TemplatePreviewOptions,
+        apply_template_for_user, preview_template_for_user, preview_template_with_current,
+        TemplateApplyOptions, TemplatePreviewOptions,
     };
 
     let emit_err = |msg: &str| {
@@ -46223,8 +46222,17 @@ async fn cmd_import_template(
             default_secret_form,
             secret_forms,
         };
-        return match preview_template_with_current(&input, &preview_opts, &existing_check.profiles)
-        {
+        let previewed = match &existing_check.account {
+            Some((store, user)) => preview_template_for_user(
+                store,
+                *user,
+                &input,
+                &preview_opts,
+                &existing_check.profiles,
+            ),
+            None => preview_template_with_current(&input, &preview_opts, &existing_check.profiles),
+        };
+        return match previewed {
             Ok(report) => {
                 if json {
                     println!(
@@ -46292,13 +46300,14 @@ async fn cmd_import_template(
         default_secret_form,
         secret_forms: secret_forms.clone(),
     };
-    let preview = match preview_template_with_current(&input, &preview_opts, &current) {
-        Ok(p) => p,
-        Err(e) => {
-            emit_err(&e);
-            return 5;
-        }
-    };
+    let preview =
+        match preview_template_for_user(&store, target.id, &input, &preview_opts, &current) {
+            Ok(p) => p,
+            Err(e) => {
+                emit_err(&e);
+                return 5;
+            }
+        };
 
     let missing_form_blocks = template_missing_secret_form_blocks(&preview);
     if !missing_form_blocks.is_empty() {

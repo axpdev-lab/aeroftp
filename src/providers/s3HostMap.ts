@@ -18,11 +18,19 @@ const S3_HOST_ENTRIES: readonly (S3HostEntry & { patterns: RegExp[] })[] = (s3Ho
     .filter(entry => entry.preset)
     .map(entry => ({ ...entry, patterns: (entry.hostPatterns ?? []).map(p => new RegExp(p)) }));
 
+/** `host` without the dots it ends in: the trailing dot of a fully qualified
+ *  name is not part of the host. One pass from the end, since `/\.+$/` tries
+ *  every run of dots again and a host can come from an imported file. */
+export function withoutTrailingDots(host: string): string {
+    let end = host.length;
+    while (end > 0 && host[end - 1] === '.') end--;
+    return host.slice(0, end);
+}
+
 /** The S3 preset a bare endpoint host belongs to, on a domain boundary, or
  *  undefined. */
 export function s3ProviderForHost(host: string): string | undefined {
-    // The trailing dot of a fully qualified name is not part of the host.
-    const h = host.toLowerCase().replace(/\.+$/, '');
+    const h = withoutTrailingDots(host.toLowerCase());
     for (const entry of S3_HOST_ENTRIES) {
         if (entry.domains.some(domain => h === domain || h.endsWith('.' + domain))) return entry.providerId;
         if (entry.patterns.some(pattern => pattern.test(h))) return entry.providerId;
