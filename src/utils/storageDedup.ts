@@ -23,6 +23,7 @@ import {
     ProviderType,
     ProtocolClass,
     getProfileProtocolClass,
+    isTelnyxS3Profile,
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
@@ -240,6 +241,48 @@ const fastHashHex = (input: string): string => {
     }
     const toHex = (n: number) => n.toString(16).padStart(8, '0');
     return `${toHex(hi)}${toHex(lo)}`;
+};
+
+/** SHA-256 in hex, synchronous (`crypto.subtle` is not), for the short text of an access key. */
+const sha256Hex = (text: string): string => {
+    const primes: number[] = [];
+    for (let n = 2; primes.length < 64; n++) if (primes.every(p => n % p)) primes.push(n);
+    const fraction = (x: number) => ((x - Math.floor(x)) * 2 ** 32) | 0;
+    const k = primes.map(p => fraction(Math.cbrt(p)));
+    const state = primes.slice(0, 8).map(p => fraction(Math.sqrt(p)));
+    const bytes = new TextEncoder().encode(text);
+    const data = new DataView(new ArrayBuffer(Math.ceil((bytes.length + 9) / 64) * 64));
+    bytes.forEach((byte, i) => data.setUint8(i, byte));
+    data.setUint8(bytes.length, 0x80);
+    data.setUint32(data.byteLength - 4, bytes.length * 8);
+    const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+    for (let at = 0; at < data.byteLength; at += 64) {
+        const w: number[] = [];
+        let [a, b, c, d, e, f, g, h] = state;
+        for (let i = 0; i < 64; i++) {
+            if (i < 16) w[i] = data.getInt32(at + i * 4);
+            else {
+                const x = w[i - 15], y = w[i - 2];
+                w[i] = (w[i - 16] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3))
+                    + w[i - 7] + (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10))) | 0;
+            }
+            const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i]) | 0;
+            const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+            [a, b, c, d, e, f, g, h] = [(t1 + t2) | 0, a, b, c, (d + t1) | 0, e, f, g];
+        }
+        [a, b, c, d, e, f, g, h].forEach((v, i) => { state[i] = (state[i] + v) | 0; });
+    }
+    return state.map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+};
+
+/**
+ * The account a Telnyx profile's storage is counted under: the label of its
+ * key (`telnyxProfileLabel`), the same for a profile that holds the key and
+ * one that holds its label. Mirrors the Rust `telnyx_storage_account`.
+ */
+const telnyxStorageAccount = (username: string): string => {
+    const name = rustTrim(username || '');
+    return name.startsWith('KEY') ? `telnyx-${sha256Hex(name).slice(0, 12)}` : name;
 };
 
 const accessKeyHash = (accessKey: string): string => {
@@ -833,6 +876,10 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     }
 
     if (proto === 's3') {
+        // One Telnyx account is one storage, whichever regional host it names.
+        if (isTelnyxS3Profile(server)) {
+            return `s3:telnyx:${accessKeyHash(telnyxStorageAccount(server.username))}`;
+        }
         const hash = accessKeyHash(server.username);
         if (isS3Preset(providerId)) {
             return `s3:${providerId}:${hash}`;

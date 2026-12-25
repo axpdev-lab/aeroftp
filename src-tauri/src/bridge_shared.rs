@@ -2105,6 +2105,22 @@ pub fn shown_profile_username(profile: &serde_json::Value) -> String {
     )
 }
 
+/// The account a profile's S3 storage is counted under: the label of a Telnyx
+/// key, the same for a profile that holds the key and one that holds its
+/// label, or `None` for any other profile. A Telnyx account is one storage
+/// whichever regional host a profile names.
+pub(crate) fn telnyx_storage_account(
+    username: &str,
+    provider_id: Option<&str>,
+    protocol: &str,
+    host: &str,
+    options: Option<&serde_json::Value>,
+) -> Option<String> {
+    let hosts = [Some(host), endpoint_option(options)];
+    is_telnyx_s3_profile(provider_id, Some(protocol), hosts)
+        .then(|| shown_username(username.trim(), provider_id, Some(protocol), hosts))
+}
+
 /// [`shown_username`] of the configuration a connection is opened with.
 pub fn shown_config_username(config: &crate::providers::ProviderConfig) -> String {
     let extra = |key: &str| config.extra.get(key).map(String::as_str);
