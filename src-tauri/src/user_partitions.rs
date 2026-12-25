@@ -11494,6 +11494,33 @@ pub fn unlock_user_transient(
     )
 }
 
+/// Select the account an unlock has opened. Without `lock` it was the selected
+/// one when the unlock began, and one statement checks that it still is: then
+/// nothing is selected anew. If another was selected since, this is a switch,
+/// and it waits for the [`ProfileListLock`] as every switch does, so none lands
+/// while a restore or an import holds it.
+fn select_unlocked_user(
+    conn: &Connection,
+    user_id: i64,
+    lock: &mut Option<ProfileListLock>,
+) -> Result<(), String> {
+    if lock.is_none() {
+        let still_selected = conn
+            .execute(
+                "UPDATE users SET last_unlocked_at = ?1, updated_at = ?1
+                 WHERE id = ?2
+                   AND EXISTS(SELECT 1 FROM global_state WHERE key = ?3 AND value = ?4)",
+                params![now_ms(), user_id, ACTIVE_USER_KEY, user_id.to_string()],
+            )
+            .map_err(|e| format!("Touch active user: {e}"))?;
+        if still_selected == 1 {
+            return Ok(());
+        }
+        *lock = ProfileListLock::acquire(conn)?;
+    }
+    set_active_user_row(conn, user_id)
+}
+
 fn unlock_user_inner(
     conn: &Connection,
     root_key: &[u8; 32],
@@ -11502,7 +11529,7 @@ fn unlock_user_inner(
     promote_to_active: bool,
 ) -> Result<UserUnlockStatus, String> {
     // Promoting another account is a switch ([`set_active_user`]).
-    let _lock = if promote_to_active && active_user_id(conn)? != Some(user_id) {
+    let mut lock = if promote_to_active && active_user_id(conn)? != Some(user_id) {
         ProfileListLock::acquire(conn)?
     } else {
         None
@@ -11532,13 +11559,13 @@ fn unlock_user_inner(
     };
 
     if promote_to_active {
-        let selected = set_active_user_row(conn, user_id);
+        let selected = select_unlocked_user(conn, user_id, &mut lock);
         crate::ai_approval_window::refuse_all_waiting();
         selected?;
     }
     let security_reset =
         if security_reset_pending(conn, user_id)? || security_reset_blocked(conn, user_id) {
-            let _reset_lock = if _lock.is_none() {
+            let _reset_lock = if lock.is_none() {
                 Some(ProfileListLock::acquire(conn)?)
             } else {
                 None
@@ -16102,6 +16129,42 @@ mod tests {
         assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
         set_active_user_row(&conn, first).unwrap();
         assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+    }
+
+    /// An unlock that began while its account was the selected one ends after
+    /// another was selected: it is a switch then, and stays out while a restore
+    /// holds the lock. An account still selected waits for nobody.
+    #[test]
+    fn an_unlock_overtaken_by_a_switch_waits_for_the_restore() {
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_partitions.db");
+        let mut conn = Connection::open(&path).unwrap();
+        migrate_legacy_payloads(&mut conn, None, None, &test_root()).unwrap();
+        let first = active_user_id(&conn).unwrap().unwrap();
+        let second = create_user(&mut conn, &test_root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        set_active_user_row(&conn, first).unwrap();
+        let selected = selection_revision_in_db(&path);
+
+        let restore = ProfileListLock::acquire_for_path(&path).unwrap();
+        unlock_user(&conn, &test_root(), first, None).unwrap();
+        assert_eq!(selection_revision_in_db(&path), selected);
+
+        set_active_user_row(&conn, second).unwrap();
+        let floor = selection_revision_in_db(&path);
+        let mut lock = None;
+        let refused = select_unlocked_user(&conn, first, &mut lock);
+        assert_eq!(refused, Err(PROFILE_LIST_BUSY.to_string()));
+        assert_eq!(active_user_id(&conn).unwrap(), Some(second));
+        assert_eq!(selection_revision_in_db(&path), floor);
+
+        drop(restore);
+        select_unlocked_user(&conn, first, &mut lock).unwrap();
+        assert!(lock.is_some(), "the switch holds the lock");
+        assert_eq!(active_user_id(&conn).unwrap(), Some(first));
+        assert!(selection_revision_in_db(&path) > floor);
     }
 
     fn test_root() -> [u8; 32] {

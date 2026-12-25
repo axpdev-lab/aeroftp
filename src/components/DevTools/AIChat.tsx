@@ -2061,11 +2061,18 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
     // What starts a turn of its own ends the one whose approval is still on
     // screen, as a new message does: approved later, it would have no turn, and
-    // no connection, to run on.
+    // no connection, to run on. The chat says that its request was cancelled.
     const leaveTurnOnScreen = useCallback(() => {
         cancelActiveStream();
         setPendingToolCalls([]);
-    }, [cancelActiveStream]);
+        if (pendingToolCalls.length === 0) return;
+        setMessages(prev => [...prev, {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: t('ai.mcpClient.errors.toolCancelled'),
+            timestamp: new Date(),
+        }]);
+    }, [cancelActiveStream, pendingToolCalls, setMessages, t]);
 
     const executeTransferPlan = useCallback(async (messageId: string, plan: TransferPlan, selectedOperationIds: string[]) => {
         if (isLoading) return;

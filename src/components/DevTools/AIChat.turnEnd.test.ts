@@ -429,10 +429,11 @@ describe('an approval still on screen when another turn starts', () => {
         expect(host.textContent, 'setup: no approval on screen').toContain('ai.toolApproval');
     });
     afterEach(() => { conversations.messages = [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }]; });
-    const leftWithoutANotice = () => {
+    const leftAsCancelled = () => {
         expect(host.textContent, 'the approval outlived its turn').not.toContain('ai.toolApproval');
         expect(sent('ai_cancel_tool_turn'), 'the turn is still open in the backend').toHaveLength(1);
         expect(notices(), 'no connection changed').toBe(0);
+        expect(chat.said.filter(message => message.content === 'ai.mcpClient.errors.toolCancelled')).toHaveLength(1);
     };
 
     it('goes with its turn when the message is for the local workers', async () => {
@@ -440,13 +441,13 @@ describe('an approval still on screen when another turn starts', () => {
         await click('ai.delegateLocal');
         await send('delegate');
         expect(sent('ai_delegate_local')).toHaveLength(1);
-        leftWithoutANotice();
+        leftAsCancelled();
     });
 
     it('goes with its turn when a transfer plan runs', async () => {
         await click('ai.executeOperations');
         expect(tools().filter(call => call.args?.toolName === 'remote_list')).toHaveLength(1);
-        leftWithoutANotice();
+        leftAsCancelled();
     });
 });
 
