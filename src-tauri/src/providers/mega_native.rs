@@ -742,8 +742,9 @@ impl MegaApiClient {
                 mega_code
             );
             if let Some(code) = mega_code {
-                // Of the auth-mapped codes, only API_ESID (-15) is a session
-                // verdict. Other non-2xx failures keep the legacy NetworkError.
+                // Of the codes a failed sign-in answers with, only API_ESID
+                // (-15) is a session verdict. These others keep the legacy
+                // NetworkError on a non-2xx reply.
                 if !matches!(code, -13 | -14 | -22 | -26) {
                     return Err(map_mega_error_code(code));
                 }
@@ -857,8 +858,11 @@ fn map_mega_error_code(code: i64) -> ProviderError {
         -7 | -11 => ProviderError::PermissionDenied("MEGA access denied".to_string()),
         -8 => ProviderError::AlreadyExists("MEGA resource already exists".to_string()),
         -9 => ProviderError::NotFound("MEGA resource not found".to_string()),
-        -13 => ProviderError::AuthenticationFailed("MEGA session expired".to_string()),
-        -14 => ProviderError::AuthenticationFailed("MEGA account not confirmed".to_string()),
+        // EINCOMPLETE and EKEY: this request failed, the session is still good.
+        // Only ESID ends a session: an authentication failure while resuming
+        // clears the saved one.
+        -13 => ProviderError::ServerError("MEGA request incomplete".to_string()),
+        -14 => ProviderError::ServerError("MEGA cryptographic error".to_string()),
         -15 => ProviderError::AuthenticationFailed("MEGA session ID invalid".to_string()),
         -16 => ProviderError::ServerError("MEGA over quota".to_string()),
         // MEGA authentication-related error codes:
@@ -3156,8 +3160,13 @@ mod tests {
 
     #[test]
     fn mega_error_code_mapping_keeps_auth_specific_errors() {
-        let err = map_mega_error_code(-14);
-        assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
+        for code in [-15, -22, -26] {
+            let err = map_mega_error_code(code);
+            assert!(
+                matches!(err, ProviderError::AuthenticationFailed(_)),
+                "{code}: {err:?}"
+            );
+        }
     }
 
     const SDK_TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
@@ -3928,7 +3937,17 @@ mod tests {
                 assert_eq!(store.get(&key).unwrap(), serialized);
 
                 use crate::providers::StorageProvider;
-                for code in ["-13", "-14"] {
+                // API_EINCOMPLETE and API_EKEY, bare or in the command's array,
+                // on a failed reply and on the 200 MEGA sends its codes with.
+                for (status, code) in [
+                    (500, "-13"),
+                    (500, "-14"),
+                    (200, "-13"),
+                    (200, "-14"),
+                    (200, "[-13]"),
+                    (200, "[-14]"),
+                ] {
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
                     let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                     let received = commands.clone();
                     let app = axum::Router::new().fallback(axum::routing::post(
@@ -3938,7 +3957,7 @@ mod tests {
                                 let command = body[0]["a"].as_str().unwrap().to_string();
                                 received.lock().unwrap().push(command.clone());
                                 let response = if command == "ug" { code } else { "-15" };
-                                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, response)
+                                (status, response)
                             }
                         },
                     ));
@@ -3946,7 +3965,7 @@ mod tests {
                     let addr = listener.local_addr().unwrap();
                     let server = tokio::spawn(async move { axum::serve(listener, app).await });
                     let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
-                        email: format!("non402-{code}@example.invalid"),
+                        email: format!("{}{code}@example.invalid", status.as_u16()),
                         password: secrecy::SecretString::new("synthetic-password".into()),
                         two_factor_code: None,
                         totp_secret: None,
@@ -3961,52 +3980,62 @@ mod tests {
                     let err = provider.connect().await.unwrap_err();
                     server.abort();
                     assert!(
-                        matches!(err, ProviderError::NetworkError(_)),
-                        "{code}: {err:?}"
+                        if status.is_success() {
+                            matches!(err, ProviderError::ServerError(_))
+                        } else {
+                            matches!(err, ProviderError::NetworkError(_))
+                        },
+                        "{status} {code}: {err:?}"
                     );
-                    assert_eq!(store.get(&key).unwrap(), serialized, "{code}");
+                    assert_eq!(store.get(&key).unwrap(), serialized, "{status} {code}");
                     assert_eq!(
                         commands.lock().unwrap().as_slice(),
                         &["ug".to_string()],
-                        "{code}"
+                        "{status} {code}"
                     );
                 }
 
                 use std::sync::atomic::{AtomicUsize, Ordering};
-                let requests = std::sync::Arc::new(AtomicUsize::new(0));
-                let received = requests.clone();
-                let rejected = axum::Router::new().fallback(axum::routing::post(move || {
-                    let received = received.clone();
-                    async move {
-                        received.fetch_add(1, Ordering::SeqCst);
-                        (axum::http::StatusCode::PAYMENT_REQUIRED, "-15")
-                    }
-                }));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let rejected_server =
-                    tokio::spawn(async move { axum::serve(listener, rejected).await });
-                let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
-                    email: "rejected@example.invalid".into(),
-                    password: secrecy::SecretString::new(String::new().into()),
-                    two_factor_code: None,
-                    totp_secret: None,
-                    save_session: true,
-                    logout_on_disconnect: None,
-                    connection_mode: crate::providers::types::MegaConnectionMode::Native,
-                });
-                provider.api_client.base_url_override = Some(format!("http://{addr}/cs"));
-                let rejected_key = provider.session_vault_key();
-                store.store(&rejected_key, &serialized).unwrap();
-                let err = provider.connect().await.unwrap_err();
-                rejected_server.abort();
-                assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
-                assert!(err.to_string().contains("password is required"));
-                assert!(matches!(
-                    store.get(&rejected_key),
-                    Err(crate::credential_store::CredentialError::NotFound(_))
-                ));
-                assert_eq!(requests.load(Ordering::SeqCst), 1);
+                // API_ESID ends the session, on a failed reply and on a 200.
+                for status in [
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    axum::http::StatusCode::OK,
+                ] {
+                    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+                    let received = requests.clone();
+                    let rejected = axum::Router::new().fallback(axum::routing::post(move || {
+                        let received = received.clone();
+                        async move {
+                            received.fetch_add(1, Ordering::SeqCst);
+                            (status, "-15")
+                        }
+                    }));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let rejected_server =
+                        tokio::spawn(async move { axum::serve(listener, rejected).await });
+                    let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
+                        email: format!("rejected-{}@example.invalid", status.as_u16()),
+                        password: secrecy::SecretString::new(String::new().into()),
+                        two_factor_code: None,
+                        totp_secret: None,
+                        save_session: true,
+                        logout_on_disconnect: None,
+                        connection_mode: crate::providers::types::MegaConnectionMode::Native,
+                    });
+                    provider.api_client.base_url_override = Some(format!("http://{addr}/cs"));
+                    let rejected_key = provider.session_vault_key();
+                    store.store(&rejected_key, &serialized).unwrap();
+                    let err = provider.connect().await.unwrap_err();
+                    rejected_server.abort();
+                    assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
+                    assert!(err.to_string().contains("password is required"));
+                    assert!(matches!(
+                        store.get(&rejected_key),
+                        Err(crate::credential_store::CredentialError::NotFound(_))
+                    ));
+                    assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+                }
 
                 let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let received = commands.clone();
