@@ -14450,7 +14450,7 @@ const App: React.FC = () => {
       notify.error(t('toast.remoteTargetChanged'));
       return;
     }
-    const failedIds = transferQueue.retryAllFailed();
+    const failedIds = transferQueue.retryAllFailed(id => retryCallbacksRef.current.has(id));
     // A Stop during these retries ends them. The flag of a batch stopped
     // before stays set, and would end them before the first.
     for (const id of failedIds) {
@@ -22274,6 +22274,7 @@ const App: React.FC = () => {
           onStopAll={cancelTransfer}
           forceStopMode={isForceStopMode}
           onRemoveItem={transferQueue.removeItem}
+          canRetryItem={(id: string) => retryCallbacksRef.current.has(id)}
           onRetryItem={async (id: string) => {
             const stops = stopCountRef.current;
             const unlocks = unlockCount();
@@ -22290,9 +22291,10 @@ const App: React.FC = () => {
               void resumeRestoredTransfers([id]);
               return;
             }
-            transferQueue.retryItem(id);
             const cb = retryCallbacksRef.current.get(id);
-            if (cb) cb();
+            if (!cb) return;
+            transferQueue.retryItem(id);
+            cb();
           }}
           onStartItem={transferQueue.startStaged}
           onStartAll={transferQueue.startAll}

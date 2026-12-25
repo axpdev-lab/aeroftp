@@ -654,7 +654,7 @@ describe('retryAllFailed helper (#139)', () => {
             makeItem('c1', 'completed'),
             makeItem('f2', 'error', { error: 'Timeout' }),
         ];
-        const { next, ids } = retryAllFailed(input);
+        const { next, ids } = retryAllFailed(input, () => true);
         expect(ids).toEqual(['f1', 'f2']);
         expect(next.find(i => i.id === 'f1')?.status).toBe('pending');
         expect(next.find(i => i.id === 'f1')?.error).toBeUndefined();
@@ -668,7 +668,7 @@ describe('retryAllFailed helper (#139)', () => {
             makeItem('stopped', 'error', { error: 'Stopped by user', cancelled: true }),
             makeItem('failed', 'error', { error: 'Connection reset' }),
         ];
-        const { next, ids } = retryAllFailed(input);
+        const { next, ids } = retryAllFailed(input, () => true);
         expect(ids).toEqual(['failed']);
         expect(next.find(i => i.id === 'stopped')?.status).toBe('error');
         expect(next.find(i => i.id === 'stopped')?.cancelled).toBe(true);
@@ -682,7 +682,7 @@ describe('retryAllFailed helper (#139)', () => {
             makeItem('p1', 'pending'),
             makeItem('f1', 'error', { error: 'Disk full' }),
         ];
-        const { next, ids } = retryAllFailed(input);
+        const { next, ids } = retryAllFailed(input, () => true);
         expect(ids).toEqual(['f1']);
         expect(next.find(i => i.id === 's1')?.status).toBe('staged');
         expect(next.find(i => i.id === 't1')?.status).toBe('transferring');
@@ -694,7 +694,7 @@ describe('retryAllFailed helper (#139)', () => {
             makeItem('c1', 'completed'),
             makeItem('p1', 'pending'),
         ];
-        const { next, ids } = retryAllFailed(input);
+        const { next, ids } = retryAllFailed(input, () => true);
         expect(ids).toEqual([]);
         expect(next).toEqual(input);
     });
@@ -708,7 +708,7 @@ describe('retryAllFailed helper (#139)', () => {
             makeItem('c1', 'completed'),
         ];
         expect(isInterruptibleTransfer(input[0])).toBe(false);
-        const { next, ids } = retryAllFailed(input);
+        const { next, ids } = retryAllFailed(input, () => true);
         expect(ids).toEqual(['r1']);
         const row = next.find(i => i.id === 'r1');
         expect(row?.status).toBe('pending');

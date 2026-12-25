@@ -250,9 +250,9 @@ export function fixture(options: Options = {}) {
     }),
     retryItem: vi.fn(reopen),
     getItemNow: (id: string) => queueItemsRef.current.find(item => item.id === id),
-    // The queue's own filter: a failed row, not a stopped one.
-    retryAllFailed: vi.fn(() => {
-      const { ids } = retryAllFailedRows(queueItemsRef.current);
+    // The queue's own filter: a failed row with an action to repeat, not a stopped one.
+    retryAllFailed: vi.fn((canRetry: (id: string) => boolean) => {
+      const { ids } = retryAllFailedRows(queueItemsRef.current, canRetry);
       ids.forEach(reopen);
       return ids;
     }),

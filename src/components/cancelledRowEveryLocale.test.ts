@@ -58,7 +58,7 @@ describe('a stopped row, in every language', () => {
         let items = [row('stopped'), row('failed')];
         items = cancelTransfer(items, 'stopped', label);
         items = updateTransferStatus(items, 'failed', 'error', undefined, 'Connection reset');
-        const { next, ids } = retryAllFailed(items);
+        const { next, ids } = retryAllFailed(items, () => true);
         expect(ids).toEqual(['failed']);
         expect(next.find(item => item.id === 'stopped')).toMatchObject({ status: 'error', error: label, cancelled: true });
     });
@@ -84,7 +84,7 @@ describe('Stop and Stop all', () => {
         const done = { ...row('d'), status: 'completed' as const };
         const stopped = stopItems([pending, row('t'), done], ['pending', 'transferring'], 'Stopped by user');
         expect(stopped.map(item => item.cancelled)).toEqual([true, true, undefined]);
-        expect(retryAllFailed(stopped).ids).toEqual([]);
+        expect(retryAllFailed(stopped, () => true).ids).toEqual([]);
     });
 
     it('a row that already settled keeps its outcome', () => {

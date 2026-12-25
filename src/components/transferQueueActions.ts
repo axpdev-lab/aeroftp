@@ -131,12 +131,20 @@ export function stopItems(
     );
 }
 
-/** "Retry all failed": every failed row goes back to pending, except the
- *  rows the user stopped. Returns the new list and the ids requeued. */
-export function retryAllFailed(items: TransferItem[]): { next: TransferItem[]; ids: string[] } {
+/** Whether "Retry all failed" sends this row again: a failed one, not stopped
+ *  by the user, that has an action to repeat. An AeroSync row and one a folder
+ *  transfer added file by file have none: put back to pending, nothing would
+ *  ever start them. */
+export function retriedByRetryAll(item: TransferItem, canRetry: (id: string) => boolean): boolean {
+    return item.status === 'error' && !!item.error && !item.cancelled && canRetry(item.id);
+}
+
+/** "Retry all failed": every row `retriedByRetryAll` names goes back to
+ *  pending. Returns the new list and the ids requeued. */
+export function retryAllFailed(items: TransferItem[], canRetry: (id: string) => boolean): { next: TransferItem[]; ids: string[] } {
     const ids: string[] = [];
     const next = items.map(item => {
-        if (item.status === 'error' && item.error && !item.cancelled) {
+        if (retriedByRetryAll(item, canRetry)) {
             ids.push(item.id);
             return {
                 ...item,

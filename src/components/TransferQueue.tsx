@@ -26,6 +26,7 @@ import {
     updateTransferStatus,
     cancelTransfer as cancelTransferHelper,
     stopItems as stopItemsHelper,
+    retriedByRetryAll,
     retryAllFailed as retryAllFailedHelper,
     type AddItemOptions,
     type NewQueueItem,
@@ -85,6 +86,8 @@ interface TransferQueueProps {
     onStopAll?: () => void;
     onRemoveItem?: (id: string) => void;
     onRetryItem?: (id: string) => void;
+    /** Whether the row has an action to repeat: without one, no Retry is offered. */
+    canRetryItem: (id: string) => boolean;
     onStartItem?: (id: string) => void;
     onStartAll?: () => void;
     isVisible: boolean;
@@ -210,11 +213,11 @@ interface HeaderDropdownProps {
     hasCompleted: boolean;
     hasPending: boolean;
     hasItems: boolean;
-    hasErrors: boolean;
+    hasRetryable: boolean;
     hasStaged: boolean;
 }
 
-const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearCompleted, onStopAll, onStartAll, onRetryAllFailed, hasCompleted, hasPending, hasItems, hasErrors, hasStaged }) => {
+const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearCompleted, onStopAll, onStartAll, onRetryAllFailed, hasCompleted, hasPending, hasItems, hasRetryable, hasStaged }) => {
     const t = useTranslation();
     const [isOpen, setIsOpen] = useState(false);
     const buttonRef = useRef<HTMLButtonElement>(null);
@@ -269,7 +272,7 @@ const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearComplet
                     style={{ top: pos.top, right: pos.right }}
                 >
                     {onStartAll && menuItem(<Play size={12} />, t('transfer.startAll'), onStartAll, !hasStaged)}
-                    {onRetryAllFailed && menuItem(<RotateCcw size={12} />, t('transfer.retryAllFailed'), onRetryAllFailed, !hasErrors)}
+                    {onRetryAllFailed && menuItem(<RotateCcw size={12} />, t('transfer.retryAllFailed'), onRetryAllFailed, !hasRetryable)}
                     {onClearCompleted && menuItem(<Check size={12} />, t('transfer.clearCompleted'), onClearCompleted, !hasCompleted)}
                     {onStopAll && menuItem(<Square size={12} />, t('transfer.stopAllPending'), onStopAll, !hasPending)}
                     {onClear && menuItem(<Trash2 size={12} />, t('transfer.clearAll'), onClear, !hasItems, 'hover:text-red-300')}
@@ -463,6 +466,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
     onStopAll,
     onRemoveItem,
     onRetryItem,
+    canRetryItem,
     onStartItem,
     onStartAll,
     isVisible,
@@ -688,7 +692,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 hasCompleted={completedCount > 0}
                                 hasPending={transferringCount > 0 || pendingCount > 0}
                                 hasItems={items.length > 0}
-                                hasErrors={errorCount > 0}
+                                hasRetryable={items.some(item => retriedByRetryAll(item, canRetryItem))}
                                 hasStaged={stagedCount > 0}
                             />
                             {/* Last in the row, so the top-right corner means the
@@ -800,7 +804,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 t={t}
                                 onContextMenu={handleContextMenu}
                                 onStartItem={onStartItem}
-                                onRetryItem={onRetryItem}
+                                onRetryItem={canRetryItem(item.id) ? onRetryItem : undefined}
                                 onRemoveItem={onRemoveItem}
                             />
                         );
@@ -828,7 +832,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                     x={contextMenu.x}
                     y={contextMenu.y}
                     item={contextMenu.item}
-                    onRetry={onRetryItem}
+                    onRetry={canRetryItem(contextMenu.item.id) ? onRetryItem : undefined}
                     onRemove={onRemoveItem}
                     onStart={onStartItem}
                     onClose={() => setContextMenu(null)}
@@ -1048,10 +1052,10 @@ export const useTransferQueue = () => {
         ));
     };
 
-    // Re-queue all failed items (except user-cancelled): returns IDs for retry callback execution.
+    // Re-queue the failed items that can be repeated (see `retriedByRetryAll`): returns IDs for retry callback execution.
     // Derived from the current queue state ref so synchronous and batched updates stay aligned.
-    const retryAllFailed = (): string[] => {
-        const { next, ids } = retryAllFailedHelper(itemsRef.current.filter(isMine));
+    const retryAllFailed = (canRetry: (id: string) => boolean): string[] => {
+        const { next, ids } = retryAllFailedHelper(itemsRef.current.filter(isMine), canRetry);
         if (ids.length === 0) return [];
         setItems(prev => changeMine(prev, () => next));
         return ids;

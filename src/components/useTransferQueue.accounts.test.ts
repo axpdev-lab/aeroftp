@@ -78,7 +78,7 @@ describe('the queue of an account', () => {
         expect(queue.stagedTransferCount).toBe(0);
         await change(() => {
             queue.startAll();
-            expect(queue.retryAllFailed()).toEqual([]);
+            expect(queue.retryAllFailed(() => true)).toEqual([]);
             expect(queue.getRestoredPendingIds()).toEqual([]);
             expect(queue.discardRestored()).toEqual([]);
             queue.clearRestoredFlags();
@@ -99,7 +99,7 @@ describe('the queue of an account', () => {
         await change(() => queue.setAccount(ANNA));
         expect(shown()).toEqual(['staged', 'failed', 'restored', 'running', 'done']);
         expect(status(ids.running)).toBe('completed');
-        await change(() => { expect(queue.retryAllFailed()).toEqual([ids.failed]); });
+        await change(() => { expect(queue.retryAllFailed(() => true)).toEqual([ids.failed]); });
         expect(status(ids.failed)).toBe('pending');
     });
 
@@ -195,7 +195,7 @@ describe('a folder still running when another account comes in', () => {
         expect(shown()).toEqual(['photos', ...Array.from({ length: 43 }, (_, n) => `f${n + 1}`)]);
 
         await change(() => { queue.failTransfer(folder, 'offline'); });
-        await change(() => { expect(queue.retryAllFailed()).toEqual([folder]); });
+        await change(() => { expect(queue.retryAllFailed(() => true)).toEqual([folder]); });
         await emit('start', 'dl-folder-3', 'photos', '/a/photos');
         await change(() => queue.setAccount(BRUNO));
         await reach('dl-folder-3', 90, 91);
