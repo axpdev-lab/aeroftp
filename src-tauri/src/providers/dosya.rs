@@ -1680,6 +1680,12 @@ impl DosyaProvider {
         if is_folder {
             self.refuse_restore_under_trashed(id).await?;
         }
+        // Not a refusal: the item may be in either place.
+        let unconfirmed = |why: String| {
+            super::applied_unconfirmed(format!(
+                "the restore of '{id}' was sent, but {why}: it may be back in its place or still in the Dosya trash, so look in both"
+            ))
+        };
         let route = if is_folder { "folders" } else { "files" };
         // A write: sent again on a refusal (429), never on a 5xx, which may
         // follow a restore that went through (docs/HTTP-RETRY-SAFETY.md).
@@ -1691,8 +1697,20 @@ impl DosyaProvider {
                 true,
                 false,
             )
-            .await?;
-        if resp.status() == StatusCode::CONFLICT && !is_folder {
+            .await
+            .map_err(|e| match e {
+                // The key could not be put in a header: nothing was sent.
+                ProviderError::AuthenticationFailed(_) => e,
+                e => unconfirmed(format!("no answer came ({e})")),
+            })?;
+        let status = resp.status();
+        if status.is_server_error() {
+            return Err(unconfirmed(format!(
+                "Dosya answered HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if status == StatusCode::CONFLICT && !is_folder {
             // Two reasons share this status: the file's folder is still in the
             // trash, or its place holds a file of that name. Only Dosya's own
             // words tell them apart, so they are the message.
@@ -1703,7 +1721,17 @@ impl DosyaProvider {
                 },
             );
         }
-        Self::expect_ok(resp, id).await?;
+        Self::expect_ok(resp, id).await.map_err(|e| match e {
+            // A success whose body was cut short or is not Dosya's.
+            ProviderError::Timeout
+            | ProviderError::TransferFailed(_)
+            | ProviderError::ParseError(_)
+                if status.is_success() =>
+            {
+                unconfirmed(format!("its answer could not be read ({e})"))
+            }
+            e => e,
+        })?;
         // A restored folder may be renamed on a collision, or land at the root
         // when its parent is gone: the cache may no longer be true.
         self.paths.clear();
@@ -1841,6 +1869,9 @@ impl DosyaProvider {
             if reply.permanent == Some(false) {
                 return Err(match self.restore_from_trash(id, is_folder).await {
                     Ok(()) => restored_meanwhile(id),
+                    Err(e) if super::was_applied(&e) => ProviderError::Other(format!(
+                        "'{id}' was restored while it was being purged: it was not purged, but Dosya sent it to the trash again, and putting it back was not confirmed ({e})"
+                    )),
                     Err(e) => ProviderError::Other(format!(
                         "'{id}' was restored while it was being purged: it was not purged, but it is in the Dosya trash again and could not be put back ({e})"
                     )),
@@ -2698,7 +2729,10 @@ impl DosyaProvider {
                 ),
             },
             Err(why) if !seen => format!(
-                "its folder could not be read, so check it on dosya.dev: the old file (id {old}) is there or in the Dosya trash and could not be restored ({why}), and the new copy is at '{to_abs}' or at '{temp_path}'"
+                "its folder could not be read, so check it on dosya.dev: the old file (id {old}) is there or in the Dosya trash ({why}), and the new copy is at '{to_abs}' or at '{temp_path}'"
+            ),
+            Err(why) if super::was_applied(&why) => format!(
+                "the old file (id {old}) is in its place or in the Dosya trash ({why}), and the new copy is at '{temp_path}'"
             ),
             Err(why) => format!(
                 "the old file is in the Dosya trash (id {old}) and could not be restored ({why}), and the new copy is at '{temp_path}'"
@@ -7910,31 +7944,87 @@ mod tests {
         }
     }
 
-    /// The same when the item cannot be put back: the error says where it is.
+    /// The same when the item is not put back for sure. A refusal says it is
+    /// in the trash; a lost answer, of a restore that was applied or not,
+    /// does not claim to know and says to look in both places.
     #[tokio::test]
     async fn a_restored_item_trashed_again_by_its_purge_is_reported() {
-        let (state, mut provider) = connected().await;
-        let id = add_file(&state, "a.txt", None, b"a");
-        provider.delete("/a.txt").await.unwrap();
-        let (purge, back) = (
-            format!("DELETE /api/files/{id}"),
-            format!("PUT /api/files/{id}"),
-        );
-        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
-            if line == purge {
-                fs.files[0].deleted = false;
-            } else if line == back {
-                fs.unavailable = 1;
-            }
-        }));
-        let said = provider
-            .permanently_delete_trash(&id, false)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(said.contains("in the Dosya trash again"), "{said}");
-        let fs = state.lock().unwrap();
-        assert!(fs.files.iter().any(|f| f.id == id && f.deleted));
+        for case in ["refused", "lost", "applied and lost"] {
+            let (state, mut provider) = connected().await;
+            let id = add_file(&state, "a.txt", None, b"a");
+            provider.delete("/a.txt").await.unwrap();
+            let (purge, back) = (
+                format!("DELETE /api/files/{id}"),
+                format!("PUT /api/files/{id}"),
+            );
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line == purge {
+                    fs.files[0].deleted = false;
+                } else if line == back && case == "refused" {
+                    let mut other = fs.files[0].clone();
+                    other.id = "file_other".into();
+                    other.deleted = false;
+                    fs.files.push(other);
+                } else if line == back {
+                    fs.files[0].deleted = case == "lost";
+                    fs.unavailable = 1;
+                }
+            }));
+            let said = provider
+                .permanently_delete_trash(&id, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("was not purged"), "{case}: {said}");
+            let refused = case == "refused";
+            assert_eq!(
+                said.contains("is in the Dosya trash again and could not be put back"),
+                refused,
+                "{case}: {said}"
+            );
+            assert_eq!(
+                said.contains("back in its place or still in the Dosya trash, so look in both"),
+                !refused,
+                "{case}: {said}"
+            );
+            let fs = state.lock().unwrap();
+            let file = fs.files.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(file.deleted, case != "applied and lost", "{case}");
+        }
+    }
+
+    /// A restore whose connection ends without an answer, or with one that
+    /// cannot be read, may have been applied, and is sent once.
+    #[tokio::test]
+    async fn a_restore_without_an_answer_is_unconfirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for answer in [
+            "",
+            "HTTP/1.1 200 OK\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"ok\":",
+            "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\noops",
+        ] {
+            let (_state, mut provider) = connected().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.api_base = format!("http://{}/api", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&requests);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = [0u8; 4096];
+                    if socket.read(&mut request).await.unwrap_or(0) > 0 {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        socket.write_all(answer.as_bytes()).await.ok();
+                    }
+                }
+            });
+            let error = provider
+                .restore_from_trash("file_1", false)
+                .await
+                .unwrap_err();
+            assert!(crate::providers::was_applied(&error), "{answer:?}: {error}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{answer:?}");
+        }
     }
 
     /// Gral R5: only an answer that says the item is not deleted reads as a
