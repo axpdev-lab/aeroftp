@@ -839,8 +839,11 @@ pub(crate) fn gemini_turn(
 /// own, as it goes back with the results: its blocks as they came, the signed
 /// thinking included. Nothing without calls.
 pub(crate) fn claude_turn(request: &AIRequest, mut blocks: Vec<Value>) -> Option<NativeTurn> {
-    // Claude can open a text and leave it empty, but refuses it back.
-    blocks.retain(|block| block["type"] != "text" || block["text"] != "");
+    // Claude can write a text of nothing or of spaces only, but refuses it back.
+    blocks.retain(|block| {
+        let text = block["text"].as_str().unwrap_or_default();
+        block["type"] != "text" || !text.trim().is_empty()
+    });
     let calls = blocks.iter().any(|block| block["type"] == "tool_use");
     calls.then(|| capture(request, json!(blocks))).flatten()
 }

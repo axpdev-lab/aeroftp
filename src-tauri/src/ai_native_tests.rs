@@ -1423,7 +1423,7 @@ fn sampling_values_go_out_as_the_user_wrote_them() {
 async fn the_calls_of_an_older_claude_go_back_as_they_came() {
     let thinking = json!({"type":"thinking","thinking":"both files","signature":"signed"});
     let call = |id: &str, path: &str| json!({"type":"tool_use","id":id,"name":"inspect","input":{"path":path}});
-    let blocks = json!([thinking, {"type":"text","text":""}, call("one", "a"), call("two", "b")]);
+    let blocks = json!([thinking, {"type":"text","text":""}, {"type":"text","text":"\n\n"}, call("one", "a"), call("two", "b")]);
     let mut events = Vec::new();
     for (index, block) in blocks.as_array().unwrap().iter().enumerate() {
         let (mut start, deltas) = (
