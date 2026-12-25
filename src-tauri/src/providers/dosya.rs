@@ -711,7 +711,7 @@ fn folder_moved(parent: &str) -> String {
 
 /// A copy that was made, in a folder that could not be read again after it.
 fn copied_folder_unread(to_abs: &str, error: &ProviderError) -> ProviderError {
-    super::applied_unconfirmed(format!(
+    ProviderError::PartialCopy(format!(
         "'{to_abs}' was copied, but its folder could not be read again ({error}): list it before trying again"
     ))
 }
@@ -8477,29 +8477,55 @@ mod tests {
     }
 
     /// A finished copy whose folder cannot be read again may be in its place:
-    /// it is kept, and the error says to look.
+    /// it is kept, the error says to look, and the file is not sent again by
+    /// download and upload, though its name holds "copy not", the words of a
+    /// server that does not copy.
     #[tokio::test]
     async fn a_server_copy_whose_folder_cannot_be_read_again_is_unconfirmed() {
-        let (state, mut provider) = connected().await;
-        add_file(&state, "src.txt", None, b"new");
-        add_folder(&state, "a", None);
-        let copied = std::sync::atomic::AtomicBool::new(false);
-        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
-            use std::sync::atomic::Ordering;
-            if copied.load(Ordering::SeqCst) {
-                fs.unavailable = 1;
+        for (taken, last_write) in [(false, "/copy"), (true, "/rename")] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "src.txt", None, b"new");
+            let a = add_folder(&state, "a", None);
+            if taken {
+                add_file(&state, "copy notes.txt", Some(&a), b"old");
             }
-            if line.ends_with("/copy") {
-                copied.store(true, Ordering::SeqCst);
-            }
-        }));
-        let error = provider
-            .server_copy("/src.txt", "/a/dst.txt")
+            let written = std::sync::atomic::AtomicBool::new(false);
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                use std::sync::atomic::Ordering;
+                // The folder read after the last write, and its three retries.
+                if written.swap(false, Ordering::SeqCst) {
+                    fs.unavailable = 4;
+                }
+                if line.ends_with(last_write) {
+                    written.store(true, Ordering::SeqCst);
+                }
+            }));
+            let error = crate::copy_fallback::server_side_copy_with_fallback(
+                &mut provider,
+                "/src.txt",
+                "/a/copy notes.txt",
+            )
             .await
             .unwrap_err();
-        assert!(crate::providers::was_applied(&error), "{error}");
-        let fs = state.lock().unwrap();
-        assert!(fs.files.iter().any(|f| f.name == "dst.txt" && !f.deleted));
+            assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+            let said = error.to_string();
+            assert!(said.contains("could not be read again"), "{said}");
+            let fs = state.lock().unwrap();
+            assert!(
+                !fs.log
+                    .iter()
+                    .any(|l| l.contains("/download") || l.contains("/upload")),
+                "{:?}",
+                fs.log
+            );
+            let live: Vec<_> = fs
+                .files
+                .iter()
+                .filter(|f| f.folder.as_deref() == Some(a.as_str()) && !f.deleted)
+                .map(|f| (f.name.as_str(), f.data.as_slice()))
+                .collect();
+            assert_eq!(live, [("copy notes.txt", b"new".as_slice())]);
+        }
     }
 
     /// A Stop pressed while the copy still looks its paths up writes nothing.
