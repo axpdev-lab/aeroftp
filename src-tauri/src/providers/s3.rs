@@ -21828,7 +21828,7 @@ mod tests {
         let objects: MemoryObjects = Arc::default();
         let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (store, refused) = (objects.clone(), copies.clone());
-        let app = axum::Router::new().fallback(axum::routing::any(
+        let app = axum::Router::new().fallback(
             move |req: axum::extract::Request| {
                 let (store, refused, late) = (store.clone(), refused.clone(), late.clone());
                 let (reads, heads) = (reads.clone(), heads.clone());
@@ -22130,7 +22130,7 @@ mod tests {
                     }
                 }
             },
-        ));
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
