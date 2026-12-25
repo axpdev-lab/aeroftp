@@ -302,14 +302,21 @@ fn adapt_fastpath_entries(
 /// GAP-9f: attempt the provider-native single-shot recursive listing for the
 /// compare scan. Returns `Some(rows)` only for S3, whose flat
 /// `ListObjectsV2` carries full object keys; WebDAV's `Depth: infinity`
-/// flattens nested paths (`structured_paths = false`) so it is left to the
-/// BFS. `None` means "no fast-path, use the BFS".
+/// flattens nested paths (`structured_paths = false`), so it is left to the
+/// BFS and never asked: a server that does not answer it would hold every
+/// scan for the whole header wait. `None` means "no fast-path, use the BFS".
 async fn try_recursive_fastpath(
     provider: &mut Box<dyn StorageProvider>,
     remote_root: &str,
     opts: &ScanOptions,
     directory_rows: Option<&mut Vec<RemoteDirectoryEntry>>,
 ) -> Option<(Vec<RemoteEntry>, Vec<SkippedLink>, Vec<UnseenPath>, bool)> {
+    if provider
+        .as_any_mut()
+        .is::<crate::providers::webdav::WebDavProvider>()
+    {
+        return None;
+    }
     let listing = crate::used_scan::provider_list_recursive_fastpath(provider, remote_root).await?;
     if !listing.structured_paths {
         return None;
@@ -2628,6 +2635,82 @@ pub(crate) mod tests {
             assert_eq!(events.iter().filter(|(op, _)| op == "checksum").count(), 2);
             assert!(!home.path().join(".ssh").exists());
         }
+    }
+
+    /// The scan cannot use WebDAV's `Depth: infinity` answer, so it does not
+    /// ask for it: the wait for a server that never answers it came back on
+    /// every Compare. The tree is still walked whole.
+    #[tokio::test]
+    async fn a_webdav_scan_walks_without_asking_for_the_whole_tree() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |request: axum::extract::Request| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let depth = request.headers().get("depth").cloned();
+                    if depth.is_some_and(|depth| depth == "infinity") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        return (axum::http::StatusCode::FORBIDDEN, String::new());
+                    }
+                    let folder = |href: &str| {
+                        format!(
+                            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                        )
+                    };
+                    let file = |href: &str| {
+                        format!(
+                            "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                        )
+                    };
+                    let rows = match request.uri().path().trim_end_matches('/') {
+                        "" => folder("/") + &folder("/sub/") + &file("/a.txt"),
+                        "/sub" => folder("/sub/") + &file("/sub/b.txt"),
+                        _ => return (axum::http::StatusCode::NOT_FOUND, String::new()),
+                    };
+                    (
+                        axum::http::StatusCode::MULTI_STATUS,
+                        format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{rows}</d:multistatus>"),
+                    )
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            crate::providers::webdav::WebDavProvider::new(crate::providers::WebDavConfig {
+                url,
+                username: "user".to_string(),
+                password: secrecy::SecretString::from("pass".to_string()),
+                initial_path: None,
+                provider_id: None,
+                verify_cert: true,
+                anonymous: false,
+            })
+            .unwrap();
+        provider.connect().await.unwrap();
+        let holder: Arc<Mutex<Option<Box<dyn StorageProvider>>>> =
+            Arc::new(Mutex::new(Some(Box::new(provider))));
+        let model =
+            crate::provider_transfer_executor::resolve_provider_list_session_model(&holder, 1)
+                .await;
+        let (files, completeness, _) = scan_remote_tree_with_provider_lock_checked(
+            holder,
+            "/",
+            &ScanOptions::default(),
+            &model,
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+        assert!(completeness.is_complete(), "{completeness:?}");
+        let mut names: Vec<_> = files.into_iter().map(|file| file.rel_path).collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "sub/b.txt"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
