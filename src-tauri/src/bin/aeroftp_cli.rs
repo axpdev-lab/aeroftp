@@ -63365,15 +63365,23 @@ async fn cmd_sync(
                     skipped += 1;
                     in_sync.push(path);
                 } else {
-                    // Conflict: file exists on both sides with different content
-                    let action = bisync_conflict_action(
-                        conflict_mode,
-                        prev_snapshot.as_ref(),
-                        path,
-                        (*size, lm),
-                        (*rsize, rm),
-                        modify_window,
-                    );
+                    // Conflict: file exists on both sides with different content.
+                    // One an earlier attempt of this command failed to upload is
+                    // none: the server holds its partial, dated now, and the
+                    // newer copy would be that partial over the local file.
+                    let target = format!("{}/{}", remote.trim_end_matches('/'), path);
+                    let action = if put_run_left_incomplete(&target) {
+                        "upload"
+                    } else {
+                        bisync_conflict_action(
+                            conflict_mode,
+                            prev_snapshot.as_ref(),
+                            path,
+                            (*size, lm),
+                            (*rsize, rm),
+                            modify_window,
+                        )
+                    };
                     match action {
                         "upload" => {
                             to_upload.push(path);
@@ -114840,6 +114848,105 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             let st = state.lock().unwrap();
             assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
             assert_eq!(st.files["/root/f1.txt"], b"1", "pooled {pooled}");
+        }
+    }
+
+    /// `sync --direction both` through its real entry, retries included, with
+    /// `f1.txt` older here than anything on the server and the rest dated as
+    /// the server dates it. Returns the exit code and what `f1.txt` holds here.
+    fn two_way_sync_with_retries(
+        state: &Arc<Mutex<WorkerFakeState>>,
+        pooled: bool,
+        immutable: bool,
+    ) -> (i32, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, mut cli) = local_batch(&dir, 2);
+        let fixture = FIXTURE_MTIME_EPOCH_SECS as i64;
+        for i in 1..=5 {
+            let date = if i == 1 { fixture - 3600 } else { fixture };
+            filetime::set_file_mtime(
+                Path::new(&local_dir).join(format!("f{i}.txt")),
+                filetime::FileTime::from_unix_time(date, 0),
+            )
+            .expect("setup: the date");
+        }
+        cli.immutable = immutable;
+        cli.retries = 3;
+        cli.retries_sleep = "0".to_string();
+        {
+            let mut st = state.lock().unwrap();
+            st.pooled = pooled;
+            st.partial_on_kill = true;
+        }
+        let code = run_on_fake(state, || async {
+            let parsed = Cli::try_parse_from([
+                "aeroftp-cli",
+                "sync",
+                "memory://",
+                local_dir.as_str(),
+                "/root",
+                "--direction",
+                "both",
+            ])
+            .expect("parses");
+            dispatch_sync(
+                &parsed.command,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let here = std::fs::read(Path::new(&local_dir).join("f1.txt")).expect("f1.txt");
+        (code, here)
+    }
+
+    /// An upload cut on the first attempt left half of the file on the server,
+    /// dated now. The second attempt read it as the newer copy, downloaded it
+    /// over the local file and exited 0: the original was gone on both sides.
+    /// It uploads the file again instead, and with `--immutable` it names it.
+    #[test]
+    fn a_two_way_sync_does_not_download_the_partial_it_left() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, immutable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("pooled {pooled}, immutable {immutable}");
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let (code, here) = two_way_sync_with_retries(&state, pooled, immutable);
+            let st = state.lock().unwrap();
+            assert_eq!(here, b"file 1", "{case}: the local file: {:?}", st.served);
+            let (expected_code, there): (i32, &[u8]) = if immutable {
+                (4, b"fil")
+            } else {
+                (0, b"file 1")
+            };
+            assert_eq!(code, expected_code, "{case}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], there, "{case}");
+        }
+    }
+
+    /// Only what this command left is taken so: a file that someone really
+    /// shortened on the server still comes down, whatever else is retried.
+    #[test]
+    fn a_two_way_sync_still_downloads_a_file_shortened_on_the_server() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/root/f1.txt".to_string(), b"new".to_vec());
+                st.session_kills.insert("/root/f2.txt".to_string(), 1);
+            }
+            let (code, here) = two_way_sync_with_retries(&state, pooled, false);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(here, b"new", "pooled {pooled}");
+            assert_eq!(st.files["/root/f1.txt"], b"new", "pooled {pooled}");
+            assert_eq!(st.files["/root/f2.txt"], b"file 2", "pooled {pooled}");
         }
     }
 
