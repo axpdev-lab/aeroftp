@@ -648,6 +648,8 @@ pub fn launch_url_request(raw: &str, password: Option<&str>) -> Result<OpenReque
                 )),
             );
             request.password = None;
+            // A token of the AWS tools belongs to the secret just replaced.
+            request.has_session_token = false;
         }
         _ => {}
     }
@@ -1542,6 +1544,39 @@ mod tests {
                 "{case}"
             );
             assert_never_serialized(&request, &["filetoken", "envtoken"]);
+        }
+    }
+
+    /// CodeRabbit 5052569103 on #1789: a secret typed in the dialog replaces
+    /// the AWS tools' own, whose session token is then not sent.
+    #[test]
+    fn a_secret_typed_in_the_dialog_leaves_no_session_token() {
+        let _guard = crate::test_env::lock();
+        let files = "[default]\naws_access_key_id = FILEKEY\naws_secret_access_key = filesecret\naws_session_token = filetoken\n";
+        for (typed, secret, token) in [
+            (None, "filesecret", Some("filetoken")),
+            (Some("typedsecret"), "typedsecret", None),
+        ] {
+            let (request, connect) = with_aws_files(files, "", &[], || {
+                let request = launch_url_request("s3://minio.lan:9000/?bucket=b1", typed).unwrap();
+                let connect = webview_params(&request).to_provider_config().unwrap();
+                (request, connect)
+            });
+            assert_eq!(
+                connect.password.as_deref(),
+                Some(secret),
+                "setup: {typed:?}"
+            );
+            assert_eq!(
+                connect.extra.get("session_token").map(String::as_str),
+                token,
+                "the token sent: {typed:?}"
+            );
+            assert_eq!(
+                request.has_session_token,
+                token.is_some(),
+                "the token told to the app: {typed:?}"
+            );
         }
     }
 
