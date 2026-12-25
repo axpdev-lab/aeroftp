@@ -7517,9 +7517,23 @@ pub struct ManualSyncOutcome {
     pub result: SyncOperationResult,
     pub preserved_backups: Vec<(String, String)>,
     pub wrote_local_files: bool,
+    /// See [`PairCycleReport::has_pending_reconciliation`].
+    pub has_pending_reconciliation: bool,
     /// See [`PairCycleReport::needs_retry_full_scan`].
     pub needs_retry_full_scan: bool,
     pub scheduler_key: String,
+}
+
+impl ManualSyncOutcome {
+    /// Whether the Explorer states changed, for a background cycle to publish:
+    /// files were synced, or something was left out or in conflict, and the
+    /// main folder is not synced any more.
+    fn leaves_badges_to_confirm(&self) -> bool {
+        self.wrote_local_files
+            || self.result.uploaded > 0
+            || self.result.conflicts > 0
+            || self.has_pending_reconciliation
+    }
 }
 
 pub async fn sync_one_config(
@@ -7558,7 +7572,7 @@ pub async fn sync_one_config_detailed(
     );
     let outcome = sync_opened_config_detailed(config, opened, app, false, stop).await?;
     if outcome.result.errors.is_empty() && !outcome.needs_retry_full_scan {
-        scan.complete(outcome.wrote_local_files || outcome.result.uploaded > 0);
+        scan.complete(outcome.leaves_badges_to_confirm());
     }
     Ok(outcome)
 }
@@ -7621,6 +7635,7 @@ async fn sync_opened_config_detailed(
             svc.take_merged_preserved_backups(&config)
         },
         wrote_local_files: !dry_run && svc.take_wrote_local_files(),
+        has_pending_reconciliation: !dry_run && svc.take_pending_reconciliation(),
         needs_retry_full_scan: svc.take_needs_retry_full_scan(),
         scheduler_key,
     })
@@ -15260,6 +15275,80 @@ pub(crate) mod baseline_tests {
                     five_minutes,
                 )
             );
+        });
+    }
+
+    /// On the Store build a "Sync now" that syncs nothing, but leaves an item
+    /// out or a conflict open, asks the background cycle for one scan. That scan
+    /// finds the same and answers the request: no other one follows.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_sync_now_that_leaves_something_open_asks_for_one_scan() {
+        use crate::cloud_scan_schedule::{ledger, ManualFullScan};
+        with_scratch_index(async {
+            for (case, asks) in [("quiet", false), ("left out", true), ("conflict", true)] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = setup_config(local.path(), Some("one"));
+                synced_in_setup(&mut provider, local.path(), Some("one"), &["both.txt"]).await;
+                if case == "left out" {
+                    std::fs::create_dir(local.path().join("linked")).unwrap();
+                    provider.links = vec![GONE_REMOTE.into(), format!("{GONE_REMOTE}/linked")];
+                    provider.put(&format!("{GONE_REMOTE}/linked/f"), b"behind the link");
+                }
+                if case == "conflict" {
+                    let here = local.path().join("both.txt");
+                    std::fs::write(&here, b"edited here").unwrap();
+                    stamp(&here, 1_900_000_000);
+                    let later = chrono::DateTime::from_timestamp(1_924_992_000, 0).unwrap();
+                    let there = format!("{GONE_REMOTE}/both.txt");
+                    provider.put_at(&there, b"edited there too", later);
+                }
+                let opened = ConnectedCloudProvider {
+                    provider: Box::new(provider),
+                    identity: None,
+                    endpoint: None,
+                    account: None,
+                    saved_folder: None,
+                    dav_folder: None,
+                };
+                let key = opened.scheduler_key(&config);
+                let scan = ManualFullScan::start(&key, true);
+                let outcome = sync_opened_config_detailed(config, opened, None, false, None)
+                    .await
+                    .unwrap();
+                let result = &outcome.result;
+                assert!(result.errors.is_empty(), "{case}: {:?}", result.errors);
+                assert_eq!((result.uploaded, result.downloaded), (0, 0), "{case}");
+                assert_eq!(result.conflicts, u32::from(case == "conflict"), "{case}");
+                assert!(!outcome.needs_retry_full_scan, "{case}");
+                scan.complete(outcome.leaves_badges_to_confirm());
+                let now = std::time::Instant::now();
+                assert_eq!(ledger().pending_full_scan_due(&key, now), asks, "{case}");
+
+                let report = PairCycleReport {
+                    result: outcome.result,
+                    ran_full_scan: true,
+                    traits: None,
+                    failed_paths: Vec::new(),
+                    placed_key: key.clone(),
+                    aeroignore_snapshots: Vec::new(),
+                    verified_entries: Vec::new(),
+                    has_pending_reconciliation: outcome.has_pending_reconciliation,
+                    needs_retry_full_scan: outcome.needs_retry_full_scan,
+                    preserved_backups: Vec::new(),
+                    wrote_local_files: outcome.wrote_local_files,
+                };
+                crate::record_full_scan_report_in_ledger(
+                    &mut ledger(),
+                    &report,
+                    now,
+                    now,
+                    true,
+                    false,
+                );
+                assert!(!ledger().has_pending_full_scan(&key), "{case}: answered");
+            }
         });
     }
 

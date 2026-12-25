@@ -514,8 +514,9 @@ impl ManualFullScan {
     }
 
     /// The scan read everything and nothing failed. On a packaged build,
-    /// `badges_to_confirm` says that it left files whose Explorer state only a
-    /// background cycle can publish: one is asked for.
+    /// `badges_to_confirm` says that it left Explorer states only a background
+    /// cycle can publish: one is asked for. That cycle answers the request also
+    /// when it finds the same items left out or in conflict.
     pub fn complete(mut self, badges_to_confirm: bool) {
         self.completed = true;
         if self.packaged && badges_to_confirm {
