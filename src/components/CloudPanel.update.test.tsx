@@ -1672,7 +1672,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
         const resume = () => React.act(async () => host!.querySelector<HTMLButtonElement>('button[title="cloud.resume"]')!.click());
         await resume();
         expect(host.textContent).toContain('common.saveFailed');
