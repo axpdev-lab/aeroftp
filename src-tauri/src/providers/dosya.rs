@@ -195,13 +195,8 @@ fn de_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>,
     Ok(Some(Option::<String>::deserialize(d)?))
 }
 
-/// The parent a row names, the root as `None`; an empty id is the root.
-fn parent_of(field: &Option<Option<String>>) -> Option<&str> {
-    field.as_ref()?.as_deref().filter(|p| !p.is_empty())
-}
-
 /// The parent a row says it has: `None` when it does not say, else the
-/// parent with the root as `Some(None)`.
+/// parent with the root as `Some(None)`; an empty id is the root.
 fn stated_parent(field: &Option<Option<String>>) -> Option<Option<&str>> {
     field
         .as_ref()
@@ -1063,8 +1058,8 @@ impl DosyaProvider {
     }
 
     /// The paths of every folder in `rows` (a flat tree), by id. A folder
-    /// whose chain of parents does not reach the root (an id missing, a
-    /// cycle) gets no path.
+    /// whose chain of parents does not reach the root (an id missing, a row
+    /// that does not say its parent, a cycle) gets no path.
     fn tree_paths(rows: &[FolderRow]) -> HashMap<String, String> {
         let by_id: HashMap<&str, &FolderRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut paths = HashMap::new();
@@ -1078,12 +1073,13 @@ impl DosyaProvider {
                     break;
                 }
                 names.push(folder.name.as_str());
-                match parent_of(&folder.parent_id) {
-                    None => {
+                match stated_parent(&folder.parent_id) {
+                    Some(None) => {
                         rooted = true;
                         break;
                     }
-                    Some(parent) => cursor = by_id.get(parent).copied(),
+                    Some(Some(parent)) => cursor = by_id.get(parent).copied(),
+                    None => break,
                 }
             }
             if rooted {
@@ -3552,7 +3548,8 @@ impl StorageProvider for DosyaProvider {
         let root = self.resolve_path(path);
         let folder_paths = Self::tree_paths(&self.folder_tree().await?);
         let under = |p: &str| root == "/" || p.starts_with(&format!("{root}/"));
-        let parent_path = |id: Option<&str>| match id.filter(|i| !i.is_empty()) {
+        // A row that does not say its folder is not one of the root.
+        let parent_path = |parent: &Option<Option<String>>| match stated_parent(parent)? {
             None => Some("/".to_string()),
             Some(id) => folder_paths.get(id).cloned(),
         };
@@ -3566,7 +3563,7 @@ impl StorageProvider for DosyaProvider {
             let resp = self.send(Method::GET, &query, None, false, true).await?;
             let results: SearchResponse = Self::json(resp, "Dosya search").await?;
             for row in &results.folders {
-                if let Some(parent) = parent_path(parent_of(&row.parent_id)) {
+                if let Some(parent) = parent_path(&row.parent_id) {
                     let p = Self::join_path(&parent, &row.name);
                     if listable_name(&row.name)
                         && under(&p)
@@ -3577,7 +3574,7 @@ impl StorageProvider for DosyaProvider {
                 }
             }
             for row in &results.files {
-                if let Some(parent) = parent_path(parent_of(&row.folder_id)) {
+                if let Some(parent) = parent_path(&row.folder_id) {
                     let p = Self::join_path(&parent, &row.name);
                     if listable_name(&row.name)
                         && under(&p)
@@ -3983,6 +3980,8 @@ mod tests {
         search_never_ends: bool,
         /// A name search in a folder answers for the whole workspace.
         q_ignores_folder: bool,
+        /// Tree and search rows do not say the folder they are in.
+        rows_without_parent: bool,
         /// The storage holds only this many bytes of every file, and answers
         /// as if they were the whole of it.
         storage_cut: Option<usize>,
@@ -4090,6 +4089,12 @@ mod tests {
         }
     }
 
+    fn without_parent(row: &mut serde_json::Value) {
+        let row = row.as_object_mut().unwrap();
+        row.remove("folder_id");
+        row.remove("parent_id");
+    }
+
     /// The query of a request, decoded (the `query` feature of axum is off).
     fn query(uri: &Uri) -> HashMap<String, String> {
         reqwest::Url::parse(&format!("http://double{uri}"))
@@ -4145,12 +4150,15 @@ mod tests {
         if let Some(r) = fs.gate(line("GET", "/api/folders/tree", &q), &h) {
             return r;
         }
-        let rows: Vec<_> = fs
+        let mut rows: Vec<_> = fs
             .folders
             .iter()
             .filter(|f| !f.deleted)
             .map(|f| fs.folder_json(f))
             .collect();
+        if fs.rows_without_parent {
+            rows.iter_mut().for_each(without_parent);
+        }
         let body = serde_json::json!({ "ok": true, "folders": rows });
         reply(200, fs.without_array(body))
     }
@@ -4200,11 +4208,9 @@ mod tests {
             .collect();
         let mut folders = folders;
         if trash && fs.trash_rows_without_parent {
-            for row in rows.iter_mut().chain(folders.iter_mut()) {
-                let row = row.as_object_mut().unwrap();
-                row.remove("folder_id");
-                row.remove("parent_id");
-            }
+            rows.iter_mut()
+                .chain(folders.iter_mut())
+                .for_each(without_parent);
         }
         // Folders come whole on every page, as the API sends them.
         let mut body = serde_json::json!({ "ok": true, "folders": folders, "files": rows,
@@ -4906,18 +4912,24 @@ mod tests {
             return r;
         }
         let term = q.get("q").cloned().unwrap_or_default().to_lowercase();
-        let files: Vec<_> = fs
+        let mut files: Vec<_> = fs
             .files
             .iter()
             .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
             .map(Fs::file_json)
             .collect();
-        let folders: Vec<_> = fs
+        let mut folders: Vec<_> = fs
             .folders
             .iter()
             .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
             .map(|f| fs.folder_json(f))
             .collect();
+        if fs.rows_without_parent {
+            files
+                .iter_mut()
+                .chain(folders.iter_mut())
+                .for_each(without_parent);
+        }
         let body = serde_json::json!({ "ok": true, "files": files, "folders": folders,
             "pagination": { "has_more": fs.search_never_ends } });
         reply(200, fs.without_array(body))
@@ -7430,6 +7442,34 @@ mod tests {
                 "{route} without {missing}: {found:?}"
             );
         }
+    }
+
+    /// Tree and search rows that do not say their folder get no path: not
+    /// the one of a root item of that name, which may be another item.
+    #[tokio::test]
+    async fn a_row_that_does_not_say_its_folder_is_not_put_in_the_root() {
+        let (state, mut provider) = connected().await;
+        let a = add_folder(&state, "a", None);
+        add_folder(&state, "report-old", Some(&a));
+        add_file(&state, "report.txt", Some(&a), b"inside a");
+        state.lock().unwrap().rows_without_parent = true;
+        let found = provider.find("/", "report").await.unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        provider.list("/a").await.unwrap();
+        assert!(
+            provider.paths.get("/report-old").is_none(),
+            "a folder of /a is cached as one of the root"
+        );
+        state.lock().unwrap().rows_without_parent = false;
+        let mut paths: Vec<_> = provider
+            .find("/", "report")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/a/report-old", "/a/report.txt"]);
     }
 
     /// The first page sent for every page, with the page count stated: the
