@@ -1996,3 +1996,39 @@ async fn a_call_without_a_place_does_not_take_the_arguments_of_another() {
         chat_turn(true, reply.clone()).await.expect_err(&reply);
     }
 }
+
+/// Without an id, or in the same place by its index, a second call cannot have a
+/// place of its own: it is not run with the arguments of the first.
+#[tokio::test]
+async fn a_call_that_changes_its_tool_is_not_run() {
+    let stream = |calls: &[Value]| {
+        let pieces = calls.iter().map(|call| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let first = json!({"function":{"name":"inspect","arguments":"{\"path\":\"/x\"}"}});
+    for second in [
+        json!({"function":{"name":"other","arguments":""}}),
+        json!({"function":{"name":"other"}}),
+        json!({"index":0,"id":"two","function":{"name":"other","arguments":"{}"}}),
+    ] {
+        let reply = stream(&[first.clone(), second]);
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(
+            error.contains("inspect") && error.contains("other"),
+            "{error}"
+        );
+    }
+    // The name can change before the arguments, come late, or again.
+    let early = json!({"function":{"name":"insp","arguments":""}});
+    let late = json!({"function":{"arguments":"{\"path\":"}});
+    let named = json!({"function":{"name":"inspect","arguments":"\"/x\"}"}});
+    let again = json!({"function":{"name":"inspect","arguments":""}});
+    for pieces in [vec![early, first], vec![late, named, again]] {
+        let (calls, _) = chat_turn(true, stream(&pieces)).await.unwrap();
+        assert_eq!((calls.len(), calls[0].name.as_str()), (1, "inspect"));
+        assert_eq!(calls[0].arguments, json!({"path":"/x"}));
+    }
+}

@@ -935,6 +935,15 @@ fn add_calls(
         // Another id is another call, also when its arguments are the same.
         let id = piece["id"].as_str().unwrap_or_default();
         let same_call = id.is_empty() || call.id.is_empty() || id == call.id;
+        let name = piece["function"]["name"].as_str().unwrap_or(&call.name);
+        let named = !name.is_empty() && !call.name.is_empty();
+        if named && name != call.name && !call.arguments.is_empty() {
+            // Two calls in one place: the second would run with the arguments of the first.
+            return Err(format!(
+                "The calls to {} and {name} came as one, so neither was run.",
+                call.name
+            ));
+        }
         // Some servers repeat both, empty, in every later piece.
         for (kept, said) in [
             (&mut call.id, &piece["id"]),
