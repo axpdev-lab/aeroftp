@@ -29979,6 +29979,74 @@ fn watched_cloud_folders(configs: &[cloud_config::CloudConfig]) -> Vec<std::path
     folders
 }
 
+/// The filesystem watchers of the background worker, one per synced folder.
+struct FolderWatchers {
+    app: Option<AppHandle>,
+    events: tokio::sync::mpsc::Sender<file_watcher::WatcherEvent>,
+    running: Vec<file_watcher::FileWatcher>,
+    lost_events: Vec<Arc<AtomicBool>>,
+    watched: std::collections::HashSet<std::path::PathBuf>,
+    /// Folders whose watcher did not start: tried once per worker.
+    failed: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl FolderWatchers {
+    fn new(
+        app: Option<AppHandle>,
+        events: tokio::sync::mpsc::Sender<file_watcher::WatcherEvent>,
+    ) -> Self {
+        Self {
+            app,
+            events,
+            running: Vec::new(),
+            lost_events: Vec::new(),
+            watched: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    /// Start a watcher on each folder of `pairs` that has none. One of a pair
+    /// turned off or removed goes on until the worker ends: its events are of no
+    /// pair.
+    fn cover(&mut self, config: &cloud_config::CloudConfig, pairs: &[cloud_config::CloudConfig]) {
+        if !config.sync_on_change {
+            return;
+        }
+        for local_path in watched_cloud_folders(pairs) {
+            if self.watched.contains(&local_path) || self.failed.contains(&local_path) {
+                continue;
+            }
+            let mut fw = file_watcher::FileWatcher::new(self.events.clone())
+                .with_debounce_ms(config.watcher_debounce_ms);
+            match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
+                Ok(()) => {
+                    info!("Filesystem watcher active on {}", local_path.display());
+                    if let Some(app) = &self.app {
+                        let _ = app.emit(
+                            "cloud-watcher-status",
+                            serde_json::json!({
+                                "active": true,
+                                "path": local_path.to_string_lossy(),
+                            }),
+                        );
+                    }
+                    self.lost_events.push(fw.lost_events());
+                    self.running.push(fw);
+                    self.watched.insert(local_path);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to start filesystem watcher on {}: {}",
+                        local_path.display(),
+                        e
+                    );
+                    self.failed.insert(local_path);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod watched_cloud_folders_tests {
     use super::*;
@@ -30473,42 +30541,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     // config's when there are no pairs.
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::channel::<file_watcher::WatcherEvent>(WATCHER_CHANNEL_CAPACITY);
-    let mut watchers: Vec<file_watcher::FileWatcher> = Vec::new();
-    let mut watched_folders: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    {
-        let config = cloud_config::load_cloud_config();
-        if config.sync_on_change {
-            for local_path in watched_cloud_folders(&enabled_cloud_configs()) {
-                let mut fw = file_watcher::FileWatcher::new(watcher_tx.clone())
-                    .with_debounce_ms(config.watcher_debounce_ms);
-                match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
-                    Ok(()) => {
-                        info!("Filesystem watcher active on {}", local_path.display());
-                        if let Some(app) = &app {
-                            let _ = app.emit(
-                                "cloud-watcher-status",
-                                serde_json::json!({
-                                    "active": true,
-                                    "path": local_path.to_string_lossy(),
-                                }),
-                            );
-                        }
-                        watched_folders.insert(local_path);
-                        watchers.push(fw);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to start filesystem watcher on {}: {}",
-                            local_path.display(),
-                            e
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let lost_event_flags: Vec<_> = watchers.iter().map(|w| w.lost_events()).collect();
+    let mut watchers = FolderWatchers::new(app.clone(), watcher_tx);
+    watchers.cover(&cloud_config::load_cloud_config(), &enabled_cloud_configs());
 
     // --- Main event loop ---
     // Restore any watcher changes queued before a Quit-triggered restart so
@@ -30571,11 +30605,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
+        // A pair may have been added, or given another folder, since.
+        watchers.cover(&config, &pair_cfgs);
 
         // Take in what the watchers reported since the last look. A lost
         // event names no path: every pair asks for a full scan.
         let mut lost = std::mem::take(&mut lost_while_waiting);
-        for flag in &lost_event_flags {
+        for flag in &watchers.lost_events {
             lost |= flag.swap(false, Ordering::SeqCst);
         }
         while let Ok(event) = watcher_rx.try_recv() {
@@ -31363,13 +31399,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     while let Ok(event) = watcher_rx.try_recv() {
         lost_while_waiting |= backlog.absorb(event);
     }
-    for mut fw in watchers {
+    for mut fw in watchers.running {
         fw.stop();
     }
     while let Ok(event) = watcher_rx.try_recv() {
         lost_while_waiting |= backlog.absorb(event);
     }
-    for flag in &lost_event_flags {
+    for flag in &watchers.lost_events {
         lost_while_waiting |= flag.swap(false, Ordering::SeqCst);
     }
     // Preserve any unsynced watcher changes across a Quit-triggered stop AND
@@ -31380,7 +31416,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     finish_watcher_shutdown(
         backlog,
         lost_while_waiting,
-        &watched_folders,
+        &watchers.watched,
         enabled_cloud_configs,
     );
     info!("Filesystem watcher stopped");
@@ -34731,7 +34767,8 @@ mod background_sync_quit_guard_tests {
     /// With the startup scan off and a day between two scans, a pair is synced
     /// when it is added, and again when it is turned on after a while off. One
     /// still without a folder asks for nothing, and an edit that keeps the setup
-    /// of a pair does not scan it again.
+    /// of a pair does not scan it again. The folder of the new pair is watched
+    /// without a restart of the worker.
     #[test]
     fn a_pair_added_or_turned_on_is_scanned_without_waiting_for_the_interval() {
         use cloud_service::baseline_tests::{
@@ -34755,7 +34792,8 @@ mod background_sync_quit_guard_tests {
             };
             let mut config = aerocloud_config(&folder("first"), "/first", "srv_new_pair");
             config.sync_on_startup = false;
-            config.sync_on_change = false;
+            config.sync_on_change = true;
+            config.watcher_debounce_ms = 100;
             config.watcher_cooldown_secs = 0;
             config.sync_interval_secs = 86_400;
             config.last_sync = Some(chrono::Utc::now());
@@ -34821,6 +34859,9 @@ mod background_sync_quit_guard_tests {
 
             add_cloud_pair_blocking(pair("second", folder("second"))).unwrap();
             sent("second.txt").await;
+            // Its folder is watched from then on, as the others are.
+            std::fs::write(dir.path().join("second").join("edited.txt"), b"z").unwrap();
+            sent("edited.txt").await;
 
             let edit = |change: &dyn Fn(&mut cloud_pairs::CloudPathPair)| {
                 let read_as = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
