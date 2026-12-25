@@ -70,6 +70,9 @@ impl Twin {
             let modified = time(&path);
             let twin = prepared.join(path.file_name().unwrap());
             let size = std::fs::metadata(&path).unwrap().len() as usize;
+            // Past the clock tick the file was created in: Windows tells the
+            // two apart by that date.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             std::fs::write(&twin, "T".repeat(size)).unwrap();
             filetime::set_file_mtime(&twin, modified).unwrap();
             // Past the clock tick of the twin's own change.
