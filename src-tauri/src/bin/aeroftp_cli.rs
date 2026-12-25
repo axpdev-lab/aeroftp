@@ -30380,11 +30380,64 @@ fn dosya_workspace_from_webdav_url(url: &str) -> Option<String> {
     dosya_webdav_workspace_segment(workspace)
 }
 
+/// The address a Dosya WebDAV profile opens: its host, followed by the
+/// `basePath` an rclone import saves apart, unless the host already holds a
+/// path (the rule of the WebDAV connect).
+fn dosya_webdav_address(profile: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let host = profile.get("host")?.as_str()?.trim();
+    let address = if host.contains("://") {
+        host.to_string()
+    } else {
+        format!("https://{host}")
+    };
+    let has_path =
+        url::Url::parse(&address).is_ok_and(|url| !url.path().trim_matches('/').is_empty());
+    let base = profile
+        .get("options")
+        .and_then(|options| options.get("base_path").or_else(|| options.get("basePath")))
+        .and_then(|base| base.as_str())
+        .map(|base| base.trim_start_matches('/'));
+    Some(match base {
+        Some(base) if !has_path => format!("{}/{base}", address.trim_end_matches('/')),
+        _ => address,
+    })
+}
+
+/// The workspace id another mode takes from a Dosya WebDAV profile that opens
+/// `address` in the folder `start`. `None` when it names no workspace at all.
+/// WebDAV also accepts the name of a workspace, which the other modes do not:
+/// that, or an address of another shape, is an error, since a profile left
+/// without its workspace opens the only one its new key reaches.
+fn dosya_workspace_from_webdav(
+    address: &str,
+    start: Option<&str>,
+) -> Result<Option<String>, String> {
+    let is_id = |workspace: &String| {
+        workspace.strip_prefix("ws_").is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    };
+    if let Some(id) = dosya_workspace_from_webdav_url(address).filter(is_id) {
+        return Ok(Some(id));
+    }
+    let names_none = url::Url::parse(address)
+        .is_ok_and(|url| matches!(url.path().trim_matches('/'), "" | "webdav" | "webdav/mount"))
+        && start.unwrap_or_default().trim_matches('/').is_empty();
+    if names_none {
+        return Ok(None);
+    }
+    Err("The address of this Dosya WebDAV profile does not give the id of its workspace, which the other mode needs (a workspace name is not enough). Nothing was changed: set the address to https://api.dosya.dev/webdav/<workspace id>/All/, with the ws_... id shown under Integrations on dosya.dev, and try again".to_string())
+}
+
 /// Move what names the place of a Dosya profile to `target_protocol`, and
-/// scrub the rest of the old mode's options. `source_host` is the profile's
-/// address before `apply_mode_endpoint_preset` rewrote `host`: a Dosya WebDAV
-/// profile keeps its workspace there (`/webdav/<workspace>/All/`), and reads
-/// it back out of that URL for S3 and native API. The workspace of the native
+/// scrub the rest of the old mode's options. `source_address` is what
+/// [`dosya_webdav_address`] read before `apply_mode_endpoint_preset` rewrote
+/// `host`: a Dosya WebDAV profile keeps its workspace there, and S3 and the
+/// native API take its id ([`dosya_workspace_from_webdav`], whose error stops
+/// the switch). The workspace of the native
 /// API is the bucket of S3 and the `<workspace>` segment of the WebDAV address
 /// (`https://api.dosya.dev/webdav/<workspace>/All/`). A start folder is kept
 /// only between S3 and native API, since the paths of WebDAV and SFTP start
@@ -30394,8 +30447,8 @@ fn carry_dosya_place(
     map: &mut serde_json::Map<String, serde_json::Value>,
     source_protocol: &str,
     target_protocol: &str,
-    source_host: Option<&str>,
-) -> bool {
+    source_address: Option<&str>,
+) -> Result<bool, String> {
     let in_workspace = |protocol: &str| matches!(protocol, "dosya" | "s3");
     let mut workspace: Option<String> = map
         .get("options")
@@ -30409,8 +30462,11 @@ fn carry_dosya_place(
         })
         .map(str::to_string);
     // A Dosya WebDAV profile keeps its workspace in its URL, not in options.
-    if workspace.is_none() && source_protocol == "webdav" {
-        workspace = source_host.and_then(dosya_workspace_from_webdav_url);
+    if workspace.is_none() && source_protocol == "webdav" && in_workspace(target_protocol) {
+        if let Some(address) = source_address {
+            let start = map.get("initialPath").and_then(|v| v.as_str());
+            workspace = dosya_workspace_from_webdav(address, start)?;
+        }
     }
     if let Some(options) = map
         .entry("options")
@@ -30437,11 +30493,11 @@ fn carry_dosya_place(
     if !(in_workspace(source_protocol) && in_workspace(target_protocol)) {
         map.remove("initialPath");
     }
-    match target_protocol {
+    Ok(match target_protocol {
         "s3" => workspace.is_some(),
         "webdav" => url_workspace.is_some(),
         _ => true,
-    }
+    })
 }
 
 /// Inner core for `profile-duplicate-mode` and `profile-convert-mode`.
@@ -30607,10 +30663,7 @@ fn duplicate_or_convert_mode_in_vault(
                 // because the Koofr DAV surface only answers under `/dav/Koofr`. The
                 // GUI got this right through its preset registry; the CLI had no
                 // endpoint table at all (issue #277 B4 triage).
-                let source_host = map
-                    .get("host")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
+                let source_address = dosya_webdav_address(map);
                 if !apply_mode_endpoint_preset(map, group, target_protocol, target_provider_id)
                     && !cli.quiet
                 {
@@ -30630,13 +30683,14 @@ fn duplicate_or_convert_mode_in_vault(
                 // next refresh (issue #215).
                 // Scrub mode-specific options so the new profile starts clean.
                 if group == "dosya" {
-                    if !carry_dosya_place(
+                    let ready = carry_dosya_place(
                         map,
                         &source_protocol,
                         target_protocol,
-                        source_host.as_deref(),
-                    ) && !cli.quiet
-                    {
+                        source_address.as_deref(),
+                    )
+                    .map_err(|e| (e, 5))?;
+                    if !ready && !cli.quiet {
                         if target_protocol == "webdav" {
                             eprintln!(
                                 "warning: the WebDAV mode of Dosya needs its workspace in the address (https://api.dosya.dev/webdav/<workspace id>/All/); set the workspace on the new profile before connecting"
@@ -91189,9 +91243,9 @@ mod tests {
         let switched = |source: &serde_json::Value, target: &str, username: Option<&str>| {
             let mut map = source.as_object().unwrap().clone();
             let from = source["protocol"].as_str().unwrap().to_string();
-            let source_host = map.get("host").and_then(|v| v.as_str()).map(str::to_string);
+            let address = dosya_webdav_address(&map);
             reset_identity_for_mode(&mut map, target, username);
-            let ready = carry_dosya_place(&mut map, &from, target, source_host.as_deref());
+            let ready = carry_dosya_place(&mut map, &from, target, address.as_deref()).unwrap();
             (serde_json::Value::Object(map), ready)
         };
         let (s3, ready) = switched(&native, "s3", Some("AKIA1"));
@@ -91228,7 +91282,7 @@ mod tests {
         let switch = |source: &serde_json::Value, target: &str| {
             let mut map = source.as_object().unwrap().clone();
             let from = source["protocol"].as_str().unwrap().to_string();
-            let source_host = map.get("host").and_then(|v| v.as_str()).map(str::to_string);
+            let address = dosya_webdav_address(&map);
             let (_, pid) = resolve_target_mode_in_group(
                 "dosya",
                 match target {
@@ -91238,15 +91292,15 @@ mod tests {
             )
             .unwrap();
             assert!(apply_mode_endpoint_preset(&mut map, "dosya", target, pid));
-            let ready = carry_dosya_place(&mut map, &from, target, source_host.as_deref());
-            (serde_json::Value::Object(map), ready)
+            carry_dosya_place(&mut map, &from, target, address.as_deref())
+                .map(|ready| (serde_json::Value::Object(map), ready))
         };
 
         let native = json!({
             "protocol": "dosya", "providerId": "dosya", "username": "api-key",
             "options": { "workspace_id": "ws_1" }
         });
-        let (webdav, ready) = switch(&native, "webdav");
+        let (webdav, ready) = switch(&native, "webdav").unwrap();
         assert!(ready);
         assert_eq!(
             webdav["host"],
@@ -91259,7 +91313,7 @@ mod tests {
             json!({ "protocol": "dosya", "options": { "workspace_id": "bad/id" } }),
             json!({ "protocol": "dosya", "options": { "workspace_id": "bad id" } }),
         ] {
-            let (webdav, ready) = switch(&missing, "webdav");
+            let (webdav, ready) = switch(&missing, "webdav").unwrap();
             assert!(!ready, "missing or invalid workspace is not marked ready");
             assert_eq!(webdav["host"], json!("https://api.dosya.dev/webdav/"));
         }
@@ -91269,7 +91323,7 @@ mod tests {
             "host": "https://api.dosya.dev/webdav/ws_back/All/", "username": "a@b.c"
         });
         for (target, label) in [("dosya", "api"), ("s3", "s3")] {
-            let (back, ready) = switch(&dav, target);
+            let (back, ready) = switch(&dav, target).unwrap();
             assert!(ready, "{label}: {back}");
             assert_eq!(back["options"]["bucket"], json!("ws_back"), "{label}");
             if target == "s3" {
@@ -91277,15 +91331,45 @@ mod tests {
             }
         }
 
-        let wrong_shape = json!({
-            "protocol": "webdav", "providerId": "dosya-webdav",
-            "host": "https://api.dosya.dev/webdav/ws_back/other/"
+        // An rclone import saves the path of the address apart, as `basePath`.
+        let imported = json!({
+            "protocol": "webdav", "providerId": "dosya-webdav", "host": "api.dosya.dev",
+            "options": { "basePath": "/webdav/ws_1/All/", "webdavScheme": "https" }
         });
-        let (_, ready) = switch(&wrong_shape, "s3");
-        assert!(
-            !ready,
-            "a URL outside the exact workspace shape names no workspace"
-        );
+        for target in ["dosya", "s3"] {
+            let (back, ready) = switch(&imported, target).unwrap();
+            assert!(ready, "{target}");
+            assert_eq!(
+                back["options"]["bucket"],
+                json!("ws_1"),
+                "the imported profile lost its workspace: {target}"
+            );
+        }
+
+        // What names a workspace without its id stops the switch; an address
+        // that names none leaves it to the user, as before.
+        for (host, start, stops) in [
+            ("https://api.dosya.dev/webdav/Main/All/", "", true),
+            ("https://api.dosya.dev/webdav/ws_/All/", "", true),
+            ("https://api.dosya.dev/webdav/ws_back/other/", "", true),
+            ("https://api.dosya.dev/webdav/", "/ws_back/All", true),
+            ("https://api.dosya.dev/webdav/", "/", false),
+            ("api.dosya.dev", "", false),
+        ] {
+            let named = json!({
+                "protocol": "webdav", "providerId": "dosya-webdav",
+                "host": host, "initialPath": start
+            });
+            for target in ["dosya", "s3"] {
+                assert_eq!(
+                    switch(&named, target).is_err(),
+                    stops,
+                    "{host} in '{start}' to {target}"
+                );
+            }
+            // SFTP opens on the list of workspaces and needs none.
+            assert!(switch(&named, "sftp").is_ok(), "{host} to sftp");
+        }
     }
 
     #[test]
@@ -102427,6 +102511,56 @@ mod tests {
         }
         assert_child_finishes_with_open_stdin(
             "tests::a_dosya_mode_switch_never_copies_or_loses_the_key",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// A Dosya WebDAV address that names its workspace by name has no id to
+    /// give: the convert and the duplicate stop with the profile, its
+    /// credential and the list as they were.
+    #[test]
+    fn a_dosya_switch_from_a_workspace_name_changes_nothing() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DOSYA_WORKSPACE_NAME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "dosya-dav", "name": "d", "protocol": "webdav",
+                    "providerId": "dosya-webdav", "username": "me@example.com",
+                    "host": "https://api.dosya.dev/webdav/Main/All/"
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let before = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                for (mode, replace) in [("api", true), ("s3", true), ("api", false)] {
+                    let result = duplicate_or_convert_mode_in_vault(
+                        &cli,
+                        &store,
+                        "dosya-dav",
+                        mode,
+                        None,
+                        None,
+                        Some("new-secret"),
+                        replace,
+                    );
+                    let (msg, code) = result.expect_err("a workspace name must stop the switch");
+                    assert_eq!(code, 5, "{msg}");
+                    assert!(msg.contains("<workspace id>"), "{msg}");
+                    let listed = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                    assert_eq!(listed, before, "{mode}: the profile list changed");
+                    let key =
+                        up::cli_read_credential_with_fallback(&store, owner, "server_dosya-dav")
+                            .unwrap()
+                            .map(|value| value.to_string());
+                    assert_eq!(key.as_deref(), Some("owner-secret"), "{mode}");
+                }
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_dosya_switch_from_a_workspace_name_changes_nothing",
             &[(CHILD, "1")],
         );
     }

@@ -81,6 +81,7 @@ import { isProtonNative, useProtonNativeAvailable } from '../utils/protonNative'
 import { useProtonSignIn } from '../hooks/useProtonSignIn';
 import { protocolDisplayName } from '../utils/protocolDisplayName';
 import { dosyaWorkspace, withDosyaWorkspace } from '../utils/storageDedup';
+import { webdavConnectUrl } from '../utils/legacyStartFolder';
 
 const PROTOCOL_COLORS: Record<string, string> = {
     ftp: 'from-blue-500 to-cyan-400',
@@ -327,6 +328,21 @@ const dosyaWebdavUrlForWorkspace = (workspace: string | undefined): string | und
 const dosyaWorkspaceFromWebdavUrl = (url: string): string | undefined => {
     const match = /^https:\/\/api\.dosya\.dev\/webdav\/([^/?#]+)\/All\/?$/.exec((url || '').trim());
     return match && dosyaWebdavUrlForWorkspace(match[1]) ? match[1] : undefined;
+};
+
+/** The workspace id another mode takes from a Dosya WebDAV connection that
+ *  opens in `start`: `undefined` when its address names no workspace, `null`
+ *  when it names one without its id. WebDAV also accepts the name, the other
+ *  modes do not, and a profile left without its workspace opens the only one
+ *  its new key reaches. The address is the one the connect opens: an rclone
+ *  import saves its path apart, as `basePath`. Mirrors the CLI's
+ *  `dosya_workspace_from_webdav`. */
+const dosyaWorkspaceFromWebdav = (params: ConnectionParams, start: string): string | null | undefined => {
+    const url = webdavConnectUrl({ ...params, protocol: 'webdav' }) ?? '';
+    const workspace = dosyaWorkspaceFromWebdavUrl(url);
+    if (workspace && /^ws_[A-Za-z0-9_-]+$/.test(workspace)) return workspace;
+    const namesNone = /^(https?:\/\/[^/]*(\/webdav(\/mount)?)?\/?)?$/.test(url) && /^\/*$/.test(start);
+    return namesNone ? undefined : null;
 };
 
 export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
@@ -2710,6 +2726,23 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 };
                 const newKey = modeStashKey(providerId, newProtocol);
                 const restored = modeCredentialSnapshotsRef.current[newKey];
+                // Dosya's workspace is the WebDAV URL segment and the S3/native bucket.
+                const dosyaWorkspaceFound = oldGroup.id === 'dosya'
+                    ? dosyaWorkspace(connectionParams.options)
+                        || (protocol === 'webdav' ? dosyaWorkspaceFromWebdav(connectionParams, quickConnectDirs.remoteDir) : undefined)
+                    : undefined;
+                if (dosyaWorkspaceFound === null && !restored && (newProtocol === 'dosya' || newProtocol === 's3')) {
+                    setGitHubAlert({
+                        title: t('toast.missingFields'),
+                        message: [
+                            t('connection.convertToMode', { mode: newProtocol === 's3' ? 'S3' : t('provider.modes.nativeApi') }),
+                            dosyaWebdavUrlForWorkspace(t('connection.forms.dosyaWorkspacePlaceholder')),
+                        ].join(': '),
+                        type: 'error',
+                    });
+                    return;
+                }
+                const dosyaWorkspaceToCarry = dosyaWorkspaceFound ?? undefined;
                 // Issue #215 (Ehud, security): the S3 "Secret Access Key" field
                 // is the shared `password` slot relabeled, and the API "password"
                 // is the same slot. Carrying it across modes leaked the Filen/
@@ -2726,10 +2759,6 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 // #389: the password now shown for the mode we switched to becomes
                 // the baseline for the "was it explicitly cleared?" check on Save.
                 editHydratedPasswordRef.current = switchCreds.password;
-                // Dosya's workspace is the WebDAV URL segment and the S3/native bucket.
-                const dosyaWorkspaceToCarry = oldGroup.id === 'dosya'
-                    ? (dosyaWorkspace(connectionParams.options) || (protocol === 'webdav' ? dosyaWorkspaceFromWebdavUrl(connectionParams.server) : undefined))
-                    : undefined;
                 if (providerId) {
                     const provider = getProviderById(providerId);
                     if (provider) {
