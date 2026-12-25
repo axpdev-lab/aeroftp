@@ -3048,6 +3048,7 @@ impl KDriveProvider {
                 flag.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         };
+        let on_refusal = refused.clone();
         let config = HttpRetryConfig::default();
         let send = super::http_retry::send_rebuilt_on_connect_failure(
             || {
@@ -3072,13 +3073,14 @@ impl KDriveProvider {
             &config,
             |e| e,
         );
-        let sent = super::http_retry::telling_refusals(refused, send).await;
+        let sent = super::http_retry::telling_refusals(on_refusal, send).await;
         let resp = match sent {
             Ok(resp) => resp,
             Err(e) => {
                 // Without the URL: the session token is in its path.
                 let error = super::change_send_error(e, FINISH);
                 if !super::was_applied(&error) {
+                    refused();
                     let mut refusal_guard = ChunkSessionGuard::arm(self.clone(), session.clone());
                     let cleanup = self.drop_chunk_session(session).await;
                     refusal_guard.disarm();
@@ -3100,6 +3102,11 @@ impl KDriveProvider {
             return Err(super::applied_unconfirmed(format!(
                 "{FINISH} was answered {status}, which does not say whether it was applied: list its versions again before trying again"
             )));
+        }
+        // Refused for good: a Stop while the answer is read and the session is
+        // cancelled is a cancellation, not an upload that may be there.
+        if !status.is_success() {
+            refused();
         }
         let text = match Self::answer_text(resp).await {
             Ok(text) => text,
@@ -6615,10 +6622,19 @@ mod tests {
                 std::sync::Arc::clone(&guard.release_first_cancel),
             )
         };
+        let queue = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        provider.set_finish_dispatch_signal(Some(std::sync::Arc::clone(&queue)));
+        let mark = std::sync::Arc::clone(&provider.finish_in_flight);
         let upload = tokio::spawn(async move { provider.upload(&path, "/big.bin", None).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), cancel_seen.notified())
             .await
             .expect("first cancel after refused finish reached fixture");
+        for (who, flag) in [("the upload", &mark), ("the queue", &queue)] {
+            assert!(
+                !flag.load(std::sync::atomic::Ordering::SeqCst),
+                "a refused finish still counts as sent for {who}"
+            );
+        }
         upload.abort();
         let started = std::time::Instant::now();
         loop {

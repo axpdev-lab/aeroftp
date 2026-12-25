@@ -2177,7 +2177,7 @@ enum Commands {
         #[arg(long)]
         first: bool,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// set it aside, move the new one into its place, then delete the old
         /// one. There is a short moment with no file. Without this flag such a server refuses
         /// the edit and nothing is written; any other server that cannot
@@ -5870,7 +5870,7 @@ enum CryptCommands {
         #[arg(long)]
         keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5921,7 +5921,7 @@ enum CryptCommands {
         #[arg(long)]
         new_keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5950,7 +5950,7 @@ enum CryptCommands {
         #[arg(long)]
         keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5986,7 +5986,7 @@ enum CryptCommands {
         #[arg(long)]
         new_keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a

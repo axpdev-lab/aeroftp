@@ -5406,6 +5406,62 @@ mod tests {
         }
     }
 
+    /// The same through each overlay, which prepares the file and hands it to
+    /// the provider inside: the mark is read there, and one an earlier upload
+    /// left is taken away there before the next starts.
+    #[tokio::test]
+    async fn an_upload_through_an_overlay_reads_the_mark_of_its_provider() {
+        use crate::transfer_domain::TransferFailureKind;
+        for overlay in ["crypt", "compress"] {
+            for ends_with_a_finish in [true, false] {
+                let case = format!("{overlay}, asked to end: {ends_with_a_finish}");
+                let dir = tempfile::tempdir().unwrap();
+                let entry = retry_entry(dir.path());
+                std::fs::write(&entry.local_path, b"ok").unwrap();
+                let cancel = CancellationToken::new();
+                let mut inner = FlakyDownloadProvider::fail_first(0);
+                inner.upload_script = Some(UploadScript {
+                    cancel_after_commit: Some(cancel.clone()),
+                    finish_in_flight: true,
+                    ends_with_a_finish,
+                    ..UploadScript::default()
+                });
+                let inner = Box::new(inner);
+                let mut provider: Box<dyn StorageProvider> = match overlay {
+                    "crypt" => Box::new(crate::crypt_overlay_provider::CryptOverlayProvider::new(
+                        inner,
+                        crate::crypt_overlay_provider::OverlayKeys::AeroCrypt {
+                            master_key: [7; 32],
+                            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([7; 32]),
+                        },
+                        "/",
+                    )),
+                    _ => Box::new(
+                        crate::compress_overlay_provider::CompressOverlayProvider::new(inner, 3),
+                    ),
+                };
+                assert!(provider.finish_was_in_flight(), "{case}: an earlier one");
+                let outcome = retry_upload_executor(cancel)
+                    .execute_with_provider(entry, provider.as_mut())
+                    .await;
+                let TransferOutcome::Failed(failure) = outcome else {
+                    panic!("{case}: {outcome:?}");
+                };
+                let expected = match ends_with_a_finish {
+                    true => TransferFailureKind::SessionUnconfirmed,
+                    false => TransferFailureKind::Cancelled,
+                };
+                assert_eq!(failure.kind, expected, "{case}: {failure:?}");
+                assert!(!failure.retryable, "{case}");
+                assert_eq!(
+                    provider.finish_was_in_flight(),
+                    ends_with_a_finish,
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn upload_retry_keeps_a_permanent_refusal_safely_redacted() {
         let dir = tempfile::tempdir().unwrap();

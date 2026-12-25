@@ -4745,6 +4745,11 @@ impl S3Provider {
                 .as_deref()
                 .is_some_and(is_s3_directory_content_type);
 
+        // Forgotten before the write, as an upload does: its answer can be lost.
+        if !is_marker {
+            self.forget_filelu_folder(to_key);
+        }
+
         // A vendor without CopyObject (Telnyx, Altare) sends no request it is
         // known to refuse.
         if !self.vendor_limits().server_copy {
@@ -6022,6 +6027,7 @@ impl S3Provider {
             }
         }
 
+        self.forget_filelu_folder(to_key);
         let started = std::time::Instant::now();
         let put_response = self
             .s3_request_ext(
@@ -7692,22 +7698,24 @@ impl S3Provider {
         parts: &[(u32, String)],
         begun: Option<(u64, std::time::Instant)>,
     ) -> Result<Option<String>, S3DeltaError> {
+        let marks = (
+            Arc::clone(&self.finish_in_flight),
+            Arc::clone(&self.finish_dispatched),
+        );
+        let refused = move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            marks.0.store(false, SeqCst);
+            if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                flag.store(false, SeqCst);
+            }
+        };
+        let on_refusal = refused.clone();
         let ended: Result<Option<String>, S3DeltaError> = async {
             let on_send = || self.set_finish_in_flight(true);
-            let marks = (
-                Arc::clone(&self.finish_in_flight),
-                Arc::clone(&self.finish_dispatched),
-            );
-            let refused = move || {
-                use std::sync::atomic::Ordering::SeqCst;
-                marks.0.store(false, SeqCst);
-                if let Some(flag) = marks.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    flag.store(false, SeqCst);
-                }
-            };
             let end =
                 self.complete_multipart_upload_answered(key, upload_id, parts, Some(&on_send));
-            let (accepted, why) = match super::http_retry::telling_refusals(refused, end).await? {
+            let (accepted, why) = match super::http_retry::telling_refusals(on_refusal, end).await?
+            {
                 PartsDone::Confirmed(etag) => return Ok(etag),
                 PartsDone::Accepted(why) => (begun, why),
                 PartsDone::Unconfirmed(why) => (None, why),
@@ -7717,8 +7725,12 @@ impl S3Provider {
             Ok(None)
         }
         .await;
-        if !matches!(&ended, Err(S3DeltaError::Provider(e)) if super::was_applied(e)) {
-            self.set_finish_in_flight(false);
+        match &ended {
+            Ok(_) => self.set_finish_in_flight(false),
+            Err(S3DeltaError::Provider(e)) if super::was_applied(e) => {}
+            // Refused for good: the batch executor learns it now too, not
+            // after what the caller cleans up before it answers.
+            Err(_) => refused(),
         }
         ended
     }
@@ -11315,6 +11327,7 @@ impl StorageProvider for S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
+        self.forget_filelu_folder(&handle.remote_path);
         let mut numbered: Vec<(u32, String)> =
             parts.into_iter().map(|p| (p.part_number, p.etag)).collect();
         numbered.sort_by_key(|(pn, _)| *pn);
@@ -24413,6 +24426,49 @@ mod tests {
         }
     }
 
+    /// The same for an empty file that a copy, a rename or the end of an upload
+    /// in parts puts at that name.
+    #[tokio::test]
+    async fn a_filelu_folder_name_taken_by_a_copied_empty_file_is_a_file() {
+        for renames in [true, false] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble::default(),
+                &[
+                    ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ("empty.txt", FILELU_PLAIN, b""),
+                ],
+            )
+            .await;
+            provider.delete("/docs/a.txt").await.unwrap();
+            match renames {
+                true => provider.rename("/empty.txt", "/docs").await.unwrap(),
+                false => StorageProvider::server_side_copy(&mut provider, "/empty.txt", "/docs")
+                    .await
+                    .unwrap(),
+            }
+            let _ = provider.rmdir("/docs").await;
+            let _ = provider.rmdir_recursive("/docs").await;
+            server.abort();
+            let expected: &[&str] = if renames {
+                &["docs"]
+            } else {
+                &["docs", "empty.txt"]
+            };
+            assert_eq!(filelu_names(&objects), expected, "rename {renames}");
+        }
+
+        let (mut provider, _aborts, _log) =
+            logged_ending_uploads(Ending::Answer(504, ""), Shown::Nothing).await;
+        provider.force_filelu = true;
+        let handle = provider
+            .begin_multipart_upload("/docs", 4, None, None)
+            .await
+            .unwrap();
+        provider.note_filelu_delete("docs/a.txt");
+        let _ = provider.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(provider.filelu_emptied.lock().unwrap().is_empty());
+    }
+
     /// Another client writes a file at the name of a folder's marker after it
     /// was read as empty: the delete is for the empty object, so where the
     /// server checks it the file stays. Where it refuses the check the marker
@@ -25248,6 +25304,30 @@ mod tests {
         }
         assert_eq!(aborts.load(SeqCst), 1, "{:?}", log.lock().unwrap());
         assert!(!provider.finish_was_in_flight());
+    }
+
+    /// The queue is told that an end was refused for good as soon as that is
+    /// known, before anything is cleaned up: a Stop during the clean-up is a
+    /// cancellation. An end with no known outcome stays marked.
+    #[tokio::test]
+    async fn a_refused_end_is_not_on_its_way_while_it_is_cleaned_up() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const REFUSED: &str = "<Error><Code>InvalidPart</Code></Error>";
+        for (ending, pending) in [
+            (Ending::Answer(400, REFUSED), false),
+            (Ending::Answer(504, "<html>late</html>"), true),
+        ] {
+            let (mut provider, _aborts, _log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let queue = Arc::new(AtomicBool::new(false));
+            provider.set_finish_dispatch_signal(Some(Arc::clone(&queue)));
+            let parts = [(1, "\"part\"".to_string())];
+            let ended = provider
+                .complete_multipart_upload_internal("small", "up", &parts, None)
+                .await;
+            assert!(ended.is_err(), "{ending:?}");
+            assert_eq!(queue.load(SeqCst), pending, "{ending:?}");
+            assert_eq!(provider.finish_was_in_flight(), pending, "{ending:?}");
+        }
     }
 
     /// The same Stop in the queue, whose executor holds the upload: it is told
