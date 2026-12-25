@@ -35,17 +35,17 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfConvertToPlaceholder, CfDisconnectSyncRoot, CfExecute,
-    CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus, CfRevertPlaceholder, CfSetInSyncState,
-    CfSetPinState, CfUnregisterSyncRoot, CfUpdateSyncProviderStatus, CF_CALLBACK_INFO,
-    CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_NONE,
-    CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY, CF_CONNECT_FLAG_NONE, CF_CONVERT_FLAGS,
-    CF_IN_SYNC_STATE, CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
-    CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE,
-    CF_PIN_STATE, CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED,
-    CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_NONE,
-    CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD,
-    CF_SYNC_ROOT_STANDARD_INFO,
+    CfGetPlaceholderStateFromAttributeTag, CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus,
+    CfRevertPlaceholder, CfSetInSyncState, CfSetPinState, CfUnregisterSyncRoot,
+    CfUpdateSyncProviderStatus, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_NONE, CF_CONVERT_FLAGS, CF_IN_SYNC_STATE, CF_IN_SYNC_STATE_IN_SYNC,
+    CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1,
+    CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_PIN_STATE, CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_PINNED,
+    CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_STATE_IN_SYNC, CF_REVERT_FLAG_NONE,
+    CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE,
+    CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
@@ -2183,6 +2183,20 @@ fn convert_to_placeholder(
     }
 }
 
+/// Whether `path` itself, never what a link names, is a placeholder marked as
+/// in sync. Not being able to see the mark is an error, not "not marked".
+fn is_marked_in_sync(path: &Path) -> Result<bool, String> {
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
+    let attributes = file_attributes(path)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return Ok(false);
+    }
+    let tag = reparse_tag(path)?;
+    // SAFETY: a pure computation on two values.
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, tag) };
+    Ok(state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0)
+}
+
 fn set_in_sync_state(path: &Path, state: CF_IN_SYNC_STATE) -> Result<(), String> {
     let handle = open_existing_handle(path, FILE_WRITE_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
     // SAFETY: handle.0 is a live no-follow handle opened for FILE_WRITE_ATTRIBUTES.
@@ -3572,15 +3586,17 @@ fn mark_item_pending_in(
 
 /// Takes the synced mark off each item a scan of `root` left out and off every
 /// folder around it, below the root: a scan before it may have certified them.
-/// What is not on this disk is passed over. A failure only costs the icon: it
-/// is counted and logged.
+/// What is not on this disk is passed over, and so is what carries no synced
+/// mark: this runs at every publication, and a mark written again could be a
+/// change the watcher answers with another cycle. A failure only costs the
+/// icon: it is counted and logged. Returns how many marks it took off.
 fn mark_left_out_pending(
     root: &Path,
     root_file_id: i64,
     left_out: &[PathBuf],
     filter: &CombinedSyncTreeFilter,
     stopped: impl Fn() -> bool,
-) {
+) -> usize {
     // Once each, however many items one folder holds.
     let mut items = BTreeSet::new();
     for path in left_out {
@@ -3593,7 +3609,7 @@ fn mark_left_out_pending(
             items.insert(item.clone());
         }
     }
-    let mut failed = 0usize;
+    let (mut marked, mut failed) = (0usize, 0usize);
     for item in items {
         if stopped() {
             break;
@@ -3603,8 +3619,14 @@ fn mark_left_out_pending(
         if gone {
             continue;
         }
-        match mark_item_pending_in(root, &item, root_file_id, filter) {
-            Ok(true) => notify_explorer(&item),
+        let unmarked = is_marked_in_sync(&item).and_then(|in_sync| {
+            Ok(in_sync && mark_item_pending_in(root, &item, root_file_id, filter)?)
+        });
+        match unmarked {
+            Ok(true) => {
+                marked += 1;
+                notify_explorer(&item);
+            }
             Ok(false) => {}
             Err(e) => {
                 if failed < 5 {
@@ -3617,6 +3639,7 @@ fn mark_left_out_pending(
     if failed > 0 {
         warn!("{failed} item(s) left out of {root:?} may keep the synced mark");
     }
+    marked
 }
 
 /// Marks a synced directory and its root as not in sync.
@@ -4347,10 +4370,10 @@ pub fn heal_and_check_crash_on_startup(
 mod windows_tests {
     use super::*;
     use windows::Win32::Storage::CloudFilters::{
-        CfGetPlaceholderStateFromAttributeTag, CfRegisterSyncRoot, CF_HYDRATION_POLICY,
-        CF_HYDRATION_POLICY_FULL, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_PLACEHOLDER_STATE_IN_SYNC,
-        CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
-        CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+        CfRegisterSyncRoot, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
+        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+        CF_SYNC_REGISTRATION,
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
 
@@ -5097,13 +5120,7 @@ mod windows_tests {
     }
 
     fn is_marked_in_sync(path: &Path) -> bool {
-        let _exposed = exposed();
-        let attributes = file_attributes(path).unwrap();
-        let tag = reparse_tag(path).unwrap_or(0);
-        // SAFETY: a pure computation on two values.
-        let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, tag) };
-        println!("{path:?}: attributes {attributes:#010x} tag {tag:#010x} state {state:?}");
-        state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0
+        super::is_marked_in_sync(path).unwrap()
     }
 
     /// On a real sync root, a verified file and a verified folder end up in
@@ -5201,15 +5218,19 @@ mod windows_tests {
             root.join("other-gone/only-on-the-server.txt"),
             PathBuf::from(r"C:\elsewhere\twice.txt"),
         ];
-        mark_left_out_pending(root, root_id, &left_out, &filter, || false);
-        for (name, in_sync) in [
-            ("album", false),
-            ("album/deep", false),
-            ("album/deep/twice.txt", false),
-            ("album/deep/one.txt", true),
-            ("other", true),
-        ] {
-            assert_eq!(is_marked_in_sync(&root.join(name)), in_sync, "{name}");
+        // The second time there is no mark left to take off: nothing is written.
+        for taken_off in [3, 0] {
+            let marked = mark_left_out_pending(root, root_id, &left_out, &filter, || false);
+            assert_eq!(marked, taken_off);
+            for (name, in_sync) in [
+                ("album", false),
+                ("album/deep", false),
+                ("album/deep/twice.txt", false),
+                ("album/deep/one.txt", true),
+                ("other", true),
+            ] {
+                assert_eq!(is_marked_in_sync(&root.join(name)), in_sync, "{name}");
+            }
         }
     }
 
