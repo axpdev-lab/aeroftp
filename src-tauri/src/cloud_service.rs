@@ -1835,13 +1835,15 @@ impl CloudService {
         self.reconcile_fallback_preserved_backups(config, true)
     }
 
-    /// `all_compared`: see [`Self::cycle_payload`].
+    /// `all_compared`: see [`Self::cycle_payload`]; `settled`: see
+    /// [`Self::report_cycle`].
     pub(super) async fn emit_completion_events(
         &self,
         config: &CloudConfig,
         result: &SyncOperationResult,
         complete: bool,
         all_compared: bool,
+        settled: Vec<String>,
     ) {
         let Some(app) = &self.app_handle else {
             return;
@@ -1862,11 +1864,11 @@ impl CloudService {
                 serde_json::json!({ "preservedBackups": items }),
             );
         }
-        let _ = app.emit(
-            "cloud_sync_complete",
-            self.cycle_payload(config, result, complete, all_compared, &preserved)
-                .await,
-        );
+        let mut payload = self
+            .cycle_payload(config, result, complete, all_compared, &preserved)
+            .await;
+        payload["settled_paths"] = settled.into();
+        let _ = app.emit("cloud_sync_complete", payload);
     }
 
     pub(crate) fn take_preserved_backups(&self) -> Vec<(String, String)> {
@@ -5258,6 +5260,7 @@ impl CloudService {
             &config,
             &result,
             comparisons.iter().map(|c| &*c.relative_path).collect(),
+            Vec::new(),
             plan.inventory_complete && result.errors.is_empty(),
             all_compared && plan.inventory_complete,
         )
@@ -5283,12 +5286,14 @@ impl CloudService {
     }
 
     /// Keep what the cycle left open for the next start of the app, then tell
-    /// the window how it ended.
+    /// the window how it ended. `settled`: the files a quick pass read and found
+    /// the same on both sides, or gone from both.
     async fn report_cycle(
         &self,
         config: &CloudConfig,
         result: &SyncOperationResult,
         paths: std::collections::HashSet<&str>,
+        settled: Vec<String>,
         complete: bool,
         all_compared: bool,
     ) {
@@ -5299,8 +5304,16 @@ impl CloudService {
             .iter()
             .map(|c| c.relative_path.clone())
             .collect();
-        crate::cloud_open_items::record(config, result, &paths, conflicts, complete, all_compared);
-        self.emit_completion_events(config, result, complete, all_compared)
+        crate::cloud_open_items::record(
+            config,
+            result,
+            &paths,
+            &settled,
+            conflicts,
+            complete,
+            all_compared,
+        );
+        self.emit_completion_events(config, result, complete, all_compared, settled)
             .await;
     }
 

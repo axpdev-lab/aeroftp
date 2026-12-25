@@ -28,23 +28,25 @@ pub struct OpenItems {
 
 impl OpenItems {
     /// What is open after a cycle, by the rules of the panel (`cloud_sync_complete`
-    /// in `CloudPanel.tsx`): a file that moved is settled, and only a cycle that
-    /// looked at the whole pair settles one it does not name. `paths` are the
-    /// files the cycle was about: a name can hold the `: ` that ends it in an
-    /// error.
+    /// in `CloudPanel.tsx`): a file that moved, or is in `settled`, has nothing
+    /// open any more, and only a cycle that looked at the whole pair says so of
+    /// one it does not name. `paths` are the files the cycle was about: a name
+    /// can hold the `: ` that ends it in an error.
     fn after_cycle(
         mut self,
         result: &SyncOperationResult,
         paths: &HashSet<&str>,
+        settled: &[String],
         conflicts: Vec<String>,
         complete: bool,
         all_compared: bool,
     ) -> Self {
-        let moved: HashSet<&String> = result.file_details.iter().map(|f| &f.path).collect();
+        let moved = result.file_details.iter().map(|f| &f.path);
+        let done: HashSet<&String> = moved.chain(settled).collect();
         self.conflicts
-            .retain(|path| !all_compared && !moved.contains(path));
+            .retain(|path| !all_compared && !done.contains(path));
         self.errors
-            .retain(|path, _| !complete && !moved.contains(path));
+            .retain(|path, _| !complete && !done.contains(path));
         self.conflicts.extend(conflicts);
         for error in &result.errors {
             let names = error.match_indices(": ").map(|(end, _)| &error[..end]);
@@ -99,15 +101,17 @@ pub(crate) fn record(
     config: &CloudConfig,
     result: &SyncOperationResult,
     paths: &HashSet<&str>,
+    settled: &[String],
     conflicts: Vec<String>,
     complete: bool,
     all_compared: bool,
 ) {
     let written = file_of(config).and_then(|path| {
         let before = read(&path);
-        let after = before
-            .clone()
-            .after_cycle(result, paths, conflicts, complete, all_compared);
+        let after =
+            before
+                .clone()
+                .after_cycle(result, paths, settled, conflicts, complete, all_compared);
         if after == OpenItems::default() {
             remove(&path)
         } else if after == before {
@@ -180,6 +184,7 @@ mod tests {
             config,
             &result,
             &HashSet::new(),
+            &[],
             vec![path.to_string()],
             false,
             false,
@@ -190,7 +195,7 @@ mod tests {
     fn a_quick_pass_settles_what_it_moved_and_a_full_scan_the_rest() {
         let paths = HashSet::from(["a.txt", "Part 1: intro.pdf", "Part 1: notes.pdf"]);
         let after = |items: OpenItems, errors: &[&str], moved: &[&str], full: bool| {
-            items.after_cycle(&cycle(errors, moved), &paths, Vec::new(), full, full)
+            items.after_cycle(&cycle(errors, moved), &paths, &[], Vec::new(), full, full)
         };
         let open = OpenItems {
             conflicts: ["a.txt", "b.txt"].map(String::from).into(),

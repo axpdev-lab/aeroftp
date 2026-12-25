@@ -162,8 +162,8 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             return async (next: unknown[]) => { listed = next; await React.act(async () => mocks.closePairsEditor!()); };
         };
         // A cycle as the backend reports it: its own status first, then the event.
-        const cycle = async (scope: string, { conflicts = [], moved = [], errors = [], complete = false, aborted = false }: {
-            conflicts?: string[]; moved?: string[]; errors?: string[]; complete?: boolean; aborted?: boolean;
+        const cycle = async (scope: string, { conflicts = [], moved = [], settled = [], errors = [], complete = false, aborted = false }: {
+            conflicts?: string[]; moved?: string[]; settled?: string[]; errors?: string[]; complete?: boolean; aborted?: boolean;
         }) => {
             const result = {
                 uploaded: moved.length, downloaded: 0, skipped: 0, deleted: 0, conflicts: conflicts.length, errors, skipped_details: [],
@@ -174,7 +174,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
                 : errors.length > 0 ? { type: 'error', message: `${errors.length} errors during sync` } : { type: 'idle' } }));
             await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
                 ...result, review_scope: scope, review_inventory_complete: complete && errors.length === 0,
-                conflict_paths: conflicts, conflicts_complete: complete && !aborted,
+                conflict_paths: conflicts, conflicts_complete: complete && !aborted, settled_paths: settled,
             } }));
             // The worker's own event, which names no pair.
             await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: result }));
@@ -203,6 +203,16 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             await cycle(MAIN, { moved: ['a.txt'] });
             expect(icon()).toBe('status-has_conflicts');
             await cycle(MAIN, { moved: ['b.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('comes back at the quick pass that finds the file the same on both sides, for a conflict and for an error', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt'] });
+            await cycle(MAIN, { conflicts: [], errors: ['a.txt: refused'] });
+            await cycle(MAIN, { settled: ['b.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { settled: ['a.txt'] });
             expect(green()).toBe(true);
         });
 

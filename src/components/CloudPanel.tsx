@@ -167,6 +167,8 @@ interface SyncResult {
     errors: string[];
     duration_secs: number;
     file_details?: { path: string; direction: string; size: number }[];
+    /** Files a quick pass read and found the same on both sides, or gone from both. */
+    settled_paths?: string[];
 }
 
 /** What the cycles of a pair left open, the errors by file and kind (`cloud_open_items` in Rust). */
@@ -594,24 +596,25 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         const result = event.payload;
         // Only a complete, successful inventory can retire a pair's warnings.
         // Aggregated worker events carry no scope and must not duplicate them.
-        // A quick pass that moved a file has settled what was left of it: a
-        // wait for a later cycle, a conflict, an error.
-        const moved = new Set((result.file_details ?? []).map(file => file.path));
+        // A quick pass that moved a file, or read it and found it the same on
+        // both sides, has settled what was left of it: a wait for a later
+        // cycle, a conflict, an error.
+        const done = new Set([...(result.file_details ?? []).map(file => file.path), ...(result.settled_paths ?? [])]);
         if (result.review_scope !== undefined) {
             const scope = pairOfScope(result.review_scope);
             setConflictsByScope(previous => ({ ...previous, [scope]: [...new Set([
-                ...(result.conflicts_complete ? [] : (previous[scope] ?? []).filter(path => !moved.has(path))),
+                ...(result.conflicts_complete ? [] : (previous[scope] ?? []).filter(path => !done.has(path))),
                 ...(result.conflict_paths ?? []),
             ])] }));
             setReviewByScope(previous => {
                 const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out || entry.deferred);
                 const kept = result.review_inventory_complete ? []
-                    : (previous[scope] ?? []).filter(entry => !entry.deferred || !moved.has(entry.path));
+                    : (previous[scope] ?? []).filter(entry => !entry.deferred || !done.has(entry.path));
                 const byPath = new Map(kept.map(entry => [entry.path, entry]));
                 incoming.forEach(entry => byPath.set(entry.path, entry));
                 return { ...previous, [scope]: [...byPath.values()] };
             });
-            const settled = (error: string) => [...moved].some(path => error.startsWith(`${path}: `));
+            const settled = (error: string) => [...done].some(path => error.startsWith(`${path}: `));
             setErrorsByScope(previous => ({ ...previous, [scope]: result.review_inventory_complete
                 ? result.errors : [...new Set([...(previous[scope] ?? []).filter(error => !settled(error)), ...result.errors])] }));
         } else {

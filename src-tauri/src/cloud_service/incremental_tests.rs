@@ -7980,3 +7980,102 @@ fn a_conflict_left_open_is_recorded_until_a_full_cycle_no_longer_finds_it() {
         assert_eq!(left.count(), 0, "nothing open leaves no file");
     });
 }
+
+/// A conflict settled by hand moves nothing: the quick pass that reads the file
+/// and finds it the same on both sides, or gone from both, closes it. One it
+/// finds different, or cannot read, stays open, and so does its error.
+#[test]
+fn a_quick_pass_closes_a_conflict_only_when_it_reads_the_two_sides_the_same() {
+    with_isolated_index(async {
+        for gone in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = pair(root.path());
+            let doc = root.path().join("doc.txt");
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            synced(&mut index, &remote, root.path(), "doc.txt", b"v1");
+            synced(&mut index, &remote, root.path(), "other.txt", b"v1");
+            remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+            let write = |bytes: &[u8], at: i64| {
+                std::fs::write(&doc, bytes).unwrap();
+                set_mtime(&doc, SYNCED_AT + at);
+            };
+            let open = || crate::cloud_open_items::load(&config);
+            let conflicts = || open().conflicts.into_iter().collect::<Vec<_>>();
+
+            for (bytes, at) in [(&b"local edit"[..], 300), (&b"another edit"[..], 400)] {
+                write(bytes, at);
+                let plan = work(prep(&config, &index, &["doc.txt"]));
+                let (run, _) = execute(&config, plan, &mut remote, None).await;
+                assert_eq!(done(run).0.conflicts, 1);
+                assert_eq!(conflicts(), ["doc.txt"], "still different");
+            }
+
+            if gone {
+                std::fs::remove_file(&doc).unwrap();
+                remote.state().files.remove("/remote/doc.txt");
+            } else {
+                write(b"remote edit!", 500);
+            }
+            let unreadable = "/remote/doc.txt".to_string();
+            remote.state().unreadable.insert(unreadable.clone());
+            let plan = work(prep(&config, &index, &["doc.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            assert_eq!(done(run).1.len(), 1);
+            assert_eq!(conflicts(), ["doc.txt"], "not read");
+            assert_eq!(open().errors.len(), 1);
+
+            remote.state().unreadable.remove(&unreadable);
+            std::fs::write(root.path().join("other.txt"), b"edited").unwrap();
+            let plan = work(prep(&config, &index, &["other.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            assert_eq!(done(run).0.uploaded, 1);
+            assert_eq!(conflicts(), ["doc.txt"], "a pass on another file");
+
+            let plan = work(prep(&config, &index, &["doc.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            let (result, _) = done(run);
+            assert_eq!(
+                (result.conflicts, result.uploaded, result.downloaded),
+                (0, 0, 0)
+            );
+            assert_eq!(open(), Default::default(), "gone: {gone}");
+        }
+    });
+}
+
+/// The same for a file no baseline knows: the compare does not even say that
+/// it has to learn it.
+#[test]
+fn a_conflict_without_a_baseline_closes_when_the_two_sides_are_the_same() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        let mut remote = MemRemote::new();
+        let index = empty_index(&config);
+        remote.put("/remote/new.txt", b"same", SYNCED_AT);
+        let new = root.path().join("new.txt");
+        std::fs::write(&new, b"same").unwrap();
+        set_mtime(&new, SYNCED_AT);
+        let nothing = SyncOperationResult {
+            uploaded: 0,
+            downloaded: 0,
+            deleted: 0,
+            skipped: 0,
+            skipped_details: Vec::new(),
+            conflicts: 1,
+            errors: Vec::new(),
+            duration_secs: 0,
+            file_details: Vec::new(),
+        };
+        let left = vec!["new.txt".to_string()];
+        let paths = HashSet::from(["new.txt"]);
+        crate::cloud_open_items::record(&config, &nothing, &paths, &[], left, false, false);
+        assert_eq!(crate::cloud_open_items::load(&config).conflicts.len(), 1);
+
+        let plan = work(prep(&config, &index, &["new.txt"]));
+        let (run, _) = execute(&config, plan, &mut remote, None).await;
+        assert_eq!(done(run).0.conflicts, 0);
+        assert_eq!(crate::cloud_open_items::load(&config), Default::default());
+    });
+}
