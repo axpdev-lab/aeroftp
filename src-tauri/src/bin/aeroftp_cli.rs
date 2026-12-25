@@ -40887,6 +40887,8 @@ async fn cmd_get_recursive(
     let refused_names: usize;
     let scan_stopped: bool;
     let mut errors: Vec<String>;
+    // The files that arrived, as each download left them (see `GetRun`).
+    let arrived: HashMap<String, (u64, String)>;
     // DAG-P2-07 (block E): engine-level stats when this folder download ran on
     // the converged DAG-engine path; stays `None` on the legacy fallback.
     let mut engine_stats: Option<ftp_client_gui_lib::transfer_dag::EngineTransferStats> = None;
@@ -40995,6 +40997,7 @@ async fn cmd_get_recursive(
         over_budget = outcome.over_budget;
         // `extend`, not `=`: see the known-list path below.
         errors.extend(outcome.errors);
+        arrived = outcome.landed;
         engine_stats = outcome.engine_stats;
         download_segments = Some(outcome.download_segments);
     } else {
@@ -41082,6 +41085,7 @@ async fn cmd_get_recursive(
                 // in another reported success: the exact defect this branch exists
                 // to close, reintroduced one line later. Raised by CodeRabbit.
                 errors.extend(outcome.errors);
+                arrived = outcome.landed;
                 engine_stats = outcome.engine_stats;
                 download_segments = Some(outcome.download_segments);
             }
@@ -41114,6 +41118,7 @@ async fn cmd_get_recursive(
                             if let Some(parent) = Path::new(&local_path).parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
+                            let target = local_path.clone();
                             let outcome = download_transfer_on(
                                 &mut *conn,
                                 remote_path.clone(),
@@ -41126,27 +41131,36 @@ async fn cmd_get_recursive(
                                 Some(&*cancelled),
                             )
                             .await;
-                            WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
+                            WorkerJobDone::from_transfer(
+                                conn,
+                                outcome,
+                                |left| (size, left.map(|left| (target, left))),
+                                |err| format!("{remote_path}: {err}"),
+                            )
                         }
                     },
                 )
                 .await;
 
+                let mut landed = HashMap::new();
                 for result in results {
                     match result {
-                        Ok(bytes) => {
+                        Ok((bytes, left)) => {
                             downloaded += 1;
                             done_bytes += bytes;
+                            landed.extend(left);
                         }
                         Err(err) => errors.push(err),
                     }
                 }
+                arrived = landed;
             }
         }
     }
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
     }
+    get_run_note_failures(arrived, &errors);
 
     let elapsed = start.elapsed();
     // A scan Ctrl-C cut short planned only part of the tree: the files it
@@ -41368,6 +41382,8 @@ async fn cmd_get_glob(
     // the converged DAG-engine path; stays `None` on the legacy fallback.
     let mut engine_stats: Option<ftp_client_gui_lib::transfer_dag::EngineTransferStats> = None;
     let mut download_segments = None;
+    // The files that arrived, as each download left them (see `GetRun`).
+    let arrived: HashMap<String, (u64, String)>;
 
     // PD-CLI-CONV-C: converge the glob file-level batch on the SAME shared
     // provider executor + orchestrator `aeroftp get -r` uses
@@ -41391,6 +41407,7 @@ async fn cmd_get_glob(
             downloaded = outcome.downloaded;
             over_budget = outcome.over_budget;
             errors.extend(outcome.errors);
+            arrived = outcome.landed;
             engine_stats = outcome.engine_stats;
             download_segments = Some(outcome.download_segments);
         }
@@ -41423,6 +41440,7 @@ async fn cmd_get_glob(
                         if let Some(parent) = Path::new(&local_path).parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
+                        let target = local_path.clone();
                         let outcome = download_transfer_on(
                             &mut *conn,
                             remote_path.clone(),
@@ -41435,24 +41453,35 @@ async fn cmd_get_glob(
                             Some(&*cancelled),
                         )
                         .await;
-                        WorkerJobDone::from_transfer(conn, outcome, |_| remote_path, |err| err)
+                        WorkerJobDone::from_transfer(
+                            conn,
+                            outcome,
+                            |left| left.map(|left| (target, left)),
+                            |err| format!("{remote_path}: {err}"),
+                        )
                     }
                 },
             )
             .await;
 
+            let mut landed = HashMap::new();
             for result in results {
                 match result {
-                    Ok(_) => downloaded += 1,
+                    Ok(left) => {
+                        downloaded += 1;
+                        landed.extend(left);
+                    }
                     Err(err) => errors.push(err),
                 }
             }
+            arrived = landed;
         }
     }
 
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
     }
+    get_run_note_failures(arrived, &errors);
 
     let elapsed = start.elapsed();
     let interrupted =
@@ -41467,6 +41496,9 @@ async fn cmd_get_glob(
                     total,
                     elapsed.as_secs_f64()
                 );
+                for err in &errors {
+                    eprintln!("  Error: {}", err);
+                }
             }
         }
         OutputFormat::Json => {
@@ -41519,6 +41551,92 @@ async fn cmd_get_glob(
     } else {
         4
     }
+}
+
+/// What one `get` command keeps across its attempts (the text mode's
+/// `--retries` reruns it). `get` replaces what is there, as asked, but only
+/// once: a file that had arrived and that the user then changed was replaced
+/// again when another file made the command run a second time.
+/// [`get_with_retries`] scopes it to the command.
+#[derive(Default)]
+struct GetRun {
+    /// By local path, the files that arrived. A later attempt replaces one only
+    /// while it is still what this command left there.
+    arrived: Mutex<HashMap<String, seen_local::Expectation>>,
+    /// Every failure of the last attempt was a file it kept.
+    only_kept: AtomicBool,
+}
+
+tokio::task_local! {
+    static GET_RUN: Arc<GetRun>;
+}
+
+/// An attempt of a `get` of several files ends with `errors`: `arrived` is what
+/// it did download, each file as the download left it.
+fn get_run_note_failures(arrived: HashMap<String, (u64, String)>, errors: &[String]) {
+    if errors.is_empty() {
+        return;
+    }
+    let _ = GET_RUN.try_with(|run| {
+        let mut held = run
+            .arrived
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (path, (size, modified)) in arrived {
+            let left = SeenLocal::from_scan(Some((size, Some(modified.as_str()))));
+            let stated = seen_local::expect(Path::new(&path), left);
+            held.insert(path, stated);
+        }
+        let only_kept = errors
+            .iter()
+            .all(|error| error.contains(seen_local::CHANGED));
+        run.only_kept.store(only_kept, Ordering::Relaxed);
+    });
+}
+
+/// `get` with the text mode's retries, as [`retry_transfer_command`] runs them,
+/// and with what [`GetRun`] keeps. An attempt that only left changed files alone
+/// is the last: the next one would leave them alone again.
+#[allow(clippy::too_many_arguments)]
+async fn get_with_retries(
+    url: &str,
+    remote: &str,
+    local: Option<&str>,
+    recursive: bool,
+    segments: usize,
+    delta: bool,
+    cli: &Cli,
+    format: OutputFormat,
+    cancelled: Arc<AtomicBool>,
+) -> i32 {
+    let run = Arc::new(GetRun::default());
+    GET_RUN
+        .scope(run.clone(), async {
+            retry_transfer_command(
+                cli,
+                effective_max_attempts(cli, format),
+                parse_retry_sleep(&cli.retries_sleep),
+                resolve_max_transfer(cli),
+                &cancelled,
+                || {
+                    run.only_kept.store(false, Ordering::Relaxed);
+                    cmd_get(
+                        url,
+                        remote,
+                        local,
+                        recursive,
+                        segments,
+                        delta,
+                        cli,
+                        format,
+                        cancelled.clone(),
+                    )
+                },
+                || run.only_kept.load(Ordering::Relaxed),
+            )
+            .await
+        })
+        .await
 }
 
 /// What one `put` command learns across its attempts (the text mode's
@@ -41602,7 +41720,7 @@ async fn put_with_retries(
     let run = Arc::new(PutRun::default());
     PUT_RUN
         .scope(run.clone(), async {
-            retry_transfer_command_until(
+            retry_transfer_command(
                 cli,
                 effective_max_attempts(cli, format),
                 parse_retry_sleep(&cli.retries_sleep),
@@ -64429,8 +64547,9 @@ async fn cmd_sync(
     let _seen: Vec<_> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| {
+            use ftp_client_gui_lib::providers::seen_local::{expect, SeenLocal};
             let seen = SeenLocal::from_scan(local_map.get(relative.as_str()).copied());
-            seen_local::expect(Path::new(local_path), seen)
+            expect(Path::new(local_path), seen)
         })
         .collect();
 
@@ -85802,25 +85921,16 @@ async fn main() {
             // defaults to 4 segments instead of 1. Routes through the same
             // cmd_get + retry plumbing so behaviour stays in lockstep.
             let (u, r, l) = (url.as_str(), remote.as_str(), local.as_deref());
-            retry_transfer_command(
+            get_with_retries(
+                u,
+                r,
+                l,
+                false,
+                *segments,
+                false,
                 &cli,
-                effective_max_attempts(&cli, format),
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(&cli),
-                &cancelled,
-                || {
-                    cmd_get(
-                        u,
-                        r,
-                        l,
-                        false,
-                        *segments,
-                        false,
-                        &cli,
-                        format,
-                        cancelled.clone(),
-                    )
-                },
+                format,
+                cancelled.clone(),
             )
             .await
         }
@@ -85833,25 +85943,16 @@ async fn main() {
             delta,
         } => {
             let (u, r, l) = (url.as_str(), remote.as_str(), local.as_deref());
-            retry_transfer_command(
+            get_with_retries(
+                u,
+                r,
+                l,
+                *recursive,
+                *segments,
+                *delta,
                 &cli,
-                effective_max_attempts(&cli, format),
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(&cli),
-                &cancelled,
-                || {
-                    cmd_get(
-                        u,
-                        r,
-                        l,
-                        *recursive,
-                        *segments,
-                        *delta,
-                        &cli,
-                        format,
-                        cancelled.clone(),
-                    )
-                },
+                format,
+                cancelled.clone(),
             )
             .await
         }
@@ -89433,40 +89534,15 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-/// Run a single-file transfer command, and again while it fails with a
+/// Run a transfer command, and again while it fails with a
 /// retryable exit, up to `max_attempts`, waiting `sleep_dur` in between.
 /// Ctrl-C ends it: an interrupted attempt is not retried (130 is not a
 /// retryable exit), and a Ctrl-C that arrives after a failed attempt, or
 /// while the next one is awaited, ends the command with 130 rather than
-/// connecting again.
+/// connecting again. It also stops when `settled` says the failed attempt's
+/// outcome is final: every failure was one the next attempt would meet again
+/// (`put`: a refused upload; `get` and `sync`: a local file that was kept).
 async fn retry_transfer_command<Attempt, Run>(
-    cli: &Cli,
-    max_attempts: u32,
-    sleep_dur: std::time::Duration,
-    max_transfer_limit: Option<u64>,
-    cancelled: &AtomicBool,
-    attempt_once: Attempt,
-) -> i32
-where
-    Attempt: FnMut() -> Run,
-    Run: std::future::Future<Output = i32>,
-{
-    retry_transfer_command_until(
-        cli,
-        max_attempts,
-        sleep_dur,
-        max_transfer_limit,
-        cancelled,
-        attempt_once,
-        || false,
-    )
-    .await
-}
-
-/// [`retry_transfer_command`], which also stops when `settled` says the
-/// failed attempt's outcome is final (`put`: every upload it tried was
-/// refused for a reason the next attempt would meet again).
-async fn retry_transfer_command_until<Attempt, Run>(
     cli: &Cli,
     max_attempts: u32,
     sleep_dur: std::time::Duration,
@@ -89604,7 +89680,7 @@ where
     SYNC_RUN
         .scope(
             run.clone(),
-            retry_transfer_command_until(
+            retry_transfer_command(
                 cli,
                 max_attempts,
                 parse_retry_sleep(&cli.retries_sleep),
@@ -110631,6 +110707,7 @@ mod tests {
                     cancelled.store(true, Ordering::Relaxed);
                     async { 1 }
                 },
+                || false,
             ));
         assert_eq!((code, attempts.get()), (130, 1));
     }
@@ -110652,6 +110729,7 @@ mod tests {
                         attempts.fetch_add(1, Ordering::Relaxed);
                         async { 1 }
                     },
+                    || false,
                 )
                 .await
             }
@@ -111718,6 +111796,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         hang_download: bool,
         /// What the user saves on this computer during the first download.
         saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
+        /// What the user saves on this computer when a download fails.
+        saved_on_failure: Vec<(std::path::PathBuf, Vec<u8>)>,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
         /// `supports_resume` answers yes while the provider has no append
@@ -111915,7 +111995,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             if let Some(progress) = &progress {
                 progress(1, 2);
             }
-            self.record(remote_path)?;
+            if let Err(failed) = self.record(remote_path) {
+                let saves = std::mem::take(&mut self.state.lock().unwrap().saved_on_failure);
+                for (path, bytes) in saves {
+                    std::fs::write(path, bytes).expect("setup: the user's save");
+                }
+                return Err(failed);
+            }
             if self.state.lock().unwrap().hang_download {
                 return std::future::pending().await;
             }
@@ -115463,6 +115549,77 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 if other_failure { 3 } else { 1 },
                 "with another failure: {other_failure}"
             );
+        }
+    }
+
+    /// A `get` of several files runs again while one of them fails, and every
+    /// attempt downloads them all. A file that had arrived and that the user then
+    /// changed stays; one nobody touched is downloaded again.
+    #[test]
+    fn a_second_attempt_of_a_get_keeps_a_file_changed_after_it_arrived() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, recursive, source) in [
+            (false, true, "/root"),
+            (false, false, "/root/*.txt"),
+            (true, true, "/root"),
+            (true, false, "/root/*.txt"),
+        ] {
+            let case = format!("{source}, pooled: {pooled}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (_, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                ..cli
+            };
+            let target = dir.path().join("down");
+            std::fs::create_dir(&target).unwrap();
+            let target_dir = target.to_string_lossy().into_owned();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            {
+                let mut st = state.lock().unwrap();
+                st.pooled = pooled;
+                st.file_errors.insert("/root/f3.txt".to_string());
+                st.saved_on_failure =
+                    vec![(target.join("f1.txt"), b"changed by the user".to_vec())];
+            }
+            let code = run_on_fake(&state, || {
+                get_with_retries(
+                    "memory://",
+                    source,
+                    Some(&target_dir),
+                    recursive,
+                    1,
+                    false,
+                    &cli,
+                    OutputFormat::Text,
+                    Arc::new(AtomicBool::new(false)),
+                )
+            });
+            let served: Vec<String> = {
+                let st = state.lock().unwrap();
+                assert!(st.saved_on_failure.is_empty(), "setup, {case}: no save");
+                st.served.iter().map(|(_, path)| path.clone()).collect()
+            };
+            let first = |path: &str| served.iter().position(|served| served == path);
+            assert!(
+                first("/root/f1.txt") < first("/root/f3.txt"),
+                "setup, {case}: changed before it arrived: {served:?}"
+            );
+            assert_eq!(
+                std::fs::read(target.join("f1.txt")).unwrap(),
+                b"changed by the user",
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(target.join("f2.txt")).unwrap(),
+                b"file 2",
+                "{case}"
+            );
+            assert_eq!(code, 4, "{case}");
+            let times = |path: &str| served.iter().filter(|served| *served == path).count();
+            assert_eq!(times("/root/f1.txt"), 1, "{case}: {served:?}");
+            assert_eq!(times("/root/f2.txt"), 3, "{case}: {served:?}");
         }
     }
 
