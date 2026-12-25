@@ -1517,6 +1517,18 @@ impl CloudService {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The folder is not synced while something of it was left out. A link on
+    /// this computer does not count: it is excluded, and marked so in Explorer
+    /// (`mark_excluded_items`), which only a folder certified as synced gets.
+    fn note_left_out(&self, root: &Path, left_out: &[SkippedEntry]) {
+        if left_out
+            .iter()
+            .any(|entry| !crate::sync_badge::is_link(&root.join(&entry.path)))
+        {
+            self.note_pending_reconciliation();
+        }
+    }
+
     pub(crate) fn take_pending_reconciliation(&self) -> bool {
         self.cycle_pending_reconciliation
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -5130,6 +5142,7 @@ impl CloudService {
 
         // The emblem of the folder follows what this scan of all of it left out.
         crate::sync_badge::set_left_out(
+            config.pair_id.as_deref(),
             &config.local_folder,
             plan.left_out.iter().map(|entry| entry.path.as_str()),
         );
@@ -5138,9 +5151,10 @@ impl CloudService {
             self.note_pending_reconciliation();
             self.note_retry_full_scan();
         }
-        if plan.non_authoritative_listing || !plan.left_out.is_empty() {
+        if plan.non_authoritative_listing {
             self.note_pending_reconciliation();
         }
+        self.note_left_out(&config.local_folder, &plan.left_out);
         if !result.errors.is_empty() {
             self.note_retry_full_scan();
         }
@@ -20776,9 +20790,8 @@ pub(crate) mod baseline_tests {
                 .perform_full_sync_with_provider(&mut provider)
                 .await
                 .unwrap();
-            // The folder is not certified as synced around the link, and no
-            // second scan is asked for: it would leave the same link out.
-            assert!(svc.take_pending_reconciliation());
+            // A link here is excluded: the folder around it is synced.
+            assert!(!svc.take_pending_reconciliation());
             assert!(!svc.take_needs_retry_full_scan());
             for (case, result) in [("preview", preview), ("run", run)] {
                 assert!(result.errors.is_empty(), "{case}: {:?}", result.errors);
@@ -20868,6 +20881,9 @@ pub(crate) mod baseline_tests {
                     .perform_full_sync_with_provider(&mut provider)
                     .await
                     .unwrap();
+                // `linked` is a real folder here: it is not synced.
+                assert!(svc.take_pending_reconciliation(), "{case}");
+                assert!(!svc.take_needs_retry_full_scan(), "{case}");
                 // As after a restart, on the baseline the run saved.
                 let again = full_cycle(&mut provider, config).await;
                 for (step, result) in [("preview", &preview), ("run", &run), ("again", &again)] {

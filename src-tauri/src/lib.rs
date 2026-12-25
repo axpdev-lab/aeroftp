@@ -28240,6 +28240,7 @@ fn save_cloud_pairs_config_cmd_blocking(
         *stored = saved;
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 #[tauri::command]
@@ -28268,6 +28269,7 @@ fn add_cloud_pair_blocking(
         config.pairs.push(pair);
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 #[tauri::command]
@@ -28287,6 +28289,7 @@ fn remove_cloud_pair_blocking(pair_id: String) -> Result<cloud_pairs::CloudPairs
         }
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 /// Update excluded folders for selective sync

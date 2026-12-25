@@ -1424,9 +1424,7 @@ impl CloudService {
                 .into_iter()
                 .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
         );
-        if !left_out.is_empty() {
-            self.note_pending_reconciliation();
-        }
+        self.note_left_out(&config.local_folder, &left_out);
         result.skipped += left_out.len() as u32;
         result.skipped_details.extend(left_out);
 

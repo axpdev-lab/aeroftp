@@ -10,7 +10,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -316,9 +316,11 @@ struct SyncStateTracker {
     access_order: VecDeque<PathBuf>,
     /// Registered sync root directories
     sync_roots: Vec<PathBuf>,
-    /// What the last full scan of each root left out: links, unreadable
-    /// paths. Outside `states`, whose every entry a cycle marks as synced.
-    left_out: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// What the last full scan of each folder pair (by its id, None for the
+    /// main configuration) left out: links, unreadable paths, names the server
+    /// holds twice. Two pairs may share a folder. True for a link on this
+    /// computer. Outside `states`, whose every entry a cycle marks as synced.
+    left_out: HashMap<Option<String>, HashMap<PathBuf, bool>>,
     /// Max tracked files before LRU eviction
     max_entries: usize,
 }
@@ -385,13 +387,51 @@ impl SyncStateTracker {
             return status;
         }
         let left_out = || self.left_out.values().flatten();
-        if left_out().any(|left| path.starts_with(left)) {
+        if left_out().any(|(left, _)| path.starts_with(left)) {
             SyncBadgeState::Ignored.to_status_str()
-        } else if left_out().any(|left| left.starts_with(path)) {
+        } else if left_out().any(|(left, _)| left.starts_with(path)) {
             "NOP"
         } else {
             status
         }
+    }
+
+    /// Replace what the last full scan of `pair` left out.
+    fn set_left_out(&mut self, pair: Option<&str>, paths: HashMap<PathBuf, bool>) {
+        let pair = pair.map(str::to_owned);
+        if paths.is_empty() {
+            self.left_out.remove(&pair);
+        } else {
+            self.left_out.insert(pair, paths);
+        }
+    }
+
+    /// Forget what was left out for a pair that is gone from `pairs`: no scan
+    /// of its own replaces it any more. The main configuration syncs only
+    /// while there are no pairs.
+    fn keep_left_out_of(&mut self, pairs: &[crate::cloud_pairs::CloudPathPair]) {
+        self.left_out.retain(|of, _| match of {
+            Some(id) => pairs.iter().any(|pair| pair.id == *id),
+            None => pairs.is_empty(),
+        });
+    }
+
+    /// The state Explorer shows outside the Store build, which has a mark for
+    /// synced and one for not synced, and none for no emblem. Something left
+    /// out is not synced, nor is the folder around it. A link on this computer
+    /// leaves that folder synced: not synced would never end.
+    #[cfg(any(windows, test))]
+    fn explorer_state(&mut self, path: &Path) -> Option<SyncBadgeState> {
+        let state = self.get_state(path)?;
+        let holds_back = |(left, is_link): (&PathBuf, &bool)| {
+            path.starts_with(left) || (!is_link && left.starts_with(path))
+        };
+        Some(match state {
+            SyncBadgeState::Synced if self.left_out.values().flatten().any(holds_back) => {
+                SyncBadgeState::Ignored
+            }
+            state => state,
+        })
     }
 
     /// Clear all tracked states
@@ -1142,15 +1182,27 @@ pub async fn register_sync_root_for_epoch(
     PackagedBadgeCommitOutcome::Applied
 }
 
-/// Replace what the last full scan of `root` left out, as paths relative to it.
-pub fn set_left_out<'a>(root: &Path, paths: impl Iterator<Item = &'a str>) {
-    let paths: HashSet<PathBuf> = paths.map(|path| root.join(path)).collect();
+/// Whether `path` itself is a link on this computer.
+pub(crate) fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Replace what the last full scan of a folder pair (None: the main
+/// configuration) left out, as paths relative to its folder `root`.
+pub fn set_left_out<'a>(pair: Option<&str>, root: &Path, paths: impl Iterator<Item = &'a str>) {
+    let paths: HashMap<PathBuf, bool> = paths
+        .map(|path| root.join(path))
+        .map(|path| (path.clone(), is_link(&path)))
+        .collect();
     let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-    if paths.is_empty() {
-        tracker.left_out.remove(root);
-    } else {
-        tracker.left_out.insert(root.to_path_buf(), paths);
-    }
+    tracker.set_left_out(pair, paths);
+}
+
+/// The folder pairs were saved as `pairs`: see
+/// [`SyncStateTracker::keep_left_out_of`].
+pub(crate) fn keep_left_out_of(pairs: &[crate::cloud_pairs::CloudPathPair]) {
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.keep_left_out_of(pairs);
 }
 
 /// Register a sync root directory
@@ -1422,12 +1474,7 @@ async fn notify_update(path: &Path) {
     }
     if let Some(state) = {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-        // No check mark on a folder that holds something left out.
-        let green = tracker.status_of(path) == SyncBadgeState::Synced.to_status_str();
-        tracker.get_state(path).map(|state| match state {
-            SyncBadgeState::Synced if !green => SyncBadgeState::Ignored,
-            state => state,
-        })
+        tracker.explorer_state(path)
     } {
         if let Err(e) = crate::cloud_filter_badge::set_cloud_sync_state(path, state) {
             warn!("Cloud Filter badge update failed for {:?}: {}", path, e);
@@ -1770,7 +1817,7 @@ mod tests {
         assert_eq!(tracker.status_of(&root), "OK", "setup: nothing left out");
         tracker
             .left_out
-            .insert(root.clone(), HashSet::from([root.join("album/link")]));
+            .insert(None, HashMap::from([(root.join("album/link"), true)]));
         for (path, status) in [
             ("", "NOP"),
             ("album", "NOP"),
@@ -1785,6 +1832,78 @@ mod tests {
         tracker.set_state(root.clone(), SyncBadgeState::Error);
         assert_eq!(tracker.status_of(&root), "ERROR");
         assert_eq!(tracker.status_of(Path::new("/elsewhere")), "NOP");
+    }
+
+    /// Two pairs may sync one folder: a scan of one that left nothing out does
+    /// not make green what the other left out, and a pair that is gone does
+    /// not hold the green back.
+    #[test]
+    fn what_a_pair_left_out_outlasts_the_scan_of_another_pair_of_the_folder() {
+        let root = PathBuf::from("/cloud");
+        let mut tracker = SyncStateTracker::new();
+        tracker.add_sync_root(root.clone());
+        let twice = root.join("album/twice.txt");
+        let left = || HashMap::from([(twice.clone(), false)]);
+        let pair = |id: &str| crate::cloud_pairs::CloudPathPair {
+            id: id.to_string(),
+            ..crate::cloud_pairs::CloudPathPair::from_legacy(&Default::default())
+        };
+        let album = root.join("album");
+        tracker.set_left_out(Some("one"), left());
+        tracker.set_left_out(Some("two"), HashMap::new());
+        assert_eq!(tracker.status_of(&album), "NOP", "the scan of the other");
+        tracker.keep_left_out_of(&[pair("one"), pair("two")]);
+        assert_eq!(tracker.status_of(&twice), "IGNORE", "both are still there");
+        tracker.set_left_out(Some("one"), HashMap::new());
+        assert_eq!(
+            tracker.status_of(&album),
+            "OK",
+            "its own scan found it whole"
+        );
+
+        tracker.set_left_out(Some("one"), left());
+        tracker.keep_left_out_of(&[pair("two")]);
+        assert_eq!(tracker.status_of(&album), "OK", "its pair is gone");
+
+        tracker.set_left_out(None, left());
+        tracker.keep_left_out_of(&[]);
+        assert_eq!(tracker.status_of(&album), "NOP", "no pairs: the main one");
+        tracker.keep_left_out_of(&[pair("one")]);
+        assert_eq!(tracker.status_of(&album), "OK", "pairs sync in its place");
+    }
+
+    /// Explorer has no "no emblem": a folder is not synced around a name the
+    /// server holds twice, and stays synced around a link, whose "not synced"
+    /// would never end.
+    #[test]
+    fn a_link_does_not_leave_its_folder_unsynced_in_explorer() {
+        let root = PathBuf::from("/cloud");
+        let mut tracker = SyncStateTracker::new();
+        tracker.left_out.insert(
+            None,
+            HashMap::from([
+                (root.join("album/link"), true),
+                (root.join("papers/twice.txt"), false),
+            ]),
+        );
+        for (path, state) in [
+            ("album", SyncBadgeState::Synced),
+            ("album/link", SyncBadgeState::Ignored),
+            ("papers", SyncBadgeState::Ignored),
+            ("papers/twice.txt", SyncBadgeState::Ignored),
+            ("papers/one.txt", SyncBadgeState::Synced),
+            ("", SyncBadgeState::Ignored),
+        ] {
+            let path = root.join(path);
+            assert_eq!(tracker.explorer_state(&path), None, "{path:?}: not tracked");
+            tracker.set_state(path.clone(), SyncBadgeState::Synced);
+            assert_eq!(tracker.explorer_state(&path), Some(state), "{path:?}");
+        }
+        tracker.set_state(root.join("album"), SyncBadgeState::Error);
+        assert_eq!(
+            tracker.explorer_state(&root.join("album")),
+            Some(SyncBadgeState::Error)
+        );
     }
 }
 

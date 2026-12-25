@@ -2690,7 +2690,14 @@ async fn a_path_the_server_holds_twice_is_left_to_the_user() {
         EXACT,
     )
     .unwrap();
-    let (run, saved) = execute(&config, work(prep), &mut remote, None).await;
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, saved) = svc
+        .execute_incremental(&mut remote, work(prep), None)
+        .await
+        .expect("the pass runs");
+    // What the user has to settle keeps the folder from reading as synced.
+    assert!(svc.take_pending_reconciliation());
     let (result, failed) = done(run);
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert!(failed.is_empty());
