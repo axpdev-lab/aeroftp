@@ -4745,6 +4745,11 @@ impl S3Provider {
                 .as_deref()
                 .is_some_and(is_s3_directory_content_type);
 
+        // Forgotten before the write, as an upload does: its answer can be lost.
+        if !is_marker {
+            self.forget_filelu_folder(to_key);
+        }
+
         // A vendor without CopyObject (Telnyx, Altare) sends no request it is
         // known to refuse.
         if !self.vendor_limits().server_copy {
@@ -6022,6 +6027,7 @@ impl S3Provider {
             }
         }
 
+        self.forget_filelu_folder(to_key);
         let started = std::time::Instant::now();
         let put_response = self
             .s3_request_ext(
@@ -11315,6 +11321,7 @@ impl StorageProvider for S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
+        self.forget_filelu_folder(&handle.remote_path);
         let mut numbered: Vec<(u32, String)> =
             parts.into_iter().map(|p| (p.part_number, p.etag)).collect();
         numbered.sort_by_key(|(pn, _)| *pn);
@@ -24411,6 +24418,49 @@ mod tests {
             server.abort();
             assert_eq!(filelu_names(&objects), ["docs"], "{removed_first}");
         }
+    }
+
+    /// The same for an empty file that a copy, a rename or the end of an upload
+    /// in parts puts at that name.
+    #[tokio::test]
+    async fn a_filelu_folder_name_taken_by_a_copied_empty_file_is_a_file() {
+        for renames in [true, false] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble::default(),
+                &[
+                    ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ("empty.txt", FILELU_PLAIN, b""),
+                ],
+            )
+            .await;
+            provider.delete("/docs/a.txt").await.unwrap();
+            match renames {
+                true => provider.rename("/empty.txt", "/docs").await.unwrap(),
+                false => StorageProvider::server_side_copy(&mut provider, "/empty.txt", "/docs")
+                    .await
+                    .unwrap(),
+            }
+            let _ = provider.rmdir("/docs").await;
+            let _ = provider.rmdir_recursive("/docs").await;
+            server.abort();
+            let expected: &[&str] = if renames {
+                &["docs"]
+            } else {
+                &["docs", "empty.txt"]
+            };
+            assert_eq!(filelu_names(&objects), expected, "rename {renames}");
+        }
+
+        let (mut provider, _aborts, _log) =
+            logged_ending_uploads(Ending::Answer(504, ""), Shown::Nothing).await;
+        provider.force_filelu = true;
+        let handle = provider
+            .begin_multipart_upload("/docs", 4, None, None)
+            .await
+            .unwrap();
+        provider.note_filelu_delete("docs/a.txt");
+        let _ = provider.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(provider.filelu_emptied.lock().unwrap().is_empty());
     }
 
     /// Another client writes a file at the name of a folder's marker after it
