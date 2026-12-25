@@ -4030,6 +4030,19 @@ fn clear_leftover_pin(path: &Path) -> Result<Option<(bool, bool)>, String> {
     Ok(Some((pinned, attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)))
 }
 
+/// Why a folder that is no root of ours keeps all it has: it is in a root of
+/// another program, or Windows could not say whether it is.
+fn why_to_leave(root: Result<Option<SyncRootStandardInfo>, String>) -> Option<String> {
+    match root {
+        Ok(None) => None,
+        Ok(Some(info)) => Some(format!(
+            "it belongs to a sync root of {:?}",
+            info.provider_name
+        )),
+        Err(e) => Some(e),
+    }
+}
+
 /// Clears the Pinned bits a former AeroFTP root left on `folder` when its
 /// registration went away without a restore (an uninstall while paused): with
 /// no root, `CfSetPinState` answers that these are no cloud files. Only that
@@ -4039,19 +4052,9 @@ fn clear_leftover_pin(path: &Path) -> Result<Option<(bool, bool)>, String> {
 /// folder, so an item that fails is counted and logged and never fails the
 /// caller.
 fn clear_leftover_pins(folder: &Path) {
-    match query_sync_root_by_path(folder) {
-        Ok(None) => {}
-        Ok(Some(info)) => {
-            warn!(
-                "Leaving Pinned attributes in {folder:?}: it belongs to a sync root of {:?}",
-                info.provider_name
-            );
-            return;
-        }
-        Err(e) => {
-            warn!("Leaving Pinned attributes in {folder:?}: {e}");
-            return;
-        }
+    if let Some(reason) = why_to_leave(query_sync_root_by_path(folder)) {
+        warn!("Leaving Pinned attributes in {folder:?}: {reason}");
+        return;
     }
     if let Err(e) = ExposedPlaceholders::on_this_thread() {
         warn!("Leaving Pinned attributes in {folder:?}: {e}");
@@ -4107,7 +4110,8 @@ fn clear_leftover_pins(folder: &Path) {
 /// attempt, the Pinned attributes it left are cleared and any leftover
 /// AeroFTP-owned `desktop.ini` is still cleaned up, with its errors propagated
 /// so a retry cannot silently leave residues behind. A folder that is now in a
-/// sync root of another program keeps all it has, our icon file too.
+/// sync root of another program, or for which Windows cannot tell, keeps all it
+/// has, our icon file too.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -4118,11 +4122,8 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     }
     let removed_root = unregister_packaged_if_owned_inner(path)?;
     if !removed_root && path.is_dir() {
-        if let Ok(Some(info)) = query_sync_root_by_path(path) {
-            warn!(
-                "Leaving {path:?} as it is: it belongs to a sync root of {:?}",
-                info.provider_name
-            );
+        if let Some(reason) = why_to_leave(query_sync_root_by_path(path)) {
+            warn!("Leaving {path:?} as it is: {reason}");
             return Ok(());
         }
         clear_leftover_pins(path);
@@ -4366,6 +4367,25 @@ mod windows_tests {
         CF_SYNC_REGISTRATION,
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+    /// The icon file and the read-only mark went away from a folder whose owner
+    /// Windows had not told.
+    #[test]
+    fn a_folder_windows_cannot_tell_about_keeps_what_it_has() {
+        let theirs = SyncRootStandardInfo {
+            root_file_id: 1,
+            provider_name: "Theirs".into(),
+            provider_version: String::new(),
+            identity: Vec::new(),
+            provider_status: 0,
+        };
+        assert!(why_to_leave(Ok(Some(theirs))).is_some_and(|reason| reason.contains("Theirs")));
+        assert_eq!(
+            why_to_leave(Err("no answer".into())),
+            Some("no answer".into())
+        );
+        assert_eq!(why_to_leave(Ok(None)), None);
+    }
 
     /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
     /// `ARCHIVE` bit is NOT set must normalize `0` to `FILE_ATTRIBUTE_NORMAL`
