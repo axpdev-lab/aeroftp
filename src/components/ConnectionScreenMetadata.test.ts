@@ -3204,6 +3204,15 @@ describe('The quota refresh an upload schedules', () => {
             expect(await connect({}, { lastQuota: cached })).toMatchObject({ last: { used: 40, files: 3 }, scans: 0 });
             expect(await connect({ manualTotalBytes: 100 }, { lastQuota: cached })).toMatchObject({ last: { used: 40, total: 100, free: 60 } });
         });
+        it('shows the manual total beside a saved figure of zero', async () => {
+            const empty = { used: 0, total: 0, usedSource: 'scan', fileCount: 0 };
+            expect(await connect({ manualTotalBytes: 100 }, { lastQuota: empty })).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+            // Before the scan the profile opted in to, when the zero is no scan.
+            expect(await connect({ manualTotalBytes: 100, autoScanUsedOnConnect: true }, { lastQuota: { ...empty, usedSource: 'api' } }))
+                .toMatchObject({ first: { used: 0, total: 100, free: 100 }, scans: 1 });
+            // Without a cap there is still nothing to show.
+            expect((await connect({}, { lastQuota: empty })).last).toBeNull();
+        });
         it('starts the first scan the profile opted in to, once', async () => {
             expect((await connect({ autoScanUsedOnConnect: true })).scans).toBe(1);
             expect((await connect({ autoScanUsedOnConnect: true }, { lastQuota: cached })).scans).toBe(0);
