@@ -2293,10 +2293,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         id: crypto.randomUUID(),
                         role: 'assistant',
                         content: response.content || lastToolResult,
-                        // The output of the call it repeats, not an answer.
-                        ...(response.content ? {} : { toolName: allToolsParsedMS[0].tool }),
+                        // The output of the call it repeats is not an answer: like the other
+                        // outputs it carries no model, which is what the history keeps of it.
+                        ...(response.content ? { modelInfo } : { toolName: allToolsParsedMS[0].tool }),
                         timestamp: new Date(),
-                        modelInfo,
                         tokenInfo: turnTokens,
                     };
                     setMessages(prev => [...prev, finalMsg]);

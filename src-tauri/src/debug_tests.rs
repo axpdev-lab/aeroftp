@@ -339,8 +339,9 @@ const REDACTION_RULES: &[(&str, Replacement)] = &[
         r"sk-(ant|proj|live|test)-[A-Za-z0-9_\-]{16,}",
         Replacement::Text("sk-***REDACTED***"),
     ),
+    // Only `sk` needs the word boundary: `task-...` is not a key.
     (
-        r"\b(sk|nvapi|xai)-[A-Za-z0-9_-]{20,}",
+        r"(\bsk|nvapi|xai)-[A-Za-z0-9_-]{20,}",
         Replacement::Text("$1-***REDACTED***"),
     ),
     (

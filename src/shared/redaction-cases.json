@@ -872,6 +872,18 @@
     "group": "api-key"
   },
   {
+    "name": "api key: nvidia right after a letter",
+    "input": "denied:keyisnvapi-FIXTUREfixture0123456789.",
+    "expected": "denied:keyisnvapi-***REDACTED***.",
+    "group": "api-key"
+  },
+  {
+    "name": "api key: xai right after a letter",
+    "input": "denied:keyisxai-FIXTUREfixture0123456789.",
+    "expected": "denied:keyisxai-***REDACTED***.",
+    "group": "api-key"
+  },
+  {
     "name": "api key: a word that only ends like one is left",
     "input": "cannot open task-list-of-the-whole-project.md",
     "expected": "cannot open task-list-of-the-whole-project.md",

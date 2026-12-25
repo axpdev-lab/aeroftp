@@ -102,9 +102,8 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
     const codingSearch = getCodingSearchFromResultData(message.toolResultData);
     const renderedContent = codingPlan ? extractedCodingPlan.content : message.content;
     // What a tool returned can be a whole file, so it opens on request. An answer
-    // of the model, the one that carries its name, is what the user asked for. One
-    // that shows a tool's output in its place carries the name of the tool as well.
-    const isLong = isAssistant && (!message.modelInfo || !!message.toolName) && renderedContent.length > 500;
+    // of the model, the one that carries its name, is what the user asked for.
+    const isLong = isAssistant && !message.modelInfo && renderedContent.length > 500;
     return (
         <div
             data-message-id={message.id}

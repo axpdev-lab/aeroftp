@@ -6,7 +6,9 @@ import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AIChat } from './AIChat';
+import type { Message } from './aiChatTypes';
 import { getDefaultAISettings } from '../../types/ai';
+import { loadSession, saveMessage } from '../../utils/chatHistory';
 
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
@@ -16,6 +18,8 @@ const backend = vi.hoisted(() => ({
     delegate: (async () => undefined) as () => Promise<unknown>,
     /** The chunks of a streamed answer, and the listener they go to. */
     stream: [] as Array<Record<string, unknown>>, streamError: undefined as string | undefined, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
+    /** The saved chat the history gives back. */
+    session: undefined as unknown,
 }));
 const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
@@ -41,6 +45,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     }
     if (command === 'prepare_ai_tool_approval') return backend.approval;
     if (command === 'grant_ai_tool_approval') return backend.grant();
+    if (command === 'chat_history_get_session') return backend.session;
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
     if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
     if (command === 'ai_chat_stream') {
@@ -368,14 +373,29 @@ describe('the token count of a reply', () => {
 });
 
 describe('the output of a tool', () => {
-    it('is named as such when it stands in for an answer', async () => {
-        backend.answers = [asksFor('remote_list', { path: '/a' }), asksFor('remote_list', { path: '/a' })];
-        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+    it('is named as such when it stands in for an answer, and is still folded when the chat is opened again', async () => {
+        const repeated = { ...asksFor('remote_list', { path: '/a' }), input_tokens: 100, output_tokens: 10 };
+        backend.answers = [repeated, repeated];
+        backend.tool = async () => ({ success: true, entries: Array.from({ length: 60 }, (_, n) => ({ name: `only-${n}.txt`, is_dir: false })) });
         await send('list');
-        const shown = chat.said.slice(-1)[0] as unknown as { content: string; toolName?: string; modelInfo?: object };
-        expect(shown.content).toContain('only.txt');
-        expect(shown.modelInfo, 'setup: the message of the model').toBeTruthy();
+        const shown = chat.said.slice(-1)[0] as unknown as Message;
+        expect(shown.content).toContain('only-1.txt');
+        expect(shown.content.length, 'setup: long enough to fold').toBeGreaterThan(500);
         expect(shown.toolName).toBe('remote_list');
+        expect(shown.modelInfo).toBeUndefined();
+        expect(shown.tokenInfo?.totalTokens).toBe(220);
+
+        // What the history keeps of it, read back and shown.
+        await saveMessage('s', { ...shown, timestamp: shown.timestamp.toISOString() });
+        backend.session = { session: { id: 's', title: 's', created_at: 0, updated_at: 0 }, branches: [], messages: [sent('chat_history_save_message')[0].args!.message] };
+        const opened = (await loadSession('s'))!.messages.map(message => ({ ...message, timestamp: new Date(message.timestamp) }));
+        expect(opened[0].tokenInfo?.totalTokens).toBe(220);
+        const before = conversations.messages;
+        conversations.messages = opened;
+        await render();
+        conversations.messages = before;
+        expect(host.textContent).toContain('only-1.txt');
+        expect(host.textContent).toContain('ai.showMore');
     });
 
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
