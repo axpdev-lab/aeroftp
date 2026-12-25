@@ -28,8 +28,8 @@ use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows::Storage::{IStorageFolder, StorageFolder};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, BOOLEAN, ERROR_ACCESS_DENIED, ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
-    ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HLOCAL, NTSTATUS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_PATH_NOT_FOUND,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, NTSTATUS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -1748,6 +1748,57 @@ fn wide_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
+/// Whether `code`, from a failed `CfGetSyncRootInfoByPath`, says that `path` is
+/// in no sync root.
+///
+/// Windows attaches its cloud filter to a disk when the first root is registered
+/// there. Until then nothing answers the question and it fails as an invalid
+/// function, on every folder of the disk: that is a computer where no cloud
+/// program is set up. A folder that is, or is inside, a cloud placeholder has or
+/// had a root, so there the same answer stays unknown.
+pub(crate) fn says_no_sync_root(path: &Path, code: HRESULT) -> bool {
+    code == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+        || (code == HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)
+            && matches!(is_in_a_placeholder(path), Ok(false)))
+}
+
+/// Whether `path` or a folder above it has a cloud tag.
+fn is_in_a_placeholder(path: &Path) -> Result<bool, String> {
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
+    for folder in path.ancestors() {
+        if file_attributes(folder)? & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && is_cloud_files_reparse_tag(reparse_tag(folder)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The disk of `folder` is one where no program registered a cloud folder since
+/// Windows started: there the question of `query_sync_root_by_path` has no answer.
+#[cfg(test)]
+pub(crate) fn assert_no_cloud_program_on_the_disk_of(folder: &Path) {
+    let mut buffer = [0u64; 1024];
+    let mut returned = 0u32;
+    // SAFETY: buffer is writable for the length given, returned is a live
+    // out-parameter, and the path outlives the call.
+    let answer = unsafe {
+        CfGetSyncRootInfoByPath(
+            &path_hstring(folder).unwrap(),
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            core::mem::size_of_val(&buffer) as u32,
+            Some(&mut returned),
+        )
+    };
+    assert_eq!(
+        answer.map_err(|e| e.code()),
+        Err(HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)),
+        "setup: no cloud program on the disk of {folder:?}"
+    );
+}
+
 /// Queries the root containing path, which can be an ancestor root.
 fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootStandardInfo>, String> {
     let h_path = path_hstring(path)?;
@@ -1769,7 +1820,7 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootStandardInfo>, 
         )
     };
     if let Err(e) = query {
-        if e.code() == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0) {
+        if says_no_sync_root(path, e.code()) {
             return Ok(None);
         }
         return Err(format!("CfGetSyncRootInfoByPath failed for {path:?}: {e}"));
@@ -3355,6 +3406,17 @@ pub fn register_and_connect_root_for_epoch(
         .map_err(|e| format!("SetContext failed: {e}"))?;
     StorageProviderSyncRootManager::Register(&info)
         .map_err(|e| format!("StorageProviderSyncRootManager::Register failed: {e}"))?;
+    // A registration that Windows does not show back gives no icon.
+    let registered = RegisteredPackagedRoot {
+        id: sync_root_id.clone(),
+        path: path.to_path_buf(),
+        context: PACKAGED_SYNC_ROOT_CONTEXT.to_vec(),
+    };
+    if !verify_registered_root(&registered, &user_sid)? {
+        return Err(format!(
+            "Windows does not show the packaged root just registered at {path:?}"
+        ));
+    }
 
     // Cosmetic folder icon setup must not abort provider connection and leave
     // a registered root disconnected.
@@ -4872,6 +4934,44 @@ mod windows_tests {
         set_file_attributes(&root, root_attributes & !FILE_ATTRIBUTE_READONLY.0).unwrap();
     }
 
+    /// The icons of the Store package start on a disk where no cloud program was
+    /// ever set up, and Disable leaves the folder as it was. In CI the disk of
+    /// the live tests is one, until this test registers its root there.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn first_activation_in_the_store_package() {
+        struct Disable<'a>(&'a Path);
+        impl Drop for Disable<'_> {
+            fn drop(&mut self) {
+                if let Err(e) = disable_and_unregister_packaged_root(self.0) {
+                    eprintln!("cleanup: {e}");
+                }
+            }
+        }
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        let file = root.join("mine.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        let attributes = |path: &Path| {
+            let _exposed = exposed();
+            file_attributes(path).unwrap()
+        };
+        let before = [root, &file].map(attributes);
+        assert_no_cloud_program_on_the_disk_of(root);
+
+        let _cleanup = Disable(root);
+        register_and_connect_root(root, None, "first activation").unwrap();
+        let info = query_sync_root_by_path(root).unwrap().expect("a root");
+        assert_eq!(exact_root(root, &info), Ok(true));
+        assert_eq!(info.identity, PACKAGED_SYNC_ROOT_CONTEXT);
+        assert_ne!(attributes(&file) & PINNED, 0, "setup: pinned");
+
+        disable_and_unregister_packaged_root(root).unwrap();
+        assert!(query_sync_root_by_path(root).unwrap().is_none());
+        assert_eq!([root, &file].map(attributes), before);
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    }
+
     /// Another program's cloud folder inside ours is recognised as foreign, so
     /// no walk converts or restores what is in it.
     #[test]
@@ -4893,6 +4993,18 @@ mod windows_tests {
             let walked = collect_tree_entries(dir.path(), dir.path(), ours, None, mode).unwrap();
             let paths: Vec<_> = walked.into_iter().map(|entry| entry.path).collect();
             assert_eq!(paths, [dir.path().join("ours.txt")]);
+        }
+
+        // A disk whose cloud filter does not answer: their folder, and what is
+        // in it, is never taken for one in no root.
+        let unanswered = HRESULT::from_win32(ERROR_INVALID_FUNCTION.0);
+        for (path, none) in [
+            (dir.path().to_path_buf(), true),
+            (dir.path().join("ours.txt"), true),
+            (theirs.clone(), false),
+            (theirs.join("file.txt"), false),
+        ] {
+            assert_eq!(says_no_sync_root(&path, unanswered), none, "{path:?}");
         }
     }
 
@@ -5061,6 +5173,7 @@ mod windows_tests {
         std::fs::remove_file(&file).unwrap();
 
         set_file_attributes(&copy, both).unwrap();
+        assert_in_no_sync_root(dir.path());
         clear_leftover_pins(dir.path());
         assert_eq!(
             file_attributes(&copy).unwrap() & both,
@@ -5231,6 +5344,12 @@ mod windows_tests {
 
     const PINNED: u32 = FILE_ATTRIBUTE_PINNED.0;
 
+    /// Windows answers whether `folder` is in a sync root, and it is in none.
+    fn assert_in_no_sync_root(folder: &Path) {
+        let answer = query_sync_root_by_path(folder).map(|info| info.is_some());
+        assert_eq!(answer, Ok(false), "setup: in no sync root");
+    }
+
     /// With no root registered, Disable clears the Pinned bit alone, on the
     /// folder and everything in it, and does not follow a junction out of it.
     #[test]
@@ -5263,6 +5382,7 @@ mod windows_tests {
             set_file_attributes(path, file_attributes(path).unwrap() | PINNED).unwrap();
         }
 
+        assert_in_no_sync_root(&folder);
         clear_leftover_pins(&folder);
 
         for path in [&folder, &folder.join("sub"), &only_pinned, &nested] {

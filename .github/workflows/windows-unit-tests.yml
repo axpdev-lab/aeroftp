@@ -275,6 +275,8 @@ jobs:
       # everybody else and refuse to run without the folder named here. They
       # share the binary built above. A filter that matches nothing is green,
       # so the count is checked too.
+      # The first activation comes first: it needs disks where nothing registered
+      # a cloud folder yet, one for each kind of install, and leaves them otherwise.
       # A failed unit test does not hold them back; without the binary they
       # would compile everything on their own budget.
       - name: Cloud Files tests on a real sync root
@@ -286,11 +288,13 @@ jobs:
         run: |
           $env:AEROFTP_CLOUD_FILES_LIVE_DIR = Join-Path $env:RUNNER_TEMP 'cloud-files'
           New-Item -ItemType Directory -Force $env:AEROFTP_CLOUD_FILES_LIVE_DIR | Out-Null
-          cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture cloud_filter_packaged::windows_tests::live_ | Tee-Object -Variable output
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($output -match 'test result: ok\. 5 passed')) {
-            Write-Host "::error::expected the 5 Cloud Files tests to run"
-            exit 1
+          foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 5 })) {
+            cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($output -match "test result: ok\. $($run.tests) passed")) {
+              Write-Host "::error::expected $($run.tests) Cloud Files tests to run for $($run.filter)"
+              exit 1
+            }
           }
 
       - name: Purge transient whisper-rs-sys build artifacts before cache save
