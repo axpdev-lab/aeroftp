@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "8a5d721037417a1b0c5cab92910f30b60a7bcbb351986182d56b28c7794d4688",
+    "enHash": "5e2565ba202719155dc02bcd94a77372b2ddf5313e03ca8aaa4b7bf461b1c707",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -167,6 +167,9 @@
         "ai.settings.autoRoutingTip": [
             "Tip: Leave as \"Auto (Default)\" to use the model selected in the chat header. Configure specific models only when you want different models for different tasks."
         ],
+        "ai.settings.displayNamePlaceholder": [
+            "e.g., GPT-4 Turbo"
+        ],
         "ai.settings.estimatedTokens": [
             "~{{count}} tokens"
         ],
@@ -176,6 +179,9 @@
         "ai.settings.maxResponseOrder": [
             "A limit you set on the model comes first, then this value. While this value is 4096, Claude and Gemini use the maximum of the model.",
             "A limit you set on the model comes first. Claude and Gemini use the maximum of the model; the other providers use this value."
+        ],
+        "ai.settings.modelNamePlaceholder": [
+            "e.g., gpt-4-turbo, gemini-2.0-flash"
         ],
         "ai.settings.modelsAvailable": [
             "{{count}} model(s) available"

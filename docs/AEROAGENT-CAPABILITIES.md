@@ -2,7 +2,7 @@
 
 > AeroFTP v4.2.9 documentation, reviewed 17 December 2026.
 
-AeroAgent 1.7 is the desktop app's optional AI assistant. It supports **26 AI
+AeroAgent 1.7 is the desktop app's optional AI assistant. It supports **25 AI
 provider presets** and **86 built-in GUI tools**. The tool names and approval
 levels below come from [`AGENT_TOOLS`](../src/types/tools.ts); provider presets
 come from [`PROVIDER_PRESETS`](../src/types/ai.ts). Model capabilities depend on

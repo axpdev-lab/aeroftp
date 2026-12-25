@@ -373,7 +373,7 @@ The output includes provider name, active model, and source (`vault`, `env`, or 
 
 ```bash
 # Run a single instruction and exit
-aeroftp-cli agent --provider xai --model grok-3-mini \
+aeroftp-cli agent --provider xai --model <model-id> \
   -m "List files on the Production server at /var/www/" \
   --auto-approve all -y --json
 ```

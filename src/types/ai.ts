@@ -259,7 +259,7 @@ export const PROVIDER_PRESETS: Omit<AIProvider, 'id' | 'apiKey' | 'createdAt' | 
     {
         name: 'Hyperbolic',
         type: 'hyperbolic',
-        baseUrl: 'https://api.hyperbolic.xyz/v1',
+        baseUrl: 'https://api.hyperbolic.ai/inference/v1',
         isEnabled: false,
         isDefault: false,
     },
@@ -267,13 +267,6 @@ export const PROVIDER_PRESETS: Omit<AIProvider, 'id' | 'apiKey' | 'createdAt' | 
         name: 'Novita AI',
         type: 'novita',
         baseUrl: 'https://api.novita.ai/v3/openai',
-        isEnabled: false,
-        isDefault: false,
-    },
-    {
-        name: 'Yi (01.AI)',
-        type: 'yi',
-        baseUrl: 'https://api.lingyiwanwu.com/v1',
         isEnabled: false,
         isDefault: false,
     },

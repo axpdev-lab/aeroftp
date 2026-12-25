@@ -13,15 +13,15 @@ This overview targets AeroFTP v4.2.9; AeroAgent has its own product version (1.7
 
 ## Overview
 
-AeroAgent is an AI-powered assistant integrated into AeroFTP that can manage files, edit code, search content, interact with remote servers, and automate workflows - all through natural language conversation. It supports 26 AI providers and executes operations across local files plus the AeroFTP remote provider backends.
+AeroAgent is an AI-powered assistant integrated into AeroFTP that can manage files, edit code, search content, interact with remote servers, and automate workflows - all through natural language conversation. It supports 25 AI providers and executes operations across local files plus the AeroFTP remote provider backends.
 
 ### Key Capabilities
 
 - **Built-in provider-agnostic tools** spanning file management, code editing, archives, sync, and system operations
-- **26 AI providers**: OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Qwen, DeepSeek, Mistral, Groq, Perplexity, Cohere, Together AI, AI21, Cerebras, SambaNova, Fireworks AI, Nvidia, Z.AI, Hyperbolic, Novita, Yi, Kilo Gateway, Amazon Bedrock, Custom
+- **25 AI providers**: OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Qwen, DeepSeek, Mistral, Groq, Perplexity, Cohere, Together AI, AI21, Cerebras, SambaNova, Fireworks AI, Nvidia, Z.AI, Hyperbolic, Novita, Kilo Gateway, Amazon Bedrock, Custom
 - **Multi-step autonomous execution** with DAG-based parallel pipeline
 - **3-level safety system**: safe (auto-execute), medium (confirm), high (explicit approval)
-- **Vision/multimodal** support for GPT-4o, Gemini, Claude
+- **Vision/multimodal** support for models that accept images
 - **RAG integration** for project-aware context
 - **Persistent agent memory** across sessions
 - **Plugin system** for custom tool extensions
@@ -203,17 +203,19 @@ The system prompt is dynamically composed from:
 
 ## AI Provider Support
 
-### 24 Providers
+### 25 Providers
+
+Vision and thinking depend on the model. AeroAgent reads the available models from the provider with your API key, so this table names none.
 
 | Provider | Tool Format | Streaming | Vision | Thinking |
 | -------- | ----------- | --------- | ------ | -------- |
-| OpenAI | native | SSE | GPT-4o | o3 |
-| Anthropic | native | SSE | Claude 3.5+ | Claude 3.5+ |
-| Gemini | native | SSE | Gemini 2.0 | - |
-| xAI (Grok) | native | SSE | Grok Vision | - |
-| OpenRouter | native | SSE | varies | varies |
-| Ollama | native | NDJSON | llava | - |
-| Mistral | native | SSE | Pixtral | - |
+| OpenAI | native | SSE | by model | by model |
+| Anthropic | native | SSE | by model | by model |
+| Gemini | native | SSE | by model | by model |
+| xAI (Grok) | native | SSE | by model | by model |
+| OpenRouter | native | SSE | by model | by model |
+| Ollama | native | NDJSON | by model | by model |
+| Mistral | native | SSE | by model | - |
 | Groq | native | SSE | - | - |
 | Perplexity | text | SSE | - | - |
 | Cohere | native | SSE | - | - |
@@ -222,14 +224,15 @@ The system prompt is dynamically composed from:
 | Cerebras | native | SSE | - | - |
 | SambaNova | native | SSE | - | - |
 | Fireworks AI | native | SSE | - | - |
-| Nvidia (NIM) | native | SSE | - | - |
-| Z.AI (GLM) | native | SSE | - | - |
+| Nvidia (NIM) | native | SSE | by model | by model |
+| Z.AI (GLM) | native | SSE | by model | by model |
 | Hyperbolic | native | SSE | - | - |
 | Novita | native | SSE | - | - |
-| Yi (01.AI) | native | SSE | - | - |
-| Kimi | native | SSE | - | - |
-| Qwen | native | SSE | - | - |
-| DeepSeek | native | SSE | - | DeepSeek-R1 |
+| Kilo Gateway | native | SSE | by model | by model |
+| Amazon Bedrock | native | SSE | by model | by model |
+| Kimi | native | SSE | by model | by model |
+| Qwen (Alibaba Model Studio) | native | SSE | by model | by model |
+| DeepSeek | native | SSE | - | by model |
 | Custom | native/text | SSE | configurable | configurable |
 
 ### Ollama Model Families

@@ -3278,7 +3278,8 @@ enum Commands {
         #[arg(short, long)]
         provider: Option<String>,
 
-        /// Model override
+        /// Model id. Without it the agent uses the default saved in the desktop
+        /// app, else the provider's only model, else it lists the models to choose
         #[arg(long)]
         model: Option<String>,
 
@@ -31685,31 +31686,8 @@ fn list_ai_models(cli: &Cli, format: OutputFormat) -> i32 {
                         "env"
                     };
 
-                    // Prefer the saved default model; legacy settings used isActive.
-                    let active_model =
-                        settings
-                            .get("models")
-                            .and_then(|m| m.as_array())
-                            .and_then(|models| {
-                                let enabled = |m: &&serde_json::Value| {
-                                    m.get("providerId").and_then(|v| v.as_str()) == Some(id)
-                                        && m.get("isEnabled").and_then(|v| v.as_bool())
-                                            != Some(false)
-                                };
-                                models
-                                    .iter()
-                                    .find(|m| {
-                                        enabled(m)
-                                            && (m.get("isDefault").and_then(|v| v.as_bool())
-                                                == Some(true)
-                                                || m.get("isActive").and_then(|v| v.as_bool())
-                                                    == Some(true))
-                                    })
-                                    .or_else(|| models.iter().find(enabled))
-                            });
-                    let model_name = active_model
-                        .and_then(|m| m.get("name").and_then(|v| v.as_str()))
-                        .unwrap_or_else(|| default_model(ptype));
+                    // Empty when none is saved: the provider's own list has them.
+                    let model_name = saved_model_name(&settings, id).unwrap_or_default();
 
                     seen_types.insert(ptype.to_string());
                     configured.push(serde_json::json!({
@@ -31752,7 +31730,7 @@ fn list_ai_models(cli: &Cli, format: OutputFormat) -> i32 {
                 "id": ptype,
                 "provider": ptype,
                 "name": label,
-                "model": default_model(ptype),
+                "model": "",
                 "source": "env",
                 "enabled": true,
                 "baseUrl": "",
@@ -31791,7 +31769,10 @@ fn list_ai_models(cli: &Cli, format: OutputFormat) -> i32 {
                 i + 1,
                 truncate_str(p["name"].as_str().unwrap_or(""), 15),
                 p["provider"].as_str().unwrap_or(""),
-                truncate_str(p["model"].as_str().unwrap_or(""), 39),
+                match p["model"].as_str().unwrap_or("") {
+                    "" => "-".to_string(),
+                    model => truncate_str(model, 39),
+                },
                 enabled_str,
                 p["source"].as_str().unwrap_or(""),
             );
@@ -82561,7 +82542,7 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
         (
             "gemini",
             "GEMINI_API_KEY",
-            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/v1beta",
         ),
         ("xai", "XAI_API_KEY", "https://api.x.ai/v1"),
         ("groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1"),
@@ -82671,7 +82652,7 @@ fn resolve_vault_ai_provider(
         match ptype {
             "anthropic" => "https://api.anthropic.com/v1",
             "openai" => "https://api.openai.com/v1",
-            "google" => "https://generativelanguage.googleapis.com",
+            "google" => "https://generativelanguage.googleapis.com/v1beta",
             "xai" => "https://api.x.ai/v1",
             "openrouter" => "https://openrouter.ai/api/v1",
             "deepseek" => "https://api.deepseek.com",
@@ -82746,26 +82727,138 @@ fn resolve_vault_ai_provider(
     None
 }
 
-/// Get default model for a provider
-fn default_model(provider: &str) -> &'static str {
-    match provider {
-        "anthropic" => "claude-sonnet-4-20250514",
-        "openai" => "gpt-4o",
-        "bedrock" => "",
-        "gemini" => "gemini-2.0-flash",
-        "xai" => "grok-3",
-        "ollama" => "llama3.1",
-        "groq" => "llama-3.3-70b-versatile",
-        "mistral" => "mistral-large-latest",
-        "perplexity" => "sonar-pro",
-        "deepseek" => "deepseek-chat",
-        "together" => "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
-        "fireworks" => "accounts/fireworks/models/llama-v3p1-70b-instruct",
-        "cerebras" => "llama-3.3-70b",
-        "sambanova" => "Meta-Llama-3.1-70B-Instruct",
-        "kilo" => "kilo-auto/free",
-        _ => "gpt-4o",
+/// The type the desktop app saves a provider under, for a name the CLI accepts.
+fn saved_provider_type(name: &str) -> &str {
+    match name {
+        "gemini" => "google",
+        "moonshot" => "kimi",
+        other => other,
     }
+}
+
+/// The model saved in the desktop app for one provider entry: the one marked
+/// default (legacy settings used `isActive`), else the first enabled one.
+fn saved_model_name(settings: &serde_json::Value, provider_id: &str) -> Option<String> {
+    let flag = |m: &serde_json::Value, key: &str| m.get(key).and_then(|v| v.as_bool());
+    let enabled: Vec<_> = settings
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| {
+            m.get("providerId").and_then(|v| v.as_str()) == Some(provider_id)
+                && flag(m, "isEnabled") != Some(false)
+        })
+        .collect();
+    enabled
+        .iter()
+        .find(|m| flag(m, "isDefault") == Some(true) || flag(m, "isActive") == Some(true))
+        .or_else(|| enabled.first())
+        .and_then(|m| m.get("name").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// The model saved in the desktop app for the provider the agent runs on. The
+/// entry on the same endpoint wins; another entry of the same type serves only
+/// a type that always means the same service, which `custom` does not.
+fn saved_agent_model(
+    settings: &serde_json::Value,
+    provider: &str,
+    base_url: &str,
+) -> Option<String> {
+    let wanted = saved_provider_type(provider);
+    let entries: Vec<(&str, &str)> = settings
+        .get("providers")?
+        .as_array()?
+        .iter()
+        .filter(|p| p.get("isEnabled").and_then(|v| v.as_bool()) == Some(true))
+        .filter_map(|p| {
+            let id = p.get("id").and_then(|v| v.as_str())?;
+            let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or(id);
+            let url = p.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
+            (ptype == wanted).then_some((id, url))
+        })
+        .collect();
+    let same_endpoint = |url: &str| url.trim_end_matches('/') == base_url.trim_end_matches('/');
+    entries
+        .iter()
+        .filter(|(_, url)| same_endpoint(url))
+        .chain(entries.iter().filter(|_| wanted != "custom"))
+        .find_map(|(id, _)| saved_model_name(settings, id))
+}
+
+/// How many model ids the agent prints when it cannot choose one.
+const AGENT_MODEL_LIST_LIMIT: usize = 40;
+
+/// The model to run from the provider's own list: the only one there is, or an
+/// error that names the choices. The CLI carries no default model ids, because
+/// providers retire them every few months and a retired one fails every call.
+fn choose_listed_model(provider: &str, mut listed: Vec<String>) -> Result<String, String> {
+    listed.retain(|id| !id.trim().is_empty());
+    listed.sort();
+    listed.dedup();
+    if listed.len() == 1 {
+        return Ok(listed.remove(0));
+    }
+    let mut text = format!("No model chosen for provider '{provider}'.");
+    if listed.is_empty() {
+        text.push_str(" The provider listed no models.");
+    } else {
+        text.push_str(" Models it lists:");
+        for id in listed.iter().take(AGENT_MODEL_LIST_LIMIT) {
+            text.push_str("\n  ");
+            text.push_str(id);
+        }
+        if listed.len() > AGENT_MODEL_LIST_LIMIT {
+            text.push_str(&format!(
+                "\n  ... and {} more",
+                listed.len() - AGENT_MODEL_LIST_LIMIT
+            ));
+        }
+    }
+    Err(text)
+}
+
+/// The model the agent runs on: `--model`, else the one saved in the desktop
+/// app for this provider, else what the provider itself lists.
+async fn resolve_agent_model(
+    cli: &Cli,
+    model_override: Option<String>,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<String, String> {
+    if let Some(model) = model_override.filter(|m| !m.trim().is_empty()) {
+        return Ok(model.trim().to_string());
+    }
+    let saved = open_vault(cli)
+        .ok()
+        .and_then(|store| {
+            store
+                .get("config_ai_settings")
+                .or_else(|_| store.get("ai_settings"))
+                .ok()
+        })
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|settings| saved_agent_model(&settings, provider, base_url));
+    if let Some(model) = saved {
+        return Ok(model);
+    }
+    // Kilo's own router for its free models: a stable route, not a model id.
+    if provider == "kilo" {
+        return Ok("kilo-auto/free".to_string());
+    }
+    let listed = ftp_client_gui_lib::ai::list_models(
+        provider_type_from_name(provider),
+        base_url.trim_end_matches('/').to_string(),
+        Some(api_key.to_string()),
+    )
+    .await
+    .map_err(|e| {
+        format!("No model chosen for provider '{provider}', and its list could not be read: {e}")
+    })?;
+    choose_listed_model(provider, listed)
 }
 
 /// Map provider name to AIProviderType
@@ -84537,7 +84630,7 @@ async fn cmd_agent(
             "anthropic" => "https://api.anthropic.com/v1",
             "openai" => "https://api.openai.com/v1",
             "bedrock" => "https://bedrock-runtime.eu-north-1.amazonaws.com/openai/v1",
-            "gemini" | "google" => "https://generativelanguage.googleapis.com",
+            "gemini" | "google" => "https://generativelanguage.googleapis.com/v1beta",
             "ollama" => "http://localhost:11434",
             "groq" => "https://api.groq.com/openai/v1",
             "mistral" => "https://api.mistral.ai/v1",
@@ -84561,7 +84654,7 @@ async fn cmd_agent(
             // Try vault: resolve via config_ai_settings (GUI uses unique IDs, not provider names)
             if let Some(saved) = open_vault(_cli)
                 .ok()
-                .and_then(|s| resolve_vault_ai_provider(&s, Some(name)))
+                .and_then(|s| resolve_vault_ai_provider(&s, Some(saved_provider_type(name))))
             {
                 eprintln!("Using '{}' API key from AeroFTP vault.", name);
                 saved_provider = Some(saved.id);
@@ -84596,13 +84689,21 @@ async fn cmd_agent(
         .and_then(|store| vault_ai_settings(&store))
         .unwrap_or_default();
 
-    if prov_name == "bedrock" && model_override.as_deref().unwrap_or("").trim().is_empty() {
-        eprintln!(
-            "Error: Amazon Bedrock requires --model with an exact model or inference profile ID."
-        );
-        return 5;
-    }
-    let model = model_override.unwrap_or_else(|| default_model(&prov_name).to_string());
+    // The MCP server runs no model of its own.
+    let model = if mcp {
+        String::new()
+    } else {
+        match resolve_agent_model(_cli, model_override, &prov_name, &base_url, &api_key).await {
+            Ok(model) => model,
+            Err(reason) => {
+                eprintln!("Error: {reason}");
+                eprintln!(
+                    "Pass --model <id>, or save a default model in AeroFTP desktop (Settings > AI)."
+                );
+                return 5;
+            }
+        }
+    };
     let provider_type = provider_type_from_name(&prov_name);
     let limits = ftp_client_gui_lib::ai_max_tokens::SavedLimits::from_settings(
         &ai_settings,
@@ -92259,6 +92360,64 @@ mod tests {
     }
 
     #[test]
+    fn agent_model_comes_from_the_saved_settings_of_the_same_provider() {
+        let settings = serde_json::json!({
+            "providers": [
+                {"id": "g1", "type": "google", "isEnabled": true, "baseUrl": "https://generativelanguage.googleapis.com/v1beta"},
+                {"id": "c1", "type": "custom", "isEnabled": true, "baseUrl": "https://one.test/v1"},
+                {"id": "x1", "type": "xai", "isEnabled": false, "baseUrl": "https://api.x.ai/v1"}
+            ],
+            "models": [
+                {"providerId": "g1", "name": "first", "isEnabled": true},
+                {"providerId": "g1", "name": "off", "isEnabled": false, "isDefault": true},
+                {"providerId": "g1", "name": "chosen", "isEnabled": true, "isDefault": true},
+                {"providerId": "c1", "name": "mine", "isEnabled": true},
+                {"providerId": "x1", "name": "disabled-provider", "isEnabled": true}
+            ]
+        });
+        // `gemini` is the CLI name of the type the desktop app saves as `google`.
+        for name in ["gemini", "google"] {
+            assert_eq!(
+                saved_agent_model(&settings, name, "https://other.test").as_deref(),
+                Some("chosen")
+            );
+        }
+        assert_eq!(
+            saved_agent_model(&settings, "custom", "https://one.test/v1/").as_deref(),
+            Some("mine")
+        );
+        // Another custom endpoint is another service: its models do not apply.
+        assert_eq!(
+            saved_agent_model(&settings, "custom", "https://two.test/v1"),
+            None
+        );
+        assert_eq!(
+            saved_agent_model(&settings, "xai", "https://api.x.ai/v1"),
+            None
+        );
+        assert_eq!(saved_agent_model(&settings, "groq", ""), None);
+    }
+
+    #[test]
+    fn agent_never_guesses_between_listed_models() {
+        assert_eq!(
+            choose_listed_model("ollama", vec!["only".into(), "only".into()]).as_deref(),
+            Ok("only")
+        );
+        let refused = choose_listed_model("xai", vec!["b".into(), "a".into()]).unwrap_err();
+        assert!(refused.contains("'xai'") && refused.contains("\n  a\n  b"));
+        assert!(choose_listed_model("ai21", Vec::new())
+            .unwrap_err()
+            .contains("listed no models"));
+        let many = (0..AGENT_MODEL_LIST_LIMIT + 3)
+            .map(|i| format!("m{i:03}"))
+            .collect();
+        assert!(choose_listed_model("openrouter", many)
+            .unwrap_err()
+            .ends_with("... and 3 more"));
+    }
+
+    #[test]
     fn cli_access_level_maps_to_opendrive_levels() {
         use ftp_client_gui_lib::providers::opendrive::OpenDriveAccessLevel as L;
         assert_eq!(CliAccessLevel::Private.to_opendrive(), L::Private);
@@ -93365,6 +93524,23 @@ mod tests {
             assert!(graph.transfer.len() > 1);
             assert_eq!(graph.profile.max_chunk_slots as usize, requested);
         }
+    }
+
+    /// `ai.rs` appends `/models/...` to the address, so without the API version
+    /// Google answers 404 whatever the key and the model are.
+    #[test]
+    fn every_gemini_address_carries_the_api_version() {
+        let host = concat!("generativelanguage.", "googleapis.com");
+        let addresses: Vec<&str> = include_str!("aeroftp_cli.rs")
+            .split(host)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(!addresses.is_empty());
+        assert!(
+            addresses.iter().all(|path| *path == "/v1beta"),
+            "{addresses:?}"
+        );
     }
 
     fn agent_cli(auto_approve: &str, yes: bool) -> Cli {

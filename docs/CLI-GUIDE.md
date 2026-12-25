@@ -1595,6 +1595,8 @@ aeroftp-cli agent --orchestrate
 aeroftp-cli agent --mcp
 ```
 
+The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
+
 Runs AeroAgent through the shared Rust backend. It supports one-shot prompts, interactive runs, orchestration mode, and MCP server mode for external agent clients.
 
 ### mcp - MCP Server (top-level shortcut)
@@ -2222,7 +2224,7 @@ aeroftp-cli ai-models
 aeroftp-cli ai-models --json
 ```
 
-Lists every AI provider configured in the encrypted vault with its associated models. API keys are never printed. Useful for verifying which providers are wired up before invoking `agent --provider <id>`.
+Lists every AI provider configured in the encrypted vault with the model saved for it (empty in JSON, `-` in the table, when none is saved). API keys are never printed. Useful for verifying which providers are wired up before invoking `agent --provider <id>`.
 
 ### agent-bootstrap - Canonical Quick-Start for AI Agents
 
