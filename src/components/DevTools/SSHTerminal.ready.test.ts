@@ -62,7 +62,7 @@ vi.mock('../../i18n', () => ({ useTranslation: () => backend.translate }));
 vi.mock('@xterm/xterm', () => ({ Terminal: class {
     options = {};
     rows = 24;
-    buffer = { active: { type: 'normal', cursorX: 0, cursorY: 0, baseY: 0, getLine: () => undefined } };
+    buffer = { active: { type: 'normal', cursorX: 0, cursorY: 0, baseY: 0, getLine: () => ({ isWrapped: false, translateToString: () => '~ $ ' }) } };
     registerMarker() { return { line: this.buffer.active.cursorY, isDisposed: false, dispose() {} }; }
     constructor() { backend.screens.push(this.buffer); }
     reset() { this.buffer.active.type = 'normal'; }
@@ -113,6 +113,9 @@ afterEach(async () => {
     host.remove();
     vi.unstubAllGlobals();
 });
+
+/** Enter in a tab, and the prompt its shell answers with on the next row. */
+const enter = (tab = 0) => act(async () => { backend.type[tab]('\r'); backend.screens[tab].active.cursorY++; });
 
 const click = async (selector: string) => {
     const button = host.querySelector<HTMLButtonElement>(selector);
@@ -534,7 +537,8 @@ it('types nothing into a used local tab out of view, which may run another progr
 }));
 
 it('types a local script into the tab in view, used and back at its prompt', () => withLocalShell(async () => {
-    await act(async () => backend.type[0]('cd scripts\r'));
+    await act(async () => backend.type[0]('cd scripts'));
+    await enter();
     await runCommand(script);
     expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'bash uname.sh' }]]);
     expect(backend.spawns).toBe(1);
@@ -630,7 +634,7 @@ it('joins no command to a line typed by hand in an SSH tab', async () => {
         await runCommand({ command: 'uname' });
         expect(written()).toEqual([]);
         expect(failed.mock.calls.map(([event]) => event.detail)).toEqual([refused]);
-        await act(async () => backend.type[0]('\r'));
+        await enter();
         await runCommand({ command: 'uname' });
         expect(written()).toEqual([['ssh_shell_write', { sessionId: 'ssh-shell-7', data: 'uname\n' }]]);
     } finally {
@@ -692,7 +696,7 @@ it('runs a command apart from a text nobody has submitted, and after it once sub
     ]);
 
     await act(async () => host.querySelectorAll<HTMLElement>('span.font-mono.whitespace-nowrap')[0].click());
-    await act(async () => backend.type[0]('\r'));
+    await enter();
     await runCommand({ command: 'uname 2' });
     expect(written()[2]).toEqual(['pty_write', { sessionId: 'pty-3', data: 'uname 2\n' }]);
 }));

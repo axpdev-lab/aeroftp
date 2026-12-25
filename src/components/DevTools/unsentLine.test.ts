@@ -66,9 +66,56 @@ it.each([
     ['more lines, which wait in the prompt', '\x1b[200~cd build\rrm -rf .\x1b[201~', false],
     ['lines submitted one by one', 'cd build\rrm -rf .', false],
     ['lines that are all submitted', 'cd build\rrm -rf .\r', true],
-])('knows a paste: %s', (_what, data, empty) => {
+])('knows a paste: %s', async (_what, data, empty) => {
     line.input(data);
+    await shell(data.replace(/\r/g, `\r\n${PROMPT}`));
     expect(line.isEmpty()).toBe(empty);
+});
+
+it('is not empty after Enter until the shell has drawn something', async () => {
+    await keys('ls');
+    line.input('\r');
+    expect(line.isEmpty()).toBe(false);
+    await shell(`\r\nnotes\r\n${PROMPT}`);
+    expect(line.isEmpty()).toBe(true);
+});
+
+describe('after Enter on a command that goes on', () => {
+    it.each([
+        ['bash, a backslash', 'rm -rf \\', '> '], ['bash, an open quote', 'echo "rm', '> '], ['zsh, an open quote', "echo 'rm", 'quote> '],
+        ['zsh, a loop', 'for f in *; do', 'for> '], ['PowerShell', 'Remove-Item `', '>> '], ['cmd', 'del ^', 'More? '], ['fish', 'rm -rf \\', '            '],
+    ])('is not empty until the prompt is back (%s)', async (_what, command, continuation) => {
+        await keys(command);
+        await keys('\r', `\r\n${continuation}`);
+        expect(line.isEmpty()).toBe(false);
+        // An empty line closes no quote.
+        await keys('\r', `\r\n${continuation}`);
+        expect(line.isEmpty()).toBe(false);
+        await keys('build/');
+        await keys('\r', `\r\n${PROMPT}`);
+        expect(line.isEmpty()).toBe(true);
+    });
+
+    it('is empty as soon as Ctrl+C gave it up', async () => {
+        await keys('rm -rf \\\r', 'rm -rf \\\r\n> ');
+        await keys('\x03', `^C\r\n${PROMPT}`);
+        expect(line.isEmpty()).toBe(true);
+    });
+
+    it('takes a second Enter where the prompt itself is "> "', async () => {
+        await shell('\r\n> ');
+        await keys('ls');
+        await keys('\r', '\r\nnotes\r\n> ');
+        expect(line.isEmpty()).toBe(false);
+        await keys('\r', '\r\n> ');
+        expect(line.isEmpty()).toBe(true);
+    });
+
+    it('is empty at a prompt that changed with the folder', async () => {
+        await keys('cd build');
+        await keys('\r', '\r\n~/project/build $ ');
+        expect(line.isEmpty()).toBe(true);
+    });
 });
 
 describe('after a key whose effect only the shell knows', () => {
@@ -98,17 +145,27 @@ describe('after a key whose effect only the shell knows', () => {
     it.each([['a short', 'rm -rf build/'], ['a wrapping', 'rm -rf build/' + 'z'.repeat(60)]])('is not empty when Enter only picked %s entry of a menu', async (_what, entry) => {
         await keys('\x12', '\r\n\r\n\r\n\x1b[2A> ');
         await keys('rm');
-        await keys('\r', `\x1b[G\x1b[J\x1b[A\r${PROMPT}${entry}`);
+        line.input('\r');
+        // The menu is still there, and then half gone.
+        expect(line.isEmpty()).toBe(false);
+        await shell('\x1b[G\x1b[J');
+        expect(line.isEmpty()).toBe(false);
+        await shell(`\x1b[A\r${PROMPT}${entry}`);
         expect(line.isEmpty()).toBe(false);
         await keys('\r', `\r\n${PROMPT}`);
         expect(line.isEmpty()).toBe(true);
     });
 
-    it('never takes more than a second Enter', async () => {
+    it('never takes more than an Enter that brings the prompt, or a second Ctrl+C', async () => {
         await keys('\x1b[D', '');
         await keys('\r', '');
         expect(line.isEmpty()).toBe(false);
-        await keys('\r', '');
+        await keys('\r', `\r\n${PROMPT}`);
+        expect(line.isEmpty()).toBe(true);
+        await keys('\x1b[D', '');
+        await keys('\x03', '');
+        expect(line.isEmpty()).toBe(false);
+        await keys('\x03', '');
         expect(line.isEmpty()).toBe(true);
     });
 
@@ -130,6 +187,16 @@ it('is empty after Ctrl+Z stopped a program, not after it undid an edit', async 
     expect(line.isEmpty()).toBe(true);
     await keys('\x1a', 'rm -rf build/');
     expect(line.isEmpty()).toBe(false);
+});
+
+it('knows a command that goes on in tmux too, on its last row', async () => {
+    await shell(`\x1b[?1049h\x1b[10;1H${PROMPT}`);
+    await keys('rm -rf \\');
+    await keys('\r', '\r\n> ');
+    expect(line.isEmpty()).toBe(false);
+    await keys('build/');
+    await keys('\r', `\r\n${PROMPT}`);
+    expect(line.isEmpty()).toBe(true);
 });
 
 it('leaves what was typed in a program with the program', async () => {
