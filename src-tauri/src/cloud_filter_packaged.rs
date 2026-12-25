@@ -5507,7 +5507,8 @@ mod windows_tests {
         for file in [&plain, &kept] {
             std::fs::write(file, b"mine").unwrap();
         }
-        let icon = root_icon_resource(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+        // The icon named after this test program is not known as AeroFTP's.
+        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
         let ini = theirs.join("desktop.ini");
         std::fs::write(&ini, build_desktop_ini(&icon).unwrap()).unwrap();
         let _registered = LiveSyncRoot::register(&theirs);
