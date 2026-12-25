@@ -5342,6 +5342,10 @@ impl S3Provider {
             // delete; a key that had to be copied is deleted like any other.
             let mut to_delete: Vec<String> = Vec::with_capacity(keys.len());
             let mut moved = 0usize;
+            // FileLu keeps the marker of the folder outside the keys listed
+            // under it: it moves on its own, or the old folder stays, empty.
+            let filelu_marker = self.is_filelu_s3_endpoint()
+                && !self.folder_marker_keys(from_trimmed).await?.is_empty();
             for old_key in keys.iter() {
                 let new_key = old_key.replacen(&prefix, &to_prefix, 1);
                 let step = if self.tigris_rename_enabled() {
@@ -5377,6 +5381,20 @@ impl S3Provider {
                     )));
                 }
                 to_delete.push(old_key.clone());
+            }
+            if filelu_marker {
+                self.put_folder_marker(&to_prefix).await.map_err(|e| {
+                    let sent = self.sent_secrets();
+                    ProviderError::Other(partial_rename_message(
+                        moved,
+                        to_delete.len(),
+                        keys.len(),
+                        &shown_path(from, &sent),
+                        &shown_path(to, &sent),
+                        &listed_key_text(from_trimmed, &sent),
+                        &listed_key_cause_text(&e, &sent),
+                    ))
+                })?;
             }
 
             // A delete that fails leaves the folder under both names: that is
@@ -5515,6 +5533,20 @@ impl S3Provider {
                 validated.sort_by_key(|(key, _)| (!key.ends_with('/'), key.matches('/').count()));
                 self.delete_rename_sources(validated, to_delete.len(), to)
                     .await?;
+            }
+            // Last, once every file has moved: until here the old folder
+            // stays, and shows what is still in it.
+            if filelu_marker {
+                self.delete_filelu_marker(from_trimmed).await.map_err(|e| {
+                    let sent = self.sent_secrets();
+                    ProviderError::Other(format!(
+                        "every file of {from} moved to {to}, but the old folder {from} could not \
+                         be removed and stays, empty: {e}",
+                        from = shown_path(from, &sent),
+                        to = shown_path(to, &sent),
+                        e = listed_key_cause_text(&e, &sent)
+                    ))
+                })?;
             }
 
             self.log_renamed_folder(moved, to_delete.len(), from, to);
@@ -8615,6 +8647,20 @@ impl S3Provider {
             markers.push(name.to_string());
         }
         Ok(markers)
+    }
+
+    /// Delete the FileLu folder marker `name` if it is still an empty object:
+    /// bytes another client wrote there since are kept.
+    async fn delete_filelu_marker(&mut self, name: &str) -> Result<(), ProviderError> {
+        let path = format!("/{name}");
+        match self.stat_with_headers(&path).await {
+            Ok((_, headers)) if names_zero_length(&headers) => match self.delete(&path).await {
+                Err(ProviderError::NotFound(_)) => Ok(()),
+                other => other,
+            },
+            Ok(_) | Err(ProviderError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// A file already stored at the folder's slashless name blocks the prefix
@@ -23192,6 +23238,93 @@ mod tests {
             assert!(kept.contains(&row("/top/sub", false)), "{kept:?}");
             assert!(kept.contains(&row("/top/sub", true)), "{kept:?}");
             server.abort();
+        }
+    }
+
+    /// A folder rename on FileLu moved the files and left the old folder
+    /// behind, empty: its marker is not among the keys under it. It moves
+    /// too, and it is the last thing deleted.
+    #[tokio::test]
+    async fn a_filelu_folder_rename_leaves_no_empty_folder_behind() {
+        for (case, content_type) in [("mkdir", FILELU_FOLDER), ("no type", FILELU_PLAIN)] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble::default(),
+                &[
+                    ("docs", content_type, b""),
+                    ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ("docs/sub", FILELU_FOLDER, b""),
+                    ("docs/sub/b.txt", FILELU_PLAIN, b"b"),
+                ],
+            )
+            .await;
+            provider.rename("/docs", "/moved").await.unwrap();
+            server.abort();
+            assert_eq!(
+                filelu_names(&objects),
+                ["moved", "moved/a.txt", "moved/sub", "moved/sub/b.txt"],
+                "{case}"
+            );
+            let objects = objects.lock().unwrap();
+            assert_eq!(objects["moved"], (FILELU_FOLDER.to_string(), Vec::new()));
+            assert_eq!(objects["moved/sub/b.txt"].1, b"b", "{case}");
+        }
+    }
+
+    /// A folder with no marker of its own gets none, and a file of the
+    /// folder's name is not a marker: it stays, with its bytes.
+    #[tokio::test]
+    async fn a_filelu_folder_rename_moves_only_a_marker() {
+        let (mut provider, objects, server) = spawn_filelu_s3(
+            FileluDouble::default(),
+            &[
+                ("docs", FILELU_PLAIN, b"a file"),
+                ("docs/a.txt", FILELU_PLAIN, b"a"),
+                ("virtual/b.txt", FILELU_PLAIN, b"b"),
+            ],
+        )
+        .await;
+        provider.rename("/docs", "/moved").await.unwrap();
+        provider.rename("/virtual", "/shown").await.unwrap();
+        server.abort();
+        assert_eq!(
+            filelu_names(&objects),
+            ["docs", "moved/a.txt", "shown/b.txt"]
+        );
+        assert_eq!(objects.lock().unwrap()["docs"].1, b"a file");
+    }
+
+    /// A FileLu folder rename that fails halfway keeps the old folder with
+    /// everything in it, and a taken destination is refused as before.
+    #[tokio::test]
+    async fn a_failed_filelu_folder_rename_keeps_the_old_folder() {
+        let (mut provider, objects, server) = spawn_filelu_s3(
+            FileluDouble {
+                refuse_copy_of: Some("docs/b.txt"),
+                ..FileluDouble::default()
+            },
+            &[
+                ("docs", FILELU_FOLDER, b""),
+                ("docs/a.txt", FILELU_PLAIN, b"a"),
+                ("docs/b.txt", FILELU_PLAIN, b"b"),
+                ("taken", FILELU_FOLDER, b""),
+            ],
+        )
+        .await;
+        let refused = provider.rename("/docs", "/taken").await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            filelu_names(&objects),
+            ["docs", "docs/a.txt", "docs/b.txt", "taken"]
+        );
+        let failed = provider.rename("/docs", "/moved").await;
+        assert!(failed.is_err(), "{failed:?}");
+        server.abort();
+        let names = filelu_names(&objects);
+        for kept in ["docs", "docs/a.txt", "docs/b.txt"] {
+            assert!(names.iter().any(|name| name == kept), "{names:?}");
         }
     }
 
