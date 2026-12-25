@@ -47,6 +47,13 @@ const toBranchRow = (branchId: string, m: Message): BranchMessage => ({
 
 const titleOf = (msgs: Message[]) => msgs.find(m => m.role === 'user')?.content.slice(0, 60) || 'New Chat';
 
+// The list comes without branches and ends after some conversations: puts in it
+// the branches of `stored`, a conversation just read from the history.
+const withBranchesOf = (stored: Conversation) => (list: Conversation[]): Conversation[] =>
+    list.some(c => c.id === stored.id)
+        ? list.map(c => (c.id === stored.id ? { ...c, branches: stored.branches } : c))
+        : [...list, { ...stored, messages: [] }];
+
 export function useAIChatConversations() {
     const [messages, setMessages] = useState<Message[]>([]);
     const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -123,6 +130,8 @@ export function useAIChatConversations() {
                 const rows = msgs.map(m => toBranchRow(branchId, m));
                 if (!await createBranchApi(convId, branchId, branch?.name ?? 'Branch 1', branch?.parentMessageId ?? msgs[0].id, rows)) return false;
                 for (const m of msgs) saved.set(m.id, m.content);
+                const now = await loadSession(convId);
+                if (now) setConversations(withBranchesOf(now));
                 return true;
             }
             // Reading a branch also makes it the active one: only while it is.
@@ -229,6 +238,8 @@ export function useAIChatConversations() {
     // Switch conversation: loads full messages from SQLite
     const switchConversation = useCallback(async (conv: Conversation) => {
         setActiveConversationId(conv.id);
+        // At once: the list can be read again while this one is.
+        activeConversationIdRef.current = conv.id;
         setHistoryUnsaved(false);
         noteOpened(conv.id);
         titleSavedRef.current = true; // Already has a title
@@ -243,6 +254,7 @@ export function useAIChatConversations() {
             }));
 
             setActiveBranchId(fullSession.activeBranchId || null);
+            setConversations(withBranchesOf(fullSession));
 
             // BUG-012: If active branch, load branch messages from backend
             if (fullSession.activeBranchId) {
@@ -306,8 +318,18 @@ export function useAIChatConversations() {
         if (historyLoadedRef.current && !force) return;
         try {
             const history = await loadHistory();
-            setConversations(history);
-            conversationsRef.current = history;
+            // The open conversation shows its branches: as they are now in the
+            // history, which an import can have replaced. Another one can be
+            // opened meanwhile.
+            let openId: string | null;
+            let open: Conversation | null;
+            do {
+                openId = activeConversationIdRef.current;
+                open = openId ? await loadSession(openId) : null;
+            } while (openId !== activeConversationIdRef.current);
+            const listed = open ? withBranchesOf(open)(history) : history;
+            setConversations(listed);
+            conversationsRef.current = listed;
 
             // No conversation is reopened on its own: AeroAgent starts on a new
             // chat, and earlier ones stay one click away in the history.
@@ -448,6 +470,13 @@ export function useAIChatConversations() {
     // Switch between branches
     const switchBranch = useCallback(async (branchId: string | null) => {
         if (!activeConversationIdRef.current) return;
+
+        if (branchId !== null) {
+            // An import can have replaced the history since the list was read.
+            const stored = await loadSession(activeConversationIdRef.current);
+            if (stored) setConversations(withBranchesOf(stored));
+            if (!stored?.branches?.some(b => b.id === branchId)) return;
+        }
 
         const branchMsgs = await switchBranchApi(activeConversationIdRef.current, branchId);
         setActiveBranchId(branchId);
