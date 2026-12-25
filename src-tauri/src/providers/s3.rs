@@ -20522,9 +20522,10 @@ mod tests {
             assert_eq!(writes.count(), 1, "{case}: {log:?}");
             let at = |line: &str| log.iter().position(|l| l == line).unwrap();
             let (put, deleted) = (at("PUT dst.md"), at("DELETE src.md"));
-            // The reads that prove it, and the one right before the delete.
+            // The reads that prove it, the one that finds the copy there, and
+            // the one right before the delete.
             let read = log[put..deleted].iter().filter(|l| *l == "HEAD dst.md");
-            assert_eq!(read.count(), reads + 1, "{case}: {log:?}");
+            assert_eq!(read.count(), reads + 2, "{case}: {log:?}");
         }
     }
 
