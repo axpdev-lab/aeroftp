@@ -3492,44 +3492,49 @@ override.no_check_certificate = true
     }
 
     /// The same `access_key_id` beside another Telnyx key is another account:
-    /// the secrets of the profile it overwrites are not left to it.
+    /// the secrets of the profile it overwrites are not left to it. So is another
+    /// key under the label of the saved one.
     #[test]
     fn a_telnyx_template_with_another_key_is_another_account() {
-        let env = TestVaultEnv::new();
-        let (_, overlay_key) =
-            save_telnyx_profile(&env, &telnyx_template("mine", "KEY123"), "mine");
-        let other = telnyx_template("mine", "KEY124");
-        let (current, _) =
-            user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id).unwrap();
-        // The preview reads the same key: its plan is the one imported.
-        let preview = preview_template_for_user(
-            &env.store,
-            env.user_id,
-            &other,
-            &TemplatePreviewOptions {
-                existing: ExistingProfileMode::Overwrite,
-                ..Default::default()
-            },
-            &current,
-        )
-        .unwrap();
-        let options = TemplateApplyOptions {
-            expected_plan_digest_sha256: Some(preview.plan_digest_sha256),
-            ..overwriting()
-        };
-        let again = apply_template_for_user(&env.store, env.user_id, &other, &options).unwrap();
-        assert_eq!(again.applied[0].profile_id, TELNYX_ID);
-        assert!(
-            env.store.get(&overlay_key).is_err(),
-            "the overlay password of the other account is gone"
-        );
-        let stored = &again.stored[0];
-        assert_ne!(stored["hasStoredAeroCryptPassword"], true);
-        assert!(stored["aeroCryptOverlay"].is_null(), "{stored}");
-        assert_eq!(
-            env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
-            "KEY124"
-        );
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        for name in ["mine", label.as_str()] {
+            let env = TestVaultEnv::new();
+            let (_, overlay_key) =
+                save_telnyx_profile(&env, &telnyx_template(name, "KEY123"), name);
+            let other = telnyx_template(name, "KEY124");
+            let (current, _) =
+                user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id)
+                    .unwrap();
+            // The preview reads the same key: its plan is the one imported.
+            let preview = preview_template_for_user(
+                &env.store,
+                env.user_id,
+                &other,
+                &TemplatePreviewOptions {
+                    existing: ExistingProfileMode::Overwrite,
+                    ..Default::default()
+                },
+                &current,
+            )
+            .unwrap();
+            let options = TemplateApplyOptions {
+                expected_plan_digest_sha256: Some(preview.plan_digest_sha256),
+                ..overwriting()
+            };
+            let again = apply_template_for_user(&env.store, env.user_id, &other, &options).unwrap();
+            assert_eq!(again.applied[0].profile_id, TELNYX_ID);
+            assert!(
+                env.store.get(&overlay_key).is_err(),
+                "{name}: the overlay password of the other account is gone"
+            );
+            let stored = &again.stored[0];
+            assert_ne!(stored["hasStoredAeroCryptPassword"], true);
+            assert!(stored["aeroCryptOverlay"].is_null(), "{stored}");
+            assert_eq!(
+                env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+                "KEY124"
+            );
+        }
     }
 
     /// With no key to compare, the block could be the same account or another:

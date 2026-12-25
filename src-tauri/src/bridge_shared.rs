@@ -2031,7 +2031,7 @@ pub fn telnyx_profile_label(api_key: &str) -> String {
 }
 
 /// Whether `username` has the shape [`telnyx_profile_label`] produces.
-fn is_telnyx_profile_label(username: &str) -> bool {
+pub(crate) fn is_telnyx_profile_label(username: &str) -> bool {
     username
         .strip_prefix(TELNYX_LABEL_PREFIX)
         .is_some_and(|hex| {
@@ -2147,15 +2147,14 @@ pub fn drop_telnyx_key_from_username(server: &mut crate::profile_export::ServerP
 
 /// Moves the API key of a Telnyx profile into `credential` (see
 /// [`telnyx_api_key`]) and puts its label in `username`; the other value is
-/// ignored by Telnyx and dropped. A profile that holds no key, or already has
-/// a label, is left as it is. Returns whether the profile changed.
+/// ignored by Telnyx and dropped. A label next to a key must be that key's: the
+/// label of another one would pass this account off as that other account, so it
+/// is replaced. A profile that holds no key, or its key and its own label, is
+/// left as it is. Returns whether the profile changed.
 pub fn move_telnyx_key_into_credential(
     username: &mut String,
     credential: &mut Option<String>,
 ) -> bool {
-    if is_telnyx_profile_label(username.trim()) {
-        return false;
-    }
     let Some(key) = telnyx_api_key(username, credential.as_deref()).map(str::to_string) else {
         return false;
     };
@@ -2163,7 +2162,11 @@ pub fn move_telnyx_key_into_credential(
     if key == crate::providers::TELNYX_PLACEHOLDER_SECRET {
         return false;
     }
-    *username = telnyx_profile_label(&key);
+    let label = telnyx_profile_label(&key);
+    if username.trim() == label {
+        return false;
+    }
+    *username = label;
     *credential = Some(key);
     true
 }
@@ -3436,6 +3439,14 @@ mod tests {
         assert!(!normalize_telnyx_import(&mut server));
         assert_eq!(server.username, label);
         assert_eq!(server.credential.as_deref(), Some("KEY123"));
+        // A label alone, or beside the placeholder of an export without
+        // credentials, brings no key to check it against.
+        for credential in [None, Some("telnyx")] {
+            let mut server = telnyx_import(&label, credential);
+            assert!(!normalize_telnyx_import(&mut server));
+            assert_eq!(server.username, label);
+            assert_eq!(server.credential.as_deref(), credential);
+        }
         // No key to move.
         for credential in [None, Some(" "), Some("telnyx")] {
             let mut server = telnyx_import("", credential);
@@ -3452,6 +3463,16 @@ mod tests {
         server.protocol = Some("webdav".into());
         assert!(!normalize_telnyx_import(&mut server));
         assert_eq!(server.credential.as_deref(), Some("secret"));
+    }
+
+    /// The label of one key beside another key names the account of neither
+    /// the profile it would overwrite nor the key: the key decides.
+    #[test]
+    fn an_imported_telnyx_label_is_that_of_its_key() {
+        let mut server = telnyx_import(&telnyx_profile_label("KEY123"), Some("KEY124"));
+        assert!(normalize_telnyx_import(&mut server));
+        assert_eq!(server.username, telnyx_profile_label("KEY124"));
+        assert_eq!(server.credential.as_deref(), Some("KEY124"));
     }
 
     /// Reviews B4 and B5: a Custom S3 profile on a Telnyx host is one too, a
