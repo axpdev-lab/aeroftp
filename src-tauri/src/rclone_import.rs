@@ -1877,7 +1877,10 @@ fn map_remote(
                 password: None,
                 options: Some(serde_json::Value::Object(options)),
                 initial_path: None,
-                oauth_token: get_str("token").and_then(rclone_token_to_aeroftp),
+                // The connection takes the region from the token.
+                oauth_token: get_str("token")
+                    .and_then(rclone_token_to_aeroftp)
+                    .map(|token| crate::providers::oauth2::token_json_with_region(&token, region)),
                 jotta_refresh: None,
                 proton_session: None,
                 credential_warning: None,
@@ -9333,8 +9336,10 @@ http_proxy =
     #[test]
     fn pcloud_region_follows_the_normalized_hostname() {
         let result = import_text(
-            "[us]\ntype = pcloud\nhostname = https://api.pcloud.com?tenant=eapi\n\n\
-             [eu]\ntype = pcloud\nhostname = eapi.pcloud.com\n",
+            "[us]\ntype = pcloud\nhostname = https://api.pcloud.com?tenant=eapi\n\
+             token = {\"access_token\":\"t\",\"token_type\":\"bearer\"}\n\n\
+             [eu]\ntype = pcloud\nhostname = eapi.pcloud.com\n\
+             token = {\"access_token\":\"t\",\"token_type\":\"bearer\"}\n",
             "pcloud-normalized-region",
         );
         for (name, host, region) in [
@@ -9350,6 +9355,13 @@ http_proxy =
                     .and_then(|options| options.get("region"))
                     .and_then(|value| value.as_str()),
                 Some(region)
+            );
+            // With the token, which is what the connection reads.
+            let token = result.provider_secrets[&server.id].oauth.as_deref();
+            assert_eq!(
+                token.and_then(crate::providers::oauth2::token_json_region),
+                Some(region.to_string()),
+                "{name}"
             );
         }
     }

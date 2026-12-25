@@ -36116,11 +36116,14 @@ pub(crate) fn collect_provider_secrets_for_server_for_user(
         // Zoho's region singleton picks the API host, so it belongs with the app
         // credentials: without it an import silently falls back to `us` and a
         // European account talks to the wrong data centre.
-        if let Ok(region) = store.get(&format!("oauth_{}_region", cred_slug)) {
-            if !region.is_empty() {
-                out.oauth_region = Some(region);
-            }
-        }
+        // A pCloud token names its own.
+        out.oauth_region = out
+            .oauth
+            .as_deref()
+            .filter(|_| cred_slug == "pcloud")
+            .and_then(providers::oauth2::token_json_region)
+            .or_else(|| store.get(&format!("oauth_{}_region", cred_slug)).ok())
+            .filter(|region| !region.is_empty());
     }
 
     // CWP-20B: bundle the crypt-overlay secrets (BOTH kinds — native AeroCrypt
@@ -37279,10 +37282,19 @@ pub(crate) fn import_secret_writes(
         let protocol = server.protocol.clone().unwrap_or_default().to_lowercase();
         if let Some(oauth_json) = &secrets.oauth {
             if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
+                // pCloud: a file written before the region was recorded with
+                // the token carries it beside. It goes into this token, never
+                // where the other accounts read theirs.
+                let oauth_json = match (&secrets.oauth_region, protocol.as_str()) {
+                    (Some(region), "pcloud") => {
+                        providers::oauth2::token_json_with_region(oauth_json, region)
+                    }
+                    _ => oauth_json.clone(),
+                };
                 writes.push(SecretWrite::new(
                     providers::oauth2::oauth_token_key(slug, id),
                     Some("oauth"),
-                    oauth_json,
+                    &oauth_json,
                 ));
             }
         }
@@ -37472,7 +37484,14 @@ pub(crate) fn restore_shared_import_secrets(
                             [
                                 ("client_id", secrets.oauth_client_id.as_deref()),
                                 ("client_secret", secrets.oauth_client_secret.as_deref()),
-                                ("region", secrets.oauth_region.as_deref()),
+                                // pCloud keeps it with each token instead.
+                                (
+                                    "region",
+                                    secrets
+                                        .oauth_region
+                                        .as_deref()
+                                        .filter(|_| cred_slug != "pcloud"),
+                                ),
                             ],
                         ) {
                             log::warn!("Import: {profile_id} oauth app: {e}");

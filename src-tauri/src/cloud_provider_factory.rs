@@ -1925,12 +1925,11 @@ async fn create_pcloud(
     account: Option<i64>,
 ) -> Result<OpenedCloudProvider, String> {
     let mut app = oauth_app(config, "client_id", "client_secret", account)?;
-    // pCloud tokens are region-locked: the region detected during the token
-    // exchange (vault) wins, as in the normal connect path.
-    let region = credential_store::CredentialStore::from_cache()
-        .and_then(|store| store.get("oauth_pcloud_region").ok())
-        .or(app.region.clone())
-        .unwrap_or_else(|| "us".to_string());
+    let region = crate::provider_commands::pcloud_connect_region(
+        &app.profile_id,
+        account,
+        app.region.clone(),
+    );
     app.region = Some(region.clone());
     let pc = PCloudConfig::new(&app.client_id, &app.client_secret, &region);
     let mut p = PCloudProvider::new(pc)

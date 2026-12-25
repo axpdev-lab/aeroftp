@@ -1162,12 +1162,9 @@ export function MyServersPanel({
             setOauthConnecting(server.id);
             try {
                 const oauthProvider = server.protocol === 'googledrive' ? 'google_drive' : server.protocol;
-                let region: string | undefined;
-                if (server.protocol === 'zohoworkdrive') {
-                    region = server.options?.region;
-                    if (!region) {
-                        try { region = await connectScope.step(() => invoke<string>('get_credential', { account: `oauth_${server.protocol}_region` })); } catch { connectScope.assert(); /* default */ }
-                    }
+                let region: string | undefined = server.options?.region;
+                if (!region && server.protocol === 'zohoworkdrive') {
+                    try { region = await connectScope.step(() => invoke<string>('get_credential', { account: `oauth_${server.protocol}_region` })); } catch { connectScope.assert(); /* default */ }
                 }
                 const baseParams = { provider: oauthProvider, client_id: credentials.clientId, client_secret: credentials.clientSecret, profile_id: server.id, ...(region && { region }) };
 
