@@ -387,12 +387,20 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
  * is a Telnyx host (a Custom S3 profile carries no preset id): the same
  * domain-boundary match as `s3_vendor_limits.rs`.
  */
-const isTelnyxEndpoint = (server?: string | null): boolean => {
+const isOnDomain = (server: string | null | undefined, domain: string): boolean => {
   const raw = (server ?? '').trim().toLowerCase();
   if (!raw) return false;
   const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/:?#]/)[0].replace(/\.$/, '');
-  return host === 'telnyxcloudstorage.com' || host.endsWith('.telnyxcloudstorage.com');
+  return host === domain || host.endsWith(`.${domain}`);
 };
+const isTelnyxEndpoint = (server?: string | null): boolean => isOnDomain(server, 'telnyxcloudstorage.com');
+
+/** Whether a saved S3 profile signs with a Telnyx API key: by preset or by address (`bridge_shared::is_telnyx_s3_profile`). */
+export const isTelnyxS3Profile = (
+  profile: Pick<ServerProfile, 'protocol' | 'providerId' | 'host' | 'options'>,
+): boolean => profile.protocol === 's3'
+  && (canonicalPresetId(profile.providerId) === 'telnyx'
+    || isTelnyxEndpoint(profile.host) || isTelnyxEndpoint(profile.options?.endpoint));
 
 /**
  * The user name a list may show for a saved profile. A Telnyx profile can hold
@@ -404,10 +412,7 @@ export const shownUsername = (
   profile: Pick<ServerProfile, 'username' | 'protocol' | 'providerId' | 'host' | 'options'>,
 ): string => {
   const name = profile.username ?? '';
-  const telnyx = profile.protocol === 's3'
-    && (canonicalPresetId(profile.providerId) === 'telnyx'
-      || isTelnyxEndpoint(profile.host) || isTelnyxEndpoint(profile.options?.endpoint));
-  return telnyx && name.trim().startsWith('KEY') ? maskCredential(name) : name;
+  return isTelnyxS3Profile(profile) && name.trim().startsWith('KEY') ? maskCredential(name) : name;
 };
 
 /** `shownUsername` of an open connection: what the AI chat tells the model and the debug panel shows. */
@@ -415,8 +420,13 @@ export const shownConnectionUsername = (
   params: Pick<ConnectionParams, 'username' | 'protocol' | 'providerId' | 'server' | 'options'>,
 ): string => shownUsername({ ...params, host: params.server });
 
+/**
+ * Whether the S3 file menu offers "Share Link". Not on Telnyx (see above), nor
+ * on Dosya, whose gateway serves no presigned URL: the backend refuses both.
+ */
 export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
-  canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
+  !['telnyx', 'dosya-s3'].includes(canonicalPresetId(providerId) ?? '')
+  && !isTelnyxEndpoint(server) && !isOnDomain(server, 'dosya.dev');
 
 /**
  * What the Telnyx form writes when the key or the preset changes, or null for

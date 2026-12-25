@@ -36,6 +36,14 @@ describe('s3OffersShareLinks', () => {
         expect(s3OffersShareLinks('', 'HTTPS://US-CENTRAL-1.TELNYXCLOUDSTORAGE.COM/')).toBe(false);
     });
 
+    // Dosya's S3 gateway serves no presigned URL (`presigned_urls: false`).
+    it('hides the link for the Dosya preset and for any profile on a Dosya host', () => {
+        expect(s3OffersShareLinks('dosya-s3', null)).toBe(false);
+        expect(s3OffersShareLinks('custom-s3', 'https://api.dosya.dev/s3')).toBe(false);
+        expect(s3OffersShareLinks(undefined, 'API.dosya.dev')).toBe(false);
+        expect(s3OffersShareLinks('custom-s3', 'https://notdosya.dev/s3')).toBe(true);
+    });
+
     it('keeps the link everywhere else, including a host that only looks like Telnyx', () => {
         for (const [id, server] of [
             ['amazon-s3', 'https://s3.amazonaws.com'],
