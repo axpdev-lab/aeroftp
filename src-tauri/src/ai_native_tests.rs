@@ -972,6 +972,21 @@ async fn openrouter_native_requests_carry_attribution_headers() {
     assert!(head.contains("x-title: aeroftp"), "{head}");
 }
 
+/// The app sends `ollama` as the key of a local server, and a server of one's
+/// own takes anything: cutting that out would break words and the HTTP status.
+#[test]
+fn a_made_up_key_does_not_spoil_the_error() {
+    let clean = |text: &str, key| crate::ai::provider_error_text(text, Some(key), 500);
+    let pull = "HTTP 401: pull from registry.ollama.ai refused";
+    for key in ["ollama", "1", "x", " 401 ", "1234567"] {
+        assert_eq!(clean(pull, key), pull, "{key}");
+    }
+    assert_eq!(
+        clean("HTTP 401: bad key 12345678", "12345678"),
+        "HTTP 401: bad key [REDACTED]"
+    );
+}
+
 #[test]
 fn provider_error_text_is_scrubbed_before_it_is_cut() {
     // A key that straddles the 500-byte cut must not leave its prefix behind.

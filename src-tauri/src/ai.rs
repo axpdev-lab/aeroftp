@@ -106,10 +106,13 @@ pub fn sanitize_error_message(msg: &str) -> String {
 /// The start of a provider's error text, without the key that was sent to it:
 /// some keys have no prefix a pattern could find, and a provider can repeat what
 /// it received. The scrub comes before the cut, because a key cut in half no
-/// longer looks like one.
+/// longer looks like one. A key of fewer than eight characters is made up (the
+/// app sends `ollama`, a local server takes anything), and its letters are in
+/// ordinary words and in the HTTP status.
 pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usize) -> String {
     let mut text = text.to_string();
-    if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+    let key = key.map(str::trim);
+    if let Some(key) = key.filter(|key| key.chars().count() >= 8) {
         // As sent, as JSON may escape it, and as a URL carries it.
         for form in [
             key.to_string(),
@@ -1425,20 +1428,28 @@ pub(crate) fn provider_base_url(provider_type: &AIProviderType, base_url: &str) 
     }
 }
 
-/// What an error is about: the parameter it names, else its message. The rest of
-/// a JSON body can repeat the whole request. Text that is not JSON is read whole.
+/// What an error is about: the parameter it names, else the words of the
+/// provider behind a router, else its message. The rest of a JSON body can repeat
+/// the whole request. Text that is not JSON is read whole.
 fn refused_field(error: &str) -> String {
     let Ok(body) = serde_json::from_str::<serde_json::Value>(error) else {
         return error.to_string();
     };
     let body = body.get(0).unwrap_or(&body);
     let detail = body.get("error").unwrap_or(body);
-    ["param", "message", "detail"]
-        .into_iter()
-        .filter_map(|field| detail.get(field))
-        .find(|value| !value.is_null())
-        .unwrap_or(detail)
-        .to_string()
+    let said = |value: &serde_json::Value| match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => {
+            Some(text.clone()).filter(|text| !text.trim().is_empty())
+        }
+        other => Some(other.to_string()),
+    };
+    said(&detail["param"])
+        // OpenRouter and Kilo: the message is only "Provider returned error".
+        .or_else(|| said(&detail["metadata"]["raw"]).map(|raw| refused_field(&raw)))
+        .or_else(|| said(&detail["message"]))
+        .or_else(|| said(&detail["detail"]))
+        .unwrap_or_else(|| detail.to_string())
 }
 
 /// Some models accept only their own sampling values and answer 400 to any
@@ -2187,6 +2198,10 @@ mod api_key_tests {
             r#"[{"error":{"message":"top_p is fixed for this model"}}]"#,
             r#"{"detail":[{"loc":["body","top_p"],"msg":"not allowed"}]}"#,
             r#"{"error":"temperature is not supported"}"#,
+            r#"{"error":{"message":"temperature is not supported","param":""}}"#,
+            // A router repeats the provider behind it, as text or as JSON in a string.
+            r#"{"error":{"message":"Provider returned error","metadata":{"raw":"temperature is fixed"}}}"#,
+            r#"{"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"bad\",\"param\":\"temperature\"}}"}}}"#,
         ] {
             let (ok, bodies) = chat_bodies_sent(&[(400, named), (200, "{}")]).await;
             assert!(ok, "{named}");
@@ -2196,10 +2211,12 @@ mod api_key_tests {
         // Repeating the request, or naming another parameter, is not refusing it.
         let repeated = r#"{"error":{"message":"unknown model"},"request":{"temperature":0.3}}"#;
         let another = r#"{"error":{"message":"max_tokens is too high with this temperature","param":"max_tokens"}}"#;
+        let behind = r#"{"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"too high with this temperature\",\"param\":\"max_tokens\"},\"request\":{\"temperature\":0.3}}"}}}"#;
         for other in [
             (400, "unknown model"),
             (400, repeated),
             (400, another),
+            (400, behind),
             (429, refusal),
             (500, refusal),
         ] {
