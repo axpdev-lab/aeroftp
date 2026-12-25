@@ -145,7 +145,7 @@ describe('the Dosya trash manager', () => {
     // read again, so the row that is gone leaves it.
     it('says why a delete failed and shows what is still in the trash', async () => {
         let left = TRASH;
-        tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
+        tauri.invoke.mockImplementation((cmd: string) => {
             if (cmd === 'dosya_list_trash') return Promise.resolve(left);
             if (cmd !== 'dosya_empty_trash') return Promise.resolve(undefined);
             left = left.filter(item => item.metadata.id === 'file_2');
@@ -382,9 +382,52 @@ describe('the Dosya trash manager', () => {
         await flush();
 
         // Only Archive (failed) and Other (independent) are sent; Backup and doc.pdf are skipped.
-        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual(['fld_archive', 'fld_other']);
+        // Other went through, so Archive is tried once more, and then no round gains anything.
+        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual(['fld_archive', 'fld_other', 'fld_archive']);
         expect(host.textContent).toContain('aerofile.failedCount:{"count":3}');
         expect(host.textContent).toContain('folder name already exists');
+    });
+
+    // Trashed at the same moment, on flat paths, nothing says which folder held
+    // which: Dosya refuses the inner ones until the outer one is back.
+    it('restores folders trashed at the same moment, whichever comes first', async () => {
+        const folder = (id: string, parent_id?: string) =>
+            ({ ...entry(id), name: id, path: `/${id}`, is_dir: true, metadata: { id, kind: 'folder', deleted_at: '2026-12-21T19:16:04Z' }, parent_id });
+        const trash = [folder('fld_deep', 'fld_inner'), folder('fld_inner', 'fld_outer'), folder('fld_outer')];
+        const back = new Set<string>();
+        tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
+            const left = trash.filter(f => !back.has(f.metadata.id));
+            if (cmd === 'dosya_list_trash') return Promise.resolve(left);
+            if (cmd !== 'dosya_restore_from_trash') return Promise.resolve(undefined);
+            const parent = trash.find(f => f.metadata.id === args?.id)?.parent_id;
+            if (parent && !back.has(parent)) return Promise.reject('restore that folder first');
+            back.add(args!.id);
+            return Promise.resolve(undefined);
+        });
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.trashSelectAll'));
+        click(button('contextMenu.restoreFromTrash'));
+        for (let i = 0; i < 6; i++) await flush();
+        expect([...back]).toEqual(['fld_outer', 'fld_inner', 'fld_deep']);
+        expect(host.textContent).not.toContain('restore that folder first');
+        expect(rows()).toHaveLength(0);
+    });
+
+    // A refusal because the connection changed ends the restore: no second
+    // round is sent to the connection that took over.
+    it('does not try again once another connection holds the slot', async () => {
+        tauri.invoke.mockImplementation((cmd: string, args?: { id: string }) => {
+            if (cmd === 'dosya_list_trash') return Promise.resolve(TRASH);
+            return args?.id === 'file_2' ? Promise.reject('CONNECTION_CHANGED: nothing was changed') : Promise.resolve(undefined);
+        });
+        act(() => root.render(<DosyaTrashManager generation={7} onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.trashSelectAll'));
+        click(button('contextMenu.restoreFromTrash'));
+        for (let i = 0; i < 4; i++) await flush();
+        expect(sent('dosya_restore_from_trash').map(args => args.id)).toEqual(['file_1', 'file_2']);
+        expect(host.textContent).toContain('toast.remoteTargetChanged');
     });
 
     // Focus enters the modal, wraps with Tab/Shift+Tab, stays inside

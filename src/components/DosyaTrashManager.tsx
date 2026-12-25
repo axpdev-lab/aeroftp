@@ -157,38 +157,47 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
     setActionLoading('restore');
     setError(null);
     try {
-      const ordered = [...sel].sort(restoreOrder);
-      const failedFolderPaths: string[] = [];
-      const failedFolderIds = new Set<string>();
-      let failedCount = 0;
+      let pending = [...sel].sort(restoreOrder);
+      let failed: RemoteFile[] = [];
+      let failedFolderPaths: string[] = [];
+      let failedFolderIds = new Set<string>();
       let firstError: string | null = null;
       const isUnderFailedFolder = (item: RemoteFile): boolean => {
         const parentId = item.metadata?.parent_id || item.metadata?.folder_id;
         if (parentId && failedFolderIds.has(parentId)) return true;
         return failedFolderPaths.some(folderPath => isDescendantPath(item.path, folderPath));
       };
-      for (const item of ordered) {
-        const target = trashTarget(item);
-        if (isUnderFailedFolder(item)) {
-          failedCount += 1;
+      // Dosya refuses a folder while the one that held it is in the trash, and
+      // two trashed at the same moment may come inner first: what failed is
+      // tried again as long as a round restores something.
+      let connectionChanged = false;
+      for (;;) {
+        failed = [];
+        failedFolderPaths = [];
+        failedFolderIds = new Set();
+        firstError = null;
+        for (const item of pending) {
+          const target = trashTarget(item);
+          if (!isUnderFailedFolder(item)) {
+            try {
+              await invoke('dosya_restore_from_trash', { ...target, generation });
+              continue;
+            } catch (err) {
+              if (firstError === null) firstError = String(err);
+              connectionChanged = isTargetChangedRefusal(err);
+            }
+          }
+          failed.push(item);
+          if (connectionChanged) break;
           if (target.isFolder) {
             failedFolderPaths.push(item.path);
             if (target.id) failedFolderIds.add(target.id);
           }
-          continue;
         }
-        try {
-          await invoke('dosya_restore_from_trash', { ...target, generation });
-        } catch (err) {
-          failedCount += 1;
-          if (firstError === null) firstError = String(err);
-          if (isTargetChangedRefusal(err)) break;
-          if (target.isFolder) {
-            failedFolderPaths.push(item.path);
-            if (target.id) failedFolderIds.add(target.id);
-          }
-        }
+        if (connectionChanged || failed.length === 0 || failed.length === pending.length) break;
+        pending = failed;
       }
+      const failedCount = failed.length;
       if (failedCount === 0) {
         humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_restore_success', { provider: 'Dosya', count: selectedCount }) });
         await loadTrash();
@@ -214,6 +223,12 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
     }
   };
 
+  /** Purge these items and no other: the backend goes through the ids given. */
+  const purgeItems = (sel: RemoteFile[]) => invoke('dosya_empty_trash', {
+    items: [...sel].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
+    generation,
+  });
+
   const handlePermanentDelete = () => {
     if (loading) return;
     const sel = getSelectedItems();
@@ -223,12 +238,6 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
 
   const confirmPermanentDelete = async () => {
     const sel = pendingDeleteItems;
-  /** Purge these items and no other: the backend goes through the ids given. */
-  const purgeItems = (sel: RemoteFile[]) => invoke('dosya_empty_trash', {
-    items: [...sel].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
-    generation,
-  });
-
     setPendingDeleteItems(null);
     if (!sel || sel.length === 0) return;
     const selectedCount = sel.length;
