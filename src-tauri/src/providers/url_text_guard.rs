@@ -696,7 +696,6 @@ const REVIEWED_ERRORS: &[ReviewedError] = &[
     ("providers/s3.rs", "send_batch_delete_chunk", ".map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;", S3_ERROR),
     ("providers/s3.rs", "change_storage_class", ".map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;", S3_ERROR),
     ("providers/s3.rs", "glacier_restore", ".map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;", S3_ERROR),
-    ("providers/s3.rs", "get_object_tags", "Err(e) => return Err(ProviderError::ParseError(format!(\"xml: {e}\"))),", NOT_REQWEST),
     ("providers/s3.rs", "set_object_tags", ".map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;", S3_ERROR),
     ("providers/s3.rs", "list_recursive_capped", ".map_http_err(|e| ProviderError::ParseError(e.to_string()))?;", S3_ERROR),
     ("providers/sts.rs", "send_assume_role", "ProviderError::NetworkError(format!(\"STS AssumeRole request failed: {e}\"))", "a reqwest error for https://sts.<region>.amazonaws.com/: the parameters travel in the POST body"),
