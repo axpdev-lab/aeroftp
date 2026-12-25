@@ -427,7 +427,7 @@ it.each(['owner','folder'] as const)('discards a local sync refresh after a defe
     const {code}=await transformWithOxc(app.slice(start,end),'owned-local-refresh.ts');
     let current=true;let release!:(value:unknown[])=>void;const pending=new Promise<unknown[]>(resolve=>{release=resolve;});
     const context={useCallback:(fn:unknown)=>fn,invoke:()=>pending,showHiddenFiles:false,
-        loadLocalCallIdRef:{current:0},loadLocalPendingRef:{current:null as number | null},loadLocalWaitersRef:{current:new Set<() => void>()},currentLocalPathRef:{current:'/A'},setLocalFiles:vi.fn(),setCurrentLocalPath:vi.fn(),setSelectedLocalFiles:vi.fn(),
+        loadLocalCallIdRef:{current:0},loadLocalNavigationRef:{current:0},loadLocalPendingRef:{current:null as number | null},loadLocalWaitersRef:{current:new Set<() => void>()},currentLocalPathRef:{current:'/A'},setLocalFiles:vi.fn(),setCurrentLocalPath:vi.fn(),setSelectedLocalFiles:vi.fn(),
         notify:{error:vi.fn()},t:(key:string)=>key,activityLog:{log:vi.fn()},isGvfsMtpPath:()=>false,needsRemovableMediaPlug:()=>false,
     };
     const load=new Function(...Object.keys(context),`${code};return loadLocalFiles;`)(...Object.values(context));
@@ -660,7 +660,7 @@ it('keeps an in-flight user navigation when a sync requests a passive local refr
     let release!: (value: unknown[]) => void; const pending = new Promise<unknown[]>(resolve => { release = resolve; });
     const context = {
         useCallback: (fn: unknown) => fn, invoke: vi.fn(() => pending), showHiddenFiles: false,
-        loadLocalCallIdRef: { current: 0 }, loadLocalPendingRef: { current: null as number | null }, loadLocalWaitersRef: { current: new Set<() => void>() },
+        loadLocalCallIdRef: { current: 0 }, loadLocalNavigationRef: { current: 0 }, loadLocalPendingRef: { current: null as number | null }, loadLocalWaitersRef: { current: new Set<() => void>() },
         currentLocalPathRef: { current: '/A/sub' }, setLocalFiles: vi.fn(), setCurrentLocalPath: vi.fn(), setSelectedLocalFiles: vi.fn(),
         notify: { error: vi.fn() }, t: (key: string) => key, activityLog: { log: vi.fn() },
         isGvfsMtpPath: () => false, needsRemovableMediaPlug: () => false,
@@ -703,7 +703,7 @@ it.each(['/A/sub', '/B'])('defers sync completion behind a pending listing for %
     const invoke = vi.fn().mockImplementationOnce(() => pending).mockResolvedValue(fresh);
     const context = {
         useCallback: (fn: unknown) => fn, invoke, showHiddenFiles: false,
-        loadLocalCallIdRef: { current: 0 }, loadLocalPendingRef: { current: null as number | null },
+        loadLocalCallIdRef: { current: 0 }, loadLocalNavigationRef: { current: 0 }, loadLocalPendingRef: { current: null as number | null },
         loadLocalWaitersRef: { current: new Set<() => void>() }, currentLocalPathRef: { current: '/A/sub' },
         setLocalFiles: vi.fn(), setCurrentLocalPath: vi.fn(), setSelectedLocalFiles: vi.fn(),
         notify: { error: vi.fn() }, t: (key: string) => key, activityLog: { log: vi.fn() },
