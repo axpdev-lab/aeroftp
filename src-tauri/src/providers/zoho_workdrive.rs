@@ -8944,8 +8944,12 @@ mod tests {
     async fn quota_against(
         team: bool,
         status: u16,
-        attributes: serde_json::Value,
+        mut attributes: serde_json::Value,
     ) -> Result<(u64, u64, u64), ProviderError> {
+        // Zoho names every team, and a team without a name is not read.
+        if team {
+            attributes["name"] = "Team".into();
+        }
         let app = axum::Router::new().fallback(axum::routing::any(
             move |uri: axum::http::Uri| async move {
                 let record = serde_json::json!({ "id": "T", "attributes": attributes });
