@@ -2153,10 +2153,13 @@ impl DosyaProvider {
     // ─── Uploads ───
 
     /// Open an upload session, waiting for a free slot while the server
-    /// answers `concurrent_upload_limit` (bounded by `slot_max_wait`).
+    /// answers `concurrent_upload_limit` (bounded by `slot_max_wait`). The
+    /// wait is long enough for the folder `parent` to be moved: it is looked
+    /// up again before each new try.
     async fn init_upload(
-        &self,
-        body: &serde_json::Value,
+        &mut self,
+        parent: &str,
+        mut body: serde_json::Value,
         what: &str,
     ) -> Result<InitResponse, ProviderError> {
         let started = tokio::time::Instant::now();
@@ -2164,7 +2167,7 @@ impl DosyaProvider {
             // Not replayed on a 5xx: an init that reached the server opened a
             // session, and a second one would hold a second slot.
             let resp = self
-                .send(Method::POST, "/upload/init", Some(body), false, false)
+                .send(Method::POST, "/upload/init", Some(&body), false, false)
                 .await?;
             let status = resp.status();
             if status.is_success() {
@@ -2176,6 +2179,7 @@ impl DosyaProvider {
             if busy && started.elapsed() + self.slot_wait <= self.slot_max_wait {
                 dosya_log("every upload slot is taken, waiting for one");
                 tokio::time::sleep(self.slot_wait).await;
+                body["folder_id"] = serde_json::json!(self.folder_id_fresh(parent).await?);
                 continue;
             }
             return Err(Self::classify(status.as_u16(), &text, what));
@@ -3202,7 +3206,7 @@ impl StorageProvider for DosyaProvider {
             "mime_type": mime,
             "folder_id": folder,
         });
-        let init = self.init_upload(&init_body, &abs).await?;
+        let init = self.init_upload(&parent, init_body, &abs).await?;
         let session = init.session_id.clone();
         // From here a session holds one of the user's upload slots: it is
         // released on a failure, and on a cancel that drops this future.
@@ -5686,6 +5690,39 @@ mod tests {
             .count();
         assert_eq!(inits, 3);
         assert_eq!(state.lock().unwrap().files.len(), 1);
+    }
+
+    /// The folder moved while the upload waited for a slot, with a new one
+    /// made in its place: the file goes to the folder at the path now.
+    #[tokio::test]
+    async fn an_upload_that_waited_for_a_slot_goes_to_the_folder_there_now() {
+        let (state, mut provider) = connected().await;
+        let old = add_folder(&state, "docs", None);
+        {
+            let mut fs = state.lock().unwrap();
+            fs.busy_inits = 1;
+            let moved = old.clone();
+            fs.on_request = Some(Arc::new(move |line, fs| {
+                if line == "POST /api/upload/init" && fs.busy_inits == 1 {
+                    let docs = fs.folders.iter_mut().find(|f| f.id == moved).unwrap();
+                    docs.name = "docs-2025".into();
+                    fs.folders.push(Folder {
+                        id: "fld_new".into(),
+                        name: "docs".into(),
+                        parent: None,
+                        deleted: false,
+                    });
+                }
+            }));
+        }
+        let local = temp_with(b"hello");
+        provider
+            .upload(local.path().to_str().unwrap(), "/docs/hello.txt", None)
+            .await
+            .unwrap();
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert_eq!(fs.files[0].folder.as_deref(), Some("fld_new"));
     }
 
     #[tokio::test]
