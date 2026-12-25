@@ -4134,14 +4134,10 @@ mod tests {
             .expect("delete succeeds after drive cleanup completed");
     }
 
-    /// The Windows update asks this before it starts an installer. A mounted
-    /// drive counts from before its process starts until its letter is gone,
-    /// and asking stops nothing.
-    #[tokio::test]
-    async fn a_drive_counts_as_mounted_until_its_letter_is_gone_and_is_not_stopped() {
-        let _active_test = TEST_ACTIVE_LOCK.lock().await;
-        let id = "t-update-sees-the-drive";
-        let drive = |child| ActiveMount {
+    /// A mount on `Z:` that reported its share, for the question the Windows
+    /// update asks before it starts an installer.
+    fn mounted_letter(child: MountChild) -> ActiveMount {
+        ActiveMount {
             child,
             pid: 0,
             started_at: String::new(),
@@ -4150,51 +4146,114 @@ mod tests {
                 "http://127.0.0.1:52222".to_string(),
             ))),
             share_reader: None,
-        };
-        let letter_is_on = |target: Option<&str>| {
-            TEST_UNMAP_BEHAVIOR
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    id.to_string(),
-                    TestUnmapBehavior {
-                        current_target: target.map(str::to_string),
-                        query_calls: Default::default(),
-                    },
-                );
-        };
-        assert!(!has_mounted_drives().await, "setup: no mount left behind");
+        }
+    }
 
-        let starting = StartingMountGuard::reserve(id, "Drive", &crate::EXITING, None)
+    /// Whether Windows still shows the letter of [`mounted_letter`].
+    fn set_letter(id: &str, connected: bool) {
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestUnmapBehavior {
+                    current_target: connected.then(|| r"\\127.0.0.1@52222\DavWWWRoot".to_string()),
+                    query_calls: Default::default(),
+                },
+            );
+    }
+
+    #[tokio::test]
+    async fn a_starting_mount_counts_as_a_mounted_drive() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        assert!(!has_mounted_drives().await, "setup: no mount left behind");
+        let starting = StartingMountGuard::reserve("t-drive-starts", "D", &crate::EXITING, None)
             .await
             .expect("setup: reserve the start");
-        assert!(has_mounted_drives().await, "its process is about to start");
+        let mounted = has_mounted_drives().await;
         drop(starting);
+        assert!(mounted, "its process is about to start");
+    }
 
+    #[tokio::test]
+    async fn a_stopping_mount_counts_as_a_mounted_drive() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        assert!(!has_mounted_drives().await, "setup: no mount left behind");
+        let id = "t-drive-stops";
+        STOPPING.lock().unwrap().insert(id.to_string());
+        let mounted = has_mounted_drives().await;
+        STOPPING.lock().unwrap().remove(id);
+        assert!(mounted, "its process has not ended yet");
+    }
+
+    #[tokio::test]
+    async fn asking_for_mounted_drives_stops_none() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-drive-stays";
         let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        publish_active_mount(id, "Drive", drive(MountChild::NeverResolves(kills.clone())))
+        let child = MountChild::NeverResolves(kills.clone());
+        publish_active_mount(id, "D", mounted_letter(child))
             .await
             .expect("setup: publish");
-        assert!(has_mounted_drives().await, "mounted");
-        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let running = ACTIVE.lock().await.remove(id);
-        assert!(running.is_some(), "it is still mounted after the question");
+        let mounted = has_mounted_drives().await;
+        let kept = ACTIVE.lock().await.remove(id).is_some();
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "its process was not told to end"
+        );
+        assert!(mounted && kept, "mounted {mounted}, kept {kept}");
+    }
 
-        STOPPING.lock().unwrap().insert(id.to_string());
-        assert!(has_mounted_drives().await, "its process is being stopped");
-        STOPPING.lock().unwrap().remove(id);
-
-        // The process ended by itself, as after End Task: the letter stays.
-        letter_is_on(Some("\\\\127.0.0.1@52222\\DavWWWRoot"));
-        publish_active_mount(id, "Drive", drive(MountChild::AlreadyExited))
+    /// The process ended by itself, as after End Task: its letter stays.
+    #[tokio::test]
+    async fn a_dead_letter_counts_until_the_user_disconnects_it() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-drive-dead-letter";
+        set_letter(id, true);
+        publish_active_mount(id, "D", mounted_letter(MountChild::AlreadyExited))
             .await
-            .expect("setup: publish the ended one");
-        assert!(has_mounted_drives().await, "a dead letter is left");
-        assert!(has_mounted_drives().await, "and it still is at a retry");
-
-        letter_is_on(None);
-        assert!(!has_mounted_drives().await, "the user disconnected it");
+            .expect("setup: publish");
+        let first = has_mounted_drives().await;
+        let retry = has_mounted_drives().await;
+        set_letter(id, false);
+        let disconnected = has_mounted_drives().await;
+        PENDING_UNMAP.lock().unwrap().remove(id);
         TEST_UNMAP_BEHAVIOR.lock().unwrap().remove(id);
+        assert!(first, "a dead letter is left");
+        assert!(retry, "and it still is at a retry");
+        assert!(!disconnected, "the user disconnected it");
+    }
+
+    /// Disconnected in File Explorer and unmounted in the app, in either order:
+    /// the update can start without a restart of the app.
+    #[tokio::test]
+    async fn a_drive_unmounted_and_disconnected_in_either_order_no_longer_counts() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-drive-either-order";
+        set_letter(id, true);
+        publish_active_mount(id, "D", mounted_letter(MountChild::ExitsImmediately))
+            .await
+            .expect("setup: publish");
+        let unmount = stop_mount(id).await;
+        let letter_left = has_mounted_drives().await;
+        set_letter(id, false);
+        let unmounted_first = has_mounted_drives().await;
+        PENDING_UNMAP.lock().unwrap().remove(id);
+        assert!(unmount.is_err(), "setup: the letter outlives the unmount");
+        assert!(letter_left, "unmounted, the letter is still there");
+        assert!(!unmounted_first, "unmounted, then disconnected");
+
+        publish_active_mount(id, "D", mounted_letter(MountChild::ExitsImmediately))
+            .await
+            .expect("setup: publish again");
+        let still_running = has_mounted_drives().await;
+        let unmount = stop_mount(id).await;
+        let disconnected_first = has_mounted_drives().await;
+        TEST_UNMAP_BEHAVIOR.lock().unwrap().remove(id);
+        assert!(still_running, "disconnected, its process still runs");
+        assert!(unmount.is_ok(), "setup: nothing left to disconnect");
+        assert!(!disconnected_first, "disconnected, then unmounted");
     }
 
     /// Greptile #1685 (7AX0Qr): after Windows drive cleanup fails, refreshing
