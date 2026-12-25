@@ -53,6 +53,11 @@ describe('a long message', () => {
         await show({ content: long, toolName: 'local_read' });
         expect(host.textContent).toContain('ai.showMore');
     });
+
+    it('is folded when a tool output stands in for the answer of the model', async () => {
+        await show({ content: long, toolName: 'local_read', modelInfo });
+        expect(host.textContent).toContain('ai.showMore');
+    });
 });
 
 describe('the thinking of a reply', () => {

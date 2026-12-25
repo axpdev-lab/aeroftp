@@ -368,6 +368,16 @@ describe('the token count of a reply', () => {
 });
 
 describe('the output of a tool', () => {
+    it('is named as such when it stands in for an answer', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' }), asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+        await send('list');
+        const shown = chat.said.slice(-1)[0] as unknown as { content: string; toolName?: string; modelInfo?: object };
+        expect(shown.content).toContain('only.txt');
+        expect(shown.modelInfo, 'setup: the message of the model').toBeTruthy();
+        expect(shown.toolName).toBe('remote_list');
+    });
+
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
 
     it.each([

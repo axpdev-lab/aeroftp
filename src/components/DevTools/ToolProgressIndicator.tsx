@@ -39,7 +39,7 @@ export const ToolProgressIndicator: React.FC<ToolProgressIndicatorProps> = ({ to
                 </div>
                 <div className="w-full h-1 bg-gray-300 dark:bg-gray-700 rounded-full overflow-hidden">
                     <div
-                        className="h-full bg-yellow-600 dark:bg-yellow-500/70 rounded-full transition-all duration-300"
+                        className="h-full bg-yellow-700 dark:bg-yellow-500/70 rounded-full transition-all duration-300"
                         style={{ width: `${pct}%` }}
                     />
                 </div>
