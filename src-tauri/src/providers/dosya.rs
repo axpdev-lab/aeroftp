@@ -3568,6 +3568,22 @@ impl StorageProvider for DosyaProvider {
         Ok(())
     }
 
+    /// Dosya's rename refuses a taken name and there is no call that replaces
+    /// a file with another, so the old one is set aside, as on kDrive.
+    async fn replace(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        let (from, to) = (self.resolve_path(from), self.resolve_path(to));
+        super::replace_by_setting_aside(self, &from, &to).await
+    }
+
+    /// No: the name is empty for a moment (see [`Self::replace`]).
+    async fn supports_atomic_replace(&mut self) -> Result<bool, ProviderError> {
+        Ok(false)
+    }
+
+    fn replace_sets_aside(&self) -> bool {
+        true
+    }
+
     /// One request for a rename, a move, or both: the server allows one live
     /// name per folder, so a move then a rename could collide on the current
     /// name. A taken destination is refused (409), never replaced.
@@ -7277,6 +7293,40 @@ mod tests {
     fn moved_away(state: &Shared, id: &str, to: &str) {
         let mut fs = state.lock().unwrap();
         fs.folders.iter_mut().find(|f| f.id == id).unwrap().name = to.into();
+    }
+
+    /// An edit of a file already there uploaded all of it and then failed: the
+    /// rename refuses a taken name. It asks first, and with the opt-in the old
+    /// file is set aside and trashed.
+    #[tokio::test]
+    async fn an_edit_asks_before_it_uploads_and_then_replaces_the_file() {
+        use crate::providers::{ensure_edit_can_replace, StagedPublish};
+        let (state, mut provider) = connected().await;
+        let a = add_folder(&state, "a", None);
+        let old = add_file(&state, "f.txt", Some(&a), b"old");
+        add_file(&state, "f.tmp", Some(&a), b"new");
+        let refused = ensure_edit_can_replace(&mut provider, "/a/f.txt", false, "--opt-in").await;
+        let Err(ProviderError::NotSupported(why)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(why.contains("--opt-in"), "{why}");
+        let allowed = ensure_edit_can_replace(&mut provider, "/a/f.txt", true, "--opt-in").await;
+        assert!(matches!(allowed, Ok(StagedPublish::Replace)), "{allowed:?}");
+        assert!(
+            log_of(&state).iter().all(|l| l.starts_with("GET ")),
+            "nothing was written: {:?}",
+            log_of(&state)
+        );
+        provider.replace("/a/f.tmp", "/a/f.txt").await.unwrap();
+        let fs = state.lock().unwrap();
+        let live: Vec<_> = fs
+            .files
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(|f| (f.name.as_str(), f.data.as_slice()))
+            .collect();
+        assert_eq!(live, [("f.txt", b"new".as_slice())]);
+        assert!(fs.files.iter().any(|f| f.id == old && f.deleted));
     }
 
     /// D7: a copy onto itself sends nothing that writes.

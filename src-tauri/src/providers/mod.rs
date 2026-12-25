@@ -3966,7 +3966,7 @@ pub trait StorageProvider: Send + Sync {
     /// their move without the look their rename makes, OneDrive replaces in
     /// the request that moves, Google Drive uploads the new content as a
     /// revision of the file there, and MEGA, Filen, FileLu, Dropbox, Koofr,
-    /// Drime and kDrive, which have neither, set the old item aside first
+    /// Drime, kDrive and Dosya, which have neither, set the old item aside first
     /// (see [`set_aside_name`]), as WebDAV does, whose overwriting MOVE
     /// deletes the destination before it moves (RFC 4918 section 9.9.3). A
     /// backend with none of these keeps the default, whose refusal is the
@@ -3992,7 +3992,7 @@ pub trait StorageProvider: Send + Sync {
     /// backend that has actually measured its own ground says otherwise:
     /// `SftpProvider`, which asks the server whether it offers
     /// `posix-rename@openssh.com`; the backends whose replace sets the old
-    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive,
+    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya,
     /// WebDAV, see [`StorageProvider::replace_sets_aside`]); those whose move over a file is not
     /// documented as one step (MEGAcmd, Jottacloud); those with no replace
     /// at all, whose rename refuses a taken name or who have no rename (each
@@ -4098,7 +4098,7 @@ pub trait StorageProvider: Send + Sync {
     /// would upload a temporary that the replace then refuses to publish.
     ///
     /// `true` on MEGA through the native API, Filen, FileLu, Dropbox, Koofr,
-    /// Drime, kDrive and WebDAV (not on a single-file WebDAV profile). Not on
+    /// Drime, kDrive, Dosya and WebDAV (not on a single-file WebDAV profile). Not on
     /// MEGAcmd or Jottacloud: their replace is a server move over the file
     /// whose atomicity is not documented, not a set-aside. The overlays
     /// (crypt, compress) forward the inner answer. Onto a free name the
@@ -5866,7 +5866,7 @@ pub async fn keep_edit_original(
 /// The name an item displaced by a replace takes until it is deleted, on a
 /// backend that can neither overwrite on a move nor swap two items in one
 /// call (MEGA, Filen, FileLu, Google Drive for folders, and through
-/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime and kDrive), or whose
+/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime, kDrive and Dosya), or whose
 /// overwriting move deletes the destination first (WebDAV, through the same
 /// helper). Their `replace` renames the item at the destination to this,
 /// moves the new one in, and only then deletes it: no step can lose either
