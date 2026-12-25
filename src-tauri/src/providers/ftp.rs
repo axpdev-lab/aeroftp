@@ -255,12 +255,16 @@ pub struct FtpProvider {
     /// the reply came: `list`, `pwd`, `cd` or `cd_up` started and its future
     /// was dropped, which is what a Cancel of the foreground listing does
     /// (`run_cancellable_listing`), and what any timeout around one of them
-    /// does. Only the [`AbandonGuard`] of a dropped command sets it, never a
-    /// command that runs, nested or not. FTP replies carry no command
-    /// identifier: on a channel left like this, the reply to the next command,
-    /// `QUIT` included, can be the abandoned command's own. So the next
-    /// command redials ([`Self::redial_if_a_reply_is_pending`]) and
-    /// `disconnect` closes without QUIT; a new control connection clears it.
+    /// does. The [`AbandonGuard`] of a dropped command sets it. FTP replies
+    /// carry no command identifier: on a channel left like this, the reply to
+    /// the next command, `QUIT` included, can be the abandoned command's own.
+    /// So the next command redials ([`Self::redial_if_a_reply_is_pending`])
+    /// and `disconnect` closes without QUIT; a new control connection clears it.
+    ///
+    /// Two commands that return set it too, for the same redial: `restore_cwd`
+    /// when it could not go back to the session's folder, and `read_range`
+    /// when it closed the session it ran on. An explicit `disconnect` clears
+    /// it, so a session the user closed stays closed.
     abandoned_command: Arc<AtomicBool>,
     /// The directory the server put the session in right after login, read
     /// with `PWD` before `initial_path` moves it. FTP has no reliable `~`, so
@@ -3681,6 +3685,7 @@ impl StorageProvider for FtpProvider {
         // returns: the next command redials instead of reading this
         // one's late reply as its own (M3).
         let guard = AbandonGuard::arm(&self.abandoned_command);
+        let mut had_session = false;
         let outcome: Result<Vec<u8>, ProviderError> = async {
             Self::refuse_line_breaks("reading a range of", path)?;
             self.redial_if_a_reply_is_pending().await?;
@@ -3698,6 +3703,7 @@ impl StorageProvider for FtpProvider {
             // worker, so without this self-dial every segmented download
             // against a clone pool fails with `Not connected`.
             self.ensure_connected().await?;
+            had_session = true;
             // Already refused once on this server: the same REST would cost a
             // passive connection and be refused again. Byte 0 needs no REST.
             if offset > 0 && self.restart_unsupported {
@@ -3791,6 +3797,15 @@ impl StorageProvider for FtpProvider {
         }
         .await;
         guard.disarm();
+        // Several ways out of a range read close the session: the server's word
+        // on an early close, its silence, a refused or a cut transfer. The
+        // caller did not ask for that, and `list` or `mkdir` do not dial by
+        // themselves: after a resumed upload, whose check reads two ranges, the
+        // file panel answered "Not connected". The next command opens the
+        // session again, in its folder.
+        if had_session && self.stream.is_none() {
+            self.abandoned_command.store(true, Ordering::Relaxed);
+        }
         outcome
     }
 }
@@ -4727,9 +4742,10 @@ impl FtpProvider {
     async fn redial_if_a_reply_is_pending(&mut self) -> Result<(), ProviderError> {
         if self.abandoned_command.load(Ordering::Relaxed) {
             // The reply of an abandoned command may still arrive at any time:
-            // nothing on the wire yet does not make the session safe.
+            // nothing on the wire yet does not make the session safe. A range
+            // read that closed its session leaves no reply, only the redial.
             tracing::warn!(
-                "FTP session follows an abandoned command whose reply may still arrive; redialing instead of misattributing it"
+                "FTP session follows a command that was abandoned or that closed it; redialing before the next one"
             );
         } else if !self.reply_pending().await {
             return Ok(());
@@ -9316,6 +9332,22 @@ mod rename_contract_tests {
         /// STOR stores the bytes and ends with a malformed status line that
         /// suppaftp rejects as `BadResponse` ("Response contains an invalid syntax").
         stor_ends_with_malformed_reply: bool,
+        /// How a `RETR` ends; without it the server does not serve one.
+        retr_end: Option<RetrEnd>,
+    }
+
+    /// The ways a `RETR` ends that make the client close the session.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RetrEnd {
+        /// The client closes the data connection early, and the server answers
+        /// `426`, as vsftpd does.
+        EarlyCloseAnswered,
+        /// The client closes early, and the server never answers.
+        EarlyCloseSilent,
+        /// The server sends 4 bytes, then fails the transfer with `451`.
+        CutShort,
+        /// The server refuses the file with `550`.
+        Refused,
     }
 
     /// One scripted control connection of a server that holds the files
@@ -9483,6 +9515,43 @@ mod rename_contract_tests {
                     } else {
                         "226 Transfer complete\r\n".to_string()
                     }
+                }
+                "RETR" if quirks.retr_end == Some(RetrEnd::Refused) => {
+                    "550 Failed to open file.\r\n".to_string()
+                }
+                "RETR" if quirks.retr_end.is_some() => {
+                    if write.write_all(b"150 Opening data connection\r\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(listener) = data.take() {
+                        if let Ok((mut socket, _)) = listener.accept().await {
+                            if quirks.retr_end == Some(RetrEnd::CutShort) {
+                                let _ = socket.write_all(b"xxxx").await;
+                                let _ = socket.shutdown().await;
+                            } else {
+                                // A file with no end: only the client's early
+                                // close stops it, whatever the buffers hold.
+                                let block = vec![b'x'; 64 * 1024];
+                                while socket.write_all(&block).await.is_ok() {}
+                            }
+                        }
+                    }
+                    match quirks.retr_end {
+                        Some(RetrEnd::EarlyCloseSilent) => continue,
+                        Some(RetrEnd::CutShort) => "451 Local error in processing\r\n".to_string(),
+                        _ => "426 Failure writing network stream.\r\n".to_string(),
+                    }
+                }
+                "MKD" => {
+                    // Created in the folder the session stands in; the log
+                    // records which one that is.
+                    let target = if argument.starts_with('/') {
+                        argument.clone()
+                    } else {
+                        format!("{}/{argument}", cwd.trim_end_matches('/'))
+                    };
+                    log.lock().unwrap().push(format!("created {target}"));
+                    format!("257 \"{target}\" created\r\n")
                 }
                 "LIST" if quirks.list_only && argument == "/missing" => {
                     "550 No such file or directory\r\n".to_string()
@@ -10417,6 +10486,100 @@ mod rename_contract_tests {
             );
             assert!(!sent.contains(&"CWD /d".to_string()), "{route}: {sent:?}");
         }
+    }
+
+    /// A provider standing in `/d`, whose range read of `b.txt` ended as
+    /// `retr_end` says and closed the session.
+    async fn session_closed_by_a_range_read(
+        retr_end: RetrEnd,
+    ) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
+        let quirks = Quirks {
+            list_only: true,
+            log_commands: true,
+            retr_end: Some(retr_end),
+            ..Quirks::default()
+        };
+        let (mut provider, log) = provider_on_server_with(&["/a.txt", "/d/b.txt"], quirks).await;
+        provider.cd("/d").await.expect("cd");
+        let read = tokio::time::timeout(
+            EARLY_STOP_BUDGET + std::time::Duration::from_secs(5),
+            provider.read_range("b.txt", 0, 8),
+        )
+        .await
+        .expect("the read must end");
+        match retr_end {
+            RetrEnd::EarlyCloseAnswered | RetrEnd::EarlyCloseSilent => {
+                assert_eq!(read.expect("the range is whole"), vec![b'x'; 8]);
+            }
+            RetrEnd::CutShort | RetrEnd::Refused => {
+                assert!(read.is_err(), "{retr_end:?}: {read:?}");
+            }
+        }
+        assert!(
+            !provider.is_connected(),
+            "{retr_end:?}: the session was kept, and the test shows nothing"
+        );
+        log.lock().unwrap().clear();
+        (provider, log)
+    }
+
+    /// The check of a resumed upload reads a range at the start of the file
+    /// and one near its end, and each closes the session when the server
+    /// answers the early close with `426`. `list` and `mkdir` do not dial by
+    /// themselves, so the file panel stayed on its old rows with "Not
+    /// connected to server". They run on a new session, in the same folder,
+    /// however the read closed the old one.
+    #[tokio::test]
+    async fn a_range_read_that_closed_the_session_leaves_the_folder_usable() {
+        for retr_end in [
+            RetrEnd::EarlyCloseAnswered,
+            RetrEnd::EarlyCloseSilent,
+            RetrEnd::CutShort,
+            RetrEnd::Refused,
+        ] {
+            let (mut listing, _) = session_closed_by_a_range_read(retr_end).await;
+            let entries = listing
+                .list(".")
+                .await
+                .unwrap_or_else(|err| panic!("{retr_end:?}: the listing failed: {err}"));
+            let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            assert_eq!(names, ["b.txt"], "{retr_end:?}");
+            assert_eq!(listing.current_path, "/d", "{retr_end:?}");
+
+            let (mut creating, log) = session_closed_by_a_range_read(retr_end).await;
+            creating
+                .mkdir("new")
+                .await
+                .unwrap_or_else(|err| panic!("{retr_end:?}: the mkdir failed: {err}"));
+            let log = log.lock().unwrap();
+            assert!(
+                log.contains(&"created /d/new".to_string()),
+                "{retr_end:?}: {log:?}"
+            );
+        }
+    }
+
+    /// A session the user closes after such a read stays closed: no later
+    /// command opens it again.
+    #[tokio::test]
+    async fn a_disconnect_after_a_range_read_closed_the_session_is_final() {
+        let (mut provider, log) = session_closed_by_a_range_read(RetrEnd::EarlyCloseAnswered).await;
+        provider.disconnect().await.expect("disconnect");
+        let listed = provider.list(".").await;
+        assert!(
+            matches!(listed, Err(ProviderError::NotConnected)),
+            "{listed:?}"
+        );
+        let created = provider.mkdir("new").await;
+        assert!(
+            matches!(created, Err(ProviderError::NotConnected)),
+            "{created:?}"
+        );
+        let log = log.lock().unwrap();
+        assert!(
+            !log.iter().any(|line| line.starts_with("USER")),
+            "the closed session was opened again: {log:?}"
+        );
     }
 
     /// A redial cancelled while it returned to the session's folder (the
