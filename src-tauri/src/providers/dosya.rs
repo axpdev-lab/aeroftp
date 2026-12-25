@@ -743,6 +743,13 @@ fn gateway_answer(status: StatusCode) -> bool {
     matches!(status.as_u16(), 502..=504 | 520..=527)
 }
 
+/// The refusal of a download whose bytes are not as many as Dosya lists.
+fn not_the_listed_size(what: &str, received: u64, listed: u64) -> ProviderError {
+    ProviderError::TransferFailed(format!(
+        "{what}: Dosya lists {listed} bytes and its storage sent {received}, so nothing was saved"
+    ))
+}
+
 fn unix_mtime(time: Option<std::time::SystemTime>) -> Option<u64> {
     time?
         .duration_since(std::time::UNIX_EPOCH)
@@ -1950,24 +1957,65 @@ impl DosyaProvider {
         })
     }
 
-    /// Stream a presigned download to `local_path`, checking its length.
-    async fn fetch_to_file(
-        &self,
-        url: &reqwest::Url,
+    /// The storage's answer for the whole of `file`, listed at `abs`, and the
+    /// size it must have: the one Dosya lists, not the one the answer gives,
+    /// since an answer cut short can still agree with itself. When the two
+    /// differ the file is looked up once more: replaced meanwhile, it is the
+    /// new one that comes; otherwise the download is refused.
+    async fn open_whole(
+        &mut self,
+        abs: &str,
+        mut file: FileRow,
+    ) -> Result<(u64, reqwest::Response), ProviderError> {
+        let mut looked_again = false;
+        loop {
+            let url = self.download_grant(&file.id, None, abs).await?;
+            let resp = self.fetch_grant(&url, None).await?;
+            if resp.status() != StatusCode::OK {
+                return Err(ProviderError::TransferFailed(format!(
+                    "{abs}: Dosya storage answered HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            match resp.content_length() {
+                Some(sent) if sent != file.size_bytes => {
+                    let refusal = not_the_listed_size(abs, sent, file.size_bytes);
+                    if looked_again {
+                        return Err(refusal);
+                    }
+                    file = self.changed_since(abs, &file, refusal).await?;
+                    looked_again = true;
+                }
+                _ => return Ok((file.size_bytes, resp)),
+            }
+        }
+    }
+
+    /// The file at `abs` now, when it is not the one `seen` any more; else
+    /// `refusal`.
+    async fn changed_since(
+        &mut self,
+        abs: &str,
+        seen: &FileRow,
+        refusal: ProviderError,
+    ) -> Result<FileRow, ProviderError> {
+        let now = self.lookup_file_fresh(abs).await?;
+        if now.id == seen.id && now.size_bytes == seen.size_bytes {
+            return Err(refusal);
+        }
+        Ok(now)
+    }
+
+    /// Stream a storage answer to `local_path`, which it replaces only when
+    /// `total` bytes have come: the size Dosya lists.
+    async fn save_body(
+        resp: reqwest::Response,
         local_path: &str,
-        expected: u64,
+        total: u64,
         what: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
         use futures_util::StreamExt;
-        let resp = self.fetch_grant(url, None).await?;
-        if resp.status() != StatusCode::OK {
-            return Err(ProviderError::TransferFailed(format!(
-                "{what}: Dosya storage answered HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let total = resp.content_length().unwrap_or(expected);
         let mut stream = Box::pin(crate::transfer_dag::throttle::throttle_stream(
             resp.bytes_stream(),
             crate::transfer_dag::governor::TransferDirection::Download,
@@ -1993,9 +2041,7 @@ impl DosyaProvider {
             }
         }
         if written != total {
-            return Err(ProviderError::TransferFailed(format!(
-                "{what}: cut short, received {written} of {total} bytes"
-            )));
+            return Err(not_the_listed_size(what, written, total));
         }
         atomic
             .commit()
@@ -2467,6 +2513,29 @@ impl DosyaProvider {
         Self::expect_ok(resp, what).await
     }
 
+    /// What Dosya lists of the versions of a file.
+    async fn versions_of(&self, id: &str, abs: &str) -> Result<VersionsResponse, ProviderError> {
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/files/{}/versions", urlencoding::encode(id)),
+                None,
+                true,
+                true,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::error_from(resp, abs).await);
+        }
+        let text = super::version_listing_text(resp).await?;
+        serde_json::from_str(&text).map_err(|e| {
+            ProviderError::ParseError(format!(
+                "{abs}: unexpected Dosya version listing ({})",
+                super::json_parse_error(&e)
+            ))
+        })
+    }
+
     /// The file id a version action of `path` acts on, read from the
     /// listing now (never from a cache), and the label of `version_id`.
     async fn version_target(
@@ -2757,9 +2826,8 @@ impl StorageProvider for DosyaProvider {
         }
         let abs = self.resolve_path(remote_path);
         let file = self.lookup_file(&abs).await?;
-        let url = self.download_grant(&file.id, None, &abs).await?;
-        self.fetch_to_file(&url, local_path, file.size_bytes, &abs, on_progress)
-            .await
+        let (size, resp) = self.open_whole(&abs, file).await?;
+        Self::save_body(resp, local_path, size, &abs, on_progress).await
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -2774,15 +2842,12 @@ impl StorageProvider for DosyaProvider {
                 file.size_bytes as f64 / 1_048_576.0
             )));
         }
-        let url = self.download_grant(&file.id, None, &abs).await?;
-        let resp = self.fetch_grant(&url, None).await?;
-        if resp.status() != StatusCode::OK {
-            return Err(ProviderError::TransferFailed(format!(
-                "{abs}: Dosya storage answered HTTP {}",
-                resp.status().as_u16()
-            )));
+        let (size, resp) = self.open_whole(&abs, file).await?;
+        let data = response_bytes_with_limit(resp, MAX_DOWNLOAD_TO_BYTES).await?;
+        if data.len() as u64 != size {
+            return Err(not_the_listed_size(&abs, data.len() as u64, size));
         }
-        response_bytes_with_limit(resp, MAX_DOWNLOAD_TO_BYTES).await
+        Ok(data)
     }
 
     fn supports_resume(&self) -> bool {
@@ -2800,27 +2865,71 @@ impl StorageProvider for DosyaProvider {
             return Err(ProviderError::NotConnected);
         }
         let abs = self.resolve_path(remote_path);
-        let file = self.lookup_file(&abs).await?;
-        let url = self.download_grant(&file.id, None, &abs).await?;
-        super::http_resumable_download(
-            local_path,
-            &super::atomic_write::ResumeSource::new(
+        let mut file = self.lookup_file(&abs).await?;
+        let progress = on_progress.map(|report| Arc::new(std::sync::Mutex::new(report)));
+        let mut looked_again = false;
+        loop {
+            let url = self.download_grant(&file.id, None, &abs).await?;
+            let source = super::atomic_write::ResumeSource::new(
                 "dosya",
                 &self.api_base,
                 &self.workspace_id,
                 &file.id,
-            ),
-            |range| {
-                // The presigned URL alone: no key, no workspace hint.
-                let mut req = self.client.get(url.clone());
-                if let Some(range) = range {
-                    req = req.header(reqwest::header::RANGE, range);
+            );
+            let listed = file.size_bytes;
+            let other_size = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let on_progress = progress.clone().map(|report| {
+                Box::new(move |done: u64, total: u64| {
+                    let report = report.lock().unwrap_or_else(|e| e.into_inner());
+                    report(done, total);
+                }) as Box<dyn Fn(u64, u64) + Send>
+            });
+            let result = super::resume_http_download(
+                local_path,
+                local_path,
+                &source,
+                |range| {
+                    // The presigned URL alone: no key, no workspace hint.
+                    let mut req = self.client.get(url.clone());
+                    if let Some(range) = range {
+                        req = req.header(reqwest::header::RANGE, range);
+                    }
+                    let (what, other_size) = (abs.clone(), Arc::clone(&other_size));
+                    async move {
+                        let resp = req.send().await.map_http_err(|e| {
+                            ProviderError::NetworkError(e.without_url().to_string())
+                        })?;
+                        // The whole file or the rest of it: both give the
+                        // size of the whole, which must be the listed one.
+                        let whole =
+                            matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+                                .then(|| {
+                                    super::multi_thread::RangeSourceFingerprint::of_answer(&resp)
+                                })
+                                .flatten()
+                                .map(|answer| answer.size());
+                        match whole {
+                            Some(sent) if sent != listed => {
+                                other_size.store(true, std::sync::atomic::Ordering::SeqCst);
+                                Err(not_the_listed_size(&what, sent, listed))
+                            }
+                            _ => Ok(resp),
+                        }
+                    }
+                },
+                on_progress,
+            )
+            .await;
+            match result {
+                Err(refusal)
+                    if !looked_again && other_size.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    file = self.changed_since(&abs, &file, refusal).await?;
+                    looked_again = true;
                 }
-                req
-            },
-            on_progress,
-        )
-        .await
+                done => return done,
+            }
+        }
     }
 
     async fn upload(
@@ -3658,25 +3767,7 @@ impl StorageProvider for DosyaProvider {
         }
         let abs = self.resolve_path(path);
         let file = self.lookup_file_fresh(&abs).await?;
-        let resp = self
-            .send(
-                Method::GET,
-                &format!("/files/{}/versions", urlencoding::encode(&file.id)),
-                None,
-                true,
-                true,
-            )
-            .await?;
-        if !resp.status().is_success() {
-            return Err(Self::error_from(resp, &abs).await);
-        }
-        let text = super::version_listing_text(resp).await?;
-        let listed: VersionsResponse = serde_json::from_str(&text).map_err(|e| {
-            ProviderError::ParseError(format!(
-                "{abs}: unexpected Dosya version listing ({})",
-                super::json_parse_error(&e)
-            ))
-        })?;
+        let listed = self.versions_of(&file.id, &abs).await?;
         let current = listed.current_version.or(file.current_version);
         let current_id = current.map(|n| super::bind_version_to_file(&file.id, &n.to_string()));
         let rows: Vec<FileVersion> = listed
@@ -3713,11 +3804,22 @@ impl StorageProvider for DosyaProvider {
             return self.download(path, local_path, None).await;
         }
         let (abs, label, file) = self.version_target(path, version_id).await?;
+        let listed = self.versions_of(&file.id, &abs).await?;
+        let size = listed
+            .versions
+            .iter()
+            .find(|v| v.version_number.to_string() == label)
+            .map(|v| v.size_bytes)
+            .ok_or_else(|| {
+                ProviderError::NotFound(format!(
+                    "Dosya no longer lists version {label} of {abs}: list its versions again"
+                ))
+            })?;
         let url = self.download_grant(&file.id, Some(&label), &abs).await?;
         let resp = self.fetch_grant(&url, None).await?;
         let what = format!("Version {label} of {abs}");
         super::require_whole_version_body(&resp, &what)?;
-        super::save_version_body(resp, local_path, &what).await
+        Self::save_body(resp, local_path, size, &what, None).await
     }
 
     /// The version is copied forward as a new current version. The answer
@@ -3884,6 +3986,9 @@ mod tests {
         search_never_ends: bool,
         /// A name search in a folder answers for the whole workspace.
         q_ignores_folder: bool,
+        /// The storage holds only this many bytes of every file, and answers
+        /// as if they were the whole of it.
+        storage_cut: Option<usize>,
         /// The array left out of listing, tree and search answers.
         omit_array: Option<&'static str>,
     }
@@ -4381,13 +4486,16 @@ mod tests {
             "\"{id}-{}\"",
             q.get("version").unwrap_or(&file.version.to_string())
         );
-        let data = match q.get("version").and_then(|v| v.parse::<u64>().ok()) {
+        let mut data = match q.get("version").and_then(|v| v.parse::<u64>().ok()) {
             Some(v) if v != file.version => match file.versions.iter().find(|(n, _)| *n == v) {
                 Some((_, d)) => d.clone(),
                 None => return (AxStatus::NOT_FOUND, "no such version").into_response(),
             },
             _ => file.data.clone(),
         };
+        if let Some(cut) = fs.storage_cut {
+            data.truncate(cut);
+        }
         if let Some((start, end)) = range.as_deref().and_then(|r| {
             let (start, end) = r.strip_prefix("bytes=")?.split_once('-')?;
             let last = data.len().checked_sub(1)?;
@@ -7206,6 +7314,72 @@ mod tests {
             matches!(err, ProviderError::ServerError(ref m) if m.contains("not complete")),
             "{err:?}"
         );
+    }
+
+    /// The storage sends fewer bytes than Dosya lists, in an answer that
+    /// agrees with itself: nothing is saved, and the local file stays.
+    #[tokio::test]
+    async fn a_download_shorter_than_the_listed_size_replaces_nothing() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"hello world");
+        state.lock().unwrap().files[0].versions = vec![(7, b"seven bytes".to_vec())];
+        state.lock().unwrap().storage_cut = Some(5);
+        let dir = tempfile::tempdir().unwrap();
+        for how in ["download", "resume", "version", "memory"] {
+            let out = dir.path().join(how);
+            std::fs::write(&out, b"kept").unwrap();
+            let out_path = out.to_str().unwrap();
+            let refused = match how {
+                "download" => provider.download("/a.txt", out_path, None).await,
+                "resume" => provider.resume_download("/a.txt", out_path, 0, None).await,
+                "version" => {
+                    provider
+                        .download_version("/a.txt", &format!("{id}:7"), out_path)
+                        .await
+                }
+                _ => provider.download_to_bytes("/a.txt").await.map(|_| ()),
+            };
+            assert!(
+                matches!(refused, Err(ProviderError::TransferFailed(ref m))
+                    if m.contains("lists 11 bytes")),
+                "{how}: {refused:?}"
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), b"kept", "{how}");
+        }
+    }
+
+    /// A file replaced between the listing and the download is not a short
+    /// answer: the new one comes, whole.
+    #[tokio::test]
+    async fn a_file_replaced_before_its_download_comes_as_it_is_now() {
+        for how in ["download", "resume", "memory"] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "a.txt", None, b"old");
+            state.lock().unwrap().on_request = Some(Arc::new(|line, fs| {
+                if line.ends_with("/download") && fs.files[0].version == 1 {
+                    fs.files[0].version = 2;
+                    fs.files[0].data = b"the new file".to_vec();
+                }
+            }));
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("a.txt");
+            let out_path = out.to_str().unwrap();
+            let got = match how {
+                "download" => {
+                    provider.download("/a.txt", out_path, None).await.unwrap();
+                    std::fs::read(&out).unwrap()
+                }
+                "resume" => {
+                    provider
+                        .resume_download("/a.txt", out_path, 0, None)
+                        .await
+                        .unwrap();
+                    std::fs::read(&out).unwrap()
+                }
+                _ => provider.download_to_bytes("/a.txt").await.unwrap(),
+            };
+            assert_eq!(got, b"the new file", "{how}");
+        }
     }
 
     /// An answer without one of its arrays is not an empty folder: nothing
