@@ -712,6 +712,9 @@ mod tests {
         flood: usize,
         ends: bool,
         accepts: Accepts,
+        /// The key of [`Accepts::KeyThenPassword`] was given on this
+        /// connection: each one has its own copy of the answers.
+        key_given: bool,
     }
 
     /// Who may log in; with a credential, only the user `u`.
@@ -721,6 +724,8 @@ mod tests {
         Password(&'static str),
         /// The public half of an Ed25519 key.
         Key([u8; 32]),
+        /// That key, and then this password on the same connection.
+        KeyThenPassword([u8; 32], &'static str),
     }
 
     fn allow(yes: bool) -> russh::server::Auth {
@@ -741,6 +746,7 @@ mod tests {
                 flood: 0,
                 ends: false,
                 accepts: Accepts::Anyone,
+                key_given: false,
             }
         }
     }
@@ -771,7 +777,11 @@ mod tests {
         ) -> Result<russh::server::Auth, Self::Error> {
             Ok(allow(
                 user == "u"
-                    && matches!(self.accepts, Accepts::Password(right) if right == password),
+                    && match self.accepts {
+                        Accepts::Password(right) => right == password,
+                        Accepts::KeyThenPassword(_, right) => self.key_given && right == password,
+                        _ => false,
+                    },
             ))
         }
 
@@ -781,6 +791,13 @@ mod tests {
             key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
             let offered = key.public_key.key_data().ed25519().map(|key| key.0);
+            if let Accepts::KeyThenPassword(right, _) = self.accepts {
+                self.key_given = user == "u" && Some(right) == offered;
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: self.key_given,
+                });
+            }
             Ok(allow(
                 user == "u"
                     && matches!(self.accepts, Accepts::Key(right) if Some(right) == offered),
@@ -1459,6 +1476,42 @@ mod tests {
             let elsewhere = open_terminal(accepts, Saved::Another, Some("right"), key).await;
             let message = elsewhere.expect_err("another host key");
             assert!(message.contains("a different key"), "{message}");
+        }
+    }
+
+    /// A server that wants the key and then the password on one connection:
+    /// both open the terminal, and neither does alone. A new connection for
+    /// the password would start from the key again.
+    #[tokio::test]
+    async fn the_terminal_gives_the_password_after_the_key_on_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, key: &keys::PrivateKey| {
+            let path = dir.path().join(name);
+            let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let key = random_key();
+        let public = key.public_key().key_data().ed25519().unwrap().0;
+        let accepts = Accepts::KeyThenPassword(public, "right");
+        let (right_key, other_key) = (write("right", &key), write("other", &random_key()));
+        for (path, password, refusal) in [
+            (Some(&right_key), Some("right"), None),
+            (Some(&right_key), Some("wrong"), Some("rejected by server")),
+            (Some(&right_key), None, Some("also asks for a password")),
+            (Some(&other_key), Some("right"), Some("rejected by server")),
+            (None, Some("right"), Some("rejected by server")),
+        ] {
+            let case = format!("{path:?}, {password:?}");
+            let key = path.map(|path| (path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, password, key).await;
+            match refusal {
+                None => assert_eq!(opened, Ok(()), "{case}"),
+                Some(refusal) => {
+                    let message = opened.expect_err(&case);
+                    assert!(message.contains(refusal), "{case}: {message}");
+                }
+            }
         }
     }
 

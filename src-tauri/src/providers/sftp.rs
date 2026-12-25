@@ -1232,6 +1232,10 @@ pub(crate) enum SshAuthMethod {
     /// the delta login can only repeat `password`, so such a session gets
     /// no delta transport (its transfers use SFTP).
     PasswordKeyboardInteractive,
+    /// The key and then the password on the same connection, as a server that
+    /// asks for both wants them. The delta login gives one credential, so
+    /// such a session gets no delta transport either.
+    PrivateKeyAndPassword,
 }
 
 /// The refusal of a server that wants a credential when the profile has
@@ -2234,11 +2238,16 @@ impl SftpProvider {
             .and_then(|spec| spec.pinned_auth_method);
         if matches!(
             pinned,
-            Some(SshAuthMethod::NoCredential | SshAuthMethod::PasswordKeyboardInteractive)
+            Some(
+                SshAuthMethod::NoCredential
+                    | SshAuthMethod::PasswordKeyboardInteractive
+                    | SshAuthMethod::PrivateKeyAndPassword
+            )
         ) {
             // Both delta adapters open a separate SSH login and neither is
-            // given a way to repeat the session's `none` login here. Use the
-            // pinned SFTP transfer path for these sessions instead.
+            // given a way to repeat the session's `none` login here, or one
+            // that takes two credentials. Use the pinned SFTP transfer path
+            // for these sessions instead.
             return None;
         }
         let pinned_private_key = if pinned == Some(SshAuthMethod::PrivateKey) {
@@ -2819,60 +2828,46 @@ where
     };
     let method = select_auth_method(config, pinned, none_accepted)?;
     let mut via_keyboard_interactive = false;
+    let mut after_key = false;
     // The key this login offers: the session's pinned one, or the file's,
     // held here until the server accepts it (P1).
     let mut offered_key = None;
     let authenticated = if method == SshAuthMethod::NoCredential {
         true
-    } else if method == SshAuthMethod::PrivateKey {
+    } else if matches!(
+        method,
+        SshAuthMethod::PrivateKey | SshAuthMethod::PrivateKeyAndPassword
+    ) {
         // Try key-based authentication
         let key = captured_key(config, &private_key)?;
         offered_key = Some(key.clone());
-        authenticate_with_key(config, &mut handle, key).await?
-    } else if let Some(password) = &config.password {
-        // Try password authentication first, then keyboard-interactive as fallback
-        use russh::client::KeyboardInteractiveAuthResponse;
-        use secrecy::ExposeSecret;
-        let pw = password.expose_secret().to_string();
-        let result = handle
-            .authenticate_password(&config.username, &pw)
-            .await
-            .map_err(|e| {
-                ProviderError::AuthenticationFailed(format!("Password auth failed: {}", e))
-            })?;
-        if matches!(result, AuthResult::Success) {
-            true
-        } else {
-            via_keyboard_interactive = true;
-            // Fallback: keyboard-interactive (many servers like SourceForge require this)
-            tracing::info!("SSH: Password auth not accepted, trying keyboard-interactive...");
-            let ki_result = handle
-                .authenticate_keyboard_interactive_start(&config.username, None::<String>)
-                .await
-                .map_err(|e| {
-                    ProviderError::AuthenticationFailed(format!(
-                        "Keyboard-interactive auth failed: {}",
-                        e
-                    ))
-                })?;
-            match ki_result {
-                KeyboardInteractiveAuthResponse::Success => true,
-                KeyboardInteractiveAuthResponse::Failure { .. } => false,
-                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                    // Server asks for responses - send password for each prompt
-                    let responses: Vec<String> = prompts.iter().map(|_| pw.clone()).collect();
-                    let resp = handle
-                        .authenticate_keyboard_interactive_respond(responses)
-                        .await
-                        .map_err(|e| {
-                            ProviderError::AuthenticationFailed(format!(
-                                "Keyboard-interactive respond failed: {}",
-                                e
-                            ))
-                        })?;
-                    matches!(resp, KeyboardInteractiveAuthResponse::Success)
+        match authenticate_with_key(config, &mut handle, key).await? {
+            KeyLogin::Accepted => true,
+            KeyLogin::Refused => false,
+            // The key is the first of two factors: the password goes on this
+            // same connection, since a new one would start from the key again.
+            KeyLogin::MoreNeeded => match &config.password {
+                Some(password) => {
+                    tracing::info!("SSH: key accepted, the server also asks for the password");
+                    after_key = true;
+                    authenticate_with_password(config, &mut handle, password)
+                        .await?
+                        .is_some()
                 }
+                None => {
+                    let refusal = PASSWORD_ALSO_WANTED.to_string();
+                    return Err(ProviderError::AuthenticationFailed(refusal));
+                }
+            },
+        }
+    } else if let Some(password) = &config.password {
+        match authenticate_with_password(config, &mut handle, password).await? {
+            Some(PasswordLogin::Password) => true,
+            Some(PasswordLogin::KeyboardInteractive) => {
+                via_keyboard_interactive = true;
+                true
             }
+            None => false,
         }
     } else {
         return Err(ProviderError::AuthenticationFailed(
@@ -2897,6 +2892,10 @@ where
         } else {
             SshAuthMethod::Password
         }
+    } else if after_key {
+        SshAuthMethod::PrivateKeyAndPassword
+    } else if method == SshAuthMethod::PrivateKeyAndPassword {
+        SshAuthMethod::PrivateKey
     } else {
         method
     };
@@ -2956,12 +2955,79 @@ fn captured_key(
     Ok(Arc::new(key_pair))
 }
 
+/// The refusal of a server that takes the key as the first of two factors
+/// when the profile has no password.
+const PASSWORD_ALSO_WANTED: &str =
+    "The server accepted the key and also asks for a password, and none is set";
+
+/// How a server took the password.
+enum PasswordLogin {
+    Password,
+    /// Only as the answer to a keyboard-interactive prompt.
+    KeyboardInteractive,
+}
+
+/// Log in with the password, then with keyboard-interactive as a fallback:
+/// many servers, SourceForge among them, take it only there. `None` when the
+/// server refuses both.
+async fn authenticate_with_password(
+    config: &SftpConfig,
+    handle: &mut Handle<SshHandler>,
+    password: &secrecy::SecretString,
+) -> Result<Option<PasswordLogin>, ProviderError> {
+    use russh::client::KeyboardInteractiveAuthResponse;
+    use secrecy::ExposeSecret;
+    let pw = password.expose_secret().to_string();
+    let result = handle
+        .authenticate_password(&config.username, &pw)
+        .await
+        .map_err(|e| ProviderError::AuthenticationFailed(format!("Password auth failed: {}", e)))?;
+    if matches!(result, AuthResult::Success) {
+        return Ok(Some(PasswordLogin::Password));
+    }
+    tracing::info!("SSH: Password auth not accepted, trying keyboard-interactive...");
+    let ki_result = handle
+        .authenticate_keyboard_interactive_start(&config.username, None::<String>)
+        .await
+        .map_err(|e| {
+            ProviderError::AuthenticationFailed(format!("Keyboard-interactive auth failed: {}", e))
+        })?;
+    let accepted = match ki_result {
+        KeyboardInteractiveAuthResponse::Success => true,
+        KeyboardInteractiveAuthResponse::Failure { .. } => false,
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+            // Server asks for responses - send password for each prompt
+            let responses: Vec<String> = prompts.iter().map(|_| pw.clone()).collect();
+            let resp = handle
+                .authenticate_keyboard_interactive_respond(responses)
+                .await
+                .map_err(|e| {
+                    ProviderError::AuthenticationFailed(format!(
+                        "Keyboard-interactive respond failed: {}",
+                        e
+                    ))
+                })?;
+            matches!(resp, KeyboardInteractiveAuthResponse::Success)
+        }
+    };
+    Ok(accepted.then_some(PasswordLogin::KeyboardInteractive))
+}
+
+/// What the server said of the key.
+enum KeyLogin {
+    Accepted,
+    /// Accepted as the first of two factors (`partial success`, RFC 4252
+    /// section 5.1): the login goes on with another credential.
+    MoreNeeded,
+    Refused,
+}
+
 /// Authenticate using SSH private key
 async fn authenticate_with_key(
     config: &SftpConfig,
     handle: &mut Handle<SshHandler>,
     key_pair: Arc<keys::PrivateKey>,
-) -> Result<bool, ProviderError> {
+) -> Result<KeyLogin, ProviderError> {
     // A1 finding: RSA keys authenticated with `None` (= ssh-rsa /
     // SHA-1) are rejected by OpenSSH 8.8+ because RSA-SHA1 is
     // disabled by default. We have to negotiate rsa-sha2-512 or
@@ -2988,7 +3054,11 @@ async fn authenticate_with_key(
             .authenticate_publickey(&config.username, key_with_hash)
             .await
         {
-            Ok(AuthResult::Success) => return Ok(true),
+            Ok(AuthResult::Success) => return Ok(KeyLogin::Accepted),
+            Ok(AuthResult::Failure {
+                partial_success: true,
+                ..
+            }) => return Ok(KeyLogin::MoreNeeded),
             Ok(AuthResult::Failure { .. }) => {
                 // Next hash algorithm; OpenSSH returns this for
                 // "publickey accepted but signature algo rejected".
@@ -3006,8 +3076,9 @@ async fn authenticate_with_key(
             "Key authentication failed after RSA SHA-512/256/1 negotiation attempts: {err}"
         )));
     }
-    Ok(false)
+    Ok(KeyLogin::Refused)
 }
+
 /// The folder a session opens in: the profile's start folder, resolved from
 /// the login folder (`docs` is `~/docs`, as OpenSSH, WinSCP and rclone read
 /// it), or the login folder when there is none. SFTP read `docs` from `/`
@@ -8270,6 +8341,14 @@ mod tests {
             .as_mut()
             .unwrap()
             .pinned_auth_method = Some(SshAuthMethod::PrivateKey);
+        assert!(provider.rsync_config_for_delta(None).is_none());
+        // Neither does a server that wanted the key and the password: the
+        // delta login gives one of them.
+        provider
+            .connection_spec
+            .as_mut()
+            .unwrap()
+            .pinned_auth_method = Some(SshAuthMethod::PrivateKeyAndPassword);
         assert!(provider.rsync_config_for_delta(None).is_none());
         provider
             .connection_spec
