@@ -116,7 +116,7 @@ pub fn tool_definitions() -> Vec<McpToolDef> {
                 "local_dir": { "type": "string", "description": "Local directory to compare" },
                 "remote_dir": { "type": "string", "description": "Remote directory to compare" },
                 "one_way": { "type": "boolean", "description": "Skip remote-only entries (default: false)" },
-                "checksum": { "type": "boolean", "description": "Compute SHA-256 locally and request server-side checksum when supported (default: false). Falls back to size-only comparison when unsupported." },
+                "checksum": { "type": "boolean", "description": "Compute SHA-256 locally and request server-side checksum when supported (default: false). A file without a SHA-256 on both sides falls back to size-only comparison; `checksum_unverifiable` in the result, present when checksum=true, counts the files matched that way, whose content was not verified." },
                 "exclude": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -1400,7 +1400,7 @@ pub async fn execute_tool(
                         );
                     }
                     let diff = compare_trees(&locals, &remotes, one_way);
-                    let payload = if summary_only {
+                    let mut payload = if summary_only {
                         // Skip the per-entry arrays entirely. Agents call
                         // check_tree on large scopes (thousands of files) just
                         // to get the drift counters; the arrays push the
@@ -1519,6 +1519,10 @@ pub async fn execute_tool(
                         }
                         payload
                     };
+                    if checksum {
+                        payload["checksum_unverifiable"] =
+                            diff.checksum_unverifiable_count().into();
+                    }
                     // Release the provider lock and pool Arc BEFORE invalidate
                     // so the pool sees `strong_count == 1` and actually closes
                     // the underlying socket on the detached disconnect.
@@ -4278,6 +4282,11 @@ mod tests {
                 "description must name `{needle}`; was: {desc}"
             );
         }
+        let checksum = &t.input_schema["properties"]["checksum"]["description"];
+        assert!(
+            checksum.to_string().contains("checksum_unverifiable"),
+            "the size-only fallback of a checksum check must name its key; was: {checksum}"
+        );
     }
 
     /// A tree with many symbolic links must not turn the `sync_tree` result into

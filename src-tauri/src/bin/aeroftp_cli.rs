@@ -6571,7 +6571,7 @@ struct CliSyncResult {
     /// `sync --checksum`: the same-size pairs compared by checksum, and those
     /// that had no checksum both sides could compute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    checksum: Option<CliSyncChecksumSummary>,
+    checksum: Option<CliChecksumSummary>,
 }
 
 /// A directory `sync --delete` emptied and could not remove.
@@ -6581,10 +6581,21 @@ struct CliSyncKeptDir {
     reason: String,
 }
 
-#[derive(Serialize)]
-struct CliSyncChecksumSummary {
+/// What a `--checksum` run of `sync` or `check` could verify.
+#[derive(Debug, Serialize)]
+struct CliChecksumSummary {
     compared: u32,
     unverifiable: u32,
+}
+
+/// Say, once per run, how many files `--checksum` could not verify and what
+/// they were compared by instead.
+fn print_checksum_fallback_note(unverifiable: usize, compared_by: &str, quiet: bool) {
+    if unverifiable > 0 && !quiet {
+        eprintln!(
+            "Note: --checksum: {unverifiable} file(s) of the same size have no checksum both sides can compute; compared by {compared_by}"
+        );
+    }
 }
 
 /// Single plan entry surfaced in `sync --dry-run --json`.
@@ -6710,6 +6721,8 @@ struct CliCheckReport {
     missing_local: u32,
     missing_remote: u32,
     details: Vec<CliCheckEntry>,
+    /// Set when `check --checksum` asked for it, as `sync --checksum` does.
+    checksum: Option<CliChecksumSummary>,
     local_scan: ftp_client_gui_lib::sync_core::ScanCompleteness,
     remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness,
     /// What each walk did not see, by name: a directory that did not open, one
@@ -63182,16 +63195,15 @@ async fn cmd_sync(
     } else {
         SyncChecksumVerdicts::default()
     };
-    let checksum_summary = pair_rule.checksum.then_some(CliSyncChecksumSummary {
+    let checksum_summary = pair_rule.checksum.then_some(CliChecksumSummary {
         compared: checksum_verdicts.same.len() as u32,
         unverifiable: checksum_verdicts.unverifiable,
     });
-    if checksum_verdicts.unverifiable > 0 && !quiet {
-        eprintln!(
-            "Note: --checksum: {} file(s) of the same size have no checksum both sides can compute; compared by size and time",
-            checksum_verdicts.unverifiable
-        );
-    }
+    print_checksum_fallback_note(
+        checksum_verdicts.unverifiable as usize,
+        "size and time",
+        quiet,
+    );
 
     // Load previous snapshot for bisync delta detection (--direction both only)
     let prev_snapshot = if direction == "both" && !resync {
@@ -78401,6 +78413,10 @@ async fn check_report(
         missing_local,
         missing_remote,
         details,
+        checksum: checksum.then(|| CliChecksumSummary {
+            compared: diff.checksum_compared_count() as u32,
+            unverifiable: diff.checksum_unverifiable_count() as u32,
+        }),
         local_scan,
         remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness {
             list_errors: remote_health.errors,
@@ -78432,6 +78448,9 @@ fn print_check_report(report: &CliCheckReport, local_path: &str, cli: &Cli, form
                 shell_arg(&report.remote_path)
             ),
         });
+        if let Some(checksum) = &report.checksum {
+            doc["checksum"] = serde_json::json!(checksum);
+        }
         report.add_scan_fields(&mut doc);
         print_json(&doc);
     } else {
@@ -78443,6 +78462,9 @@ fn print_check_report(report: &CliCheckReport, local_path: &str, cli: &Cli, form
             report.missing_remote,
             report.elapsed_secs
         );
+        if let Some(checksum) = &report.checksum {
+            print_checksum_fallback_note(checksum.unverifiable as usize, "size", cli.quiet);
+        }
         report.warn_incomplete_scans();
         eprintln!(
             "Next: aeroftp-cli sync --profile {} {} {} --dry-run --json",
@@ -78951,6 +78973,7 @@ async fn cryptcheck_report(
         missing_local,
         missing_remote,
         details,
+        checksum: None,
         local_scan,
         remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness {
             list_errors: remote_health.errors,
@@ -79124,6 +79147,9 @@ async fn cmd_reconcile(
     let unseen_paths = bound.unseen();
     print_scan_bound_summary(reported_links.len(), unseen_paths.len(), cli.quiet);
     let diff = compare_trees(&locals, &remotes, one_way);
+    if checksum {
+        print_checksum_fallback_note(diff.checksum_unverifiable_count(), "size", cli.quiet);
+    }
 
     let matches_group: Vec<serde_json::Value> = diff
         .matches
@@ -124605,6 +124631,138 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .expect("checksum test thread")
             .join()
             .expect("checksum test completed");
+    }
+
+    /// `--checksum` against a backend that gives no checksum compares by size,
+    /// and has to say so: "Differ: 0" alone reads as verified content. As in
+    /// `sync`, the text output says it in one line per run and the JSON
+    /// document in its `checksum` object. The line is absent when every pair
+    /// had its checksum, when there is nothing to compare and when no checksum
+    /// was asked for. Counts and exit code do not change.
+    #[test]
+    fn a_checksum_check_says_when_it_could_only_compare_sizes() {
+        const CHILD: &str = "AEROFTP_TEST_CHECKSUM_FALLBACK_NOTE";
+        if let Ok(run) = std::env::var(CHILD) {
+            let (mode, json) = run.split_once('/').expect("mode/format");
+            let format = if json == "json" {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            };
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            let files: &[(&str, u64)] = if mode == "empty" {
+                &[]
+            } else {
+                &[("a.txt", 4), ("b.txt", 4)]
+            };
+            let mut remote = MemTreeProvider::root_files(files);
+            for (name, size) in files {
+                fixture.local_file(name, *size as usize);
+                if mode == "verified" {
+                    let digest = hash_file_streaming_algo(
+                        HashAlgorithm::Sha256,
+                        &Path::new(&local).join(name),
+                    )
+                    .expect("local digest");
+                    remote.checksums.insert(
+                        format!("/root/{name}"),
+                        HashMap::from([("sha256".to_string(), digest)]),
+                    );
+                }
+            }
+            let cli = Cli {
+                quiet: mode == "quiet",
+                ..test_cli()
+            };
+            let code = if mode == "reconcile" {
+                run_against_remote(remote, || {
+                    cmd_reconcile(
+                        "memory://",
+                        &local,
+                        "/root",
+                        true,
+                        false,
+                        &[],
+                        ReconcileFormat::Summary,
+                        &cli,
+                        format,
+                    )
+                })
+            } else {
+                let checksum = mode != "not-asked";
+                run_against_remote(remote, || {
+                    cmd_check("memory://", &local, "/root", checksum, false, &cli, format)
+                })
+            };
+            assert_eq!(code, 0, "{run}: matching trees still exit 0");
+            return;
+        }
+        let stderr_and_stdout = |run: &str| {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::a_checksum_check_says_when_it_could_only_compare_sizes",
+                    "--nocapture",
+                ])
+                .env(CHILD, run)
+                .output()
+                .expect("run the check fixture");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{run} fixture failed: {stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            (stderr, stdout)
+        };
+        let note = "Note: --checksum: 2 file(s) of the same size have no checksum both sides can compute; compared by size";
+        let notes = |stderr: &str| {
+            let lines: Vec<String> = stderr
+                .lines()
+                .filter(|line| line.contains("Note: --checksum"))
+                .map(str::to_string)
+                .collect();
+            lines
+        };
+
+        // The mode, the files on each side, whether the text output owes the
+        // note, and the JSON `checksum` object as (compared, unverifiable).
+        for (mode, files, noted, summary) in [
+            ("no-checksums", 2, true, Some((0, 2))),
+            ("quiet", 2, false, Some((0, 2))),
+            ("verified", 2, false, Some((2, 0))),
+            ("empty", 0, false, Some((0, 0))),
+            ("not-asked", 2, false, None),
+        ] {
+            let (stderr, _) = stderr_and_stdout(&format!("{mode}/text"));
+            assert!(
+                stderr.contains(&format!("Match: {files}  Differ: 0")),
+                "{mode} stderr: {stderr}"
+            );
+            let expected = if noted {
+                vec![note.to_string()]
+            } else {
+                vec![]
+            };
+            assert_eq!(notes(&stderr), expected, "{mode} stderr: {stderr}");
+
+            let (stderr, stdout) = stderr_and_stdout(&format!("{mode}/json"));
+            assert!(notes(&stderr).is_empty(), "{mode} JSON stderr: {stderr}");
+            let (Some(start), Some(end)) = (stdout.find('{'), stdout.rfind('}')) else {
+                panic!("{mode} printed no JSON document: {stdout}");
+            };
+            let doc: serde_json::Value =
+                serde_json::from_str(&stdout[start..=end]).expect("the check document");
+            assert_eq!(doc["status"], "ok", "{mode}: {doc}");
+            assert_eq!(doc["match_count"], files, "{mode}: {doc}");
+            assert_eq!(doc["differ_count"], 0, "{mode}: {doc}");
+            let expected = summary.map(|(compared, unverifiable)| {
+                serde_json::json!({ "compared": compared, "unverifiable": unverifiable })
+            });
+            assert_eq!(doc.get("checksum"), expected.as_ref(), "{mode}: {doc}");
+        }
+
+        // `reconcile --checksum` decides the same way and says the same line.
+        let (stderr, _) = stderr_and_stdout("reconcile/text");
+        assert_eq!(notes(&stderr), vec![note.to_string()], "stderr: {stderr}");
     }
 
     /// Complete scans of matching trees still report `ok` and exit 0.
