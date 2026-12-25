@@ -29532,6 +29532,27 @@ fn mark_scheduled_tick_done() {
     }
 }
 
+/// A starting worker leaves this much time before its first interval scan: the
+/// app is still loading, and AeroCloud can be paused first.
+const FIRST_INTERVAL_SCAN_DELAY: Duration = Duration::from_secs(60);
+
+/// How long after its start a worker runs the first full scan of the user's
+/// interval, with the scheduler off. The interval runs from the last scan, not
+/// from the start: a computer switched off every evening would never reach the
+/// end of a day-long one. No date, or one in the future (the clock was set
+/// back), is a scan that is due. Never longer than one interval.
+fn first_interval_scan_in(
+    last_scan: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+    interval: Duration,
+) -> Duration {
+    last_scan
+        .and_then(|last| now.signed_duration_since(last).to_std().ok())
+        .map_or(Duration::ZERO, |since| interval.saturating_sub(since))
+        .max(FIRST_INTERVAL_SCAN_DELAY)
+        .min(interval)
+}
+
 /// The `cloud-sync-status` a cycle ends with, and its tray icon. A pause or a
 /// Disable that came while it ran is on file and stays on screen, and a stopped
 /// worker is not `active`.
@@ -29804,8 +29825,20 @@ async fn background_sync_worker(app: Option<AppHandle>) {
     // With the scheduler off, the legacy interval is a deadline: a watcher
     // event used to restart a sleep of the whole interval, so steady editing
     // kept the scan away for good.
-    let mut legacy_next_scan = tokio::time::Instant::now()
-        + Duration::from_secs(cloud_config::load_cloud_config().sync_interval_secs.max(30));
+    let mut legacy_next_scan = {
+        let config = cloud_config::load_cloud_config();
+        // The schedule keeps the date of the last tick across a new setup. The
+        // configuration starts without one: its first scan is due.
+        let last_scan = config
+            .last_sync
+            .and(sync_scheduler::load_sync_schedule().last_sync);
+        tokio::time::Instant::now()
+            + first_interval_scan_in(
+                last_scan,
+                chrono::Utc::now(),
+                Duration::from_secs(config.sync_interval_secs.max(30)),
+            )
+    };
     // A scheduled tick is not taken again before this, whatever the schedule
     // file says: a schedule that cannot be saved must not scan back to back.
     let mut next_tick_not_before = tokio::time::Instant::now();
@@ -33366,6 +33399,121 @@ mod background_sync_quit_guard_tests {
             as_at_startup().await;
             LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
         });
+    }
+
+    #[test]
+    fn the_first_interval_scan_counts_from_the_last_one() {
+        let now = chrono::Utc::now();
+        let day = Duration::from_secs(86_400);
+        let ago = |secs: i64| Some(now - chrono::Duration::seconds(secs));
+        let wait = |last, interval| first_interval_scan_in(last, now, interval).as_secs();
+        assert_eq!(wait(None, day), 60, "never");
+        assert_eq!(wait(ago(3 * 86_400), day), 60, "overdue");
+        assert_eq!(wait(ago(86_400), day), 60, "due now");
+        assert_eq!(wait(ago(86_390), day), 60, "due while the app loads");
+        assert_eq!(wait(ago(6 * 3_600), day), 18 * 3_600, "part of the way");
+        assert_eq!(wait(ago(0), day), 86_400, "just done");
+        assert_eq!(wait(ago(-86_400 * 365), day), 60, "the clock was set back");
+        let short = Duration::from_secs(30);
+        assert_eq!(wait(None, short), 30, "never longer than the interval");
+    }
+
+    /// Start a worker with the scheduler and the startup scan off, on a daily
+    /// interval, and see it scan `after` its start and not before.
+    fn first_interval_scan_runs(
+        case: &str,
+        configured_ago: Option<i64>,
+        ticked_ago: Option<i64>,
+        after: Duration,
+    ) {
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_interval", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("note.txt"), b"note").unwrap();
+            let ago = |secs: Option<i64>| {
+                secs.map(|secs| chrono::Utc::now() - chrono::Duration::seconds(secs))
+            };
+            let mut config = aerocloud_config(dir.path(), "/interval", "srv_interval");
+            config.sync_on_startup = false;
+            config.sync_on_change = false;
+            config.sync_interval_secs = 86_400;
+            config.last_sync = ago(configured_ago);
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                last_sync: ago(ticked_ago),
+                ..Default::default()
+            })
+            .unwrap();
+
+            tokio::time::pause();
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            // Turns of this thread, never an idle one: the paused clock moves
+            // only by the two steps below.
+            let turns = || async {
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The dates above are read with the real clock, a little later.
+            let margin = Duration::from_secs(20);
+            turns().await;
+            tokio::time::advance(after - margin).await;
+            turns().await;
+            assert!(ftp.log.lock().unwrap().is_empty(), "{case}: too early");
+            tokio::time::advance(margin + Duration::from_secs(1)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while ftp.control.received.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: no scan, commands {:?}",
+                    ftp.log.lock().unwrap()
+                );
+                tokio::task::yield_now().await;
+            }
+
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            stop.cancel();
+            worker.await.unwrap();
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
+    /// The app is started every morning and closed every evening: the daily
+    /// scan runs, and changes made elsewhere arrive.
+    #[test]
+    fn a_worker_started_after_the_interval_elapsed_scans() {
+        let days = Some(3 * 86_400);
+        first_interval_scan_runs("overdue", days, days, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_worker_started_within_the_interval_waits_for_its_end() {
+        let hour = Some(3_600);
+        first_interval_scan_runs("an hour ago", hour, hour, Duration::from_secs(23 * 3_600));
+    }
+
+    /// A folder set up again: the date of the schedule is of the one before.
+    #[test]
+    fn a_new_setup_does_not_wait_for_the_interval_of_the_old_one() {
+        first_interval_scan_runs("set up again", None, Some(3_600), Duration::from_secs(60));
     }
 
     /// AeroCloud stopped while the first of two pairs uploads: the second does
