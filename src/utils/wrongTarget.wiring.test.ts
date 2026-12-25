@@ -728,6 +728,8 @@ describe('a planned local-local copy or move whose panels moved before Execute',
             stopCountRef, queuedTargetGuard: () => () => undefined, queuedTargetProblem: () => null,
             pendingUnifiedTransferPlan: pending, setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             activeLocalPanelId: 'local', currentLocalPath: '/c', currentLocalPath2: '/d',
+            // Where the panels are when the files have gone.
+            currentLocalPathRef: { current: '/e' }, currentLocalPath2Ref: { current: '/f' },
             localFiles: [rowX], localFiles2: [], sortedLocalFiles: [rowX], sortedLocalFiles2: [],
             selectedLocalFiles: new Set(['x.txt']), selectedLocalFiles2: new Set(),
             selectedLocalTrees, localRowNameClashes, asLocalFileEntry, setConfirmDialog: vi.fn(),
@@ -736,11 +738,13 @@ describe('a planned local-local copy or move whose panels moved before Execute',
         };
         const execute = new Function(...Object.keys(running), `${runCode}; return executeUnifiedTransferPlan;`)(...Object.values(running)) as () => Promise<void>;
         await execute();
-        return invoke;
+        return { invoke, reloads: [running.loadLocalFiles.mock.calls, running.loadLocalFiles2.mock.calls] };
     };
 
     it.each(['copy', 'move'] as const)('acts on the plan\'s folders and files (%s)', async mode => {
-        const invoke = await runPlanned(mode);
+        const { invoke, reloads } = await runPlanned(mode);
+        // A panel is not taken back to the folder it showed at the start.
+        expect(reloads).toEqual([[['/e']], [['/f']]]);
         const writes = invoke.mock.calls.filter(([command]) => command === 'copy_local_file' || command === 'rename_local_file');
         expect(writes).toEqual([[mode === 'copy' ? 'copy_local_file' : 'rename_local_file', { from: '/a/a.txt', to: '/b/a.txt', overwrite: false }]]);
         // The overwrite check read the plan's target folder, not the panel's.
@@ -750,7 +754,7 @@ describe('a planned local-local copy or move whose panels moved before Execute',
     // CodeRabbit CLI on this delta: a Stop while the plan lists its target
     // folder still let the files go after the listing.
     it.each(['copy', 'move'] as const)('starts no %s when Stop lands during the target listing', async mode => {
-        const invoke = await runPlanned(mode, stopCount => { stopCount.current += 1; });
+        const { invoke } = await runPlanned(mode, stopCount => { stopCount.current += 1; });
         expect(invoke.mock.calls.filter(([command]) => command === 'copy_local_file' || command === 'rename_local_file')).toEqual([]);
     });
 });
