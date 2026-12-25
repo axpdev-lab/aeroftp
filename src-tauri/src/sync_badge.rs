@@ -416,24 +416,6 @@ impl SyncStateTracker {
         });
     }
 
-    /// The state Explorer shows outside the Store build, which has a mark for
-    /// synced and one for not synced, and none for no emblem. Something left
-    /// out is not synced, nor is the folder around it. A link on this computer
-    /// leaves that folder synced: not synced would never end.
-    #[cfg(any(windows, test))]
-    fn explorer_state(&mut self, path: &Path) -> Option<SyncBadgeState> {
-        let state = self.get_state(path)?;
-        let holds_back = |(left, is_link): (&PathBuf, &bool)| {
-            path.starts_with(left) || (!is_link && left.starts_with(path))
-        };
-        Some(match state {
-            SyncBadgeState::Synced if self.left_out.values().flatten().any(holds_back) => {
-                SyncBadgeState::Ignored
-            }
-            state => state,
-        })
-    }
-
     /// Clear all tracked states
     fn clear_all(&mut self) {
         self.left_out.clear();
@@ -1474,7 +1456,7 @@ async fn notify_update(path: &Path) {
     }
     if let Some(state) = {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-        tracker.explorer_state(path)
+        tracker.get_state(path)
     } {
         if let Err(e) = crate::cloud_filter_badge::set_cloud_sync_state(path, state) {
             warn!("Cloud Filter badge update failed for {:?}: {}", path, e);
@@ -1870,40 +1852,6 @@ mod tests {
         assert_eq!(tracker.status_of(&album), "NOP", "no pairs: the main one");
         tracker.keep_left_out_of(&[pair("one")]);
         assert_eq!(tracker.status_of(&album), "OK", "pairs sync in its place");
-    }
-
-    /// Explorer has no "no emblem": a folder is not synced around a name the
-    /// server holds twice, and stays synced around a link, whose "not synced"
-    /// would never end.
-    #[test]
-    fn a_link_does_not_leave_its_folder_unsynced_in_explorer() {
-        let root = PathBuf::from("/cloud");
-        let mut tracker = SyncStateTracker::new();
-        tracker.left_out.insert(
-            None,
-            HashMap::from([
-                (root.join("album/link"), true),
-                (root.join("papers/twice.txt"), false),
-            ]),
-        );
-        for (path, state) in [
-            ("album", SyncBadgeState::Synced),
-            ("album/link", SyncBadgeState::Ignored),
-            ("papers", SyncBadgeState::Ignored),
-            ("papers/twice.txt", SyncBadgeState::Ignored),
-            ("papers/one.txt", SyncBadgeState::Synced),
-            ("", SyncBadgeState::Ignored),
-        ] {
-            let path = root.join(path);
-            assert_eq!(tracker.explorer_state(&path), None, "{path:?}: not tracked");
-            tracker.set_state(path.clone(), SyncBadgeState::Synced);
-            assert_eq!(tracker.explorer_state(&path), Some(state), "{path:?}");
-        }
-        tracker.set_state(root.join("album"), SyncBadgeState::Error);
-        assert_eq!(
-            tracker.explorer_state(&root.join("album")),
-            Some(SyncBadgeState::Error)
-        );
     }
 }
 
