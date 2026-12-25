@@ -1363,8 +1363,8 @@ class TestMemoryCapPolicy(unittest.TestCase):
         " --skip batch_dag_respects_file_slot_concurrency"
         " --skip batch_dag_independent_file_overlap_for_enabled_executor"
         " --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool",
-        "cargo llvm-cov report --lcov --output-path lcov.info",
-        "cargo llvm-cov report --summary-only --fail-under-lines 10 | tee coverage-summary.txt",
+        "cargo llvm-cov report --failure-mode all --lcov --output-path lcov.info",
+        "cargo llvm-cov report --failure-mode all --summary-only --fail-under-lines 10 | tee coverage-summary.txt",
     ]
     LINUX_VALIDATE_BUILD = [
         "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test --locked --no-run --jobs 1",
