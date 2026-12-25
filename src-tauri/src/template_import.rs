@@ -3750,6 +3750,87 @@ override.no_check_certificate = true
         }
     }
 
+    /// What signs in after an import over a saved Telnyx profile: its key, the
+    /// one profile in the list, and the encryption overlay the user added.
+    fn assert_telnyx_key_kept(env: &TestVaultEnv, case: &str, stored: &[Value], overlay_key: &str) {
+        assert_eq!(stored.len(), 1, "{case}");
+        assert_eq!(stored[0]["id"], TELNYX_ID, "{case}");
+        assert_eq!(stored[0]["hasStoredCredential"], true, "{case}");
+        assert_eq!(
+            env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
+            "KEY123",
+            "{case}"
+        );
+        assert_eq!(
+            env.store.get(overlay_key).unwrap(),
+            "overlay-pass",
+            "{case}"
+        );
+    }
+
+    /// CodeRabbit on #1771: a template with the label of the saved key and only
+    /// the placeholder beside it brings no secret, so the key stays in the vault.
+    #[test]
+    fn a_telnyx_template_with_only_the_placeholder_keeps_the_saved_key() {
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        let env = TestVaultEnv::new();
+        let (_, overlay_key) =
+            save_telnyx_profile(&env, &telnyx_template("KEY123", "telnyx"), &label);
+        let template = telnyx_template(&label, "telnyx");
+        let done =
+            apply_template_for_user(&env.store, env.user_id, &template, &overwriting()).unwrap();
+        assert_eq!(done.applied[0].profile_id, TELNYX_ID);
+        assert!(done.applied[0].has_stored_credential);
+        assert_telnyx_key_kept(&env, "template", &done.stored, &overlay_key);
+    }
+
+    /// The same for a backup, whatever the user name: the label, one the user
+    /// typed, none, or the key itself saved there with the placeholder.
+    #[test]
+    fn a_telnyx_backup_with_only_the_placeholder_keeps_the_saved_key() {
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        for (saved_name, vaulted, name) in [
+            (label.as_str(), "KEY123", label.as_str()),
+            ("mine", "KEY123", "mine"),
+            ("", "KEY123", ""),
+            ("KEY123", "telnyx", label.as_str()),
+        ] {
+            let case = format!("{saved_name:?} with {vaulted}");
+            let env = TestVaultEnv::new();
+            let (saved, overlay_key) =
+                save_telnyx_profile(&env, &telnyx_template("KEY123", "telnyx"), saved_name);
+            user_partitions::store_imported_credential_for_user(
+                &env.store,
+                env.user_id,
+                &format!("server_{TELNYX_ID}"),
+                None,
+                vaulted,
+            )
+            .unwrap();
+            let mut server: ServerProfileExport = serde_json::from_value(saved).unwrap();
+            server.username = name.to_string();
+            server.credential = Some("telnyx".to_string());
+            let file = env.dir.path().join("telnyx.aeroftp");
+            crate::profile_export::export_profiles(
+                vec![server],
+                HashMap::new(),
+                "pw-12345678",
+                &file,
+            )
+            .unwrap();
+            let report = crate::import_server_profiles_blocking(
+                file.to_string_lossy().into_owned(),
+                "pw-12345678".to_string(),
+                ExistingProfileMode::Overwrite,
+                &RelaxationPolicy::ResetAll,
+                None,
+                env.user_id,
+            )
+            .unwrap();
+            assert_telnyx_key_kept(&env, &case, &report.stored, &overlay_key);
+        }
+    }
+
     /// A profile saved with its Telnyx key as the user name is the same account
     /// as the template's: importing it again keeps the encryption overlay and
     /// every secret stored for the profile, and moves the key into its secret.
