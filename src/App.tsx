@@ -2763,10 +2763,10 @@ const App: React.FC = () => {
     adoptOpenedCloudFolder,
   } = useCloudSync({
     activityLog, humanLog, t, checkForUpdate, isAppLocked,
-    onSyncComplete: () => {
-      // Refresh both panels after AeroCloud sync completes
-      loadRemoteFiles(undefined, true);
-      loadLocalFiles(currentLocalPath);
+    filePanels: {
+      isConnected,
+      refreshRemote: () => { void loadRemoteFiles(undefined, true); },
+      refreshLocal: () => { void loadLocalFiles(currentLocalPath); },
     },
   });
 

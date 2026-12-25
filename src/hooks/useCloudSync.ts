@@ -32,8 +32,9 @@ interface UseCloudSyncOptions {
   t: (key: string, params?: Record<string, string | number>) => string;
   checkForUpdate: (manual?: boolean) => void;
   isAppLocked: boolean;
-  /** Called after sync completes: use to refresh file panels */
-  onSyncComplete?: () => void;
+  /** The file panels a cycle refreshes when it ends: the remote one only
+   *  while a server is open, as a cycle needs none. */
+  filePanels?: { isConnected: boolean; refreshRemote: () => void; refreshLocal: () => void };
 }
 
 /**
@@ -174,8 +175,8 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   };
 
   // Refs for callbacks to avoid stale closures without re-subscribing
-  const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete });
-  useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete }; });
+  const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels });
+  useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels }; });
   // Shared per-window recovery notice session and retry driver across
   // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
   // (`preservedBackups`), and mount-time `list_pending_cloud_recovery_backup_notices`.
@@ -440,8 +441,9 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         }
       }
 
-      // Refresh file panels after sync
-      callbacksRef.current.onSyncComplete?.();
+      const { filePanels } = callbacksRef.current;
+      if (filePanels?.isConnected) filePanels.refreshRemote();
+      filePanels?.refreshLocal();
     });
 
     // Surface any durable recovery backup notices persisted before UI mount or

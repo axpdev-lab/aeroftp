@@ -1396,6 +1396,38 @@ describe('the AeroCloud identity is set by one function per source', () => {
     const status = (value: string) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { status: value, message: '' } }));
     const at = (folder: string, more: Record<string, unknown> = {}) => ({ enabled: true, server_profile_id: 'srv_a', local_folder: '/l', remote_folder: folder, ...more });
 
+    it('reads the remote list again after a cycle only while a server is open, and the local folder always', async () => {
+        const refreshRemote = vi.fn();
+        const refreshLocal = vi.fn();
+        const Panels = ({ isConnected }: { isConnected: boolean }) => {
+            useCloudSync({
+                activityLog: { log: vi.fn(), updateEntry: vi.fn() } as never,
+                humanLog: { logRaw: vi.fn() } as never,
+                t: (key: string) => key,
+                checkForUpdate: vi.fn(),
+                isAppLocked: true,
+                filePanels: { isConnected, refreshRemote, refreshLocal },
+            });
+            return null;
+        };
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockResolvedValue(null);
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        const server = (isConnected: boolean) => React.act(async () => root!.render(<Panels isConnected={isConnected} />));
+        await server(false);
+        // The listener of the mount: it must not keep the connection of that moment.
+        const ended = mocks.listeners.get('cloud_sync_complete')!;
+        const cycle = async () => {
+            await React.act(async () => ended({ payload: { errors: [], uploaded: 0, downloaded: 1, skipped: 0, deleted: 0, conflicts: 0 } }));
+            return [refreshRemote.mock.calls.length, refreshLocal.mock.calls.length];
+        };
+        expect(await cycle()).toEqual([0, 1]);
+        await server(true);
+        expect(await cycle()).toEqual([1, 2]);
+        await server(false);
+        expect(await cycle()).toEqual([1, 3]);
+    });
+
     it('says in the activity history how much a cycle left out', async () => {
         const log = vi.fn();
         const History = () => {
