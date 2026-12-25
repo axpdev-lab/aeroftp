@@ -219,11 +219,13 @@ fn answer_names_tags(status: StatusCode, body: &str) -> Option<bool> {
         return tag_set(body).ok().map(|tags| !tags.is_empty());
     }
     // This object has no tag set, or this server has no tags at all.
-    let none = status == StatusCode::NOT_IMPLEMENTED
-        || matches!(
-            s3_error_code(body),
-            Some("NoSuchTagSet" | "NoSuchTagSetError" | "NotImplemented")
-        );
+    let none = matches!(
+        status,
+        StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED
+    ) || matches!(
+        s3_error_code(body),
+        Some("NoSuchTagSet" | "NoSuchTagSetError" | "NotImplemented" | "MethodNotAllowed")
+    );
     none.then_some(false)
 }
 
@@ -4371,11 +4373,11 @@ impl S3Provider {
             Some(false) => Ok(()),
             Some(true) => Err(ProviderError::Other(format!(
                 "{shown} has tags, and this server does not show them on a copy: a rename could \
-                 lose them, so nothing was copied or deleted"
+                 lose them, so this file was not copied, and its original is still there"
             ))),
             None => Err(ProviderError::Other(format!(
                 "the server did not say whether {shown} has tags (HTTP {}): a rename could lose \
-                 them, so nothing was copied or deleted",
+                 them, so this file was not copied, and its original is still there",
                 status.as_u16()
             ))),
         }
@@ -20687,6 +20689,8 @@ mod tests {
             (404, "<Error><Code>NoSuchTagSet</Code></Error>"),
             (400, "<Error><Code>NotImplemented</Code></Error>"),
             (501, ""),
+            (405, ""),
+            (400, "<Error><Code>MethodNotAllowed</Code></Error>"),
         ] {
             let (renamed, log) = rename_without_a_tag_count(answer).await;
             assert!(renamed.is_ok(), "{answer:?}: {renamed:?} {log:?}");
@@ -20707,6 +20711,8 @@ mod tests {
         .await;
         let message = renamed.expect_err("tags would be lost").to_string();
         assert!(message.contains("src.md has tags"), "{message}");
+        // Of this file only: in a folder, others may be copied already.
+        assert!(message.contains("this file was not copied"), "{message}");
         assert_only_the_refused_copy_was_written(&log);
     }
 
@@ -20717,6 +20723,7 @@ mod tests {
         for answer in [
             (403, "<Error><Code>AccessDenied</Code></Error>"),
             (404, "<Error><Code>NoSuchKey</Code></Error>"),
+            (400, "<Error><Code>InvalidRequest</Code></Error>"),
             // A 5xx that is not sent again, so the test does not wait.
             (505, "<Error><Code>InternalError</Code></Error>"),
             (200, "hello"),
@@ -20725,6 +20732,7 @@ mod tests {
             let (renamed, log) = rename_without_a_tag_count(answer).await;
             let message = renamed.expect_err("nothing is known").to_string();
             assert!(message.contains("did not say whether"), "{message}");
+            assert!(message.contains("this file was not copied"), "{message}");
             assert!(message.contains(&format!("HTTP {}", answer.0)), "{message}");
             assert_only_the_refused_copy_was_written(&log);
         }
