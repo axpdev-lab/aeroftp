@@ -25,9 +25,9 @@ afterEach(async () => {
     host.remove();
 });
 
-const show = (message: Partial<Message>, isStreamingRow = false) => act(async () => root.render(h(ChatMessageRow, {
+const show = (message: Partial<Message>, isStreamingRow = false, ct: Record<string, string> = {}) => act(async () => root.render(h(ChatMessageRow, {
     message: { id: 'm', role: 'assistant', content: 'hi', timestamp: new Date(0), ...message },
-    ct: {}, t: (key: string) => key, isStreamingRow, isExpanded: false, isCopied: false, isExecutingPlan: false,
+    ct, t: (key: string) => key, isStreamingRow, isExpanded: false, isCopied: false, isExecutingPlan: false,
     onToggleExpand: () => {}, onCopy: () => {}, onFork: () => {}, onExecutePlan: async () => {},
     getProviderIcon: () => null, isTransferPlanResultData: () => false, TransferPlanReview: () => null,
 } as unknown as ComponentProps<typeof ChatMessageRow>)));
@@ -37,6 +37,16 @@ it('names the tool above its output', async () => {
     const text = host.textContent!;
     expect(text).toContain('local_read');
     expect(text.indexOf('local_read')).toBeLessThan(text.indexOf('the output'));
+});
+
+it('shows the thinking in the colours of the theme', async () => {
+    await show({ thinking: 'the thinking' }, true, { textSecondary: 'theme-text', textHover: 'theme-hover', border: 'theme-border', bgHalf: 'theme-bg' });
+    const label = [...host.querySelectorAll('button')].find(button => button.textContent!.includes('ai.thinkingBlock.thinking'))!;
+    const block = label.parentElement!;
+    expect(block.textContent, 'setup: it is open').toContain('the thinking');
+    expect([...label.classList]).toEqual(expect.arrayContaining(['theme-text', 'theme-hover']));
+    expect([...block.classList]).toEqual(expect.arrayContaining(['theme-border', 'theme-bg']));
+    expect(block.outerHTML).not.toMatch(/(?:text|bg|border)-gray-/);
 });
 
 describe('a long message', () => {
