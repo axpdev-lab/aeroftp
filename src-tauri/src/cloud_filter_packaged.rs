@@ -54,8 +54,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE, WRITE_DAC,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Ioctl::{
@@ -1491,6 +1491,54 @@ fn open_existing_handle(
     Ok(SafeHandle(handle))
 }
 
+/// Opens an existing item, never through a link, to change its cloud state.
+///
+/// Windows refuses write access to the data of a read-only file, and the Cloud
+/// Filter calls accept `WRITE_DAC` in its place. That is asked for only after a
+/// refusal, so every other item is opened as before, and the read-only
+/// attribute is never lifted: a stop halfway would leave the file changed.
+fn open_for_cloud_change(
+    path: &Path,
+    extra_access: u32,
+    share_mode: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> Result<SafeHandle, String> {
+    let h_path = path_hstring(path)?;
+    let open = |access: u32| {
+        // SAFETY: h_path outlives the call, OPEN_EXISTING cannot create or
+        // truncate, and the handle is moved into SafeHandle at once.
+        unsafe {
+            CreateFileW(
+                &h_path,
+                access | extra_access,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | flags,
+                None,
+            )
+        }
+        .map(SafeHandle)
+    };
+    match open(GENERIC_READ.0 | GENERIC_WRITE.0) {
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            open(GENERIC_READ.0 | WRITE_DAC.0)
+        }
+        opened => opened,
+    }
+    .map_err(|e| format!("CreateFileW failed for {path:?}: {e}"))
+}
+
+/// [`open_for_cloud_change`] for the calls that let others use the item.
+fn open_shared_for_cloud_change(path: &Path) -> Result<SafeHandle, String> {
+    open_for_cloud_change(
+        path,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS,
+    )
+}
+
 fn path_dir_identity(path: &Path) -> Result<DirIdentity, String> {
     let handle = open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -1999,15 +2047,11 @@ fn convert_to_placeholder(
     let identity = placeholder_identity_bytes(&relative_identity_path(root, path));
     let identity_len = u32::try_from(identity.len())
         .map_err(|_| format!("placeholder identity is too long for {path:?}"))?;
-    let handle = open_existing_handle(
-        path,
-        GENERIC_READ.0 | GENERIC_WRITE.0,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    )?;
+    let handle = open_shared_for_cloud_change(path)?;
     let flags = CF_CONVERT_FLAGS(convert_placeholder_flags(is_dir, mark_in_sync));
     let mut usn: i64 = 0;
-    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle with read/write
-    // access. identity is live for the call, usn is writable, and no overlapped
+    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle opened for this
+    // change. identity is live for the call, usn is writable, and no overlapped
     // operation or delete-on-close behavior is requested.
     let result = unsafe {
         CfConvertToPlaceholder(
@@ -2043,12 +2087,8 @@ fn set_in_sync_state(path: &Path, state: CF_IN_SYNC_STATE) -> Result<(), String>
 }
 
 fn set_pin_state(path: &Path, state: CF_PIN_STATE, flags: CF_SET_PIN_FLAGS) -> Result<(), String> {
-    let handle = open_existing_handle(
-        path,
-        GENERIC_READ.0 | GENERIC_WRITE.0,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    )?;
-    // SAFETY: handle.0 is a live no-follow handle with read/write access. The
+    let handle = open_shared_for_cloud_change(path)?;
+    // SAFETY: handle.0 is a live no-follow handle opened for this change. The
     // synchronous call receives no overlapped pointer and the handle closes on drop.
     unsafe {
         CfSetPinState(handle.0, state, flags, None)
@@ -2076,12 +2116,8 @@ fn pin_entries_non_recursive(entries: &[TreeEntry]) -> Result<(), String> {
 /// already-plain HRESULT is accepted; any real failure aborts unregister so
 /// Pinned attributes are never stranded permanently.
 fn clear_pin_state_for_restore(path: &Path) -> Result<(), String> {
-    let handle = open_existing_handle(
-        path,
-        GENERIC_READ.0 | GENERIC_WRITE.0,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    )?;
-    // SAFETY: handle.0 is a live no-follow handle with read/write access.
+    let handle = open_shared_for_cloud_change(path)?;
+    // SAFETY: handle.0 is a live no-follow handle opened for this change.
     let result = unsafe {
         CfSetPinState(
             handle.0,
@@ -2100,13 +2136,9 @@ fn clear_pin_state_for_restore(path: &Path) -> Result<(), String> {
 }
 
 fn revert_placeholder(path: &Path) -> Result<RevertDisposition, String> {
-    let handle = open_existing_handle(
-        path,
-        GENERIC_READ.0 | GENERIC_WRITE.0,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    )?;
-    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle with read/write
-    // access. CfRevertPlaceholder does not receive a delete or truncate disposition.
+    let handle = open_shared_for_cloud_change(path)?;
+    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle opened for this
+    // change. CfRevertPlaceholder does not receive a delete or truncate disposition.
     let result = unsafe { CfRevertPlaceholder(handle.0, CF_REVERT_FLAG_NONE, None) };
     match result {
         Ok(()) => Ok(RevertDisposition::Reverted),
@@ -2212,37 +2244,18 @@ fn certify_single_verified_entry(
         .usn
         .expect("checked by has_authoritative_windows_proof");
 
-    let h_path = path_hstring(&item_path)?;
-    let (desired_access, share_mode, flags) = if entry.is_dir {
+    let (share_mode, flags) = if entry.is_dir {
         (
-            GENERIC_READ.0 | GENERIC_WRITE.0 | FILE_WRITE_ATTRIBUTES.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS,
         )
     } else {
         // Exclusive write/delete protection prevents any edit or replacement
-        // between proof check, placeholder conversion, and CfSetInSyncState.
-        (
-            GENERIC_READ.0 | GENERIC_WRITE.0 | FILE_WRITE_ATTRIBUTES.0,
-            FILE_SHARE_READ,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-        )
+        // between proof check, placeholder conversion, and CfSetInSyncState. It
+        // comes from the share mode, so a read-only file has it too.
+        (FILE_SHARE_READ, FILE_FLAGS_AND_ATTRIBUTES(0))
     };
-    // SAFETY: h_path is alive, OPEN_EXISTING never creates/truncates, and
-    // no-follow prevents symlink/junction redirection.
-    let raw = unsafe {
-        CreateFileW(
-            &h_path,
-            desired_access,
-            share_mode,
-            None,
-            OPEN_EXISTING,
-            flags,
-            None,
-        )
-        .map_err(|e| format!("CreateFileW failed for {item_path:?}: {e}"))?
-    };
-    let handle = SafeHandle(raw);
+    let handle = open_for_cloud_change(&item_path, FILE_WRITE_ATTRIBUTES.0, share_mode, flags)?;
 
     let Some((current_proof, actual_is_dir, is_placeholder)) = read_handle_proof(handle.0) else {
         return Err(format!(
@@ -2271,7 +2284,7 @@ fn certify_single_verified_entry(
             .map_err(|_| format!("placeholder identity is too long for {item_path:?}"))?;
         // Convert WITHOUT MARK_IN_SYNC, on the handle the proof was checked on.
         let convert_flags = CF_CONVERT_FLAGS(convert_placeholder_flags(entry.is_dir, false));
-        // SAFETY: handle.0 is live and has write access, and identity outlives
+        // SAFETY: handle.0 is live and opened for this change, and identity outlives
         // the synchronous call with the length taken from the same slice.
         let converted = unsafe {
             CfConvertToPlaceholder(
@@ -2301,7 +2314,7 @@ fn certify_single_verified_entry(
         }
     }
 
-    // SAFETY: handle.0 is a live no-follow handle with write access; no USN and
+    // SAFETY: handle.0 is a live no-follow handle opened for this change; no USN and
     // no overlapped pointer are passed to these synchronous calls.
     unsafe {
         CfSetInSyncState(
@@ -4802,6 +4815,166 @@ mod windows_tests {
             std::fs::read(root.join("edited.txt")).unwrap(),
             b"EDITED.txt"
         );
+    }
+
+    /// The certification of `name` under `root`, with the proof it has now.
+    fn certify_now(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+        let rules = PackagedExclusionRuleSet {
+            excluded_folders: Vec::new(),
+            exclude_patterns: Vec::new(),
+        };
+        let filter = CombinedSyncTreeFilter {
+            filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
+            fail_closed: false,
+        };
+        let entry = VerifiedLocalEntry {
+            relative_path: name.to_string(),
+            is_dir: false,
+            proof: capture_local_proof(&root.join(name)).unwrap(),
+        };
+        let root_id = path_dir_identity(root).unwrap().1;
+        certify_single_verified_entry(root, root_id, &entry, &filter)
+    }
+
+    /// Read-only files made by a test, writable again at its end so that its
+    /// folder can go.
+    struct ReadOnlyFiles(Vec<PathBuf>);
+
+    impl ReadOnlyFiles {
+        const TIME: filetime::FileTime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+
+        fn create(root: &Path, names: &[&str]) -> Self {
+            let files = Self(names.iter().map(|name| root.join(name)).collect());
+            for file in &files.0 {
+                std::fs::write(file, b"mine").unwrap();
+                filetime::set_file_mtime(file, Self::TIME).unwrap();
+                // The archive bit of a new file stays: Windows sets it anyway
+                // when it reverts a placeholder, a writable one too.
+                let read_only = file_attributes(file).unwrap() | FILE_ATTRIBUTE_READONLY.0;
+                set_file_attributes(file, read_only).unwrap();
+            }
+            files
+        }
+
+        /// Content and time are as created, and the file is still read-only.
+        fn assert_kept(&self, when: &str) {
+            for file in &self.0 {
+                let attributes = file_attributes(file).unwrap();
+                let read_only = attributes & FILE_ATTRIBUTE_READONLY.0 != 0;
+                assert!(read_only, "{when}: {file:?}");
+                assert_eq!(std::fs::read(file).unwrap(), b"mine", "{when}: {file:?}");
+                let meta = std::fs::metadata(file).unwrap();
+                let time = filetime::FileTime::from_last_modification_time(&meta);
+                assert_eq!(time, Self::TIME, "{when}: {file:?}");
+            }
+        }
+    }
+
+    impl Drop for ReadOnlyFiles {
+        fn drop(&mut self) {
+            for file in &self.0 {
+                let writable = file_attributes(file)
+                    .and_then(|now| set_file_attributes(file, now & !FILE_ATTRIBUTE_READONLY.0));
+                if let Err(e) = writable {
+                    eprintln!("cleanup: {e}");
+                }
+            }
+        }
+    }
+
+    /// Windows gives no write access to a read-only file: each cloud change
+    /// opens it all the same and leaves it as it was. Without a sync root the
+    /// calls themselves have nothing to change.
+    #[test]
+    fn a_read_only_file_is_opened_for_every_cloud_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = ReadOnlyFiles::create(root, &["file.txt"]);
+        let file = &files.0[0];
+        let outcomes = [
+            convert_to_placeholder(root, file, false, false).map(|_| ()),
+            set_pin_state(file, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE),
+            clear_pin_state_for_restore(file),
+            revert_placeholder(file).map(|_| ()),
+            certify_now(root, "file.txt").map(|_| ()),
+        ];
+        println!("{outcomes:#?}");
+        for (call, outcome) in outcomes.iter().enumerate() {
+            let refused = matches!(outcome, Err(e) if e.contains("CreateFileW"));
+            assert!(!refused, "call {call}: {outcome:?}");
+        }
+        files.assert_kept("after every call");
+    }
+
+    /// A writer that opened the file before it became read-only still keeps it
+    /// from being certified.
+    #[test]
+    fn a_read_only_file_with_a_writer_is_not_certified() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        set_file_attributes(&file, FILE_ATTRIBUTE_READONLY.0).unwrap();
+        let _files = ReadOnlyFiles(vec![file.clone()]);
+
+        let refused = certify_now(dir.path(), "file.txt").unwrap_err();
+        assert!(refused.contains("0x80070020"), "{refused}");
+        drop(writer);
+    }
+
+    /// On a real sync root, read-only files are registered, certified, pinned
+    /// and restored, one of them made read-only only once it is a placeholder.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_read_only_files_are_registered_and_restored() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        // Registered first, so that it goes last: the files are writable by then.
+        let _registered = LiveSyncRoot::register(root);
+        std::fs::write(root.join("later.txt"), b"mine").unwrap();
+        filetime::set_file_mtime(root.join("later.txt"), ReadOnlyFiles::TIME).unwrap();
+        let mut files = ReadOnlyFiles::create(root, &["file.txt"]);
+        let before = file_attributes(&files.0[0]).unwrap();
+        let root_id = path_dir_identity(root).unwrap().1;
+        let walk = || {
+            let _exposed = exposed();
+            collect_tree_entries(root, root, root_id, None, TreeWalkMode::Restore).unwrap()
+        };
+
+        assert_eq!(
+            convert_unconverted_for_registration(root, &mut walk()),
+            Ok(2)
+        );
+        let later = root.join("later.txt");
+        let now = {
+            let _exposed = exposed();
+            file_attributes(&later).unwrap()
+        };
+        set_file_attributes(&later, now | FILE_ATTRIBUTE_READONLY.0).unwrap();
+        files.0.push(later);
+        files.assert_kept("registered");
+        assert!(walk().iter().all(|entry| entry.is_placeholder));
+
+        assert_eq!(pin_entries_non_recursive(&walk()), Ok(()));
+        for file in &files.0 {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert_eq!(certify_now(root, name), Ok(Some(file.clone())));
+            assert!(is_marked_in_sync(file), "{name}");
+        }
+        files.assert_kept("pinned and certified");
+
+        assert_eq!(clear_pin_state_for_restore(root), Ok(()));
+        for file in &files.0 {
+            assert!(matches!(
+                revert_placeholder(file),
+                Ok(RevertDisposition::Reverted)
+            ));
+        }
+        files.assert_kept("restored");
+        assert!(walk().iter().all(|entry| !entry.is_placeholder));
+        for file in &files.0 {
+            assert_eq!(file_attributes(file).unwrap(), before, "{file:?}");
+        }
     }
 
     const PINNED: u32 = FILE_ATTRIBUTE_PINNED.0;
