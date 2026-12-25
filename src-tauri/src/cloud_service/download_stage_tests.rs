@@ -171,23 +171,28 @@ fn a_file_with_another_number_is_another_one_where_the_disk_keeps_numbers() {
             let _ = std::fs::remove_dir_all(folder);
             std::fs::create_dir(folder).unwrap();
             std::fs::write(folder.join("note.txt"), "old").unwrap();
-            filetime::set_file_mtime(folder.join("note.txt"), time).unwrap();
         };
+        let change = |folder: &Path| filetime::set_file_mtime(folder.join("note.txt"), time);
         let changed = |path: &Path| {
             let meta = std::fs::metadata(path).unwrap();
             (meta.ctime(), meta.ctime_nsec())
         };
-        // The two are written in one clock tick, or one tick apart.
+        // The last changes of the two follow one another with nothing between
+        // them, or a pause: on a busy machine a clock tick can end while a whole
+        // file is written. Each attempt takes new files, as Linux may give a
+        // finer time to one whose time was read.
         let as_wanted = (0..200).any(|_| {
+            write(&docs);
+            write(&other);
             let (first, second) = match order {
                 std::cmp::Ordering::Less => (&other, &docs),
                 _ => (&docs, &other),
             };
-            write(first);
+            change(first).unwrap();
             if order != std::cmp::Ordering::Equal {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            write(second);
+            change(second).unwrap();
             changed(&other.join("note.txt")).cmp(&changed(&to)) == order
         });
         assert!(as_wanted, "setup, {case}");
