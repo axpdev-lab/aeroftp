@@ -309,6 +309,7 @@ import { shouldPersistUsedScan } from './utils/usedScanPersist';
 import { usedScanBoundKey } from './utils/usedScanBound';
 import type { UpdateVerificationInfo } from './utils/updateVerification';
 import { updateInstallFailure } from './utils/updateInstallError';
+import { localFolderHere, localRootOf } from './utils/localStartFolder';
 import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
@@ -8015,13 +8016,21 @@ const App: React.FC = () => {
       : maxConcurrentTransfers,
   });
 
+  // The folder AeroFile opens on. With none yet, the start-up listing still
+  // running picks it; after a start-up that opened none, it is the home
+  // folder: '/' is no absolute path on Windows ("Path must be absolute").
+  const showLocalFolder = useCallback(async () => {
+    if (!currentLocalPath && !localFilesInitDone.current) return;
+    await loadLocalFiles(currentLocalPath || await homeDir().catch(() => '/'));
+  }, [currentLocalPath, loadLocalFiles]);
+
   // AeroFile toggle: shared between StatusBar, IntroHub header, and View > AeroFile menu
   const handleToggleAeroFile = useCallback(async () => {
     if (showConnectionScreen) {
       setShowConnectionScreen(false);
       setActivePanel('local');
       setShowSidebar(true);
-      await loadLocalFiles(currentLocalPath || '/');
+      await showLocalFolder();
     } else if (isConnected) {
       setShowRemotePanel(prev => {
         if (prev) { setActivePanel('local'); setShowSidebar(true); }
@@ -8034,7 +8043,7 @@ const App: React.FC = () => {
       // button is a true open/close toggle rather than acting like the Places button.
       setShowConnectionScreen(true);
     }
-  }, [showConnectionScreen, isConnected, currentLocalPath, loadLocalFiles]);
+  }, [showConnectionScreen, isConnected, showLocalFolder]);
   useLayoutEffect(() => { handleToggleAeroFileRef.current = handleToggleAeroFile; }, [handleToggleAeroFile]);
 
   // Listen for View > AeroFile menu event
@@ -8128,6 +8137,15 @@ const App: React.FC = () => {
     if (localFilesInitStarted.current) return;
     localFilesInitStarted.current = true;
     (async () => {
+      const home = await homeDir().catch(() => null);
+      // `loadLocalFiles` reports a failure by answering false, it does not
+      // throw: a saved folder that is gone must lead to the next choice, or the
+      // panel stays empty. Unless the user opened a folder meanwhile.
+      const taken = () => currentLocalPathRef.current !== '' || loadLocalPendingRef.current !== null;
+      const openSaved = async (saved: string) => {
+        const folder = home ? localFolderHere(saved, home) : saved;
+        return (folder !== null && await loadLocalFiles(folder)) || taken();
+      };
       // Check for saved settings with defaultLocalPath or last visited folder
       try {
         const parsed = await secureGetWithFallback<Record<string, unknown>>('app_settings', SETTINGS_KEY);
@@ -8135,25 +8153,19 @@ const App: React.FC = () => {
 
           // If rememberLastFolder is enabled, try to load last visited folder
           if (parsed.rememberLastFolder === true && typeof parsed.lastLocalPath === 'string') {
-            try {
-              await loadLocalFiles(parsed.lastLocalPath);
-              return;
-            } catch { /* Fall through to next option */ }
+            if (await openSaved(parsed.lastLocalPath)) return;
           }
 
           // Try defaultLocalPath from settings
           if (typeof parsed.defaultLocalPath === 'string' && parsed.defaultLocalPath.length > 0) {
-            try {
-              await loadLocalFiles(parsed.defaultLocalPath);
-              return;
-            } catch { /* Fall through to next option */ }
+            if (await openSaved(parsed.defaultLocalPath)) return;
           }
         }
       } catch { /* Fall through to default */ }
 
       // Default: try home directory, then downloads
-      try { await loadLocalFiles(await homeDir()); }
-      catch { try { await loadLocalFiles(await downloadDir()); } catch { } }
+      if (taken() || (home && await loadLocalFiles(home)) || taken()) return;
+      try { await loadLocalFiles(await downloadDir()); } catch { }
     })().finally(() => {
       localFilesInitDone.current = true;
       setLocalFilesBootstrapped(true);
@@ -9597,7 +9609,7 @@ const App: React.FC = () => {
       }
       // Navigate to initial local directory if specified
       if (oauthLocalDir) {
-        await changeLocalDirectory(oauthLocalDir);
+        oauthLocalDir = await safeChangeLocalDirectory(oauthLocalDir);
       }
       // Create session: profile name titles the tab, fresh files avoid stale closure
       if (await createSession(
@@ -10068,8 +10080,9 @@ const App: React.FC = () => {
         }
 
         // Navigate to initial local directory if specified
+        let providerLocalPath = currentLocalPath;
         if (quickConnectDirs.localDir) {
-          await changeLocalDirectory(quickConnectDirs.localDir);
+          providerLocalPath = await safeChangeLocalDirectory(quickConnectDirs.localDir);
         }
 
         // Given no folder, the connect landed in the login folder the server
@@ -10103,7 +10116,7 @@ const App: React.FC = () => {
           providerName,
           sessionParams,
           response.current_path,
-          quickConnectDirs.localDir || currentLocalPath,
+          providerLocalPath,
           overlayHint && !overlayHint.opensOutside ? [] : files,
           undefined,
           overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
@@ -10242,15 +10255,16 @@ const App: React.FC = () => {
         logListingComplete(ftpResponse.current_path || '/', ftpResponse.files?.length || 0);
       }
       // Navigate to initial local directory if specified
+      let ftpLocalPath = currentLocalPath;
       if (quickConnectDirs.localDir) {
-        await changeLocalDirectory(quickConnectDirs.localDir);
+        ftpLocalPath = await safeChangeLocalDirectory(quickConnectDirs.localDir);
       }
       // Create session tab for FTP/FTPS/SFTP connections: pass fresh files to avoid stale closure
       if (await createSession(
         effectiveParams.displayName || effectiveParams.server,
         effectiveParams,
         ftpResponse?.current_path || remoteDirInput || currentRemotePath,
-        quickConnectDirs.localDir || currentLocalPath,
+        ftpLocalPath,
         ftpResponse?.files,
         undefined,
         undefined,
@@ -12589,14 +12603,16 @@ const App: React.FC = () => {
   // Safe local path navigation with fallback for invalid paths
   // (e.g. imported backup from another PC with different directory structure)
   const safeChangeLocalDirectory = async (path: string): Promise<string> => {
-    const success = await loadLocalFiles(path);
-    if (success) {
-      humanLog.logNavigate(path, false);
-      addRecentPath(path);
-      return path;
+    // A folder of another system is not tried: its error says nothing useful.
+    const home = await homeDir().catch(() => null);
+    const folder = home ? localFolderHere(path, home) : path;
+    if (folder && await loadLocalFiles(folder)) {
+      humanLog.logNavigate(folder, false);
+      addRecentPath(folder);
+      return folder;
     }
     // Path doesn't exist: fallback to home directory
-    const fallback = await homeDir().catch(() => '/');
+    const fallback = home ?? '/';
     const fallbackSuccess = await loadLocalFiles(fallback);
     if (fallbackSuccess) {
       humanLog.logNavigate(fallback, false);
@@ -12605,8 +12621,9 @@ const App: React.FC = () => {
       return fallback;
     }
     // Last resort: root
-    await loadLocalFiles('/');
-    return '/';
+    const root = localRootOf(fallback);
+    await loadLocalFiles(root);
+    return root;
   };
 
   // Handle sync nav dialog actions
@@ -23970,7 +23987,7 @@ const App: React.FC = () => {
                   setShowConnectionScreen(false);
                   setActivePanel('local');
                   setShowSidebar(true);
-                  await loadLocalFiles(currentLocalPath || '/');
+                  await showLocalFolder();
                 }
               }}
             />
