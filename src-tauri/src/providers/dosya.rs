@@ -957,17 +957,32 @@ impl DosyaProvider {
         resp: reqwest::Response,
         what: &str,
     ) -> Result<T, ProviderError> {
+        Self::json_hiding(resp, what, &[]).await
+    }
+
+    /// [`Self::json`] for a request that sent the values `sent`, which no
+    /// error shows even when the server repeats them.
+    async fn json_hiding<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+        what: &str,
+        sent: &[String],
+    ) -> Result<T, ProviderError> {
         let status = resp.status();
         let body = response_bytes_with_limit(resp, 16 * 1024 * 1024).await?;
+        let refused = |status: u16| {
+            let text = String::from_utf8_lossy(&body);
+            if sent.is_empty() {
+                return Self::classify(status, &text, what);
+            }
+            let shown = super::json_reply_without_sent_values(&text, sent)
+                .unwrap_or_else(|| super::reply_with_a_sent_value(body.len()));
+            Self::classify(status, &shown, what)
+        };
         if !status.is_success() {
-            return Err(Self::classify(
-                status.as_u16(),
-                &String::from_utf8_lossy(&body),
-                what,
-            ));
+            return Err(refused(status.as_u16()));
         }
         if let Ok(Envelope { ok: Some(false) }) = serde_json::from_slice::<Envelope>(&body) {
-            return Err(Self::classify(400, &String::from_utf8_lossy(&body), what));
+            return Err(refused(400));
         }
         serde_json::from_slice(&body).map_err(|e| {
             ProviderError::ParseError(format!(
@@ -3903,7 +3918,9 @@ impl StorageProvider for DosyaProvider {
                 false,
             )
             .await?;
-        let created: ShareCreated = Self::json(resp, &abs).await?;
+        // A refusal may repeat the password it was sent.
+        let sent: Vec<String> = options.password.iter().cloned().collect();
+        let created: ShareCreated = Self::json_hiding(resp, &abs, &sent).await?;
         let not_as_asked = asked_until
             .and_then(|(asked_at, until)| {
                 share_expiry_refusal(created.link.expires_at, asked_at, until)
@@ -4203,6 +4220,8 @@ mod tests {
         /// The `expires_at` a new share link comes back with, in place of
         /// the one asked.
         share_expiry: Option<serde_json::Value>,
+        /// The refusal of a share, as its status and raw body.
+        share_refusal: Option<(u16, String)>,
         /// What the created link says of its password, in place of the
         /// truth: a value, or nothing for `null`.
         share_protected: Option<serde_json::Value>,
@@ -5151,6 +5170,9 @@ mod tests {
         }
         let b: serde_json::Value = serde_json::from_slice(&body).unwrap();
         fs.share_requests.push(b.clone());
+        if let Some((status, body)) = fs.share_refusal.clone() {
+            return (AxStatus::from_u16(status).unwrap(), body).into_response();
+        }
         let link = fs.id("sl");
         fs.links.push((link.clone(), id, false));
         let expires_at = fs
@@ -6758,6 +6780,52 @@ mod tests {
                 .create_share_link("/a.txt", with_password.clone())
                 .await
                 .unwrap();
+        }
+    }
+
+    /// The password of a link never shows in an error, however the server
+    /// repeats it, also where the shared scrub cuts a long text; the rest of
+    /// its reason does.
+    #[tokio::test]
+    async fn a_refused_share_link_does_not_show_its_password() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        let password = "hunter\"2/%pass";
+        let quoted = serde_json::to_string(password).unwrap();
+        let inside = &quoted[1..quoted.len() - 1];
+        let long = "weak words ".repeat(17);
+        for (status, body, reason) in [
+            (
+                400,
+                format!(r#"{{"ok":false,"error":"weak password {inside} refused"}}"#),
+                "weak password",
+            ),
+            (
+                200,
+                format!(r#"{{"ok":false,"error":"weak password {inside} refused"}}"#),
+                "weak password",
+            ),
+            (
+                400,
+                format!(r#"{{"ok":false,"error":"{long}{inside}"}}"#),
+                "weak words",
+            ),
+            (400, format!("weak password {password} refused"), "a.txt"),
+        ] {
+            state.lock().unwrap().share_refusal = Some((status, body.clone()));
+            let said = provider
+                .create_share_link(
+                    "/a.txt",
+                    ShareLinkOptions {
+                        password: Some(password.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!said.contains("hunter"), "{body}: {said}");
+            assert!(said.contains(reason), "{body}: {said}");
         }
     }
 
