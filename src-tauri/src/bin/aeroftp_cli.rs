@@ -84404,12 +84404,14 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
             self.streamed.clone(),
         );
         ftp_client_gui_lib::ai_stream::ai_chat_stream_with_sink(&sink, request, &stream_id).await?;
-        if sink.inner.lock().is_ok_and(|state| state.tools_refused)
-            && !self.cfg.tools_refused.swap(true, Ordering::Relaxed)
-        {
-            eprintln!(
-                "Warning: this model does not support tools, so it answered without them and did nothing on your files or servers."
-            );
+        if sink.inner.lock().is_ok_and(|state| state.tools_refused) {
+            self.cfg.tools_refused.store(true, Ordering::Relaxed);
+            // Of this answer only: an earlier step may have run a tool.
+            if !self.cfg.tools_warned.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "Warning: this model does not support tools. It wrote its answer without them, and that answer did nothing on your files or servers."
+                );
+            }
         }
         Ok(sink.into_response(&self.cfg.model))
     }
@@ -84624,6 +84626,7 @@ async fn agent_run(
     use ftp_client_gui_lib::ai::{AIRequest, ChatMessage};
     use ftp_client_gui_lib::ai_core::runner::{run, RunnerOptions};
     let cfg = adapter.cfg;
+    cfg.tools_refused.store(false, Ordering::Relaxed);
     let request = AIRequest {
         turn_scope: None,
         reasoning_effort: None,
@@ -84861,6 +84864,7 @@ async fn cmd_agent(
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
         tools_refused: AtomicBool::new(false),
+        tools_warned: AtomicBool::new(false),
     };
 
     // MCP server mode
@@ -84921,6 +84925,8 @@ struct AgentConfig {
     usage: Arc<Mutex<AgentUsage>>,
     /// In the last run, the model answered without the tools it was offered.
     tools_refused: AtomicBool,
+    /// The warning about it was printed: once is enough for a conversation.
+    tools_warned: AtomicBool,
 }
 
 /// The agent's tokens, as the providers reported them. AeroFTP does not
@@ -85000,6 +85006,16 @@ async fn cmd_agent_oneshot(message: &str, cfg: &AgentConfig, format: OutputForma
         print_text,
         tools_refused,
     )
+}
+
+/// The result of `agent/chat`, for the run that just ended.
+fn agent_chat_result(cfg: &AgentConfig, response: &str, messages: usize) -> serde_json::Value {
+    serde_json::json!({
+        "status": "ok",
+        "response": response,
+        "messages": messages,
+        "tools_refused": cfg.tools_refused.load(Ordering::Relaxed),
+    })
 }
 
 /// Print a one-shot agent outcome and return its exit code. `print_text` is
@@ -85429,11 +85445,7 @@ async fn cmd_agent_orchestrate(cfg: &AgentConfig) -> i32 {
                             "{}",
                             serde_json::json!({
                                 "jsonrpc": "2.0", "id": id,
-                                "result": {
-                                    "status": "ok",
-                                    "response": response,
-                                    "messages": conversation.len(),
-                                }
+                                "result": agent_chat_result(cfg, &response, conversation.len()),
                             })
                         );
                     }
