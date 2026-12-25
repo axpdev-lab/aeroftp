@@ -19418,22 +19418,6 @@ async fn dosya_restore_from_trash_of(
         .map_err(|e| e.to_string())
 }
 
-async fn dosya_permanently_delete_trash_of(
-    state: &ProviderState,
-    id: &str,
-    is_folder: bool,
-    generation: u64,
-) -> Result<(), String> {
-    let mut guard = state
-        .lock_connection_of_generation(generation, DOSYA_TRASH_OPENED)
-        .await?;
-    let provider = guard.as_mut().ok_or("Not connected")?;
-    dosya_provider(provider)?
-        .permanently_delete_trash(id, is_folder)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 async fn dosya_empty_trash_of(
     state: &ProviderState,
     items: &[crate::providers::dosya::DosyaTrashItem],
@@ -19468,17 +19452,6 @@ pub async fn dosya_restore_from_trash(
     generation: u64,
 ) -> Result<(), String> {
     dosya_restore_from_trash_of(&state, &id, is_folder, generation).await
-}
-
-/// Purge one trashed Dosya item for good.
-#[tauri::command]
-pub async fn dosya_permanently_delete_trash(
-    state: State<'_, ProviderState>,
-    id: String,
-    is_folder: bool,
-    generation: u64,
-) -> Result<(), String> {
-    dosya_permanently_delete_trash_of(&state, &id, is_folder, generation).await
 }
 
 /// Purge the items of the Dosya trash the window showed, one by one, and
@@ -39162,7 +39135,6 @@ mod dosya_trash_binding_tests {
         let refusals = [
             dosya_list_trash_of(&state, stale).await.map(|_| ()),
             dosya_restore_from_trash_of(&state, "file_1", false, stale).await,
-            dosya_permanently_delete_trash_of(&state, "file_1", false, stale).await,
             dosya_empty_trash_of(&state, &items, stale)
                 .await
                 .map(|_| ()),
@@ -39179,7 +39151,6 @@ mod dosya_trash_binding_tests {
         let live_outcomes = [
             dosya_list_trash_of(&state, live).await.map(|_| ()),
             dosya_restore_from_trash_of(&state, "file_1", false, live).await,
-            dosya_permanently_delete_trash_of(&state, "file_1", false, live).await,
             dosya_empty_trash_of(&state, &items, live).await.map(|_| ()),
         ];
         for outcome in &live_outcomes {
@@ -39189,12 +39160,11 @@ mod dosya_trash_binding_tests {
             );
         }
         // Once the connection generation advances, the previously live
-        // generation is refused on all four commands.
+        // generation is refused on every command.
         state.connection_generation.fetch_add(1, Ordering::SeqCst);
         let after_bump = [
             dosya_list_trash_of(&state, live).await.map(|_| ()),
             dosya_restore_from_trash_of(&state, "file_1", false, live).await,
-            dosya_permanently_delete_trash_of(&state, "file_1", false, live).await,
             dosya_empty_trash_of(&state, &items, live).await.map(|_| ()),
         ];
         for outcome in &after_bump {
