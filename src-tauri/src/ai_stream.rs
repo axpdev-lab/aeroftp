@@ -1956,10 +1956,33 @@ async fn stream_gemini(
     Ok(())
 }
 
-/// The reasoning in a line of Ollama's reply, which comes apart from the text.
-fn thinking_of(line: &serde_json::Value) -> Option<String> {
-    let text = line["message"]["thinking"].as_str()?;
-    (!text.is_empty()).then(|| text.to_string())
+/// One line of Ollama's answer. The calls and their turn go out with the last.
+fn ollama_chunk(
+    line: &serde_json::Value,
+    turn: &mut crate::ai_native::OllamaTurn,
+    request: &AIRequest,
+) -> StreamChunk {
+    let done = line["done"].as_bool().unwrap_or(false);
+    let text = |field: &str| line["message"][field].as_str().unwrap_or("").to_string();
+    let count = |field: &str| line[field].as_u64().filter(|_| done).map(|n| n as u32);
+    turn.add(&line["message"]);
+    let (tool_calls, native_turn) = if done {
+        turn.finish(request)
+    } else {
+        (None, None)
+    };
+    StreamChunk {
+        native_turn,
+        content: text("content"),
+        done,
+        tool_calls,
+        input_tokens: count("prompt_eval_count"),
+        output_tokens: count("eval_count"),
+        thinking: Some(text("thinking")).filter(|text| !text.is_empty()),
+        thinking_done: None,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+    }
 }
 
 // Ollama streaming (/api/chat with stream:true, NDJSON)
@@ -1971,7 +1994,7 @@ async fn stream_ollama(
     cancel: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let response = crate::ai_ollama::send(client, request, true).await?;
-    let mut tool_calls: Vec<AIToolCall> = Vec::new();
+    let mut turn = crate::ai_native::OllamaTurn::default();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -2010,40 +2033,9 @@ async fn stream_ollama(
             }
 
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
-                let done = parsed["done"].as_bool().unwrap_or(false);
-                crate::ai_native::ollama_calls(&parsed["message"], &mut tool_calls);
-                let content = parsed["message"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-
-                sink.emit_stream_chunk(
-                    stream_id,
-                    &StreamChunk {
-                        native_turn: None,
-                        content,
-                        done,
-                        tool_calls: (done && !tool_calls.is_empty())
-                            .then(|| std::mem::take(&mut tool_calls)),
-                        input_tokens: if done {
-                            parsed["prompt_eval_count"].as_u64().map(|v| v as u32)
-                        } else {
-                            None
-                        },
-                        output_tokens: if done {
-                            parsed["eval_count"].as_u64().map(|v| v as u32)
-                        } else {
-                            None
-                        },
-                        thinking: thinking_of(&parsed),
-                        thinking_done: None,
-                        cache_creation_input_tokens: None,
-                        cache_read_input_tokens: None,
-                    },
-                );
-                if done {
-                    done_emitted = true;
-                }
+                let chunk = ollama_chunk(&parsed, &mut turn, request);
+                done_emitted |= chunk.done;
+                sink.emit_stream_chunk(stream_id, &chunk);
             }
         }
     }
@@ -2052,40 +2044,9 @@ async fn stream_ollama(
     if !buffer.trim().is_empty() {
         let line = buffer.trim().to_string();
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
-            let done = parsed["done"].as_bool().unwrap_or(false);
-            crate::ai_native::ollama_calls(&parsed["message"], &mut tool_calls);
-            let content = parsed["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-
-            sink.emit_stream_chunk(
-                stream_id,
-                &StreamChunk {
-                    native_turn: None,
-                    content,
-                    done,
-                    tool_calls: (done && !tool_calls.is_empty())
-                        .then(|| std::mem::take(&mut tool_calls)),
-                    input_tokens: if done {
-                        parsed["prompt_eval_count"].as_u64().map(|v| v as u32)
-                    } else {
-                        None
-                    },
-                    output_tokens: if done {
-                        parsed["eval_count"].as_u64().map(|v| v as u32)
-                    } else {
-                        None
-                    },
-                    thinking: thinking_of(&parsed),
-                    thinking_done: None,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
-                },
-            );
-            if done {
-                done_emitted = true;
-            }
+            let chunk = ollama_chunk(&parsed, &mut turn, request);
+            done_emitted |= chunk.done;
+            sink.emit_stream_chunk(stream_id, &chunk);
         }
     }
 

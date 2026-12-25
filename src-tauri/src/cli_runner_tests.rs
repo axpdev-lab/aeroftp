@@ -213,8 +213,8 @@ async fn cli_runner_returns_a_tool_result_in_each_streaming_dialect() {
             AIProviderType::Ollama => assert_eq!(
                 request["messages"].as_array().unwrap()[2..],
                 [
-                    json!({"role":"assistant","content":"","tool_calls":[{"function":
-                        {"name":"local_read","arguments":{"path":"/never-open"}}}]}),
+                    json!({"role":"assistant","content":"","tool_calls":[{"id":"call-A","function":
+                        {"index":0,"name":"local_read","arguments":{"path":"/never-open"}}}]}),
                     json!({"role":"tool","tool_name":"local_read","content":denied})
                 ]
             ),

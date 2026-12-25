@@ -47,7 +47,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'grant_ai_tool_approval') return backend.grant();
     if (command === 'chat_history_get_session') return backend.session;
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
-    if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
+    if (command === 'ai_chat') {
+        const next = backend.answers.shift() ?? { content: 'done', model: 'm' };
+        return typeof next === 'function' ? next(args?.request) : next;
+    }
     if (command === 'ai_chat_stream') {
         backend.stream.forEach(payload => backend.listener?.({ payload }));
         if (backend.streamError) throw backend.streamError;
@@ -285,6 +288,52 @@ describe('the Max Tokens of a request', () => {
         await send('hello');
         expect(asked()[0]).toBeLessThan(60_000);
         expect(asked()[0]).toBeGreaterThanOrEqual(1024);
+    });
+});
+
+describe('the calls of a local model', () => {
+    const edits = ['/a', '/b'].map(path => ({ id: `ollama_remote_edit_${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
+    /** An answer as the backend gives it for Ollama, with its turn. */
+    const answer = (calls: typeof edits | ReturnType<typeof asksFor>['tool_calls']) => (request: Record<string, unknown>) => ({
+        content: '', model: 'm', tool_calls: calls,
+        native_turn: { provider: 'ollama', model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
+    });
+    const messages = () => (sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<Record<string, unknown>> }).messages;
+    const press = async (label: string) => {
+        const button = [...host.querySelectorAll('button')].find(item => (item.getAttribute('aria-label') ?? item.textContent)?.includes(label));
+        if (!button) throw new Error(`no button ${label}: ${host.innerHTML}`);
+        await act(async () => button.click());
+        await settle();
+    };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.providers[0].type = 'ollama';
+        backend.settings = JSON.stringify(settings);
+        backend.tool = async args => ({ success: true, original: 'x', modified: 'y', message: `edited ${(args.args as { path?: string }).path}` });
+    });
+
+    it.each([
+        ['together', ['ai.toolApproval.allowAllCalls']],
+        ['one by one', ['ai.toolApproval.approveThis', 'ai.toolApproval.allow']],
+    ])('approved %s go back to it each with its result, and its reasoning', async (_, buttons) => {
+        backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(edits)];
+        await send('edit');
+        for (const button of buttons) await press(button);
+        const results = messages().filter(message => message.role === 'tool').slice(-2);
+        expect(results.map(result => result.tool_call_id)).toEqual(edits.map(call => call.id));
+        expect(results[0].content).toContain('edited /a');
+        expect(results[1].content).toContain('edited /b');
+        expect(JSON.stringify(messages().slice(-3)[0].native_turn)).toContain('both files');
+    });
+
+    it('are the only ones that run once there is one', async () => {
+        const written = 'TOOL: remote_list\nARGS: {"path": "/written"}';
+        backend.answers = [{ content: written, model: 'm' }];
+        await send('list');
+        expect(listed(), 'setup: a call written as text runs').toHaveLength(1);
+        backend.answers = [answer(asksFor('remote_list', { path: '/real' }).tool_calls), { content: written.replace('/written', '/again'), model: 'm' }];
+        await send('list again');
+        expect(listed().map(call => (call.args?.args as { path: string }).path)).toEqual(['/written', '/real']);
     });
 });
 

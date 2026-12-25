@@ -606,6 +606,10 @@ pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError
     for entry in paired_history(request)? {
         match entry {
             Entry::Message(message) => {
+                if let Some(turn) = &message.native_turn {
+                    messages.push(replay(request, turn)?.clone());
+                    continue;
+                }
                 let mut value = message.to_ollama_json();
                 if let Some(calls) = &message.tool_calls_echo {
                     let calls = calls
@@ -629,24 +633,60 @@ pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError
     Ok(messages)
 }
 
-/// Adds the tool calls of one chunk of an Ollama answer to those before it.
-pub(crate) fn ollama_calls(message: &Value, calls: &mut Vec<AIToolCall>) {
-    for call in message["tool_calls"].as_array().into_iter().flatten() {
-        let function = &call["function"];
-        let Some(name) = function["name"].as_str() else {
-            continue;
-        };
-        calls.push(AIToolCall {
-            id: match call["id"].as_str().filter(|id| !id.is_empty()) {
+/// An Ollama answer, whole or in pieces. What the model wrote, thought and
+/// called goes back to it as it was, beside the results.
+#[derive(Default)]
+pub(crate) struct OllamaTurn {
+    content: String,
+    thinking: String,
+    calls: Vec<Value>,
+}
+
+impl OllamaTurn {
+    pub(crate) fn add(&mut self, message: &Value) {
+        self.content += message["content"].as_str().unwrap_or_default();
+        self.thinking += message["thinking"].as_str().unwrap_or_default();
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let Some(name) = call["function"]["name"].as_str() else {
+                continue;
+            };
+            let id = match call["id"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => id.to_owned(),
-                None => format!("ollama_{name}_{}", calls.len() + 1),
-            },
-            name: name.to_owned(),
-            arguments: function
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        });
+                None => format!("ollama_{name}_{}", self.calls.len() + 1),
+            };
+            let mut call = call.clone();
+            call["id"] = json!(id);
+            if call["function"]["arguments"].is_null() {
+                call["function"]["arguments"] = json!({});
+            }
+            self.calls.push(call);
+        }
+    }
+
+    /// The calls to run and the turn they belong to; nothing without calls.
+    pub(crate) fn finish(
+        &mut self,
+        request: &AIRequest,
+    ) -> (Option<Vec<AIToolCall>>, Option<NativeTurn>) {
+        let turn = std::mem::take(self);
+        if turn.calls.is_empty() {
+            return (None, None);
+        }
+        let calls = turn
+            .calls
+            .iter()
+            .map(|call| AIToolCall {
+                id: call["id"].as_str().unwrap_or_default().to_owned(),
+                name: tool_name(&call["function"]),
+                arguments: call["function"]["arguments"].clone(),
+            })
+            .collect();
+        let mut message =
+            json!({"role":"assistant","content":turn.content,"tool_calls":turn.calls});
+        if !turn.thinking.is_empty() {
+            message["thinking"] = json!(turn.thinking);
+        }
+        (Some(calls), capture(request, message))
     }
 }
 

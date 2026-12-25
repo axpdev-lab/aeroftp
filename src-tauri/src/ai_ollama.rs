@@ -33,7 +33,9 @@ fn context_window(
 ) -> Result<Option<u64>, AIError> {
     let mut size = body.get("tools").map_or(0, |tools| tools.to_string().len());
     for message in body["messages"].as_array().into_iter().flatten() {
-        size += message["content"].as_str().map_or(0, str::len);
+        for text in [&message["content"], &message["thinking"]] {
+            size += text.as_str().map_or(0, str::len);
+        }
         size += message
             .get("tool_calls")
             .map_or(0, |calls| calls.to_string().len());
@@ -171,19 +173,20 @@ pub(crate) async fn call(client: &Client, request: &AIRequest) -> Result<AIRespo
     let message = reply
         .get("message")
         .ok_or_else(|| AIError::InvalidResponse("Ollama reply without a message".into()))?;
-    let mut calls = Vec::new();
-    crate::ai_native::ollama_calls(message, &mut calls);
+    let mut turn = crate::ai_native::OllamaTurn::default();
+    turn.add(message);
+    let (tool_calls, native_turn) = turn.finish(request);
     let count = |field: &str| reply[field].as_u64().map(|n| n as u32);
     let (input, output) = (count("prompt_eval_count"), count("eval_count"));
     Ok(AIResponse {
-        native_turn: None,
+        native_turn,
         content: message["content"].as_str().unwrap_or_default().to_owned(),
         model: request.model.clone(),
         tokens_used: input.zip(output).map(|(i, o)| i.saturating_add(o)),
         input_tokens: input,
         output_tokens: output,
         finish_reason: reply["done_reason"].as_str().map(str::to_owned),
-        tool_calls: (!calls.is_empty()).then_some(calls),
+        tool_calls,
         cache_creation_input_tokens: None,
         cache_read_input_tokens: None,
     })
@@ -209,6 +212,9 @@ mod tests {
         assert_eq!(ask(&agent, 2048), Some(8192));
         assert_eq!(ask(&agent, 4096), Some(16_384));
         assert_eq!(ask(&agent, 1_000_000), Some(16_384));
+        // The reasoning that goes back takes its room too.
+        let thought = json!({"messages":[{"content":"","thinking":"x".repeat(30_000)}]});
+        assert_eq!(ask(&thought, 2048), Some(16_384));
         // An image weighs what the model sees, not its base64.
         let image = json!({"messages":[{"content":"q","images":["z".repeat(3_000_000)]}]});
         assert_eq!(ask(&image, 2048), None);
@@ -343,9 +349,37 @@ mod tests {
         serde_json::from_value(
             json!({"provider_type":"ollama","model":"m","base_url":base_url,
             "messages":[{"role":"user","content":"q"}],
-            "tools":[{"name":"inspect","description":"d","parameters":{"type":"object"}}]}),
+            "tools":[{"name":"inspect","description":"d","parameters":{"type":"object"}}],
+            "turn_scope":"turn"}),
         )
         .unwrap()
+    }
+
+    /// What is sent once the calls of `turn` have their results, in any order.
+    fn next_messages(
+        turn: Option<crate::ai_native::NativeTurn>,
+        calls: &[crate::ai::AIToolCall],
+        base_url: &str,
+    ) -> Vec<Value> {
+        let echo: Vec<_> = calls
+            .iter()
+            .map(|c| json!({"id":c.id,"name":c.name,"arguments":c.arguments.to_string()}))
+            .collect();
+        let mut messages = vec![json!({"role":"assistant","content":"","native_turn":turn,
+            "tool_calls_echo":echo})];
+        messages.extend(calls.iter().rev().map(
+            |c| json!({"role":"tool","tool_call_id":c.id,"content":format!("result of {}", c.id)}),
+        ));
+        let mut next = request(base_url.to_string());
+        next.messages.extend(
+            messages
+                .into_iter()
+                .map(|m| serde_json::from_value(m).unwrap()),
+        );
+        crate::ai_native::validate_history(&next).unwrap();
+        crate::ai_native::ollama_messages(&next)
+            .unwrap()
+            .split_off(1)
     }
 
     const NO_TOOLS: &str =
@@ -356,11 +390,13 @@ mod tests {
         let call = json!({"message":{"content":"","tool_calls":[{"function":{"index":0,"name":"inspect",
             "arguments":{"path":"/x"}}}]},"done":false});
         let thought = json!({"message":{"content":"","thinking":"hm"},"done":false});
+        let more = json!({"message":{"content":"Both.","thinking":", yes","tool_calls":[
+            {"id":"own","function":{"name":"inspect"}}]},"done":false});
         let end = json!({"message":{"content":""},"done":true});
-        let reply = format!("{thought}\n{call}\n{end}\n");
+        let reply = format!("{thought}\n{call}\n{more}\n{end}\n");
         let (url, server) = ollama(vec![("200 OK", reply)]).await;
         let sink = Sink::default();
-        crate::ai_stream::ai_chat_stream_with_sink(&sink, request(url), "ollama-tools")
+        crate::ai_stream::ai_chat_stream_with_sink(&sink, request(url.clone()), "ollama-tools")
             .await
             .unwrap();
         let sent = server.await.unwrap();
@@ -370,11 +406,24 @@ mod tests {
         assert_eq!(sent[0]["options"]["num_ctx"], 16_384);
         let chunks = sink.0.into_inner().unwrap();
         let thinking: Vec<_> = chunks.iter().map(|c| c.thinking.as_deref()).collect();
-        assert_eq!(thinking, [Some("hm"), None, None]);
+        assert_eq!(thinking, [Some("hm"), None, Some(", yes"), None]);
         let calls = chunks.iter().find_map(|c| c.tool_calls.clone()).unwrap();
         assert_eq!(calls[0].name, "inspect");
         assert_eq!(calls[0].arguments, json!({"path":"/x"}));
         assert!(!calls[0].id.is_empty());
+        // The calls go back whole, with the reasoning and every result.
+        let turn = chunks.iter().find_map(|c| c.native_turn.clone());
+        assert_eq!(
+            next_messages(turn, &calls, &url),
+            [
+                json!({"role":"assistant","content":"Both.","thinking":"hm, yes","tool_calls":[
+                    {"id":calls[0].id,"function":{"index":0,"name":"inspect","arguments":{"path":"/x"}}},
+                    {"id":"own","function":{"name":"inspect","arguments":{}}}]}),
+                json!({"role":"tool","tool_name":"inspect",
+                    "content":format!("result of {}", calls[0].id)}),
+                json!({"role":"tool","tool_name":"inspect","content":"result of own"}),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -397,7 +446,7 @@ mod tests {
     /// The desktop chat asks for whole replies after the first tool.
     #[tokio::test]
     async fn a_whole_reply_takes_the_same_road() {
-        let reply = json!({"message":{"content":"ok","tool_calls":[{"id":"a","function":{"name":"inspect","arguments":{}}}]},
+        let reply = json!({"message":{"content":"ok","thinking":"hm","tool_calls":[{"id":"a","function":{"name":"inspect","arguments":{}}}]},
             "done":true,"done_reason":"stop","prompt_eval_count":7,"eval_count":2});
         let (url, server) = ollama(vec![("200 OK", reply.to_string())]).await;
         let answer = crate::ai::call_ai(request(format!("{url}/")))
@@ -412,6 +461,13 @@ mod tests {
             (answer.content.as_str(), answer.tokens_used),
             ("ok", Some(9))
         );
-        assert_eq!(answer.tool_calls.unwrap()[0].id, "a");
+        let calls = answer.tool_calls.unwrap();
+        assert_eq!(calls[0].id, "a");
+        let next = next_messages(answer.native_turn, &calls, &url);
+        assert_eq!(
+            (&next[0]["content"], &next[0]["thinking"]),
+            (&json!("ok"), &json!("hm"))
+        );
+        assert_eq!(next[1]["content"], "result of a");
     }
 }
