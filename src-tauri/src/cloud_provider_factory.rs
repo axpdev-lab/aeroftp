@@ -346,7 +346,7 @@ pub(crate) fn legacy_ftp_target_identity(server: &str, username: &str) -> String
 /// can change the addressed namespace.
 fn target_selectors(
     config: &ProviderConfig,
-) -> (Option<&str>, std::collections::BTreeMap<&String, &String>) {
+) -> (Option<&str>, std::collections::BTreeMap<&str, &str>) {
     let username = config
         .username
         .as_deref()
@@ -373,7 +373,7 @@ fn target_selectors(
         _ => None,
     }
     .filter(|value| !value.trim().is_empty());
-    let options: std::collections::BTreeMap<_, _> = config
+    let mut options: std::collections::BTreeMap<_, _> = config
         .extra
         .iter()
         // Only selectors that can change the addressed namespace belong here.
@@ -401,10 +401,6 @@ fn target_selectors(
                     | "branch"
                     // ImageKit: the URL endpoint id is the media library.
                     | "imagekit_id"
-                    // Dosya: the workspace is the tree read (a profile saved
-                    // from the form keeps it in `bucket`).
-                    | "workspace_id"
-                    | "workspace"
                     // AeroShare: the shared drive and its replica folder.
                     | "peer_namespace"
                     | "peer_local_folder"
@@ -415,7 +411,16 @@ fn target_selectors(
                     | "app_key"
             )
         })
+        .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    // Dosya: the workspace is the tree read, under one name whichever option
+    // carries it, so one workspace is one target.
+    if config.provider_type == ProviderType::Dosya {
+        options.remove("bucket");
+        if let Some(workspace) = crate::providers::dosya::workspace_option(&config.extra) {
+            options.insert("workspace_id", workspace);
+        }
+    }
     (principal, options)
 }
 
@@ -2526,7 +2531,6 @@ mod tests {
             "region",
             "branch",
             "imagekit_id",
-            "workspace_id",
             "peer_namespace",
             "peer_local_folder",
             "client_id",
@@ -2548,6 +2552,32 @@ mod tests {
         }
         assert_ne!(id(&original, Some("other-acct"), false), expected);
         assert_ne!(id(&original, Some("acct"), true), expected);
+        // A Dosya workspace is one target under any of its option names, for
+        // the GUI and for AeroCloud; another workspace, or none, is another.
+        let dosya = |options: &[(&str, &str)]| {
+            let config = ProviderConfig {
+                provider_type: ProviderType::Dosya,
+                extra: options
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..original.clone()
+            };
+            let cloud = resolved_target_identity(&config, &serde_json::Value::Null, Some("acct"));
+            (id(&config, Some("acct"), false), cloud)
+        };
+        let team = dosya(&[("workspace_id", "ws_team")]);
+        assert_eq!(dosya(&[("workspace", " ws_team ")]), team);
+        assert_eq!(dosya(&[("bucket", "ws_team")]), team);
+        // The order the provider reads them in decides.
+        assert_eq!(
+            dosya(&[("workspace_id", "ws_team"), ("bucket", "ws_old")]),
+            team
+        );
+        for other in [dosya(&[("bucket", "ws_other")]), dosya(&[])] {
+            assert_ne!(other.0, team.0);
+            assert_ne!(other.1, team.1);
+        }
         // A provider installed without a config: its type and account; with
         // no account (a 4shared sign-in without an email) no reusable one.
         let none = serde_json::Value::Null;

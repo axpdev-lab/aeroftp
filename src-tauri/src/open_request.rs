@@ -178,8 +178,8 @@ pub fn is_remote_url(raw: &str) -> bool {
 
 /// The connection options a launch URL sets, in the spelling the app's
 /// connection params use (`ProviderOptions`): one field, `bucket`, carries
-/// the S3 and B2 bucket, the Azure container, the kDrive id and the
-/// Cloudinary cloud name, as the connection form stores them.
+/// the S3 and B2 bucket, the Azure container, the kDrive id, the Cloudinary
+/// cloud name and the Dosya workspace, as the connection form stores them.
 fn frontend_options(
     target: &crate::launch_url::LaunchTarget,
 ) -> BTreeMap<String, serde_json::Value> {
@@ -188,7 +188,7 @@ fn frontend_options(
     fields.extend(target.host_options());
     for (key, value) in fields {
         let (name, value) = match key.as_str() {
-            "bucket" | "container" | "drive_id" | "cloud_name" => {
+            "bucket" | "container" | "drive_id" | "cloud_name" | "workspace" => {
                 ("bucket", serde_json::Value::String(value))
             }
             "region" => ("region", serde_json::Value::String(value)),
@@ -1413,6 +1413,15 @@ mod tests {
 
         let kdrive = parse_remote_url("kdrive://123456/").unwrap();
         assert_eq!(kdrive.options.unwrap()["bucket"], "123456");
+
+        // The workspace a link names reaches the connection, for a key that
+        // opens several.
+        let dosya = parse_remote_url("dosya:///Documents/?workspace=ws_team").unwrap();
+        assert_eq!(dosya.protocol.as_deref(), Some("dosya"));
+        assert_eq!(
+            dosya.options.expect("the workspace of the link")["bucket"],
+            "ws_team"
+        );
 
         let azure =
             parse_remote_url("azure://acct@acct.blob.core.windows.net/?container=c1").unwrap();

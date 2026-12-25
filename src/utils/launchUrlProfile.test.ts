@@ -144,6 +144,17 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(openSessionMatchesLaunch(ftp('explicit'), ftpes)).toBe(true);
   });
 
+  it('knows the Dosya workspace of a link under any name a profile saves it', () => {
+    const link = (bucket: string) => req({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: 'api-key', options: { bucket } });
+    for (const options of [{ bucket: 'ws_team' }, { workspace_id: 'ws_team' }, { workspace: 'ws_team' }]) {
+      const saved = { id: 'd', name: 'D', protocol: 'dosya', host: 'api.dosya.dev', port: 443, username: 'api-key', options } as ServerProfile;
+      const open = session({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: 'api-key', options });
+      const matches = (bucket: string) => [savedProfileMatchesLaunch(saved, link(bucket)), openSessionMatchesLaunch(open, link(bucket))];
+      expect(matches('ws_team'), JSON.stringify(options)).toEqual([true, true]);
+      expect(matches('ws_other'), JSON.stringify(options)).toEqual([false, false]);
+    }
+  });
+
   it('takes the secret only from a profile of the same endpoint and user', () => {
     const saved = { id: 's', name: 'S3', protocol: 's3', host: 's3.example.com', port: 443, username: 'AK', options: { bucket: 'b1' } } as ServerProfile;
     expect(savedProfileMatchesLaunch(saved, req({}))).toBe(true);

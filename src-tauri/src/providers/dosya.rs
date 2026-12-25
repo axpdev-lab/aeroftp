@@ -124,6 +124,17 @@ impl std::fmt::Debug for DosyaConfig {
     }
 }
 
+/// The workspace the options name, if any: `workspace_id` from the CLI, rclone
+/// and launch URLs; `bucket` from the connection form, which keeps it where
+/// the S3 mode of the same account keeps its workspace.
+pub(crate) fn workspace_option(extra: &HashMap<String, String>) -> Option<&str> {
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| extra.get(*key))
+        .map(|workspace| workspace.trim())
+        .find(|workspace| !workspace.is_empty())
+}
+
 impl DosyaConfig {
     /// The API key from the profile password (the username is not used), and
     /// the workspace from the `workspace_id` option.
@@ -144,15 +155,7 @@ impl DosyaConfig {
                 "The Dosya API key holds characters an HTTP header cannot carry".into(),
             ));
         }
-        // `workspace_id` from the CLI, rclone and launch URLs; `bucket` from
-        // the connection form, which keeps it where the S3 mode of the same
-        // account keeps its workspace.
-        let workspace_id = ["workspace_id", "workspace", "bucket"]
-            .iter()
-            .filter_map(|key| config.extra.get(*key))
-            .map(|w| w.trim())
-            .find(|w| !w.is_empty())
-            .map(str::to_string);
+        let workspace_id = workspace_option(&config.extra).map(str::to_string);
         Ok(Self {
             api_key: SecretString::from(key.to_string()),
             workspace_id,
