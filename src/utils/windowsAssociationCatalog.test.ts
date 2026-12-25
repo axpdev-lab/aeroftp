@@ -186,6 +186,36 @@ describe('Windows installer / Settings registration contract', () => {
     expect(read('scripts/build-msix.ps1')).toContain(`$minVersion = '${minVersion}'`);
   });
 
+  it('declares the desktop3 windows.cloudFiles extension on the GUI application (MSIX 1D)', () => {
+    const template = read('src-tauri/msix/AppxManifest.xml.in');
+    const doc = parseXml(template.replace('{{VERSION}}', '0.0.0.0').replace('{{ASSOCIATIONS}}', ''));
+    const pkg = doc.documentElement;
+    const DESKTOP3 = 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/3';
+    // older builds must be able to skip the elements they do not know
+    expect(pkg.lookupPrefix(DESKTOP3)).toBe('desktop3');
+    const ignorable = (pkg.getAttribute('IgnorableNamespaces') ?? '').split(/\s+/);
+    expect(ignorable).toContain('desktop3');
+    const apps = Array.from(doc.getElementsByTagNameNS('*', 'Application'));
+    // the GUI application declares exactly one cloud files sync root
+    const gui = apps.find(a => a.getAttribute('Id') === 'AeroFTP')!;
+    expect(gui).toBeTruthy();
+    const cloudExts = Array.from(gui.getElementsByTagNameNS(DESKTOP3, 'Extension'))
+      .filter(e => e.getAttribute('Category') === 'windows.cloudFiles');
+    expect(cloudExts).toHaveLength(1);
+    const cloudFiles = Array.from(cloudExts[0].getElementsByTagNameNS(DESKTOP3, 'CloudFiles'));
+    expect(cloudFiles).toHaveLength(1);
+    expect(cloudFiles[0].getAttribute('IconResource')).toBe('Assets\\Square44x44Logo.png');
+    expect(fsExists('src-tauri/msix/Assets/Square44x44Logo.png'), 'cloud files icon asset exists').toBe(true);
+    // the hidden CLI applications never declare a cloud files sync root
+    for (const id of ['AeroFTPCli', 'AeroFTPShort']) {
+      const app = apps.find(a => a.getAttribute('Id') === id)!;
+      expect(app, `application ${id}`).toBeTruthy();
+      const categories = Array.from(app.getElementsByTagNameNS('*', 'Extension'))
+        .map(e => e.getAttribute('Category'));
+      expect(categories).not.toContain('windows.cloudFiles');
+    }
+  });
+
   it('ships every MSIX asset the build script requires, at its declared pixel size', () => {
     // mirrors $requiredAssets in scripts/build-msix.ps1, including the
     // unplated target-size variants the PRI index picks up by name

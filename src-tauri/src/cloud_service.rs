@@ -229,6 +229,8 @@ struct RemoteScan {
 /// Internal seam shared by the real executor and the `--dry-run` preview.
 struct SyncPlan {
     inventory_complete: bool,
+    transient_incomplete: bool,
+    non_authoritative_listing: bool,
     update_policy: UpdatePolicy,
     /// A refused destructive cycle is reported in preview and execution, and
     /// does not advance the last known good baseline.
@@ -239,6 +241,9 @@ struct SyncPlan {
     /// Identical files the baseline has to learn (see
     /// [`crate::sync::CompareReport::mirrored`]). Not executed.
     mirrored: Vec<FileComparison>,
+    /// Non-blocked identical local files captured before identical rows are
+    /// omitted from `comparisons` (populated when packaged proofs are needed).
+    identical_local_files: Vec<(String, FileInfo)>,
     index: Option<SyncIndex>,
     /// The date of the index stored when this plan was made, its takeover
     /// included; the save that ends the cycle is refused if another run
@@ -344,16 +349,24 @@ impl UpdatePolicy {
 /// by it the paths it syncs, so the two read the same rules.
 struct ScanScope {
     aeroignore: Option<crate::sync_ignore::AeroIgnore>,
+    aeroignore_raw: Option<String>,
     excludes: crate::sync_exclude::ExcludeMatcher,
     excluded_folders: Vec<String>,
 }
 
 impl ScanScope {
     fn new(config: &CloudConfig) -> Result<Self, String> {
+        Self::new_with_packaged(config, crate::windows_packaging::is_packaged())
+    }
+
+    fn new_with_packaged(config: &CloudConfig, packaged: bool) -> Result<Self, String> {
+        let (aeroignore, aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
         Ok(Self {
-            aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder),
+            aeroignore,
+            aeroignore_raw,
             // An invalid configured exclude fails the cycle, as it fails the scan.
-            excludes: crate::sync::compile_excludes(&config.exclude_patterns)?,
+            excludes: compile_aerocloud_excludes(&config.exclude_patterns, packaged)?,
             excluded_folders: config
                 .excluded_folders
                 .iter()
@@ -402,6 +415,54 @@ impl ScanScope {
             && self.reaches(key)
             && self.decision(key, true) != crate::sync_ignore::ScanDecision::Skip
             && !self.excluded_folder(key)
+    }
+}
+
+/// Compile AeroCloud exclude patterns, reserving root `desktop.ini` outside
+/// user `.aeroignore` negations on packaged (MSIX) builds while leaving
+/// unpackaged builds unchanged.
+pub(crate) fn compile_aerocloud_excludes(
+    patterns: &[String],
+    packaged: bool,
+) -> Result<crate::sync_exclude::ExcludeMatcher, String> {
+    let effective =
+        crate::cloud_filter_packaged_policy::effective_exclude_patterns(patterns, packaged);
+    Ok(
+        crate::sync::compile_excludes(&effective)?
+            .with_packaged_root_desktop_ini_reserved(packaged),
+    )
+}
+
+/// Case-sensitive order-preserving deduplicating collector for verified
+/// local entries with version proofs (O(1) average insert/update).
+#[derive(Default)]
+struct VerifiedEntries {
+    index_by_path: HashMap<String, usize>,
+    ordered: Vec<crate::cloud_filter_packaged_policy::VerifiedLocalEntry>,
+}
+
+impl VerifiedEntries {
+    fn upsert(&mut self, entry: crate::cloud_filter_packaged_policy::VerifiedLocalEntry) {
+        if entry.relative_path.is_empty() {
+            return;
+        }
+        if let Some(&idx) = self.index_by_path.get(&entry.relative_path) {
+            self.ordered[idx] = entry;
+        } else {
+            let idx = self.ordered.len();
+            self.index_by_path.insert(entry.relative_path.clone(), idx);
+            self.ordered.push(entry);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.index_by_path.clear();
+        self.ordered.clear();
+    }
+
+    fn take(&mut self) -> Vec<crate::cloud_filter_packaged_policy::VerifiedLocalEntry> {
+        self.index_by_path.clear();
+        std::mem::take(&mut self.ordered)
     }
 }
 
@@ -513,6 +574,11 @@ pub struct CloudService {
     fail_keepboth_fence_begin: bool,
     #[cfg(test)]
     fail_keepboth_rename: bool,
+    #[cfg(test)]
+    fail_keepboth_placement: bool,
+    /// Runs on the file a KeepBoth download has just put in place.
+    #[cfg(test)]
+    after_keepboth_placement: Option<fn(&Path)>,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
     #[cfg(test)]
@@ -528,6 +594,58 @@ pub struct CloudService {
     send_quiet_window: std::time::Duration,
     /// See `SEND_QUIET_BOUND`, a field for the same reason.
     send_quiet_bound: std::time::Duration,
+    /// Exact raw `.aeroignore` texts read during planning, scanning, and
+    /// comparison for this cycle (`None` = absent/unreadable, `Some("")` =
+    /// empty file, `Some(text)` = read content).
+    cycle_aeroignore_raws: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// Local file identity/version proofs captured while scanning or stating
+    /// files for the current cycle, keyed by real local relative path.
+    cycle_local_proofs: Arc<
+        std::sync::Mutex<HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>>,
+    >,
+    /// Root-relative entries verified with version proofs during this cycle
+    /// (both full scans and incremental passes).
+    cycle_verified_entries: Arc<std::sync::Mutex<VerifiedEntries>>,
+    /// True when the cycle left deferred items, unverified remote renames,
+    /// incomplete inventory, non-authoritative listings, or policy-withheld
+    /// skips that prevent certifying the root as reconciled.
+    cycle_pending_reconciliation: Arc<std::sync::atomic::AtomicBool>,
+    /// True when a transient condition (incomplete listing, deferred path,
+    /// unverified rename, concurrent edit, or transfer error) warrants a
+    /// retryable full scan with backoff/floor.
+    cycle_needs_retry_full_scan: Arc<std::sync::atomic::AtomicBool>,
+    /// Exact `(original_relative_path, backup_path)` pairs reported when a
+    /// prior interrupted packaged download replacement recovers from its
+    /// SQLite fence while the original local copy remains preserved on disk.
+    cycle_preserved_backups: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Backup paths captured from SQLite `intent_backup` at cycle start (BEFORE
+    /// any replacement fence can supersede or GC the prior token), keyed by
+    /// `comparison.relative_path`.
+    cycle_observed_recovery_backups: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// True when this cycle actually mutated the local filesystem (Download,
+    /// KeepBoth, or a real `DeleteLocal` file removal), so other enabled pairs
+    /// sharing the same local sync root must reconcile before the root is
+    /// certified `Synced`.
+    cycle_local_mutations: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only switch to exercise the packaged (MSIX) transactional download
+    /// guard in end-to-end tests on Linux without altering unpackaged behavior.
+    #[cfg(test)]
+    force_packaged_download_guard: bool,
+    /// Test-only switch that aborts (panics with a sentinel) immediately AFTER
+    /// `drop_baseline_for` and moving `dest -> backup` and BEFORE promoting
+    /// `staging -> dest`, simulating an abrupt process crash between the two
+    /// renames with zero rollback and zero post-sync index save.
+    #[cfg(test)]
+    simulate_crash_between_download_renames: bool,
+    /// Test-only switch that injects a post-promotion verification failure in
+    /// `install_staged_download_guarded_unix`, preserving the backup while
+    /// leaving the promoted destination on disk.
+    #[cfg(test)]
+    simulate_post_promote_verify_failure: bool,
+    /// Test-only switch that simulates a failure when persisting recovery
+    /// backup notices to SQLite so fallback ACK filtering is exercised cleanly.
+    #[cfg(test)]
+    simulate_notice_persist_failure: bool,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -559,6 +677,9 @@ struct LocalFileState {
     created: u64,
     /// Its change time, on Unix.
     changed: (i64, i64),
+    /// The Microsoft Store build's own proof of it, from
+    /// [`CloudService::local_file_state`] only.
+    proof: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
 }
 
 impl LocalFileState {
@@ -582,6 +703,7 @@ impl LocalFileState {
             number: crate::file_identity::kept_number(path, meta),
             created,
             changed,
+            proof: None,
         }
     }
 
@@ -596,6 +718,7 @@ impl LocalFileState {
         (self.len, self.modified, self.created, self.number)
             == (now.len, now.modified, now.created, now.number)
             && now.changed <= self.changed
+            && now.proof == self.proof
     }
 }
 
@@ -643,6 +766,38 @@ const SEND_QUIET_BOUND: std::time::Duration = std::time::Duration::from_secs(10)
 /// can run ahead (on Unix its change time comes from the server too).
 const AHEAD_READ_AS_NOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The Microsoft Store branch of the proof code, for the test thread that holds
+/// this. `AEROFTP_TEST_STORE_PROOFS=1` takes it in every test, to run the same
+/// tests on both branches.
+#[cfg(test)]
+pub(crate) struct StoreProofs(bool);
+
+#[cfg(test)]
+thread_local! {
+    static STORE_PROOFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl StoreProofs {
+    pub(crate) fn hold() -> Self {
+        Self(STORE_PROOFS.replace(true))
+    }
+
+    fn on() -> bool {
+        static EVERY_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        STORE_PROOFS.get()
+            || *EVERY_TEST
+                .get_or_init(|| std::env::var("AEROFTP_TEST_STORE_PROOFS").is_ok_and(|v| v == "1"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoreProofs {
+    fn drop(&mut self) {
+        STORE_PROOFS.set(self.0);
+    }
+}
+
 impl CloudService {
     /// Create a new cloud service
     pub fn new() -> Self {
@@ -685,6 +840,10 @@ impl CloudService {
             fail_keepboth_fence_begin: false,
             #[cfg(test)]
             fail_keepboth_rename: false,
+            #[cfg(test)]
+            fail_keepboth_placement: false,
+            #[cfg(test)]
+            after_keepboth_placement: None,
             receipt_root_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_root_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -692,6 +851,1020 @@ impl CloudService {
             left_unsettled: Arc::default(),
             send_quiet_window: SEND_QUIET_WINDOW,
             send_quiet_bound: SEND_QUIET_BOUND,
+            cycle_aeroignore_raws: Arc::default(),
+            cycle_local_proofs: Arc::default(),
+            cycle_verified_entries: Arc::default(),
+            cycle_pending_reconciliation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cycle_needs_retry_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cycle_preserved_backups: Arc::default(),
+            cycle_observed_recovery_backups: Arc::default(),
+            cycle_local_mutations: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            force_packaged_download_guard: false,
+            #[cfg(test)]
+            simulate_crash_between_download_renames: false,
+            #[cfg(test)]
+            simulate_post_promote_verify_failure: false,
+            #[cfg(test)]
+            simulate_notice_persist_failure: false,
+        }
+    }
+
+    fn use_packaged_download_guard(&self) -> bool {
+        #[cfg(test)]
+        {
+            crate::windows_packaging::is_packaged() || self.force_packaged_download_guard
+        }
+        #[cfg(not(test))]
+        {
+            crate::windows_packaging::is_packaged()
+        }
+    }
+
+    /// Whether each synced file leaves a proof for its Explorer state, which
+    /// only the Microsoft Store package shows. A test runs without, as every
+    /// other install does, unless it holds a [`StoreProofs`].
+    pub(crate) fn should_collect_verified_proofs() -> bool {
+        #[cfg(test)]
+        if StoreProofs::on() {
+            return true;
+        }
+        crate::windows_packaging::is_packaged()
+    }
+
+    fn hash_regular_file_sha256(path: &Path) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(hasher.finalize().into())
+    }
+
+    pub(crate) fn capture_local_proof(
+        path: &Path,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        #[cfg(windows)]
+        {
+            crate::cloud_filter_packaged::capture_local_proof(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128);
+            #[cfg(unix)]
+            let (volume_serial, file_index) = {
+                use std::os::unix::fs::MetadataExt;
+                (Some(meta.dev() as u32), Some(meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let (volume_serial, file_index) = (None, None);
+            let content_sha256 = if meta.is_dir() {
+                None
+            } else {
+                let digest = Self::hash_regular_file_sha256(path)?;
+                let after = std::fs::symlink_metadata(path).ok()?;
+                let after_nanos = after
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i128);
+                if after.len() != meta.len() || after_nanos != modified_nanos {
+                    return None;
+                }
+                Some(digest)
+            };
+            Some(crate::cloud_filter_packaged_policy::VerifiedLocalProof {
+                size: if meta.is_dir() { 0 } else { meta.len() },
+                modified_nanos,
+                volume_serial,
+                file_index,
+                usn: None,
+                content_sha256,
+                change_time: None,
+            })
+        }
+    }
+
+    /// [`Self::capture_local_proof`] with the content read on every disk: two
+    /// looks at a file that was moved in between cannot compare their USN.
+    fn capture_content_proof(
+        path: &Path,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        let mut proof = Self::capture_local_proof(path)?;
+        if proof.content_sha256.is_none() {
+            let content = Self::hash_regular_file_sha256(path)?;
+            if !proof.is_unchanged_in(&Self::capture_local_proof(path)?) {
+                return None;
+            }
+            proof.content_sha256 = Some(content);
+        }
+        Some(proof)
+    }
+
+    /// [`Self::capture_local_proof`] for a scan or a plan, which on Windows
+    /// reads no content. Elsewhere, in tests only, it is the same.
+    pub(crate) fn capture_scan_proof(
+        path: &Path,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        #[cfg(windows)]
+        {
+            crate::cloud_filter_packaged::capture_scan_proof(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::capture_local_proof(path)
+        }
+    }
+
+    /// Snapshot a destination path in tests when exercising the low-level
+    /// transactional installer directly. Production downloads NEVER re-snapshot
+    /// disk right before download; they carry the original planning/scan proof
+    /// via `expected_download_destination_proof`.
+    #[cfg(test)]
+    pub(crate) fn snapshot_download_destination(
+        dest_path: &Path,
+    ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
+        match std::fs::symlink_metadata(dest_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "Cannot inspect download destination {}: {}",
+                dest_path.display(),
+                e
+            )),
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => Err(format!(
+                "Refusing to overwrite non-regular download destination {}",
+                dest_path.display()
+            )),
+            Ok(_) => Self::capture_local_proof(dest_path)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "Cannot capture identity proof for download destination {}",
+                        dest_path.display()
+                    )
+                }),
+        }
+    }
+
+    /// Resolve the authoritative pre-download destination proof captured during
+    /// incremental planning or full-scan local traversal (never re-snapshotting
+    /// disk right before download, which would silently accept concurrent edits):
+    /// - `comparison.local_info.is_none()` => destination was absent at
+    ///   scan/plan time => `Ok(None)`.
+    /// - `comparison.local_info.is_some()` => MUST match the proof captured in
+    ///   `cycle_local_proofs`; if missing or mismatched, fail closed and preserve
+    ///   the local file.
+    fn expected_download_destination_proof(
+        &self,
+        config: &CloudConfig,
+        comparison: &FileComparison,
+        local_rel: &str,
+    ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
+        let Some(scanned_info) = comparison.local_info.as_ref() else {
+            return Ok(None);
+        };
+        match self.lookup_local_proof(local_rel) {
+            Some(proof) if Self::proof_matches_file_info(&proof, scanned_info) => {
+                if proof.can_authorize_a_replacement() {
+                    return Ok(Some(proof));
+                }
+                // No USN on this volume: the content takes its place, read now
+                // from the file nothing was saved in since the scan, by its
+                // size, its date and, where the disk has one, its change time.
+                Self::capture_local_proof(&config.local_folder.join(local_rel))
+                    .filter(|now| {
+                        now.can_authorize_a_replacement() && proof.is_unchanged_in(now)
+                    })
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "Download destination '{local_rel}' changed after the scan or cannot be read; local file preserved"
+                        )
+                    })
+            }
+            _ => Err(format!(
+                "Missing original scan/planning proof for download destination '{}'; local file preserved",
+                local_rel
+            )),
+        }
+    }
+
+    /// Install a staged download file onto `dest_path` transactionally ONLY if
+    /// `dest_path` still matches `expected_pre` (`None` = still absent;
+    /// `Some(pre)` = exact same identity/version/USN). Preserves any
+    /// concurrently created or edited local file untouched, keeps a recoverable
+    /// backup during replacement so partial writes never corrupt the original,
+    /// and removes `staging_path` on every exit path.
+    pub(crate) fn install_staged_download_guarded(
+        staging_path: &Path,
+        dest_path: &Path,
+        expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
+        remote_mtime: Option<DateTime<Utc>>,
+        backup_path: Option<&Path>,
+    ) -> Result<
+        crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        crate::cloud_filter_packaged_policy::TransactionalReplaceError,
+    > {
+        #[cfg(windows)]
+        {
+            crate::cloud_filter_packaged::install_staged_download_preserving_concurrent_changes(
+                staging_path,
+                dest_path,
+                expected_pre.as_ref(),
+                remote_mtime,
+                backup_path,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Self::install_staged_download_guarded_unix(
+                staging_path,
+                dest_path,
+                expected_pre,
+                remote_mtime,
+                backup_path,
+                None,
+                None,
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn install_staged_download_guarded_unix(
+        staging_path: &Path,
+        dest_path: &Path,
+        expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
+        remote_mtime: Option<DateTime<Utc>>,
+        backup_path: Option<&Path>,
+        promote_fault: Option<&mut dyn FnMut() -> Result<(), String>>,
+        post_verify_fault: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> Result<
+        crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        crate::cloud_filter_packaged_policy::TransactionalReplaceError,
+    > {
+        use crate::cloud_filter_packaged_policy::{
+            run_transactional_replace, TransactionalReplaceError, TransactionalReplaceOps,
+            VerifiedLocalProof,
+        };
+
+        let unrecovered_pre = |message: String| TransactionalReplaceError::Unrecovered {
+            message,
+            backup_path: None,
+            destination_mutated: false,
+        };
+        let unrecovered_mutated = |message: String| TransactionalReplaceError::Unrecovered {
+            message,
+            backup_path: None,
+            destination_mutated: true,
+        };
+        match expected_pre {
+            None => {
+                if let Some(mtime) = remote_mtime {
+                    crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
+                }
+                let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
+                    let _ = std::fs::remove_file(staging_path);
+                    return Err(unrecovered_pre(
+                        "Failed to capture staged download proof".to_string(),
+                    ));
+                };
+                if let Some(hook) = promote_fault {
+                    if let Err(e) = hook() {
+                        let _ = std::fs::remove_file(staging_path);
+                        return Err(unrecovered_pre(e));
+                    }
+                }
+                // Kernel-atomic no-overwrite link: fails with AlreadyExists
+                // if any file appeared concurrently at `dest_path`.
+                if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
+                    let _ = std::fs::remove_file(staging_path);
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Err(unrecovered_pre(
+                            "Download destination was created concurrently; local file preserved"
+                                .to_string(),
+                        ));
+                    }
+                    return Err(unrecovered_pre(format!("Download install failed: {e}")));
+                }
+                let _ = std::fs::remove_file(staging_path);
+                if let Some(hook) = post_verify_fault {
+                    if let Err(e) = hook() {
+                        return Err(unrecovered_mutated(e));
+                    }
+                }
+                let installed = Self::capture_local_proof(dest_path).ok_or_else(|| {
+                    unrecovered_mutated("Failed to verify installed download proof".to_string())
+                })?;
+                if !staged_proof.matches_post_close_install(&installed) {
+                    return Err(unrecovered_mutated(
+                        "Download destination changed immediately after install; certification withheld"
+                            .to_string(),
+                    ));
+                }
+                Ok(installed)
+            }
+            Some(expected) => {
+                struct UnixTransactionalReplace<'a, 'b, 'c> {
+                    staging_path: &'a Path,
+                    dest_path: &'a Path,
+                    backup_path: PathBuf,
+                    remote_mtime: Option<DateTime<Utc>>,
+                    promote_fault: Option<&'b mut dyn FnMut() -> Result<(), String>>,
+                    post_verify_fault: Option<&'c mut dyn FnMut() -> Result<(), String>>,
+                }
+
+                impl TransactionalReplaceOps for UnixTransactionalReplace<'_, '_, '_> {
+                    type BackupToken = PathBuf;
+
+                    fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
+                        if let Some(mtime) = self.remote_mtime {
+                            crate::preserve_remote_mtime_dt(self.staging_path, Some(mtime));
+                        }
+                        CloudService::capture_local_proof(self.staging_path)
+                            .ok_or_else(|| "Failed to capture staged download proof".to_string())
+                    }
+
+                    fn verify_and_backup_destination(
+                        &mut self,
+                        expected: &VerifiedLocalProof,
+                    ) -> Result<Self::BackupToken, String> {
+                        let current = CloudService::capture_local_proof(self.dest_path);
+                        if !current.is_some_and(|c| expected.matches_for_download_replace(&c)) {
+                            return Err(
+                                "Download destination changed concurrently during download; local edit preserved"
+                                    .to_string(),
+                            );
+                        }
+                        let backup_path = self.backup_path.clone();
+                        std::fs::rename(self.dest_path, &backup_path).map_err(|e| {
+                            format!(
+                                "Cannot move verified destination to recoverable backup; original untouched: {e}"
+                            )
+                        })?;
+                        // Re-verify the moved backup matches `expected`; if a swap
+                        // raced immediately before rename, roll it right back.
+                        if !CloudService::capture_local_proof(&backup_path)
+                            .is_some_and(|b| expected.matches_for_download_replace(&b))
+                        {
+                            let _ = std::fs::hard_link(&backup_path, self.dest_path)
+                                .and_then(|()| std::fs::remove_file(&backup_path));
+                            return Err(
+                                "Download destination changed concurrently during backup; local edit preserved"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(backup_path)
+                    }
+
+                    fn promote_staging_to_destination(&mut self) -> Result<(), String> {
+                        if let Some(hook) = self.promote_fault.as_deref_mut() {
+                            hook()?;
+                        }
+                        std::fs::hard_link(self.staging_path, self.dest_path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                "Destination became occupied concurrently before promotion"
+                                    .to_string()
+                            } else {
+                                format!("Download promotion failed: {e}")
+                            }
+                        })?;
+                        let _ = std::fs::remove_file(self.staging_path);
+                        Ok(())
+                    }
+
+                    fn rollback_backup_to_destination(
+                        &mut self,
+                        backup: &mut Self::BackupToken,
+                    ) -> Result<(), String> {
+                        std::fs::hard_link(&*backup, self.dest_path)
+                            .map_err(|e| format!("backup retained at {}: {e}", backup.display()))?;
+                        let _ = std::fs::remove_file(&*backup);
+                        Ok(())
+                    }
+
+                    fn verify_installed_destination(
+                        &mut self,
+                        staged_proof: &VerifiedLocalProof,
+                    ) -> Result<VerifiedLocalProof, String> {
+                        if let Some(hook) = self.post_verify_fault.as_deref_mut() {
+                            hook()?;
+                        }
+                        let installed = CloudService::capture_local_proof(self.dest_path)
+                            .ok_or_else(|| {
+                                "Failed to verify installed download proof".to_string()
+                            })?;
+                        if !staged_proof.matches_post_close_install(&installed) {
+                            return Err(
+                                "Download destination changed immediately after install; certification withheld"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(installed)
+                    }
+
+                    fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
+                        CloudService::capture_local_proof(self.dest_path)
+                            .is_some_and(|c| expected.matches_for_download_replace(&c))
+                    }
+
+                    fn verify_restored_backup(
+                        &mut self,
+                        _backup: &Self::BackupToken,
+                        expected: &VerifiedLocalProof,
+                    ) -> bool {
+                        CloudService::capture_local_proof(self.dest_path)
+                            .is_some_and(|c| expected.matches_for_rollback_restore(&c))
+                    }
+
+                    fn backup_location(&self, backup: &Self::BackupToken) -> String {
+                        backup.display().to_string()
+                    }
+
+                    fn discard_backup(&mut self, backup: Self::BackupToken) {
+                        let _ = std::fs::remove_file(&backup);
+                    }
+
+                    fn preserve_backup(&mut self, _backup: Self::BackupToken) {}
+
+                    fn cleanup_staging(&mut self) {
+                        let _ = std::fs::remove_file(self.staging_path);
+                    }
+                }
+
+                let mut ops = UnixTransactionalReplace {
+                    staging_path,
+                    dest_path,
+                    backup_path: backup_path.map(Path::to_path_buf).unwrap_or_else(|| {
+                        dest_path.with_file_name(format!(
+                            ".aeroftp_bak_{}.aerotmp",
+                            uuid::Uuid::new_v4().simple()
+                        ))
+                    }),
+                    remote_mtime,
+                    promote_fault,
+                    post_verify_fault,
+                };
+                run_transactional_replace(&mut ops, &expected)
+            }
+        }
+    }
+
+    pub(crate) fn proof_matches_file_info(
+        proof: &crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        info: &FileInfo,
+    ) -> bool {
+        let expected_size = if info.is_dir { 0 } else { info.size };
+        if proof.size != expected_size {
+            return false;
+        }
+        match (proof.modified_nanos, info.modified) {
+            (Some(p_ns), Some(dt)) => dt
+                .timestamp_nanos_opt()
+                .is_some_and(|i_ns| i128::from(i_ns) == p_ns),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reset_cycle_verification_state(&self) {
+        self.cycle_local_proofs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.cycle_verified_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.cycle_pending_reconciliation
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.cycle_needs_retry_full_scan
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.cycle_preserved_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.cycle_local_mutations
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn record_local_proof(
+        &self,
+        local_rel: &str,
+        proof: crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+    ) {
+        if local_rel.is_empty() {
+            return;
+        }
+        self.cycle_local_proofs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(local_rel.to_string(), proof);
+    }
+
+    pub(crate) fn lookup_local_proof(
+        &self,
+        local_rel: &str,
+    ) -> Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof> {
+        self.cycle_local_proofs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(local_rel)
+            .copied()
+    }
+
+    pub(crate) fn record_verified_identical_files(&self, identical_files: &[(String, FileInfo)]) {
+        if !Self::should_collect_verified_proofs() {
+            return;
+        }
+        for (local_rel, info) in identical_files {
+            if info.is_dir {
+                continue;
+            }
+            match self.lookup_local_proof(local_rel) {
+                Some(proof) if Self::proof_matches_file_info(&proof, info) => {
+                    self.record_verified_entry(
+                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                            relative_path: local_rel.clone(),
+                            is_dir: false,
+                            proof,
+                        },
+                    );
+                }
+                _ => {
+                    // File changed between metadata scan and proof capture:
+                    // omit certification AND flag reconciliation + retry so
+                    // the root cannot report IN_SYNC while an included file
+                    // remains uncertified.
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_verified_identical_comparison(&self, comparison: &FileComparison) {
+        if !Self::should_collect_verified_proofs() {
+            return;
+        }
+        let local_rel = comparison
+            .local_relative_path
+            .as_deref()
+            .unwrap_or(&comparison.relative_path);
+        match self.lookup_local_proof(local_rel) {
+            Some(proof)
+                if comparison.is_dir
+                    || comparison
+                        .local_info
+                        .as_ref()
+                        .is_some_and(|info| Self::proof_matches_file_info(&proof, info)) =>
+            {
+                self.record_verified_entry(
+                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                        relative_path: local_rel.to_string(),
+                        is_dir: comparison.is_dir,
+                        proof,
+                    },
+                );
+            }
+            _ => {
+                // Proof missing or mismatched for an identical directory/file:
+                // never silently omit without retaining reconciliation + retry state.
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
+            }
+        }
+    }
+
+    pub(crate) fn record_aeroignore_raw(&self, raw: Option<String>) {
+        // Preserve every observation verbatim (`None`, `Some("")`, and
+        // `Some(text)`): an absent or empty `.aeroignore` during planning means
+        // no `!` negation rules were active, which must be retained if a `!`
+        // rule is added later in the cycle.
+        let mut raws = self
+            .cycle_aeroignore_raws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !raws.contains(&raw) {
+            raws.push(raw);
+        }
+    }
+
+    pub(crate) fn take_cycle_aeroignore_raws(&self) -> Vec<Option<String>> {
+        let mut raws = self
+            .cycle_aeroignore_raws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *raws)
+    }
+
+    pub(crate) fn record_verified_entry(
+        &self,
+        entry: crate::cloud_filter_packaged_policy::VerifiedLocalEntry,
+    ) {
+        // Without a USN nothing can be marked in sync: it is no proof of that.
+        if cfg!(windows) && !entry.proof.has_authoritative_windows_proof() {
+            return;
+        }
+        let mut entries = self
+            .cycle_verified_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.upsert(entry);
+    }
+
+    pub(crate) fn take_cycle_verified_entries(
+        &self,
+    ) -> Vec<crate::cloud_filter_packaged_policy::VerifiedLocalEntry> {
+        let mut entries = self
+            .cycle_verified_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.take()
+    }
+
+    pub(crate) fn note_pending_reconciliation(&self) {
+        self.cycle_pending_reconciliation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_pending_reconciliation(&self) -> bool {
+        self.cycle_pending_reconciliation
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_retry_full_scan(&self) {
+        self.cycle_needs_retry_full_scan
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn record_preserved_backup(&self, original_rel: &str, backup_path: &str) {
+        let mut backups = self
+            .cycle_preserved_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = (original_rel.to_string(), backup_path.to_string());
+        if !backups.contains(&entry) {
+            backups.push(entry);
+        }
+    }
+
+    /// Snapshot any persisted `intent_backup` paths bound to
+    /// `comparison.recovery_fence_tokens` BEFORE any replacement action can
+    /// supersede or garbage-collect the prior token in SQLite.
+    fn capture_observed_recovery_backups(&self, config: &CloudConfig, comparison: &FileComparison) {
+        if comparison.recovery_fence_tokens.is_empty() {
+            return;
+        }
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        let Ok(backups) = crate::sync::lookup_sync_intent_backups(
+            &local_str,
+            &config.remote_folder,
+            &comparison.recovery_fence_tokens,
+        ) else {
+            return;
+        };
+        if backups.is_empty() {
+            return;
+        }
+        let mut observed = self
+            .cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = observed
+            .entry(comparison.relative_path.clone())
+            .or_default();
+        for bp in backups {
+            if !entry.contains(&bp) {
+                entry.push(bp);
+            }
+        }
+    }
+
+    /// Emit and durably record every pre-captured preserved backup that is not
+    /// confirmed absent (`ErrorKind::NotFound`) for `relative_path` once
+    /// recovery settles (Download, Upload, KeepBoth, or Identical settle).
+    /// Access/IO errors on the backup file never suppress or discard the notice.
+    ///
+    /// SQLite `recovery_backup_notices` is authoritative (respecting prior UI
+    /// ACKs across restarts). `cycle_preserved_backups` is populated ONLY as a
+    /// fallback when SQLite persistence fails, so previously-ACKed backups can
+    /// never bypass ACK deduplication via the in-memory cache.
+    /// Returns `true` strictly when a read-only SQLite lookup confirms that
+    /// `(orig, bp)` is already `Acked`. Pending, Absent, and read errors all
+    /// return `false` so fallback notices are never dropped when the DB is
+    /// unavailable.
+    fn fallback_notice_suppressed_by_ack(
+        local_str: &str,
+        remote_folder: &str,
+        orig: &str,
+        bp: &str,
+    ) -> bool {
+        matches!(
+            crate::sync::lookup_recovery_backup_notice_status_readonly(
+                local_str,
+                remote_folder,
+                orig,
+                bp,
+            ),
+            Ok(crate::sync::RecoveryBackupNoticeStatus::Acked)
+        )
+    }
+
+    fn persist_recovery_notices_checked(
+        &self,
+        local_str: &str,
+        remote_folder: &str,
+        notices: &[(String, String)],
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if self.simulate_notice_persist_failure {
+            return Err("simulated recovery notice persistence failure".to_string());
+        }
+        crate::sync::record_recovery_backup_notices(local_str, remote_folder, notices)
+    }
+
+    fn emit_observed_recovery_backups(&self, config: &CloudConfig, relative_path: &str) {
+        let backups = self
+            .cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(relative_path)
+            .unwrap_or_default();
+        let mut to_persist: Vec<(String, String)> = Vec::new();
+        for bp in backups {
+            if !crate::sync::backup_file_is_confirmed_absent(&bp) {
+                tracing::warn!(
+                    "AeroCloud: '{}' recovered after an interrupted replace; previous local copy preserved at '{}'",
+                    relative_path,
+                    bp
+                );
+                to_persist.push((relative_path.to_string(), bp));
+            }
+        }
+        self.announce_kept_backups(config, relative_path, to_persist);
+    }
+
+    /// Save the notice of each previous copy kept on disk, `(file, copy)`, so
+    /// it is shown until the user confirms it, after a restart too. One already
+    /// saved or confirmed is not repeated.
+    fn announce_kept_backups(
+        &self,
+        config: &CloudConfig,
+        relative_path: &str,
+        to_persist: Vec<(String, String)>,
+    ) {
+        if !to_persist.is_empty() {
+            let local_str = config.local_folder.to_string_lossy().into_owned();
+            if let Err(e) = self.persist_recovery_notices_checked(
+                &local_str,
+                &config.remote_folder,
+                &to_persist,
+            ) {
+                tracing::warn!(
+                    "AeroCloud: failed to persist recovery backup notice(s) for '{}': {}",
+                    relative_path,
+                    e
+                );
+                for (orig, bp) in to_persist {
+                    if !Self::fallback_notice_suppressed_by_ack(
+                        &local_str,
+                        &config.remote_folder,
+                        &orig,
+                        &bp,
+                    ) {
+                        self.record_preserved_backup(&orig, &bp);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn note_local_mutation(&self) {
+        self.cycle_local_mutations
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_wrote_local_files(&self) -> bool {
+        self.cycle_local_mutations
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_path_unsettled(&self, relative_path: &str) -> bool {
+        self.unsettled
+            .lock()
+            .map(|u| u.iter().any(|p| p == relative_path))
+            .unwrap_or(false)
+    }
+
+    /// Finalize per-file recovery notice side effects shared across single-file
+    /// and bulk transfers in both full scans and incremental passes, explicitly
+    /// excluding `UNSETTLED` uploads. Local filesystem mutations are recorded
+    /// directly at each actual write/create/delete site rather than inferred
+    /// from the returned `SyncAction`.
+    pub(super) fn finalize_completed_action(
+        &self,
+        config: &CloudConfig,
+        comparison: &FileComparison,
+        action: &SyncAction,
+    ) {
+        if self.is_path_unsettled(&comparison.relative_path) {
+            return;
+        }
+        if matches!(
+            action,
+            SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+        ) || (*action == SyncAction::Skip
+            && comparison.status == SyncStatus::Identical
+            && !comparison.name_match_blocked)
+        {
+            self.emit_observed_recovery_backups(config, &comparison.relative_path);
+        }
+    }
+
+    fn reconcile_fallback_preserved_backups(
+        &self,
+        config: &CloudConfig,
+        drain: bool,
+    ) -> Vec<(String, String)> {
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        let fallback_items = {
+            let mut guard = self
+                .cycle_preserved_backups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if drain {
+                std::mem::take(&mut *guard)
+            } else {
+                guard.clone()
+            }
+        };
+
+        // Filter out any fallback item confirmed Acked via strictly read-only
+        // SQLite lookup. Pending, Absent, and read errors keep the item.
+        let unacked_fallback: Vec<(String, String)> = fallback_items
+            .into_iter()
+            .filter(|(orig, bp)| {
+                !Self::fallback_notice_suppressed_by_ack(
+                    &local_str,
+                    &config.remote_folder,
+                    orig,
+                    bp,
+                )
+            })
+            .collect();
+
+        // Retry SQLite persistence for unacked fallback items so notices become
+        // durable once write access recovers, without bypassing ACK filtering.
+        let retry_persisted = if unacked_fallback.is_empty() {
+            true
+        } else {
+            self.persist_recovery_notices_checked(
+                &local_str,
+                &config.remote_folder,
+                &unacked_fallback,
+            )
+            .is_ok()
+        };
+
+        if !drain {
+            let mut guard = self
+                .cycle_preserved_backups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if retry_persisted {
+                // Remove items already persisted to SQLite (or confirmed Acked).
+                guard.retain(|item| {
+                    !unacked_fallback.contains(item)
+                        && !Self::fallback_notice_suppressed_by_ack(
+                            &local_str,
+                            &config.remote_folder,
+                            &item.0,
+                            &item.1,
+                        )
+                });
+            } else {
+                // Prune confirmed-Acked items while retaining failed-persist work.
+                guard.retain(|item| {
+                    !Self::fallback_notice_suppressed_by_ack(
+                        &local_str,
+                        &config.remote_folder,
+                        &item.0,
+                        &item.1,
+                    )
+                });
+            }
+        }
+
+        let mut merged =
+            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
+                .unwrap_or_default();
+        if !retry_persisted {
+            for item in unacked_fallback {
+                if !merged.contains(&item) {
+                    merged.push(item);
+                }
+            }
+        }
+        merged
+    }
+
+    pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
+        self.reconcile_fallback_preserved_backups(config, false)
+    }
+
+    pub(crate) fn take_merged_preserved_backups(
+        &self,
+        config: &CloudConfig,
+    ) -> Vec<(String, String)> {
+        self.reconcile_fallback_preserved_backups(config, true)
+    }
+
+    pub(super) fn emit_completion_events(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        complete: bool,
+    ) {
+        let Some(app) = &self.app_handle else {
+            return;
+        };
+        let preserved = self.merged_preserved_backups(config);
+        if !preserved.is_empty() {
+            let items: Vec<serde_json::Value> = preserved
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "cloud-sync-recovery-backup",
+                serde_json::json!({ "preservedBackups": items }),
+            );
+        }
+        let _ = app.emit(
+            "cloud_sync_complete",
+            Self::completion_payload(config, result, complete, &preserved),
+        );
+    }
+
+    pub(crate) fn take_preserved_backups(&self) -> Vec<(String, String)> {
+        std::mem::take(
+            &mut *self
+                .cycle_preserved_backups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub(crate) fn take_needs_retry_full_scan(&self) -> bool {
+        self.cycle_needs_retry_full_scan
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn build_full_cycle_report(
+        &self,
+        config: &CloudConfig,
+        result: SyncOperationResult,
+        traits: ProviderScanTraits,
+        placed_key: String,
+    ) -> PairCycleReport {
+        let has_errors = !result.errors.is_empty();
+        let has_pending_reconciliation = self.take_pending_reconciliation();
+        let needs_retry_full_scan = self.take_needs_retry_full_scan() || has_errors;
+        PairCycleReport {
+            result,
+            ran_full_scan: true,
+            traits: Some(traits),
+            failed_paths: Vec::new(),
+            placed_key,
+            aeroignore_snapshots: self.take_cycle_aeroignore_raws(),
+            verified_entries: self.take_cycle_verified_entries(),
+            has_pending_reconciliation,
+            needs_retry_full_scan,
+            preserved_backups: self.take_merged_preserved_backups(config),
+            wrote_local_files: self.take_wrote_local_files(),
         }
     }
 
@@ -740,6 +1913,26 @@ impl CloudService {
         }
     }
 
+    /// Leave an upload unsettled: the remote may not hold what the local file
+    /// does now. The baseline names no time either side has, so the next cycle
+    /// reads a conflict, and this one reports the file.
+    fn note_unsettled_upload(&self, relative_path: &str) {
+        self.note_landed_as(
+            relative_path,
+            Landed {
+                destination_side: CompareDirection::LocalToRemote,
+                remote_size: None,
+                remote_modified: None,
+                size: None,
+                modified: UNSETTLED_BASELINE,
+                root_identity: None,
+            },
+        );
+        if let Ok(mut unsettled) = self.unsettled.lock() {
+            unsettled.push(relative_path.to_string());
+        }
+    }
+
     /// Note when an upload ended, read as it returned: the steps after it
     /// (a stat, a listing) must not widen what reads as our own stamp.
     fn note_upload_ended(&self, relative_path: &str, ended: DateTime<Utc>) {
@@ -758,9 +1951,14 @@ impl CloudService {
     /// map to pages already dirty move no time at all, and no reading of the
     /// metadata sees them.
     fn local_file_state(path: &Path) -> Option<LocalFileState> {
-        std::fs::metadata(path)
-            .ok()
-            .map(|meta| LocalFileState::of(path, &meta))
+        let meta = std::fs::metadata(path).ok()?;
+        let proof = Self::should_collect_verified_proofs()
+            .then(|| Self::capture_local_proof(path))
+            .flatten();
+        Some(LocalFileState {
+            proof,
+            ..LocalFileState::of(path, &meta)
+        })
     }
 
     /// Whether the file at `path` is still the one read as `sent`.
@@ -863,6 +2061,7 @@ impl CloudService {
             let _ = std::fs::remove_file(staged);
         }
         if placed.map_err(|e| format!("Download failed: {e}"))? {
+            self.note_local_mutation();
             return Ok(true);
         }
         self.keep_from_download(row, local_path);
@@ -1206,20 +2405,28 @@ impl CloudService {
         }
     }
 
-    /// Wrapper around `begin_sync_intents` for establishing the pre-rename
-    /// KeepBoth recovery fence so tests can inject a fence-creation failure
-    /// before any baseline is dropped (7AYfRC).
+    /// Wrapper around `begin_sync_intents_with_backup` for establishing the
+    /// pre-rename KeepBoth / download recovery fence so tests can inject a
+    /// fence-creation failure before any baseline is dropped (7AYfRC).
     fn begin_keepboth_fence(
         &self,
         local: &str,
         remote: &str,
         paths: &[String],
+        inherit_from_tokens: &[String],
+        backup_path: Option<&str>,
     ) -> Result<Vec<String>, String> {
         #[cfg(test)]
         if self.fail_keepboth_fence_begin {
             return Err("injected KeepBoth recovery fence creation failure".to_string());
         }
-        crate::sync::begin_sync_intents(local, remote, paths)
+        crate::sync::begin_sync_intents_with_backup(
+            local,
+            remote,
+            paths,
+            inherit_from_tokens,
+            backup_path,
+        )
     }
 
     /// Establish a durable active recovery fence BEFORE dropping the on-disk
@@ -1238,13 +2445,33 @@ impl CloudService {
     ///   baseline plus active fence prevents delete propagation so the remote
     ///   copy is downloaded.
     fn drop_baseline_for(&self, config: &CloudConfig, row: &FileComparison) -> Result<(), String> {
+        self.drop_baseline_for_with_backup(config, row, None)
+    }
+
+    fn drop_baseline_for_with_backup(
+        &self,
+        config: &CloudConfig,
+        row: &FileComparison,
+        backup_path: Option<&Path>,
+    ) -> Result<(), String> {
+        // Capture any prior fence's persisted backup path(s) into cycle context
+        // BEFORE replacing the active token in SQLite.
+        self.capture_observed_recovery_backups(config, row);
+
         let loaded = self.load_index_checked(config)?;
         let owned = Self::row_owned_keys(row);
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        // Establish the active recovery fence FIRST, before any baseline drop
-        // or receipt revocation, so a fence-creation failure leaves the prior
-        // baseline intact (7AYfRC).
-        let fence_tokens = self.begin_keepboth_fence(&local_str, &config.remote_folder, &owned)?;
+        let backup_str = backup_path.map(|p| p.to_string_lossy().into_owned());
+        // Atomically replace the active recovery fence, inherit any prior
+        // fence's backup mappings, and bind `backup_path` inside ONE SQLite
+        // IMMEDIATE transaction BEFORE any baseline drop or rename occurs.
+        let fence_tokens = self.begin_keepboth_fence(
+            &local_str,
+            &config.remote_folder,
+            &owned,
+            &row.recovery_fence_tokens,
+            backup_str.as_deref(),
+        )?;
         self.revoke_cloud_receipt(row);
         if let Some(mut index) = loaded {
             let mut removed_paths: Vec<String> = Vec::new();
@@ -3328,14 +4555,16 @@ impl CloudService {
         let local_file_count = local_files.values().filter(|file| !file.is_dir).count();
         let remote_file_count = remote_files.values().filter(|file| !file.is_dir).count();
         // Only a scan that saw the whole tree can say a path is gone.
+        let packaged = self.use_packaged_download_guard();
         let gone_on_both = if local_complete && remote_complete {
-            Self::gone_on_both(
+            Self::gone_on_both_with_packaged(
                 config,
                 &local_str,
                 &local_files,
                 &remote_files,
                 index.as_ref(),
                 &unseen_remote,
+                packaged,
             )?
         } else {
             Vec::new()
@@ -3351,18 +4580,26 @@ impl CloudService {
         // file as different and re-sync it every cycle. Such a provider is
         // compared on timestamp + the AEAD tag. rclone-crypt / AeroCrypt v3 and
         // every non-crypt provider report exact sizes and keep the size check.
+        let (plan_aeroignore, plan_aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(plan_aeroignore_raw);
+
         let options = CompareOptions {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
             compare_checksum: has_checksums,
-            exclude_patterns: config.exclude_patterns.clone(),
+            exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                packaged,
+            ),
             direction: config.sync_direction,
             // The scans read `.aeroignore`; the compare reads the same rule.
-            aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder)
-                .map(std::sync::Arc::new),
+            aeroignore: plan_aeroignore.map(std::sync::Arc::new),
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
+            reserve_packaged_root_desktop_ini: packaged,
+            collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
         };
         if !options.modify_window.compares_times() {
@@ -3554,6 +4791,7 @@ impl CloudService {
         }
         let mut comparisons = report.differences;
         let mirrored = report.mirrored;
+        let identical_local_files = report.identical_local_files;
         self.remember_cloud_receipts(index.as_ref());
         self.apply_cloud_authority(config, &mut comparisons);
         for row in &mut comparisons {
@@ -3648,12 +4886,17 @@ impl CloudService {
                 && local_complete
                 && remote_complete
                 && provider.listing_is_authoritative(),
+            transient_incomplete: !inspection_errors.is_empty()
+                || !local_complete
+                || !remote_complete,
+            non_authoritative_listing: !provider.listing_is_authoritative(),
             update_policy,
             delete_refusal,
             inspection_errors,
             remote_observations,
             comparisons,
             mirrored,
+            identical_local_files,
             stored_date: index
                 .as_ref()
                 .map_or(stored_date, |index| index.stored_date),
@@ -3682,6 +4925,7 @@ impl CloudService {
 
         let start_time = std::time::Instant::now();
         self.forget_landed();
+        self.reset_cycle_verification_state();
 
         let SyncPlan {
             comparisons,
@@ -3742,6 +4986,7 @@ impl CloudService {
 
         let start_time = std::time::Instant::now();
         self.forget_landed();
+        self.reset_cycle_verification_state();
 
         // Update status to syncing
         self.set_status(CloudSyncStatus::Syncing {
@@ -3769,6 +5014,10 @@ impl CloudService {
                 return Err(message);
             }
         };
+        for comparison in &plan.comparisons {
+            self.capture_observed_recovery_backups(&config, comparison);
+        }
+        self.record_verified_identical_files(&plan.identical_local_files);
         let comparisons = &plan.comparisons;
 
         let total_files = comparisons.len() as u32;
@@ -3817,7 +5066,21 @@ impl CloudService {
                         result.conflicts += 1;
                         self.push_conflict(comparison).await;
                     }
-                    _ => self.record_sync_action(&mut result, &config, comparison, &action),
+                    _ => {
+                        self.record_sync_action(&mut result, &config, comparison, &action);
+                        self.finalize_completed_action(&config, comparison, &action);
+                        if action == SyncAction::Skip {
+                            if comparison.status == SyncStatus::Identical
+                                && !comparison.name_match_blocked
+                            {
+                                self.record_verified_identical_comparison(comparison);
+                            } else if comparison.status != SyncStatus::Identical {
+                                // Policy-withheld or review-required skip: root cannot
+                                // be certified Synced, but do not spin in a retry loop.
+                                self.note_pending_reconciliation();
+                            }
+                        }
+                    }
                 },
                 Err(e) => {
                     result
@@ -3863,6 +5126,17 @@ impl CloudService {
             result.errors.push(Self::unsettled_message(&config, &path));
         }
 
+        if plan.transient_incomplete {
+            self.note_pending_reconciliation();
+            self.note_retry_full_scan();
+        }
+        if plan.non_authoritative_listing {
+            self.note_pending_reconciliation();
+        }
+        if !result.errors.is_empty() {
+            self.note_retry_full_scan();
+        }
+
         // Update status
         if result.conflicts > 0 {
             self.set_end_status(CloudSyncStatus::HasConflicts {
@@ -3882,17 +5156,12 @@ impl CloudService {
             .await;
         }
 
-        // Emit sync complete event
-        if let Some(app) = &self.app_handle {
-            let _ = app.emit(
-                "cloud_sync_complete",
-                Self::completion_payload(
-                    &config,
-                    &result,
-                    plan.inventory_complete && result.errors.is_empty(),
-                ),
-            );
-        }
+        // Emit sync complete + preserved backup recovery events (including Sync Now).
+        self.emit_completion_events(
+            &config,
+            &result,
+            plan.inventory_complete && result.errors.is_empty(),
+        );
 
         Ok(result)
     }
@@ -3914,10 +5183,11 @@ impl CloudService {
     }
 
     /// Scope review inventory to one pair; partial watcher events cannot clear other warnings.
-    fn completion_payload(
+    pub(crate) fn completion_payload(
         config: &CloudConfig,
         result: &SyncOperationResult,
         complete: bool,
+        preserved_backups: &[(String, String)],
     ) -> serde_json::Value {
         let mut value = serde_json::json!(result);
         value["review_scope"] = serde_json::json!([
@@ -3929,6 +5199,18 @@ impl CloudService {
         .to_string()
         .into();
         value["review_inventory_complete"] = serde_json::json!(complete);
+        if !preserved_backups.is_empty() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            value["preserved_backups"] = serde_json::Value::Array(items);
+        }
         value
     }
 
@@ -4066,6 +5348,7 @@ impl CloudService {
     /// what the remote scan left unseen (`remote_boundaries`, a remote
     /// download stage folder among them) or under a local stage folder keeps
     /// its entry too: neither scan looked there.
+    #[cfg(test)]
     fn gone_on_both(
         config: &CloudConfig,
         local_root: &str,
@@ -4074,10 +5357,30 @@ impl CloudService {
         index: Option<&SyncIndex>,
         remote_boundaries: &crate::sync_core::ScanBoundaries,
     ) -> Result<Vec<String>, String> {
+        Self::gone_on_both_with_packaged(
+            config,
+            local_root,
+            locals,
+            remotes,
+            index,
+            remote_boundaries,
+            crate::windows_packaging::is_packaged(),
+        )
+    }
+
+    fn gone_on_both_with_packaged(
+        config: &CloudConfig,
+        local_root: &str,
+        locals: &HashMap<String, FileInfo>,
+        remotes: &HashMap<String, FileInfo>,
+        index: Option<&SyncIndex>,
+        remote_boundaries: &crate::sync_core::ScanBoundaries,
+        packaged: bool,
+    ) -> Result<Vec<String>, String> {
         let Some(index) = index else {
             return Ok(Vec::new());
         };
-        let scope = ScanScope::new(config)?;
+        let scope = ScanScope::new_with_packaged(config, packaged)?;
         let candidates: Vec<&str> = index
             .files
             .iter()
@@ -4152,9 +5455,18 @@ impl CloudService {
         }
 
         // Load .aeroignore from sync root (if present)
-        let aeroignore = crate::sync_ignore::AeroIgnore::load(base_path);
+        let (aeroignore, aeroignore_raw) = crate::sync_ignore::AeroIgnore::load_with_raw(base_path);
+        self.record_aeroignore_raw(aeroignore_raw);
         // An invalid configured exclude fails the cycle instead of being dropped.
-        let excludes = crate::sync::compile_excludes(&config.exclude_patterns)?;
+        let excludes = compile_aerocloud_excludes(
+            &config.exclude_patterns,
+            self.use_packaged_download_guard(),
+        )?;
+        let collect_proofs = Self::should_collect_verified_proofs();
+        let mut local_proofs: HashMap<
+            String,
+            crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        > = HashMap::new();
 
         // Recursive scan with a completeness flag: unstattable entries used to
         // be `Err(_) => continue`, which made a baselined file that became
@@ -4165,12 +5477,16 @@ impl CloudService {
             base: &PathBuf,
             current: &PathBuf,
             files: &mut HashMap<String, FileInfo>,
+            local_proofs: Option<
+                &mut HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
+            >,
             complete: &mut bool,
             stages: &mut Vec<PathBuf>,
             exclude: &crate::sync_exclude::ExcludeMatcher,
             excluded_folders: &[String],
             aeroignore: Option<&crate::sync_ignore::AeroIgnore>,
         ) -> Result<(), String> {
+            let mut local_proofs = local_proofs;
             let entries = std::fs::read_dir(current)
                 .map_err(|e| format!("Failed to read directory: {}", e))?;
 
@@ -4263,6 +5579,7 @@ impl CloudService {
                         base,
                         &path,
                         files,
+                        local_proofs.as_deref_mut(),
                         complete,
                         stages,
                         exclude,
@@ -4286,24 +5603,34 @@ impl CloudService {
                     return Ok(());
                 }
 
-                files.insert(
-                    relative.clone(),
-                    FileInfo {
-                        name: entry.file_name().to_string_lossy().to_string(),
-                        path: path.to_string_lossy().to_string(),
-                        size,
-                        modified,
-                        is_dir,
-                        checksum_alg: None,
-                        checksum: None,
-                    },
-                );
+                let captured_proof = if local_proofs.is_some() {
+                    CloudService::capture_scan_proof(&path)
+                } else {
+                    None
+                };
+
+                let file_info = FileInfo {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    size,
+                    modified,
+                    is_dir,
+                    checksum_alg: None,
+                    checksum: None,
+                };
+                if let (Some(proofs), Some(proof)) = (local_proofs.as_deref_mut(), captured_proof) {
+                    if CloudService::proof_matches_file_info(&proof, &file_info) {
+                        proofs.insert(relative.clone(), proof);
+                    }
+                }
+                files.insert(relative.clone(), file_info);
 
                 if is_dir {
                     scan_recursive(
                         base,
                         &path,
                         files,
+                        local_proofs.as_deref_mut(),
                         complete,
                         stages,
                         exclude,
@@ -4320,12 +5647,20 @@ impl CloudService {
             base_path,
             base_path,
             &mut files,
+            collect_proofs.then_some(&mut local_proofs),
             &mut complete,
             &mut stages,
             &excludes,
             &config.excluded_folders,
             aeroignore.as_ref(),
         )?;
+        if collect_proofs && !local_proofs.is_empty() {
+            let mut guard = self
+                .cycle_local_proofs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.extend(local_proofs);
+        }
         if let Ok(mut left) = self.left_stages.lock() {
             *left = stages;
         }
@@ -4349,8 +5684,13 @@ impl CloudService {
         let mut boundaries = crate::sync_core::ScanBoundaries::default();
         let base_path = &config.remote_folder;
         // Load .aeroignore from local sync root (applies to remote paths too)
-        let aeroignore = crate::sync_ignore::AeroIgnore::load(&config.local_folder);
-        let excludes = crate::sync::compile_excludes(&config.exclude_patterns)?;
+        let (aeroignore, aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(aeroignore_raw);
+        let excludes = compile_aerocloud_excludes(
+            &config.exclude_patterns,
+            self.use_packaged_download_guard(),
+        )?;
 
         // Stack-based recursive scan with depth tracking
         // (base_path, relative_prefix, depth)
@@ -4500,7 +5840,181 @@ impl CloudService {
         })
     }
 
-    /// Process a single file comparison using any StorageProvider
+    /// Move a staged KeepBoth download to the path its local copy was moved
+    /// away from. `Ok(false)` when a file was saved there during the download:
+    /// it is not replaced.
+    fn place_keepboth_download(&self, staged: &Path, to: &Path) -> std::io::Result<bool> {
+        #[cfg(test)]
+        if self.fail_keepboth_placement {
+            return Err(std::io::Error::other("injected placement failure"));
+        }
+        let placed = download_stage::publish(staged, to, &download_stage::Destination::Absent);
+        #[cfg(test)]
+        if let Some(hook) = self.after_keepboth_placement {
+            hook(to);
+        }
+        placed
+    }
+
+    /// Authoritatively confirm that `remote_path` already exists as a real
+    /// directory on `provider` after a failed `mkdir`, without changing cwd.
+    /// Rejects same-name files, missing entries, empty lists, or virtual
+    /// prefixes. A server may list the name in another Unicode form.
+    async fn confirm_remote_directory_exists<P: StorageProvider + ?Sized>(
+        provider: &mut P,
+        remote_path: &str,
+    ) -> bool {
+        if crate::util::path_location::refuse_a_saved_location("remote path", remote_path).is_err()
+        {
+            return false;
+        }
+        if let Ok(entry) = provider.stat(remote_path).await {
+            return entry.is_dir;
+        }
+        let trimmed = remote_path.trim_end_matches('/');
+        let Some((parent, name)) = trimmed.rsplit_once('/') else {
+            return false;
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let parent_dir = if parent.is_empty() { "/" } else { parent };
+        match provider.list(parent_dir).await {
+            Ok(entries) => {
+                let name = crate::sync::nfc_path(name);
+                entries.iter().any(|entry| {
+                    entry.is_dir && crate::sync::nfc_path(entry.name.trim_end_matches('/')) == name
+                })
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Put the server's time on the file that was sent and record its proof.
+    /// Returns the time the file has now, when it is the server's. An error
+    /// says that the file may show that time over an edit that was not sent:
+    /// the upload is not settled.
+    fn verify_and_record_upload_proof(
+        &self,
+        local_rel: &str,
+        local_path: &Path,
+        sent: LocalFileState,
+        server_time: Option<DateTime<Utc>>,
+        root_verified: bool,
+    ) -> Result<Option<DateTime<Utc>>, ()> {
+        if !Self::should_collect_verified_proofs() {
+            return Ok(server_time.filter(|dt| {
+                filetime::set_file_mtime(
+                    local_path,
+                    filetime::FileTime::from_unix_time(dt.timestamp(), 0),
+                )
+                .is_ok()
+            }));
+        }
+        let Some(pre_proof) = sent.proof else {
+            self.note_pending_reconciliation();
+            self.note_retry_full_scan();
+            return Ok(server_time.filter(|dt| {
+                filetime::set_file_mtime(
+                    local_path,
+                    filetime::FileTime::from_unix_time(dt.timestamp(), 0),
+                )
+                .is_ok()
+            }));
+        };
+        if !root_verified {
+            self.note_pending_reconciliation();
+            self.note_retry_full_scan();
+            return Ok(None);
+        }
+
+        #[cfg(windows)]
+        {
+            use crate::cloud_filter_packaged::UploadStampOutcome;
+            match crate::cloud_filter_packaged::stamp_mtime_and_verify_proof(
+                local_path,
+                &pre_proof,
+                server_time,
+            ) {
+                UploadStampOutcome::Verified { proof, stamped } => {
+                    self.record_verified_entry(
+                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                            relative_path: local_rel.to_string(),
+                            is_dir: false,
+                            proof,
+                        },
+                    );
+                    Ok(stamped)
+                }
+                // The time is on the file, so the baseline must name it, or
+                // the next cycle would download the same content or report a
+                // conflict. Only the certification waits for another scan.
+                UploadStampOutcome::Unproven { stamped } => {
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                    Ok(stamped)
+                }
+                UploadStampOutcome::Diverged => {
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                    Ok(None)
+                }
+                UploadStampOutcome::Unsettled => {
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                    Err(())
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let Some(before_stamp) = Self::capture_local_proof(local_path) else {
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
+                return Ok(None);
+            };
+            if !before_stamp.matches_identity_and_version(&pre_proof) {
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
+                return Ok(None);
+            }
+            let stamped = server_time.filter(|dt| {
+                filetime::set_file_mtime(
+                    local_path,
+                    filetime::FileTime::from_unix_time(dt.timestamp(), 0),
+                )
+                .is_ok()
+            });
+            let Some(post_proof) = Self::capture_local_proof(local_path) else {
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
+                return Ok(stamped);
+            };
+            let identity_and_size_ok = post_proof.size == pre_proof.size
+                && post_proof.volume_serial == pre_proof.volume_serial
+                && post_proof.file_index == pre_proof.file_index;
+            let time_ok = match stamped {
+                Some(dt) => dt
+                    .timestamp_nanos_opt()
+                    .is_some_and(|ns| post_proof.modified_nanos == Some(i128::from(ns))),
+                None => post_proof.modified_nanos == pre_proof.modified_nanos,
+            };
+            if identity_and_size_ok && time_ok {
+                self.record_verified_entry(
+                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                        relative_path: local_rel.to_string(),
+                        is_dir: false,
+                        proof: post_proof,
+                    },
+                );
+            } else {
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
+            }
+            Ok(stamped)
+        }
+    }
+
     /// What an upload the remote now holds leaves for the baseline, from the
     /// remote entry read right after it (a `stat`, or the listing of its
     /// folder after a bulk) and the local state `sent` that went up, unchanged
@@ -4510,6 +6024,7 @@ impl CloudService {
     fn settle_upload(
         &self,
         relative_path: &str,
+        local_rel: &str,
         local_path: &Path,
         local_root: &Path,
         upload_root_before: Option<LocalRootIdentity>,
@@ -4537,6 +6052,8 @@ impl CloudService {
                     "AeroCloud: '{}' changed on the remote right after the upload",
                     relative_path
                 );
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
                 if let Some(modified) = sent.modified {
                     self.note_landed_as(
                         relative_path,
@@ -4557,13 +6074,17 @@ impl CloudService {
             .and_then(|entry| entry.modified.as_deref())
             .and_then(crate::parse_remote_datetime)
             .and_then(|dt| DateTime::<Utc>::from_timestamp(dt.timestamp(), 0));
-        let stamped = server_time.filter(|dt| {
-            filetime::set_file_mtime(
-                local_path,
-                filetime::FileTime::from_unix_time(dt.timestamp(), 0),
-            )
-            .is_ok()
-        });
+        let root_ok = upload_root_before.is_none() || verified_root.is_some();
+        let Ok(stamped) =
+            self.verify_and_record_upload_proof(local_rel, local_path, sent, server_time, root_ok)
+        else {
+            tracing::warn!(
+                "AeroCloud: '{}' changed as its upload ended; left as a conflict",
+                relative_path
+            );
+            self.note_unsettled_upload(relative_path);
+            return;
+        };
         // A remote that gives no time, or a stamp that could
         // not be applied, leaves the time the file had when it
         // was sent: the remote's own time then differs from it,
@@ -4722,6 +6243,12 @@ impl CloudService {
             .unwrap_or(&comparison.relative_path);
         validate_relative_path(local_rel)?;
         validate_relative_path(remote_rel)?;
+        if self.use_packaged_download_guard()
+            && (crate::sync_exclude::is_packaged_reserved_path(local_rel)
+                || crate::sync_exclude::is_packaged_reserved_path(remote_rel))
+        {
+            return Ok(false);
+        }
         let upload = config.sync_direction == CompareDirection::LocalToRemote;
         if upload && comparison.remote_info.is_none() && !provider.listing_is_authoritative() {
             return Err("Update cannot prove this destination is absent: its listing is not authoritative; review it in AeroSync".into());
@@ -4810,6 +6337,17 @@ impl CloudService {
             .unwrap_or(&comparison.relative_path);
         validate_relative_path(local_rel)?;
         validate_relative_path(remote_rel)?;
+        if self.use_packaged_download_guard()
+            && (crate::sync_exclude::is_packaged_reserved_path(local_rel)
+                || crate::sync_exclude::is_packaged_reserved_path(remote_rel))
+        {
+            return Ok(SyncAction::Skip);
+        }
+
+        // Snapshot any observed recovery-fence backup mappings BEFORE any
+        // action (PreferRemote / PreferLocal / KeepBoth) can replace or GC
+        // the prior fence token in SQLite.
+        self.capture_observed_recovery_backups(config, comparison);
 
         // Resolve via the shared decision so the executed action and the
         // recorded post-sync baseline are always derived the same way.
@@ -4828,10 +6366,42 @@ impl CloudService {
                 );
 
                 if comparison.is_dir {
-                    // Create remote directory
+                    // Create remote directory; a failed mkdir is accepted ONLY
+                    // when an authoritative check confirms the exact remote
+                    // path is already a directory.
                     if let Err(e) = provider.mkdir(&remote_path).await {
-                        // Directory might already exist, log but don't fail
-                        tracing::debug!("mkdir {} (may exist): {}", remote_path, e);
+                        if Self::confirm_remote_directory_exists(provider, &remote_path).await {
+                            tracing::debug!(
+                                "mkdir {} confirmed existing directory after: {}",
+                                remote_path,
+                                e
+                            );
+                        } else if matches!(e, ProviderError::NotSupported(_)) {
+                            // This remote has no folders at all: the files
+                            // still go up, and no cycle fails for it.
+                            self.withhold_update(
+                                comparison,
+                                &format!("Folder not created on the remote: {e}"),
+                            );
+                            return Ok(SyncAction::Skip);
+                        } else {
+                            return Err(format!(
+                                "Failed to create remote directory {}: {} (the server shows no folder there)",
+                                remote_path, e
+                            ));
+                        }
+                    }
+                    if Self::should_collect_verified_proofs() {
+                        let local_dir = config.local_folder.join(local_rel);
+                        if let Some(proof) = Self::capture_local_proof(&local_dir) {
+                            self.record_verified_entry(
+                                crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                    relative_path: local_rel.to_string(),
+                                    is_dir: true,
+                                    proof,
+                                },
+                            );
+                        }
                     }
                 } else if let Some(local_info) = &comparison.local_info {
                     // Ensure parent directory exists on remote (check first to avoid duplicates)
@@ -4921,24 +6491,12 @@ impl CloudService {
                                 "AeroCloud: '{}' kept changing while it uploaded; left as a conflict",
                                 comparison.relative_path
                             );
-                            self.note_landed_as(
-                                &comparison.relative_path,
-                                Landed {
-                                    destination_side: CompareDirection::LocalToRemote,
-                                    remote_size: None,
-                                    remote_modified: None,
-                                    size: None,
-                                    modified: UNSETTLED_BASELINE,
-                                    root_identity: None,
-                                },
-                            );
-                            if let Ok(mut unsettled) = self.unsettled.lock() {
-                                unsettled.push(comparison.relative_path.clone());
-                            }
+                            self.note_unsettled_upload(&comparison.relative_path);
                             break;
                         };
                         self.settle_upload(
                             &comparison.relative_path,
+                            local_rel,
                             local_path,
                             &config.local_folder,
                             upload_root_before,
@@ -4956,13 +6514,30 @@ impl CloudService {
                 let local_path = config.local_folder.join(local_rel);
 
                 if comparison.is_dir {
-                    // Create local directory
+                    // A folder this computer cannot hold (its name, a parent
+                    // that is read-only) is reported and left out of the
+                    // baseline. It is no error: the rest of the cycle is saved.
+                    let existed = local_path.is_dir();
                     if let Err(e) = std::fs::create_dir_all(&local_path) {
-                        tracing::warn!(
-                            "Failed to create directory {}: {}",
-                            local_path.display(),
-                            e
-                        );
+                        let reason =
+                            format!("Failed to create directory {}: {}", local_path.display(), e);
+                        tracing::warn!("{reason}");
+                        self.withhold_update(comparison, &reason);
+                        return Ok(SyncAction::Skip);
+                    }
+                    if !existed {
+                        self.note_local_mutation();
+                    }
+                    if Self::should_collect_verified_proofs() {
+                        if let Some(proof) = Self::capture_local_proof(&local_path) {
+                            self.record_verified_entry(
+                                crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                    relative_path: local_rel.to_string(),
+                                    is_dir: true,
+                                    proof,
+                                },
+                            );
+                        }
                     }
                 } else if let Some(remote_info) = &comparison.remote_info {
                     let before = download_stage::Destination::read(&local_path);
@@ -5017,6 +6592,24 @@ impl CloudService {
                     )
                     .await;
                     self.revoke_cloud_receipt(comparison);
+                    let packaged_destination = if self.use_packaged_download_guard() {
+                        // Packaged (MSIX) path: carry the ORIGINAL planning/scan
+                        // destination proof (including Absent = None) all the way
+                        // to transactional installation so concurrent local edits
+                        // or creations since scan/planning are NEVER overwritten.
+                        match self
+                            .expected_download_destination_proof(config, comparison, local_rel)
+                        {
+                            Ok(expected) => Some(expected),
+                            Err(e) => {
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     provider
                         .download_checked(
                             &remote_info.path,
@@ -5026,7 +6619,225 @@ impl CloudService {
                         )
                         .await
                         .map_err(|e| format!("Download failed: {}", e))?;
-                    if !self.place_download(config, comparison, &staged, &local_path, &before)? {
+                    if let Some(expected_pre) = packaged_destination {
+                        let replacing_existing = expected_pre.is_some();
+                        let backup_path = replacing_existing.then(|| {
+                            local_path.with_file_name(format!(
+                                ".aeroftp_bak_{}.aerotmp",
+                                uuid::Uuid::new_v4().simple()
+                            ))
+                        });
+                        if replacing_existing {
+                            // Persist a durable active recovery fence AND the
+                            // exact sibling backup path BEFORE the first rename
+                            // (dest -> backup) so a crash between the two
+                            // renames NEVER propagates DeleteRemote on restart
+                            // and recovery maps this file exclusively to its
+                            // own backup (R3-7).
+                            if let Err(e) = self.drop_baseline_for_with_backup(
+                                config,
+                                comparison,
+                                backup_path.as_deref(),
+                            ) {
+                                let _ = std::fs::remove_file(&staged);
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                                return Err(format!(
+                                    "Failed to persist download recovery fence before replace: {e}"
+                                ));
+                            }
+                        }
+                        let install_result = {
+                            #[cfg(all(test, not(windows)))]
+                            {
+                                if self.simulate_crash_between_download_renames {
+                                    let mut crash_hook = || -> Result<(), String> {
+                                        panic!("SIMULATED_CRASH_BETWEEN_DOWNLOAD_RENAMES");
+                                    };
+                                    Self::install_staged_download_guarded_unix(
+                                        &staged,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                        backup_path.as_deref(),
+                                        Some(&mut crash_hook),
+                                        None,
+                                    )
+                                } else if self.simulate_post_promote_verify_failure {
+                                    let mut post_verify_hook = || -> Result<(), String> {
+                                        Err("SIMULATED_POST_PROMOTE_VERIFY_FAILURE".to_string())
+                                    };
+                                    Self::install_staged_download_guarded_unix(
+                                        &staged,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                        backup_path.as_deref(),
+                                        None,
+                                        Some(&mut post_verify_hook),
+                                    )
+                                } else {
+                                    Self::install_staged_download_guarded(
+                                        &staged,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                        backup_path.as_deref(),
+                                    )
+                                }
+                            }
+                            #[cfg(not(all(test, not(windows))))]
+                            {
+                                Self::install_staged_download_guarded(
+                                    &staged,
+                                    &local_path,
+                                    expected_pre,
+                                    remote_info.modified,
+                                    backup_path.as_deref(),
+                                )
+                            }
+                        };
+                        match install_result {
+                            Ok(installed_proof) => {
+                                // Transactional promotion succeeded and wrote the
+                                // destination on disk.
+                                self.note_local_mutation();
+                                if replacing_existing {
+                                    // Record landing metadata BEFORE retiring the
+                                    // pre-rename recovery fence, and retire it ONLY
+                                    // when verified on the captured local root.
+                                    landed = false;
+                                    self.note_landed_at(
+                                        config,
+                                        &comparison.relative_path,
+                                        local_rel,
+                                    );
+                                    let verified_on_captured_root = self
+                                        .landed
+                                        .lock()
+                                        .ok()
+                                        .and_then(|m| m.get(&comparison.relative_path).copied())
+                                        .is_some_and(|done| {
+                                            policy.root_identity.is_none()
+                                                || done.root_identity == policy.root_identity
+                                        })
+                                        && (policy.root_identity.is_none()
+                                            || LocalRootIdentity::read(&config.local_folder)
+                                                == policy.root_identity);
+                                    if verified_on_captured_root {
+                                        let fence_tokens: Vec<String> = self
+                                            .keepboth_fence_tokens
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut fences| {
+                                                fences.remove(&comparison.relative_path)
+                                            })
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|(_, tok)| tok)
+                                            .collect();
+                                        if !fence_tokens.is_empty() {
+                                            let local_str =
+                                                config.local_folder.to_string_lossy().into_owned();
+                                            if let Err(e) = crate::sync::retire_sync_intent_tokens(
+                                                &local_str,
+                                                &config.remote_folder,
+                                                &fence_tokens,
+                                            ) {
+                                                tracing::warn!(
+                                                    "AeroCloud: failed to retire landed download fence for '{}': {}",
+                                                    comparison.relative_path,
+                                                    e
+                                                );
+                                            }
+                                        }
+                                        if let Ok(mut kb) = self.keepboth_landed.lock() {
+                                            kb.insert(comparison.relative_path.clone());
+                                        }
+                                        if let Ok(mut owned) = self.keepboth_landed_owned.lock() {
+                                            owned.insert(
+                                                comparison.relative_path.clone(),
+                                                Self::row_owned_keys(comparison),
+                                            );
+                                        }
+                                        self.record_verified_entry(
+                                            crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                                relative_path: local_rel.to_string(),
+                                                is_dir: false,
+                                                proof: installed_proof,
+                                            },
+                                        );
+                                    } else {
+                                        self.record_dropped_baseline(comparison);
+                                        self.note_pending_reconciliation();
+                                        self.note_retry_full_scan();
+                                        return Err(
+                                            "Packaged download could not be verified on the captured local root"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    self.record_verified_entry(
+                                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                            relative_path: local_rel.to_string(),
+                                            is_dir: false,
+                                            proof: installed_proof,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if err.destination_mutated() {
+                                    // Promotion succeeded (even for an absent
+                                    // destination with no backup) or rollback
+                                    // left the local destination mutated.
+                                    self.note_local_mutation();
+                                }
+                                if replacing_existing {
+                                    let root_still_captured = policy.root_identity.is_none()
+                                        || LocalRootIdentity::read(&config.local_folder)
+                                            == policy.root_identity;
+                                    match &err {
+                                        crate::cloud_filter_packaged_policy::TransactionalReplaceError::RolledBackVerified { .. }
+                                            if root_still_captured =>
+                                        {
+                                            if let Ok(mut kr) = self.keepboth_restored.lock() {
+                                                kr.insert(local_rel.to_string());
+                                                kr.insert(comparison.relative_path.clone());
+                                                if let Some(b) = comparison.baseline_key.as_deref()
+                                                {
+                                                    kr.insert(b.to_string());
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            self.record_dropped_baseline(comparison);
+                                        }
+                                    }
+                                }
+                                if let crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+                                    backup_path: Some(kept),
+                                    ..
+                                } = &err
+                                {
+                                    self.announce_kept_backups(
+                                        config,
+                                        &comparison.relative_path,
+                                        vec![(comparison.relative_path.clone(), kept.clone())],
+                                    );
+                                }
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                                return Err(err.message().to_string());
+                            }
+                        }
+                    } else if !self.place_download(
+                        config,
+                        comparison,
+                        &staged,
+                        &local_path,
+                        &before,
+                    )? {
                         return Ok(SyncAction::Skip);
                     }
                 }
@@ -5106,6 +6917,9 @@ impl CloudService {
                             .map_err(|e| e.to_string()),
                         Err(e) => Err(e.clone()),
                     };
+                    let mut staged_kb_proof: Option<
+                        crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+                    > = None;
                     let finalized = match downloaded {
                         Err(e) => {
                             let _ = std::fs::remove_file(&staging_path);
@@ -5127,17 +6941,17 @@ impl CloudService {
                                     &staging_path,
                                     remote_info.modified,
                                 );
-                                match download_stage::publish(
-                                    &staging_path,
-                                    &local_path,
-                                    &download_stage::Destination::Absent,
-                                ) {
+                                if Self::should_collect_verified_proofs() {
+                                    staged_kb_proof = Self::capture_content_proof(&staging_path);
+                                }
+                                match self.place_keepboth_download(&staging_path, &local_path) {
                                     Ok(false) => {
                                         let _ = std::fs::remove_file(&staging_path);
                                         Err("KeepBoth download not put in place: a file was saved there meanwhile"
                                             .to_string())
                                     }
                                     Ok(true) => {
+                                        self.note_local_mutation();
                                         let root_after_rename =
                                             LocalRootIdentity::read(&config.local_folder);
                                         if policy.root_identity.is_some()
@@ -5171,6 +6985,11 @@ impl CloudService {
                             // Never restore or retire fences on a replacement
                             // root or when no set-aside copy exists: keep the
                             // baseline dropped and the recovery fence active.
+                            // If a set-aside rename already succeeded before
+                            // the root changed, the local filesystem was mutated.
+                            if set_aside.is_some() {
+                                self.note_local_mutation();
+                            }
                             self.record_dropped_baseline(comparison);
                             return Err(e);
                         };
@@ -5195,6 +7014,8 @@ impl CloudService {
                                 e
                             }
                             Err(why) => {
+                                // The set-aside conflict copy remains on disk.
+                                self.note_local_mutation();
                                 self.record_dropped_baseline(comparison);
                                 format!(
                                     "{}; the local copy stays at {} ({})",
@@ -5257,6 +7078,36 @@ impl CloudService {
                                 comparison.relative_path.clone(),
                                 Self::row_owned_keys(comparison),
                             );
+                        }
+                        // Certify ONLY the verified downloaded remote copy at
+                        // `local_rel`, never the unsynced conflict copy set aside.
+                        if Self::should_collect_verified_proofs() {
+                            let installed_proof = Self::capture_content_proof(&local_path);
+                            if let (Some(staged), Some(installed)) =
+                                (staged_kb_proof, installed_proof)
+                            {
+                                if installed.matches_identity_and_version(&staged) {
+                                    self.record_verified_entry(
+                                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                            relative_path: local_rel.to_string(),
+                                            is_dir: false,
+                                            proof: installed,
+                                        },
+                                    );
+                                } else {
+                                    self.note_pending_reconciliation();
+                                    self.note_retry_full_scan();
+                                }
+                            } else {
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                            }
+                        }
+                        // The set-aside conflict copy is a brand-new local file
+                        // not yet uploaded to the remote: keep the root Pending
+                        // until a subsequent cycle syncs it.
+                        if set_aside.is_some() {
+                            self.note_pending_reconciliation();
                         }
                     } else {
                         self.record_dropped_baseline(comparison);
@@ -5411,6 +7262,7 @@ impl CloudService {
                     self.revoke_cloud_receipt(comparison);
                     std::fs::remove_file(&local_path)
                         .map_err(|e| format!("Delete propagation (local) failed: {}", e))?;
+                    self.note_local_mutation();
                     tracing::info!(
                         "AeroCloud: delete propagated to local '{}'",
                         local_path.display()
@@ -5426,6 +7278,7 @@ impl CloudService {
         {
             self.note_landed_at(config, &comparison.relative_path, local_rel);
         }
+        self.finalize_completed_action(config, comparison, &action);
         Ok(action)
     }
 }
@@ -5446,6 +7299,19 @@ impl CloudService {
 /// `store` is passed explicitly (from_cache() or opened vault) so CLI and GUI
 /// paths both work. `config` must have protocol_type resolved (CLI does the
 /// vault lookup before calling because `set` can run vault-less).
+/// Outcome returned by manual `Sync Now` (`sync_one_config_detailed`), carrying
+/// the sync result together with preserved recovery backups, local-mutation
+/// signal (for shared-root sibling invalidation), and the placed scheduler key.
+#[derive(Debug, Clone)]
+pub struct ManualSyncOutcome {
+    pub result: SyncOperationResult,
+    pub preserved_backups: Vec<(String, String)>,
+    pub wrote_local_files: bool,
+    /// See [`PairCycleReport::needs_retry_full_scan`].
+    pub needs_retry_full_scan: bool,
+    pub scheduler_key: String,
+}
+
 pub async fn sync_one_config(
     config: CloudConfig,
     store: Option<&credential_store::CredentialStore>,
@@ -5453,21 +7319,41 @@ pub async fn sync_one_config(
     dry_run: bool,
     stop: Option<StopSignal>,
 ) -> Result<SyncOperationResult, String> {
-    let mut config = config;
-    let opened = open_aerocloud_connection(&mut config, store, !dry_run).await?;
-    if !dry_run {
-        // "Sync now" is a full scan: the background scheduler counts it, so
-        // a provider's floor between two scans spans it too. It is recorded
-        // under the key the scheduler reads the entry by after this
-        // connect: the placed folder's when a `~/...` folder was placed and
-        // saved here (its ledger state moved with it), the saved one's when
-        // the placement is for this run only.
-        crate::cloud_scan_schedule::ledger()
-            .record_full_scan(&opened.scheduler_key(&config), std::time::Instant::now());
-    }
-    sync_opened_config(config, opened, app, dry_run, stop).await
+    Ok(sync_one_config_detailed(config, store, app, dry_run, stop)
+        .await?
+        .result)
 }
 
+pub async fn sync_one_config_detailed(
+    config: CloudConfig,
+    store: Option<&credential_store::CredentialStore>,
+    app: Option<AppHandle>,
+    dry_run: bool,
+    stop: Option<StopSignal>,
+) -> Result<ManualSyncOutcome, String> {
+    let mut config = config;
+    let opened = open_aerocloud_connection(&mut config, store, !dry_run).await?;
+    if dry_run {
+        return sync_opened_config_detailed(config, opened, app, true, stop).await;
+    }
+    // "Sync now" is a full scan: the background scheduler counts it, so a
+    // provider's floor between two scans spans it too. It is recorded under the
+    // key the scheduler reads the entry by after this connect: the placed
+    // folder's when a `~/...` folder was placed and saved here (its ledger
+    // state moved with it), the saved one's when the placement is for this run
+    // only. A request it cannot answer goes back when `scan` is dropped.
+    let scan = crate::cloud_scan_schedule::ManualFullScan::start(
+        &opened.scheduler_key(&config),
+        crate::windows_packaging::is_packaged(),
+    );
+    let outcome = sync_opened_config_detailed(config, opened, app, false, stop).await?;
+    if outcome.result.errors.is_empty() && !outcome.needs_retry_full_scan {
+        scan.complete(outcome.wrote_local_files || outcome.result.uploaded > 0);
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
 async fn sync_opened_config(
     config: CloudConfig,
     opened: ConnectedCloudProvider,
@@ -5475,6 +7361,18 @@ async fn sync_opened_config(
     dry_run: bool,
     stop: Option<StopSignal>,
 ) -> Result<SyncOperationResult, String> {
+    sync_opened_config_detailed(config, opened, app, dry_run, stop)
+        .await
+        .map(|outcome| outcome.result)
+}
+
+async fn sync_opened_config_detailed(
+    config: CloudConfig,
+    opened: ConnectedCloudProvider,
+    app: Option<AppHandle>,
+    dry_run: bool,
+    stop: Option<StopSignal>,
+) -> Result<ManualSyncOutcome, String> {
     let scheduler_key = opened.scheduler_key(&config);
     let mut provider = opened.provider;
     // A manual "Sync now" connects here, not through the background cycle, so
@@ -5505,7 +7403,17 @@ async fn sync_opened_config(
 
     let _ = provider.disconnect().await;
 
-    sync_result
+    sync_result.map(|result| ManualSyncOutcome {
+        result,
+        preserved_backups: if dry_run {
+            Vec::new()
+        } else {
+            svc.take_merged_preserved_backups(&config)
+        },
+        wrote_local_files: !dry_run && svc.take_wrote_local_files(),
+        needs_retry_full_scan: svc.take_needs_retry_full_scan(),
+        scheduler_key,
+    })
 }
 
 /// Connect the provider of an AeroCloud config and compose its overlay
@@ -6287,6 +8195,31 @@ pub struct PairCycleReport {
     /// during connect, so it can differ from the key the caller computed
     /// before the cycle.
     pub placed_key: String,
+    /// Exact raw `.aeroignore` contents observed during planning, scanning, and
+    /// comparison for this cycle (`None` = absent/unreadable, `Some("")` =
+    /// empty file, `Some(text)` = read content) so packaged Explorer badge
+    /// updates apply the same exclusion rules without a disk-reread race.
+    pub aeroignore_snapshots: Vec<Option<String>>,
+    /// Exact root-relative entries verified by this cycle (both full scans and
+    /// incremental passes), each carrying its captured local identity and
+    /// version proof.
+    pub verified_entries: Vec<crate::cloud_filter_packaged_policy::VerifiedLocalEntry>,
+    /// True when the cycle left deferred items, unverified remote renames,
+    /// incomplete inventory, non-authoritative listings, or policy-withheld
+    /// skips that prevent certifying the root as reconciled.
+    pub has_pending_reconciliation: bool,
+    /// True when a transient condition warrants scheduling a retryable full
+    /// scan (with backoff and provider floor). False for policy-withheld
+    /// skips, persistent conflicts, and non-authoritative listings.
+    pub needs_retry_full_scan: bool,
+    /// Exact `(original_relative_path, backup_path)` pairs observed when
+    /// recovering files whose prior transactional replace crashed between the
+    /// two renames, mapping each recovered file exclusively to its own backup.
+    pub preserved_backups: Vec<(String, String)>,
+    /// True when this pair actually mutated local files (`Download`,
+    /// `KeepBoth`, or `DeleteLocal`), requiring sibling pairs on the same local
+    /// sync root to reconcile before Explorer certifies the root `Synced`.
+    pub wrote_local_files: bool,
 }
 
 /// A pair's background cycle that failed. A failure after the connection
@@ -6358,17 +8291,11 @@ pub async fn run_pair_full_cycle(
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
-    svc.init(config).await;
+    svc.init(config.clone()).await;
     let result = svc.perform_full_sync_with_provider(&mut *provider).await;
     let _ = provider.disconnect().await;
     match result {
-        Ok(result) => Ok(PairCycleReport {
-            result,
-            ran_full_scan: true,
-            traits: Some(traits),
-            failed_paths: Vec::new(),
-            placed_key,
-        }),
+        Ok(result) => Ok(svc.build_full_cycle_report(&config, result, traits, placed_key)),
         Err(message) => Err(PairCycleError {
             message,
             traits: Some(traits),
@@ -8135,6 +10062,15 @@ pub(crate) mod baseline_tests {
         provider: &mut StampingProvider,
         root: &std::path::Path,
     ) -> (HashMap<String, SyncIndexEntry>, SyncStatus) {
+        upload_then_next_cycle_by(&CloudService::new(), provider, root).await
+    }
+
+    /// As [`upload_then_next_cycle`], leaving `svc` to be read afterwards.
+    async fn upload_then_next_cycle_by(
+        svc: &CloudService,
+        provider: &mut StampingProvider,
+        root: &std::path::Path,
+    ) -> (HashMap<String, SyncIndexEntry>, SyncStatus) {
         let file = root.join("f.txt");
         let mut local = fi(std::fs::metadata(&file).unwrap().len(), 1_700_000_000);
         local.path = file.to_string_lossy().into_owned();
@@ -8152,7 +10088,6 @@ pub(crate) mod baseline_tests {
         );
         config.local_folder = root.to_path_buf();
         config.remote_folder = "/remote".to_string();
-        let svc = CloudService::new();
         svc.process_comparison_with_provider(provider, &config, &uploaded, UpdatePolicy::default())
             .await
             .expect("the upload succeeds");
@@ -10635,6 +12570,8 @@ pub(crate) mod baseline_tests {
             };
             let mut plan5 = SyncPlan {
                 inventory_complete: true,
+                transient_incomplete: false,
+                non_authoritative_listing: false,
                 takeover_unsaved: None,
                 delete_refusal: None,
                 inspection_errors: Vec::new(),
@@ -10645,6 +12582,7 @@ pub(crate) mod baseline_tests {
                 stored_date: None,
                 comparisons: vec![row5.clone()],
                 mirrored: Vec::new(),
+                identical_local_files: Vec::new(),
                 remote_observations: HashMap::new(),
                 update_policy: UpdatePolicy {
                     root_identity: Some(root_id_a),
@@ -12138,6 +14076,69 @@ pub(crate) mod baseline_tests {
         assert_eq!(next, SyncStatus::Identical);
     }
 
+    /// A file another program holds open for writing gets no Explorer proof,
+    /// but the server's time still reaches the file and the baseline: the next
+    /// cycle neither downloads it again nor reports a conflict.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_upload_held_open_by_a_writer_is_in_sync_without_a_proof() {
+        let _store = StoreProofs::hold();
+        let root = tempfile::tempdir().expect("local root");
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        stamp(&file, 1_700_000_000);
+        let writer = std::fs::File::options().write(true).open(&file).unwrap();
+        let mut provider = StampingProvider::default();
+        let svc = CloudService::new();
+        let (_, next) = upload_then_next_cycle_by(&svc, &mut provider, root.path()).await;
+        drop(writer);
+        assert_eq!(provider.sent.len(), 1);
+        assert_eq!(next, SyncStatus::Identical);
+        assert!(svc.take_cycle_verified_entries().is_empty());
+        assert!(svc.take_pending_reconciliation());
+        assert!(svc.take_needs_retry_full_scan());
+    }
+
+    /// An edit made just before the server's time is put on the file, by a
+    /// program that holds it open, is sent by the next cycle. When the file
+    /// cannot be made to show it, the upload stays unsettled: a conflict, and
+    /// the cycle reports the file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_edit_under_the_upload_stamp_is_never_read_as_identical() {
+        use crate::cloud_filter_packaged::EDIT_UNDER_STAMP;
+        use std::io::Write;
+        let _store = StoreProofs::hold();
+        for (restores, expected, unsettled) in [
+            (true, SyncStatus::LocalNewer, vec![]),
+            (false, SyncStatus::Conflict, vec!["f.txt"]),
+        ] {
+            let root = tempfile::tempdir().expect("local root");
+            let file = root.path().join("f.txt");
+            std::fs::write(&file, b"payload").unwrap();
+            stamp(&file, 1_700_000_000);
+            // The change time moves in steps of the system's timer.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut writer = std::fs::File::options().write(true).open(&file).unwrap();
+            let edit: Box<dyn FnOnce()> = Box::new(move || writer.write_all(b"EDITED!").unwrap());
+            EDIT_UNDER_STAMP.set(Some((edit, restores)));
+            let mut provider = StampingProvider::default();
+            let svc = CloudService::new();
+            let (baseline, next) =
+                upload_then_next_cycle_by(&svc, &mut provider, root.path()).await;
+            assert!(EDIT_UNDER_STAMP.take().is_none(), "the edit was made");
+            assert_eq!(std::fs::read(&file).unwrap(), b"EDITED!");
+            assert_eq!(provider.sent, [b"payload"]);
+            assert_eq!(next, expected);
+            assert_eq!(
+                baseline["f.txt"].modified == Some(UNSETTLED_BASELINE),
+                !restores
+            );
+            assert_eq!(svc.take_unsettled(), unsettled);
+            assert!(svc.take_cycle_verified_entries().is_empty());
+        }
+    }
+
     /// m1 (verification of the fourth round): a save made while the remote
     /// is read after the upload is caught before the stamp, and sent again.
     #[tokio::test]
@@ -12482,7 +14483,7 @@ pub(crate) mod baseline_tests {
 
     /// Whether a folder without permissions refuses a look inside. Not to root,
     /// which reads it anyway: a test that closes one has nothing to see there.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn a_folder_can_be_closed() -> bool {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
