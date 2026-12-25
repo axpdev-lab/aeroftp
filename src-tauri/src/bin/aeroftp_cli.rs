@@ -108636,8 +108636,11 @@ mod tests {
                                 }
                                 std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
                                     .unwrap();
-                                let record =
-                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                let record = std::fs::read_dir(&store)
+                                    .unwrap()
+                                    .map(|entry| entry.unwrap())
+                                    .find(|entry| entry.file_name() != "guard")
+                                    .expect("the record of the upload");
                                 ticket.completed();
                                 if other == "store lost" {
                                     // A folder in the record's place: it can
