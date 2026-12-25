@@ -9,7 +9,8 @@
 //! the remote about a path (one `stat`) only when the local side changed
 //! since the baseline. The answer goes through the classifier, conflict
 //! strategy and executor the full sync uses, so a path ends where a full sync
-//! would have put it. It never lists a remote folder.
+//! would have put it. It lists a remote folder only where the server may
+//! hold several files of one name (Google Drive, MEGA), which no `stat` tells.
 //!
 //! What it cannot see is a change made on the remote by another device: that
 //! arrives with the next full scan. For the same reason it never deletes a
@@ -25,7 +26,7 @@ use super::{
 };
 use crate::cloud_config::{CloudConfig, CloudSyncStatus};
 use crate::credential_store;
-use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
+use crate::providers::{ProviderError, ProviderType, RemoteEntry, StorageProvider};
 use crate::sync::{
     classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
     CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction, SyncIndex,
@@ -741,6 +742,49 @@ pub(super) async fn remote_state<P: StorageProvider + ?Sized>(
     }
 }
 
+/// The names each remote folder a pass looked into holds more than once.
+type DoubledNames = HashMap<String, HashMap<String, Option<bool>>>;
+
+/// The first part of `key`, a path under `remote_root`, whose name the server
+/// holds more than once, and whether it is a folder (see
+/// [`crate::sync_core::scan::doubled_names`]). A request by path reaches one
+/// of the copies, so the pass leaves such a path to the user, as the full scan
+/// does. Asked only of the servers that allow it, one listing per folder.
+async fn doubled_part<P: StorageProvider + ?Sized>(
+    provider: &mut P,
+    remote_root: &str,
+    key: &str,
+    listed: &mut DoubledNames,
+) -> Result<Option<(String, Option<bool>)>, String> {
+    if !matches!(
+        provider.provider_type(),
+        ProviderType::GoogleDrive | ProviderType::Mega
+    ) {
+        return Ok(None);
+    }
+    let mut folder = remote_root.to_string();
+    let mut start = 0;
+    for name in key.split('/') {
+        let end = start + name.len();
+        if !listed.contains_key(&folder) {
+            let path = if folder.is_empty() { "/" } else { &folder };
+            let names = match provider.list(path).await {
+                Ok(entries) => crate::sync_core::scan::doubled_names(&entries),
+                // Not there yet, so nothing under it is there twice.
+                Err(ProviderError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            listed.insert(folder.clone(), names);
+        }
+        if let Some(is_dir) = listed[&folder].get(name) {
+            return Ok(Some((key[..end].to_string(), *is_dir)));
+        }
+        folder = format!("{folder}/{name}");
+        start = end + 1;
+    }
+    Ok(None)
+}
+
 /// The remote copy as the full scan's listing would describe it.
 fn remote_info(key: &str, path: &str, entry: &RemoteEntry) -> FileInfo {
     FileInfo {
@@ -1096,6 +1140,8 @@ impl CloudService {
         // One pass over the baseline. Each watcher path below only looks up.
         let remote_keys = crate::sync::RemoteKeyIndex::build(&index);
         let mut alias_listings = HashMap::new();
+        let mut listed = DoubledNames::new();
+        let mut doubled: BTreeMap<String, Option<bool>> = BTreeMap::new();
         for (key, local) in &work {
             // The watcher key is the local spelling. A file the baseline
             // already names is read at that object's spelling. A new child
@@ -1122,7 +1168,15 @@ impl CloudService {
                 projected.insert(key.clone(), remote_key.clone());
             }
             let remote_path = format!("{remote_root}/{remote_key}");
-            match remote_state(provider, &remote_path).await {
+            let state = match doubled_part(provider, &remote_root, &remote_key, &mut listed).await {
+                Ok(Some((path, is_dir))) => {
+                    doubled.insert(path, is_dir);
+                    continue;
+                }
+                Ok(None) => remote_state(provider, &remote_path).await,
+                Err(e) => Err(e),
+            };
+            match state {
                 Ok(Some(entry)) => {
                     remotes.insert(
                         remote_key.to_string(),
@@ -1157,7 +1211,12 @@ impl CloudService {
             }
         }
         let bound = Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
-        let left_out = SkippedEntry::left_out_of(&bound, &Default::default());
+        let mut left_out = SkippedEntry::left_out_of(&bound, &Default::default());
+        left_out.extend(
+            doubled
+                .into_iter()
+                .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
+        );
         result.skipped += left_out.len() as u32;
         result.skipped_details.extend(left_out);
 
@@ -1419,6 +1478,12 @@ impl CloudService {
     ) -> Result<(), String> {
         let from = format!("{remote_root}/{}", rename.from);
         let to = format!("{remote_root}/{}", rename.to);
+        let mut listed = DoubledNames::new();
+        for key in [&rename.from, &rename.to] {
+            if let Some((path, _)) = doubled_part(provider, remote_root, key, &mut listed).await? {
+                return Err(format!("the server holds '{path}' more than once"));
+            }
+        }
         if remote_state(provider, &to).await?.is_some() {
             return Err("the new name is taken on the remote".to_string());
         }

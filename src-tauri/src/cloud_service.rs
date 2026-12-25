@@ -198,13 +198,24 @@ pub struct SkippedEntry {
     /// A never-synced destination file needs an explicit AeroSync decision.
     #[serde(default)]
     pub needs_review: bool,
-    /// A link, or a path that could not be read: no copy was compared, so the
-    /// pair cannot be called identical.
+    /// A link, a path that could not be read, or a name the server holds more
+    /// than once: no copy was compared, so the pair cannot be called identical.
     #[serde(default)]
     pub left_out: bool,
 }
 
 impl SkippedEntry {
+    /// A path no copy of which was compared (see the field).
+    fn left_out(path: String, is_dir: Option<bool>) -> Self {
+        Self {
+            path,
+            reason: "a symbolic link, a path that could not be read, or a name the server holds more than once: left as it is on both sides".to_string(),
+            is_dir: is_dir.unwrap_or(false),
+            needs_review: false,
+            left_out: true,
+        }
+    }
+
     /// What the scans of a pair left out, as the bound of that pair names it.
     fn left_out_of(
         bound: &crate::sync_core::ScanBound,
@@ -213,15 +224,7 @@ impl SkippedEntry {
         bound
             .left_out(local)
             .into_iter()
-            .map(|(path, is_dir)| Self {
-                path,
-                reason:
-                    "a symbolic link, or a path that could not be read: left as it is on both sides"
-                        .to_string(),
-                is_dir: is_dir.unwrap_or(false),
-                needs_review: false,
-                left_out: true,
-            })
+            .map(|(path, is_dir)| Self::left_out(path, is_dir))
             .collect()
     }
 }
@@ -4460,6 +4463,8 @@ impl CloudService {
                 }
             };
 
+            let doubled = crate::sync_core::scan::doubled_names(&entries);
+            let mut doubled_done = std::collections::HashSet::new();
             for entry in entries {
                 let relative_path = if relative_prefix.is_empty() {
                     entry.name.clone()
@@ -4508,6 +4513,26 @@ impl CloudService {
                     continue;
                 }
 
+                // Selective sync: a folder the user turned off is not descended.
+                let is_excluded = entry.is_dir
+                    && config.excluded_folders.iter().any(|ef| {
+                        let ef_norm = ef.trim_matches('/');
+                        relative_path == ef_norm
+                            || relative_path.starts_with(&format!("{}/", ef_norm))
+                    });
+
+                // Several objects of one name share one path: none is a row,
+                // and the path stays out of the cycle on both sides, its
+                // baseline entry included, until one is left.
+                if !is_excluded {
+                    if let Some(is_dir) = doubled.get(&entry.name) {
+                        if doubled_done.insert(entry.name.clone()) {
+                            boundaries.unseen(&relative_path, "duplicate_name", *is_dir);
+                        }
+                        continue;
+                    }
+                }
+
                 // A walk-only directory is not listed; its children decide alone.
                 if decision == crate::sync_ignore::ScanDecision::Keep {
                     // P1-6: Cap file index at 100K to prevent unbounded memory growth.
@@ -4543,12 +4568,6 @@ impl CloudService {
                 }
 
                 if entry.is_dir {
-                    // Selective sync: skip excluded folders (don't descend)
-                    let is_excluded = config.excluded_folders.iter().any(|ef| {
-                        let ef_norm = ef.trim_matches('/');
-                        relative_path == ef_norm
-                            || relative_path.starts_with(&format!("{}/", ef_norm))
-                    });
                     if is_excluded {
                         continue;
                     }
@@ -22469,6 +22488,108 @@ mod walk_scope_tests {
             );
         }
         assert!(locals.contains_key("keep.txt") && remotes.contains_key("keep.txt"));
+    }
+
+    /// Requested 160: a synced file whose name the server comes to hold twice.
+    /// The cycle neither deletes the local copy nor forgets it was synced, and
+    /// once one copy is left the next cycle compares it again by itself.
+    #[tokio::test]
+    async fn a_synced_file_doubled_on_the_server_waits_until_one_copy_is_left() {
+        use crate::sync_core::scan::tests::{listed_with_id, WalkTreeProvider};
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        std::fs::write(local.path().join("report.txt"), b"data").unwrap();
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            sync_direction: CompareDirection::Bidirectional,
+            preserve_remote_deletes: false,
+            conflict_strategy: ConflictStrategy::AskUser,
+            ..Default::default()
+        };
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in ["keep.txt", "report.txt"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let svc = CloudService::new();
+        let options = CompareOptions::default();
+        let deletes = |locals: &HashMap<String, FileInfo>, remotes: &HashMap<String, FileInfo>| {
+            classify_with_summary(locals.clone(), remotes.clone(), &options, Some(&index))
+                .differences
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        svc.resolve_action(&config, row, UpdatePolicy::default()),
+                        SyncAction::DeleteLocal | SyncAction::DeleteRemote
+                    )
+                })
+                .map(|row| row.relative_path)
+                .collect::<Vec<_>>()
+        };
+        let at =
+            |name: &str, id: &str| listed_with_id(&format!("/root/{name}"), false, 4, ("id", id));
+        for (doubled, listing) in [
+            (
+                true,
+                vec![
+                    at("keep.txt", "k"),
+                    at("report.txt", "r1"),
+                    at("report.txt", "r2"),
+                ],
+            ),
+            (false, vec![at("keep.txt", "k"), at("report.txt", "r2")]),
+        ] {
+            let mut provider =
+                WalkTreeProvider::new(HashMap::from([("/root".to_string(), listing)]), false);
+            let (mut locals, local_complete, _) = svc.scan_local_folder(&config).await.unwrap();
+            let RemoteScan {
+                files: mut remotes,
+                complete,
+                boundaries,
+            } = svc
+                .scan_remote_folder_with_provider(&mut provider, &config)
+                .await
+                .unwrap();
+            assert!(local_complete && complete, "the rest of the cycle runs");
+            assert_eq!(remotes.contains_key("report.txt"), !doubled);
+            if doubled {
+                assert_eq!(
+                    deletes(&locals, &remotes),
+                    ["report.txt"],
+                    "setup: unbounded, the local copy reads as deleted on the server"
+                );
+            }
+            let bound = CloudService::bound_scan_paths(
+                &root,
+                &mut locals,
+                &mut remotes,
+                boundaries.clone(),
+            )
+            .unwrap();
+            assert_eq!(deletes(&locals, &remotes), Vec::<String>::new());
+            assert_eq!(locals.contains_key("report.txt"), !doubled);
+            assert_eq!(remotes.contains_key("report.txt"), !doubled);
+            assert_eq!(bound.covers("report.txt"), doubled);
+            let gone = CloudService::gone_on_both(
+                &config,
+                &root,
+                &locals,
+                &remotes,
+                Some(&index),
+                &boundaries,
+            )
+            .unwrap();
+            assert!(gone.is_empty(), "the sync history keeps it: {gone:?}");
+        }
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a remote regular file named

@@ -512,7 +512,8 @@ pub struct UnseenPath {
     /// for a folder a listing named that the walk did not list (see
     /// [`WalkStep::reason`]), `loops_back`, `outside_root` or `already_listed`;
     /// or `download_stage`, a remote folder named like a download's private
-    /// stage, which the local scan leaves out.
+    /// stage, which the local scan leaves out; or `duplicate_name`, a name the
+    /// server holds more than once in one folder (see `doubled_names`).
     pub reason: &'static str,
     /// Whether the path stands where a directory does, for the same reason
     /// [`SkippedLink::is_dir`] carries it: only the walk knows, and a consumer
@@ -1514,6 +1515,16 @@ async fn scan_remote_tree_inventory_internal(
                         cap.saturating_sub(cap_spent(files_seen, 0, dirs_seen, count_dirs)),
                     );
                 }
+                for path in batch.doubled {
+                    record_unseen(
+                        &mut boundaries,
+                        &mut completeness,
+                        &path.rel_path,
+                        path.reason,
+                        path.is_dir,
+                        cap.saturating_sub(cap_spent(files_seen, 0, dirs_seen, count_dirs)),
+                    );
+                }
                 for file in batch.files {
                     if cap_spent(files_seen, boundaries.len(), dirs_seen, count_dirs) >= cap {
                         completeness.truncated = true;
@@ -1754,6 +1765,16 @@ async fn scan_remote_tree_locked(
                         cap.saturating_sub(cap_spent(files_seen, 0, dirs_seen, count_dirs)),
                     );
                 }
+                for path in batch.doubled {
+                    record_unseen(
+                        &mut boundaries,
+                        &mut completeness,
+                        &path.rel_path,
+                        path.reason,
+                        path.is_dir,
+                        cap.saturating_sub(cap_spent(files_seen, 0, dirs_seen, count_dirs)),
+                    );
+                }
                 for file in batch.files {
                     if cap_spent(files_seen, boundaries.len(), dirs_seen, count_dirs) >= cap {
                         completeness.truncated = true;
@@ -1906,6 +1927,49 @@ fn learn_root_spellings(scope: &mut WalkScope, spellings: &[String]) {
     }
 }
 
+/// The names one listing gives to more than one object, each with whether they
+/// are all folders (`None` when a file and a folder share the name).
+///
+/// Google Drive and MEGA keep several files or folders of one name in one
+/// folder. Their path is the same, so a request by path reaches one of them,
+/// not necessarily the one compared, and a sync could download, replace or
+/// delete another. No walk makes a row of such a name: it is recorded as
+/// unseen (`duplicate_name`), which leaves it alone on both sides. The scan
+/// stays complete: the name is known, and so is what is around it.
+///
+/// Only the ids the server gives tell two objects from one listed twice, as an
+/// S3 folder marker next to its common prefix is: rows without an id, or with
+/// an empty one, are never named here.
+pub(crate) fn doubled_names(
+    entries: &[crate::providers::RemoteEntry],
+) -> HashMap<String, Option<bool>> {
+    let mut first: HashMap<&str, (&str, bool)> = HashMap::new();
+    let mut doubled: HashMap<String, Option<bool>> = HashMap::new();
+    for entry in entries {
+        let Some(id) = ["id", "handle"]
+            .iter()
+            .filter_map(|key| entry.metadata.get(*key))
+            .map(String::as_str)
+            .find(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let (first_id, first_is_dir) = *first
+            .entry(entry.name.as_str())
+            .or_insert((id, entry.is_dir));
+        if first_id == id {
+            continue;
+        }
+        let kind = doubled
+            .entry(entry.name.clone())
+            .or_insert(Some(first_is_dir));
+        if *kind != Some(entry.is_dir) {
+            *kind = None;
+        }
+    }
+    doubled
+}
+
 /// Whether the walk lists `dir`, a folder the listing of `listed_dir` named
 /// (see [`WalkScope`]). A folder it does not list is a part of the tree it did
 /// not see: the listing named it, so a sync must not read what it holds as
@@ -1984,6 +2048,8 @@ struct RemoteScanBatch {
     links_over_budget: bool,
     policy_denied: Vec<UnseenPath>,
     policy_denied_over_budget: bool,
+    /// The names this directory holds more than once (see [`doubled_names`]).
+    doubled: Vec<UnseenPath>,
 }
 
 /// A directory a scan could not list, and why.
@@ -2061,6 +2127,7 @@ fn spawn_remote_scan_task(
                 links_over_budget: false,
                 policy_denied: Vec::new(),
                 policy_denied_over_budget: false,
+                doubled: Vec::new(),
             });
         }
         let mut worker = match warm_workers.take().await {
@@ -2224,6 +2291,14 @@ async fn scan_remote_dir(
 
     let mut listing_scope = WalkScope::new(&dir.abs_dir);
     listing_scope.learn_root_listing(&entries);
+    // A walk that only counts what the server stores has no path to protect.
+    let mut doubled_here = if opts.remote_totals_only {
+        HashMap::new()
+    } else {
+        doubled_names(&entries)
+    };
+    let mut doubled: Vec<UnseenPath> = Vec::new();
+    let mut doubled_done = HashSet::new();
     for entry in entries {
         if scan_cancelled(cancel) {
             cancelled = true;
@@ -2285,6 +2360,27 @@ async fn scan_remote_dir(
                         policy_denied_over_budget = true;
                     }
                 }
+                continue;
+            }
+        }
+        // A file the caller did not ask for is dropped below, not reported.
+        let asked_for = entry.is_dir
+            || (!opts.skip_filenames.iter().any(|name| name == &entry.name)
+                && opts
+                    .files_from
+                    .as_ref()
+                    .is_none_or(|set| set.contains(entry_rel.as_str())));
+        if asked_for {
+            if let Some(is_dir) = doubled_here.remove(&entry.name) {
+                doubled_done.insert(entry_rel.clone());
+                doubled.push(UnseenPath {
+                    rel_path: entry_rel,
+                    reason: "duplicate_name",
+                    is_dir,
+                });
+                continue;
+            }
+            if doubled_done.contains(&entry_rel) {
                 continue;
             }
         }
@@ -2362,6 +2458,7 @@ async fn scan_remote_dir(
         links_over_budget,
         policy_denied,
         policy_denied_over_budget,
+        doubled,
     })
 }
 
@@ -5589,6 +5686,150 @@ pub(crate) mod tests {
             rel_path: rel_path.to_string(),
             reason,
             is_dir: Some(true),
+        }
+    }
+
+    /// A listing row the server gives `id` to, under the metadata key `key`.
+    pub(crate) fn listed_with_id(
+        path: &str,
+        is_dir: bool,
+        size: u64,
+        (key, id): (&str, &str),
+    ) -> crate::providers::RemoteEntry {
+        use crate::providers::RemoteEntry as Listed;
+        let name = path.rsplit('/').next().unwrap().to_string();
+        let mut entry = if is_dir {
+            Listed::directory(name, path.to_string())
+        } else {
+            Listed::file(name, path.to_string(), size)
+        };
+        entry.metadata.insert(key.to_string(), id.to_string());
+        entry
+    }
+
+    /// Requested 160: Google Drive and MEGA keep several files, or folders, of
+    /// one name in one folder. One row was kept for them, so a mirror could
+    /// download, replace or delete another copy than the one compared, and
+    /// what the second folder holds was never read. Such a name is no row, it
+    /// is left alone on both sides with what is under it, and the scan stays
+    /// complete, so everything else still syncs, deletes included.
+    #[tokio::test]
+    async fn a_name_the_server_holds_twice_is_left_alone_on_both_sides() {
+        for key in ["id", "handle"] {
+            for pool in [false, true] {
+                let at = |path: &str, is_dir, size, id: &str| {
+                    listed_with_id(path, is_dir, size, (key, id))
+                };
+                let dirs = std::collections::HashMap::from([
+                    (
+                        "/root".to_string(),
+                        vec![
+                            at("/root/twice.txt", false, 1, "f1"),
+                            at("/root/one.txt", false, 1, "f3"),
+                            at("/root/twice.txt", false, 2, "f2"),
+                            at("/root/album", true, 0, "d1"),
+                            at("/root/album", true, 0, "d2"),
+                            at("/root/both", false, 1, "f4"),
+                            at("/root/both", true, 0, "d3"),
+                        ],
+                    ),
+                    (
+                        "/root/album".to_string(),
+                        vec![at("/root/album/photo.jpg", false, 1, "f5")],
+                    ),
+                    ("/root/both".to_string(), Vec::new()),
+                ]);
+                let (mut rows, health, boundaries) =
+                    walk_tree_at(WalkTreeProvider::new(dirs, pool), "/root").await;
+                assert_eq!(sorted_rows(&rows), ["one.txt"], "{key} pool={pool}");
+                assert!(health.is_complete(), "{key} pool={pool}: {health:?}");
+                assert_eq!(boundaries.unbounded, None, "{key} pool={pool}");
+                let mut named: Vec<_> = boundaries
+                    .unseen
+                    .iter()
+                    .map(|path| (path.rel_path.as_str(), path.reason, path.is_dir))
+                    .collect();
+                named.sort_unstable();
+                assert_eq!(
+                    named,
+                    [
+                        ("album", "duplicate_name", Some(true)),
+                        ("both", "duplicate_name", None),
+                        ("twice.txt", "duplicate_name", Some(false)),
+                    ],
+                    "{key} pool={pool}"
+                );
+
+                let local_row = |rel: &str| LocalEntry {
+                    rel_path: rel.to_string(),
+                    size: 1,
+                    mtime: None,
+                    sha256: None,
+                };
+                let mut locals: Vec<LocalEntry> =
+                    ["twice.txt", "album/photo.jpg", "one.txt", "orphan.txt"]
+                        .map(local_row)
+                        .into();
+                let tmp = tempdir().unwrap();
+                let bound = ScanBound::apply(
+                    tmp.path().to_str().unwrap(),
+                    &mut locals,
+                    &mut rows,
+                    &ScanBoundaries::default(),
+                    boundaries,
+                );
+                let kept: Vec<&str> = locals.iter().map(|row| row.rel_path.as_str()).collect();
+                assert_eq!(
+                    kept,
+                    ["one.txt", "orphan.txt"],
+                    "no local copy of a doubled name reads as an orphan"
+                );
+                assert_eq!(bound.refusal(), None);
+                assert_eq!(
+                    bound.left_out(&ScanBoundaries::default()),
+                    [
+                        ("album".to_string(), Some(true)),
+                        ("both".to_string(), None),
+                        ("twice.txt".to_string(), Some(false)),
+                    ],
+                    "the user is told"
+                );
+            }
+        }
+    }
+
+    /// Only different ids make two objects. A server that gives none, or empty
+    /// ones, and one that lists the same object twice, are read as before: one
+    /// row, one walk of the folder, nothing left out.
+    #[tokio::test]
+    async fn a_name_listed_twice_without_two_ids_is_one_row_as_before() {
+        for id in [None, Some(""), Some("same")] {
+            for pool in [false, true] {
+                let at = |path: &str, is_dir| {
+                    let mut entry = listed_with_id(path, is_dir, 1, ("id", id.unwrap_or("")));
+                    if id.is_none() {
+                        entry.metadata.clear();
+                    }
+                    entry
+                };
+                let dirs = std::collections::HashMap::from([
+                    (
+                        "/root".to_string(),
+                        vec![
+                            at("/root/a.txt", false),
+                            at("/root/a.txt", false),
+                            at("/root/d", true),
+                            at("/root/d", true),
+                        ],
+                    ),
+                    ("/root/d".to_string(), vec![at("/root/d/f.txt", false)]),
+                ]);
+                let (rows, health, boundaries) =
+                    walk_tree_at(WalkTreeProvider::new(dirs, pool), "/root").await;
+                assert_eq!(sorted_rows(&rows), ["a.txt", "d/f.txt"], "{id:?} {pool}");
+                assert!(health.is_complete(), "{id:?} {pool}");
+                assert_eq!(boundaries, ScanBoundaries::default(), "{id:?} {pool}");
+            }
         }
     }
 

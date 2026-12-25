@@ -5746,6 +5746,52 @@ pub(crate) mod tests {
         }
     }
 
+    /// Requested 160 through the overlay: it decrypts the names and hands on
+    /// the ids, so two encrypted files of one name are found as two.
+    #[tokio::test]
+    async fn a_doubled_encrypted_name_reaches_the_scan_with_both_ids() {
+        use crate::sync_core::scan::{
+            scan_remote_tree_checked,
+            tests::{listed_with_id, WalkTreeProvider},
+            ScanOptions,
+        };
+        for (label, keys) in both_kinds() {
+            let at = |name: &str, id: &str| {
+                let wire = keys.encode_name(name, false).unwrap();
+                listed_with_id(&format!("/Vault/{wire}"), false, 200, ("id", id))
+            };
+            let listing = vec![
+                at("twice.txt", "f1"),
+                at("twice.txt", "f2"),
+                at("one.txt", "f3"),
+            ];
+            let inner = WalkTreeProvider::new(
+                std::collections::HashMap::from([("/Vault".to_string(), listing)]),
+                false,
+            );
+            let mut provider: Box<dyn StorageProvider> = Box::new(CryptOverlayProvider::new(
+                Box::new(inner),
+                keys.clone(),
+                "/Vault",
+            ));
+            let (rows, health, boundaries) =
+                scan_remote_tree_checked(&mut provider, "/Vault", &ScanOptions::default()).await;
+            let paths: Vec<&str> = rows.iter().map(|row| row.rel_path.as_str()).collect();
+            assert_eq!(paths, ["one.txt"], "{label}");
+            assert!(health.is_complete(), "{label}: {health:?}");
+            let named: Vec<_> = boundaries
+                .unseen
+                .iter()
+                .map(|path| (path.rel_path.as_str(), path.reason, path.is_dir))
+                .collect();
+            assert_eq!(
+                named,
+                [("twice.txt", "duplicate_name", Some(false))],
+                "{label}"
+            );
+        }
+    }
+
     /// CodeRabbit CLI on the integrated delta of #1561: the overlay's
     /// return entered an absolute folder with the inner `cd`, so an inner
     /// provider that closes its session on a refused return (FTP) stayed

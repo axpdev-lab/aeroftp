@@ -12686,9 +12686,9 @@ pub async fn provider_compare_directories(
 
     // What the remote walk did not see or follow. Both walks below report the
     // symlinks they do not follow (an armed crypt overlay keeps `is_symlink` and
-    // takes the serial walk); only the shared walker reports unseen paths, since
-    // the serial walk fails the whole compare on the first directory that does
-    // not list.
+    // takes the serial walk) and the names the server holds more than once; only
+    // the shared walker reports the other unseen paths, since the serial walk
+    // fails the whole compare on the first directory that does not list.
     let mut remote_boundaries = crate::sync_core::ScanBoundaries::default();
     let list_model = resolve_provider_list_session_model(&state.provider, 8).await;
     if list_model.is_clone_pool() {
@@ -12784,9 +12784,9 @@ pub async fn provider_compare_directories(
         if cancel.is_cancelled() {
             return Err(crate::COMPARE_CANCELLED.to_string());
         }
-        let (rows, links) = walked?;
+        let (rows, boundaries) = walked?;
         remote_files = rows;
-        remote_boundaries.links = links;
+        remote_boundaries = boundaries;
     }
 
     // Clone-pool scans acquire and release provider leases internally, while
@@ -19457,14 +19457,14 @@ async fn walk_compare_remote_serially(
 ) -> Result<
     (
         HashMap<String, crate::sync::FileInfo>,
-        Vec<crate::sync_core::SkippedLink>,
+        crate::sync_core::ScanBoundaries,
     ),
     String,
 > {
     // One compile per scan; an invalid pattern is an error, never dropped.
     let excludes = crate::sync::compile_excludes(exclude_patterns)?;
     let mut remote_files: HashMap<String, crate::sync::FileInfo> = HashMap::new();
-    let mut skipped_links = Vec::new();
+    let mut boundaries = crate::sync_core::ScanBoundaries::default();
     let mut dirs_to_process = vec![remote_path.to_string()];
     let mut remote_dirs_found: usize = 0;
     let mut remote_bytes_found: u64 = 0;
@@ -19520,13 +19520,16 @@ async fn walk_compare_remote_serially(
 
         let mut listing_scope = crate::sync_core::WalkScope::new(&current_dir);
         listing_scope.learn_root_listing(&entries);
+        let doubled = crate::sync_core::scan::doubled_names(&entries);
+        let mut doubled_done = std::collections::HashSet::new();
         for entry in entries {
             if current_dir == remote_path && listing_scope.is_root_entry(&entry) {
                 continue;
             }
-            // The cap the shared walk applies, rows and skipped links alike: a
+            // The cap the shared walk applies, rows and boundaries alike: a
             // tree beyond it is refused, not held without bound.
-            if remote_files.len() + skipped_links.len() >= max_entries {
+            if remote_files.len() + boundaries.links.len() + boundaries.unseen.len() >= max_entries
+            {
                 return Err(format!(
                     "{}: the remote scan of {} stopped at {} entries before the end of the tree; refusing to compare a partial tree.",
                     crate::SCAN_INCOMPLETE_MARKER,
@@ -19557,6 +19560,15 @@ async fn walk_compare_remote_serially(
                 continue;
             }
 
+            // Several objects of one name share one path: none is a row, and
+            // the compare leaves the path alone on both sides.
+            if let Some(is_dir) = doubled.get(&entry.name) {
+                if doubled_done.insert(entry.name.clone()) {
+                    boundaries.unseen(&relative_path, "duplicate_name", *is_dir);
+                }
+                continue;
+            }
+
             // A symlink to a directory is not walked (GAP-A02) and is not a row:
             // what sits behind it is not part of the compared tree.
             if entry.is_dir && entry.is_symlink {
@@ -19565,7 +19577,7 @@ async fn walk_compare_remote_serially(
                     relative_path,
                     entry.link_target.as_deref().unwrap_or("?")
                 );
-                skipped_links.push(crate::sync_core::SkippedLink {
+                boundaries.links.push(crate::sync_core::SkippedLink {
                     rel_path: relative_path,
                     link_target: entry.link_target.clone(),
                     // The arm above matched on `entry.is_dir && is_symlink`, so
@@ -19644,7 +19656,7 @@ async fn walk_compare_remote_serially(
             crate::SCAN_INCOMPLETE_MARKER
         ));
     }
-    Ok((remote_files, skipped_links))
+    Ok((remote_files, boundaries))
 }
 
 /// Leave what the scans did not see out of the compare rows on both sides:
@@ -21590,6 +21602,71 @@ mod tests {
         }
     }
 
+    /// Requested 160, on the serial walk: a name the server holds twice is no
+    /// row, and a mirror that would delete the folder around it as a whole does
+    /// not get that folder's row either, so neither copy goes with it.
+    #[tokio::test]
+    async fn a_folder_that_holds_a_doubled_name_is_not_deleted_as_a_whole() {
+        use crate::sync_core::scan::tests::{listed_with_id, WalkTreeProvider};
+        let at = |path: &str, is_dir, id: &str| listed_with_id(path, is_dir, 1, ("id", id));
+        let tree = WalkTreeProvider::new(
+            HashMap::from([
+                (
+                    "/root".to_string(),
+                    vec![at("/root/old", true, "d1"), at("/root/gone", true, "d2")],
+                ),
+                (
+                    "/root/old".to_string(),
+                    vec![
+                        at("/root/old/twice.txt", false, "f1"),
+                        at("/root/old/twice.txt", false, "f2"),
+                        at("/root/old/one.txt", false, "f3"),
+                    ],
+                ),
+                ("/root/gone".to_string(), Vec::new()),
+            ]),
+            false,
+        );
+        let provider: Mutex<Option<Box<dyn StorageProvider>>> = Mutex::new(Some(Box::new(tree)));
+        let (mut remote, boundaries) = walk_compare_remote_serially(
+            &provider,
+            "/root",
+            &[],
+            usize::MAX,
+            &AtomicBool::new(false),
+            &|| true,
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("the walk lists");
+        assert!(
+            remote.contains_key("old"),
+            "setup: the walk names the folder"
+        );
+        let local_root = tempfile::tempdir().expect("temp dir");
+        let mut local = HashMap::from([(
+            "old/twice.txt".to_string(),
+            compare_row("old/twice.txt", false),
+        )]);
+        let bound = bound_compare_rows(
+            local_root.path().to_str().unwrap(),
+            &mut local,
+            &mut remote,
+            boundaries,
+        );
+        let mut left: Vec<_> = remote.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, vec!["gone", "old/one.txt"]);
+        assert!(
+            local.is_empty(),
+            "the local copy is not one side's own file"
+        );
+        assert_eq!(
+            bound.left_out(&crate::sync_core::ScanBoundaries::default()),
+            vec![("old/twice.txt".to_string(), Some(false))]
+        );
+    }
+
     /// A skipped link nested under a directory. Withdrawing the link's subtree
     /// alone left `parent` present on one side only, and a Mirror preset turned
     /// that row into a recursive delete that took `parent/link/x.txt` with it.
@@ -21789,7 +21866,7 @@ mod tests {
         ]);
         let provider: Mutex<Option<Box<dyn StorageProvider>>> = Mutex::new(Some(Box::new(tree)));
         let cancel = AtomicBool::new(false);
-        let (rows, links) = walk_compare_remote_serially(
+        let (rows, left_out) = walk_compare_remote_serially(
             &provider,
             "/root",
             &[],
@@ -21808,7 +21885,7 @@ mod tests {
             "neither the link nor what is behind it is a row"
         );
         assert_eq!(
-            links,
+            left_out.links,
             vec![crate::sync_core::SkippedLink {
                 rel_path: "link".to_string(),
                 link_target: Some("/root/real".to_string()),
@@ -33066,7 +33143,7 @@ mod walk_scope_tests {
                 false,
             ),
         )));
-        let (rows, links) = walk_compare_remote_serially(
+        let (rows, left_out) = walk_compare_remote_serially(
             &provider,
             "/root",
             &[],
@@ -33078,7 +33155,7 @@ mod walk_scope_tests {
         .await
         .unwrap();
         assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), ["a.txt"]);
-        assert!(links.is_empty());
+        assert_eq!(left_out, crate::sync_core::ScanBoundaries::default());
     }
 
     #[tokio::test]

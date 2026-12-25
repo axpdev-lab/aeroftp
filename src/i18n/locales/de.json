@@ -2636,7 +2636,7 @@
             "intervalHoursMany": "{count} Stunden",
             "resumeNeedsCompare": "Diese unterbrochene Synchronisierung kann nicht sicher fortgesetzt werden. Führen Sie vor der Synchronisierung einen neuen Vergleich durch.",
             "planStaleAfterBatch": "Ein anderer Dateivorgang wurde abgeschlossen, nachdem dieser Plan berechnet wurde. Führen Sie vor der Synchronisierung einen neuen Vergleich durch.",
-            "leftOut": "Nicht synchronisiert, auf beiden Seiten unverändert gelassen: {count}. Jeder Eintrag ist eine symbolische Verknüpfung oder ein Pfad, der nicht gelesen werden konnte."
+            "leftOut": "Nicht synchronisiert, auf beiden Seiten unverändert gelassen: {count}. Jeder Eintrag ist eine symbolische Verknüpfung, ein Pfad, der nicht gelesen werden konnte, oder ein Name, der auf dem Server mehrfach vorhanden ist."
         },
         "ui": {
             "syncing": "Synchronisiere...",

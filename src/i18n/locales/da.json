@@ -2636,7 +2636,7 @@
             "intervalHoursMany": "{count} timer",
             "resumeNeedsCompare": "Denne afbrudte synkronisering kan ikke genoptages sikkert. Foretag en ny sammenligning før synkronisering.",
             "planStaleAfterBatch": "En anden filhandling blev afsluttet, efter at denne plan blev beregnet. Foretag en ny sammenligning før synkronisering.",
-            "leftOut": "Ikke synkroniseret, efterladt uændret på begge sider: {count}. Hvert element er et symbolsk link eller en sti, der ikke kunne læses."
+            "leftOut": "Ikke synkroniseret, efterladt uændret på begge sider: {count}. Hvert element er et symbolsk link, en sti, der ikke kunne læses, eller et navn, der findes mere end én gang på serveren."
         },
         "ui": {
             "syncing": "Synkroniserer...",

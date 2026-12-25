@@ -2636,7 +2636,7 @@
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Túto prerušenú synchronizáciu nemožno bezpečne obnoviť. Pred synchronizáciou vykonajte nové porovnanie.",
             "planStaleAfterBatch": "Po výpočte tohto plánu sa skončila iná operácia so súbormi. Pred synchronizáciou vykonajte nové porovnanie.",
-            "leftOut": "Nesynchronizované, ponechané bez zmeny na oboch stranách: {count}. Každá položka je symbolický odkaz alebo cesta, ktorú sa nepodarilo prečítať."
+            "leftOut": "Nesynchronizované, ponechané bez zmeny na oboch stranách: {count}. Každá položka je symbolický odkaz, cesta, ktorú sa nepodarilo prečítať, alebo názov, ktorý sa na serveri vyskytuje viac ako raz."
         },
         "ui": {
             "syncing": "Synchronizácia...",

@@ -2636,7 +2636,7 @@
             "intervalHoursMany": "{count} jam",
             "resumeNeedsCompare": "Sinkronisasi yang terputus ini tidak dapat dilanjutkan dengan aman. Lakukan perbandingan baru sebelum menyinkronkan.",
             "planStaleAfterBatch": "Operasi file lain selesai setelah rencana ini dihitung. Lakukan perbandingan baru sebelum menyinkronkan.",
-            "leftOut": "Tidak disinkronkan, dibiarkan apa adanya di kedua sisi: {count}. Masing-masing adalah tautan simbolik, atau jalur yang tidak dapat dibaca."
+            "leftOut": "Tidak disinkronkan, dibiarkan apa adanya di kedua sisi: {count}. Masing-masing adalah tautan simbolik, jalur yang tidak dapat dibaca, atau nama yang ada lebih dari satu kali di server."
         },
         "ui": {
             "syncing": "Menyinkronkan...",

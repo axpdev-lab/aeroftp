@@ -155,7 +155,8 @@ pub struct CompareReport {
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
     /// Paths no row covers because a scan did not follow or read them (see
-    /// [`crate::sync_core::ScanBound::left_out`]): links, unreadable paths.
+    /// [`crate::sync_core::ScanBound::left_out`]): links, unreadable paths,
+    /// names the server holds more than once.
     /// They stay as they are on both sides. With one here the pair cannot be
     /// called identical, whatever the rows say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

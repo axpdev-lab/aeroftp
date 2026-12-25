@@ -45,6 +45,11 @@ struct RemoteState {
     stats: Vec<String>,
     on_stat: Option<Box<dyn FnOnce() + Send>>,
     lists: usize,
+    /// What the server claims to be; SFTP when unset.
+    kind: Option<ProviderType>,
+    /// Paths the server holds two objects at: `list` gives both, each with its
+    /// id, and every other call reaches one.
+    twice: BTreeSet<String>,
     uploads: Vec<String>,
     downloads: Vec<String>,
     deletes: Vec<String>,
@@ -100,7 +105,7 @@ impl StorageProvider for MemRemote {
         self
     }
     fn provider_type(&self) -> ProviderType {
-        ProviderType::Sftp
+        self.state().kind.unwrap_or(ProviderType::Sftp)
     }
     fn display_name(&self) -> String {
         "memory".to_string()
@@ -129,10 +134,23 @@ impl StorageProvider for MemRemote {
         } else {
             path
         };
+        let copies = state
+            .twice
+            .iter()
+            .filter(|p| parent_of(p) == path)
+            .flat_map(|p| [(p, "copy-1"), (p, "copy-2")])
+            .map(|(p, id)| {
+                crate::sync_core::scan::tests::listed_with_id(
+                    p,
+                    state.dirs.contains(p),
+                    1,
+                    ("id", id),
+                )
+            });
         let entries = state
             .files
             .iter()
-            .filter(|(p, _)| parent_of(p) == path)
+            .filter(|(p, _)| parent_of(p) == path && !state.twice.contains(*p))
             .map(|(p, (bytes, mtime))| {
                 let mut entry = RemoteEntry::file(
                     p.rsplit('/').next().unwrap().to_string(),
@@ -143,6 +161,7 @@ impl StorageProvider for MemRemote {
                     .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string());
                 entry
             })
+            .chain(copies)
             .collect();
         Ok(entries)
     }
@@ -2570,6 +2589,78 @@ async fn filen_bridge_incremental_folder_is_not_probed_as_an_object() {
         .await;
     assert!(outcome.is_ok(), "{outcome:?}");
     assert!(remote.state().readiness_calls.is_empty());
+}
+
+/// Requested 160, between two full scans: an edit, a deletion, a rename or a
+/// new file at a path the server holds twice reaches neither copy. The path is
+/// named as left out, its baseline stays for the next full scan, and the rest
+/// of the pass goes on.
+#[tokio::test]
+async fn a_path_the_server_holds_twice_is_left_to_the_user() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    for key in ["edited.txt", "deleted.txt", "old.txt"] {
+        synced(&mut index, &remote, root.path(), key, b"synced");
+        remote.state().twice.insert(format!("/remote/{key}"));
+    }
+    {
+        let mut state = remote.state();
+        state.kind = Some(ProviderType::GoogleDrive);
+        state.dirs.insert("/remote/album".into());
+        state.twice.insert("/remote/album".into());
+    }
+    let before = index.clone();
+    std::fs::write(root.path().join("edited.txt"), b"edited here").unwrap();
+    std::fs::remove_file(root.path().join("deleted.txt")).unwrap();
+    std::fs::rename(root.path().join("old.txt"), root.path().join("new.txt")).unwrap();
+    std::fs::create_dir_all(root.path().join("album")).unwrap();
+    std::fs::write(root.path().join("album/photo.jpg"), b"photo").unwrap();
+    std::fs::write(root.path().join("single.txt"), b"single").unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &[
+                "edited.txt",
+                "deleted.txt",
+                "old.txt",
+                "new.txt",
+                "album/photo.jpg",
+                "single.txt",
+            ],
+            &[("old.txt", "new.txt")],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let (run, saved) = execute(&config, work(prep), &mut remote, None).await;
+    let (result, failed) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(failed.is_empty());
+    let named: Vec<&str> = result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(named, ["album", "deleted.txt", "edited.txt", "old.txt"]);
+    let state = remote.state();
+    assert_eq!(state.deletes, Vec::<String>::new());
+    assert_eq!(state.renames, Vec::<(String, String)>::new());
+    let mut sent = state.uploads.clone();
+    sent.sort();
+    assert_eq!(sent, ["/remote/new.txt", "/remote/single.txt"]);
+    for key in ["edited.txt", "deleted.txt", "old.txt"] {
+        let entry = |index: &SyncIndex| {
+            let entry = &index.files[key];
+            (entry.size, entry.modified)
+        };
+        assert_eq!(entry(&saved), entry(&before), "{key}");
+    }
 }
 
 /// A remote that cannot rename gets the full sync's answer: the old copy
