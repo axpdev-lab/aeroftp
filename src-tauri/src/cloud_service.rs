@@ -1600,6 +1600,18 @@ impl CloudService {
                 to_persist.push((relative_path.to_string(), bp));
             }
         }
+        self.announce_kept_backups(config, relative_path, to_persist);
+    }
+
+    /// Save the notice of each previous copy kept on disk, `(file, copy)`, so
+    /// it is shown until the user confirms it, after a restart too. One already
+    /// saved or confirmed is not repeated.
+    fn announce_kept_backups(
+        &self,
+        config: &CloudConfig,
+        relative_path: &str,
+        to_persist: Vec<(String, String)>,
+    ) {
         if !to_persist.is_empty() {
             let local_str = config.local_folder.to_string_lossy().into_owned();
             if let Err(e) = self.persist_recovery_notices_checked(
@@ -6777,6 +6789,17 @@ impl CloudService {
                                             self.record_dropped_baseline(comparison);
                                         }
                                     }
+                                }
+                                if let crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+                                    backup_path: Some(kept),
+                                    ..
+                                } = &err
+                                {
+                                    self.announce_kept_backups(
+                                        config,
+                                        &comparison.relative_path,
+                                        vec![(comparison.relative_path.clone(), kept.clone())],
+                                    );
                                 }
                                 self.note_pending_reconciliation();
                                 self.note_retry_full_scan();

@@ -7131,6 +7131,25 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
                 svc_post_fail.take_wrote_local_files(),
                 "successful promotion followed by verification failure MUST mark wrote_local_files=true"
             );
+            // The previous copy is announced from now on, not only once a later
+            // cycle settles the file.
+            let kept: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"old-local-copy"))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                kept.len(),
+                1,
+                "setup: the previous copy is on disk: {kept:?}"
+            );
+            assert_eq!(
+                crate::sync::list_pending_recovery_backup_notices(&local_str, &cfg.remote_folder)
+                    .unwrap(),
+                [("verify_fail.txt".to_string(), kept[0].clone())],
+                "the kept copy is announced"
+            );
 
             // 5c. Initially ABSENT destination whose promotion succeeds (backup_path: None)
             //     and post-install verification fails: must still mark wrote_local_files=true
