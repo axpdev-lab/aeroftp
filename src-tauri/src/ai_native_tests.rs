@@ -843,7 +843,7 @@ async fn one_shot_server(
             received.extend_from_slice(&chunk[..n]);
         }
         let request_body =
-            serde_json::from_slice(&received[header_end..header_end + length]).unwrap();
+            serde_json::from_slice(&received[header_end..header_end + length]).unwrap_or_default();
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
@@ -982,7 +982,7 @@ fn provider_error_text_is_scrubbed_before_it_is_cut() {
     ] {
         for offset in 470..500 {
             let body = format!("{} {key} rejected", "x".repeat(offset));
-            let detail = error_detail(&body);
+            let detail = error_detail(&body, None);
             assert!(detail.len() <= 500, "{offset}: {} bytes", detail.len());
             assert!(
                 !detail.contains("proj-ab") && !detail.contains("nvapi-ab"),
@@ -990,6 +990,72 @@ fn provider_error_text_is_scrubbed_before_it_is_cut() {
                 &detail[detail.len().saturating_sub(40)..]
             );
         }
+    }
+}
+
+/// Whatever a provider repeats of the request, the key stays out of the error:
+/// one no pattern knows, one written another way, one across the cut.
+#[tokio::test]
+async fn a_provider_that_repeats_the_key_does_not_put_it_in_the_error() {
+    let neon = concat!("nt_live_", "Fake0fake_Fake1fake_Fake2fake");
+    let google = concat!("AI", "zaFake0fake_Fake1fake_Fake2fake");
+    for (kind, key, said) in [
+        ("custom", "plainFake0fake", "plainFake0fake".to_string()),
+        (
+            "custom",
+            "Fake/0fake+1fake=",
+            r"Fake\/0fake+1fake=".to_string(),
+        ),
+        (
+            "custom",
+            "Fake/0fake+1fake=",
+            "Fake%2F0fake%2B1fake%3D".to_string(),
+        ),
+        ("google", google, google.to_string()),
+        ("custom", neon, format!("{}{neon}", "x".repeat(185))),
+        (
+            "custom",
+            "plainFake0fake",
+            format!("{}plainFake0fake", "x".repeat(490)),
+        ),
+    ] {
+        let clean = |error: &str| {
+            let error = error.to_ascii_lowercase();
+            assert!(error.contains("401"), "{kind}: {error}");
+            assert!(!error.contains("fake"), "{kind}: {error}");
+        };
+        let mut reply = format!("401: no such key {said} here");
+        if kind == "google" {
+            reply = json!({"error": {"message": reply}}).to_string();
+        }
+        let html = "text/html";
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply.clone()).await;
+        let mut req = request(kind, "m");
+        let listed =
+            crate::ai::list_model_entries(&req.provider_type, &base, Some(key.into())).await;
+        server.await.unwrap();
+        clean(&listed.unwrap_err().to_string());
+
+        req.api_key = Some(key.into());
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply.clone()).await;
+        req.base_url = base;
+        clean(
+            &crate::ai::call_ai(req.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+        );
+        server.await.unwrap();
+
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply).await;
+        req.base_url = base;
+        let sink = Sink::default();
+        let failed = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "echoed-key")
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        clean(&failed);
+        clean(&sink.0.lock().unwrap().last().unwrap().content);
     }
 }
 

@@ -103,6 +103,25 @@ pub fn sanitize_error_message(msg: &str) -> String {
     result
 }
 
+/// The start of a provider's error text, without the key that was sent to it:
+/// some keys have no prefix a pattern could find, and a provider can repeat what
+/// it received. The scrub comes before the cut, because a key cut in half no
+/// longer looks like one.
+pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usize) -> String {
+    let mut text = text.to_string();
+    if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+        // As sent, as JSON may escape it, and as a URL carries it.
+        for form in [
+            key.to_string(),
+            key.replace('/', "\\/"),
+            urlencoding::encode(key).into_owned(),
+        ] {
+            text = text.replace(&form, "[REDACTED]");
+        }
+    }
+    truncate_safe(&sanitize_error_message(&text), max_bytes).to_string()
+}
+
 /// Whether a server refused the sign-in. Its own words can then repeat the
 /// password (`530 Login incorrect: hunter2`), where no pattern can tell it from
 /// the rest. The app asks the same in `signInRefused`
@@ -558,6 +577,18 @@ pub enum AIError {
     MissingApiKey,
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+}
+
+impl AIError {
+    /// The same error with nothing of `key` in its words.
+    fn without_key(self, key: Option<&str>) -> Self {
+        let clean = |text: String| provider_error_text(&text, key, usize::MAX);
+        match self {
+            Self::Api(text) => Self::Api(clean(text)),
+            Self::InvalidResponse(text) => Self::InvalidResponse(clean(text)),
+            other => other,
+        }
+    }
 }
 
 impl Serialize for AIError {
@@ -1058,7 +1089,7 @@ mod openai_compat {
             return Err(AIError::Api(format!(
                 "HTTP {}: {}",
                 status,
-                truncate_safe(&body, 500)
+                provider_error_text(&body, request.api_key.as_deref(), 500)
             )));
         }
 
@@ -1066,7 +1097,7 @@ mod openai_compat {
             AIError::InvalidResponse(format!(
                 "JSON parse error: {}: body: {}",
                 e,
-                truncate_safe(&body, 200)
+                provider_error_text(&body, request.api_key.as_deref(), 200)
             ))
         })?;
 
@@ -1443,7 +1474,14 @@ pub(crate) async fn post_openai_chat(
 }
 
 // Main AI call function
-pub async fn call_ai(mut request: AIRequest) -> Result<AIResponse, AIError> {
+pub async fn call_ai(request: AIRequest) -> Result<AIResponse, AIError> {
+    let key = request.api_key.clone();
+    call_provider(request)
+        .await
+        .map_err(|error| error.without_key(key.as_deref()))
+}
+
+async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
     // Clamp top_p to [0.0, 1.0], top_k to [1, 500], and thinking_budget to [0, 128000]
     request.top_p = request.top_p.map(|v| v.clamp(0.0, 1.0));
     request.top_k = request.top_k.map(|v| v.clamp(1, 500));
@@ -1609,7 +1647,7 @@ pub(crate) async fn list_model_entries(
         return Err(AIError::Api(format!(
             "HTTP {}: {}",
             status,
-            truncate_safe(&body, 200)
+            provider_error_text(&body, api_key.as_deref(), 200)
         )));
     }
     Ok(model_entries(provider_type, response.json().await?))
@@ -1686,7 +1724,11 @@ pub async fn ollama_pull_model(
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, truncate_safe(&body, 500)));
+        return Err(format!(
+            "HTTP {}: {}",
+            status,
+            provider_error_text(&body, None, 500)
+        ));
     }
 
     let mut stream = response.bytes_stream();
@@ -1782,7 +1824,11 @@ pub async fn ollama_list_running(base_url: String) -> Result<Vec<OllamaRunningMo
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, truncate_safe(&body, 500)));
+        return Err(format!(
+            "HTTP {}: {}",
+            status,
+            provider_error_text(&body, None, 500)
+        ));
     }
 
     let body: serde_json::Value = response

@@ -160,7 +160,7 @@ pub(crate) async fn send(
         return Err(AIError::Api(format!(
             "HTTP {}: {}",
             status,
-            crate::ai::truncate_safe(&error, 500)
+            crate::ai::provider_error_text(&error, request.api_key.as_deref(), 500)
         )));
     }
 }

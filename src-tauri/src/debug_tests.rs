@@ -345,6 +345,10 @@ const REDACTION_RULES: &[(&str, Replacement)] = &[
         Replacement::Text("$1-***REDACTED***"),
     ),
     (
+        r"nt_live_[A-Za-z0-9_-]{20,}",
+        Replacement::Text("nt_live_***REDACTED***"),
+    ),
+    (
         r"sk_(live|test)_[A-Za-z0-9]{16,}",
         Replacement::Text("sk_***REDACTED***"),
     ),

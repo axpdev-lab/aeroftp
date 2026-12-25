@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::AppHandle;
 
-use crate::ai::{
-    sanitize_error_message, truncate_safe, AIProviderType, AIRequest, AIToolCall, AI_STREAM_CLIENT,
-};
+use crate::ai::{provider_error_text, AIProviderType, AIRequest, AIToolCall, AI_STREAM_CLIENT};
 use crate::ai_core::EventSink;
 
 /// Registry of active streams that can be cancelled by stream_id.
@@ -544,8 +542,8 @@ pub async fn ai_chat_stream_with_sink(
     match result {
         Ok(()) => Ok(()),
         Err(e) => {
-            // Sanitize error message to prevent API key leakage in streamed error events
-            let safe_msg = sanitize_error_message(&e.to_string());
+            // The provider's words can repeat the key.
+            let safe_msg = provider_error_text(&e.to_string(), request.api_key.as_deref(), 2000);
             sink.emit_stream_chunk(
                 stream_id,
                 &StreamChunk {
@@ -620,7 +618,7 @@ async fn stream_openai_responses(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| truncate_safe(&body, 500).to_string());
+            .unwrap_or_else(|| provider_error_text(&body, Some(api_key), 500));
         return Err(format!("HTTP {}: {}", status, detail).into());
     }
 
@@ -931,7 +929,8 @@ async fn stream_openai(
     let response = match crate::ai::post_openai_chat(client, &url, headers, body).await? {
         Ok(response) => response,
         Err((status, error)) => {
-            return Err(format!("HTTP {}: {}", status, truncate_safe(&error, 500)).into())
+            let error = provider_error_text(&error, request.api_key.as_deref(), 500);
+            return Err(format!("HTTP {}: {}", status, error).into());
         }
     };
     let mut stream = response.bytes_stream();
@@ -1278,7 +1277,8 @@ async fn stream_anthropic(
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, truncate_safe(&body, 500)).into());
+        let error = provider_error_text(&body, Some(api_key), 500);
+        return Err(format!("HTTP {}: {}", status, error).into());
     }
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
@@ -1653,13 +1653,8 @@ async fn stream_gemini(
     if !response.status().is_success() {
         let status = response.status();
         let err_body = response.text().await.unwrap_or_default();
-        // Sanitize error to strip API key from any reflected URL in the error body
-        return Err(sanitize_error_message(&format!(
-            "HTTP {}: {}",
-            status,
-            truncate_safe(&err_body, 500)
-        ))
-        .into());
+        let error = provider_error_text(&err_body, Some(api_key), 500);
+        return Err(format!("HTTP {}: {}", status, error).into());
     }
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();

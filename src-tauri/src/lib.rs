@@ -27735,7 +27735,7 @@ async fn ai_chat(
     let call_future = ai::call_ai(request);
     let result = tokio::select! {
         _ = token.cancelled() => Err("AI request cancelled by user".to_string()),
-        res = call_future => res.map_err(|e| e.to_string()),
+        res = call_future => res.map_err(|e| ai::sanitize_error_message(&e.to_string())),
     };
 
     if let Some(id) = request_id {
@@ -27764,7 +27764,7 @@ async fn ai_test_provider(
 ) -> Result<bool, String> {
     ai::test_provider(provider_type, base_url, api_key, model)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| ai::sanitize_error_message(&e.to_string()))
 }
 
 #[tauri::command]
@@ -27777,12 +27777,12 @@ async fn ai_list_models(
     if include_metadata.unwrap_or(false) {
         ai_model_catalog::list(provider_type, base_url, api_key)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| ai::sanitize_error_message(&e.to_string()))
     } else {
         ai::list_models(provider_type, base_url, api_key)
             .await
             .map(|names| serde_json::json!(names))
-            .map_err(|e| e.to_string())
+            .map_err(|e| ai::sanitize_error_message(&e.to_string()))
     }
 }
 

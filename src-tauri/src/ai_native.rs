@@ -752,7 +752,10 @@ pub(crate) fn anthropic_body(request: &AIRequest, stream: bool) -> Result<Value,
 
 pub(crate) fn parse(request: &AIRequest, value: &Value) -> Result<AIResponse, AIError> {
     if !value["error"].is_null() {
-        return Err(AIError::Api(error_detail(&value.to_string())));
+        return Err(AIError::Api(error_detail(
+            &value.to_string(),
+            request.api_key.as_deref(),
+        )));
     }
     let anthropic = modern_anthropic(request);
     let (payload, reason) = if anthropic {
@@ -869,8 +872,8 @@ pub(crate) fn parse(request: &AIRequest, value: &Value) -> Result<AIResponse, AI
 }
 
 /// The provider's own error text: the JSON error message when there is one,
-/// otherwise the start of the body. Bounded, with credentials scrubbed.
-fn error_detail(body: &str) -> String {
+/// otherwise the body.
+fn error_message(body: &str) -> String {
     let message = serde_json::from_str::<Value>(body).ok().and_then(|value| {
         value
             .pointer("/error/message")
@@ -878,10 +881,12 @@ fn error_detail(body: &str) -> String {
             .and_then(Value::as_str)
             .map(str::to_owned)
     });
-    let detail = message.unwrap_or_else(|| body.trim().to_owned());
-    // Scrub before cutting: a key cut at the boundary is too short for the
-    // patterns to recognise, and its prefix would reach the message.
-    crate::ai::truncate_safe(&crate::ai::sanitize_error_message(&detail), 500).to_owned()
+    message.unwrap_or_else(|| body.trim().to_owned())
+}
+
+/// The start of that text, with credentials scrubbed.
+fn error_detail(body: &str, key: Option<&str>) -> String {
+    crate::ai::provider_error_text(&error_message(body), key, 500)
 }
 
 /// POST to the provider's native endpoint with its authentication headers.
@@ -936,12 +941,15 @@ pub(crate) async fn call(
     // provider error with its own text, not a JSON decoding failure.
     let text = response.text().await?;
     if !status.is_success() {
-        return Err(AIError::Api(format!("[{status}] {}", error_detail(&text))));
+        return Err(AIError::Api(format!(
+            "[{status}] {}",
+            error_detail(&text, request.api_key.as_deref())
+        )));
     }
     let value: Value = serde_json::from_str(&text).map_err(|_| {
         invalid(&format!(
             "Provider returned invalid JSON: {}",
-            error_detail(&text)
+            error_detail(&text, request.api_key.as_deref())
         ))
     })?;
     parse(request, &value)
@@ -1063,9 +1071,10 @@ impl StreamState {
             return Err("Native stream exceeds 16 MiB".into());
         }
         if !event["error"].is_null() || event["type"] == "error" {
+            // Whole: the stream scrubs it, and only then cuts it.
             return Err(format!(
                 "Provider stream failed: {}",
-                error_detail(&event.to_string())
+                error_message(&event.to_string())
             ));
         }
         let mut text = String::new();
@@ -1257,7 +1266,11 @@ pub(crate) async fn stream(
             _ = crate::ai_stream::wait_for_cancel(cancel) => return Ok(()),
             text = response.text() => text.unwrap_or_default(),
         };
-        return Err(format!("Provider HTTP {status}: {}", error_detail(&text)).into());
+        return Err(format!(
+            "Provider HTTP {status}: {}",
+            error_detail(&text, request.api_key.as_deref())
+        )
+        .into());
     }
     let mut bytes = response.bytes_stream();
     let mut buffer = Vec::new();

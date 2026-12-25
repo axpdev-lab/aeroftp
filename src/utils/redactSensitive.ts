@@ -520,6 +520,8 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<RedactionRule> = [
     // `sk-` key, NVIDIA and xAI. Only `sk` needs the word boundary, as `task-...` is not
     // a key: the other two are found right after a letter as well.
     { pattern: /(\bsk|nvapi|xai)-[A-Za-z0-9_-]{20,}/g, replacement: '$1-***REDACTED***' },
+    // Neon AI Gateway
+    { pattern: /nt_live_[A-Za-z0-9_-]{20,}/g, replacement: 'nt_live_***REDACTED***' },
     { pattern: /sk_(live|test)_[A-Za-z0-9]{16,}/g, replacement: 'sk_***REDACTED***' },
     // OAuth Bearer / x-api-key headers
     { pattern: /\bBearer\s+[A-Za-z0-9_\-.~+/]{8,}=*/g, replacement: 'Bearer ***REDACTED***' },
