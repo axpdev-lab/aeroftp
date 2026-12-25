@@ -774,6 +774,9 @@ pub struct DosyaProvider {
     /// Accept a download grant over plain http on a loopback host. Always
     /// `false` in the app; the test double sets it.
     loopback_grants: bool,
+    /// Whether the request that stores the upload of this session may be on
+    /// its way: its own in every transfer worker.
+    finish: FinishMark,
 }
 
 impl DosyaProvider {
@@ -808,6 +811,7 @@ impl DosyaProvider {
             slot_wait: UPLOAD_SLOT_WAIT,
             slot_max_wait: UPLOAD_SLOT_MAX_WAIT,
             loopback_grants: false,
+            finish: FinishMark::default(),
         }
     }
 
@@ -828,6 +832,7 @@ impl DosyaProvider {
             slot_wait: self.slot_wait,
             slot_max_wait: self.slot_max_wait,
             loopback_grants: self.loopback_grants,
+            finish: FinishMark::default(),
         }
     }
 
@@ -2080,6 +2085,47 @@ impl DosyaProvider {
             client: self.client.clone(),
             url: self.url(&format!("/upload/{}", urlencoding::encode(session))),
             bearer: self.bearer().ok(),
+            finish: self.finish.clone(),
+        }
+    }
+
+    /// Send the request that stores an upload, its single PUT or `complete`.
+    /// The mark is up from the moment each one leaves, after the wait of the
+    /// request limiter, and down again when the server refused it (429) or
+    /// was never reached: those two alone are sent again.
+    async fn send_finish(
+        &self,
+        mut build: impl FnMut() -> reqwest::RequestBuilder + Send,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut attempt = 0u32;
+        loop {
+            let sent = super::http_retry::send_rebuilt_async_with_budget(
+                || {
+                    self.finish.raise();
+                    std::future::ready(Ok::<_, reqwest::Error>(build()))
+                },
+                &self.retry,
+                |e| e,
+                false,
+                &mut 0,
+            )
+            .await;
+            let asked_wait = match &sent {
+                Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    super::http_retry::parse_retry_after(resp)
+                }
+                Err(e) if e.is_connect() => None,
+                _ => return sent,
+            };
+            self.finish.lower();
+            let timed_out = sent.as_ref().is_err_and(|e| e.is_timeout());
+            if timed_out || attempt >= self.retry.max_retries {
+                return sent;
+            }
+            let wait = asked_wait
+                .unwrap_or_else(|| super::http_retry::calculate_delay(attempt, &self.retry));
+            tokio::time::sleep(wait).await;
+            attempt += 1;
         }
     }
 
@@ -2126,6 +2172,24 @@ impl DosyaProvider {
         }
     }
 
+    /// [`Self::settle_upload`] for a last request that got no answer: one
+    /// that never reached the server stored nothing.
+    async fn settle_unanswered(
+        &self,
+        session: &str,
+        e: reqwest::Error,
+        what: &str,
+    ) -> Result<(), ProviderError> {
+        let never_sent = e.is_connect();
+        let error = super::http_send_error(e, |e| {
+            ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
+        });
+        if never_sent {
+            return Err(error);
+        }
+        self.settle_upload(session, false, error, what).await
+    }
+
     /// The stored file a 2xx answer to an upload describes, or `None` when
     /// the answer could not be read and the session says it is complete.
     async fn upload_done(
@@ -2166,11 +2230,10 @@ impl DosyaProvider {
         let url = self.url(&format!("/upload/{}", urlencoding::encode(session)));
         let bearer = self.bearer()?;
         let len = data.len() as u64;
-        let client = self.client.clone();
-        let mut never_sent = false;
-        let result = super::http_retry::send_rebuilt_async(
-            || {
-                let mut req = client
+        let sent = self
+            .send_finish(|| {
+                let mut req = self
+                    .client
                     .put(&url)
                     .header(AUTHORIZATION, bearer.clone())
                     .header(CONTENT_TYPE, "application/octet-stream")
@@ -2179,28 +2242,17 @@ impl DosyaProvider {
                 if let Some(mtime) = mtime {
                     req = req.header(SOURCE_MTIME, mtime.to_string());
                 }
-                let body = progress.bytes_body(data.clone());
-                std::future::ready(Ok::<_, ProviderError>(req.body(body)))
-            },
-            &self.retry,
-            |e| {
-                never_sent = e.is_connect();
-                super::http_send_error(e, |e| {
-                    ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
-                })
-            },
-            true,
-        )
-        .await;
-        let resp = match result {
+                req.body(progress.bytes_body(data.clone()))
+            })
+            .await;
+        let resp = match sent {
             Ok(resp) if resp.status().is_server_error() => {
                 let refused = !gateway_answer(resp.status());
                 let error = Self::error_from(resp, what).await;
                 return self.settle_upload(session, refused, error, what).await;
             }
             Ok(resp) => resp,
-            Err(e) if never_sent => return Err(e),
-            Err(e) => return self.settle_upload(session, false, e, what).await,
+            Err(e) => return self.settle_unanswered(session, e, what).await,
         };
         let Some(file) = self.upload_done(session, resp, what).await? else {
             return Ok(());
@@ -2281,22 +2333,17 @@ impl DosyaProvider {
         let path = format!("/upload/{}/complete", urlencoding::encode(session));
         let url = self.url(&path);
         let bearer = self.bearer()?;
-        // A refusal (429) was not processed, so `complete` goes again after
-        // its `Retry-After`, as does a connection refused before any byte;
-        // the default config never replays it on a 5xx. A 5xx, a 409 or a
-        // lost answer is read from the session status instead.
-        let sent = super::send_with_retry_replayable(
-            &self.client,
-            || {
+        // A 5xx, a 409 or a lost answer is read from the session status:
+        // `complete` is not sent again on them.
+        let sent = self
+            .send_finish(|| {
                 let mut req = self.client.post(&url).header(AUTHORIZATION, bearer.clone());
                 if let Some(mtime) = mtime {
                     req = req.header(SOURCE_MTIME, mtime.to_string());
                 }
                 req
-            },
-            &self.retry,
-        )
-        .await;
+            })
+            .await;
         let resp = match sent {
             Ok(resp)
                 if resp.status().is_server_error() || resp.status() == StatusCode::CONFLICT =>
@@ -2306,16 +2353,7 @@ impl DosyaProvider {
                 return self.settle_upload(session, refused, error, what).await;
             }
             Ok(resp) => resp,
-            Err(e) => {
-                let never_sent = e.is_connect();
-                let error = super::http_send_error(e, |e| {
-                    ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
-                });
-                if never_sent {
-                    return Err(error);
-                }
-                return self.settle_upload(session, false, error, what).await;
-            }
+            Err(e) => return self.settle_unanswered(session, e, what).await,
         };
         let Some(file) = self.upload_done(session, resp, what).await? else {
             return Ok(());
@@ -2552,13 +2590,15 @@ impl DosyaProvider {
 /// it does not hold one of the user's upload slots (the server retires an
 /// unreleased one only after 15 minutes). Armed when made: dropped armed, as
 /// when a cancel drops the upload future, it sends the release on a task of
-/// its own, without the caller. Best effort and bounded by
-/// [`SESSION_RELEASE_TIMEOUT`].
+/// its own, without the caller, unless the request that stores the upload may
+/// be on its way ([`FinishMark`]): the session may then be a stored file.
+/// Best effort and bounded by [`SESSION_RELEASE_TIMEOUT`].
 struct SessionRelease {
     client: reqwest::Client,
     url: String,
     /// `None` once sent or disarmed.
     bearer: Option<HeaderValue>,
+    finish: FinishMark,
 }
 
 impl SessionRelease {
@@ -2590,7 +2630,43 @@ impl SessionRelease {
 
 impl Drop for SessionRelease {
     fn drop(&mut self) {
-        let _ = self.send();
+        if !self.finish.is_up() {
+            let _ = self.send();
+        }
+    }
+}
+
+/// Up while the request that stores an upload, sent, may have been applied
+/// without its answer read: a cancel must not release the session then, nor
+/// say that the file was not uploaded. Shared by an upload and its
+/// [`SessionRelease`], never by two sessions.
+#[derive(Clone, Default)]
+struct FinishMark {
+    up: Arc<std::sync::atomic::AtomicBool>,
+    /// The flag of a caller that follows the same moment
+    /// ([`StorageProvider::set_finish_dispatch_signal`]).
+    caller: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+}
+
+impl FinishMark {
+    fn raise(&self) {
+        self.set(true);
+    }
+
+    fn lower(&self) {
+        self.set(false);
+    }
+
+    fn set(&self, up: bool) {
+        self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+        let caller = self.caller.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = caller.as_ref() {
+            flag.store(up, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn is_up(&self) -> bool {
+        self.up.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -2854,6 +2930,18 @@ impl StorageProvider for DosyaProvider {
         true
     }
 
+    fn finish_was_in_flight(&self) -> bool {
+        self.finish.is_up()
+    }
+
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        true
+    }
+
+    fn set_finish_dispatch_signal(&mut self, signal: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        *self.finish.caller.lock().unwrap_or_else(|e| e.into_inner()) = signal;
+    }
+
     async fn resume_download(
         &mut self,
         remote_path: &str,
@@ -2939,6 +3027,8 @@ impl StorageProvider for DosyaProvider {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
         use tokio::io::AsyncReadExt;
+        // What the upload before this one left.
+        self.finish.lower();
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -3028,6 +3118,9 @@ impl StorageProvider for DosyaProvider {
             }
         }
         .await;
+        if !matches!(&result, Err(e) if super::was_applied(e)) {
+            self.finish.lower();
+        }
         match result {
             Ok(()) => {
                 release.disarm();
@@ -3954,8 +4047,9 @@ mod tests {
         share_requests: Vec<serde_json::Value>,
         /// `complete` calls answered 429 `Retry-After: 0` before one passes.
         throttle_complete: u32,
-        /// The single PUT never answers.
-        stall_puts: bool,
+        /// The upload request that never answers: `single`, `part` or
+        /// `complete`.
+        stall: Option<&'static str>,
         /// Listings come without their `pagination` object.
         no_pagination: bool,
         /// Listings answer page 1 whatever page is asked.
@@ -4319,7 +4413,7 @@ mod tests {
             if let Some(r) = fs.gate(format!("PUT /api/upload/{sid}"), &h) {
                 return r;
             }
-            fs.stall_puts
+            fs.stall == Some("single")
         };
         if stall {
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -4354,10 +4448,17 @@ mod tests {
         AxPath((sid, n)): AxPath<(String, u64)>,
         body: AxBytes,
     ) -> Response {
-        let mut fs = s.lock().unwrap();
-        if let Some(r) = fs.gate(format!("PUT /api/upload/{sid}/part/{n}"), &h) {
-            return r;
+        let stall = {
+            let mut fs = s.lock().unwrap();
+            if let Some(r) = fs.gate(format!("PUT /api/upload/{sid}/part/{n}"), &h) {
+                return r;
+            }
+            fs.stall == Some("part")
+        };
+        if stall {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
+        let mut fs = s.lock().unwrap();
         let part_size = fs.part_size;
         let Some(session) = fs.sessions.get_mut(&sid) else {
             return refused(404, "Upload session not found");
@@ -4377,10 +4478,17 @@ mod tests {
         h: HeaderMap,
         AxPath(sid): AxPath<String>,
     ) -> Response {
-        let mut fs = s.lock().unwrap();
-        if let Some(r) = fs.gate(format!("POST /api/upload/{sid}/complete"), &h) {
-            return r;
+        let stall = {
+            let mut fs = s.lock().unwrap();
+            if let Some(r) = fs.gate(format!("POST /api/upload/{sid}/complete"), &h) {
+                return r;
+            }
+            fs.stall == Some("complete")
+        };
+        if stall {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
+        let mut fs = s.lock().unwrap();
         if fs.throttle_complete > 0 {
             fs.throttle_complete -= 1;
             return (
@@ -6282,43 +6390,113 @@ mod tests {
         );
     }
 
-    /// D4: an upload dropped by a cancel still releases its session.
-    #[tokio::test]
-    async fn a_cancelled_upload_releases_its_session() {
-        let (state, mut provider) = connected().await;
-        state.lock().unwrap().stall_puts = true;
-        let local = temp_with(b"hello");
-        let path = local.path().to_str().unwrap().to_string();
-        let sending = async {
-            while !log_of(&state)
-                .iter()
-                .any(|l| l.starts_with("PUT /api/upload/upl_"))
-            {
+    /// Upload `data` and drop the upload, as a cancel does, once `reached`
+    /// says so.
+    async fn upload_dropped_when(
+        provider: &mut DosyaProvider,
+        data: &[u8],
+        reached: impl Fn() -> bool,
+    ) {
+        let local = temp_with(data);
+        let wait = async {
+            while !reached() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        // The upload is dropped as soon as its session is open and in use.
         tokio::select! {
-            ended = provider.upload(&path, "/hello.txt", None) => {
+            ended = provider.upload(local.path().to_str().unwrap(), "/f.bin", None) => {
                 panic!("the upload was not in flight: {ended:?}")
             }
-            sent = tokio::time::timeout(Duration::from_secs(20), sending) => {
-                sent.expect("the upload never sent its bytes")
+            got = tokio::time::timeout(Duration::from_secs(20), wait) => {
+                got.expect("the upload never got to the point of the cancel")
             }
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !log_of(&state)
-            .iter()
-            .any(|l| l.starts_with("DELETE /api/upload/upl_"))
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no release: {:?}",
-                log_of(&state)
-            );
+    }
+
+    /// Whether the session is released within five seconds.
+    async fn released(state: &Shared) -> bool {
+        for _ in 0..250 {
+            if sent(state, "DELETE /api/upload/upl_") > 0 {
+                return true;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        false
+    }
+
+    /// D4: an upload dropped by a cancel before the request that stores it
+    /// releases its session.
+    #[tokio::test]
+    async fn a_cancelled_upload_releases_its_session() {
+        let (state, mut provider) = connected().await;
+        state.lock().unwrap().stall = Some("part");
+        upload_dropped_when(&mut provider, &[7u8; 1_500], || {
+            sent(&state, "PUT /api/upload/upl_") > 0
+        })
+        .await;
+        assert!(released(&state).await, "no release: {:?}", log_of(&state));
         assert!(state.lock().unwrap().sessions.is_empty());
+        assert!(!provider.finish_was_in_flight());
+    }
+
+    /// Dropped while the request that stores it is on its way, an upload may
+    /// be stored: its session is not deleted, and the outcome is not known.
+    #[tokio::test]
+    async fn an_upload_cancelled_while_it_is_stored_keeps_its_session() {
+        for (stall, size, stores) in [
+            ("single", 5, "PUT /api/upload/upl_"),
+            ("complete", 1_500, "POST /api/upload/upl_"),
+        ] {
+            let (state, mut provider) = connected().await;
+            state.lock().unwrap().stall = Some(stall);
+            let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            assert!(provider.abort_after_finish_is_unsafe());
+            provider.set_finish_dispatch_signal(Some(Arc::clone(&signal)));
+            upload_dropped_when(&mut provider, &vec![7u8; size], || sent(&state, stores) > 0).await;
+            assert!(provider.finish_was_in_flight(), "{stall}");
+            assert!(signal.load(std::sync::atomic::Ordering::SeqCst), "{stall}");
+            assert!(
+                !provider.clone_worker().finish_was_in_flight(),
+                "{stall}: another session shares the mark"
+            );
+            // A release would be on its way by now.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(sent(&state, "DELETE "), 0, "{stall}");
+            assert_eq!(state.lock().unwrap().sessions.len(), 1, "{stall}");
+
+            // The next upload of the same session starts with the mark down.
+            state.lock().unwrap().stall = None;
+            let local = temp_with(b"next");
+            provider
+                .upload(local.path().to_str().unwrap(), "/next.txt", None)
+                .await
+                .unwrap();
+            assert!(!provider.finish_was_in_flight(), "{stall}");
+        }
+    }
+
+    /// A refusal (429) is a definite answer: an upload dropped while it waits
+    /// to send again stored nothing, and releases its session.
+    #[tokio::test]
+    async fn an_upload_cancelled_after_a_refusal_releases_its_session() {
+        for (size, stores) in [
+            (5, "PUT /api/upload/upl_"),
+            (1_500, "POST /api/upload/upl_"),
+        ] {
+            let (state, mut provider) = connected().await;
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line.starts_with(stores) {
+                    fs.throttle = 1;
+                }
+            }));
+            let mark = provider.finish.clone();
+            upload_dropped_when(&mut provider, &vec![7u8; size], || {
+                sent(&state, stores) > 0 && !mark.is_up()
+            })
+            .await;
+            assert!(!provider.finish_was_in_flight(), "{stores}");
+            assert!(released(&state).await, "{stores}: {:?}", log_of(&state));
+        }
     }
 
     /// D5: a link asked with an expiry never comes back without it, later
