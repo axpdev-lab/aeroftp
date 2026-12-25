@@ -292,7 +292,12 @@ pub(crate) fn publish(new: &Path, live: &Path, copy: &Path) -> Result<Before, Pu
         return Err(format!("Keep {}: {} exists", live.display(), copy.display()).into());
     }
     let replaced = replace(new, live, copy);
-    if !matches!(replaced, Ok(Before::Copy(_))) && is_blank(copy).unwrap_or(false) {
+    // Never a copy kept as its bytes: opened, SQLite would write its log into it
+    // and remove the log.
+    let holds_nothing = matches!(replaced, Err(_) | Ok(Before::Missing))
+        && !sidecar(copy, "-wal").exists()
+        && is_blank(copy).unwrap_or(false);
+    if holds_nothing {
         let _ = remove_db(copy);
     }
     let before = replaced?;

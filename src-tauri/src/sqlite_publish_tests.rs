@@ -314,6 +314,19 @@ fn a_refused_import_of_a_missing_database_leaves_an_empty_one() {
     assert_eq!(tables, 1, "what the app saved is lost");
 }
 
+/// A dump of no bytes passes the check of a whole database, and published it
+/// would empty the one in place.
+#[test]
+fn an_empty_backup_is_never_published() {
+    let b = bench(4096, WAL);
+    std::fs::write(&b.new, b"").unwrap();
+    check(&b.new).expect("setup: SQLite finds nothing wrong with it");
+    let refused = publish(&b.new, &b.live, &b.copy).expect_err("an empty backup was published");
+    assert!(refused.text.contains("it is empty"), "{}", refused.text);
+    assert_eq!(count(&Connection::open(&b.live).unwrap(), "old"), 300);
+    assert!(!b.copy.exists());
+}
+
 /// The copy an earlier import left is all there is of what it replaced.
 #[test]
 fn a_copy_that_is_there_is_never_written_over() {
