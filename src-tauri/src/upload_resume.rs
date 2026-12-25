@@ -2242,8 +2242,12 @@ mod tests {
         }
     }
 
-    /// The two ways an upload that holds the record at `path` gives it back.
-    const ENDS: [(&str, fn(&Path, File, &str)); 2] = [
+    /// How an upload of a source gives back the record at a path, whose lock it
+    /// holds.
+    type End = fn(&Path, File, &str);
+
+    /// The two ways it does.
+    const ENDS: [(&str, End); 2] = [
         ("finished", |path, lock, _| {
             UploadTicket {
                 record_path: path.to_path_buf(),
