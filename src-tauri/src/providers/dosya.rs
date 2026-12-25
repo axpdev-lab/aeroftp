@@ -636,7 +636,12 @@ fn rfc3339(secs: Option<f64>) -> Option<String> {
 
 /// The SHA-256 a file row carries, lowercase hex, when it is one.
 fn sha256_of(row: &FileRow) -> Option<String> {
-    let hash = row.content_hash.as_deref()?.trim().to_ascii_lowercase();
+    sha256_hex(row.content_hash.as_deref()?)
+}
+
+/// `text` as a SHA-256 in lowercase hex, when it is one.
+fn sha256_hex(text: &str) -> Option<String> {
+    let hash = text.trim().to_ascii_lowercase();
     (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
 }
 
@@ -2371,7 +2376,14 @@ impl DosyaProvider {
             )));
         }
         if let Some(stored) = file.content_hash.filter(|h| !h.is_empty()) {
-            if !stored.eq_ignore_ascii_case(&sent_hash) {
+            // Shown only when it is a hash: any other text of an answer may
+            // hold what the request sent.
+            let Some(stored) = sha256_hex(&stored) else {
+                return Err(ProviderError::TransferFailed(format!(
+                    "{what}: Dosya gave for the stored file a checksum that is not a SHA-256, so the upload could not be checked"
+                )));
+            };
+            if stored != sent_hash {
                 return Err(ProviderError::TransferFailed(format!(
                     "{what}: checksum mismatch, sent sha256 {sent_hash}, Dosya stored {stored}"
                 )));
@@ -4213,6 +4225,8 @@ mod tests {
         share_requests: Vec<serde_json::Value>,
         /// `complete` calls answered 429 `Retry-After: 0` before one passes.
         throttle_complete: u32,
+        /// The checksum the single PUT answers in place of the true one.
+        stored_hash: Option<String>,
         /// The upload request that never answers: `single`, `part` or
         /// `complete`.
         stall: Option<&'static str>,
@@ -4623,6 +4637,7 @@ mod tests {
             .map(str::to_string);
         fs.store(&session, body.to_vec(), Some(hash.clone()), mtime);
         fs.sessions.get_mut(&sid).unwrap().complete = true;
+        let hash = fs.stored_hash.clone().unwrap_or(hash);
         reply(
             201,
             serde_json::json!({ "ok": true, "file": { "size_bytes": body.len(), "content_hash": hash } }),
@@ -6656,6 +6671,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    /// The checksum of the stored file is compared, in either letter case,
+    /// and shown only when it is one: any other text is refused unseen.
+    #[tokio::test]
+    async fn a_checksum_that_is_not_one_is_refused_and_not_shown() {
+        use sha2::{Digest, Sha256};
+        let (state, mut provider) = connected().await;
+        let local = temp_with(b"hello");
+        let path = local.path().to_str().unwrap().to_string();
+        let true_hash = hex::encode(Sha256::digest(b"hello"));
+        let other = "a".repeat(64);
+        for (stored, said) in [
+            (true_hash.to_uppercase(), None),
+            (other.clone(), Some("checksum mismatch")),
+            (
+                "dos_EXAMPLE01234567890123456789".to_string(),
+                Some("not a SHA-256"),
+            ),
+        ] {
+            state.lock().unwrap().stored_hash = Some(stored.clone());
+            let uploaded = provider.upload(&path, "/hello.txt", None).await;
+            match said {
+                None => uploaded.unwrap(),
+                Some(why) => {
+                    let error = uploaded.unwrap_err().to_string();
+                    assert!(error.contains(why), "{stored}: {error}");
+                    assert_eq!(error.contains(&stored), stored == other, "{error}");
+                }
+            }
+        }
     }
 
     /// D4: an upload dropped by a cancel before the request that stores it
