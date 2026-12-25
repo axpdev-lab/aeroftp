@@ -810,7 +810,10 @@ export function formatProviderError(
     let hint = '';
     const errLower = rawErr.toLowerCase();
 
-    if (httpCode === 401 || httpCode === 403) {
+    if (errLower.includes('reached its token limit')) {
+        // The message already says what to change.
+        hint = '';
+    } else if (httpCode === 401 || httpCode === 403) {
         hint = t('ai.errorAuth');
     } else if (httpCode === 429) {
         hint = t('ai.errorRateLimit');
@@ -845,5 +848,5 @@ export function formatProviderError(
     // Build HTTP label (e.g. "429: ")
     const codeLabel = httpCode ? `${httpCode}: ` : '';
 
-    return `**Error**: ${codeLabel}${friendlyMsg}\n\n${hint}`;
+    return `**Error**: ${codeLabel}${friendlyMsg}${hint && `\n\n${hint}`}`;
 }
