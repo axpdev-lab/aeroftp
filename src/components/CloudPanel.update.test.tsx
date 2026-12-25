@@ -1763,6 +1763,30 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         input.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
+    // A timer that outlives its view fires on nothing: here it ended the whole
+    // test run with an error, after every test had passed.
+    it.each(['common.save', 'settings.installBadges'])('in the settings tab: closed right after %s, it leaves no timer', async label => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend('one');
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
+        const button = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+        if (!button) throw new Error(`setup: no button ${label}`);
+        const set = vi.spyOn(globalThis, 'setTimeout');
+        const cleared = vi.spyOn(globalThis, 'clearTimeout');
+        try {
+            await React.act(async () => button.click());
+            const ours = set.mock.calls.flatMap(([, ms], i) => ms === 2000 || ms === 8000 ? [set.mock.results[i].value] : []);
+            expect(ours, 'setup: one message with a time').toHaveLength(1);
+            await React.act(async () => root!.unmount());
+            root = undefined;
+            expect(cleared.mock.calls.map(([id]) => id)).toContain(ours[0]);
+        } finally {
+            set.mockRestore(); cleared.mockRestore();
+        }
+        expect(backend.saves).toEqual(label === 'common.save' ? ['saved'] : []);
+    });
+
     it.each(['one', undefined])('in the settings tab: a save after one that started a new setup goes through (setup %s)', async first => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         const backend = setupBackend(first);
