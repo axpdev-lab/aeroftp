@@ -4972,13 +4972,17 @@ impl S3Provider {
         })
         .await
         .map(|headers| CopyMade::of_head(to_key, &headers))
-        .map_err(|seen| {
-            super::applied_unconfirmed(format!(
-                "the copy to {} may have been made, but {why}, and {seen}: the source was not \
-                 deleted, check the destination before trying again",
-                listed_key_text(to_key, &self.sent_secrets())
-            ))
-        })
+        .map_err(|seen| self.copy_unconfirmed(to_key, why, &seen))
+    }
+
+    /// The error of a copy that may have been made: `why` its answer does not
+    /// say so, and what was `seen` at the destination.
+    fn copy_unconfirmed(&self, to_key: &str, why: &str, seen: &str) -> ProviderError {
+        super::applied_unconfirmed(format!(
+            "the copy to {} may have been made, but {why}, and {seen}: the source was not \
+             deleted, check the destination before trying again",
+            listed_key_text(to_key, &self.sent_secrets())
+        ))
     }
 
     /// Settle the end of an upload in parts whose answer does not say that the
@@ -8236,17 +8240,22 @@ impl S3Provider {
 
         parts.sort_by_key(|(pn, _)| *pn);
 
-        let completed = match self
-            .complete_multipart_upload_answered(to_key, &upload_id, &parts)
-            .await
-        {
-            Ok(PartsDone::Confirmed(_)) => Ok(()),
-            // An object made in parts never has the ETag of its source.
-            Ok(PartsDone::Accepted(why) | PartsDone::Unconfirmed(why)) => self
-                .confirm_copy_made(to_key, source_size, None, started, &why)
+        // A rename deletes its source after this, so an object that may be
+        // that of another client is not taken for the copy.
+        let completed = 'end: {
+            let (accepted, why) = match self
+                .complete_multipart_upload_answered(to_key, &upload_id, &parts)
                 .await
-                .map(drop),
-            Err(e) => Err(e.into_provider_error()),
+            {
+                Ok(PartsDone::Confirmed(_)) => break 'end Ok(()),
+                Ok(PartsDone::Accepted(why)) => (Some((source_size, started)), why),
+                Ok(PartsDone::Unconfirmed(why)) => (None, why),
+                Err(e) => break 'end Err(e.into_provider_error()),
+            };
+            self.look_for_new_object(to_key, |headers| shows_the_parts(headers, &parts, accepted))
+                .await
+                .map(drop)
+                .map_err(|seen| self.copy_unconfirmed(to_key, &why, &seen))
         };
         if let Err(e) = completed {
             // An unconfirmed completion may still be under way on the server:
@@ -24447,15 +24456,19 @@ mod tests {
 
     /// A copy made in parts and the upload of a rename by transfer end with
     /// CompleteMultipartUpload: an empty 200 there counts only when the
-    /// object is seen and is new. Otherwise the end is unconfirmed, and the
-    /// upload is not aborted: the server may still be making the object.
+    /// object is seen and is new, and the answer of a gateway not even then.
+    /// Otherwise the end is unconfirmed, and the upload is not aborted: the
+    /// server may still be making the object.
     #[tokio::test]
     async fn a_multipart_copy_completed_without_a_result_must_be_seen() {
         const SIZE: u64 = 6 << 30;
-        for (result, new, done) in [
-            ("", true, true),
-            ("", false, false),
-            ("<CompleteMultipartUploadResult/>", false, true),
+        for (status, result, new, done) in [
+            (200, "", true, true),
+            (200, "", false, false),
+            (200, "<CompleteMultipartUploadResult/>", false, true),
+            // The size and the date of an object another client can have
+            // written: a gateway that gave up says nothing for it.
+            (504, "<html>late</html>", true, false),
         ] {
             let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let seen = Arc::clone(&aborts);
@@ -24466,7 +24479,7 @@ mod tests {
                         let query = req.uri().query().unwrap_or("").to_string();
                         let big = req.uri().path().ends_with("/big");
                         let method = req.method().clone();
-                        let reply = axum::http::Response::builder();
+                        let mut reply = axum::http::Response::builder();
                         if method == Method::HEAD {
                             let modified = if new {
                                 Utc::now().to_rfc2822().replace("+0000", "GMT")
@@ -24487,7 +24500,10 @@ mod tests {
                             "POST" if query.starts_with("uploads") => {
                                 "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
                             }
-                            "POST" => result,
+                            "POST" => {
+                                reply = reply.status(status);
+                                result
+                            }
                             "PUT" => "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>",
                             _ => "",
                         };
@@ -24503,7 +24519,7 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let mut provider = make_provider(Some(&endpoint));
             provider.connected = true;
-            let case = format!("{result:?}, new {new}");
+            let case = format!("{status} {result:?}, new {new}");
             let copied = provider
                 .server_side_copy_multipart(
                     "source",
