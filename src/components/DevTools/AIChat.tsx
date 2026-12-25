@@ -3252,7 +3252,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             branches={branches.map(b => ({
                                 id: b.id,
                                 name: b.name,
-                                messageCount: b.messages.length,
                                 createdAt: b.createdAt,
                             }))}
                             activeBranchId={activeBranchId}

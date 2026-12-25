@@ -8,7 +8,6 @@ import { useTranslation } from '../../i18n';
 interface ConversationBranchInfo {
     id: string;
     name: string;
-    messageCount: number;
     createdAt: string;
 }
 
@@ -88,7 +87,6 @@ export const BranchSelector: React.FC<ConversationBranchProps> = ({
                             >
                                 <GitBranch size={11} className="text-purple-400" />
                                 <span className="truncate">{branch.name}</span>
-                                <span className="text-gray-600 text-[10px]">{t('ai.branch.messageCountShort', { count: branch.messageCount })}</span>
                             </button>
                             <button
                                 onClick={(e) => { e.stopPropagation(); onDeleteBranch(branch.id); }}
