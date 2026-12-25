@@ -26,7 +26,7 @@
 //! package and a CLI installed on its own). The writers check their temporary
 //! before they publish it for that case.
 
-use crate::credential_store::{lock_file_waiting, FileLockError, HeldLock};
+use crate::credential_store::{lock_file_waiting, out_of_files, FileLockError, HeldLock};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
@@ -71,7 +71,9 @@ impl Reservation {
     }
 }
 
-/// Reserve the name `temp`, or `None` while someone else has it.
+/// Reserve the name `temp`, or `None` while someone else has it, or may have
+/// it: another process keeps the [`GUARD`]. Without a file descriptor left it
+/// is an error: who has the name cannot be asked.
 pub(crate) fn reserve(temp: &Path) -> Result<Option<Reservation>> {
     reserve_in(folder(), temp)
 }
@@ -85,6 +87,7 @@ fn reserve_in(folder: Result<PathBuf>, temp: &Path) -> Result<Option<Reservation
     let lock = match folder.and_then(|folder| lock_name(&folder, &name, &mut held.swept)) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Ok(None),
+        Err(e) if out_of_files(&e) => return Err(e),
         Err(e) => {
             tracing::debug!("{} is reserved in this process only: {e}", temp.display());
             None
@@ -108,7 +111,7 @@ impl Drop for Reservation {
 /// file stays, unlocked, for the next sweep.
 fn unlock_name(path: &Path, lock: HeldLock) {
     let guard = path.parent().map(lock_guard);
-    if matches!(guard, Some(Ok(_))) {
+    if matches!(guard, Some(Ok(Some(_)))) {
         let _ = std::fs::remove_file(path);
     }
     drop(lock);
@@ -116,9 +119,11 @@ fn unlock_name(path: &Path, lock: HeldLock) {
 }
 
 /// Take the lock file of `name` in `folder`, or `None` while another process
-/// has it.
+/// has it, or the guard.
 fn lock_name(folder: &Path, name: &Path, swept: &mut bool) -> Result<Option<(PathBuf, HeldLock)>> {
-    let _guard = lock_guard(folder)?;
+    let Some(_guard) = lock_guard(folder)? else {
+        return Ok(None);
+    };
     if !std::mem::replace(swept, true) {
         sweep(folder);
     }
@@ -131,14 +136,14 @@ fn lock_name(folder: &Path, name: &Path, swept: &mut bool) -> Result<Option<(Pat
     }
 }
 
-fn lock_guard(folder: &Path) -> Result<HeldLock> {
-    lock_file_waiting(&folder.join(GUARD), GUARD_WAIT).map_err(|e| match e {
-        FileLockError::Busy => Error::new(
-            ErrorKind::WouldBlock,
-            "the folder of the download locks is busy",
-        ),
-        FileLockError::Open(e) | FileLockError::Lock(e) => e,
-    })
+/// Take the lock of the [`GUARD`] in `folder`, or `None` while another process
+/// has it, for longer than [`GUARD_WAIT`].
+fn lock_guard(folder: &Path) -> Result<Option<HeldLock>> {
+    match lock_file_waiting(&folder.join(GUARD), GUARD_WAIT) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(FileLockError::Busy) => Ok(None),
+        Err(FileLockError::Open(e) | FileLockError::Lock(e)) => Err(e),
+    }
 }
 
 /// Remove the lock files nobody holds, which a crash left. Under the guard.
@@ -293,6 +298,29 @@ mod tests {
             reserve(&temp).unwrap().is_some(),
             "a process that ended keeps the name"
         );
+    }
+
+    /// CodeRabbit 5052569114 on #1789: a guard another process kept gave the
+    /// name to this one alone, and the other then took its live temporary for
+    /// a leftover. Neither does the lack of a file descriptor give it.
+    #[test]
+    fn a_name_nobody_can_ask_about_is_not_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = private_folder(&dir.path().join("locks")).unwrap();
+        let temp = dir.path().join("f.bin.aerotmp");
+        let guard = lock_guard(&locks).unwrap().expect("setup: a free guard");
+        let given = reserve_in(Ok(locks.clone()), &temp).unwrap();
+        assert!(given.is_none(), "the guard is busy: {given:?}");
+        drop(guard);
+        let given = reserve_in(Ok(locks.clone()), &temp).unwrap();
+        assert!(given.is_some_and(|given| given.excludes_other_processes()));
+
+        #[cfg(unix)]
+        let code = libc::EMFILE;
+        #[cfg(not(unix))]
+        let code = 4;
+        let given = reserve_in(Err(Error::from_raw_os_error(code)), &temp);
+        assert!(given.is_err(), "no descriptor left: {given:?}");
     }
 
     /// Without the folder a process still knows its own downloads, and says

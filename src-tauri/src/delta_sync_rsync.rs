@@ -805,7 +805,12 @@ fn reserve_download_temp(
     let temp = crate::providers::multi_thread::aerotmp_path_for(local_path);
     match crate::providers::atomic_write::temp_claim::reserve(&temp) {
         Ok(reserved) => Ok(Some(reserved)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(RsyncError::Io(e)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                || crate::credential_store::out_of_files(&e) =>
+        {
+            Err(RsyncError::Io(e))
+        }
         Err(e) => {
             tracing::debug!("{} is not reserved: {e}", temp.display());
             Ok(None)

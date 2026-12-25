@@ -666,6 +666,19 @@ pub(crate) enum FileLockError {
     Lock(std::io::Error),
 }
 
+/// Whether an open failed because this process, or the system, has no file
+/// descriptor left. It says nothing about who holds the file, and passes.
+pub(crate) fn out_of_files(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    // ERROR_TOO_MANY_OPEN_FILES
+    #[cfg(not(unix))]
+    let codes = [4];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 /// Lock `path` exclusively, creating it 0600, waiting up to `wait` for another
 /// holder. The OS releases the lock when its holder exits, so a crash leaves
 /// nothing stale.
