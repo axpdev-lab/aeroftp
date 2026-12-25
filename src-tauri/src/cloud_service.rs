@@ -22488,6 +22488,63 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// The same in a compressed folder, for a file sent as it is behind a header:
+    /// the piece began with the header, so it did not read as the beginning of the
+    /// local file and replaced it. It is an error, and saving the file sends it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cut_object_of_a_compressed_folder_does_not_replace_the_file() {
+        const PHOTO: &[u8] = b"a photo, which does not compress";
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let here = local.path().join("photo.jpg");
+            std::fs::write(&here, PHOTO).unwrap();
+            let there = format!("{GONE_REMOTE}/photo.jpg");
+            let mut whole = b"AECP\x01".to_vec();
+            whole.extend_from_slice(&(PHOTO.len() as u64).to_le_bytes());
+            whole.extend_from_slice(PHOTO);
+            let later = Utc::now() + chrono::Duration::hours(1);
+            let mut memory = MemoryProvider::default();
+            memory.put_at(&there, &whole[..20], later);
+            let mut provider = CompressOverlayProvider::new(Box::new(memory), 3);
+            let svc = CloudService::new();
+            svc.init(CloudConfig {
+                compress_enabled: true,
+                ..setup_config(local.path(), Some("one"))
+            })
+            .await;
+
+            for cycle in ["first", "next"] {
+                let result = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&here).unwrap(), PHOTO, "{cycle}");
+                assert_eq!(result.downloaded, 0, "{cycle}");
+                assert!(
+                    result
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("its upload was cut")),
+                    "{cycle}: {:?}",
+                    result.errors
+                );
+            }
+
+            let saved = std::time::SystemTime::from(later + chrono::Duration::hours(1));
+            let saved = filetime::FileTime::from_system_time(saved);
+            filetime::set_file_mtime(&here, saved).unwrap();
+            let result = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.uploaded, 1);
+            let sent = provider.download_to_bytes(&there).await.unwrap();
+            assert_eq!(sent, PHOTO);
+        });
+    }
+
     /// A file saved here with the size its baseline has, and a time the
     /// comparison cannot tell from it, looks as if it never changed: kept from
     /// its download, it is not replaced by the next cycle either, whatever

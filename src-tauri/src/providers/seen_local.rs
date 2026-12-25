@@ -21,8 +21,9 @@
 //! Two gaps stay open: a download that writes on the file itself (in place, or by
 //! the `rsync` program of the system) asks only before it starts, and nothing is
 //! asked in the instant between [`may_publish`] and the rename. The first kind has
-//! no finished file to look at either: in place (`--inplace`) and in a compressed
-//! folder (`compress_overlay_provider`) a cut upload still replaces the file.
+//! no finished file to look at either, so in place (`--inplace`) a cut upload still
+//! replaces the file. In a compressed folder the content itself shows the cut, and
+//! `compress_overlay_provider` refuses it.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
