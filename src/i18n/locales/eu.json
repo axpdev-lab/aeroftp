@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Komandoa Terminalean txertatuta. Sakatu Enter exekutatzeko.",
                 "commandNotSent": "Komandoa ez da terminalera bidali.",
                 "commandUnconfirmed": "Baliteke komandoa zati batean bakarrik iritsi izana terminalera, edo batere ez. Egiaztatu terminala berriro bidali aurretik.",
-                "lineNotEmpty": "Komandoa ez da terminalera bidali. Terminalean badago bidali ez duzun testu bat. Sakatu Ctrl+C ezabatzeko, eta saiatu berriro. Enter sakatuz gero, testu hori exekutatuko litzateke.",
+                "lineNotEmpty": "Komandoa ez da terminalera bidali. Terminalean badago bidali ez duzun testu bat. Komando-gonbitan, sakatu Ctrl+C ezabatzeko. Programa bat exekutatzen ari bada, itxaron lehenik amaitu arte, Ctrl+C sakatzeak eten egingo bailuke. Ondoren, saiatu berriro. Enter sakatuz gero, testu hori exekutatuko litzateke.",
                 "decreaseFont": "Txikitu letra-tamaina (Ctrl+-)",
                 "emptyClickPlus": "Egin klik {plus} botoian terminal bat irekitzeko",
                 "emptySshHint": "edo {ssh} {host} ostalariko urruneko shellerako",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Eguneraketa ondo osatu da"
         },
         "update": {
-            "cliInUse": "Eguneraketa ez da hasi, aeroftp-cli oraindik exekutatzen ari delako. Itxi hura erabiltzen duen terminala edo AA bezeroa, edo amaitu aeroftp-cli.exe Ataza-kudeatzailean, eta saiatu berriro.",
+            "cliInUse": "Eguneraketa ez da hasi, aeroftp-cli oraindik exekutatzen ari delako edo unitate bat oraindik muntatuta dagoelako. Utzi fitxategien kopiak amaitzen, deskonektatu unitatea Fitxategi-arakatzailean eta desmuntatu AeroFTPn. Itxi aeroftp-cli erabiltzen duen terminala edo AA bezeroa, edo amaitu aeroftp-cli.exe Ataza-kudeatzailean, eta saiatu berriro.",
             "downloadNow": "Deskargatu orain",
             "starting": "Abiarazten...",
             "downloadComplete": "Deskarga osatuta!",

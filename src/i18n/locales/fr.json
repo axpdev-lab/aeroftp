@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Commande insérée dans le Terminal. Appuyez sur Enter pour exécuter.",
                 "commandNotSent": "La commande n'a pas été envoyée au terminal.",
                 "commandUnconfirmed": "La commande n'est peut-être arrivée au terminal qu'en partie, ou pas du tout. Vérifiez le terminal avant de la renvoyer.",
-                "lineNotEmpty": "La commande n'a pas été envoyée au terminal. Le terminal contient déjà un texte que vous n'avez pas validé. Appuyez sur Ctrl+C pour l'effacer, puis réessayez. Appuyer sur Entrée exécuterait ce texte.",
+                "lineNotEmpty": "La commande n'a pas été envoyée au terminal. Le terminal contient déjà un texte que vous n'avez pas validé. À l'invite de commandes, appuyez sur Ctrl+C pour l'effacer. Si un programme est en cours d'exécution, attendez d'abord qu'il se termine, car Ctrl+C l'interromprait. Réessayez ensuite. Appuyer sur Entrée exécuterait ce texte.",
                 "decreaseFont": "Réduire la taille de police (Ctrl+-)",
                 "emptyClickPlus": "Cliquez sur {plus} pour ouvrir un terminal",
                 "emptySshHint": "ou {ssh} pour un shell distant vers {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Mise à jour terminée avec succès"
         },
         "update": {
-            "cliInUse": "La mise à jour n'a pas démarré, car aeroftp-cli est toujours en cours d'exécution. Fermez le terminal ou le client IA qui l'utilise, ou arrêtez aeroftp-cli.exe dans le Gestionnaire des tâches, puis réessayez.",
+            "cliInUse": "La mise à jour n'a pas démarré, car aeroftp-cli est toujours en cours d'exécution ou un lecteur est encore monté. Laissez les copies de fichiers se terminer, déconnectez le lecteur dans l'Explorateur de fichiers et démontez-le dans AeroFTP. Fermez le terminal ou le client IA qui utilise aeroftp-cli, ou arrêtez aeroftp-cli.exe dans le Gestionnaire des tâches, puis réessayez.",
             "downloadNow": "Télécharger maintenant",
             "starting": "Démarrage...",
             "downloadComplete": "Téléchargement terminé !",

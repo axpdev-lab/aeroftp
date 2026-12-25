@@ -2409,7 +2409,7 @@
                 "commandInsertedReview": "Command inserted in terminal. Press Enter to run.",
                 "commandNotSent": "The command was not sent to the terminal.",
                 "commandUnconfirmed": "The command may have reached the terminal only in part, or not at all. Check the terminal before sending it again.",
-                "lineNotEmpty": "The command was not sent to the terminal. The terminal already holds text you have not submitted. Press Ctrl+C to clear it, then try again. Pressing Enter would run that text.",
+                "lineNotEmpty": "The command was not sent to the terminal. The terminal already holds text you have not submitted. At the command prompt, press Ctrl+C to clear it. If a program is running, wait for it to end first, because Ctrl+C would interrupt it. Then try again. Pressing Enter would run that text.",
                 "remoteServer": "remote server",
                 "restart": "Restart shell",
                 "start": "Start",
@@ -4969,7 +4969,7 @@
             "updateSuccess": "Update completed successfully"
         },
         "update": {
-            "cliInUse": "The update did not start because aeroftp-cli is still running. Close the terminal or AI client that uses it, or end aeroftp-cli.exe in Task Manager, then try again.",
+            "cliInUse": "The update did not start because aeroftp-cli is still running or a drive is still mounted. Let file copies finish, disconnect the drive in File Explorer and unmount it in AeroFTP. Close the terminal or AI client that uses aeroftp-cli, or end aeroftp-cli.exe in Task Manager, then try again.",
             "downloadComplete": "Download complete!",
             "downloadNow": "Download Now",
             "installAuth": "Authenticating privileges...",

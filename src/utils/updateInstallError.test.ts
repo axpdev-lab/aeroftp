@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { UPDATE_CLI_IN_USE, updateInstallFailure } from './updateInstallError';
 import en from '../i18n/locales/en.json';
+import pt from '../i18n/locales/pt.json';
 import appSource from '../App.tsx?raw';
 import rustSource from '../../src-tauri/src/update_cli_in_use.rs?raw';
 import commandSource from '../../src-tauri/src/lib.rs?raw';
@@ -18,6 +19,18 @@ describe('a Windows update that did not start', () => {
     it('shows any other error as it is, and drops only the portable download', () => {
         expect(updateInstallFailure('disk full', 'msi', t)).toEqual({ message: 'disk full', keepsDownload: true });
         expect(updateInstallFailure('disk full', 'portable', t)).toEqual({ message: 'disk full', keepsDownload: false });
+    });
+
+    it('has the drive disconnected before aeroftp-cli is ended', () => {
+        const text = en.translations.update.cliInUse;
+        expect(text).toContain('a drive is still mounted');
+        expect(text.indexOf('disconnect the drive in File Explorer')).toBeGreaterThan(0);
+        expect(text.indexOf('disconnect the drive in File Explorer')).toBeLessThan(text.indexOf('Task Manager'));
+    });
+
+    it('names Task Manager as both Portuguese versions of Windows do', () => {
+        expect(pt.translations.update.cliInUse).toContain('Gerenciador de Tarefas (pt-BR)');
+        expect(pt.translations.update.cliInUse).toContain('Gestor de Tarefas (pt-PT)');
     });
 
     // Any other answer before the ZIP is touched would drop a good download.

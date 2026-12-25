@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
                 "commandNotSent": "Amri haikutumwa kwenye terminali.",
                 "commandUnconfirmed": "Huenda amri ilifika kwenye terminali kwa sehemu tu, au haikufika kabisa. Angalia terminali kabla ya kuituma tena.",
-                "lineNotEmpty": "Amri haikutumwa kwenye terminali. Terminali tayari ina maandishi ambayo hujayawasilisha. Bonyeza Ctrl+C ili kuyafuta, kisha ujaribu tena. Kubonyeza Enter kutaendesha maandishi hayo.",
+                "lineNotEmpty": "Amri haikutumwa kwenye terminali. Terminali tayari ina maandishi ambayo hujayawasilisha. Kwenye kidokezo cha amri, bonyeza Ctrl+C ili kuyafuta. Ikiwa programu inaendeshwa, subiri kwanza imalize, kwa sababu Ctrl+C itaikatiza. Kisha ujaribu tena. Kubonyeza Enter kutaendesha maandishi hayo.",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Sasisho limekamilika kwa mafanikio"
         },
         "update": {
-            "cliInUse": "Sasisho halikuanza kwa sababu aeroftp-cli bado inaendeshwa. Funga terminali au programu ya AI inayoitumia, au simamisha aeroftp-cli.exe katika Kidhibiti cha Kazi, kisha ujaribu tena.",
+            "cliInUse": "Sasisho halikuanza kwa sababu aeroftp-cli bado inaendeshwa au hifadhi bado imepachikwa. Acha unakili wa faili ukamilike, tenganisha hifadhi katika Kichunguzi cha Faili na uondoe upachikaji wake katika AeroFTP. Funga terminali au programu ya AI inayotumia aeroftp-cli, au simamisha aeroftp-cli.exe katika Kidhibiti cha Kazi, kisha ujaribu tena.",
             "downloadNow": "Pakua Sasa",
             "starting": "Inaanza...",
             "downloadComplete": "Upakuaji umekamilika!",

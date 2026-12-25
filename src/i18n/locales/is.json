@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Skipun sett inn í útstöðina. Ýttu á Enter til að keyra.",
                 "commandNotSent": "Skipunin var ekki send í útstöðina.",
                 "commandUnconfirmed": "Verið getur að skipunin hafi aðeins borist útstöðinni að hluta eða alls ekki. Athugaðu útstöðina áður en þú sendir hana aftur.",
-                "lineNotEmpty": "Skipunin var ekki send í útstöðina. Í útstöðinni er þegar texti sem þú hefur ekki sent. Ýttu á Ctrl+C til að hreinsa hann og reyndu svo aftur. Ef þú ýtir á Enter verður textinn keyrður.",
+                "lineNotEmpty": "Skipunin var ekki send í útstöðina. Í útstöðinni er þegar texti sem þú hefur ekki sent. Við skipanakvaðninguna skaltu ýta á Ctrl+C til að hreinsa hann. Ef forrit er í keyrslu skaltu fyrst bíða þar til því lýkur, því Ctrl+C myndi trufla það. Reyndu svo aftur. Ef þú ýtir á Enter verður textinn keyrður.",
                 "decreaseFont": "Minnka leturstærð (Ctrl+-)",
                 "emptyClickPlus": "Smelltu á {plus} til að opna útstöð",
                 "emptySshHint": "eða {ssh} fyrir fjarskel á {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Uppfærsla tókst"
         },
         "update": {
-            "cliInUse": "Uppfærslan fór ekki af stað því aeroftp-cli er enn í gangi. Lokaðu skjáhermunni eða gervigreindarbiðlaranum sem notar það, eða stöðvaðu aeroftp-cli.exe í Verkefnastjórnun, og reyndu aftur.",
+            "cliInUse": "Uppfærslan fór ekki af stað því aeroftp-cli er enn í gangi eða drif er enn tengt. Leyfðu afritun skráa að klárast, aftengdu drifið í Skráavafranum og síðan líka í AeroFTP. Lokaðu skjáhermunni eða gervigreindarbiðlaranum sem notar aeroftp-cli, eða stöðvaðu aeroftp-cli.exe í Verkefnastjórnun, og reyndu aftur.",
             "downloadNow": "Sækja núna",
             "starting": "Ræsir...",
             "downloadComplete": "Niðurhali lokið",

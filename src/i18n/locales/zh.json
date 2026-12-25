@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "命令已插入 Terminal。按 Enter 运行。",
                 "commandNotSent": "命令未发送到终端。",
                 "commandUnconfirmed": "命令可能只有一部分到达终端，或者完全没有到达。请先检查终端，再重新发送。",
-                "lineNotEmpty": "命令未发送到终端。终端中已有尚未提交的文本。请按 Ctrl+C 清除，然后重试。按 Enter 会执行该文本。",
+                "lineNotEmpty": "命令未发送到终端。终端中已有尚未提交的文本。如果处于命令行提示符，请按 Ctrl+C 清除。如果有程序正在运行，请先等待其结束，因为 Ctrl+C 会中断该程序。然后重试。按 Enter 会执行该文本。",
                 "decreaseFont": "减小字号 (Ctrl+-)",
                 "emptyClickPlus": "点击 {plus} 打开终端",
                 "emptySshHint": "或通过 {ssh} 打开到 {host} 的远程命令行",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "更新成功完成"
         },
         "update": {
-            "cliInUse": "由于 aeroftp-cli 仍在运行，更新未开始。请关闭正在使用它的终端或 AI 客户端，或在任务管理器中结束 aeroftp-cli.exe，然后重试。",
+            "cliInUse": "由于 aeroftp-cli 仍在运行或仍有驱动器处于挂载状态，更新未开始。请等待文件复制完成，在文件资源管理器中断开该驱动器，然后在 AeroFTP 中卸载它。请关闭正在使用 aeroftp-cli 的终端或 AI 客户端，或在任务管理器中结束 aeroftp-cli.exe，然后重试。",
             "downloadNow": "立即下载",
             "starting": "正在启动...",
             "downloadComplete": "下载完成！",

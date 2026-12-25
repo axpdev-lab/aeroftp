@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
                 "commandNotSent": "O comando non se enviou ao terminal.",
                 "commandUnconfirmed": "É posible que o comando chegase ao terminal só en parte, ou que non chegase. Comproba o terminal antes de envialo de novo.",
-                "lineNotEmpty": "O comando non se enviou ao terminal. No terminal xa hai un texto que non enviaches. Preme Ctrl+C para borralo e téntao de novo. Se premes Intro, ese texto executarase.",
+                "lineNotEmpty": "O comando non se enviou ao terminal. No terminal xa hai un texto que non enviaches. Na liña de comandos, preme Ctrl+C para borralo. Se hai un programa en execución, agarda primeiro a que remate, porque Ctrl+C interromperíao. Despois téntao de novo. Se premes Intro, ese texto executarase.",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Actualización completada con éxito"
         },
         "update": {
-            "cliInUse": "A actualización non comezou porque aeroftp-cli aínda se está executando. Pecha o terminal ou o cliente de IA que o usa, ou finaliza aeroftp-cli.exe no Administrador de tarefas, e téntao de novo.",
+            "cliInUse": "A actualización non comezou porque aeroftp-cli aínda se está executando ou aínda hai unha unidade montada. Deixa que rematen as copias de ficheiros, desconecta a unidade no Explorador de ficheiros e desmóntaa en AeroFTP. Pecha o terminal ou o cliente de IA que usa aeroftp-cli, ou finaliza aeroftp-cli.exe no Administrador de tarefas, e téntao de novo.",
             "downloadNow": "Descargar agora",
             "starting": "Iniciando...",
             "downloadComplete": "Descarga completada!",

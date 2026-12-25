@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Příkaz vložen do Terminalu. Stiskněte Enter pro spuštění.",
                 "commandNotSent": "Příkaz nebyl do terminálu odeslán.",
                 "commandUnconfirmed": "Příkaz se do terminálu mohl dostat jen zčásti, nebo vůbec. Než ho odešlete znovu, zkontrolujte terminál.",
-                "lineNotEmpty": "Příkaz nebyl do terminálu odeslán. V terminálu už je text, který jste neodeslali. Stisknutím Ctrl+C ho smažte a zkuste to znovu. Stisknutím klávesy Enter by se tento text spustil.",
+                "lineNotEmpty": "Příkaz nebyl do terminálu odeslán. V terminálu už je text, který jste neodeslali. Na příkazovém řádku ho smažte stisknutím Ctrl+C. Pokud běží nějaký program, nejprve počkejte, až skončí, protože Ctrl+C by ho přerušilo. Potom to zkuste znovu. Stisknutím klávesy Enter by se tento text spustil.",
                 "decreaseFont": "Zmenšit písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otevřete terminál",
                 "emptySshHint": "nebo {ssh} pro vzdálený shell na {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Aktualizace byla úspěšně dokončena"
         },
         "update": {
-            "cliInUse": "Aktualizace se nespustila, protože aeroftp-cli stále běží. Zavřete terminál nebo klienta AI, který ho používá, nebo ukončete aeroftp-cli.exe ve Správci úloh a zkuste to znovu.",
+            "cliInUse": "Aktualizace se nespustila, protože aeroftp-cli stále běží nebo je stále připojená jednotka. Nechte doběhnout kopírování souborů, odpojte jednotku v Průzkumníku souborů a potom i v AeroFTP. Zavřete terminál nebo klienta AI, který používá aeroftp-cli, nebo ukončete aeroftp-cli.exe ve Správci úloh a zkuste to znovu.",
             "downloadNow": "Stáhnout nyní",
             "starting": "Spouštění...",
             "downloadComplete": "Stahování dokončeno!",

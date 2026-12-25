@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Naipasok ang utos sa Terminal. Pindutin ang Enter upang patakbuhin.",
                 "commandNotSent": "Hindi naipadala ang utos sa terminal.",
                 "commandUnconfirmed": "Maaaring bahagi lang ng utos ang nakarating sa terminal, o hindi ito nakarating. Tingnan ang terminal bago ito ipadala muli.",
-                "lineNotEmpty": "Hindi naipadala ang utos sa terminal. May teksto na sa terminal na hindi mo pa naisusumite. Pindutin ang Ctrl+C para burahin ito, saka subukan muli. Kapag pinindot ang Enter, tatakbo ang tekstong iyon.",
+                "lineNotEmpty": "Hindi naipadala ang utos sa terminal. May teksto na sa terminal na hindi mo pa naisusumite. Sa command prompt, pindutin ang Ctrl+C para burahin ito. Kung may tumatakbong program, hintayin muna itong matapos, dahil maaantala ito ng Ctrl+C. Pagkatapos ay subukan muli. Kapag pinindot ang Enter, tatakbo ang tekstong iyon.",
                 "decreaseFont": "Paliitin ang laki ng font (Ctrl+-)",
                 "emptyClickPlus": "I-click ang {plus} para magbukas ng terminal",
                 "emptySshHint": "o {ssh} para sa malayuang shell sa {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Matagumpay na nakumpleto ang update"
         },
         "update": {
-            "cliInUse": "Hindi nagsimula ang update dahil tumatakbo pa ang aeroftp-cli. Isara ang terminal o AI client na gumagamit nito, o tapusin ang aeroftp-cli.exe sa Task Manager, pagkatapos ay subukan muli.",
+            "cliInUse": "Hindi nagsimula ang update dahil tumatakbo pa ang aeroftp-cli o may naka-mount pang drive. Hayaang matapos ang pagkopya ng mga file, idiskonekta ang drive sa File Explorer at i-unmount ito sa AeroFTP. Isara ang terminal o AI client na gumagamit ng aeroftp-cli, o tapusin ang aeroftp-cli.exe sa Task Manager, pagkatapos ay subukan muli.",
             "downloadNow": "I-download Ngayon",
             "starting": "Nagsisimula...",
             "downloadComplete": "Kumpleto na ang download!",

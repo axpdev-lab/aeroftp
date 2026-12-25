@@ -250,7 +250,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         const takeBack = (e: Event) => {
             const { shown, unconfirmed, lineNotEmpty } = (e as CustomEvent<CommandFailure>).detail;
             if (shown) showDropInfo(null);
-            else if (lineNotEmpty) showDropInfo(t('devtools.terminalPanel.lineNotEmpty'), 10000, true);
+            else if (lineNotEmpty) showDropInfo(t('devtools.terminalPanel.lineNotEmpty'), 15000, true);
             else showDropInfo(t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`), 6000, true);
         };
         window.addEventListener(COMMAND_NOT_SENT, takeBack);

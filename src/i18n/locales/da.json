@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Kommando indsat i Terminal. Tryk Enter for at køre.",
                 "commandNotSent": "Kommandoen blev ikke sendt til terminalen.",
                 "commandUnconfirmed": "Kommandoen er måske kun nået delvist frem til terminalen eller slet ikke. Tjek terminalen, før du sender den igen.",
-                "lineNotEmpty": "Kommandoen blev ikke sendt til terminalen. Der står allerede tekst i terminalen, som du ikke har sendt. Tryk på Ctrl+C for at rydde den, og prøv igen. Hvis du trykker på Enter, køres teksten.",
+                "lineNotEmpty": "Kommandoen blev ikke sendt til terminalen. Der står allerede tekst i terminalen, som du ikke har sendt. Ved kommandoprompten skal du trykke på Ctrl+C for at rydde den. Hvis et program kører, skal du først vente, til det er færdigt, da Ctrl+C ville afbryde det. Prøv derefter igen. Hvis du trykker på Enter, køres teksten.",
                 "decreaseFont": "Formindsk skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klik på {plus} for at åbne en terminal",
                 "emptySshHint": "eller {ssh} for fjern-shell til {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Opdatering gennemført"
         },
         "update": {
-            "cliInUse": "Opdateringen startede ikke, fordi aeroftp-cli stadig kører. Luk den terminal eller AI-klient, der bruger det, eller afslut aeroftp-cli.exe i Jobliste, og prøv igen.",
+            "cliInUse": "Opdateringen startede ikke, fordi aeroftp-cli stadig kører, eller et drev stadig er monteret. Lad filkopieringer blive færdige, afbryd forbindelsen til drevet i Stifinder, og afmonter det i AeroFTP. Luk den terminal eller AI-klient, der bruger aeroftp-cli, eller afslut aeroftp-cli.exe i Jobliste, og prøv igen.",
             "downloadNow": "Download nu",
             "starting": "Starter...",
             "downloadComplete": "Download fuldført!",

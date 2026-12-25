@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Kommando infogat i Terminal. Tryck Enter för att köra.",
                 "commandNotSent": "Kommandot skickades inte till terminalen.",
                 "commandUnconfirmed": "Kommandot kan ha nått terminalen bara delvis, eller inte alls. Kontrollera terminalen innan du skickar det igen.",
-                "lineNotEmpty": "Kommandot skickades inte till terminalen. Terminalen innehåller redan text som du inte har skickat. Tryck på Ctrl+C för att rensa den och försök igen. Om du trycker på Enter körs texten.",
+                "lineNotEmpty": "Kommandot skickades inte till terminalen. Terminalen innehåller redan text som du inte har skickat. Vid kommandoprompten trycker du på Ctrl+C för att rensa den. Om ett program körs ska du först vänta tills det är klart, eftersom Ctrl+C skulle avbryta det. Försök sedan igen. Om du trycker på Enter körs texten.",
                 "decreaseFont": "Minska teckenstorlek (Ctrl+-)",
                 "emptyClickPlus": "Klicka på {plus} för att öppna en terminal",
                 "emptySshHint": "eller {ssh} för fjärrskal till {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Uppdatering slutförd"
         },
         "update": {
-            "cliInUse": "Uppdateringen startade inte eftersom aeroftp-cli fortfarande körs. Stäng terminalen eller AI-klienten som använder det, eller avsluta aeroftp-cli.exe i Aktivitetshanteraren, och försök igen.",
+            "cliInUse": "Uppdateringen startade inte eftersom aeroftp-cli fortfarande körs eller en enhet fortfarande är monterad. Låt filkopieringar bli klara, koppla från enheten i Utforskaren och avmontera den i AeroFTP. Stäng terminalen eller AI-klienten som använder aeroftp-cli, eller avsluta aeroftp-cli.exe i Aktivitetshanteraren, och försök igen.",
             "downloadNow": "Ladda ner nu",
             "starting": "Startar...",
             "downloadComplete": "Nedladdning klar!",

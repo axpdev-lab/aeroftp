@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Comandă inserată în Terminal. Apăsați Enter pentru a executa.",
                 "commandNotSent": "Comanda nu a fost trimisă în terminal.",
                 "commandUnconfirmed": "Este posibil ca o parte din comandă să fi ajuns în terminal sau să nu fi ajuns deloc. Verificați terminalul înainte de a o trimite din nou.",
-                "lineNotEmpty": "Comanda nu a fost trimisă în terminal. În terminal există deja un text pe care nu l-ați trimis. Apăsați Ctrl+C pentru a-l șterge, apoi încercați din nou. Apăsarea tastei Enter ar executa acel text.",
+                "lineNotEmpty": "Comanda nu a fost trimisă în terminal. În terminal există deja un text pe care nu l-ați trimis. La promptul de comandă, apăsați Ctrl+C pentru a-l șterge. Dacă rulează un program, așteptați mai întâi să se termine, deoarece Ctrl+C l-ar întrerupe. Apoi încercați din nou. Apăsarea tastei Enter ar executa acel text.",
                 "decreaseFont": "Micșorați fontul (Ctrl+-)",
                 "emptyClickPlus": "Faceți clic pe {plus} pentru a deschide un terminal",
                 "emptySshHint": "sau {ssh} pentru un shell la distanță pe {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Actualizare finalizată cu succes"
         },
         "update": {
-            "cliInUse": "Actualizarea nu a pornit deoarece aeroftp-cli încă rulează. Închideți terminalul sau clientul AI care îl folosește sau opriți aeroftp-cli.exe din Managerul de activități, apoi încercați din nou.",
+            "cliInUse": "Actualizarea nu a pornit deoarece aeroftp-cli încă rulează sau o unitate este încă montată. Lăsați copierea fișierelor să se termine, deconectați unitatea în Explorator de fișiere și demontați-o în AeroFTP. Închideți terminalul sau clientul AI care folosește aeroftp-cli sau opriți aeroftp-cli.exe din Managerul de activități, apoi încercați din nou.",
             "downloadNow": "Descărcați acum",
             "starting": "Se pornește...",
             "downloadComplete": "Descărcare completă!",

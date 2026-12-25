@@ -1886,7 +1886,7 @@
                 "commandInsertedReview": "Comando inserito nel terminale. Premi Invio per eseguirlo.",
                 "commandNotSent": "Il comando non è stato inviato al terminale.",
                 "commandUnconfirmed": "Il comando potrebbe essere arrivato al terminale solo in parte, o per niente. Controlla il terminale prima di inviarlo di nuovo.",
-                "lineNotEmpty": "Il comando non è stato inviato al terminale. Nel terminale c'è già un testo che non hai inviato. Premi Ctrl+C per cancellarlo, poi riprova. Premendo Invio quel testo verrebbe eseguito.",
+                "lineNotEmpty": "Il comando non è stato inviato al terminale. Nel terminale c'è già un testo che non hai inviato. Al prompt dei comandi, premi Ctrl+C per cancellarlo. Se è in esecuzione un programma, attendi prima che termini, perché Ctrl+C lo interromperebbe. Poi riprova. Premendo Invio quel testo verrebbe eseguito.",
                 "remoteServer": "server remoto",
                 "restart": "Riavvia shell",
                 "start": "Avvia",
@@ -2916,7 +2916,7 @@
             "updateSuccess": "Aggiornamento completato con successo"
         },
         "update": {
-            "cliInUse": "L'aggiornamento non è partito perché aeroftp-cli è ancora in esecuzione. Chiudi il terminale o il client AI che lo usa, oppure termina aeroftp-cli.exe da Gestione attività, poi riprova.",
+            "cliInUse": "L'aggiornamento non è partito perché aeroftp-cli è ancora in esecuzione o un'unità è ancora montata. Lascia terminare le copie dei file, disconnetti l'unità in Esplora file e smontala in AeroFTP. Chiudi il terminale o il client AI che usa aeroftp-cli, oppure termina aeroftp-cli.exe da Gestione attività, poi riprova.",
             "downloadNow": "Scarica Ora",
             "starting": "Avvio...",
             "downloadComplete": "Download completato!",

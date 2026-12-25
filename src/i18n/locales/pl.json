@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Polecenie wstawione do Terminalu. Naciśnij Enter, aby uruchomić.",
                 "commandNotSent": "Polecenie nie zostało wysłane do terminala.",
                 "commandUnconfirmed": "Polecenie mogło dotrzeć do terminala tylko częściowo albo wcale. Sprawdź terminal, zanim wyślesz je ponownie.",
-                "lineNotEmpty": "Polecenie nie zostało wysłane do terminala. W terminalu jest już tekst, którego nie zatwierdzono. Naciśnij Ctrl+C, aby go wyczyścić, a potem spróbuj ponownie. Naciśnięcie klawisza Enter uruchomiłoby ten tekst.",
+                "lineNotEmpty": "Polecenie nie zostało wysłane do terminala. W terminalu jest już tekst, którego nie zatwierdzono. W wierszu polecenia naciśnij Ctrl+C, aby go wyczyścić. Jeśli działa jakiś program, najpierw poczekaj, aż się zakończy, ponieważ Ctrl+C by go przerwało. Potem spróbuj ponownie. Naciśnięcie klawisza Enter uruchomiłoby ten tekst.",
                 "decreaseFont": "Zmniejsz rozmiar czcionki (Ctrl+-)",
                 "emptyClickPlus": "Kliknij {plus}, aby otworzyć terminal",
                 "emptySshHint": "lub {ssh}, aby otworzyć zdalną powłokę na {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Aktualizacja zakończona pomyślnie"
         },
         "update": {
-            "cliInUse": "Aktualizacja nie rozpoczęła się, ponieważ aeroftp-cli nadal działa. Zamknij terminal lub klienta AI, który go używa, albo zakończ aeroftp-cli.exe w Menedżerze zadań, a następnie spróbuj ponownie.",
+            "cliInUse": "Aktualizacja nie rozpoczęła się, ponieważ aeroftp-cli nadal działa lub dysk jest nadal zamontowany. Poczekaj na zakończenie kopiowania plików, odłącz dysk w Eksploratorze plików i odmontuj go w AeroFTP. Zamknij terminal lub klienta AI, który używa aeroftp-cli, albo zakończ aeroftp-cli.exe w Menedżerze zadań, a następnie spróbuj ponownie.",
             "downloadNow": "Pobierz teraz",
             "starting": "Uruchamianie...",
             "downloadComplete": "Pobieranie zakończone!",

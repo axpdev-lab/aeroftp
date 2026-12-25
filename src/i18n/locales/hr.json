@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Naredba umetnuta u Terminal. Pritisnite Enter za pokretanje.",
                 "commandNotSent": "Naredba nije poslana u terminal.",
                 "commandUnconfirmed": "Naredba je možda stigla u terminal samo djelomično ili uopće nije. Provjerite terminal prije nego što je ponovno pošaljete.",
-                "lineNotEmpty": "Naredba nije poslana u terminal. U terminalu već postoji tekst koji niste poslali. Pritisnite Ctrl+C da biste ga izbrisali, a zatim pokušajte ponovno. Pritiskom na Enter taj bi se tekst izvršio.",
+                "lineNotEmpty": "Naredba nije poslana u terminal. U terminalu već postoji tekst koji niste poslali. U naredbenom retku pritisnite Ctrl+C da biste ga izbrisali. Ako je neki program pokrenut, najprije pričekajte da završi jer bi ga Ctrl+C prekinuo. Zatim pokušajte ponovno. Pritiskom na Enter taj bi se tekst izvršio.",
                 "decreaseFont": "Smanji veličinu fonta (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za otvaranje terminala",
                 "emptySshHint": "ili {ssh} za udaljenu ljusku na {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Ažuriranje uspješno dovršeno"
         },
         "update": {
-            "cliInUse": "Ažuriranje nije pokrenuto jer aeroftp-cli još radi. Zatvorite terminal ili AI klijent koji ga koristi ili završite aeroftp-cli.exe u Upravitelju zadataka, a zatim pokušajte ponovno.",
+            "cliInUse": "Ažuriranje nije pokrenuto jer aeroftp-cli još radi ili je pogon još montiran. Pričekajte da kopiranje datoteka završi, prekinite vezu s pogonom u Eksploreru za datoteke i odmontirajte ga u AeroFTP-u. Zatvorite terminal ili AI klijent koji koristi aeroftp-cli ili završite aeroftp-cli.exe u Upravitelju zadataka, a zatim pokušajte ponovno.",
             "downloadNow": "Preuzmi sada",
             "starting": "Pokretanje...",
             "downloadComplete": "Preuzimanje završeno!",

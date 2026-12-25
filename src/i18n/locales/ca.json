@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Ordre inserida al Terminal. Premi Enter per executar.",
                 "commandNotSent": "L'ordre no s'ha enviat al terminal.",
                 "commandUnconfirmed": "És possible que l'ordre hagi arribat al terminal només en part, o gens. Comprova el terminal abans de tornar-la a enviar.",
-                "lineNotEmpty": "L'ordre no s'ha enviat al terminal. Al terminal ja hi ha un text que no has enviat. Prem Ctrl+C per esborrar-lo i torna-ho a provar. Si prems Retorn, aquest text s'executarà.",
+                "lineNotEmpty": "L'ordre no s'ha enviat al terminal. Al terminal ja hi ha un text que no has enviat. A l'indicador d'ordres, prem Ctrl+C per esborrar-lo. Si s'està executant un programa, espera primer que acabi, perquè Ctrl+C l'interrompria. Després torna-ho a provar. Si prems Retorn, aquest text s'executarà.",
                 "decreaseFont": "Redueix la mida de la lletra (Ctrl+-)",
                 "emptyClickPlus": "Faci clic a {plus} per obrir un terminal",
                 "emptySshHint": "o {ssh} per a un intèrpret remot a {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Actualització completada correctament"
         },
         "update": {
-            "cliInUse": "L'actualització no ha començat perquè aeroftp-cli encara s'està executant. Tanca el terminal o el client d'IA que l'utilitza, o finalitza aeroftp-cli.exe a l'Administrador de tasques, i torna-ho a provar.",
+            "cliInUse": "L'actualització no ha començat perquè aeroftp-cli encara s'està executant o encara hi ha una unitat muntada. Deixa que acabin les còpies de fitxers, desconnecta la unitat a l'Explorador de fitxers i desmunta-la a AeroFTP. Tanca el terminal o el client d'IA que utilitza aeroftp-cli, o finalitza aeroftp-cli.exe a l'Administrador de tasques, i torna-ho a provar.",
             "downloadNow": "Descarregar ara",
             "starting": "Iniciant...",
             "downloadComplete": "Descàrrega completada!",

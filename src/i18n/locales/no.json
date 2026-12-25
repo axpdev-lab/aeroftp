@@ -1365,7 +1365,7 @@
                 "commandInsertedReview": "Kommando satt inn i Terminal. Trykk Enter for å kjøre.",
                 "commandNotSent": "Kommandoen ble ikke sendt til terminalen.",
                 "commandUnconfirmed": "Kommandoen kan ha nådd terminalen bare delvis, eller ikke i det hele tatt. Sjekk terminalen før du sender den på nytt.",
-                "lineNotEmpty": "Kommandoen ble ikke sendt til terminalen. Terminalen inneholder allerede tekst du ikke har sendt. Trykk på Ctrl+C for å tømme den, og prøv igjen. Hvis du trykker på Enter, kjøres teksten.",
+                "lineNotEmpty": "Kommandoen ble ikke sendt til terminalen. Terminalen inneholder allerede tekst du ikke har sendt. Ved ledeteksten trykker du på Ctrl+C for å tømme den. Hvis et program kjører, må du først vente til det er ferdig, fordi Ctrl+C ville avbryte det. Prøv deretter igjen. Hvis du trykker på Enter, kjøres teksten.",
                 "decreaseFont": "Reduser skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klikk på {plus} for å åpne en terminal",
                 "emptySshHint": "eller {ssh} for eksternt skall til {host}",
@@ -2687,7 +2687,7 @@
             "updateSuccess": "Oppdatering fullført"
         },
         "update": {
-            "cliInUse": "Oppdateringen startet ikke fordi aeroftp-cli fortsatt kjører. Lukk terminalen eller KI-klienten som bruker det, eller avslutt aeroftp-cli.exe i Oppgavebehandling, og prøv igjen.",
+            "cliInUse": "Oppdateringen startet ikke fordi aeroftp-cli fortsatt kjører eller en stasjon fortsatt er montert. La filkopieringen bli ferdig, koble fra stasjonen i Filutforsker og demonter den i AeroFTP. Lukk terminalen eller KI-klienten som bruker aeroftp-cli, eller avslutt aeroftp-cli.exe i Oppgavebehandling, og prøv igjen.",
             "downloadNow": "Last ned nå",
             "starting": "Starter...",
             "downloadComplete": "Nedlasting fullført!",
