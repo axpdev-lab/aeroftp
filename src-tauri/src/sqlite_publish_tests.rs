@@ -496,6 +496,44 @@ fn a_database_that_fails_the_check_goes_back() {
     assert_eq!(count(&conn, "in the log"), 1);
 }
 
+/// Neither the import nor what was there: the copy is all that is left, and the
+/// caller must be told so before it deletes it.
+#[test]
+fn a_database_that_cannot_go_back_stays_in_the_copy() {
+    let b = bench(4096, WAL);
+    let app = Connection::open(&b.live).unwrap();
+    add(&app, "in the log");
+    drop(app);
+    after_next_publish(|live| {
+        std::fs::remove_file(live).unwrap();
+        std::fs::create_dir(live).unwrap();
+    });
+    let refused = publish(&b.new, &b.live, &b.copy).unwrap_err();
+    assert!(
+        refused.text.contains("was not put back"),
+        "{}",
+        refused.text
+    );
+    assert!(refused.only_in_copy, "{}", refused.text);
+    check(&b.copy).unwrap();
+    let kept = Connection::open(&b.copy).unwrap();
+    assert_eq!(count(&kept, "old"), 300);
+    assert_eq!(count(&kept, "in the log"), 1);
+}
+
+/// The disk fills up while a damaged database is written over.
+#[test]
+fn a_damaged_database_half_replaced_stays_in_the_copy() {
+    let b = bench(4096, WAL);
+    damage(&b.live, "all");
+    let bytes = std::fs::read(&b.live).unwrap();
+    after_next_keep(|| Err("disk full (test)".to_string()));
+    let refused = publish(&b.new, &b.live, &b.copy).unwrap_err();
+    assert!(refused.text.contains("disk full"), "{}", refused.text);
+    assert!(refused.only_in_copy, "{}", refused.text);
+    assert_eq!(std::fs::read(&b.copy).unwrap(), bytes);
+}
+
 #[test]
 fn putting_back_returns_the_rows_still_in_the_log() {
     let b = bench(1024, WAL);

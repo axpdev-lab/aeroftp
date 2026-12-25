@@ -36,7 +36,7 @@ pub(crate) enum Before {
 #[derive(Debug)]
 pub(crate) struct PublishError {
     pub text: String,
-    /// The database could not be put back: what it held is only in the copy.
+    /// The database may not hold what it held, which the copy still does.
     pub only_in_copy: bool,
 }
 
@@ -294,10 +294,11 @@ pub(crate) fn publish(new: &Path, live: &Path, copy: &Path) -> Result<Before, Pu
     let replaced = replace(new, live, copy);
     // Never a copy kept as its bytes: opened, SQLite would write its log into it
     // and remove the log.
-    let holds_nothing = matches!(replaced, Err(_) | Ok(Before::Missing))
-        && !sidecar(copy, "-wal").exists()
-        && is_blank(copy).unwrap_or(false);
-    if holds_nothing {
+    let may_be_blank = match &replaced {
+        Ok(before) => *before == Before::Missing,
+        Err(e) => !e.only_in_copy,
+    };
+    if may_be_blank && is_blank(copy).unwrap_or(false) {
         let _ = remove_db(copy);
     }
     let before = replaced?;
@@ -323,7 +324,7 @@ pub(crate) fn publish(new: &Path, live: &Path, copy: &Path) -> Result<Before, Pu
 }
 
 /// [`publish`] up to the check of the result.
-fn replace(new: &Path, live: &Path, copy: &Path) -> Result<Before, String> {
+fn replace(new: &Path, live: &Path, copy: &Path) -> Result<Before, PublishError> {
     let created = create_private(live)?;
     // A database in WAL mode refuses pages of another size.
     let resized = match page_size(live) {
@@ -334,12 +335,21 @@ fn replace(new: &Path, live: &Path, copy: &Path) -> Result<Before, String> {
         // Unless another process filled it before the lock.
         Ok(()) if created && is_blank(copy)? => Ok(Before::Missing),
         Ok(()) => Ok(Before::Copy(copy.to_path_buf())),
-        Err(CopyError::Other(e)) => Err(e),
+        Err(CopyError::Other(e)) => Err(e.into()),
         Err(CopyError::Damaged(e)) => {
             let before = keep_damaged(live, copy, &e).inspect_err(|_| {
                 let _ = remove_db(copy);
             })?;
-            copy_over_damaged(new, live)?;
+            #[cfg(test)]
+            let ready = tests::run_after_keep();
+            #[cfg(not(test))]
+            let ready: Result<(), String> = Ok(());
+            ready
+                .and_then(|()| copy_over_damaged(new, live))
+                .map_err(|text| PublishError {
+                    text,
+                    only_in_copy: true,
+                })?;
             Ok(before)
         }
     }

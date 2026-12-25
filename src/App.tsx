@@ -19678,6 +19678,7 @@ const App: React.FC = () => {
             userPartitionsUnreadable?: number;
             userPartitionsBackupPath?: string;
             sqliteDbsFailed?: string[];
+            sqliteDbsNotKept?: { name: string; detail: string }[];
             securityReset?: { name: string; keys: string[] }[];
             securityResetFailed?: number;
             securityResetQuarantine?: string;

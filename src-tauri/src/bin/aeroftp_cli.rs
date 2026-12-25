@@ -48537,6 +48537,7 @@ async fn cmd_keystore_import(
             "profile_partition_skipped": outcome.profile_partition_skipped,
             "profile_list_error": outcome.profile_decisions_error,
             "sqlite_dbs_failed": outcome.sqlite_dbs_failed,
+            "sqlite_dbs_not_kept": outcome.sqlite_dbs_not_kept,
         });
         println!("{}", summary);
     } else {
@@ -48572,16 +48573,8 @@ async fn cmd_keystore_import(
         if let Some(e) = &outcome.profile_decisions_error {
             eprintln!("Warning: the server list could not be merged: {e}");
         }
-        if !outcome.sqlite_dbs_failed.is_empty() {
-            eprintln!(
-                "Warning: these databases could not be restored and keep what they held: {}",
-                outcome
-                    .sqlite_dbs_failed
-                    .iter()
-                    .map(|name| sanitize_filename(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        for warning in outcome.database_warnings() {
+            eprintln!("Warning: {}", sanitize_filename(&warning));
         }
         if outcome.requires_restart {
             eprintln!(

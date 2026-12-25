@@ -596,9 +596,13 @@ pub struct KeystoreImportResult {
     /// applied afterwards; the profile list is then what the import left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_decisions_error: Option<String>,
-    /// Databases of the backup that could not be written: each keeps what it held.
+    /// Databases of the backup that were not restored. Each keeps what it
+    /// held, unless `sqlite_dbs_not_kept` names it too.
     #[serde(default)]
     pub sqlite_dbs_failed: Vec<String>,
+    /// Those of `sqlite_dbs_failed` that could not go back to what they held.
+    #[serde(default)]
+    pub sqlite_dbs_not_kept: Vec<DatabaseNotKept>,
     /// The restored profiles whose options that turn a security check off
     /// were put back to their safe state, with the options reset, so the
     /// result can say so (CodeRabbit on #1524).
@@ -610,6 +614,36 @@ pub struct KeystoreImportResult {
     /// The preserved account database set aside when no reset marker persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_reset_quarantine: Option<PathBuf>,
+}
+
+/// A database that was not restored and does not hold what it held before.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseNotKept {
+    pub name: String,
+    /// For the user: what the database holds now, and where what it held is.
+    pub detail: String,
+}
+
+impl KeystoreImportResult {
+    /// What to tell the user about the databases that were not restored.
+    pub fn database_warnings(&self) -> Vec<String> {
+        let kept: Vec<&str> = self
+            .sqlite_dbs_failed
+            .iter()
+            .map(String::as_str)
+            .filter(|name| self.sqlite_dbs_not_kept.iter().all(|db| db.name != *name))
+            .collect();
+        let mut warnings = Vec::new();
+        if !kept.is_empty() {
+            warnings.push(format!(
+                "these databases could not be restored and keep what they held: {}",
+                kept.join(", ")
+            ));
+        }
+        warnings.extend(self.sqlite_dbs_not_kept.iter().map(|db| db.detail.clone()));
+        warnings
+    }
 }
 
 /// User-facing selectivity for import. All flags default to `true` so
@@ -3311,6 +3345,7 @@ fn import_keystore_with_store(
     let mut partition_in_restore = false;
     let mut sqlite_dbs_restored = 0u32;
     let mut sqlite_dbs_failed: Vec<String> = Vec::new();
+    let mut sqlite_dbs_not_kept: Vec<DatabaseNotKept> = Vec::new();
     let mut files_restored = 0u32;
     // F-012 W3: path of the pre-import snapshot of user_partitions.db, set
     // when an existing local partition DB is preserved before the overwrite.
@@ -3455,6 +3490,16 @@ fn import_keystore_with_store(
                         Err(e) => {
                             tracing::warn!("SQLite restore failed for {name}: {}", e.text);
                             keep_staging |= e.only_in_copy && !is_partition;
+                            if e.only_in_copy {
+                                sqlite_dbs_not_kept.push(DatabaseNotKept {
+                                    name: name.clone(),
+                                    detail: format!(
+                                        "{name} could not be restored: {}. {}",
+                                        e.text,
+                                        where_it_was(kept.is_file().then_some(kept.as_path()))
+                                    ),
+                                });
+                            }
                             sqlite_dbs_failed.push(name.clone());
                         }
                     }
@@ -3491,6 +3536,7 @@ fn import_keystore_with_store(
     // and, for a compare-and-write, the token it was swapped for.
     let mut swept: Vec<(String, Zeroizing<String>, Option<Zeroizing<String>>)> = Vec::new();
     let mut partition_rolled_back = false;
+    let mut backup_partition_stays = false;
     if partition_in_restore {
         if let Some((inputs, _)) = &profile_plan {
             if inputs.legacy_owner_reads_vault {
@@ -3585,15 +3631,22 @@ fn import_keystore_with_store(
                     // Neither the delete nor a durable block kept the
                     // foreign token away from the published partition's
                     // owner: the restore is not exposed. The pre-import
-                    // partition goes back row for row and the import
-                    // reports the database as not restored.
-                    let bytes_restored =
-                        rollback_partition_restore(config_dir, partition_before.as_ref());
+                    // partition goes back row for row. The import reports the
+                    // database as not restored, and what it holds now when
+                    // that is not what it held.
+                    let undone = rollback_partition_restore(config_dir, partition_before.as_ref());
                     tracing::warn!(
                         "Keystore import: a foreign vault token could be neither removed nor \
-                         blocked; the restored partition was rolled back"
+                         blocked; the restored partition was rolled back: {}",
+                        undone.is_ok()
                     );
-                    if bytes_restored {
+                    backup_partition_stays = undone.is_err();
+                    sqlite_dbs_restored -= 1;
+                    sqlite_dbs_failed.push("user_partitions.db".to_string());
+                    if undone.is_ok() {
+                        // The accounts these counted are gone with the partition.
+                        user_partitions_rekeyed = 0;
+                        user_partitions_unreadable = 0;
                         // Only what this sweep changed goes back, and only
                         // into a slot no other writer filled since: a value
                         // another writer stored is never overwritten. When
@@ -3614,9 +3667,12 @@ fn import_keystore_with_store(
                                 );
                             }
                         }
-                        if !sqlite_dbs_failed.iter().any(|n| n == "user_partitions.db") {
-                            sqlite_dbs_failed.push("user_partitions.db".to_string());
-                        }
+                    }
+                    if let Some(detail) = undone.unwrap_or_else(Some) {
+                        sqlite_dbs_not_kept.push(DatabaseNotKept {
+                            name: "user_partitions.db".to_string(),
+                            detail,
+                        });
                     }
                     // Whether the bytes went back or not, nothing below
                     // writes into the partition this import published.
@@ -3712,11 +3768,16 @@ fn import_keystore_with_store(
     let mut profiles_after_decisions = None;
     let mut profile_decisions_error = None;
     if partition_rolled_back {
-        // The published partition went back to the pre-import one: no
-        // decision may write into it.
-        profile_decisions_error = Some(
-            "the restored partition was rolled back; profile decisions not applied".to_string(),
-        );
+        // The published partition went back to the pre-import one, or should
+        // have: no decision may write into it.
+        let outcome = if backup_partition_stays {
+            "could not be rolled back"
+        } else {
+            "was rolled back"
+        };
+        profile_decisions_error = Some(format!(
+            "the restored partition {outcome}; profile decisions not applied"
+        ));
     } else if let Some((inputs, choices)) = &profile_plan {
         match apply_profile_decisions(
             store,
@@ -3807,7 +3868,11 @@ fn import_keystore_with_store(
     // Its connections read the imported rows at once, that state does not.
     // Signal the frontend that the user must restart before exercising the
     // affected subsystems.
-    let requires_restart = sqlite_dbs_restored > 0 || files_restored > 0;
+    // A database that was written and then undone can have been read meanwhile.
+    let requires_restart = sqlite_dbs_restored > 0
+        || files_restored > 0
+        || partition_rolled_back
+        || !sqlite_dbs_not_kept.is_empty();
 
     tracing::info!(
         "Keystore imported: vault={}({} skipped) sqlite_dbs={} files={} local_storage_keys={} requires_restart={} from {:?}",
@@ -3835,6 +3900,7 @@ fn import_keystore_with_store(
         profiles_after_decisions,
         profile_decisions_error,
         sqlite_dbs_failed,
+        sqlite_dbs_not_kept,
         security_reset: dedup_resets(security_reset),
         security_reset_failed,
         security_reset_quarantine,
@@ -3856,20 +3922,50 @@ fn free_backup_path(cfg: &Path, name: &str, now: chrono::DateTime<chrono::Utc>) 
 
 /// Put the partition the import replaced back the way it was, after a
 /// foreign vault token could be neither removed nor blocked: the published
-/// partition is never exposed.
+/// partition is never exposed. `Ok` when the backup's partition is gone, `Err`
+/// when it stays. The text, for the user, says what the database holds now
+/// when that is not what it held before, and where that is.
 fn rollback_partition_restore(
     config_dir: Option<&Path>,
     before: Option<&crate::sqlite_publish::Before>,
-) -> bool {
+) -> Result<Option<String>, String> {
+    use crate::sqlite_publish::Before;
     let (Some(cfg), Some(before)) = (config_dir, before) else {
-        return false;
+        return Err("user_partitions.db holds the accounts of the backup".to_string());
     };
-    match crate::sqlite_publish::put_back(before, &cfg.join("user_partitions.db")) {
-        Ok(()) => true,
+    let db = cfg.join("user_partitions.db");
+    let copy = match before {
+        Before::Missing => None,
+        Before::Copy(copy) | Before::Damaged(copy) => Some(copy.as_path()),
+    };
+    match crate::sqlite_publish::put_back(before, &db) {
+        Ok(()) if matches!(before, Before::Damaged(_)) => Ok(Some(format!(
+            "user_partitions.db was damaged before the import and has no account now. {}",
+            where_it_was(copy)
+        ))),
+        Ok(()) => Ok(None),
         Err(e) => {
             tracing::warn!("Keystore import: previous partition not put back: {e}");
-            false
+            let now = match crate::sqlite_publish::check(&db) {
+                Ok(()) => "still holds the accounts of the backup".to_string(),
+                Err(e) => format!("cannot be read now ({e})"),
+            };
+            Err(format!(
+                "user_partitions.db {now}: its import had to be undone, and that failed ({e}). {}",
+                where_it_was(copy)
+            ))
         }
+    }
+}
+
+/// Where what a database held before the import is, `None` when it held nothing.
+fn where_it_was(copy: Option<&Path>) -> String {
+    match copy {
+        Some(copy) if copy.is_file() => {
+            format!("What it held before the import is in {}", copy.display())
+        }
+        Some(copy) => format!("The copy of what it held, {}, is gone", copy.display()),
+        None => "There is no copy of what it held: it was new".to_string(),
     }
 }
 
@@ -7832,6 +7928,11 @@ mod tests {
             result.profile_decisions_error.is_some(),
             "the rolled-back partition reports its decisions as not applied"
         );
+        assert_eq!(result.sqlite_dbs_restored, 0, "an undone import is counted");
+        assert_eq!(
+            result.database_warnings(),
+            ["these databases could not be restored and keep what they held: user_partitions.db"]
+        );
         assert_eq!(
             rows_of(&db),
             before_rows,
@@ -8196,91 +8297,147 @@ mod tests {
         );
     }
 
-    /// When the pre-import snapshot is gone by the time the rollback runs,
-    /// the foreign partition stays published and nothing below writes into
-    /// it: the profile decisions report they were not applied. Red if the
-    /// failed copy still lets the decisions run.
+    /// When the rollback cannot go through, because another process is writing
+    /// or the pre-import snapshot is gone, the foreign partition stays published
+    /// and nothing below writes into it. The import says so, and where the
+    /// accounts of before are. Red if it says it was undone, or counts it as
+    /// restored.
     #[test]
     fn a_rollback_that_cannot_restore_the_bytes_still_blocks_the_writes() {
+        for busy in [true, false] {
+            let _guard = crate::user_partitions::test_lock();
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
+            let store = throwaway_store(dir.path(), "vault.db");
+            let cfg = dir.path().join("config");
+            let key = "oauth_dropbox_srv_drive";
+            let list = [dropbox("srv_drive", "Drive")];
+            partition_with(&store, &cfg, &list);
+            store.store(key, "local-token").unwrap();
+            let source_cfg = dir.path().join("source");
+            partition_with(&store, &source_cfg, &list);
+            let source_db = source_cfg.join("user_partitions.db");
+            let root = store.derive_user_partition_wrapping_key();
+            let mut source = rusqlite::Connection::open(&source_db).unwrap();
+            let second = crate::user_partitions::create_passphrase_less_user(
+                &mut source,
+                &root,
+                "Second",
+                None,
+                None,
+            )
+            .unwrap();
+            crate::user_partitions::set_active_user(&source, second.id).unwrap();
+            drop(source);
+            let mut payload = ExportPayload::default();
+            payload.vault_entries.insert(
+                "config_server_profiles".to_string(),
+                serde_json::to_string(&list).unwrap(),
+            );
+            payload.sqlite_dumps.insert(
+                "user_partitions.db".to_string(),
+                snapshot_sqlite_db(&source_db).unwrap().unwrap(),
+            );
+            let backup = dir.path().join("nonowner.aeroftp-keystore");
+            seal_backup(&backup, PASSWORD_736, &payload);
+            let db = cfg.join("user_partitions.db");
+            let before_rows = rows_of(&db);
+            let (cfg_for_hook, db_for_hook) = (cfg.clone(), db.clone());
+            let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let writing = writer.clone();
+            before_foreign_token_sweep(move |_| {
+                fail_next_foreign_token_delete();
+                fail_next_foreign_token_block();
+                if busy {
+                    let conn = rusqlite::Connection::open(&db_for_hook).unwrap();
+                    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    *writing.borrow_mut() = Some(conn);
+                    return;
+                }
+                for entry in std::fs::read_dir(&cfg_for_hook).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.file_name().is_some_and(|n| {
+                        n.to_string_lossy()
+                            .starts_with("user_partitions.db.pre-import-")
+                    }) {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+            });
+
+            let result = import_keystore_with_store(
+                &store,
+                PASSWORD_736,
+                &backup,
+                "skip_existing",
+                ImportSections::default(),
+                Some(&cfg),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(writer.take().is_some(), busy, "setup: the hook ran");
+            let error = result.profile_decisions_error.as_deref().unwrap();
+            assert!(error.contains("could not be rolled back"), "{error}");
+            assert_ne!(rows_of(&db), before_rows, "setup: the rollback failed");
+            assert_eq!(result.sqlite_dbs_failed, ["user_partitions.db"]);
+            assert_eq!(result.sqlite_dbs_restored, 0, "busy {busy}");
+            assert!(result.requires_restart, "busy {busy}");
+            let warnings = result.database_warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("user_partitions.db still holds the accounts of the backup"),
+                "{warnings:?}"
+            );
+            let copy = result.user_partitions_backup_path.unwrap();
+            assert!(warnings[0].contains(&copy), "{warnings:?}");
+            if busy {
+                assert_eq!(rows_of(Path::new(&copy)), before_rows);
+            } else {
+                assert!(warnings[0].ends_with("is gone"), "{warnings:?}");
+            }
+        }
+    }
+
+    /// Red if the import says that a database it could not put back keeps what
+    /// it held, or does not say where that is.
+    #[test]
+    fn a_database_that_cannot_go_back_is_reported_with_its_copy() {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
         let _data_root = TestDataRoot::new(dir.path());
-        let store = throwaway_store(dir.path(), "vault.db");
-        let cfg = dir.path().join("config");
-        let key = "oauth_dropbox_srv_drive";
-        let list = [dropbox("srv_drive", "Drive")];
-        partition_with(&store, &cfg, &list);
-        store.store(key, "local-token").unwrap();
-        let source_cfg = dir.path().join("source");
-        partition_with(&store, &source_cfg, &list);
-        let source_db = source_cfg.join("user_partitions.db");
-        let root = store.derive_user_partition_wrapping_key();
-        let mut source = rusqlite::Connection::open(&source_db).unwrap();
-        let second = crate::user_partitions::create_passphrase_less_user(
-            &mut source,
-            &root,
-            "Second",
-            None,
-            None,
-        )
-        .unwrap();
-        crate::user_partitions::set_active_user(&source, second.id).unwrap();
-        drop(source);
+        let (store, cfg, _) = machine_with_open_databases(dir.path());
+        let source = dir.path().join("source").join("ai_chat.db");
         let mut payload = ExportPayload::default();
-        payload.vault_entries.insert(
-            "config_server_profiles".to_string(),
-            serde_json::to_string(&list).unwrap(),
-        );
         payload.sqlite_dumps.insert(
-            "user_partitions.db".to_string(),
-            snapshot_sqlite_db(&source_db).unwrap().unwrap(),
+            "ai_chat.db".to_string(),
+            snapshot_sqlite_db(&source).unwrap().unwrap(),
         );
-        let backup = dir.path().join("nonowner.aeroftp-keystore");
+        let backup = dir.path().join("chat.aeroftp-keystore");
         seal_backup(&backup, PASSWORD_736, &payload);
-        let db = cfg.join("user_partitions.db");
-        let cfg_for_hook = cfg.clone();
-        before_foreign_token_sweep(move |_| {
-            for entry in std::fs::read_dir(&cfg_for_hook).unwrap() {
-                let path = entry.unwrap().path();
-                if path.file_name().is_some_and(|n| {
-                    n.to_string_lossy()
-                        .starts_with("user_partitions.db.pre-import-")
-                }) {
-                    std::fs::remove_file(path).unwrap();
-                }
-            }
-            fail_next_foreign_token_delete();
-            fail_next_foreign_token_block();
+        crate::sqlite_publish::tests::after_next_publish(|live| {
+            std::fs::remove_file(live).unwrap();
+            std::fs::create_dir(live).unwrap();
         });
-
-        let result = import_keystore_with_store(
-            &store,
-            PASSWORD_736,
-            &backup,
-            "skip_existing",
-            ImportSections::default(),
-            Some(&cfg),
-            None,
-            None,
-        )
-        .unwrap();
+        let result = import_open(&store, &cfg, &backup);
+        assert_eq!(result.sqlite_dbs_failed, ["ai_chat.db"]);
+        assert_eq!(result.sqlite_dbs_restored, 0);
+        let warnings = result.database_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            result.profile_decisions_error.is_some(),
-            "the foreign partition is still published: decisions not applied"
+            warnings[0].starts_with("ai_chat.db could not be restored"),
+            "{warnings:?}"
         );
-        assert!(
-            db.is_file(),
-            "the published partition stays on disk when its bytes cannot come back"
-        );
-        assert!(
-            !result
-                .sqlite_dbs_failed
-                .iter()
-                .any(|name| name == "user_partitions.db"),
-            "the name is reported failed only when the bytes went back: {:?}",
-            result.sqlite_dbs_failed
-        );
+        let (_, copy) = warnings[0]
+            .split_once("What it held before the import is in ")
+            .unwrap_or_else(|| panic!("no copy named: {warnings:?}"));
+        let value: String = rusqlite::Connection::open(copy)
+            .unwrap()
+            .query_row("SELECT value FROM live_rows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, "here");
     }
 
     /// A pre-import snapshot that cannot be taken stops the publish of
