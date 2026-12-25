@@ -141,6 +141,20 @@ describe('the scan behind the column', () => {
         expect(state.listeners.size).toBe(0);
     });
 
+    it('keeps the answer of a retry that ends before the scan it replaced', async () => {
+        const health = await mount();
+        await act(async () => { await health().scanItems([target('a7'), target('b7')]); });
+        await act(async () => { await health().scanItems([target('a7')], true); });
+        await result(1, 'a7', 30);
+        await complete(1);
+        await result(0, 'a7', 10);
+        await result(0, 'b7', 20);
+        expect(health().getStatus('a7')).toEqual({ status: 'up', latencyMs: 30 });
+        expect(health().getStatus('b7')).toEqual({ status: 'up', latencyMs: 20 });
+        await complete(0);
+        expect(health().scanning).toBe(false);
+    });
+
     it('scans the next servers while one is tried again', async () => {
         const health = await mount();
         await act(async () => { await health().scanItems([target('a2')], true); });

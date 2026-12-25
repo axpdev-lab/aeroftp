@@ -67,6 +67,7 @@ export function markProfileHealthy(id: string, latencyMs = 0): void {
 
 /** A scan whose results are still arriving. */
 interface RunningScan {
+    /** The servers it answers for: one asked again since is not among them. */
     ids: Set<string>;
     /** A single server the user asked to check again. */
     retry: boolean;
@@ -81,19 +82,16 @@ export function useProviderHealth() {
     const scansRef = useRef<Map<string, RunningScan>>(new Map());
     const mountedRef = useRef(true);
 
-    /** The last running scan that asked for this server: its answer is the one shown. */
-    const scanOf = useCallback((id: string) => [...scansRef.current].filter(([, scan]) => scan.ids.has(id)).pop()?.[0], []);
-
     /** Ends a scan. A server it leaves without an answer is not pending any
      *  more, or it could be neither scanned nor retried until the cache expires. */
     const endScan = useCallback((scanId: string) => {
         const scan = scansRef.current.get(scanId);
         if (!scan) return;
-        const unanswered = [...scan.ids].filter(id => scanOf(id) === scanId && healthCache.get(id)?.state.status === 'pending');
+        const unanswered = [...scan.ids].filter(id => healthCache.get(id)?.state.status === 'pending');
         scan.dispose();
         scansRef.current.delete(scanId);
         unanswered.forEach(id => healthCache.delete(id));
-    }, [scanOf]);
+    }, []);
 
     // Cleanup listeners on unmount, so future mounts can scan
     useEffect(() => {
@@ -176,7 +174,7 @@ export function useProviderHealth() {
             (event) => {
                 const { id, status, latency_ms, scan_id } = event.payload;
                 if (scan_id && scan_id !== scanId) return;
-                if (scanOf(id) !== scanId) return; // not asked, or asked again since
+                if (!scansRef.current.get(scanId)?.ids.has(id)) return; // not asked, or asked again since
                 healthCache.set(id, {
                     state: { status: status as HealthStatus, latencyMs: latency_ms },
                     timestamp: Date.now(),
@@ -192,6 +190,9 @@ export function useProviderHealth() {
 
         // Safety timeout: auto-reset if scan hangs
         const safetyTimer = setTimeout(finish, SCAN_SAFETY_TIMEOUT_MS);
+        // The answer shown is the one of the last scan that asked: the others
+        // have no say on these servers any more, also once this one is over.
+        for (const scan of scansRef.current.values()) toScan.forEach(item => scan.ids.delete(item.id));
         scansRef.current.set(scanId, {
             ids: new Set(toScan.map(item => item.id)),
             retry,
@@ -214,7 +215,7 @@ export function useProviderHealth() {
         } catch {
             finish();
         }
-    }, [syncFromCache, scanOf, endScan]);
+    }, [syncFromCache, endScan]);
 
     const getStatus = useCallback((id: string): ProviderHealthState => {
         return results.get(id) || { status: 'unknown', latencyMs: 0 };
