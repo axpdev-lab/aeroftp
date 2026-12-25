@@ -31,7 +31,7 @@ use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The folder's name, in every folder AeroCloud downloads into.
 ///
@@ -49,6 +49,9 @@ const LOCK: &str = "aerocloud.aerolock";
 
 /// How long the part of an interrupted download is kept for its resume.
 const PARTS_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long to wait for another process that is saving [`computer_id_in`].
+const ID_WAIT: Duration = Duration::from_secs(5);
 
 /// What a download may replace: the file at its destination, or none.
 #[derive(Debug)]
@@ -300,9 +303,11 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
 /// stays the same, so that a resume finds its part, and does not say the name
 /// of the computer to whoever reads the disk.
 ///
-/// Two computers can have one name, and two can share one home folder: the
-/// folder is named after both the computer's name and an identifier saved with
-/// the app's data. Without the saved one it lasts as long as this process.
+/// Two computers can have one name, and two can share one home folder, or have
+/// copies of it: the folder is named after the identifier the system has for
+/// this computer, its name, and an identifier saved with the app's data. What
+/// the system does not give is left out. Without the saved one the folder lasts
+/// as long as this process.
 fn this_computer() -> &'static str {
     static NAMED: LazyLock<String> = LazyLock::new(|| {
         let id = data_dir()
@@ -311,13 +316,13 @@ fn this_computer() -> &'static str {
                 tracing::warn!("this computer has no saved identifier: {e}");
                 new_id()
             });
-        folder_name(&id, &host_name())
+        folder_name(&id, &machine_id(), &host_name())
     });
     &NAMED
 }
 
-fn folder_name(id: &str, host: &[u8]) -> String {
-    let whole = [id.as_bytes(), host].concat();
+fn folder_name(id: &str, machine: &[u8], host: &[u8]) -> String {
+    let whole = [id.as_bytes(), machine, host].join(&0);
     blake3::hash(&whole).to_hex()[..16].to_string()
 }
 
@@ -326,31 +331,42 @@ fn new_id() -> String {
 }
 
 /// The identifier saved in `dir`, made there the first time, and again if the
-/// file does not hold one. The app and the CLI can both be the first: one of
-/// the two files stays, and both read it.
+/// file does not hold one. The app and the CLI can both be the first: its name
+/// is reserved from the last look to the new file, so that one makes it and
+/// the other reads it. Another computer that shares `dir` does not see that:
+/// of two new files one stays, and both read it.
 fn computer_id_in(dir: &Path) -> std::io::Result<String> {
     let path = dir.join("computer-id");
-    let read = || std::fs::read_to_string(&path);
-    let is_id = |id: &String| uuid::Uuid::try_parse(id).is_ok();
-    let saved = match read() {
-        Ok(id) if is_id(&id) => return Ok(id),
-        Ok(_) => true,
-        Err(e) if e.kind() == ErrorKind::InvalidData => true,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
+    let saved = || match std::fs::read_to_string(&path) {
+        Ok(id) => Ok(uuid::Uuid::try_parse(&id).is_ok().then_some(id)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
+        Err(e) => Err(e),
     };
+    if let Some(id) = saved()? {
+        return Ok(id);
+    }
     std::fs::create_dir_all(dir)?;
+    let asked = Instant::now();
+    let _reserved = loop {
+        if let Some(reserved) = temp_reservation::reserve(&path)? {
+            break reserved;
+        }
+        if asked.elapsed() > ID_WAIT {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if let Some(id) = saved()? {
+        return Ok(id);
+    }
+    // One that holds no identifier.
+    let _ = std::fs::remove_file(&path);
     let mut new = tempfile::NamedTempFile::new_in(dir)?;
     new.write_all(new_id().as_bytes())?;
     new.as_file().sync_all()?;
-    let kept = if saved {
-        new.persist(&path)
-    } else {
-        new.persist_noclobber(&path)
-    };
-    match kept {
+    match new.persist_noclobber(&path) {
         Err(e) if e.error.kind() != ErrorKind::AlreadyExists => Err(e.error),
-        _ => read(),
+        _ => saved()?.ok_or_else(|| ErrorKind::InvalidData.into()),
     }
 }
 
@@ -365,6 +381,45 @@ fn data_dir() -> std::io::Result<PathBuf> {
     static DIR: LazyLock<tempfile::TempDir> =
         LazyLock::new(|| tempfile::tempdir().expect("a data folder for the tests"));
     Ok(DIR.path().to_path_buf())
+}
+
+/// What the system tells this computer from any other by, empty if it does not
+/// say (some containers have none). It is not in the app's data, nor in the
+/// home folder. Only a hash of it is ever written ([`folder_name`]).
+fn machine_id() -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut id = [0u8; 16];
+        let wait = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: `id` has the 16 bytes the call writes, and `wait` is read
+        // only during it.
+        let read = unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) };
+        if read == 0 {
+            id.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                r"SOFTWARE\Microsoft\Cryptography",
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .and_then(|key| key.get_value::<String, _>("MachineGuid"))
+            .unwrap_or_default()
+            .into_bytes()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok().filter(|id| !id.is_empty()))
+        .unwrap_or_default()
 }
 
 /// The name of this computer, empty if the system does not give it.

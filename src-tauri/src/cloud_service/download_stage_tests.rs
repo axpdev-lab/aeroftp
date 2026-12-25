@@ -374,27 +374,70 @@ fn a_computer_keeps_a_folder_of_its_own() {
     let id = computer_id_in(&missing).unwrap();
     assert_eq!(computer_id_in(&missing).unwrap(), id, "read again");
     let other = computer_id_in(two.path()).unwrap();
-    assert_ne!(
-        folder_name(&id, b"localhost"),
-        folder_name(&other, b"localhost"),
-        "one name"
-    );
-    assert_ne!(folder_name(&id, b"a"), folder_name(&id, b"b"), "one home");
+    let name = folder_name(&id, b"1", b"localhost");
+    assert_ne!(name, folder_name(&other, b"1", b"localhost"), "one name");
+    assert_ne!(name, folder_name(&id, b"1", b"other"), "one home");
+    // CodeRabbit 5052569086 on #1789.
+    let both = folder_name(&id, b"2", b"localhost");
+    assert_ne!(name, both, "one home and one name");
+    // An image of a container can have none, or an empty one.
+    #[cfg(target_os = "linux")]
+    let known = std::fs::metadata("/etc/machine-id").is_ok_and(|meta| meta.len() > 0);
+    #[cfg(not(target_os = "linux"))]
+    let known = cfg!(any(target_os = "macos", windows));
+    assert!(!known || !machine_id().is_empty(), "the system knows it");
+    assert_eq!(machine_id(), machine_id(), "asked again");
+}
 
-    let first = tempfile::tempdir().unwrap();
-    let ids: Vec<String> = std::thread::scope(|scope| {
-        let asked = [(); 8].map(|()| scope.spawn(|| computer_id_in(first.path()).unwrap()));
-        asked.map(|id| id.join().unwrap()).to_vec()
-    });
-    assert!(ids.iter().all(|id| *id == ids[0]), "made at once: {ids:?}");
-    assert_eq!(names_in(first.path()), ["computer-id"], "what is left");
-
-    for damaged in [&b""[..], b"\xff"] {
-        std::fs::write(two.path().join("computer-id"), damaged).unwrap();
-        let made = computer_id_in(two.path()).unwrap();
-        assert!(uuid::Uuid::try_parse(&made).is_ok(), "{made:?}");
-        assert_eq!(computer_id_in(two.path()).unwrap(), made, "made again");
+/// Processes that all find no identifier, or a file that holds none, agree on
+/// the one that is made.
+#[test]
+fn an_identifier_is_made_once() {
+    for before in [
+        None,
+        Some(&b""[..]),
+        Some(&b"no id"[..]),
+        Some(&b"\xff"[..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(damaged) = before {
+            std::fs::write(dir.path().join("computer-id"), damaged).unwrap();
+        }
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let asked = [(); 8].map(|()| scope.spawn(|| computer_id_in(dir.path()).unwrap()));
+            asked.map(|id| id.join().unwrap()).to_vec()
+        });
+        assert!(
+            uuid::Uuid::try_parse(&ids[0]).is_ok(),
+            "{before:?}: {ids:?}"
+        );
+        assert!(ids.iter().all(|id| *id == ids[0]), "{before:?}: {ids:?}");
+        assert_eq!(computer_id_in(dir.path()).unwrap(), ids[0], "{before:?}");
+        assert_eq!(names_in(dir.path()), ["computer-id"], "what is left");
     }
+}
+
+/// CodeRabbit 5052569089 on #1789: two processes that found the same damaged
+/// file each made an identifier, and one went on with the one that did not
+/// stay. The second waits for the first, and reads what it saved.
+#[test]
+fn a_damaged_identifier_is_repaired_by_one_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("computer-id");
+    std::fs::write(&path, "").unwrap();
+    let elsewhere = temp_reservation::hold_as_another_process(&path);
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| computer_id_in(dir.path()).unwrap());
+        // It waits for the first. The time only lets a wrong one end.
+        let asked = Instant::now();
+        while !second.is_finished() && asked.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = new_id();
+        std::fs::write(&path, &saved).unwrap();
+        drop(elsewhere);
+        assert_eq!(second.join().unwrap(), saved, "it has one of its own");
+    });
 }
 
 /// CodeRabbit 5051091364 on #1789: with nothing but the lock file in it the
