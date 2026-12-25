@@ -323,11 +323,34 @@ pub(crate) fn is_only_its_beginning(written: &Path, path: &Path) -> bool {
 /// of the file just downloaded) finds the download's own file, not the one that
 /// was seen.
 pub fn may_publish(written: &Path, path: &Path) -> std::io::Result<()> {
+    answer(
+        path,
+        is_server_newer(path) && is_only_its_beginning(written, path),
+    )
+}
+
+/// [`may_publish`] that reads the two files off the runtime. Only the reading:
+/// it goes on when whoever awaits this gives up, and an answer given then would
+/// use up the statement that the next attempt is asked about.
+pub(crate) async fn may_publish_off_runtime(written: &Path, path: &Path) -> std::io::Result<()> {
+    let only_its_beginning = is_server_newer(path) && {
+        let (written, path) = (written.to_path_buf(), path.to_path_buf());
+        tokio::task::spawn_blocking(move || is_only_its_beginning(&written, &path))
+            .await
+            .map_err(std::io::Error::other)?
+    };
+    answer(path, only_its_beginning)
+}
+
+fn is_server_newer(path: &Path) -> bool {
+    register()
+        .get(&key(path))
+        .is_some_and(|entry| entry.compared.server_newer)
+}
+
+fn answer(path: &Path, only_its_beginning: bool) -> std::io::Result<()> {
     let key = key(path);
-    let server_newer = register()
-        .get(&key)
-        .is_some_and(|entry| entry.compared.server_newer);
-    if server_newer && is_only_its_beginning(written, path) {
+    if only_its_beginning {
         return Err(refuse(path, &key));
     }
     // Asked last: the reading above leaves time to save the file.
@@ -658,6 +681,41 @@ mod tests {
         let _held = expect(&path, newer(file(3, DAY_MS)));
         assert!(may_publish(&dir.path().join("missing"), &path).is_err());
         assert!(was_refused(&path));
+    }
+
+    /// A download stopped while its finished file is compared gives no answer:
+    /// the next attempt is still asked about the file the comparison saw.
+    #[test]
+    fn a_check_that_was_given_up_leaves_the_statement_to_the_next_attempt() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.txt");
+            let new = dir.path().join("a.txt.part");
+            write_dated(&path, b"abc", DAY_MS);
+            std::fs::write(&new, b"the newer copy").unwrap();
+            let _held = expect(&path, newer(file(3, DAY_MS)));
+
+            // The only blocking thread is taken: the reading waits behind it.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let parked = tokio::task::spawn_blocking(move || wait.recv());
+            let mut check = Box::pin(crate::providers::content_check::before_publish(&new, &path));
+            assert!(futures_util::poll!(check.as_mut()).is_pending(), "setup");
+            drop(check);
+            drop(release);
+            let _ = parked.await.unwrap();
+            // Queued behind the reading, so that has ended.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            write_dated(&path, b"saved by the user", DAY_MS + 5000);
+            assert!(
+                may_publish(&new, &path).is_err(),
+                "the saved file was replaced"
+            );
+        });
     }
 
     /// The writers of the downloads, each through its own end.
