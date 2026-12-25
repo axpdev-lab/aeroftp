@@ -103,26 +103,51 @@ pub fn sanitize_error_message(msg: &str) -> String {
     result
 }
 
+/// Shown in place of an error that has a short key in it.
+const SHORT_KEY_IN_ERROR: &str = "the error text is not shown because it may contain the API key. Only a key of 8 or more characters can be cut out of it.";
+
 /// The start of a provider's error text, without the key that was sent to it:
 /// some keys have no prefix a pattern could find, and a provider can repeat what
 /// it received. The scrub comes before the cut, because a key cut in half no
-/// longer looks like one. A key of fewer than eight characters is made up (the
-/// app sends `ollama`, a local server takes anything), and its letters are in
-/// ordinary words and in the HTTP status.
+/// longer looks like one. The letters of a key of fewer than eight characters
+/// can be in ordinary words, and marking them would show it: the text that has
+/// them is left out, but for the HTTP status. `ollama` is no key: the app sends
+/// it where none is needed.
 pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usize) -> String {
     let mut text = text.to_string();
     let key = key.map(str::trim);
-    if let Some(key) = key.filter(|key| key.chars().count() >= 8) {
+    if let Some(key) = key.filter(|key| !key.is_empty() && *key != "ollama") {
         // As sent, as JSON may escape it, and as a URL carries it.
-        for form in [
+        let forms = [
             key.to_string(),
             key.replace('/', "\\/"),
             urlencoding::encode(key).into_owned(),
-        ] {
-            text = text.replace(&form, "[REDACTED]");
+        ];
+        if key.chars().count() >= 8 {
+            for form in forms {
+                text = text.replace(&form, "[REDACTED]");
+            }
+        } else if forms.iter().any(|form| text.contains(form)) {
+            text = match leading_http_status(&text) {
+                Some(status) => format!("HTTP {status}: {SHORT_KEY_IN_ERROR}"),
+                None => SHORT_KEY_IN_ERROR.to_string(),
+            };
         }
     }
     truncate_safe(&sanitize_error_message(&text), max_bytes).to_string()
+}
+
+/// The status an error of this module starts with, as `HTTP 401 ...` or
+/// `[401 ...]`. Only the number is read: what follows can be the provider's.
+fn leading_http_status(error: &str) -> Option<reqwest::StatusCode> {
+    let error = error.strip_prefix("API error: ").unwrap_or(error);
+    let status = error
+        .strip_prefix("HTTP ")
+        .or_else(|| error.strip_prefix('['))?;
+    let status: u16 = status.get(..3)?.parse().ok()?;
+    (100..600)
+        .contains(&status)
+        .then(|| reqwest::StatusCode::from_u16(status).ok())?
 }
 
 /// Whether a server refused the sign-in. Its own words can then repeat the

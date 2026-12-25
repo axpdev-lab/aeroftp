@@ -972,14 +972,43 @@ async fn openrouter_native_requests_carry_attribution_headers() {
     assert!(head.contains("x-title: aeroftp"), "{head}");
 }
 
-/// The app sends `ollama` as the key of a local server, and a server of one's
-/// own takes anything: cutting that out would break words and the HTTP status.
+/// The app sends `ollama` where no key is needed: it is not a secret, and cutting
+/// it out would break the error. A short key of the user's is one, and its
+/// letters can be in ordinary words: the error that has it is not shown, but for
+/// its status.
 #[test]
-fn a_made_up_key_does_not_spoil_the_error() {
+fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
     let clean = |text: &str, key| crate::ai::provider_error_text(text, Some(key), 500);
     let pull = "HTTP 401: pull from registry.ollama.ai refused";
-    for key in ["ollama", "1", "x", " 401 ", "1234567"] {
+    // Not in the text: nothing to hide.
+    for key in ["ollama", " ollama ", "k3y-one", "", " "] {
         assert_eq!(clean(pull, key), pull, "{key}");
+    }
+    let status = "HTTP 401 Unauthorized: ";
+    for (text, key) in [
+        ("HTTP 401 Unauthorized: bad key k3y-one here", "k3y-one"),
+        ("[401 Unauthorized] bad key k3y-one here", " k3y-one "),
+        ("API error: HTTP 401 Unauthorized: k3y-one", "k3y-one"),
+        ("HTTP 401 k3y-one: no", "k3y-one"),
+        (r"HTTP 401: k3y\/one", "k3y/one"),
+        ("HTTP 401: k3y%2Fone", "k3y/one"),
+        ("HTTP 401: bad", "401"),
+    ] {
+        let shown = clean(text, key);
+        assert!(shown.starts_with(status), "{text}: {shown}");
+        assert!(!shown.contains("k3y") && !shown.contains("bad"), "{shown}");
+        // A second pass, as over the error of a stream, changes nothing.
+        assert_eq!(clean(&shown, key), shown, "{text}");
+        assert_eq!(clean(&shown, "1"), shown, "{text}");
+    }
+    // Words with no status in front, and a number that is none.
+    for text in [
+        "bad key k3y-one",
+        "HTTP 999 k3y-one",
+        "see HTTP 401: k3y-one",
+    ] {
+        let shown = clean(text, "k3y-one");
+        assert!(!shown.contains("k3y") && !shown.contains("HTTP"), "{shown}");
     }
     assert_eq!(
         clean("HTTP 401: bad key 12345678", "12345678"),
@@ -1027,6 +1056,7 @@ async fn a_provider_that_repeats_the_key_does_not_put_it_in_the_error() {
             "Fake%2F0fake%2B1fake%3D".to_string(),
         ),
         ("google", google, google.to_string()),
+        ("custom", "Fake0f", "Fake0f".to_string()),
         ("custom", neon, format!("{}{neon}", "x".repeat(185))),
         (
             "custom",
