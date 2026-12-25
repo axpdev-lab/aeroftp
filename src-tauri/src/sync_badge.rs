@@ -98,6 +98,17 @@ struct PackagedBadgeGateRegistry {
     roots: HashMap<String, PackagedRootBadgeGateState>,
 }
 
+/// The newest stop epoch asked for, set before the stop waits for the lock.
+static STOP_REQUESTED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a stop newer than `epoch` was asked for: a commit of that epoch
+/// ends at its next file instead of keeping the stop, and the quit, waiting.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn packaged_commit_is_stopped(epoch: Option<u64>) -> bool {
+    let stop = STOP_REQUESTED_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    epoch.is_some_and(|epoch| epoch < stop)
+}
+
 /// Serialization lock shared by `invalidate_packaged_badge_state_for_stop`
 /// and packaged CFAPI badge commits (`run_serialized_packaged_badge_commit`),
 /// preventing a Stop invalidation from completing between gate admission and
@@ -268,6 +279,9 @@ pub(crate) fn mark_packaged_badge_applied(
 /// `PACKAGED_BADGE_COMMIT_LOCK` so Stop invalidation can never complete while
 /// a previously admitted commit is still writing `IN_SYNC`.
 pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
+    // Seen by a commit in progress, which holds the lock this waits for and
+    // can have a mark to write for every file of the pair.
+    STOP_REQUESTED_EPOCH.fetch_max(stop_epoch, std::sync::atomic::Ordering::SeqCst);
     let _commit_guard = PACKAGED_BADGE_COMMIT_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -1704,4 +1718,36 @@ pub async fn restart_file_manager_cmd() -> Result<String, String> {
 #[tauri::command]
 pub async fn restart_file_manager_cmd() -> Result<String, String> {
     Err("File manager restart not supported on this platform".to_string())
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// A stop waits for the commit in progress, and that commit is told of the
+    /// stop while it still holds the lock, so it can end at its next file.
+    #[test]
+    fn a_commit_in_progress_learns_of_a_stop() {
+        let _env = crate::test_env::lock();
+        let epoch = current_packaged_stop_epoch_barrier() + 1;
+        assert!(
+            !packaged_commit_is_stopped(Some(epoch)),
+            "setup: no stop yet"
+        );
+        let guard = PACKAGED_BADGE_COMMIT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let stop = std::thread::spawn(move || invalidate_packaged_badge_state_for_stop(epoch + 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !packaged_commit_is_stopped(Some(epoch)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit never learns of the stop"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!stop.is_finished(), "the stop still waits for the commit");
+        drop(guard);
+        stop.join().unwrap();
+    }
 }

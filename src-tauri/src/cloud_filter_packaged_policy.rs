@@ -435,13 +435,17 @@ pub fn provider_status_indicates_crash(status: u32) -> bool {
 }
 
 /// Maps an in-app badge state to the Cloud Filter provider status published
-/// for the packaged root.
+/// for the packaged root. Work in progress is told by the marks of the items,
+/// not by the provider: a status that says "syncing" stays on the root of a
+/// provider that is only waiting.
 #[cfg(any(windows, test))]
 pub(crate) fn provider_status_for_badge_state(state: crate::sync_badge::SyncBadgeState) -> u32 {
     use crate::sync_badge::SyncBadgeState;
     match state {
-        SyncBadgeState::Synced | SyncBadgeState::Ignored => PROVIDER_STATUS_IDLE,
-        SyncBadgeState::Syncing | SyncBadgeState::New => PROVIDER_STATUS_SYNC_INCREMENTAL,
+        SyncBadgeState::Synced
+        | SyncBadgeState::Ignored
+        | SyncBadgeState::Syncing
+        | SyncBadgeState::New => PROVIDER_STATUS_IDLE,
         SyncBadgeState::Error | SyncBadgeState::Conflict => PROVIDER_STATUS_ERROR,
     }
 }
@@ -646,6 +650,11 @@ impl VerifiedLocalProof {
             }
         }
         true
+    }
+
+    /// Whether [`Self::matches_for_download_replace`] can say yes at all.
+    pub fn can_authorize_a_replacement(&self) -> bool {
+        self.has_authoritative_windows_proof() || self.content_sha256.is_some()
     }
 
     /// Strict verification before replacing an existing destination file:
@@ -1545,6 +1554,42 @@ pub fn should_skip_tree_entry(relative_path: &str, is_symlink_or_foreign_reparse
     should_skip_tree_entry_for_sync(relative_path, is_symlink_or_foreign_reparse)
 }
 
+/// Calls `visit` for each item under `root`, saying whether `excluded` names it
+/// by its path from the root; does not look inside one that it names. Links are
+/// never followed. An entry that goes away meanwhile is left out.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn visit_items_with_exclusion(
+    root: &Path,
+    excluded: impl Fn(&str, &std::fs::Metadata) -> bool,
+    stopped: impl Fn() -> bool,
+    mut visit: impl FnMut(&Path, &std::fs::Metadata, bool),
+) -> std::io::Result<()> {
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if prefix.is_empty() => return Err(e),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if stopped() {
+                return Ok(());
+            }
+            // The listing's own metadata: nothing is opened, no link followed.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let relative = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let is_excluded = excluded(&relative, &meta);
+            visit(&entry.path(), &meta, is_excluded);
+            if !is_excluded && meta.is_dir() {
+                pending.push((entry.path(), format!("{relative}/")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Identity bytes stored on a placeholder: the normalized relative path as
 /// UTF-8 bytes when non-empty and at most 4096 bytes, otherwise
 /// `"sha256:"` plus the full 64-char hex SHA-256 of the path (always short
@@ -1963,6 +2008,78 @@ mod tests {
         assert!(!provider_status_indicates_crash(0xC000_0001 | 0x0000_0010));
     }
 
+    /// The topmost excluded items are named and nothing inside them; what is
+    /// synced is walked through and named as such.
+    #[test]
+    fn excluded_items_are_found_at_any_depth_and_not_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["docs/cache/deep", ".aeroversions/docs"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in [
+            ".aeroignore",
+            "desktop.ini",
+            "kept.txt",
+            "docs/kept.txt",
+            "docs/draft.tmp",
+            "docs/desktop.ini",
+            "docs/cache/deep/a.tmp",
+            ".aeroversions/docs/kept.txt",
+        ] {
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        let patterns = [".aeroignore", ".aeroversions", "*.tmp", "cache"].map(String::from);
+        let excludes = crate::sync::compile_excludes(&patterns).unwrap();
+        let found = |stop_after: usize| {
+            let asked = std::cell::Cell::new(0);
+            let (mut found, mut synced) = (Vec::new(), Vec::new());
+            visit_items_with_exclusion(
+                root,
+                |relative, meta| {
+                    should_skip_tree_entry_for_sync(relative, false)
+                        || packaged_tree_sync_disposition(
+                            relative,
+                            meta.is_dir(),
+                            &[],
+                            &excludes,
+                            None,
+                        ) == PackagedTreeSyncDisposition::Skip
+                },
+                || asked.replace(asked.get() + 1) == stop_after,
+                |path, _, is_excluded| {
+                    let path = path.strip_prefix(root).unwrap().to_path_buf();
+                    if is_excluded {
+                        found.push(path);
+                    } else {
+                        synced.push(path);
+                    }
+                },
+            )
+            .unwrap();
+            found.sort();
+            synced.sort();
+            (found, synced)
+        };
+        let (excluded, synced) = found(usize::MAX);
+        assert_eq!(
+            excluded,
+            [
+                ".aeroignore",
+                ".aeroversions",
+                "desktop.ini",
+                "docs/cache",
+                "docs/draft.tmp"
+            ]
+            .map(std::path::PathBuf::from)
+        );
+        assert_eq!(
+            synced,
+            ["docs", "docs/desktop.ini", "docs/kept.txt", "kept.txt"].map(std::path::PathBuf::from)
+        );
+        assert_eq!(found(0), (vec![], vec![]), "a stop ends the walk");
+    }
+
     #[test]
     fn badge_states_map_to_provider_statuses() {
         assert_eq!(
@@ -1975,11 +2092,11 @@ mod tests {
         );
         assert_eq!(
             provider_status_for_badge_state(SyncBadgeState::Syncing),
-            PROVIDER_STATUS_SYNC_INCREMENTAL
+            PROVIDER_STATUS_IDLE
         );
         assert_eq!(
             provider_status_for_badge_state(SyncBadgeState::New),
-            PROVIDER_STATUS_SYNC_INCREMENTAL
+            PROVIDER_STATUS_IDLE
         );
         assert_eq!(
             provider_status_for_badge_state(SyncBadgeState::Error),
