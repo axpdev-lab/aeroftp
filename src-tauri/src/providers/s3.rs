@@ -4890,12 +4890,19 @@ impl S3Provider {
             }
             Ok(()) => {
                 if tagged.is_some_and(|count| count > 0) {
-                    // An answer that cannot be read shows no tags.
-                    let shown = match self.s3_request(Method::HEAD, to_key, None, None).await {
-                        Ok(head) if head.status() == StatusCode::OK => tag_count(head.headers()),
-                        _ => None,
-                    };
-                    self.refuse_a_copy_without_its_tags(from, to, tagged, shown)?;
+                    match self.s3_request(Method::HEAD, to_key, None, None).await {
+                        Ok(head) if head.status() == StatusCode::OK => {
+                            let shown = tag_count(head.headers());
+                            self.refuse_a_copy_without_its_tags(from, to, tagged, shown)?;
+                        }
+                        // An answer that cannot be read shows no tags, and a
+                        // rename would delete the only ones. A plain copy is
+                        // made, and its source keeps them.
+                        _ if record_validation => {
+                            self.refuse_a_copy_without_its_tags(from, to, tagged, None)?;
+                        }
+                        _ => warn!("[S3] the tags of a finished copy could not be checked"),
+                    }
                 }
                 record_copy(self);
                 Ok(())
@@ -21090,6 +21097,37 @@ mod tests {
             !log.iter().any(|r| r.line.starts_with("DELETE ")),
             "{log:?}"
         );
+    }
+
+    /// The check of the tags after a large copy gets no answer that says
+    /// anything: the copy is made, so a plain copy is done, and a rename keeps
+    /// its source. Tags the server shows it dropped are an error for both.
+    #[tokio::test]
+    async fn a_large_copy_whose_tags_cannot_be_checked_is_done() {
+        for (renames, to, done) in [
+            (false, "/unread.bin", true),
+            (true, "/unread.bin", false),
+            (false, "/untagged.bin", false),
+        ] {
+            let case = format!("rename {renames}, {to}");
+            let (mut provider, log) = scripted_s3(|line| match line {
+                "HEAD unread.bin" => (403, vec![], ""),
+                line => a_large_tagged_object(line),
+            })
+            .await;
+            let outcome = match renames {
+                true => provider.rename("/big.bin", to).await,
+                false => provider.server_side_copy("/big.bin", to).await,
+            };
+            let log = log.lock().unwrap().clone();
+            assert_eq!(outcome.is_ok(), done, "{case}: {outcome:?}");
+            let read = format!("HEAD {}", to.trim_start_matches('/'));
+            assert!(log.iter().any(|r| r.line == read), "{case}: {log:?}");
+            assert!(
+                !log.iter().any(|r| r.line.starts_with("DELETE ")),
+                "{case}: {log:?}"
+            );
+        }
     }
 
     /// Where the HEAD does not count tags, a large rename asks for them before
