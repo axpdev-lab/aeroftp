@@ -2140,6 +2140,8 @@ const App: React.FC = () => {
   // stale responses are discarded when callId !== current counter value.
   const loadLocalCallIdRef = React.useRef(0);
   const loadLocalPendingRef = React.useRef<number | null>(null);
+  // Counts the folders asked for over the one shown: a reload is not one.
+  const loadLocalNavigationRef = React.useRef(0);
   const loadLocalWaitersRef = useRef(new Set<() => void>());
   const syncRefreshAbortRef = useRef<AbortController | null>(null);
   const syncCancelPendingRef = useRef<Promise<void> | null>(null);
@@ -6564,6 +6566,7 @@ const App: React.FC = () => {
       ownership?.check();
       return !ownership || currentLocalPathRef.current === initialFolder;
     };
+    if (initialFolder && path !== initialFolder) loadLocalNavigationRef.current++;
     let callId = ++loadLocalCallIdRef.current;
     loadLocalPendingRef.current = callId;
     try {
@@ -6584,6 +6587,7 @@ const App: React.FC = () => {
         try {
           const home = await homeDir().catch(() => systemRoot());
           if (home === path || callId !== loadLocalCallIdRef.current || !stillOwned()) return false;
+          loadLocalNavigationRef.current++;
           callId = ++loadLocalCallIdRef.current;
           loadLocalPendingRef.current = callId;
           const homeFiles: LocalFile[] = await invoke('get_local_files', {
@@ -12636,20 +12640,24 @@ const App: React.FC = () => {
   // Safe local path navigation with fallback for invalid paths
   // (e.g. imported backup from another PC with different directory structure)
   const safeChangeLocalDirectory = async (path: string): Promise<string> => {
-    // The start-up opens folders of its own, which are not the user's.
-    const before = localFilesInitDone.current ? loadLocalCallIdRef.current : null;
+    const before = loadLocalNavigationRef.current;
     const home = await homeDir().catch(() => systemRoot());
-    if (before !== null && loadLocalCallIdRef.current !== before) return currentLocalPathRef.current || home;
+    if (loadLocalNavigationRef.current !== before) return currentLocalPathRef.current || home;
     // A folder of another system is not tried: its error says nothing useful.
     const folder = localFolderHere(path, home);
     // A listing another one replaced did not fail: the user opened a folder
     // meanwhile, which no fallback may cover.
     let replaced = false;
     const open = async (target: string) => {
-      const call = loadLocalCallIdRef.current + 1;
-      const opened = await loadLocalFiles(target);
-      replaced = !opened && loadLocalCallIdRef.current > call;
-      return opened;
+      for (;;) {
+        const opening = loadLocalFiles(target);
+        const call = loadLocalCallIdRef.current;
+        const navigation = loadLocalNavigationRef.current;
+        if (await opening) return true;
+        replaced = loadLocalNavigationRef.current !== navigation;
+        if (replaced || loadLocalCallIdRef.current === call) return false;
+        // Only the old folder was read again, as after a transfer: go on.
+      }
     };
     if (folder && await open(folder)) {
       humanLog.logNavigate(folder, false);

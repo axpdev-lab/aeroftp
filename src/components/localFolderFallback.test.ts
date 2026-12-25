@@ -33,7 +33,7 @@ const settle = section('  const settleLocalFolder =', '\n  // `localOnly` leaves
 const connect = section('  const safeChangeLocalDirectory =', '\n  // Handle sync nav dialog actions');
 
 const { code } = await transformWithOxc(`function Panel(props) {
-  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, loadLocalWaitersRef, loadLocalCallIdRef, api } = props;
+  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, loadLocalWaitersRef, loadLocalCallIdRef, loadLocalNavigationRef, api } = props;
   const localFilesInitStarted = useRef(false);
   const localFilesInitDone = useRef(false);
   const SETTINGS_KEY = 'settings';
@@ -58,6 +58,25 @@ const Panel = new Function('useCallback', 'useEffect', 'useRef', 'homeDir', 'dow
   useCallback, useEffect, useRef, () => system.home(), () => system.downloads(), localFolderHere, localRootOf, () => systemRoot('Win32'),
 ) as (props: Record<string, unknown>) => null;
 
+const listing = await transformWithOxc(`${section('  const loadLocalFiles = useCallback(', '\n  const loadLocalFiles2')}
+${settle}
+${connect}`, 'local-folder-listing.ts');
+/** App's own listing under its own connection, on a system that lists every folder. */
+function loader(currentLocalPathRef: { current: string }, list: (path: string) => Promise<void>, homeDir: () => Promise<string>) {
+  const nothing = () => {};
+  const scope: Record<string, unknown> = {
+    currentLocalPathRef, homeDir, localFolderHere, localRootOf, systemRoot: () => systemRoot('Win32'), useCallback: (call: unknown) => call,
+    loadLocalPendingRef: { current: null }, loadLocalCallIdRef: { current: 0 }, loadLocalNavigationRef: { current: 0 }, loadLocalWaitersRef: { current: new Set() },
+    invoke: async (_: string, { path }: { path: string }) => { await list(path); return []; }, showHiddenFiles: false, rememberLastFolder: false,
+    setLocalFiles: nothing, setCurrentLocalPath: nothing, setSelectedLocalFiles: nothing, setIsTrashView: nothing, updateAppSettings: nothing, addRecentPath: nothing,
+    isGvfsMtpPath: () => false, needsRemovableMediaPlug: () => false, notify: { error: nothing, warning: nothing }, t: (key: string) => key,
+    activityLog: { log: nothing }, humanLog: { logNavigate: nothing },
+  };
+  return new Function(...Object.keys(scope), `${listing.code}; return { load: loadLocalFiles, connect: safeChangeLocalDirectory };`)(...Object.values(scope)) as {
+    load: (path: string) => Promise<boolean>; connect: (path: string) => Promise<string>;
+  };
+}
+
 let root: Root | null = null;
 afterEach(async () => { await act(async () => root?.unmount()); root = null; Object.assign(system, answers); });
 
@@ -74,6 +93,7 @@ async function start(settings: Record<string, unknown>, existing: string[]) {
   opened.current = '';
   pending.current = null;
   const loadLocalCallIdRef = { current: 0 };
+  const loadLocalNavigationRef = { current: 0 };
   const loadLocalFiles = vi.fn(async (path: string) => {
     if (!path) return false;
     loadLocalCallIdRef.current += 1;
@@ -87,7 +107,7 @@ async function start(settings: Record<string, unknown>, existing: string[]) {
   const setIsTrashView = vi.fn();
   const notify = { warning: vi.fn(() => 'id'), error: vi.fn() };
   const props = {
-    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: pending, loadLocalWaitersRef: waiters, loadLocalCallIdRef, api, notify,
+    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: pending, loadLocalWaitersRef: waiters, loadLocalCallIdRef, loadLocalNavigationRef, api, notify,
     updateAppSettings, setIsTrashView, rememberLastFolder: settings.rememberLastFolder === true,
     settingsRead: () => system.settings(), ready: vi.fn(), humanLog: { logNavigate: vi.fn() }, addRecentPath: vi.fn(), t: (key: string) => key,
   };
@@ -96,7 +116,7 @@ async function start(settings: Record<string, unknown>, existing: string[]) {
   const render = () => act(async () => root!.render(createElement(Panel, { ...props, currentLocalPath: currentLocalPathRef.current })));
   await render();
   await render();
-  return { api, errors, notify, ready: props.ready, loadLocalFiles, loadLocalCallIdRef, setIsTrashView, updateAppSettings, folder: () => currentLocalPathRef.current };
+  return { api, errors, notify, ready: props.ready, loadLocalFiles, loadLocalCallIdRef, loadLocalNavigationRef, setIsTrashView, updateAppSettings, folder: () => currentLocalPathRef.current };
 }
 
 describe('the local folder of a new tab on Windows', () => {
@@ -168,7 +188,7 @@ describe('the local folder of a new tab on Windows', () => {
   it('leaves the folder the user opened while the home folder is asked for', async () => {
     const panel = await start({ rememberLastFolder: true }, [HOME, 'D:\\Work']);
     panel.loadLocalFiles.mockClear();
-    system.home = async () => { panel.loadLocalCallIdRef.current += 1; opened.current = 'F:\\Photos'; return HOME; };
+    system.home = async () => { panel.loadLocalNavigationRef.current += 1; opened.current = 'F:\\Photos'; return HOME; };
     await expect(panel.api.connect('D:\\Work')).resolves.toBe('F:\\Photos');
     expect(panel.loadLocalFiles).not.toHaveBeenCalled();
     expect(panel.updateAppSettings).not.toHaveBeenCalled();
@@ -207,12 +227,37 @@ describe('the local folder of a new tab on Windows', () => {
     await vi.waitFor(() => expect(panel.loadLocalFiles).toHaveBeenCalledOnce());
     // The user's folder answers first, and App discards the older answer.
     panel.loadLocalCallIdRef.current += 1;
+    panel.loadLocalNavigationRef.current += 1;
     opened.current = 'F:\\Photos';
     answer(false);
     await expect(connecting).resolves.toBe('F:\\Photos');
     expect(panel.loadLocalFiles).toHaveBeenCalledOnce();
     expect(panel.notify.warning).not.toHaveBeenCalled();
     expect(panel.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it.each([['while it asks for the home folder', true], ['while it loads the folder of the server', false]])('opens the folder of the server over a reload of the old one, %s', async (_, early) => {
+    const shown = { current: 'F:\\Photos' };
+    const asked: string[] = [];
+    const reload = () => { void app.load(shown.current); };
+    const app = loader(shown, async path => {
+      asked.push(path);
+      await Promise.resolve();
+      if (!early && asked.length === 1) reload();
+    }, async () => { if (early) reload(); return HOME; });
+    await expect(app.connect('D:\\Work')).resolves.toBe('D:\\Work');
+    expect(shown.current).toBe('D:\\Work');
+    // Not so when it is another folder the user opened.
+    shown.current = 'F:\\Photos';
+    asked.length = 0;
+    const user = loader(shown, async path => {
+      asked.push(path);
+      await Promise.resolve();
+      if (!early && asked.length === 1) void user.load('G:\\Music');
+    }, async () => { if (early) void user.load('G:\\Music'); return HOME; });
+    await user.connect('D:\\Work');
+    await vi.waitFor(() => expect(shown.current).toBe('G:\\Music'));
+    expect(asked).toEqual(early ? ['G:\\Music'] : ['D:\\Work', 'G:\\Music']);
   });
 
   it('reports the folder still shown when nothing opens', async () => {
