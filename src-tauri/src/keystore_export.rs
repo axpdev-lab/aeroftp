@@ -3505,9 +3505,12 @@ fn import_keystore_with_store(
                     }
                 }
                 if keep_staging {
+                    // Outside the log line, whose values are not read when it
+                    // is not written.
+                    let folder = staging.keep();
                     tracing::error!(
                         "SQLite restore: the previous contents stay in {}",
-                        staging.keep().display()
+                        folder.display()
                     );
                 }
             }
