@@ -3305,10 +3305,10 @@ mod tests {
     fn the_region_stays_with_the_token_when_its_record_is_rewritten() {
         use super::{OAuth2Manager, OAuthProvider, StoredTokens};
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
-        "providers::oauth2::tests::the_region_stays_with_the_token_when_its_record_is_rewritten",
-    ) {
-        return;
-    }
+            "providers::oauth2::tests::the_region_stays_with_the_token_when_its_record_is_rewritten",
+        ) {
+            return;
+        }
         use crate::credential_store::CredentialStore;
         let _env = crate::test_env::lock();
         let _partition = crate::user_partitions::test_lock();
