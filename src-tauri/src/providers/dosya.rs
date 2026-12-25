@@ -2762,7 +2762,7 @@ impl DosyaProvider {
                 "the old file is in the Dosya trash (id {old}) and could not be restored ({why}), and the new copy is at '{temp_path}'"
             ),
         };
-        Err(ProviderError::Other(format!(
+        Err(ProviderError::PartialCopy(format!(
             "'{to_abs}' was not replaced ({error}): {state}"
         )))
     }
@@ -2796,7 +2796,7 @@ impl DosyaProvider {
                 "nothing was replaced, and the new copy is left in the folder it was written to, as '{temp}'"
             ),
         };
-        Err(ProviderError::Other(format!(
+        Err(ProviderError::PartialCopy(format!(
             "'{to_abs}' changed while it was being replaced ({why}): {state}"
         )))
     }
@@ -2831,7 +2831,7 @@ impl DosyaProvider {
                     Ok(()) => "the copy was put in the trash".to_string(),
                     Err(_) => format!("the copy (id {copy}) is left in the folder that moved"),
                 };
-                Err(ProviderError::Other(format!(
+                Err(ProviderError::PartialCopy(format!(
                     "'{to_abs}' was not written: {}, and {state}",
                     folder_moved(parent)
                 )))
@@ -2851,7 +2851,7 @@ impl DosyaProvider {
     ) -> Result<(), ProviderError> {
         match self.is_folder_still(parent, parent_id).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(ProviderError::Other(format!(
+            Ok(false) => Err(ProviderError::PartialCopy(format!(
                 "{}: the new file is in the folder that moved, not at '{to_abs}', and the one it replaced is in the Dosya trash",
                 folder_moved(parent)
             ))),
@@ -8430,7 +8430,7 @@ mod tests {
             let (state, mut provider) = connected().await;
             add_file(&state, "src.txt", None, b"new");
             let a = add_folder(&state, "a", None);
-            let old = add_file(&state, "dst.txt", Some(&a), b"old");
+            let old = add_file(&state, "copy notes.txt", Some(&a), b"old");
             let (folder, moved) = (a.clone(), old.clone());
             state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
                 if line.ends_with("/copy") && !replaces {
@@ -8447,14 +8447,19 @@ mod tests {
                     });
                 }
             }));
-            let said = provider
-                .server_copy("/src.txt", "/a/dst.txt")
+            let error = provider
+                .server_copy("/src.txt", "/a/copy notes.txt")
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            // "copy not" is one of the words of a server that does not copy:
+            // in a name, it must not send the file again another way.
+            assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+            let said = error.to_string();
             assert!(said.contains("'/a' was moved or replaced"), "{said}");
             assert_eq!(
-                said.contains("not at '/a/dst.txt', and the one it replaced is in the Dosya trash"),
+                said.contains(
+                    "not at '/a/copy notes.txt', and the one it replaced is in the Dosya trash"
+                ),
                 replaces,
                 "{said}"
             );
@@ -8467,7 +8472,7 @@ mod tests {
                 .filter(|f| f.folder.as_deref() == Some(a.as_str()) && f.id != old)
                 .map(|f| (f.name.as_str(), f.deleted))
                 .collect();
-            assert_eq!(copies, [("dst.txt", !replaces)]);
+            assert_eq!(copies, [("copy notes.txt", !replaces)]);
         }
     }
 
