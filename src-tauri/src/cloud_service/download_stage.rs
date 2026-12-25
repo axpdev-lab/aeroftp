@@ -28,8 +28,9 @@ use super::LocalFileState;
 use crate::providers::temp_reservation::{self, Reservation};
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 /// The folder's name, in every folder AeroCloud downloads into.
@@ -287,20 +288,91 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
 /// The name of this computer's own folder in the one several computers use. It
 /// stays the same, so that a resume finds its part, and does not say the name
 /// of the computer to whoever reads the disk.
-fn this_computer() -> String {
+///
+/// Two computers can have one name, and two can share one home folder: the
+/// folder is named after both the computer's name and an identifier saved with
+/// the app's data. Without the saved one it lasts as long as this process.
+fn this_computer() -> &'static str {
+    static NAMED: LazyLock<String> = LazyLock::new(|| {
+        let id = data_dir()
+            .and_then(|dir| computer_id_in(&dir))
+            .unwrap_or_else(|e| {
+                tracing::warn!("this computer has no saved identifier: {e}");
+                new_id()
+            });
+        folder_name(&id, &host_name())
+    });
+    &NAMED
+}
+
+fn folder_name(id: &str, host: &[u8]) -> String {
+    let whole = [id.as_bytes(), host].concat();
+    blake3::hash(&whole).to_hex()[..16].to_string()
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The identifier saved in `dir`, made there the first time, and again if the
+/// file does not hold one. The app and the CLI can both be the first: one of
+/// the two files stays, and both read it.
+fn computer_id_in(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("computer-id");
+    let read = || std::fs::read_to_string(&path);
+    let is_id = |id: &String| uuid::Uuid::try_parse(id).is_ok();
+    let saved = match read() {
+        Ok(id) if is_id(&id) => return Ok(id),
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::InvalidData => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    std::fs::create_dir_all(dir)?;
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    new.write_all(new_id().as_bytes())?;
+    new.as_file().sync_all()?;
+    let kept = if saved {
+        new.persist(&path)
+    } else {
+        new.persist_noclobber(&path)
+    };
+    match kept {
+        Err(e) if e.error.kind() != ErrorKind::AlreadyExists => Err(e.error),
+        _ => read(),
+    }
+}
+
+#[cfg(not(test))]
+fn data_dir() -> std::io::Result<PathBuf> {
+    crate::portable::app_data_dir().map_err(std::io::Error::other)
+}
+
+/// The tests never touch the user's.
+#[cfg(test)]
+fn data_dir() -> std::io::Result<PathBuf> {
+    static DIR: LazyLock<tempfile::TempDir> =
+        LazyLock::new(|| tempfile::tempdir().expect("a data folder for the tests"));
+    Ok(DIR.path().to_path_buf())
+}
+
+/// The name of this computer, empty if the system does not give it.
+fn host_name() -> Vec<u8> {
     #[cfg(unix)]
-    let name = {
+    {
         let mut name = [0u8; 256];
         // SAFETY: `name` is writable for the length given, one byte short of
         // its own, so what is written always ends with a zero.
-        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
-        name.to_vec()
-    };
+        let read = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+        if read != 0 {
+            return Vec::new();
+        }
+        name.into_iter().take_while(|c| *c != 0).collect()
+    }
     #[cfg(not(unix))]
-    let name = std::env::var_os("COMPUTERNAME")
+    std::env::var_os("COMPUTERNAME")
         .unwrap_or_default()
-        .into_encoded_bytes();
-    blake3::hash(&name).to_hex()[..16].to_string()
+        .into_encoded_bytes()
 }
 
 /// Whether a lock asked for without waiting can wait all the same, for as long

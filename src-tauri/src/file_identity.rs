@@ -35,7 +35,10 @@ pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<boo
     {
         return Ok(Some(true));
     }
-    let another = has_no_name(file) || keeps_numbers_of(file);
+    // A disk can say of every file that it has no name (FUSE passes on what its
+    // program answers): believed only if the file just found by name has one.
+    let removed = has_no_name(file) && !has_no_name(&named);
+    let another = removed || keeps_numbers_of(file);
     Ok(another.then_some(false))
 }
 
@@ -134,6 +137,7 @@ fn keeps_numbers_of(file: &File) -> bool {
         };
         let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
         read.is_ok()
+            && !is_on_the_network(file)
             && matches!(
                 String::from_utf16_lossy(&name[..end]).as_str(),
                 "NTFS" | "ReFS"
@@ -143,6 +147,29 @@ fn keeps_numbers_of(file: &File) -> bool {
     {
         let _ = file;
         false
+    }
+}
+
+/// Whether the open file is reached over the network, or nobody can say. The
+/// name of its disk does not tell: a server gives the one it likes, and Samba
+/// says NTFS.
+#[cfg(windows)]
+fn is_on_the_network(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+    // Every network client of Windows has its files under this device.
+    const NETWORK: &str = r"\Device\Mup\";
+    // The longest path Windows has.
+    let mut path = vec![0u16; 32 * 1024];
+    // SAFETY: `file` is an open handle for the whole call, and `path` is a
+    // writable buffer whose length the call is given.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, VOLUME_NAME_NT)
+    } as usize;
+    match path.get(..length) {
+        None | Some([]) => true,
+        Some(path) => String::from_utf16_lossy(path).starts_with(NETWORK),
     }
 }
 
@@ -273,6 +300,47 @@ mod tests {
             std::fs::write(&path, "another").unwrap();
             let _volume = VolumeIs::new(volume);
             assert_eq!(path_names(&path, &held).unwrap(), Some(false));
+        }
+    }
+
+    /// A disk that says of every file that it has no name says nothing about
+    /// one. A removed file opened again through its handle is such a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disk_where_no_file_has_a_name_removes_none() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "held").unwrap();
+        let held = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let again = format!("/proc/self/fd/{}", held.as_raw_fd());
+        let again = Path::new(&again);
+        assert!(
+            has_no_name(&File::open(again).unwrap()),
+            "setup: it has a name"
+        );
+        for volume in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
+            let _volume = VolumeIs::new(volume);
+            assert_eq!(path_names(again, &held).unwrap(), None);
+        }
+    }
+
+    /// The same file by its disk and by the network share Windows makes of
+    /// every disk, which says NTFS as well. Only an administrator can open the
+    /// share, as the runner of the CI is.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_a_network_share_that_says_ntfs_is_not_one_of_a_known_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "").unwrap();
+        assert!(keeps_numbers_of(&File::open(&path).unwrap()), "on its disk");
+        let shared = path.to_str().unwrap().replacen(':', "$", 1);
+        match File::open(format!(r"\\localhost\{shared}")) {
+            Ok(file) => assert!(!keeps_numbers_of(&file), "on the share"),
+            Err(e) if std::env::var_os("CI").is_none() => println!("no share here: {e}"),
+            Err(e) => panic!("setup: the share of the disk: {e}"),
         }
     }
 

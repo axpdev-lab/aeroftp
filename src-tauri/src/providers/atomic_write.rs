@@ -187,10 +187,18 @@ async fn write_part_record(
     file.flush().await
 }
 
+/// Whether an attempt to remove a record found that there is none. A record's
+/// name is longer than its part's: where only the part's fits the limit of the
+/// disk, no record was ever written.
+fn there_was_no_record(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotFound};
+    matches!(error.kind(), NotFound | InvalidFilename)
+}
+
 /// Remove the record at `record`, if there is one.
 async fn remove_part_record(record: &Path) {
     if let Err(e) = fs::remove_file(record).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
+        if !there_was_no_record(&e) {
             tracing::debug!("could not remove {}: {e}", record.display());
         }
     }
@@ -526,7 +534,7 @@ fn copy_io_error(error: &std::io::Error) -> std::io::Error {
 
 async fn forget_part_record(record: &Path) -> std::io::Result<()> {
     match fs::remove_file(record).await {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        Err(error) if !there_was_no_record(&error) => Err(error),
         _ => Ok(()),
     }
 }
@@ -2497,7 +2505,7 @@ pub fn remove_temp_unless_live(temp: &Path) -> std::io::Result<()> {
 fn remove_record_of(temp: &Path) {
     if let Some(record) = record_of_part(temp) {
         if let Err(e) = std::fs::remove_file(&record) {
-            if e.kind() != std::io::ErrorKind::NotFound {
+            if !there_was_no_record(&e) {
                 tracing::debug!("could not remove {}: {e}", record.display());
             }
         }
@@ -2572,7 +2580,7 @@ impl NewTemp {
     /// record here, and its part is then started over, never resumed.
     fn remove_record(&self, record: &Path) -> std::io::Result<()> {
         match std::fs::remove_file(record) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+            Err(e) if !there_was_no_record(&e) => Err(std::io::Error::new(
                 e.kind(),
                 format!(
                     "{} is left from an earlier download and cannot be removed: {e}",
@@ -3710,6 +3718,25 @@ mod tests {
             let temp = AtomicFile::temp_path_for(&target);
             assert!(!temp.exists(), "resumable: {resumable}: a temporary stays");
         }
+    }
+
+    /// A record's name can be too long for a disk that takes the one of its
+    /// part (eCryptfs, about 143 bytes): there is no record then, and that
+    /// refused every download of the file.
+    #[tokio::test]
+    async fn a_record_whose_name_the_disk_does_not_take_refuses_no_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("file.bin.aerotmp");
+        let record = dir.path().join("a".repeat(300));
+        let refused = std::fs::remove_file(&record).unwrap_err().kind();
+        assert_eq!(refused, std::io::ErrorKind::InvalidFilename, "setup");
+        let new = NewTemp {
+            claim: Some(temp_claim::create_fresh(&temp).unwrap()),
+            temp,
+            _working: None,
+        };
+        new.remove_record(&record).expect("a new download");
+        forget_part_record(&record).await.expect("a part given up");
     }
 
     /// CodeRabbit 5051091373 on #1789: a retry found the temporary of a

@@ -359,6 +359,39 @@ fn where_the_lock_proves_nothing_a_computer_uses_its_own_folder() {
     }
 }
 
+/// Two computers with one name, and two that share a home folder, have folders
+/// of their own; the app and the CLI of one computer have the same.
+#[test]
+fn a_computer_keeps_a_folder_of_its_own() {
+    let [one, two] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    // The folder of the app's data can be missing.
+    let missing = one.path().join("data");
+    let id = computer_id_in(&missing).unwrap();
+    assert_eq!(computer_id_in(&missing).unwrap(), id, "read again");
+    let other = computer_id_in(two.path()).unwrap();
+    assert_ne!(
+        folder_name(&id, b"localhost"),
+        folder_name(&other, b"localhost"),
+        "one name"
+    );
+    assert_ne!(folder_name(&id, b"a"), folder_name(&id, b"b"), "one home");
+
+    let first = tempfile::tempdir().unwrap();
+    let ids: Vec<String> = std::thread::scope(|scope| {
+        let asked = [(); 8].map(|()| scope.spawn(|| computer_id_in(first.path()).unwrap()));
+        asked.map(|id| id.join().unwrap()).to_vec()
+    });
+    assert!(ids.iter().all(|id| *id == ids[0]), "made at once: {ids:?}");
+    assert_eq!(names_in(first.path()), ["computer-id"], "what is left");
+
+    for damaged in [&b""[..], b"\xff"] {
+        std::fs::write(two.path().join("computer-id"), damaged).unwrap();
+        let made = computer_id_in(two.path()).unwrap();
+        assert!(uuid::Uuid::try_parse(&made).is_ok(), "{made:?}");
+        assert_eq!(computer_id_in(two.path()).unwrap(), made, "made again");
+    }
+}
+
 /// CodeRabbit 5051091364 on #1789: with nothing but the lock file in it the
 /// folder was removed there too, under a computer that may just have made it.
 #[test]
