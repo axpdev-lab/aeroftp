@@ -71,7 +71,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, canonical_packaged_root_key, classify_packaged_root,
+    build_desktop_ini, canonical_packaged_root_key, certifiable_entries, classify_packaged_root,
     combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
     convert_placeholder_flags, decide_packaged_unregister_candidate, dehydrate_refusal_ntstatus,
     desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, is_cloud_files_reparse_tag,
@@ -79,17 +79,18 @@ use crate::cloud_filter_packaged_policy::{
     normalize_windows_file_attributes, packaged_profile_hash, packaged_sync_root_id,
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
-    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
-    run_transactional_replace, should_disconnect_connection_for_stale_epoch,
+    provider_status_indicates_crash, relative_path_under_root, revert_hr_disposition,
+    root_icon_resource, run_transactional_replace, should_disconnect_connection_for_stale_epoch,
     should_disconnect_connection_for_stop, should_revert_entry_on_restore,
     should_skip_tree_entry_for_restore, should_skip_tree_entry_for_sync,
-    startup_recovery_action_with_config_health, visit_items_with_exclusion, ConvertDisposition,
-    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
-    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
-    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    startup_recovery_action_with_config_health, visit_items_with_exclusion,
+    with_the_folders_around, ConvertDisposition, PackagedExclusionRuleSet,
+    PackagedRootExclusionResolution, PackagedRootOwnership, PackagedSyncScopeSnapshot,
+    PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision, RevertDisposition,
+    RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps,
+    VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -2118,30 +2119,6 @@ fn collect_tree_entries(
     Ok(entries)
 }
 
-fn relative_path_under_root(root: &Path, path: &Path) -> Option<String> {
-    if let Ok(rel) = path.strip_prefix(root) {
-        return Some(rel.to_string_lossy().into_owned());
-    }
-    let root_comps: Vec<String> = root
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let path_comps: Vec<_> = path.components().collect();
-    if path_comps.len() < root_comps.len() {
-        return None;
-    }
-    for (r, p) in root_comps.iter().zip(path_comps.iter()) {
-        if p.as_os_str().to_string_lossy().to_ascii_lowercase() != *r {
-            return None;
-        }
-    }
-    let mut rel = PathBuf::new();
-    for p in &path_comps[root_comps.len()..] {
-        rel.push(p.as_os_str());
-    }
-    Some(rel.to_string_lossy().into_owned())
-}
-
 fn relative_identity_path(root: &Path, path: &Path) -> String {
     relative_path_under_root(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
@@ -3593,39 +3570,30 @@ fn mark_item_pending_in(
 fn mark_left_out_pending(
     root: &Path,
     root_file_id: i64,
-    left_out: &[PathBuf],
+    items: &BTreeSet<PathBuf>,
     filter: &CombinedSyncTreeFilter,
     stopped: impl Fn() -> bool,
 ) -> usize {
-    // Once each, however many items one folder holds.
-    let mut items = BTreeSet::new();
-    for path in left_out {
-        let Some(relative) = relative_path_under_root(root, path) else {
-            continue;
-        };
-        let mut item = root.to_path_buf();
-        for part in Path::new(&relative).components() {
-            item.push(part);
-            items.insert(item.clone());
-        }
-    }
     let (mut marked, mut failed) = (0usize, 0usize);
     for item in items {
         if stopped() {
             break;
         }
-        let gone = std::fs::symlink_metadata(&item)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // A name Windows does not accept is not on this disk either.
+        let gone = std::fs::symlink_metadata(item).is_err_and(|e| {
+            use std::io::ErrorKind::{InvalidFilename, NotFound};
+            matches!(e.kind(), NotFound | InvalidFilename)
+        });
         if gone {
             continue;
         }
-        let unmarked = is_marked_in_sync(&item).and_then(|in_sync| {
-            Ok(in_sync && mark_item_pending_in(root, &item, root_file_id, filter)?)
+        let unmarked = is_marked_in_sync(item).and_then(|in_sync| {
+            Ok(in_sync && mark_item_pending_in(root, item, root_file_id, filter)?)
         });
         match unmarked {
             Ok(true) => {
                 marked += 1;
-                notify_explorer(&item);
+                notify_explorer(item);
             }
             Ok(false) => {}
             Err(e) => {
@@ -3790,8 +3758,15 @@ pub fn update_packaged_directory_state_for_publication(
                         )?;
                         notify_explorer(&root);
 
-                        let verified = &scope.verified_entries;
-                        let left_out = crate::sync_badge::left_out_but_links();
+                        // What the scans left out, and what a pair still has in
+                        // conflict or in error.
+                        let mut left_out = crate::sync_badge::left_out_but_links();
+                        left_out.extend(crate::cloud_open_items::open_paths(
+                            &crate::saved_enabled_cloud_configs(),
+                        ));
+                        let left_out = with_the_folders_around(&root, &left_out);
+                        let verified =
+                            certifiable_entries(&root, &scope.verified_entries, &left_out);
                         if verified.is_empty() && left_out.is_empty() {
                             return Ok(PackagedBadgeCommitOutcome::Applied);
                         }
@@ -3805,9 +3780,7 @@ pub fn update_packaged_directory_state_for_publication(
                         };
                         if !filter.fail_closed {
                             let id = root_identity.1;
-                            let _ = apply_verified_entries(&root, id, verified, &filter, stopped);
-                            // After the proofs: a folder can be verified and
-                            // still hold an item that was left out.
+                            let _ = apply_verified_entries(&root, id, &verified, &filter, stopped);
                             mark_left_out_pending(&root, id, &left_out, &filter, stopped);
                         }
                         Ok(PackagedBadgeCommitOutcome::Applied)
@@ -5210,8 +5183,10 @@ mod windows_tests {
         let left_out = [
             root.join("album/deep/twice.txt"),
             root.join("other-gone/only-on-the-server.txt"),
+            root.join("Sync aborted?"),
             PathBuf::from(r"C:\elsewhere\twice.txt"),
         ];
+        let left_out = with_the_folders_around(root, &left_out);
         // The second time there is no mark left to take off: nothing is written.
         for taken_off in [3, 0] {
             let marked = mark_left_out_pending(root, root_id, &left_out, &filter, || false);
@@ -5230,8 +5205,10 @@ mod windows_tests {
 
     /// On a connected root, a cycle that ended with a conflict or an error
     /// still marks the files it verified and takes the mark off what was left
-    /// out, as one with work left does. When the rules cannot be read, only the
-    /// root is told: it is not synced.
+    /// out, as one with work left does. A folder that holds a file in conflict
+    /// or in error gets no mark, though it was verified, until the file is
+    /// closed. When the rules cannot be read, only the root is told: it is not
+    /// synced.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn live_a_conflict_or_an_error_does_not_hold_back_the_other_marks() {
@@ -5248,29 +5225,65 @@ mod windows_tests {
         with_isolated_index(async {
             let dir = live_cloud_files_dir();
             let root = dir.path();
-            std::fs::create_dir(root.join("album")).unwrap();
-            for name in ["verified.txt", "album/twice.txt"] {
+            for folder in ["album", "both", "refused"] {
+                std::fs::create_dir(root.join(folder)).unwrap();
+            }
+            for name in [
+                "verified.txt",
+                "album/twice.txt",
+                "both/c.txt",
+                "refused/e.txt",
+            ] {
                 std::fs::write(root.join(name), name).unwrap();
             }
-            crate::cloud_config::save_cloud_config(&aerocloud_config(root, "/r", "live")).unwrap();
+            let config = aerocloud_config(root, "/r", "live");
+            crate::cloud_config::save_cloud_config(&config).unwrap();
+            let ended_with = |errors: &[&str], conflicts: &[&str]| {
+                let result = crate::cloud_service::SyncOperationResult {
+                    uploaded: 0,
+                    downloaded: 0,
+                    deleted: 0,
+                    skipped: 0,
+                    skipped_details: Vec::new(),
+                    conflicts: conflicts.len() as u32,
+                    errors: errors.iter().map(|e| e.to_string()).collect(),
+                    duration_secs: 0,
+                    file_details: Vec::new(),
+                };
+                let conflicts = conflicts.iter().map(|c| c.to_string()).collect();
+                let paths = HashSet::from(["refused/e.txt"]);
+                crate::cloud_open_items::record(
+                    &config,
+                    &result,
+                    &paths,
+                    &[],
+                    conflicts,
+                    true,
+                    true,
+                );
+            };
+            ended_with(&["refused/e.txt: permission denied"], &["both/c.txt"]);
             let epoch = Some(crate::sync_badge::current_packaged_stop_epoch_barrier() + 1);
             let _cleanup = Cleanup(root);
             register_and_connect_root_for_epoch(root, None, "live marks", epoch, || true).unwrap();
             crate::sync_badge::set_left_out(None, root, ["album/twice.txt"].into_iter());
 
             let publish = |root_outcome, state| {
-                let proof = capture_local_proof(&root.join("verified.txt")).unwrap();
+                let verified = ["verified.txt", "both", "refused"].map(|name| {
+                    let path = root.join(name);
+                    VerifiedLocalEntry {
+                        relative_path: name.to_string(),
+                        is_dir: path.is_dir(),
+                        proof: capture_local_proof(&path).unwrap(),
+                    }
+                });
                 let scope = PackagedSyncScopeSnapshot {
                     rule_sets: vec![PackagedExclusionRuleSet {
                         excluded_folders: Vec::new(),
                         exclude_patterns: Vec::new(),
                     }],
                     aeroignore_snapshots: Vec::new(),
-                    verified_entries: vec![VerifiedLocalEntry {
-                        relative_path: "verified.txt".to_string(),
-                        is_dir: false,
-                        proof,
-                    }],
+                    verified_entries: verified.to_vec(),
                     root_outcome,
                 };
                 let publication =
@@ -5286,7 +5299,12 @@ mod windows_tests {
                 let info = query_sync_root_by_path(root).unwrap().expect("a root");
                 info.provider_status
             };
-            let before = |marks: [(&str, CF_IN_SYNC_STATE); 3]| {
+            // The folder and the file in conflict, the folder and the file in error.
+            let open = || {
+                ["both", "both/c.txt", "refused", "refused/e.txt"]
+                    .map(|name| is_marked_in_sync(&root.join(name)))
+            };
+            let before = |marks: [(&str, CF_IN_SYNC_STATE); 5]| {
                 for (name, state) in marks {
                     set_in_sync_state(&root.join(name), state).unwrap();
                 }
@@ -5300,11 +5318,14 @@ mod windows_tests {
                     ("verified.txt", CF_IN_SYNC_STATE_NOT_IN_SYNC),
                     ("album", CF_IN_SYNC_STATE_IN_SYNC),
                     ("album/twice.txt", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("both/c.txt", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("refused", CF_IN_SYNC_STATE_IN_SYNC),
                 ]);
                 assert_eq!(marks(), [false, true, true], "setup: {outcome:?}");
                 let published = publish(outcome, state);
                 assert_eq!(published, Ok(PackagedBadgeCommitOutcome::Applied));
                 assert_eq!(marks(), [true, false, false], "{outcome:?}");
+                assert_eq!(open(), [false; 4], "{outcome:?}");
                 assert_eq!(
                     status(),
                     provider_status_for_badge_state(state),
@@ -5312,8 +5333,12 @@ mod windows_tests {
                 );
             }
 
-            // The root ends the loop above with an error: each status here is a
-            // new one.
+            // Closed by a full cycle: the folders get the mark again.
+            ended_with(&[], &[]);
+            publish(RootBadgeOutcome::Error, SyncBadgeState::Error).unwrap();
+            assert_eq!(open(), [true, false, true, false], "closed");
+
+            // The root was last told of an error: each status here is a new one.
             let pairs = crate::cloud_pairs::get_pairs_path();
             std::fs::write(&pairs, b"{ cut").unwrap();
             for (outcome, state) in [

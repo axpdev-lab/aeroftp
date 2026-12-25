@@ -95,6 +95,25 @@ pub(crate) fn load(config: &CloudConfig) -> OpenItems {
     file_of(config).map_or_else(|_| OpenItems::default(), |path| read(&path))
 }
 
+/// The files the pairs of `configs` still have in conflict or in error, where
+/// they are on this computer. An error of a whole cycle is under a name that is
+/// no file: the caller finds nothing there.
+#[cfg(any(windows, test))]
+pub(crate) fn open_paths(configs: &[CloudConfig]) -> Vec<PathBuf> {
+    use crate::cloud_filter_packaged_policy::is_safe_verified_relative_path;
+    let mut paths = Vec::new();
+    for config in configs {
+        let OpenItems { conflicts, errors } = load(config);
+        let names = conflicts.into_iter().chain(errors.into_keys());
+        paths.extend(
+            names
+                .filter(|name| is_safe_verified_relative_path(name))
+                .map(|name| config.local_folder.join(name)),
+        );
+    }
+    paths
+}
+
 /// Record how a cycle of the pair of `config` ended. A failure is logged and
 /// changes nothing of the cycle.
 pub(crate) fn record(
@@ -234,6 +253,104 @@ mod tests {
             assert_eq!(load(&one), OpenItems::default());
             conflict(&one, "b.txt");
             assert_eq!(load(&one).conflicts.len(), 1);
+        });
+    }
+
+    /// Two pairs of one folder: each names its own open files, and a scan of one
+    /// that settles its files leaves those of the other.
+    #[test]
+    fn the_open_files_of_every_pair_are_found_until_its_own_scan_closes_them() {
+        with_isolated_index(async {
+            let (one, two) = (setup("/local", "one"), setup("/local", "two"));
+            let both = [one.clone(), two.clone()];
+            assert_eq!(open_paths(&both), Vec::<PathBuf>::new());
+
+            conflict(&one, "album/a.txt");
+            conflict(&two, "b.txt");
+            let failed = cycle(
+                &["deep/c.txt: permission denied", "../out.txt: refused"],
+                &[],
+            );
+            record(
+                &two,
+                &failed,
+                &HashSet::from(["deep/c.txt"]),
+                &[],
+                Vec::new(),
+                false,
+                false,
+            );
+            let paths = |names: &[&str]| -> Vec<PathBuf> {
+                names
+                    .iter()
+                    .map(|name| Path::new("/local").join(name))
+                    .collect()
+            };
+            assert_eq!(
+                open_paths(&both),
+                paths(&["album/a.txt", "b.txt", "deep/c.txt"])
+            );
+
+            let scan = cycle(&[], &[]);
+            record(&two, &scan, &HashSet::new(), &[], Vec::new(), true, true);
+            assert_eq!(open_paths(&both), paths(&["album/a.txt"]));
+            assert_eq!(open_paths(&[two]), Vec::<PathBuf>::new());
+        });
+    }
+
+    /// The synced marks a cycle may give next to what is open: not to the file,
+    /// nor to a folder around it, until the pair closes it.
+    #[test]
+    fn a_folder_around_an_open_file_is_certified_only_once_it_is_closed() {
+        use crate::cloud_filter_packaged_policy::{
+            certifiable_entries, with_the_folders_around, VerifiedLocalEntry, VerifiedLocalProof,
+        };
+        with_isolated_index(async {
+            let config = setup("/local", "one");
+            let names = [
+                "album",
+                "album/deep",
+                "album/deep/a.txt",
+                "album/ok.txt",
+                "z",
+            ];
+            let verified = names.map(|name| VerifiedLocalEntry {
+                relative_path: name.to_string(),
+                is_dir: !name.contains('.'),
+                proof: VerifiedLocalProof {
+                    size: 1,
+                    modified_nanos: None,
+                    volume_serial: None,
+                    file_index: None,
+                    usn: None,
+                    content_sha256: None,
+                },
+            });
+            let certified = || -> Vec<String> {
+                let root = &config.local_folder;
+                let open = open_paths(std::slice::from_ref(&config));
+                let left_out = with_the_folders_around(root, &open);
+                let entries = certifiable_entries(root, &verified, &left_out);
+                entries.into_iter().map(|e| e.relative_path).collect()
+            };
+            let quick_pass = |errors: &[&str], settled: &[String], conflicts| {
+                let paths = HashSet::from(["album/deep/a.txt"]);
+                let result = cycle(errors, &[]);
+                record(&config, &result, &paths, settled, conflicts, false, false);
+            };
+            let a = || vec!["album/deep/a.txt".to_string()];
+            assert_eq!(certified(), names);
+
+            quick_pass(&[], &[], a());
+            assert_eq!(certified(), ["album/ok.txt", "z"], "a conflict");
+            quick_pass(&[], &a(), Vec::new());
+            assert_eq!(certified(), names, "the conflict is closed");
+
+            let refused = ["album/deep/a.txt: permission denied"];
+            quick_pass(&refused, &[], Vec::new());
+            assert_eq!(certified(), ["album/ok.txt", "z"], "an error");
+            quick_pass(&[], &a(), Vec::new());
+            assert_eq!(certified(), names, "the error is gone");
         });
     }
 

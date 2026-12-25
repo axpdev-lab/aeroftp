@@ -29984,24 +29984,7 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
-    let pc = cloud_pairs::load_cloud_pairs_config();
-    let mut configs: Vec<cloud_config::CloudConfig> = if pc.pairs.is_empty() {
-        let legacy = cloud_config::load_cloud_config();
-        if legacy.enabled {
-            vec![legacy]
-        } else {
-            vec![]
-        }
-    } else {
-        // The window adds a pair before its folder is chosen. Every path is
-        // under the empty one, so it would take the changes and the watcher of
-        // all the others.
-        pc.pairs
-            .iter()
-            .filter(|p| p.enabled && !p.local_path.as_os_str().is_empty())
-            .map(|p| p.to_cloud_config())
-            .collect()
-    };
+    let mut configs = saved_enabled_cloud_configs();
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         for config in &mut configs {
             cloud_provider_factory::apply_saved_profile_protocol(&store, config);
@@ -30018,6 +30001,29 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
         }
     }
     configs
+}
+
+/// The pairs that are on, or the main configuration without any, as they are
+/// saved: the vault and the scan ledger are not read.
+pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+    let pc = cloud_pairs::load_cloud_pairs_config();
+    if pc.pairs.is_empty() {
+        let legacy = cloud_config::load_cloud_config();
+        if legacy.enabled {
+            vec![legacy]
+        } else {
+            vec![]
+        }
+    } else {
+        // The window adds a pair before its folder is chosen. Every path is
+        // under the empty one, so it would take the changes and the watcher of
+        // all the others.
+        pc.pairs
+            .iter()
+            .filter(|p| p.enabled && !p.local_path.as_os_str().is_empty())
+            .map(|p| p.to_cloud_config())
+            .collect()
+    }
 }
 
 /// The local folders the watchers cover: those of `configs`, leaving out a

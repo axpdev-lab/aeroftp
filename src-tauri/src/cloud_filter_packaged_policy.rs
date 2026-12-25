@@ -15,7 +15,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// First segment of every sync root id this package registers:
 /// `AeroFTP!<user-sid>!<profile-hash>`.
@@ -1038,6 +1039,65 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
     !trimmed
         .split('/')
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// `path` relative to `root`, read as Windows does, whatever the case of the
+/// root; `None` when it is not under it.
+pub fn relative_path_under_root(root: &Path, path: &Path) -> Option<String> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_string_lossy().into_owned());
+    }
+    let root_comps: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let path_comps: Vec<_> = path.components().collect();
+    if path_comps.len() < root_comps.len() {
+        return None;
+    }
+    for (r, p) in root_comps.iter().zip(path_comps.iter()) {
+        if p.as_os_str().to_string_lossy().to_ascii_lowercase() != *r {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for p in &path_comps[root_comps.len()..] {
+        rel.push(p.as_os_str());
+    }
+    Some(rel.to_string_lossy().into_owned())
+}
+
+/// `paths` that are under `root` and every folder between it and them, once
+/// each. The root itself is not one of them.
+pub fn with_the_folders_around(root: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut items = BTreeSet::new();
+    for path in paths {
+        let Some(relative) = relative_path_under_root(root, path) else {
+            continue;
+        };
+        let mut item = root.to_path_buf();
+        for part in Path::new(&relative).components() {
+            item.push(part);
+            items.insert(item.clone());
+        }
+    }
+    items
+}
+
+/// The `verified` entries that can be marked as synced while `left_out` (see
+/// [`with_the_folders_around`]) is not. A folder compares equal also when it
+/// holds an item left out: it gets no mark, rather than one taken off again
+/// at every cycle.
+pub fn certifiable_entries(
+    root: &Path,
+    verified: &[VerifiedLocalEntry],
+    left_out: &BTreeSet<PathBuf>,
+) -> Vec<VerifiedLocalEntry> {
+    verified
+        .iter()
+        .filter(|entry| !left_out.contains(&root.join(&entry.relative_path)))
+        .cloned()
+        .collect()
 }
 
 /// Win32 `FILE_ATTRIBUTE_NORMAL` constant (`0x80`).
