@@ -12689,7 +12689,7 @@ pub async fn provider_compare_directories(
     // takes the serial walk) and the names the server holds more than once; only
     // the shared walker reports the other unseen paths, since the serial walk
     // fails the whole compare on the first directory that does not list.
-    let mut remote_boundaries = crate::sync_core::ScanBoundaries::default();
+    let remote_boundaries: crate::sync_core::ScanBoundaries;
     let list_model = resolve_provider_list_session_model(&state.provider, 8).await;
     if list_model.is_clone_pool() {
         use crate::sync_core::scan::ScanOptions;
