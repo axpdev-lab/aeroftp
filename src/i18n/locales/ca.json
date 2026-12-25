@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "El hash propi de Koofr. Només es compara amb un altre hash de Koofr.",
                 "github-blob-sha": "L'SHA-1 del blob de git, calculat sobre una capçalera git més el contingut, de manera que no coincideix amb un SHA-1 simple del mateix fitxer.",
                 "immich-asset-checksum": "La suma de verificació de l'element que Immich registra en pujar-lo.",
+                "dosya-multipart": "Dosya desa el SHA-256 només dels fitxers pujats en una sola petició (fins a 50 MiB). Un fitxer pujat per parts no té resum.",
                 "crypt-overlay-ciphertext": "El hash cobreix els bytes xifrats desats al servidor.",
                 "scp-shell-digests": "El calcula el host remot amb sha256sum o md5sum a través d'un canal SSH: els bytes es llegeixen al servidor i no se us envien mai. Cada resum només s'ofereix quan el host té l'eina corresponent."
             },

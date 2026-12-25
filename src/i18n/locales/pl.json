@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Własny skrót Koofra. Można go porównywać tylko z innym skrótem Koofra.",
                 "github-blob-sha": "SHA-1 blobu git, obliczany z nagłówka git i zawartości, więc nie zgadza się ze zwykłym SHA-1 tego samego pliku.",
                 "immich-asset-checksum": "Suma kontrolna zasobu zapisywana przez Immich w chwili wysłania.",
+                "dosya-multipart": "Dosya przechowuje SHA-256 tylko dla plików przesłanych jednym żądaniem (do 50 MiB). Plik przesłany w częściach nie ma skrótu.",
                 "crypt-overlay-ciphertext": "Skrót obejmuje zaszyfrowane bajty przechowywane na serwerze.",
                 "scp-shell-digests": "Wyliczany przez zdalny host poleceniem sha256sum lub md5sum przez kanał SSH: bajty są czytane na serwerze i nigdy nie są wysyłane do Ciebie. Każda suma kontrolna jest oferowana tylko wtedy, gdy host ma odpowiednie narzędzie."
             },

@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofrova lastna kontrolna vsota. Primerja se le z drugo Koofrovo kontrolno vsoto.",
                 "github-blob-sha": "SHA-1 gitovega bloba, izračunan nad glavo git in vsebino, zato se ne ujema z navadnim SHA-1 iste datoteke.",
                 "immich-asset-checksum": "Kontrolna vsota gradiva, ki jo Immich zabeleži ob nalaganju.",
+                "dosya-multipart": "Dosya hrani SHA-256 samo za datoteke, naložene z eno zahtevo (do 50 MiB). Datoteka, naložena po delih, nima zgoščene vrednosti.",
                 "crypt-overlay-ciphertext": "Kontrolna vsota zajema šifrirane bajte, shranjene na strežniku.",
                 "scp-shell-digests": "Izračuna ga oddaljeni gostitelj z ukazom sha256sum ali md5sum prek kanala SSH: bajti se berejo na strežniku in vam nikoli niso poslani. Vsak povzetek je na voljo le, če ima gostitelj ustrezno orodje."
             },

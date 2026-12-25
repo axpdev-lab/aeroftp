@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Hash milik Koofr sendiri. Ia hanya bisa dibandingkan dengan hash Koofr lainnya.",
                 "github-blob-sha": "SHA-1 blob git, dihitung atas header git ditambah isinya, sehingga tidak cocok dengan SHA-1 biasa dari berkas yang sama.",
                 "immich-asset-checksum": "Checksum aset yang dicatat Immich pada saat unggah.",
+                "dosya-multipart": "Dosya menyimpan SHA-256 hanya untuk berkas yang diunggah dalam satu permintaan (hingga 50 MiB). Berkas yang diunggah per bagian tidak memiliki digest.",
                 "crypt-overlay-ciphertext": "Hash mencakup bita terenkripsi yang tersimpan di server.",
                 "scp-shell-digests": "Dihitung oleh host jarak jauh dengan sha256sum atau md5sum melalui kanal SSH: bita dibaca di server dan tidak pernah dikirimkan kepada Anda. Setiap digest hanya ditawarkan jika host memiliki alat yang sesuai."
             },

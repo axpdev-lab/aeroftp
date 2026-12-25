@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofrs egen hash. Den kan bare sammenlignes med en annen Koofr-hash.",
                 "github-blob-sha": "SHA-1 for git-bloben, beregnet over et git-hode pluss innholdet, så den stemmer ikke med en vanlig SHA-1 av samme fil.",
                 "immich-asset-checksum": "Kontrollsummen for elementet som Immich registrerer ved opplasting.",
+                "dosya-multipart": "Dosya lagrer SHA-256 bare for filer som er lastet opp i én forespørsel (opptil 50 MiB). En fil som er lastet opp i deler, har ingen kontrollsum.",
                 "crypt-overlay-ciphertext": "Kontrollsummen dekker de krypterte bytene som ligger på serveren.",
                 "scp-shell-digests": "Beregnes av fjernverten med sha256sum eller md5sum over en SSH-kanal: bytene leses på serveren og sendes aldri til deg. Hver kontrollsum tilbys bare hvis verten har det tilhørende verktøyet."
             },

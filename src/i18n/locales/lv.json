@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofr paša jaucējsumma. To var salīdzināt tikai ar citu Koofr jaucējsummu.",
                 "github-blob-sha": "git bloba SHA-1, kas aprēķināta no git galvenes un satura, tāpēc tā nesakrīt ar tā paša faila parasto SHA-1.",
                 "immich-asset-checksum": "Vienuma kontrolsumma, ko Immich reģistrē augšupielādes brīdī.",
+                "dosya-multipart": "Dosya glabā SHA-256 tikai failiem, kas augšupielādēti vienā pieprasījumā (līdz 50 MiB). Pa daļām augšupielādētam failam jaucējvērtības nav.",
                 "crypt-overlay-ciphertext": "Jaucējsumma aptver serverī glabātos šifrētos baitus.",
                 "scp-shell-digests": "To aprēķina attālinātais resursdators ar sha256sum vai md5sum pa SSH kanālu: baiti tiek lasīti serverī un nekad netiek sūtīti jums. Katra kontrolsumma tiek piedāvāta tikai tad, ja resursdatoram ir attiecīgais rīks."
             },

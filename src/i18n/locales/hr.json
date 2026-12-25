@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofrov vlastiti hash. Uspoređuje se samo s drugim Koofrovim hashom.",
                 "github-blob-sha": "SHA-1 git bloba, izračunat nad git zaglavljem i sadržajem, pa se ne podudara s običnim SHA-1 iste datoteke.",
                 "immich-asset-checksum": "Kontrolni zbroj stavke koji Immich bilježi pri prijenosu.",
+                "dosya-multipart": "Dosya sprema SHA-256 samo za datoteke prenesene jednim zahtjevom (do 50 MiB). Datoteka prenesena u dijelovima nema sažetak.",
                 "crypt-overlay-ciphertext": "Otisak pokriva šifrirane bajtove pohranjene na poslužitelju.",
                 "scp-shell-digests": "Računa ga udaljeni domaćin naredbom sha256sum ili md5sum preko SSH kanala: bajtovi se čitaju na poslužitelju i nikad vam se ne šalju. Svaki se sažetak nudi samo ako domaćin ima odgovarajući alat."
             },

@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Hashul propriu al Koofr. Se compară doar cu un alt hash Koofr.",
                 "github-blob-sha": "SHA-1-ul blobului git, calculat asupra unui antet git împreună cu conținutul, deci nu se potrivește cu un SHA-1 simplu al aceluiași fișier.",
                 "immich-asset-checksum": "Suma de control a elementului pe care Immich o înregistrează la încărcare.",
+                "dosya-multipart": "Dosya păstrează SHA-256 doar pentru fișierele încărcate într-o singură cerere (până la 50 MiB). Un fișier încărcat pe părți nu are sumă de control.",
                 "crypt-overlay-ciphertext": "Hash-ul acoperă octeții criptați stocați pe server.",
                 "scp-shell-digests": "Calculat de gazda la distanță cu sha256sum sau md5sum printr-un canal SSH: octeții sunt citiți pe server și nu îți sunt trimiși niciodată. Fiecare rezumat este oferit doar dacă gazda are instrumentul corespunzător."
             },

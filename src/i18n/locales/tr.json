@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofr'un kendi karması. Yalnızca başka bir Koofr karmasıyla karşılaştırılır.",
                 "github-blob-sha": "git blob SHA-1'i, bir git başlığı ile içeriğin üzerinden hesaplanır, bu yüzden aynı dosyanın düz SHA-1'iyle eşleşmez.",
                 "immich-asset-checksum": "Immich'in yükleme sırasında kaydettiği öğe sağlama toplamı.",
+                "dosya-multipart": "Dosya, SHA-256 değerini yalnızca tek istekte yüklenen dosyalar için saklar (50 MiB'a kadar). Parçalar hâlinde yüklenen bir dosyanın özeti yoktur.",
                 "crypt-overlay-ciphertext": "Karma, sunucuda saklanan şifreli baytları kapsar.",
                 "scp-shell-digests": "Uzak makine tarafından bir SSH kanalı üzerinden sha256sum veya md5sum ile hesaplanır: baytlar sunucuda okunur, size hiç gönderilmez. Her özet yalnızca makinede ilgili araç varsa sunulur."
             },

@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Nuosava Koofr maiša. Ji lyginama tik su kita Koofr maiša.",
                 "github-blob-sha": "git blobo SHA-1, apskaičiuota nuo git antraštės ir turinio, todėl ji nesutampa su paprasta to paties failo SHA-1.",
                 "immich-asset-checksum": "Elemento kontrolinė suma, kurią Immich užfiksuoja įkėlimo metu.",
+                "dosya-multipart": "„Dosya“ saugo SHA-256 tik failams, įkeltiems viena užklausa (iki 50 MiB). Dalimis įkeltas failas santraukos neturi.",
                 "crypt-overlay-ciphertext": "Maiša apima serveryje saugomus užšifruotus baitus.",
                 "scp-shell-digests": "Apskaičiuoja nuotolinis kompiuteris komanda sha256sum arba md5sum per SSH kanalą: baitai skaitomi serveryje ir niekada jums nesiunčiami. Kiekviena kontrolinė suma pateikiama tik tada, kai kompiuteryje yra atitinkama priemonė."
             },

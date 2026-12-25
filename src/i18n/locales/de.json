@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofrs eigener Hash. Er lässt sich nur mit einem anderen Koofr-Hash vergleichen.",
                 "github-blob-sha": "Die SHA-1 des git-Blobs, berechnet über einen git-Header plus den Inhalt, sie entspricht daher nicht einer einfachen SHA-1 derselben Datei.",
                 "immich-asset-checksum": "Die Prüfsumme des Assets, die Immich beim Hochladen festhält.",
+                "dosya-multipart": "Dosya speichert den SHA-256 nur für Dateien, die in einer einzigen Anfrage hochgeladen wurden (bis 50 MiB). Eine in Teilen hochgeladene Datei hat keine Prüfsumme.",
                 "crypt-overlay-ciphertext": "Die Prüfsumme deckt die verschlüsselten Bytes ab, die auf dem Server liegen.",
                 "scp-shell-digests": "Vom entfernten Host mit sha256sum oder md5sum über einen SSH-Kanal berechnet: Die Bytes werden auf dem Server gelesen und nie an Sie gesendet. Jede Prüfsumme wird nur angeboten, wenn der Host das zugehörige Tool hat."
             },

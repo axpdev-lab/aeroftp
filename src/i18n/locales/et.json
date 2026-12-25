@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofri enda räsi. Seda saab võrrelda ainult teise Koofri räsiga.",
                 "github-blob-sha": "git-blobi SHA-1, arvutatud git-päise ja sisu põhjal, seega ei klapi see sama faili tavalise SHA-1-ga.",
                 "immich-asset-checksum": "Üksuse kontrollsumma, mille Immich üleslaadimisel kirja paneb.",
+                "dosya-multipart": "Dosya salvestab SHA-256 ainult ühe päringuga üles laaditud failidele (kuni 50 MiB). Osadena üles laaditud failil räsi ei ole.",
                 "crypt-overlay-ciphertext": "Räsi katab serveris hoitavaid krüpteeritud baite.",
                 "scp-shell-digests": "Arvutab kaugmasin käsuga sha256sum või md5sum üle SSH-kanali: baite loetakse serveris ja neid ei saadeta kunagi teile. Iga räsi pakutakse ainult siis, kui masinal on vastav tööriist."
             },

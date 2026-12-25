@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "O hash próprio do Koofr. Só se compara com outro hash do Koofr.",
                 "github-blob-sha": "O SHA-1 do blob git, calculado sobre um cabeçalho git mais o conteúdo, pelo que não corresponde a um SHA-1 simples do mesmo arquivo.",
                 "immich-asset-checksum": "O checksum do recurso que o Immich registra no momento do envio.",
+                "dosya-multipart": "O Dosya guarda o SHA-256 apenas dos ficheiros enviados num único pedido (até 50 MiB). Um ficheiro enviado em partes não tem resumo.",
                 "crypt-overlay-ciphertext": "O hash cobre os bytes cifrados salvos no servidor.",
                 "scp-shell-digests": "Calculado pelo host remoto com sha256sum ou md5sum através de um canal SSH: os bytes são lidos no servidor, nunca enviados para si. Cada resumo só é oferecido se o host tiver a respetiva ferramenta."
             },

@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofrs eigen hash. Hij is alleen te vergelijken met een andere Koofr-hash.",
                 "github-blob-sha": "De SHA-1 van de git-blob, berekend over een git-header plus de inhoud, en dus niet gelijk aan een gewone SHA-1 van hetzelfde bestand.",
                 "immich-asset-checksum": "De controlesom van het item die Immich bij het uploaden vastlegt.",
+                "dosya-multipart": "Dosya bewaart de SHA-256 alleen voor bestanden die in één verzoek zijn geüpload (tot 50 MiB). Een bestand dat in delen is geüpload, heeft geen controlesom.",
                 "crypt-overlay-ciphertext": "De hash dekt de versleutelde bytes die op de server staan.",
                 "scp-shell-digests": "Berekend door de externe host met sha256sum of md5sum via een SSH-kanaal: de bytes worden op de server gelezen en nooit naar u gestuurd. Elke controlesom wordt alleen aangeboden als de host het bijbehorende hulpprogramma heeft."
             },

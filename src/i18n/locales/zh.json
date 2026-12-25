@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Koofr 自有的哈希。只能与另一个 Koofr 哈希比对。",
                 "github-blob-sha": "git blob 的 SHA-1，基于 git 头部加内容计算，因此与同一文件的普通 SHA-1 并不相同。",
                 "immich-asset-checksum": "Immich 在上传时记录的资源校验和。",
+                "dosya-multipart": "Dosya 仅为通过单个请求上传的文件（最大 50 MiB）存储 SHA-256。分段上传的文件没有摘要。",
                 "crypt-overlay-ciphertext": "摘要覆盖的是存储在服务器上的加密字节。",
                 "scp-shell-digests": "由远程主机通过 SSH 通道用 sha256sum 或 md5sum 计算：字节在服务器上读取，绝不会发送给您。仅当主机具有相应工具时，才会提供对应的摘要。"
             },

@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "A Koofr saját hashe. Csak egy másik Koofr hashsel vethető össze.",
                 "github-blob-sha": "A git blob SHA-1 értéke, amelyet egy git fejlécre és a tartalomra számítanak, ezért nem egyezik ugyanannak a fájlnak az egyszerű SHA-1 értékével.",
                 "immich-asset-checksum": "Az elem ellenőrzőösszege, amelyet az Immich a feltöltéskor rögzít.",
+                "dosya-multipart": "A Dosya csak az egyetlen kérésben feltöltött fájlok SHA-256 értékét tárolja (legfeljebb 50 MiB). A részletekben feltöltött fájlnak nincs ellenőrzőösszege.",
                 "crypt-overlay-ciphertext": "A lenyomat a kiszolgálón tárolt titkosított bájtokra vonatkozik.",
                 "scp-shell-digests": "A távoli gép számítja ki sha256sum vagy md5sum paranccsal egy SSH-csatornán: a bájtokat a kiszolgáló olvassa be, és soha nem küldi el Önnek. Minden ellenőrzőösszeg csak akkor érhető el, ha a gépen megvan a hozzá tartozó eszköz."
             },

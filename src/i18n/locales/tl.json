@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Sariling hash ng Koofr. Maihahambing lang ito sa ibang hash ng Koofr.",
                 "github-blob-sha": "Ito ang SHA-1 ng git blob, na kinakalkula mula sa isang git header kasama ang nilalaman, kaya hindi ito tumutugma sa payak na SHA-1 ng parehong file.",
                 "immich-asset-checksum": "Ang checksum ng asset na itinatala ng Immich sa oras ng pag-upload.",
+                "dosya-multipart": "Iniimbak lang ng Dosya ang SHA-256 para sa mga file na na-upload sa iisang request (hanggang 50 MiB). Walang digest ang file na na-upload nang bahagi-bahagi.",
                 "crypt-overlay-ciphertext": "Sumasaklaw ang digest sa mga naka-encrypt na byte na nakaimbak sa server.",
                 "scp-shell-digests": "Kinakalkula ng malayong host gamit ang sha256sum o md5sum sa isang SSH channel: binabasa ang mga byte sa server at hindi kailanman ipinapadala sa iyo. Iniaalok lang ang bawat digest kung nasa host ang kaukulang tool."
             },

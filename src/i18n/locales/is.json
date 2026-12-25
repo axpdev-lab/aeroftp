@@ -4103,6 +4103,7 @@
                 "koofr-proprietary": "Eigið tætigildi Koofr. Það er aðeins hægt að bera það saman við annað Koofr-tætigildi.",
                 "github-blob-sha": "SHA-1 git-blobsins, reiknað yfir git-haus og innihaldið, svo það passar ekki við venjulegt SHA-1 sömu skráar.",
                 "immich-asset-checksum": "Tékksumma efnisins sem Immich skráir við upphleðslu.",
+                "dosya-multipart": "Dosya geymir SHA-256 aðeins fyrir skrár sem hlaðið er upp í einni beiðni (allt að 50 MiB). Skrá sem hlaðið er upp í hlutum hefur enga tætisummu.",
                 "crypt-overlay-ciphertext": "Tætigildið nær yfir dulkóðuðu bætin sem geymd eru á þjóninum.",
                 "scp-shell-digests": "Reiknað af fjarvélinni með sha256sum eða md5sum um SSH-rás: bætin eru lesin á þjóninum og eru aldrei send til þín. Hvert tætigildi er aðeins í boði þegar vélin hefur samsvarandi verkfæri."
             },
