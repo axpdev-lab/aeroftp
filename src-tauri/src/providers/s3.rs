@@ -113,13 +113,6 @@ fn carried_object_headers(
     Ok(carried)
 }
 
-/// Whether a HEAD says that the object has tags.
-fn has_tags(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .get("x-amz-tagging-count")
-        .is_some_and(|count| count.as_bytes() != b"0")
-}
-
 /// How many tags a HEAD says its object has; `None` when it does not say,
 /// which on some servers happens with tags too.
 fn tag_count(headers: &reqwest::header::HeaderMap) -> Option<usize> {
@@ -4338,15 +4331,8 @@ impl S3Provider {
                 "the answer to an upload does not prove it",
             )
             .await?;
-        // From here the destination exists: a failure says so. Some servers
-        // take the tags of an upload and drop them without a word.
-        if tagged.is_some_and(|count| count > 0) && copy.tags != tagged {
-            let shown_to = shown_path(to, &self.sent_secrets());
-            return Err(ProviderError::Other(format!(
-                "{shown} was copied to {shown_to}, but the server does not show its tags there: \
-                 the source is kept, so the object now exists under both names"
-            )));
-        }
+        // From here the destination exists: a failure says so.
+        self.refuse_a_copy_without_its_tags(from, to, tagged, copy.tags)?;
         self.marker_source_validations.insert(
             from_key.clone(),
             SourceValidation::Transferred(
@@ -4361,10 +4347,10 @@ impl S3Provider {
         Ok(())
     }
 
-    /// Refuse a rename by transfer that would lose tags unseen: a server can
-    /// keep them and not count them in HEAD, so the copy could not be checked
-    /// before the source is deleted. Only an answer that says there are none
-    /// lets the rename go on. The vendors the table knows to have no
+    /// Refuse a rename by transfer or in parts that would lose tags unseen: a
+    /// server can keep them and not count them in HEAD, so the copy could not
+    /// be checked before the source is deleted. Only an answer that says there
+    /// are none lets the rename go on. The vendors the table knows to have no
     /// CopyObject (Telnyx, Altare) have no tags either, and are not asked.
     async fn refuse_uncounted_tags(&self, from_key: &str) -> Result<(), ProviderError> {
         if !self.vendor_limits().server_copy {
@@ -4821,9 +4807,12 @@ impl S3Provider {
         // T-DEBT-08: source > 5 GiB, single CopyObject would fail with
         // `EntityTooLarge`. Fall through to multipart copy, which has no
         // `metadata-directive: COPY`: the headers and the tags of the source
-        // are read, and written on the copy. Read before anything is written,
-        // since a rename would lose with its source what cannot be read.
-        let (carried, tags) = self.headers_and_tags_to_carry(from).await?;
+        // are read, and sent with the request that begins the copy. Read
+        // before anything is written, since a rename would lose with its
+        // source what cannot be read.
+        let (carried, tagged) = self
+            .headers_and_tags_to_carry(from, record_validation)
+            .await?;
         stop_before_write(observer)?;
         match self
             .server_side_copy_multipart(from_key, to_key, source_size, &carried, observer)
@@ -4835,7 +4824,14 @@ impl S3Provider {
                     .await
             }
             Ok(()) => {
-                self.tag_the_copy(from, to, &tags).await?;
+                if tagged.is_some_and(|count| count > 0) {
+                    // An answer that cannot be read shows no tags.
+                    let shown = match self.s3_request(Method::HEAD, to_key, None, None).await {
+                        Ok(head) if head.status() == StatusCode::OK => tag_count(head.headers()),
+                        _ => None,
+                    };
+                    self.refuse_a_copy_without_its_tags(from, to, tagged, shown)?;
+                }
                 record_copy(self);
                 Ok(())
             }
@@ -4843,13 +4839,17 @@ impl S3Provider {
         }
     }
 
-    /// What a copy that is not a CopyObject has to write again: the headers of
-    /// `from` ([`carried_object_headers`]) and its tags, which a HEAD only
-    /// counts.
+    /// What a copy in parts has to send again: the headers of `from`
+    /// ([`carried_object_headers`]) and its tags, as the `x-amz-tagging`
+    /// header, so that they are stored with the copy and never land on an
+    /// object another client put there meanwhile. Next to them, how many tags
+    /// the HEAD of `from` counts. A rename asks for tags that are not counted
+    /// ([`Self::refuse_uncounted_tags`]).
     async fn headers_and_tags_to_carry(
         &self,
         from: &str,
-    ) -> Result<(HashMap<String, String>, HashMap<String, String>), ProviderError> {
+        renames: bool,
+    ) -> Result<(HashMap<String, String>, Option<usize>), ProviderError> {
         let from_key = from.trim_start_matches('/');
         let head = self.s3_request(Method::HEAD, from_key, None, None).await?;
         let shown = || shown_path(from, &self.sent_secrets());
@@ -4865,34 +4865,40 @@ impl S3Provider {
         }
         // Not `NotSupported`: that would send the copy down and up again,
         // which loses the same header without a word.
-        let carried = carried_object_headers(head.headers(), &self.sent_secrets())
+        let mut carried = carried_object_headers(head.headers(), &self.sent_secrets())
             .map_err(|e| ProviderError::TransferFailed(e.to_string()))?;
-        let tags = match has_tags(head.headers()) {
-            true => self.get_object_tags(from).await?,
-            false => HashMap::new(),
-        };
-        Ok((carried, tags))
+        let tagged = tag_count(head.headers());
+        match tagged {
+            Some(0) => {}
+            Some(_) => {
+                let tags = self.get_object_tags(from).await?;
+                carried.insert("x-amz-tagging".to_string(), tagging_header(&tags));
+            }
+            None if renames => self.refuse_uncounted_tags(from_key).await?,
+            None => {}
+        }
+        Ok((carried, tagged))
     }
 
-    /// Write the tags of `from` on its finished copy `to`. The copy exists by
-    /// then, so a failure says so.
-    async fn tag_the_copy(
+    /// Refuse to go on from a finished copy `to` that shows another number of
+    /// tags than `from`: some servers take the tags of an upload and drop them
+    /// without a word. The copy exists by then, so the error says so.
+    fn refuse_a_copy_without_its_tags(
         &self,
         from: &str,
         to: &str,
-        tags: &HashMap<String, String>,
+        tagged: Option<usize>,
+        shown: Option<usize>,
     ) -> Result<(), ProviderError> {
-        if tags.is_empty() {
+        if tagged.is_none_or(|count| count == 0) || shown == tagged {
             return Ok(());
         }
-        self.set_object_tags(to, tags).await.map_err(|e| {
-            let sent = self.sent_secrets();
-            let (shown, shown_to) = (shown_path(from, &sent), shown_path(to, &sent));
-            ProviderError::Other(format!(
-                "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
-                 is kept, so the object now exists under both names"
-            ))
-        })
+        let sent = self.sent_secrets();
+        let (from, to) = (shown_path(from, &sent), shown_path(to, &sent));
+        Err(ProviderError::Other(format!(
+            "{from} was copied to {to}, but the server does not show its tags there: the source \
+             is kept, so the object now exists under both names"
+        )))
     }
 
     /// Settle a copy whose 2xx answer does not say that it was made
@@ -20765,7 +20771,7 @@ mod tests {
     }
 
     /// A server with an object of 6 GiB that has headers, metadata and tags,
-    /// and refuses to write the tags of a copy named `untagged`.
+    /// and drops the tags of a copy named `untagged`.
     fn a_large_tagged_object(line: &str) -> ScriptedAnswer {
         match line {
             "HEAD big.bin" => (
@@ -20788,12 +20794,20 @@ mod tests {
                 vec![],
                 "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>",
             ),
-            "PUT untagged.bin?tagging=" => (403, vec![], ""),
+            "HEAD untagged.bin" => (
+                200,
+                vec![("content-length", "6442450944"), ("etag", "\"copy-1\"")],
+                "",
+            ),
             // The copy, looked for only after it is made: whether the name is
             // free is asked with a listing.
             line if line.starts_with("HEAD ") => (
                 200,
-                vec![("content-length", "6442450944"), ("etag", "\"copy-1\"")],
+                vec![
+                    ("content-length", "6442450944"),
+                    ("etag", "\"copy-1\""),
+                    ("x-amz-tagging-count", "1"),
+                ],
                 "",
             ),
             line if line.starts_with("GET ") => (200, vec![], "<ListBucketResult/>"),
@@ -20817,8 +20831,8 @@ mod tests {
 
     /// Past 5 GiB the copy is made in parts, which carry nothing of the
     /// source: a rename then deleted the only object with its metadata, its
-    /// headers and its tags. They are written on the copy, by a rename and by
-    /// a plain copy.
+    /// headers and its tags. They are sent with the copy, by a rename and by a
+    /// plain copy, and no second request writes the tags.
     #[tokio::test]
     async fn a_copy_in_parts_keeps_the_headers_the_metadata_and_the_tags() {
         for renames in [true, false] {
@@ -20839,6 +20853,7 @@ mod tests {
                 ("content-disposition", "attachment"),
                 ("x-amz-meta-mtime", "1600000000.5"),
                 ("x-amz-meta-owner", "ale"),
+                ("x-amz-tagging", "team=blue"),
             ] {
                 assert_eq!(
                     begun.headers.get(name).map(String::as_str),
@@ -20847,34 +20862,86 @@ mod tests {
                 );
             }
             let at = |line: &str| log.iter().position(|r| r.line == line);
-            let tagged = at("PUT moved.bin?tagging=");
-            assert!(tagged.is_some(), "rename {renames}: {log:?}");
+            assert_eq!(at("PUT moved.bin?tagging="), None, "{log:?}");
+            let checked = at("HEAD moved.bin");
+            assert!(checked.is_some(), "rename {renames}: {log:?}");
             let deleted = at("DELETE big.bin");
             assert_eq!(deleted.is_some(), renames, "{log:?}");
-            assert!(!renames || tagged < deleted, "{log:?}");
+            assert!(!renames || checked < deleted, "{log:?}");
         }
     }
 
-    /// Tags the server refuses to write would be lost with the source, so a
-    /// rename keeps it, and says that the copy is there.
+    /// Tags the server drops would be lost with the source, so a rename keeps
+    /// it, and says that the copy is there.
     #[tokio::test]
-    async fn a_large_rename_whose_tags_are_refused_keeps_its_source() {
+    async fn a_large_rename_whose_tags_are_dropped_keeps_its_source() {
         let (mut provider, log) = scripted_s3(a_large_tagged_object).await;
         let error = provider
             .rename("/big.bin", "/untagged.bin")
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("its tags were not"), "{error}");
+        assert!(error.contains("does not show its tags there"), "{error}");
         let log = log.lock().unwrap().clone();
         assert!(
-            log.iter().any(|r| r.line == "PUT untagged.bin?tagging="),
+            log.iter().any(|r| r.line == "POST untagged.bin?uploads="),
             "{log:?}"
         );
         assert!(
             !log.iter().any(|r| r.line.starts_with("DELETE ")),
             "{log:?}"
         );
+    }
+
+    /// Where the HEAD does not count tags, a large rename asks for them before
+    /// it writes: it goes on when there are none, and is refused when there
+    /// are, or when the answer does not tell. A plain copy deletes nothing and
+    /// does not ask.
+    #[tokio::test]
+    async fn a_large_rename_asks_for_tags_that_are_not_counted() {
+        const NONE: &str = "<Tagging><TagSet/></Tagging>";
+        const ONE: &str =
+            "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>";
+        for (renames, status, body, goes_on) in [
+            (true, 200, NONE, true),
+            (true, 501, "", true),
+            (true, 200, ONE, false),
+            (true, 403, "", false),
+            (false, 403, "", true),
+        ] {
+            let case = format!("rename {renames}, HTTP {status} {body}");
+            let (mut provider, log) = scripted_s3(move |line| match line {
+                "GET big.bin?tagging=" => (status, vec![], body),
+                line => {
+                    let (status, mut headers, body) = a_large_tagged_object(line);
+                    headers.retain(|(name, _)| *name != "x-amz-tagging-count");
+                    (status, headers, body)
+                }
+            })
+            .await;
+            let outcome = match renames {
+                true => provider.rename("/big.bin", "/moved.bin").await,
+                false => provider.server_side_copy("/big.bin", "/moved.bin").await,
+            };
+            let log = log.lock().unwrap().clone();
+            assert_eq!(outcome.is_ok(), goes_on, "{case}: {outcome:?}");
+            let sent = |line: &str| log.iter().filter(|r| r.line == line).count();
+            assert_eq!(
+                sent("GET big.bin?tagging="),
+                usize::from(renames),
+                "{case}: {log:?}"
+            );
+            assert_eq!(
+                sent("POST moved.bin?uploads="),
+                usize::from(goes_on),
+                "{case}: {log:?}"
+            );
+            assert_eq!(
+                sent("DELETE big.bin"),
+                usize::from(renames && goes_on),
+                "{case}: {log:?}"
+            );
+        }
     }
 
     /// A rename deletes its source after the copy, so every tag arrives as it
