@@ -4471,7 +4471,10 @@ impl CloudService {
                 } else {
                     format!("{}/{}", relative_prefix, entry.name)
                 };
-                let child_path = format!("{}/{}", current_path, entry.name);
+                // The chosen folder may end with `/` (the setup window writes it
+                // so). A second one is harmless on a disk but, where a path is
+                // an object's key, names another object.
+                let child_path = format!("{}/{}", current_path.trim_end_matches('/'), entry.name);
                 use crate::sync_core::WalkStep;
                 match scope.locate(&current_path, &child_path) {
                     WalkStep::Follow => {}
@@ -4571,7 +4574,7 @@ impl CloudService {
                         relative_path.clone(),
                         FileInfo {
                             name: entry.name.clone(),
-                            path: format!("{}/{}", current_path, entry.name),
+                            path: child_path.clone(),
                             size: entry.size,
                             modified: entry
                                 .modified

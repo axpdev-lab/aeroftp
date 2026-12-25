@@ -24,6 +24,8 @@ const SYNCED_AT: i64 = 1_700_000_000;
 
 #[derive(Default)]
 struct RemoteState {
+    /// A listing names the folders too.
+    lists_dirs: bool,
     /// Path -> (bytes, mtime in Unix seconds).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     cwd: String,
@@ -137,8 +139,13 @@ impl StorageProvider for MemRemote {
         let path = if path == "." {
             state.cwd.as_str()
         } else {
-            path
+            path.trim_end_matches('/')
         };
+        let folders = state
+            .dirs
+            .iter()
+            .filter(|p| state.lists_dirs && !p.is_empty() && parent_of(p) == path)
+            .map(|p| RemoteEntry::directory(p.rsplit('/').next().unwrap().to_string(), p.clone()));
         let copies = state
             .twice
             .iter()
@@ -167,6 +174,7 @@ impl StorageProvider for MemRemote {
                 entry
             })
             .chain(copies)
+            .chain(folders)
             .collect();
         Ok(entries)
     }
@@ -175,6 +183,7 @@ impl StorageProvider for MemRemote {
     }
     async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
         let mut state = self.state();
+        let path = path.trim_end_matches('/');
         if state.dirs.contains(path) {
             state.cwd = path.to_string();
             Ok(())
@@ -4049,4 +4058,52 @@ async fn an_edit_of_a_file_downloaded_from_s3_is_sent_through_the_overlays() {
         assert_eq!((result.uploaded, result.conflicts), (1, 0), "{label}");
         assert_eq!(remote.state().uploads, [wire.clone(), wire], "{label}");
     }
+}
+
+/// The setup window writes the chosen folder with a last `/`. A full scan then
+/// asked S3 for `cloud//both.txt`, another object, and downloaded nothing. The
+/// paths are the same with and without it, below the folder and at the root.
+#[test]
+fn a_chosen_folder_that_ends_with_a_slash_names_the_same_objects() {
+    with_isolated_index(async {
+        for (chosen, folder) in [("/cloud/", "/cloud"), ("/cloud", "/cloud"), ("/", "")] {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                remote_folder: chosen.to_string(),
+                ..pair(root.path())
+            };
+            let (both, inner) = (format!("{folder}/both.txt"), format!("{folder}/sub/in.txt"));
+            let mut remote = MemRemote::new();
+            remote.put(&both, b"v1", SYNCED_AT);
+            remote.put(&inner, b"v1", SYNCED_AT);
+            {
+                let mut state = remote.state();
+                state.kind = Some(ProviderType::S3);
+                state.lists_dirs = true;
+                state.dirs = BTreeSet::from([folder.to_string(), format!("{folder}/sub")]);
+            }
+            let svc = CloudService::new();
+            svc.init(config).await;
+
+            let first = svc.perform_full_sync_with_provider(&mut remote).await;
+            let first = first.unwrap();
+            assert!(first.errors.is_empty(), "{chosen}: {:?}", first.errors);
+            let mut asked = remote.state().downloads.clone();
+            asked.sort();
+            assert_eq!(asked, [both.clone(), inner.clone()], "{chosen}");
+            for name in ["both.txt", "sub/in.txt"] {
+                let here = std::fs::read(root.path().join(name)).unwrap();
+                assert_eq!(here, b"v1", "{chosen}: {name}");
+            }
+
+            std::fs::write(root.path().join("sub/in.txt"), b"edited here").unwrap();
+            let second = svc.perform_full_sync_with_provider(&mut remote).await;
+            let second = second.unwrap();
+            assert!(second.errors.is_empty(), "{chosen}: {:?}", second.errors);
+            assert_eq!(second.conflicts, 0, "{chosen}");
+            let state = remote.state();
+            assert_eq!(state.downloads.len(), 2, "{chosen}: nothing comes again");
+            assert_eq!(state.uploads, [inner], "{chosen}");
+        }
+    });
 }
