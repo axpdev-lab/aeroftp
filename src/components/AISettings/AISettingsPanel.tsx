@@ -136,6 +136,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
         name: model?.name || '',
         displayName: model?.displayName || '',
         maxTokens: model?.maxTokens || 4096,
+        maxTokensChosen: model?.maxTokensChosen ?? false,
         maxContextTokens: model?.maxContextTokens ?? 0,
         supportsStreaming: model?.supportsStreaming ?? true,
         supportsTools: model?.supportsTools ?? false,
@@ -165,6 +166,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                 name,
                 displayName: spec.displayName,
                 maxTokens: spec.maxTokens,
+                maxTokensChosen: false,
                 maxContextTokens: spec.maxContextTokens,
                 supportsStreaming: spec.supportsStreaming,
                 supportsTools: spec.supportsTools,
@@ -219,6 +221,8 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                                 setFormData({
                                     ...formData,
                                     maxTokens: parseInt(e.target.value) || 4096,
+                                    // An emptied field goes back to the starting value, which is no choice.
+                                    maxTokensChosen: parseInt(e.target.value) > 0,
                                 })
                             }
                             className="w-full px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"

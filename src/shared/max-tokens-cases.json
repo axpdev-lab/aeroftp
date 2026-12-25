@@ -1,6 +1,7 @@
 {
   "_doc": [
     "One case table for the Max Tokens of a request, run by the TS tests (src/components/DevTools/aiChatMaxTokens.test.ts) and the Rust tests (src-tauri/src/ai_max_tokens.rs), so the app and the CLI agent ask for the same number.",
+    "`chosen` is the mark the model editor leaves when the user writes Max Tokens.",
     "The preset is 4096 in every case. A field that is not there is not saved."
   ],
   "cases": [
@@ -235,6 +236,66 @@
       "saved": 16384,
       "general": 8192,
       "want": 8192
+    },
+    {
+      "name": "the catalog value written by hand is a choice",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "chosen": true,
+      "general": 4096,
+      "want": 128000
+    },
+    {
+      "name": "the old value of Gemini 2.5 written by hand is a choice",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "saved": 8192,
+      "chosen": true,
+      "general": 32768,
+      "want": 8192
+    },
+    {
+      "name": "the starting value written by hand on an unknown model is a choice",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-not-in-the-catalog",
+      "saved": 4096,
+      "chosen": true,
+      "general": 8192,
+      "want": 4096
+    },
+    {
+      "name": "and on a custom endpoint",
+      "provider": "custom",
+      "base_url": "https://llm.example/v1",
+      "model": "gpt-4o",
+      "saved": 4096,
+      "chosen": true,
+      "general": 8192,
+      "want": 4096
+    },
+    {
+      "name": "the ceiling of the provider written by hand is a choice",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/model",
+      "saved": 65536,
+      "chosen": true,
+      "ceiling": 65536,
+      "general": 4096,
+      "want": 65536
+    },
+    {
+      "name": "a choice past the catalog is still cut to it",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 500000,
+      "chosen": true,
+      "want": 128000
     }
   ],
   "fit": [

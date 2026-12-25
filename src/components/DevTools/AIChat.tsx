@@ -2578,7 +2578,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 throw new Error('No AI providers configured. Click ⚙️ to add one.');
             }
             // Read before the models are completed: what is filled in there was not set by the user.
-            const savedMaxTokens = new Map((settings.models ?? []).map(model => [model.id, model.maxTokens]));
+            const savedMaxTokens = new Map((settings.models ?? []).map(({ id, maxTokens, maxTokensChosen }) => [id, { saved: maxTokens, chosen: maxTokensChosen }]));
             settings.models = reconcileProviderModels(settings.models, settings.providers);
             setCachedAiSettings(settings);
 
@@ -2773,7 +2773,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         providerType: activeModel.providerType,
                         baseUrl: provider.baseUrl,
                         model: activeModel.modelName,
-                        saved: savedMaxTokens.get(activeModel.modelId),
+                        ...savedMaxTokens.get(activeModel.modelId),
                         ceiling: modelDef?.providerCapabilities?.maxTokens,
                         general: settings.advancedSettings?.maxTokens,
                         preset: preset.maxTokens,

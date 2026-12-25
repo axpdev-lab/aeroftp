@@ -941,6 +941,7 @@ export interface ModelEditorForm {
     name: string;
     displayName: string;
     maxTokens: number;
+    maxTokensChosen?: boolean;
     maxContextTokens: number;
     supportsStreaming: boolean;
     supportsTools: boolean;
@@ -967,6 +968,7 @@ export function buildSavedModelRecord(args: {
             name,
             displayName: args.form.displayName.trim() || spec.displayName,
             maxTokens: args.form.maxTokens,
+            maxTokensChosen: args.form.maxTokensChosen || undefined,
             maxContextTokens: args.form.maxContextTokens || spec.maxContextTokens,
             isEnabled: args.form.isEnabled,
             isDefault: args.previous?.isDefault ?? false,
@@ -979,6 +981,7 @@ export function buildSavedModelRecord(args: {
         name,
         displayName: args.form.displayName.trim() || spec?.displayName || name,
         maxTokens: args.form.maxTokens,
+        maxTokensChosen: args.form.maxTokensChosen || undefined,
         maxContextTokens: args.form.maxContextTokens || undefined,
         supportsStreaming: args.form.supportsStreaming,
         supportsTools: args.form.supportsTools,

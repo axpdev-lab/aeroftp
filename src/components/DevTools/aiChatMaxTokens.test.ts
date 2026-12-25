@@ -7,11 +7,11 @@ import limits from '../../shared/model-token-limits.json';
 import { MODEL_REGISTRY } from '../../types/aiModelRegistry';
 import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 
-type Case = { name: string; provider: string; base_url: string; model: string; saved?: number; ceiling?: number; general?: number; want: number };
+type Case = { name: string; provider: string; base_url: string; model: string; saved?: number; chosen?: boolean; ceiling?: number; general?: number; want: number };
 
 describe('the Max Tokens of a request', () => {
-    it.each(cases.cases as Case[])('$name', ({ provider, base_url, model, saved, ceiling, general, want }) => {
-        expect(resolveMaxTokens({ providerType: provider, baseUrl: base_url, model, saved, ceiling, general, preset: 4096 })).toBe(want);
+    it.each(cases.cases as Case[])('$name', ({ provider, base_url, model, saved, chosen, ceiling, general, want }) => {
+        expect(resolveMaxTokens({ providerType: provider, baseUrl: base_url, model, saved, chosen, ceiling, general, preset: 4096 })).toBe(want);
     });
 
     it.each(cases.fit)('in the context window: $name', ({ max, context, chars, want }) => {

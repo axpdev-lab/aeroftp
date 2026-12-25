@@ -70,6 +70,9 @@ describe('provider capability discovery', () => {
         expect(moved.maxContextTokens).toBeUndefined();
         expect(resolveModelContext(moved).tokens).toBeLessThan(1000000);
         expect(moved.maxTokens).not.toBe(2048);
+        // The mark of a choice goes with the value it was about.
+        const chosen = resolveProviderModel({ ...model, maxTokensChosen: true }, { ...router, baseUrl: 'https://private.example/v1' });
+        expect(chosen.maxTokensChosen).toBeUndefined();
         const explicit = resolveProviderModel({ name: info.id, maxContextTokens: 16000, maxTokens: 1000 }, router, info) as AIModel;
         expect(resolveProviderModel(explicit, { ...router, baseUrl: 'https://private.example/v1' })).toMatchObject({ maxContextTokens: 16000, maxTokens: 1000 });
     });
@@ -160,6 +163,7 @@ describe('model picker', () => {
 
         it.each([
             ['context window', { maxContextTokens: 64000 }], ['tools', { supportsTools: true }], ['streaming', { supportsStreaming: false }],
+            ['reply limit, at the starting value,', { maxTokensChosen: true }],
         ])('leaves a model alone whose %s the user has set', (_name, choice) => {
             const chosen = { ...start, ...choice };
             expect(refreshUntouchedModel(chosen, provider, { ...says, supportsTools: false })).toEqual(chosen);

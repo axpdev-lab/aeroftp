@@ -252,3 +252,40 @@ it('Detect leaves off the tools the user switched off, on a model saved before t
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
     expect(saved().supportsTools).toBe(false);
 });
+
+it('remembers that the user wrote Max Tokens, even at the value the app fills in', async () => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'openai', baseUrl: 'https://api.openai.com/v1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: 'p', name: 'own-model', displayName: 'Own', maxTokens: 4096, supportsStreaming: true, supportsTools: true,
+        supportsVision: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' }];
+    backend.blob = JSON.stringify(settings);
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await until(() => host.textContent!.includes('Public Fixture'));
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-models')!.click());
+    const write = async (type: string, value: string) => {
+        const input = host.querySelector<HTMLInputElement>(`[aria-label="ai.settings.modelEditorAria"] input[type="${type}"]`)!;
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+    const edit = async (...fields: [string, string][]) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[title="ai.settings.editModelTooltip"]')!.click());
+        for (const [type, value] of fields) await write(type, value);
+        backend.writes = [];
+        await act(async () => button('ai.settings.saveChanges').click());
+        await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+        const { maxTokens, maxTokensChosen } = (JSON.parse(backend.blob) as AISettings).models[0];
+        return [maxTokens, maxTokensChosen];
+    };
+    expect(await edit()).toEqual([4096, undefined]);
+    expect(await edit(['number', '8192'], ['number', '4096'])).toEqual([4096, true]);
+    // A later edit of something else must not forget it.
+    expect(await edit()).toEqual([4096, true]);
+    // An emptied field, and a known name that brings its own value, are no choice.
+    expect(await edit(['number', ''])).toEqual([4096, undefined]);
+    expect(await edit(['number', '2048'], ['text', 'gpt-4o'])).toEqual([16384, undefined]);
+});

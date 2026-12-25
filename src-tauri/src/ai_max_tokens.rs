@@ -55,6 +55,8 @@ static MODEL_LIMITS: LazyLock<HashMap<String, ModelLimits>> = LazyLock::new(|| {
 pub struct SavedLimits {
     /// Max Tokens as saved on the model.
     pub saved: Option<u32>,
+    /// The user wrote it in the model editor.
+    pub chosen: bool,
     /// The output ceiling the provider gave for this model.
     pub ceiling: Option<u32>,
     /// Max Response Length of the general settings.
@@ -122,6 +124,7 @@ impl SavedLimits {
             .unwrap_or(&Value::Null);
         Self {
             saved: positive(&entry["maxTokens"]),
+            chosen: entry["maxTokensChosen"] == true,
             ceiling: positive(&entry["providerCapabilities"]["maxTokens"]),
             general: positive(&settings["advancedSettings"]["maxTokens"]),
             context: positive(&entry["maxContextTokens"]),
@@ -161,10 +164,12 @@ pub fn resolve_max_tokens(
         .min();
     let under_known = |value: u32| known.map_or(value, |known| value.min(known));
     if let Some(saved) = limits.saved {
-        let filled_in = Some(saved) == table
-            || Some(saved) == limits.ceiling
-            || was_filled_in(model, saved)
-            || ((custom || table.is_none()) && saved == DEFAULT_MAX_TOKENS);
+        // Models saved before the mark was kept have none: there the value has to tell.
+        let filled_in = !limits.chosen
+            && (Some(saved) == table
+                || Some(saved) == limits.ceiling
+                || was_filled_in(model, saved)
+                || ((custom || table.is_none()) && saved == DEFAULT_MAX_TOKENS));
         if !filled_in {
             return under_known(saved);
         }
@@ -227,6 +232,7 @@ mod tests {
             let provider = AIProviderType::deserialize(&case["provider"]).unwrap();
             let limits = SavedLimits {
                 saved: positive(&case["saved"]),
+                chosen: case["chosen"] == true,
                 ceiling: positive(&case["ceiling"]),
                 general: positive(&case["general"]),
                 context: None,
@@ -270,7 +276,7 @@ mod tests {
                 {"providerId": "proxy", "name": "claude-opus-5-5", "maxTokens": 1000},
                 {"providerId": "off", "name": "claude-opus-5-5", "maxTokens": 2000},
                 {"providerId": "path", "name": "claude-opus-5-5", "maxTokens": 3000},
-                {"providerId": "own", "name": "claude-opus-5-5", "maxTokens": 16000,
+                {"providerId": "own", "name": "claude-opus-5-5", "maxTokens": 16000, "maxTokensChosen": true,
                  "maxContextTokens": 200000, "providerCapabilities": {"maxTokens": 64000}},
                 {"providerId": "own-too", "name": "claude-opus-5-5", "maxTokens": 5000},
             ],
@@ -287,11 +293,13 @@ mod tests {
         };
         assert_eq!(of("own").saved, Some(16000));
         assert_eq!(of("own-too").saved, Some(5000));
+        assert!(!of("own-too").chosen);
         assert_eq!(of("gone").saved, None);
         assert_eq!(
             read("https://api.anthropic.com/v1", "claude-opus-5-5"),
             SavedLimits {
                 saved: Some(16000),
+                chosen: true,
                 ceiling: Some(64000),
                 general: Some(8192),
                 context: Some(200000),

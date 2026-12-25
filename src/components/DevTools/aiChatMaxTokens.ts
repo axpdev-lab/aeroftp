@@ -46,6 +46,8 @@ export interface MaxTokensInput {
     model: string;
     /** Max Tokens as saved on the model. */
     saved?: number;
+    /** The user wrote it in the model editor. */
+    chosen?: boolean;
     /** The output ceiling the provider gave for this model. */
     ceiling?: number;
     /** Max Response Length of the general settings. */
@@ -65,12 +67,13 @@ export function resolveMaxTokens(input: MaxTokensInput): number {
     const custom = input.providerType === 'custom';
     const known = Math.min((custom ? undefined : table) ?? Infinity, ceiling ?? Infinity);
     const saved = positive(input.saved);
-    const filledIn = saved === undefined || saved === table || saved === ceiling || wasFilledIn(input.model, saved)
-        || ((custom || table === undefined) && saved === PLACEHOLDER);
+    // Models saved before the mark was kept have none: there the value has to tell.
+    const filledIn = saved === undefined || (!input.chosen && (saved === table || saved === ceiling || wasFilledIn(input.model, saved)
+        || ((custom || table === undefined) && saved === PLACEHOLDER)));
     if (!filledIn) return Math.min(saved, known);
     const general = positive(input.general);
-    const chosen = general !== undefined && general !== PLACEHOLDER;
-    if (!chosen && known !== Infinity && countsWrittenTokens(input.providerType, input.baseUrl)) return Math.min(known, MAX_UNASKED);
+    const generalChosen = general !== undefined && general !== PLACEHOLDER;
+    if (!generalChosen && known !== Infinity && countsWrittenTokens(input.providerType, input.baseUrl)) return Math.min(known, MAX_UNASKED);
     return Math.min(general ?? input.preset, known);
 }
 

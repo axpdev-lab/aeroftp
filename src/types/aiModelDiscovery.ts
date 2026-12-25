@@ -106,7 +106,7 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
             // Values equal to the old endpoint ceiling were derived/clamped by
             // discovery. Only a strictly lower user budget may survive a move.
             maxContextTokens: saved.maxContextTokens && model.maxContextTokens === saved.maxContextTokens ? undefined : model.maxContextTokens,
-            maxTokens: saved.maxTokens && model.maxTokens === saved.maxTokens ? undefined : model.maxTokens,
+            ...(saved.maxTokens && model.maxTokens === saved.maxTokens ? { maxTokens: undefined, maxTokensChosen: undefined } : {}),
             providerCapabilities: undefined, capabilityOverrides: undefined, nativeCapabilities: undefined, capabilitySource: 'unknown',
         };
     }
@@ -134,7 +134,7 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
  *  single value that is not the starting one keeps them all. */
 export function refreshUntouchedModel(model: AIModel, provider: AIProvider, info?: DiscoveredModelInfo): AIModel {
     const start = model.providerCapabilities;
-    const untouched = !Object.keys(model.capabilityOverrides ?? {}).length
+    const untouched = !Object.keys(model.capabilityOverrides ?? {}).length && !model.maxTokensChosen
         && model.maxTokens === Math.min(4096, start?.maxTokens || 4096)
         && (model.maxContextTokens || undefined) === start?.maxContextTokens
         && CAPABILITY_KEYS.every(key => (model[key] ?? key === 'supportsStreaming') === (start?.[key] ?? key === 'supportsStreaming'));
