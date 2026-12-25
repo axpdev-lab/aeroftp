@@ -324,6 +324,7 @@ mod tests {
                     file_index: None,
                     usn: None,
                     content_sha256: None,
+                    change_time: None,
                 },
             });
             let certified = || -> Vec<String> {

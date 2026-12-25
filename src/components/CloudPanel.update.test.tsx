@@ -2416,6 +2416,32 @@ describe('every AeroCloud settings save carries the configuration it was edited 
     });
 });
 
+describe('the refresh at the end of a cycle', () => {
+    it.each([
+        [{ type: 'has_conflicts', count: 2 }, 'cloud.conflictsCount'],
+        [{ type: 'error', message: '4 errors during sync' }, '4 errors during sync'],
+    ])('leaves how the cycle ended on screen (%j)', async (ended, text) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        let statusReads = 0;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return { enabled: true, local_folder: '/l', remote_folder: '/r', server_profile: 'p', exclude_patterns: [], excluded_folders: [] };
+            // As the app answers: from the file, never how a cycle ended.
+            if (command === 'get_cloud_status') { statusReads += 1; return { type: 'idle' }; }
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            return [];
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPanel isOpen onClose={vi.fn()} />));
+        const before = statusReads;
+        await React.act(async () => {
+            mocks.listeners.get('cloud_status_change')!({ payload: ended });
+            mocks.listeners.get('cloud_sync_complete')!({ payload: { errors: [], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [] } });
+        });
+        expect(statusReads, 'setup: the refresh read the status').toBe(before + 1);
+        expect(host.querySelector('.status-text')!.textContent).toContain(text);
+    });
+});
+
 describe('a pause while the running transfers still end', () => {
     const STOPPING = 'aerosync.sync.stopping';
     const show = async (element: React.ReactElement) => {

@@ -289,7 +289,7 @@ jobs:
           $env:AEROFTP_CLOUD_FILES_LIVE_DIR = Join-Path $env:RUNNER_TEMP 'cloud-files'
           New-Item -ItemType Directory -Force $env:AEROFTP_CLOUD_FILES_LIVE_DIR | Out-Null
           $failed = $false
-          foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 7 })) {
+          foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 8 })) {
             cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
             if ($LASTEXITCODE -ne 0 -or -not ($output -match "test result: ok\. $($run.tests) passed")) {
               Write-Host "::error::expected $($run.tests) Cloud Files tests to pass for $($run.filter)"

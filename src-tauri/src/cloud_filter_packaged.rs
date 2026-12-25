@@ -615,6 +615,12 @@ fn read_handle_proof_with(
     );
     let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let usn = read_usn(handle);
+    let date = info.ftLastWriteTime;
+    let date = (i64::from(date.dwHighDateTime) << 32) | i64::from(date.dwLowDateTime);
+    let change_time = match usn {
+        Some(_) => None,
+        None => handle_change_time(handle).filter(|&changed| changed != 0 && changed != date),
+    };
     Some((
         VerifiedLocalProof {
             size,
@@ -623,6 +629,7 @@ fn read_handle_proof_with(
             file_index: Some(file_index),
             usn,
             content_sha256: None,
+            change_time,
         },
         is_dir,
         is_placeholder,
@@ -665,10 +672,18 @@ fn read_path_proof(path: &Path) -> Option<(VerifiedLocalProof, bool)> {
 }
 
 /// [`capture_local_proof`] for a scan, which meets every file of the pair at
-/// every cycle: no content is read, whatever the volume. Where there is no USN
-/// the download that replaces a file reads that one file.
+/// every cycle: no content is read, except where a save made right after could
+/// not be told from this look. Where there is no USN the download that
+/// replaces a file reads that one file.
 pub(crate) fn capture_scan_proof(path: &Path) -> Option<VerifiedLocalProof> {
-    read_path_proof(path).map(|(proof, _)| proof)
+    let looked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let (proof, is_dir) = read_path_proof(path)?;
+    if !is_dir && proof.may_hide_a_later_save(looked_at.as_nanos() as i128) {
+        return capture_local_proof(path);
+    }
+    Some(proof)
 }
 
 /// Capture local file/directory identity and NTFS USN through a no-follow
@@ -4091,7 +4106,8 @@ fn clear_leftover_pins(folder: &Path) {
 /// Even if the WinRT registration was already removed by a previous partial
 /// attempt, the Pinned attributes it left are cleared and any leftover
 /// AeroFTP-owned `desktop.ini` is still cleaned up, with its errors propagated
-/// so a retry cannot silently leave residues behind.
+/// so a retry cannot silently leave residues behind. A folder that is now in a
+/// sync root of another program keeps all it has, our icon file too.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -4102,6 +4118,13 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     }
     let removed_root = unregister_packaged_if_owned_inner(path)?;
     if !removed_root && path.is_dir() {
+        if let Ok(Some(info)) = query_sync_root_by_path(path) {
+            warn!(
+                "Leaving {path:?} as it is: it belongs to a sync root of {:?}",
+                info.provider_name
+            );
+            return Ok(());
+        }
         clear_leftover_pins(path);
         match remove_our_desktop_ini(path)? {
             DesktopIniRemoval::RemovedOurs => {
@@ -4736,6 +4759,37 @@ mod windows_tests {
         assert_eq!(time(), Some(1_700_000_000_000_000_000));
     }
 
+    /// With the change journal of the volume off, a save after the scan that
+    /// puts the date back shows by the change time, and reading the file does
+    /// not look like one.
+    #[test]
+    fn a_save_with_the_date_put_back_shows_without_a_usn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saved.bin");
+        std::fs::write(&file, b"before").unwrap();
+        let date = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_file_mtime(&file, date).unwrap();
+        let look = || {
+            let handle =
+                open_existing_handle(&file, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
+                    .unwrap();
+            read_handle_proof_with(handle.0, |_| None).unwrap().0
+        };
+        let scanned = look();
+        assert!(scanned.change_time.is_some(), "setup: {scanned:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        assert!(scanned.is_unchanged_in(&look()), "setup: only read");
+
+        std::fs::write(&file, b"edited").unwrap();
+        filetime::set_file_mtime(&file, date).unwrap();
+        let now = look();
+        assert!(
+            scanned.matches_identity_and_version(&now),
+            "setup: size and date say nothing"
+        );
+        assert!(!scanned.is_unchanged_in(&now), "the save shows");
+    }
+
     /// R3-1 + R3-3 Windows regression: a packaged download without a usable
     /// NTFS USN (`usn: None`, e.g. exFAT / SMB) succeeds for both absent and
     /// existing destinations when SHA-256 matches, and REJECTS a concurrent
@@ -4993,20 +5047,39 @@ mod windows_tests {
         set_file_attributes(&root, root_attributes & !FILE_ATTRIBUTE_READONLY.0).unwrap();
     }
 
+    /// Disables the root a test registered, after a failure too.
+    struct Disable<'a>(&'a Path);
+
+    impl Drop for Disable<'_> {
+        fn drop(&mut self) {
+            if let Err(e) = disable_and_unregister_packaged_root(self.0) {
+                eprintln!("cleanup: {e}");
+            }
+        }
+    }
+
+    /// No saved setup names the folder of a test, so a registration leaves its
+    /// files alone: they are marked here with what it marks them with. The icon
+    /// named after this test program is not known as AeroFTP's, so it is
+    /// replaced with one that is.
+    fn finish_registration(root: &Path) {
+        let id = path_dir_identity(root).unwrap().1;
+        let mut files = collect_tree_entries(root, root, id, None, TreeWalkMode::Sync).unwrap();
+        convert_unconverted_for_registration(root, &mut files).unwrap();
+        pin_entries_non_recursive(&files).unwrap();
+        let ini = root.join("desktop.ini");
+        std::fs::remove_file(&ini).unwrap();
+        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
+        ensure_root_attributes(root, &icon).unwrap();
+        assert!(ini.exists(), "setup: the icon of the folder");
+    }
+
     /// The icons of the Store package start on a disk where no cloud program was
     /// ever set up, and Disable leaves the folder as it was. In CI the disk of
     /// the live tests is one, until this test registers its root there.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn first_activation_in_the_store_package() {
-        struct Disable<'a>(&'a Path);
-        impl Drop for Disable<'_> {
-            fn drop(&mut self) {
-                if let Err(e) = disable_and_unregister_packaged_root(self.0) {
-                    eprintln!("cleanup: {e}");
-                }
-            }
-        }
         let dir = live_cloud_files_dir();
         let root = dir.path();
         let file = root.join("mine.txt");
@@ -5024,23 +5097,15 @@ mod windows_tests {
         assert_eq!(exact_root(root, &info), Ok(true));
         assert_eq!(info.identity, PACKAGED_SYNC_ROOT_CONTEXT);
         assert_ne!(attributes(root) & PINNED, 0, "the root is pinned");
-        // No saved setup names this folder, so its files are left alone: they
-        // are marked here with what a registration marks them with.
-        let id = path_dir_identity(root).unwrap().1;
-        let mut files = collect_tree_entries(root, root, id, None, TreeWalkMode::Sync).unwrap();
-        convert_unconverted_for_registration(root, &mut files).unwrap();
-        pin_entries_non_recursive(&files).unwrap();
+        finish_registration(root);
         assert_ne!(attributes(&file) & PINNED, 0, "setup: pinned");
-        // The icon named after this test program is not known as AeroFTP's.
-        let ini = root.join("desktop.ini");
-        std::fs::remove_file(&ini).unwrap();
-        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
-        ensure_root_attributes(root, &icon).unwrap();
-        assert!(ini.exists(), "setup: the icon of the folder");
 
         disable_and_unregister_packaged_root(root).unwrap();
         assert!(query_sync_root_by_path(root).unwrap().is_none());
-        assert!(!ini.exists(), "the icon of the folder is gone");
+        assert!(
+            !root.join("desktop.ini").exists(),
+            "the icon of the folder is gone"
+        );
         // Windows sets the archive bit when it reverts a placeholder.
         let but_archive = |now: [u32; 2]| now.map(|bits| bits & !FILE_ATTRIBUTE_ARCHIVE.0);
         assert_eq!(
@@ -5469,23 +5534,27 @@ mod windows_tests {
         );
     }
 
-    /// The certification of `name` under `root`, with the proof it has now.
-    fn certify_now(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    /// The rules of a folder that leaves nothing out.
+    fn nothing_left_out() -> CombinedSyncTreeFilter {
         let rules = PackagedExclusionRuleSet {
             excluded_folders: Vec::new(),
             exclude_patterns: Vec::new(),
         };
-        let filter = CombinedSyncTreeFilter {
+        CombinedSyncTreeFilter {
             filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
             fail_closed: false,
-        };
+        }
+    }
+
+    /// The certification of `name` under `root`, with the proof it has now.
+    fn certify_now(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
         let entry = VerifiedLocalEntry {
             relative_path: name.to_string(),
             is_dir: false,
             proof: capture_local_proof(&root.join(name)).unwrap(),
         };
         let root_id = path_dir_identity(root).unwrap().1;
-        certify_single_verified_entry(root, root_id, &entry, &filter)
+        certify_single_verified_entry(root, root_id, &entry, &nothing_left_out())
     }
 
     /// Read-only files made by a test, writable again at its end so that its
@@ -5691,7 +5760,8 @@ mod windows_tests {
     }
 
     /// Another program's root keeps its pins: asked on a folder inside it, and
-    /// on a plain folder that holds it.
+    /// on a plain folder that holds it. Disable leaves the icon file a setup of
+    /// ours left there, and the read-only mark that shows it.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn live_leftover_pins_of_another_root_are_not_touched() {
@@ -5704,6 +5774,9 @@ mod windows_tests {
         for file in [&plain, &kept] {
             std::fs::write(file, b"mine").unwrap();
         }
+        let icon = root_icon_resource(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+        let ini = theirs.join("desktop.ini");
+        std::fs::write(&ini, build_desktop_ini(&icon).unwrap()).unwrap();
         let _registered = LiveSyncRoot::register(&theirs);
         let attributes = |path: &Path| {
             let _exposed = exposed();
@@ -5723,6 +5796,17 @@ mod windows_tests {
         clear_leftover_pins(dir.path());
         assert_eq!(theirs_now(), before, "asked on a folder that holds it");
         assert_eq!(attributes(&plain) & PINNED, 0);
+
+        let marked = attributes(&theirs) | FILE_ATTRIBUTE_READONLY.0;
+        set_file_attributes(&theirs, marked).unwrap();
+        assert!(
+            is_our_desktop_ini_bytes(&std::fs::read(&ini).unwrap()),
+            "setup: the icon file is ours"
+        );
+        assert_eq!(disable_and_unregister_packaged_root(&theirs), Ok(()));
+        assert!(ini.exists(), "the icon file stays in their folder");
+        assert_eq!(attributes(&theirs), marked, "their folder is not changed");
+        set_file_attributes(&theirs, marked & !FILE_ATTRIBUTE_READONLY.0).unwrap();
     }
 
     /// When cloud items cannot be told from plain ones, no pin is cleared.
@@ -5771,6 +5855,63 @@ mod windows_tests {
             restore_entries.iter().any(|e| e.path == backup),
             "restore walk must include preserved backup artifacts so placeholder tags revert"
         );
+    }
+
+    /// The app stopped while it was replacing a synced file: the user's version
+    /// is left under its internal name, still a cloud item, and the next cycle
+    /// marks it as left out. Disable gives it back as a plain file, unchanged.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_recovery_copy_is_a_plain_file_after_disable() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let file = root.join("docs").join("mine.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        let time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&file, time).unwrap();
+        // Windows sets the archive bit when it reverts a placeholder.
+        let state = |path: &Path| {
+            let _exposed = exposed();
+            let attributes = file_attributes(path).unwrap() & !FILE_ATTRIBUTE_ARCHIVE.0;
+            (attributes, reparse_tag(path).unwrap())
+        };
+        let before = state(&file);
+
+        let _cleanup = Disable(root);
+        register_and_connect_root(root, None, "recovery copy").unwrap();
+        finish_registration(root);
+        certify_now(root, "docs/mine.txt").unwrap();
+        assert!(is_marked_in_sync(&file), "setup: a synced file");
+
+        let staging = root.join("docs").join(".aeroftp_dl_never.aerotmp");
+        let copy = unique_sibling_backup_path(&file);
+        let mut replace = WindowsTransactionalReplace {
+            staging_path: &staging,
+            dest_path: &file,
+            backup_path: copy.clone(),
+            remote_mtime: None,
+            staging_handle: None,
+        };
+        let proof = capture_local_proof(&file).unwrap();
+        let moved = replace.verify_and_backup_destination(&proof).unwrap();
+        replace.preserve_backup(moved);
+        assert!(!file.exists(), "setup: stopped before the new version");
+        mark_excluded_items(root, &nothing_left_out(), || false);
+        let (attributes, tag) = state(&copy);
+        assert!(
+            is_cloud_files_reparse_tag(tag),
+            "setup: the copy is a cloud item, tag {tag:#010x}"
+        );
+        let left_out = PINNED | FILE_ATTRIBUTE_UNPINNED.0;
+        assert_eq!(attributes & left_out, left_out, "setup: marked as left out");
+
+        disable_and_unregister_packaged_root(root).unwrap();
+        assert!(query_sync_root_by_path(root).unwrap().is_none());
+        assert_eq!(state(&copy), before, "the copy is a plain file again");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"mine");
+        let meta = std::fs::metadata(&copy).unwrap();
+        assert_eq!(filetime::FileTime::from_last_modification_time(&meta), time);
     }
 
     /// N4 Windows regression: promotion failure followed by clean rollback via
