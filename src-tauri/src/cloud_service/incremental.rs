@@ -29,9 +29,10 @@ use crate::credential_store;
 use crate::providers::{ProviderError, ProviderType, RemoteEntry, StorageProvider};
 use crate::sync::{
     classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
-    CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction, SyncIndex,
-    SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    timestamps_equal, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
+    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
+use crate::sync_core::mtime::ModifyWindow;
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -844,6 +845,28 @@ fn remote_info(key: &str, path: &str, entry: &RemoteEntry) -> FileInfo {
     }
 }
 
+/// Give `info` the time the full scan's listing would, where a `stat` tells
+/// another one: an S3 object sent with its source time has that in `stat` and
+/// the time of its upload in the listing. The source time stays when it is the
+/// baseline's: our own upload recorded it there, and the listed time is then
+/// the server's stamp on that upload, not a change.
+fn date_as_listed(
+    info: &mut FileInfo,
+    entry: &RemoteEntry,
+    baseline: Option<&SyncIndexEntry>,
+    window: ModifyWindow,
+) {
+    let listed = entry
+        .metadata
+        .get(crate::providers::s3::LISTED_TIME_KEY)
+        .and_then(|time| crate::parse_remote_datetime(time));
+    if listed.is_some()
+        && baseline.is_none_or(|known| !timestamps_equal(info.modified, known.modified, window))
+    {
+        info.modified = listed;
+    }
+}
+
 /// Whether the local folder holds nothing, or is gone: a pass that would
 /// propagate deletes from such a folder trips the safety gate.
 pub(super) fn local_root_is_empty(root: &Path) -> bool {
@@ -1187,6 +1210,10 @@ impl CloudService {
         let mut folders = HashMap::new();
         // What the pass leaves alone on both sides, and whether it is a folder.
         let mut left_alone: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        let modify_window = ModifyWindow::against_provider(None, &*provider);
+        // A one-way Update compares the times of `stat`, in the full scan too.
+        let compares_listed_times =
+            !config.update_only || config.sync_direction == CompareDirection::Bidirectional;
         for (key, local) in &work {
             // The watcher key is the local spelling. A file the baseline
             // already names is read at that object's spelling. A new child
@@ -1236,10 +1263,13 @@ impl CloudService {
                     continue;
                 }
                 Ok(Some(entry)) => {
-                    remotes.insert(
-                        remote_key.to_string(),
-                        remote_info(&remote_key, &remote_path, &entry),
-                    );
+                    let mut info = remote_info(&remote_key, &remote_path, &entry);
+                    if compares_listed_times {
+                        let baseline = index.files.get(key);
+                        let baseline = baseline.or_else(|| index.files.get(&remote_key));
+                        date_as_listed(&mut info, &entry, baseline, modify_window);
+                    }
+                    remotes.insert(remote_key.to_string(), info);
                 }
                 Ok(None) if local.is_none() => {
                     // The checked projection has no other local owner.
@@ -1286,9 +1316,7 @@ impl CloudService {
             exclude_patterns: config.exclude_patterns.clone(),
             direction: config.sync_direction,
             aeroignore: AeroIgnore::load(&config.local_folder).map(std::sync::Arc::new),
-            modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
-                None, &*provider,
-            ),
+            modify_window,
             ..Default::default()
         };
         if !options.modify_window.compares_times() {
