@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Kompaktní model: udržujte pokyny stručné. Nejlepší pro cílené úlohy, ne pro dlouhé texty.",
                 "familyHintGemma": "Formát pokynů ve stylu Google. Dobrý v shrnování a analýze.",
                 "familyHintStarcoder": "Zaměřený na doplňování kódu. Pro nejlepší výsledky uveďte kontext souboru a importy.",
-                "maxResponseOrder": "Limit nastavený u modelu má přednost, až potom tato hodnota. Pokud jste u modelu nenastavili limit a tato hodnota je 4096, Claude a Gemini používají maximum modelu, nejvýše 32000 tokenů, ale jen při přímém připojení k Anthropic a Google."
+                "maxResponseOrder": "Limit nastavený u modelu má přednost, až potom tato hodnota. Pokud jste u modelu nenastavili limit a tato hodnota je 4096, Claude a Gemini používají maximum modelu, nejvýše 32000 tokenů, ale jen při přímém připojení k Anthropic a Google a jen pokud AeroFTP toto maximum zná. Jinak platí tato hodnota."
             },
             "copy": "Kopírovat",
             "attachImage": "Přiložit obrázek",

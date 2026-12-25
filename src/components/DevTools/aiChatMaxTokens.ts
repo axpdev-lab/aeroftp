@@ -52,6 +52,8 @@ export interface MaxTokensInput {
     ceiling?: number;
     /** Max Response Length of the general settings. */
     general?: number;
+    /** The user wrote it in the settings. */
+    generalChosen?: boolean;
     preset: number;
 }
 
@@ -72,9 +74,24 @@ export function resolveMaxTokens(input: MaxTokensInput): number {
         || ((custom || table === undefined) && saved === PLACEHOLDER)));
     if (!filledIn) return Math.min(saved, known);
     const general = positive(input.general);
-    const generalChosen = general !== undefined && general !== PLACEHOLDER;
+    // Settings saved before the mark was kept have none: there the value has to tell.
+    const generalChosen = general !== undefined && (!!input.generalChosen || general !== PLACEHOLDER);
     if (!generalChosen && known !== Infinity && countsWrittenTokens(input.providerType, input.baseUrl)) return Math.min(known, MAX_UNASKED);
     return Math.min(general ?? input.preset, known);
+}
+
+/** The context window for `fitMaxTokens`. Behind a custom address a catalog
+ *  window can belong to another model, while a user value or a server value is
+ *  about this model. */
+export function contextWindowForReply(
+    providerType: string,
+    model: string,
+    contextTokens: number | undefined,
+    serverContextTokens?: number,
+): number | undefined {
+    if (providerType !== 'custom') return contextTokens;
+    if (contextTokens && contextTokens === serverContextTokens) return contextTokens;
+    return contextTokens === lookupModelSpec(model)?.maxContextTokens ? undefined : contextTokens;
 }
 
 /** Leaves room for the prompt: a maximum that does not fit in the context window

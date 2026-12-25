@@ -272,6 +272,20 @@ describe('the Max Tokens of a request', () => {
         expect(second).toBeLessThan(first!);
         expect(second).toBeGreaterThanOrEqual(1024);
     });
+
+    it('does not cut a custom provider reply to the catalog context of its model name', async () => {
+        use({ type: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' }, { name: 'qwen-max', maxTokens: 60_000, maxContextTokens: 32_768 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        await send('read');
+        expect(asked()).toEqual([60_000, 60_000]);
+    });
+
+    it('still cuts a custom provider reply to a context different from the catalog', async () => {
+        use({ type: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' }, { name: 'qwen-max', maxTokens: 60_000, maxContextTokens: 4000 });
+        await send('hello');
+        expect(asked()[0]).toBeLessThan(60_000);
+        expect(asked()[0]).toBeGreaterThanOrEqual(1024);
+    });
 });
 
 describe('the thinking time of a streamed answer', () => {

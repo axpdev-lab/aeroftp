@@ -61,6 +61,8 @@ pub struct SavedLimits {
     pub ceiling: Option<u32>,
     /// Max Response Length of the general settings.
     pub general: Option<u32>,
+    /// The user wrote it in the settings.
+    pub general_chosen: bool,
     /// The context window saved on the model.
     pub context: Option<u32>,
 }
@@ -127,6 +129,7 @@ impl SavedLimits {
             chosen: entry["maxTokensChosen"] == true,
             ceiling: positive(&entry["providerCapabilities"]["maxTokens"]),
             general: positive(&settings["advancedSettings"]["maxTokens"]),
+            general_chosen: settings["advancedSettings"]["maxTokensChosen"] == true,
             context: positive(&entry["maxContextTokens"]),
         }
     }
@@ -175,10 +178,11 @@ pub fn resolve_max_tokens(
         }
     }
     let general = limits.general.unwrap_or(DEFAULT_MAX_TOKENS);
+    // Settings saved before the mark was kept have none: there the value has to tell.
+    let general_chosen =
+        limits.general.is_some() && (limits.general_chosen || general != DEFAULT_MAX_TOKENS);
     match known {
-        Some(known)
-            if general == DEFAULT_MAX_TOKENS && counts_written_tokens(provider_type, base_url) =>
-        {
+        Some(known) if !general_chosen && counts_written_tokens(provider_type, base_url) => {
             known.min(MAX_UNASKED)
         }
         _ => under_known(general),
@@ -235,6 +239,7 @@ mod tests {
                 chosen: case["chosen"] == true,
                 ceiling: positive(&case["ceiling"]),
                 general: positive(&case["general"]),
+                general_chosen: case["general_chosen"] == true,
                 context: None,
             };
             let got = resolve_max_tokens(
@@ -280,7 +285,7 @@ mod tests {
                  "maxContextTokens": 200000, "providerCapabilities": {"maxTokens": 64000}},
                 {"providerId": "own-too", "name": "claude-opus-5-5", "maxTokens": 5000},
             ],
-            "advancedSettings": {"maxTokens": 8192},
+            "advancedSettings": {"maxTokens": 8192, "maxTokensChosen": true},
         });
         let read = |base_url: &str, model: &str| {
             let anthropic = AIProviderType::Anthropic;
@@ -302,6 +307,7 @@ mod tests {
                 chosen: true,
                 ceiling: Some(64000),
                 general: Some(8192),
+                general_chosen: true,
                 context: Some(200000),
             }
         );
@@ -310,6 +316,7 @@ mod tests {
             read("https://api.anthropic.com/v1", "claude-sonnet-5-5"),
             SavedLimits {
                 general: Some(8192),
+                general_chosen: true,
                 ..SavedLimits::default()
             }
         );

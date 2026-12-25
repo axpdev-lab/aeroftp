@@ -1770,6 +1770,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                                 advancedSettings: {
                                                     ...settings.advancedSettings,
                                                     maxTokens: parseInt(e.target.value) || 4096,
+                                                    maxTokensChosen: parseInt(e.target.value) > 0,
                                                 },
                                             };
                                             setSettings(newSettings);

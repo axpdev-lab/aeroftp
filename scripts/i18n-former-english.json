@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "e96b75cd455ce41ddc81a0d68ac695898e7a0f897b9d772042619fb2ce48fe2d",
+    "enHash": "389c07a6e96914080e83ae89556c2349c48dd95f529786c69f2e5f7526f8dcbd",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -177,6 +177,7 @@
             "Known model — specs auto-filled"
         ],
         "ai.settings.maxResponseOrder": [
+            "A limit you set on the model comes first, then this value. If the model has no limit of yours and this value is 4096, Claude and Gemini use the maximum of the model, up to 32000 tokens, but only when reached directly at Anthropic and Google.",
             "A limit you set on the model comes first, then this value. While this value is 4096, Claude and Gemini use the maximum of the model.",
             "A limit you set on the model comes first. Claude and Gemini use the maximum of the model; the other providers use this value."
         ],

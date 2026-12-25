@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Model cryno: cadwch y cyfarwyddiadau'n gryno. Gorau ar gyfer tasgau penodol, nid testun hir.",
                 "familyHintGemma": "Fformat cyfarwyddiadau yn arddull Google. Da am grynhoi a dadansoddi.",
                 "familyHintStarcoder": "Wedi'i ganolbwyntio ar gwblhau cod. Rhowch gyd-destun y ffeil a'r mewnforion i gael y canlyniadau gorau.",
-                "maxResponseOrder": "Terfyn a osodwch ar y model sy'n dod gyntaf, yna'r gwerth hwn. Os nad ydych wedi gosod terfyn ar y model a bod y gwerth hwn yn 4096, mae Claude a Gemini yn defnyddio uchafswm y model, hyd at 32000 tocyn, ond dim ond wrth gysylltu'n uniongyrchol ag Anthropic a Google."
+                "maxResponseOrder": "Terfyn a osodwch ar y model sy'n dod gyntaf, yna'r gwerth hwn. Os nad ydych wedi gosod terfyn ar y model a bod y gwerth hwn yn 4096, mae Claude a Gemini yn defnyddio uchafswm y model, hyd at 32000 tocyn, ond dim ond wrth gysylltu'n uniongyrchol ag Anthropic a Google ac os yw AeroFTP yn gwybod yr uchafswm hwnnw. Fel arall, defnyddir y gwerth hwn."
             },
             "copy": "Copïo",
             "attachImage": "Atodi delwedd",

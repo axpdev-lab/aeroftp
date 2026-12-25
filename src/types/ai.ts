@@ -87,6 +87,7 @@ export interface AISettings {
     advancedSettings: {
         temperature: number;        // 0.0 - 2.0
         maxTokens: number;          // Max response length
+        maxTokensChosen?: boolean;  // The user wrote it: it counts even where it is the starting value
         topP?: number;              // Top-P nucleus sampling (0.0-1.0)
         topK?: number;              // Top-K sampling (1-100)
         conversationStyle: 'precise' | 'balanced' | 'creative';

@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Model compact: păstrați instrucțiunile concise. Potrivit pentru sarcini precise, nu pentru texte lungi.",
                 "familyHintGemma": "Format de instrucțiuni în stil Google. Bun la rezumare și analiză.",
                 "familyHintStarcoder": "Axat pe completarea codului. Oferiți contextul fișierului și importurile pentru rezultate optime.",
-                "maxResponseOrder": "O limită setată pe model are prioritate, apoi această valoare. Dacă nu ați setat o limită pe model și această valoare este 4096, Claude și Gemini folosesc maximul modelului, până la 32000 de tokeni, dar numai la conectarea directă la Anthropic și Google."
+                "maxResponseOrder": "O limită setată pe model are prioritate, apoi această valoare. Dacă nu ați setat o limită pe model și această valoare este 4096, Claude și Gemini folosesc maximul modelului, până la 32000 de tokeni, dar numai la conectarea directă la Anthropic și Google și numai dacă AeroFTP cunoaște acest maxim. În caz contrar, se aplică această valoare."
             },
             "copy": "Copiați",
             "attachImage": "Atașați imagine",

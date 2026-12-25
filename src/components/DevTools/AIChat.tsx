@@ -25,7 +25,7 @@ import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
-import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
+import { contextWindowForReply, fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { acceptsTextToolCalls, appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
@@ -2197,7 +2197,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         aiRequest: Record<string, unknown>,
         messageHistory: Array<Record<string, unknown>>,
         modelInfo: { modelName: string; providerName: string; providerType: AIProviderType },
-        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number } | undefined,
+        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number; providerCapabilities?: { maxContextTokens?: number } } | undefined,
     ) => {
         if (autoStopRef.current || activeTurnRef.current !== aiRequest.turn_scope) return;
         // Every step counts under the chat this loop runs for, even if a reply lands after a switch.
@@ -2236,7 +2236,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     ...aiRequest, messages: messageHistory,
                     ...(loadedTools ? { tools: loadedTools } : {}),
                     // The history grew by a step, so there is less room for the reply.
-                    max_tokens: fitMaxTokens(aiRequest.max_tokens as number, modelDef?.maxContextTokens, promptChars(messageHistory, loadedTools)),
+                    max_tokens: fitMaxTokens(aiRequest.max_tokens as number, contextWindowForReply(modelInfo.providerType, aiRequest.model as string, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens), promptChars(messageHistory, loadedTools)),
                 });
 
                 // Each step was billed whether or not the loop goes on, and a step
@@ -2776,8 +2776,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         ...savedMaxTokens.get(activeModel.modelId),
                         ceiling: modelDef?.providerCapabilities?.maxTokens,
                         general: settings.advancedSettings?.maxTokens,
+                        generalChosen: settings.advancedSettings?.maxTokensChosen,
                         preset: preset.maxTokens,
-                    }), modelDef?.maxContextTokens, promptChars(messageHistory, useNativeTools ? exposure.definitions() : [])),
+                    }), contextWindowForReply(activeModel.providerType, activeModel.modelName, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens), promptChars(messageHistory, useNativeTools ? exposure.definitions() : [])),
                     temperature: settings.advancedSettings?.temperature ?? preset.temperature,
                     ...(() => { const rawTopP = settings.advancedSettings?.topP ?? preset.topP; return rawTopP != null ? { top_p: Math.max(0, Math.min(1, rawTopP)) } : {}; })(),
                     ...(() => { const rawTopK = settings.advancedSettings?.topK ?? preset.topK; return rawTopK != null ? { top_k: Math.max(1, Math.min(500, Math.round(rawTopK))) } : {}; })(),

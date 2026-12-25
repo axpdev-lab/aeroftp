@@ -278,6 +278,16 @@
       "want": 4096
     },
     {
+      "name": "the general starting value written by hand is a choice, for Claude too",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 4096,
+      "general_chosen": true,
+      "want": 4096
+    },
+    {
       "name": "the ceiling of the provider written by hand is a choice",
       "provider": "openrouter",
       "base_url": "https://openrouter.ai/api/v1",

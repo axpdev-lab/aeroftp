@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Modèle compact : gardez des instructions concises. Idéal pour des tâches ciblées, pas pour les textes longs.",
                 "familyHintGemma": "Format d'instructions de style Google. Efficace pour la synthèse et l'analyse.",
                 "familyHintStarcoder": "Axé sur la complétion de code. Fournissez le contexte du fichier et les imports pour de meilleurs résultats.",
-                "maxResponseOrder": "Une limite définie sur le modèle est prioritaire, puis vient cette valeur. Si vous n'avez pas défini de limite sur le modèle et que cette valeur est 4096, Claude et Gemini utilisent le maximum du modèle, jusqu'à 32000 tokens, mais seulement en connexion directe avec Anthropic et Google."
+                "maxResponseOrder": "Une limite définie sur le modèle est prioritaire, puis vient cette valeur. Si vous n'avez pas défini de limite sur le modèle et que cette valeur est 4096, Claude et Gemini utilisent le maximum du modèle, jusqu'à 32000 tokens, mais seulement en connexion directe avec Anthropic et Google et seulement si AeroFTP connaît ce maximum. Sinon, cette valeur s'applique."
             },
             "copy": "Copier",
             "attachImage": "Joindre une image",
