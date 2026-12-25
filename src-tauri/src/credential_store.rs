@@ -596,18 +596,24 @@ const CLAIM_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The lock file, in a folder every process of this user that shares the
 /// keyring sees whatever its config folder.
 fn claim_lock_path() -> Result<PathBuf, String> {
-    let dir = claim_lock_dir(
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-        std::env::var_os("FLATPAK_ID"),
-        claim_lock_fallback_dir(),
-    )
-    .ok_or("no runtime, cache or temporary folder for the keyring lock")?;
+    let dir =
+        claim_lock_folder().ok_or("no runtime, cache or temporary folder for the keyring lock")?;
     #[cfg(unix)]
     // SAFETY: getuid never fails and has no preconditions.
     let name = format!("aeroftp-keyring-{}.lock", unsafe { libc::getuid() });
     #[cfg(not(unix))]
     let name = "aeroftp-keyring.lock".to_string();
     Ok(dir.join(name))
+}
+
+/// The folder for the locks every process of this user sees, whatever its
+/// config folder.
+pub(crate) fn claim_lock_folder() -> Option<PathBuf> {
+    claim_lock_dir(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        std::env::var_os("FLATPAK_ID"),
+        claim_lock_fallback_dir(),
+    )
 }
 
 /// The per-user runtime folder on Linux; in a Flatpak the per-app one under
@@ -645,7 +651,8 @@ fn claim_lock_fallback_dir() -> Option<PathBuf> {
 /// dropped, not when the last descriptor of the file closes: a child another
 /// thread forks meanwhile holds a copy of every descriptor until it execs,
 /// and the lock belongs to the open file description that copy shares.
-struct HeldLock(std::fs::File);
+#[derive(Debug)]
+pub(crate) struct HeldLock(std::fs::File);
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
@@ -653,16 +660,32 @@ impl Drop for HeldLock {
     }
 }
 
-enum FileLockError {
+pub(crate) enum FileLockError {
     Open(std::io::Error),
     Busy,
     Lock(std::io::Error),
 }
 
+/// Whether an open failed because this process, or the system, has no file
+/// descriptor left. It says nothing about who holds the file, and passes.
+pub(crate) fn out_of_files(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    // ERROR_TOO_MANY_OPEN_FILES
+    #[cfg(not(unix))]
+    let codes = [4];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 /// Lock `path` exclusively, creating it 0600, waiting up to `wait` for another
 /// holder. The OS releases the lock when its holder exits, so a crash leaves
 /// nothing stale.
-fn lock_file_waiting(path: &Path, wait: std::time::Duration) -> Result<HeldLock, FileLockError> {
+pub(crate) fn lock_file_waiting(
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<HeldLock, FileLockError> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
     // Nobody else needs to open it.
@@ -2324,6 +2347,7 @@ impl CredentialStore {
             *cache = None;
             VAULT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        crate::ai_approval_window::refuse_all_waiting();
         crate::mcp_client_oauth::lifecycle::shared().invalidate_all();
         crate::mcp_client_install::invalidate_all();
     }

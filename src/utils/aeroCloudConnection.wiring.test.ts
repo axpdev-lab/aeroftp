@@ -10,7 +10,7 @@ import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, m
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { isSshProtocol } from '../types';
 import { savedPasswordStaysInRust } from './savedCredentialConnect';
-import { AEROCLOUD_OPEN_SUPERSEDED } from './liveConnection';
+import { AEROCLOUD_OPEN_SUPERSEDED, reusedForAeroCloud } from './liveConnection';
 import locationCases from '../shared/path-location-cases.json';
 import { LOCAL, REMOTE, fixture } from '../components/appTransfers.testkit';
 import { isDeletionCancelled } from './localTrash';
@@ -411,7 +411,7 @@ async function cloudTabApp(overrides: Record<string, unknown> = {}) {
     placeStartFolder: async (folder: string) => folder,
     normalizeProviderConnectionParams: (params: unknown) => params,
     isSameConnection: () => true,
-    mayReuseForAeroCloud: () => true,
+    mayReuseForAeroCloud: () => true, reusedForAeroCloud,
     liveSavedServerId: () => 'srv_a',
     remoteNavCounter: { current: 5 },
     remoteNavInFlightRef: { current: 0 },
@@ -1050,8 +1050,8 @@ it('sends every legacy FTP path as a folder the tab means, never one the server 
   expect(calls).toEqual([
     'change_directory { path: savedPath }', // a saved session folder, only when it starts with '/'
     'change_directory { path: folder }', // the AeroCloud folder placed by the connection builder
-    'change_directory { path: legacyPath }', // the Up / navigation target, resolved below
-    'change_directory { path: newRemotePath }', // the sync base joined with a '/'-led tail
+    'change_directory { path: legacyPath, expectedGuiTarget: navTarget }', // the Up / navigation target, resolved below
+    'change_directory { path: newRemotePath, ...onTarget }', // the sync base joined with a '/'-led tail
     'create_remote_folder { path: syncNavDialog.targetPath, expectedGuiTarget }',
     'change_directory { path: syncNavDialog.targetPath, expectedGuiTarget }',
     'download_folder { params }', // remote_path from the listing entry

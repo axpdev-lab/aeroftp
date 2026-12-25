@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Sesli giriş hazır ({language}).",
             "voiceTranscriptionFailed": "Yerel yazıya dökme başarısız oldu.",
             "voiceListeningLocally": "Yerel olarak dinleniyor...",
-            "voiceMicrophoneFailed": "Mikrofona erişilemiyor."
+            "voiceMicrophoneFailed": "Mikrofona erişilemiyor.",
+            "turnStoppedByConnection": "Durduruldu: uygulama kilitlendi veya bağlantı değişti. Devam etmek için yeni bir mesaj gönderin. Hesap değiştirdiyseniz önce sunucuya yeniden bağlanın."
         },
         "archive": {
             "passwordRequired": "Bu arşiv parola korumalı",

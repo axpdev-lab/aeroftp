@@ -16044,6 +16044,27 @@ mod tests {
         }
     }
 
+    /// Why no download may leave a truncated file in place: shorter than the
+    /// good copy and newer than it, it goes up over that copy when the two
+    /// have no history.
+    #[test]
+    fn a_truncated_download_left_in_place_would_go_up_over_the_good_copy() {
+        let good = Utc::now();
+        let truncated = good + chrono::Duration::seconds(100);
+        let one = |size, at| HashMap::from([("a".to_string(), mk_file_info("a", size, Some(at)))]);
+        let options = CompareOptions {
+            compare_timestamp: true,
+            compare_size: true,
+            ..Default::default()
+        };
+        let rows = build_comparison_results(one(10, truncated), one(100, good), &options);
+        let (row, both) = (&rows[0], CompareDirection::Bidirectional);
+        assert_eq!(
+            decide_sync_action(&row.status, &both, row.previously_synced, true),
+            SyncAction::Upload
+        );
+    }
+
     #[test]
     fn test_non_regression_bidir_newer_still_uploads() {
         // A changed file (LocalNewer) must still Upload even with index present

@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Гласовото въвеждане е готово ({language}).",
             "voiceTranscriptionFailed": "Локалното транскрибиране е неуспешно.",
             "voiceListeningLocally": "Локално слушане...",
-            "voiceMicrophoneFailed": "Няма достъп до микрофона."
+            "voiceMicrophoneFailed": "Няма достъп до микрофона.",
+            "turnStoppedByConnection": "Прекъснато: приложението беше заключено или връзката се промени. Изпратете ново съобщение, за да продължите. Ако сте сменили акаунта, първо се свържете отново със сървъра."
         },
         "archive": {
             "passwordRequired": "Този архив е защитен с парола",

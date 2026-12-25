@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Spracheingabe bereit ({language}).",
             "voiceTranscriptionFailed": "Lokale Transkription fehlgeschlagen.",
             "voiceListeningLocally": "Hört lokal zu...",
-            "voiceMicrophoneFailed": "Zugriff auf das Mikrofon nicht möglich."
+            "voiceMicrophoneFailed": "Zugriff auf das Mikrofon nicht möglich.",
+            "turnStoppedByConnection": "Abgebrochen: Die App wurde gesperrt oder die Verbindung hat sich geändert. Senden Sie eine neue Nachricht, um fortzufahren. Wenn Sie das Konto gewechselt haben, verbinden Sie sich zuerst erneut mit dem Server."
         },
         "archive": {
             "passwordRequired": "Dieses Archiv ist passwortgeschützt",

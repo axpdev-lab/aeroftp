@@ -664,6 +664,8 @@ export interface ConnectionParams {
    *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5).
    *  An empty string records the root. A missing snapshot lets older callers fall back to the opened path. */
   profileStart?: string | null;
+  hasStoredSessionToken?: boolean; // the saved profile keeps an S3 session token in the vault, which Rust adds to the connect
+  sendsSessionToken?: boolean; // whether this S3 connection sends a session token, where the fields above and the options do not say it: a launch link's AWS credentials, or a live login AeroCloud reuses. Never the token
   useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }
 
@@ -712,6 +714,8 @@ export interface OpenRequest {
   providerId?: string;
   /** Connection options a launch URL sets (bucket, region, ...). */
   options?: ProviderOptions;
+  /** The AWS credentials behind `options.launchSecret` include a session token. */
+  hasSessionToken?: boolean;
   /** A sign-in provider: `server` names the saved profile or account. */
   signIn?: boolean;
   /** Where the request came from: an OS-registered protocol handler
@@ -1052,6 +1056,10 @@ export interface FtpSession {
   id: string;
   serverId: string; // Display key (host/displayName): kept for backwards compat with favicon lookups
   savedServerId?: string; // ServerProfile.id when connecting from a saved server
+  /** The account selection this tab was opened under, as the backend names it.
+   *  Set once, when the tab opens: another account that selects the tab, or
+   *  reconnects it, does not make it its own. Without one no agent sees it. */
+  owner?: string;
   serverName: string; // Display name for tab
   status: SessionStatus;
   remotePath: string;

@@ -1249,6 +1249,7 @@ impl CloudService {
         // The full sync's gate, on what this pass can see: the baseline, the
         // local folder, and the deletes it would propagate.
         let prior_count = index.files.len();
+        let with_authority = Self::count_with_authority(&index);
         let pending_deletes = self.count_pending_deletes(&config, &comparisons, update_policy);
         // A bounded watcher pass has no complete destination count. A batch
         // that could trip the destination-relative gate needs the full scan;
@@ -1264,12 +1265,20 @@ impl CloudService {
             result.errors.push("Update deletes deferred: a full destination scan is required to evaluate the mass-delete limit".into());
         }
         let local_empty = local_root_is_empty(&config.local_folder);
-        if Self::delete_safety_trips(prior_count, local_empty, false, pending_deletes, false) {
+        if Self::delete_safety_trips(
+            prior_count,
+            with_authority,
+            local_empty,
+            false,
+            pending_deletes,
+            false,
+        ) {
             update_policy.allow_orphan_deletes = false;
             tracing::warn!(
-                "AeroCloud safety gate (incremental): {} pending deletes vs {} baselined (local folder empty: {}). Disabling delete propagation this pass to prevent accidental wipe.",
+                "AeroCloud safety gate (incremental): {} pending deletes vs {} baselined, {} of them able to delete (local folder empty: {}). Disabling delete propagation this pass to prevent accidental wipe.",
                 pending_deletes,
                 prior_count,
+                with_authority,
                 local_empty
             );
             for c in &mut comparisons {
@@ -1442,6 +1451,7 @@ pub async fn run_pair_incremental_cycle(
     app: Option<AppHandle>,
     plan: Box<IncrementalPlan>,
     full_scan_allowed: bool,
+    stop: Option<super::StopSignal>,
 ) -> Result<PairCycleReport, PairCycleError> {
     let mut config = config;
     let opened = match super::open_aerocloud_connection(&mut config, store, true).await {
@@ -1457,6 +1467,7 @@ pub async fn run_pair_incremental_cycle(
     let mut provider = opened.provider;
     let traits = ProviderScanTraits::of(&*provider);
     let mut svc = CloudService::new();
+    svc.stop = stop;
     svc.connection_identity = Some(opened.identity);
     svc.connection_endpoint = opened.endpoint;
     svc.connection_account = opened.account;

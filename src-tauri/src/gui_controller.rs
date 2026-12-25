@@ -2,6 +2,7 @@
 //! This broker grants no approval or external listener. Claimed approved Settings
 //! requests may commit only their original, validated public preference delta.
 
+use crate::provider_commands::CONNECTION_CHANGED_MARKER;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -208,6 +209,8 @@ struct Pending {
     settings_delta: Option<crate::gui_settings::SettingsDelta>,
     settings_committed: bool,
     cancelled: bool,
+    /// What a wait for the connection is over with ([`waited_connection`]).
+    wait_connected: Option<bool>,
 }
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -224,6 +227,10 @@ struct Session {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_profile_id: Option<String>,
+    /// The account selection the tab was opened under: it decides whether the
+    /// tab is in the answer ([`Snapshot::for_account`]) and is not in it.
+    #[serde(default, skip_serializing)]
+    owner: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +240,10 @@ struct Panel {
     selection: Vec<String>,
     selection_count: usize,
     entries_count: usize,
+    /// The account that opened the connection this panel was read from, as a
+    /// tab has it. Never told to an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -441,6 +452,96 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aerosync: Option<AeroSyncView>,
 }
+impl Snapshot {
+    /// What the agent of the account in use may be told of the window. The connection
+    /// on screen can be one another account opened, and so can any tab.
+    ///
+    /// Every field is named, with no `..`: one added to the state does not
+    /// compile until somebody decides here whose it is.
+    fn for_account(self, connection: &crate::provider_commands::GuiConnectionOwner) -> Self {
+        let account = connection.account.as_deref();
+        let Self {
+            control,
+            schema_version,
+            state_revision,
+            version,
+            locked,
+            blocked,
+            view,
+            connected,
+            active_session_id,
+            sessions,
+            panels:
+                Panels {
+                    remote,
+                    // Folders of the system's user, whatever the account.
+                    local,
+                    local2,
+                },
+            // Counts of the whole window, with no name in them.
+            queue,
+            settings,
+            tools,
+            aerosync,
+        } = self;
+        // The live connection is this account's: the same reading of the
+        // account for both, and for the tabs.
+        let own = connection.holds && account.is_some() && connection.owner.as_deref() == account;
+        // What the page still shows was read from this account's connection.
+        // The connection can be new and the page's panel the one before.
+        let shown = remote
+            .as_ref()
+            .is_some_and(|panel| account.is_some() && panel.owner.as_deref() == account);
+        let no_remote = remote.is_none();
+        let sessions: Vec<Session> = sessions
+            .into_iter()
+            .filter(|tab| tab.owner.is_some() && tab.owner.as_deref() == account)
+            .collect();
+        Self {
+            control,
+            schema_version,
+            state_revision,
+            version,
+            locked,
+            blocked,
+            view,
+            // As `gui_wait` of the same account finds it.
+            connected: connected && own,
+            active_session_id: active_session_id
+                .filter(|active| sessions.iter().any(|tab| &tab.id == active)),
+            sessions,
+            panels: Panels {
+                remote: remote.filter(|_| own && shown).map(|panel| Panel {
+                    owner: None,
+                    ..panel
+                }),
+                local,
+                local2,
+            },
+            queue,
+            settings,
+            tools,
+            aerosync: aerosync.map(
+                |AeroSyncView {
+                     open,
+                     scanning,
+                     entries,
+                     busy,
+                     scan_failed,
+                 }| AeroSyncView {
+                    open,
+                    scanning,
+                    // With nothing connected the two sides are local.
+                    entries: entries.filter(|_| {
+                        (own && shown) || (connection.owner.is_none() && (no_remote || shown))
+                    }),
+                    busy,
+                    scan_failed,
+                },
+            ),
+        }
+    }
+}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -449,6 +550,10 @@ struct Reply {
     /// What to change in a refused request: a field and what it accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// The connection a connect left open, or the target a remote navigate
+    /// moved itself: what the turn goes on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gui_target: Option<u64>,
     snapshot: Snapshot,
 }
 
@@ -480,6 +585,7 @@ fn parse_reply(payload: Value, unlocked: bool) -> Result<Reply, String> {
                 "lease_interrupted",
                 "gui_timeout",
                 "action_failed",
+                "connection_changed",
                 "not_connected",
                 "pending_human",
                 "paused",
@@ -541,6 +647,38 @@ fn parse_reply(payload: Value, unlocked: bool) -> Result<Reply, String> {
     Ok(reply)
 }
 
+/// The page refused the request because the connection is no longer the one it
+/// was for: the refusal every command gives, which ends the turn. As an
+/// ordinary answer the model would go on and try something else.
+fn connection_refusal(reply: &Reply) -> Result<(), String> {
+    if reply.error.as_deref() == Some("connection_changed") {
+        return Err(format!(
+            "{CONNECTION_CHANGED_MARKER}: the open connection is not the one this turn started on; nothing was done"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a request waits for the window to be connected, or to be not.
+fn waited_connection(name: &str, args: &Value) -> Option<bool> {
+    match (name, args.get("condition").and_then(Value::as_str)) {
+        ("wait", Some("connected")) => Some(true),
+        ("wait", Some("disconnected")) => Some(false),
+        _ => None,
+    }
+}
+
+/// The page ends a wait on what it read, and what the answer says of the
+/// connection is read here a moment later: with a change in between, the wait
+/// is not over, and the answer must not say that it is.
+fn agree_with_wait(reply: &mut Reply, waited: Option<bool>) {
+    if reply.ok && waited.is_some_and(|connected| connected != reply.snapshot.connected) {
+        reply.ok = false;
+        reply.error = Some("stale_state".into());
+        reply.detail = Some("the connection changed before the answer: wait again".into());
+    }
+}
+
 fn check_window(label: &str) -> Result<(), String> {
     if label == "main" {
         Ok(())
@@ -600,6 +738,8 @@ impl Drop for RequestGuard {
 }
 
 /// Sends one catalogued operation to the running main window; never falls back to headless work.
+/// `gui_target` is the open connection it is for: the page acts on no other.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_intent(
     app: &tauri::AppHandle,
     name: &str,
@@ -608,6 +748,7 @@ pub(crate) async fn request_intent(
     if_revision: Option<u64>,
     session_id: Option<&str>,
     speed_percent: Option<u64>,
+    gui_target: Option<u64>,
 ) -> Result<Value, String> {
     if speed_percent.is_some_and(|v| {
         !(10..=400).contains(&v)
@@ -643,6 +784,7 @@ pub(crate) async fn request_intent(
     } else {
         None
     };
+    let wait_connected = waited_connection(name, &args);
     let (sender, receiver) = oneshot::channel();
     {
         let mut map = pending();
@@ -659,6 +801,7 @@ pub(crate) async fn request_intent(
                 sender,
                 settings_delta,
                 settings_committed: false,
+                wait_connected,
                 cancelled: false,
             },
         );
@@ -682,13 +825,14 @@ pub(crate) async fn request_intent(
     app.emit_to(
         "main",
         "gui-intent",
-        json!({ "id": id, "expires_at": now_ms + timeout_ms, "request": request }),
+        json!({ "id": id, "expires_at": now_ms + timeout_ms, "request": request, "gui_target": gui_target }),
     )
     .map_err(|_| "gui_unavailable")?;
     let reply = tokio::time::timeout(Duration::from_millis(timeout_ms), receiver)
         .await
         .map_err(|_| "gui_timeout")?
         .map_err(|_| "gui_cancelled")?;
+    connection_refusal(&reply)?;
     serde_json::to_value(reply).map_err(|_| "gui_invalid_reply".into())
 }
 
@@ -810,8 +954,15 @@ pub async fn gui_intent_result(
 ) -> Result<(), String> {
     check_window(window.label())?;
     let current = scope(&app).await?;
-    let reply = parse_reply(payload, current.unlocked)?;
+    let mut reply = parse_reply(payload, current.unlocked)?;
+    let connection = app
+        .state::<crate::provider_commands::ProviderState>()
+        .gui_connection_owner();
+    reply.snapshot = reply.snapshot.for_account(&connection);
     let mut map = pending();
+    if let Some(entry) = map.get(&id) {
+        agree_with_wait(&mut reply, entry.wait_connected);
+    }
     if map.get(&id).is_some_and(|entry| entry.cancelled) && reply.ok {
         return Err("gui_cancelled".into());
     }
@@ -829,6 +980,133 @@ pub async fn gui_intent_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The window as one account left it: a tab of each account, a tab nobody
+    /// is known to have opened, a selection on both sides, a finished Compare.
+    fn window_left_by_the_first_account() -> Snapshot {
+        serde_json::from_value(json!({
+            "schema_version": 1, "state_revision": 1, "version": "test", "locked": false,
+            "blocked": false, "view": "files", "connected": true, "active_session_id": "a",
+            "sessions": [
+                { "id": "a", "name": "NAME-OF-A", "protocol": "ftp", "status": "connected", "saved_profile_id": "PROFILE-OF-A", "owner": "1:1" },
+                { "id": "b", "name": "NAME-OF-B", "protocol": "ftp", "status": "cached", "owner": "2:2" },
+                { "id": "n", "name": "NAME-OF-NOBODY", "protocol": "ftp", "status": "cached" }
+            ],
+            "panels": {
+                "remote": { "path": "/FOLDER-OF-A", "loading": false, "selection": ["FILE-OF-A"], "selection_count": 1, "entries_count": 3, "owner": "1:1" },
+                "local": { "path": "/home/u", "loading": false, "selection": [], "selection_count": 0, "entries_count": 1 }
+            },
+            "queue": { "active": 0, "pending": 0, "failed": 0 },
+            "aerosync": { "open": true, "scanning": false, "entries": 41, "busy": false, "scan_failed": false }
+        }))
+        .unwrap()
+    }
+    fn open(
+        account: Option<&str>,
+        owner: Option<&str>,
+        holds: bool,
+    ) -> crate::provider_commands::GuiConnectionOwner {
+        crate::provider_commands::GuiConnectionOwner {
+            account: account.map(str::to_string),
+            target: 4,
+            owner: owner.map(str::to_string),
+            holds,
+        }
+    }
+    fn answer(account: Option<&str>, owner: Option<&str>, holds: bool) -> Value {
+        serde_json::to_value(
+            window_left_by_the_first_account().for_account(&open(account, owner, holds)),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn an_answer_shows_an_account_its_own_connection_and_tabs() {
+        let seen = answer(Some("1:1"), Some("1:1"), true);
+        assert_eq!(seen["panels"]["remote"]["selection"][0], "FILE-OF-A");
+        assert!(seen["panels"]["remote"].get("owner").is_none(), "{seen}");
+        assert_eq!(seen["connected"], true);
+        assert_eq!(seen["active_session_id"], "a");
+        assert_eq!(seen["aerosync"]["entries"], 41);
+        assert_eq!(seen["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(seen["sessions"][0]["name"], "NAME-OF-A");
+        assert!(seen["sessions"][0].get("owner").is_none(), "{seen}");
+    }
+    #[test]
+    fn an_answer_shows_nothing_of_the_connection_of_another_account() {
+        // The first two: the connection of A on screen. The third: B on a
+        // connection of its own, with the tab and the panel of A still there.
+        // The fourth: an owner that held for another account than the one
+        // read. The last: the account cannot be read.
+        for (account, owner, holds) in [
+            (Some("2:2"), Some("1:1"), false),
+            (Some("2:2"), None, false),
+            (Some("2:2"), Some("2:2"), true),
+            (Some("2:2"), Some("1:1"), true),
+            (None, Some("1:1"), false),
+        ] {
+            let seen = answer(account, owner, holds);
+            let text = seen.to_string();
+            assert!(!text.contains("NAME-OF-A"), "{text}");
+            assert!(!text.contains("PROFILE-OF-A"), "{text}");
+            assert!(!text.contains("NAME-OF-NOBODY"), "{text}");
+            assert!(seen["active_session_id"].is_null(), "{text}");
+            assert_eq!(text.contains("NAME-OF-B"), account.is_some(), "{text}");
+            assert!(!text.contains("FOLDER-OF-A"), "{text}");
+            assert!(!text.contains("FILE-OF-A"), "{text}");
+            assert!(seen["aerosync"]["entries"].is_null(), "{text}");
+            // B's own connection, whatever the page still shows.
+            let own = account == owner;
+            assert_eq!(seen["connected"], own, "{text}");
+            assert_eq!(seen["panels"]["local"]["path"], "/home/u");
+        }
+    }
+    /// What ends the turn: every other failure is an answer the agent reads.
+    #[test]
+    fn a_connection_the_page_refused_is_a_refusal_and_not_an_answer() {
+        let reply = |error: &str| {
+            let mut value = locked_reply();
+            value["ok"] = json!(false);
+            value["error"] = json!(error);
+            parse_reply(value, false).unwrap()
+        };
+        let error = connection_refusal(&reply("connection_changed")).unwrap_err();
+        assert!(
+            error.starts_with(crate::provider_commands::CONNECTION_CHANGED_MARKER),
+            "{error}"
+        );
+        assert!(connection_refusal(&reply("action_failed")).is_ok());
+        assert!(connection_refusal(&parse_reply(locked_reply(), false).unwrap()).is_ok());
+    }
+    /// The page read the connection, and it changed before the answer was put
+    /// together: `ok` for one state, and a snapshot of the other.
+    #[test]
+    fn a_wait_is_not_over_with_a_snapshot_that_says_the_opposite() {
+        let wait = |condition: &str, holds: bool| {
+            let connection = open(Some("1:1"), Some("1:1"), holds);
+            let mut reply = Reply {
+                ok: true,
+                error: None,
+                detail: None,
+                gui_target: None,
+                snapshot: window_left_by_the_first_account().for_account(&connection),
+            };
+            let waited = waited_connection("wait", &json!({ "condition": condition }));
+            agree_with_wait(&mut reply, waited);
+            (reply.ok, reply.error, reply.snapshot.connected)
+        };
+        let stale = Some("stale_state".to_string());
+        assert_eq!(wait("connected", true), (true, None, true));
+        assert_eq!(wait("connected", false), (false, stale.clone(), false));
+        assert_eq!(wait("disconnected", false), (true, None, false));
+        assert_eq!(wait("disconnected", true), (false, stale, true));
+        // The others are not about the connection.
+        assert_eq!(wait("idle", false), (true, None, false));
+        assert_eq!(waited_connection("connect", &json!({})), None);
+    }
+    /// After a disconnect the two sides are local, and their Compare is read.
+    #[test]
+    fn a_compare_with_nothing_connected_keeps_its_result() {
+        assert_eq!(answer(Some("1:1"), None, false)["aerosync"]["entries"], 41);
+    }
     fn locked_reply() -> Value {
         json!({ "ok": true, "error": null, "snapshot": { "schema_version": 1, "state_revision": 1,
             "version": "test", "locked": true, "blocked": true, "view": "other", "connected": false,
@@ -1101,6 +1379,7 @@ mod tests {
             sender,
             settings_delta: None,
             settings_committed: false,
+            wait_connected: None,
             cancelled: false,
         };
         assert!(check_pending(&entry, original).is_ok());
@@ -1133,6 +1412,7 @@ mod tests {
             sender,
             settings_delta: None,
             settings_committed: false,
+            wait_connected: None,
             cancelled: false,
         };
         assert!(check_settings_commit(&entry).is_err());
@@ -1186,6 +1466,7 @@ mod tests {
                 sender,
                 settings_delta: None,
                 settings_committed: false,
+                wait_connected: None,
                 cancelled: false,
             },
         );

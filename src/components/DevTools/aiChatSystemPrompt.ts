@@ -29,6 +29,8 @@ export interface SystemPromptContext {
     activeFilePanel?: 'remote' | 'local';
     /** Whether the connection is via AeroCloud (vs manual server) */
     isCloudConnection?: boolean;
+    /** Something is connected that this turn may not use: said without what it is. */
+    connectionWithheld?: boolean;
     editorFileName?: string;
     editorFilePath?: string;
     ragIndex?: Record<string, unknown> | null;
@@ -53,6 +55,8 @@ export function buildContextBlock(ctx: SystemPromptContext): string {
         if (ctx.providerType) contextLines.push(`- AeroCloud protocol: ${ctx.providerType.toUpperCase()}`);
         if (ctx.serverHost) contextLines.push(`- AeroCloud server: ${ctx.serverHost}${ctx.serverPort ? ':' + ctx.serverPort : ''}`);
         if (ctx.remotePath) contextLines.push(`- AeroCloud remote folder: ${ctx.remotePath}`);
+    } else if (ctx.connectionWithheld) {
+        contextLines.push(`- Mode: a connection is open that belongs to another account or was closed to this one: its tools are refused until the user connects`);
     } else if (ctx.isCloudConnection) {
         // AeroCloud is active in background but user is browsing local files
         contextLines.push(`- Mode: AeroCloud active (background sync running, browsing local files)`);

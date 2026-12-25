@@ -95,6 +95,8 @@ interface SettingsPanelProps {
     isAppLocked?: boolean;
     onClose: () => void;
     onOpenCloudPanel?: () => void;
+    /** AeroCloud was paused or disabled and its running transfers still end. */
+    cloudStopping: boolean;
     onActivityLog?: ActivityLogCallback;
     initialTab?: TabId;
     /** Changes with every request to open on a tab, a provider or a file, so a
@@ -371,7 +373,7 @@ const CheckUpdateButton: React.FC<CheckUpdateButtonProps> = ({ onActivityLog }) 
     );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, openRequest, initialAppearanceSubTab, initialOAuthProvider, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, cloudStopping, onActivityLog, initialTab, openRequest, initialAppearanceSubTab, initialOAuthProvider, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
     const { effectiveTheme: previewTheme, mode: appearanceMode } = useAppearance();
     const [activeTab, setActiveTab] = useState<TabId>((initialTab as string) === 'servers' ? 'backup' : initialTab || 'general');
     const [appearanceSubTab, setAppearanceSubTab] = useState<AppearanceSubTabId>('interface');
@@ -1932,7 +1934,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                 </div>
                             )}
 
-                            {activeTab === 'aerocloud' && <SettingsAeroCloudTab onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
+                            {activeTab === 'aerocloud' && <SettingsAeroCloudTab stopping={cloudStopping} onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
 
                             {/* Not under the lock screen: the keys leave the page while the vault is locked. */}
                             {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps key={`${initialOAuthProvider}:${openRequest}`} openFor={initialOAuthProvider} usedProtocols={servers.map(server => server.protocol ?? '')} apps={oauthSettings} onChange={updateOAuthSetting} />}

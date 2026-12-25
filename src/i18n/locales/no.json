@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Taleinndata klar ({language}).",
             "voiceTranscriptionFailed": "Lokal transkribering mislyktes.",
             "voiceListeningLocally": "Lytter lokalt...",
-            "voiceMicrophoneFailed": "Får ikke tilgang til mikrofonen."
+            "voiceMicrophoneFailed": "Får ikke tilgang til mikrofonen.",
+            "turnStoppedByConnection": "Stoppet: appen ble låst, eller tilkoblingen ble endret. Send en ny melding for å fortsette. Hvis du har byttet konto, må du først koble til serveren igjen."
         },
         "archive": {
             "passwordRequired": "Dette arkivet er passordbeskyttet",

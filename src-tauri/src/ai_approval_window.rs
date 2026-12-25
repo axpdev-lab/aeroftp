@@ -9,12 +9,17 @@
 //! from JavaScript, so the chat webview (the page that renders what the agent
 //! reads) can ask for an approval but cannot grant one.
 //!
-//! A window closed without a decision counts as a refusal.
+//! A window closed without a decision counts as a refusal. So does one still
+//! open when its turn is stopped, the account changes or the app is locked:
+//! what it shows was asked of the user who was there.
 
+use crate::provider_commands::CONNECTION_CHANGED_MARKER;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Mutex;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 /// Prefix of every approval window label.
 pub(crate) const LABEL_PREFIX: &str = "ai-approval-";
@@ -52,88 +57,216 @@ struct Pending {
     responder: oneshot::Sender<ApprovalDecision>,
 }
 
-static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The unlock and the account a request was made under. Every change of
+/// account and every lock moves it, so a request that names an older one was
+/// asked of somebody who may not be there any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Selection(u64);
 
-fn pending() -> std::sync::MutexGuard<'static, HashMap<String, Pending>> {
-    PENDING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The requests waiting for an answer, and the selection they are held to.
+/// Both under one lock: a request is either refused by the change, or finds
+/// the selection moved when it comes to be shown.
+struct Board(Mutex<(Selection, BTreeMap<String, Pending>)>);
+
+static BOARD: Board = Board::new();
+
+/// The answer to what was asked under a selection that is over. It starts like
+/// the refusal of a changed connection, so the page ends the turn, and does
+/// not hand the model a refusal to go on from.
+pub(crate) fn selection_is_over() -> String {
+    format!("{CONNECTION_CHANGED_MARKER}: the account changed or was locked; nothing was done")
 }
 
-/// Registers a prompt under a fresh label and returns the label with the
-/// receiver that resolves to the user's decision.
-fn register(prompt: ApprovalPrompt) -> (String, oneshot::Receiver<ApprovalDecision>) {
-    let label = format!("{LABEL_PREFIX}{}", uuid::Uuid::new_v4().simple());
-    let (responder, receiver) = oneshot::channel();
-    pending().insert(label.clone(), Pending { prompt, responder });
-    (label, receiver)
+/// The selection of now, for a request made now.
+pub(crate) fn selection() -> Selection {
+    BOARD.selection()
 }
 
-/// The prompt for the window with this label, refused for any other window.
-fn prompt_for(label: &str) -> Result<ApprovalPrompt, String> {
-    if !label.starts_with(LABEL_PREFIX) {
-        return Err("Only the approval window can read an approval request.".to_string());
+/// The account changed or was locked, or the app was: refuse every request
+/// that waits, whose window then closes ([`ask`]). Called where the change is
+/// made, not by the page, and before and after a change that takes two steps.
+pub(crate) fn refuse_all_waiting() {
+    BOARD.refuse_all();
+}
+
+impl Board {
+    const fn new() -> Self {
+        Self(Mutex::new((Selection(0), BTreeMap::new())))
     }
-    pending()
-        .get(label)
-        .map(|p| p.prompt.clone())
-        .ok_or_else(|| "This approval request is no longer pending.".to_string())
-}
 
-/// Delivers a decision from the window with this label, refused for any other
-/// window. Consumes the request, so a decision is taken at most once.
-fn decide(label: &str, decision: ApprovalDecision) -> Result<(), String> {
-    if !label.starts_with(LABEL_PREFIX) {
-        return Err("Only the approval window can answer an approval request.".to_string());
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Selection, BTreeMap<String, Pending>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    let entry = pending()
-        .remove(label)
-        .ok_or_else(|| "This approval request is no longer pending.".to_string())?;
-    // The waiting side may have given up already; nothing else to do then.
-    let _ = entry.responder.send(decision);
-    Ok(())
-}
 
-/// Drops the request of a window that went away: its receiver resolves as a
-/// refusal.
-fn forget(label: &str) {
-    pending().remove(label);
+    fn selection(&self) -> Selection {
+        self.lock().0
+    }
+
+    fn refuse_all(&self) {
+        let mut board = self.lock();
+        board.0 .0 += 1;
+        // The askers wake on the dropped responders.
+        board.1.clear();
+    }
+
+    /// Registers a prompt under a fresh label and returns the label with the
+    /// receiver that resolves to the user's decision; `None` when the
+    /// selection it was asked under is over.
+    fn register(
+        &self,
+        prompt: ApprovalPrompt,
+        asked: Selection,
+    ) -> Option<(String, oneshot::Receiver<ApprovalDecision>)> {
+        let mut board = self.lock();
+        if board.0 != asked {
+            return None;
+        }
+        let label = format!("{LABEL_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let (responder, receiver) = oneshot::channel();
+        board.1.insert(label.clone(), Pending { prompt, responder });
+        Some((label, receiver))
+    }
+
+    /// The prompt for the window with this label, refused for any other window.
+    fn prompt_for(&self, label: &str) -> Result<ApprovalPrompt, String> {
+        if !label.starts_with(LABEL_PREFIX) {
+            return Err("Only the approval window can read an approval request.".to_string());
+        }
+        self.lock()
+            .1
+            .get(label)
+            .map(|p| p.prompt.clone())
+            .ok_or_else(|| "This approval request is no longer pending.".to_string())
+    }
+
+    /// Delivers a decision from the window with this label, refused for any
+    /// other window. Consumes the request, so a decision is taken at most once.
+    fn decide(&self, label: &str, decision: ApprovalDecision) -> Result<(), String> {
+        if !label.starts_with(LABEL_PREFIX) {
+            return Err("Only the approval window can answer an approval request.".to_string());
+        }
+        let entry = self
+            .lock()
+            .1
+            .remove(label)
+            .ok_or_else(|| "This approval request is no longer pending.".to_string())?;
+        // The waiting side may have given up already; nothing else to do then.
+        let _ = entry.responder.send(decision);
+        Ok(())
+    }
+
+    /// Drops the request of a window that went away: its receiver resolves as
+    /// a refusal.
+    fn forget(&self, label: &str) {
+        self.lock().1.remove(label);
+    }
 }
 
 /// Shows `prompt` in a new approval window and waits for the user's answer.
-/// A refusal when the user refuses or closes the window.
+/// A refusal when the user refuses or closes the window and when the turn is
+/// stopped, [`selection_is_over`] when the selection it was asked under is: the
+/// window is then closed, or not opened at all. `still_there` says whether the
+/// account the request was made under is the one in use: read again while the
+/// window is open, for a change made by another process, which refuses nothing
+/// here ([`refuse_all_waiting`]).
 pub(crate) async fn ask(
     app: &tauri::AppHandle,
     prompt: ApprovalPrompt,
+    asked: Selection,
+    stop: &CancellationToken,
+    still_there: impl Fn() -> Result<bool, String>,
 ) -> Result<ApprovalDecision, String> {
-    let (label, receiver) = register(prompt);
+    let open = |label| open_window(app, label);
+    let close = |label: &str| {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.close();
+        }
+    };
+    ask_on(
+        &BOARD,
+        prompt,
+        asked,
+        stop,
+        account_left(still_there),
+        open,
+        close,
+    )
+    .await
+}
 
-    // Building a window touches GTK on Linux: marshal it onto the main thread
-    // (LT1, the same discipline as the extract window).
+/// How often an open window asks whether its account is still the one in use.
+const ACCOUNT_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Resolves once `still_there` answers no. A read that fails is tried again:
+/// the approval itself is held to the account, whatever the window shows.
+async fn account_left(still_there: impl Fn() -> Result<bool, String>) {
+    loop {
+        tokio::time::sleep(ACCOUNT_CHECK).await;
+        if let Ok(false) = still_there() {
+            return;
+        }
+    }
+}
+
+/// [`ask`] on a given board, with the window in the caller's hands.
+async fn ask_on<Opened: Future<Output = Result<(), String>>>(
+    board: &Board,
+    prompt: ApprovalPrompt,
+    asked: Selection,
+    stop: &CancellationToken,
+    account_left: impl Future<Output = ()>,
+    open: impl FnOnce(String) -> Opened,
+    close: impl FnOnce(&str),
+) -> Result<ApprovalDecision, String> {
+    if stop.is_cancelled() {
+        return Ok(REFUSED);
+    }
+    let Some((label, receiver)) = board.register(prompt, asked) else {
+        return Err(selection_is_over());
+    };
+    if let Err(e) = open(label.clone()).await {
+        board.forget(&label);
+        return Err(e);
+    }
+    // The request may be over since it was registered: the window that has
+    // just come up is closed at once, and cannot read it.
+    let mut left = false;
+    let answer = tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        answer = receiver => answer.ok(),
+        () = account_left => {
+            left = true;
+            None
+        }
+    };
+    if answer.is_none() {
+        board.forget(&label);
+        close(&label);
+    }
+    // Given for the user who was there: a change since then voids it.
+    if left || board.selection() != asked {
+        return Err(selection_is_over());
+    }
+    Ok(answer.unwrap_or(REFUSED))
+}
+
+/// Building a window touches GTK on Linux: marshal it onto the main thread
+/// (LT1, the same discipline as the extract window).
+async fn open_window(app: &tauri::AppHandle, label: String) -> Result<(), String> {
     let (built_tx, built_rx) = oneshot::channel();
     let app_main = app.clone();
-    let label_main = label.clone();
-    if let Err(e) = app.run_on_main_thread(move || {
-        let _ = built_tx.send(build_window(&app_main, &label_main));
-    }) {
-        forget(&label);
-        return Err(format!("Failed to open the approval window: {e}"));
-    }
+    app.run_on_main_thread(move || {
+        let _ = built_tx.send(build_window(&app_main, &label));
+    })
+    .map_err(|e| format!("Failed to open the approval window: {e}"))?;
     match built_rx.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            forget(&label);
-            return Err(format!("Failed to open the approval window: {e}"));
-        }
-        Err(_) => {
-            forget(&label);
-            return Err("Failed to open the approval window.".to_string());
-        }
+        Ok(built) => built.map_err(|e| format!("Failed to open the approval window: {e}")),
+        Err(_) => Err("Failed to open the approval window.".to_string()),
     }
-
-    // A dropped sender means the window closed without answering.
-    Ok(receiver.await.unwrap_or(REFUSED))
 }
 
 fn build_window(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
@@ -177,7 +310,7 @@ fn build_window(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
     let label_owned = label.to_string();
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            forget(&label_owned);
+            BOARD.forget(&label_owned);
         }
     });
     Ok(())
@@ -187,7 +320,7 @@ fn build_window(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
 /// on the main thread (see `sync_command_audit`); it only reads a map.
 #[tauri::command]
 pub async fn ai_approval_prompt(window: tauri::WebviewWindow) -> Result<ApprovalPrompt, String> {
-    prompt_for(window.label())
+    BOARD.prompt_for(window.label())
 }
 
 /// The approval window's answer. Any other window is refused.
@@ -197,7 +330,7 @@ pub async fn ai_approval_decide(
     approved: bool,
     remember_for_session: Option<bool>,
 ) -> Result<(), String> {
-    decide(
+    BOARD.decide(
         window.label(),
         ApprovalDecision {
             approved,
@@ -208,9 +341,35 @@ pub async fn ai_approval_decide(
     Ok(())
 }
 
+/// A request on screen, for the tests of what closes it.
+#[cfg(test)]
+pub(crate) struct Waiting(String, oneshot::Receiver<ApprovalDecision>);
+
+#[cfg(test)]
+impl Waiting {
+    pub(crate) fn for_test() -> Self {
+        let prompt = ApprovalPrompt {
+            action: "Save Note".to_string(),
+            message: "entry: of the first account".to_string(),
+            remember_for_session: false,
+            allow_session_grant: true,
+        };
+        let (label, receiver) = BOARD.register(prompt, selection()).unwrap();
+        Self(label, receiver)
+    }
+
+    /// Whether its window can still read it, or the asker still waits.
+    pub(crate) fn is_waiting(&mut self) -> bool {
+        BOARD.prompt_for(&self.0).is_ok()
+            || self.1.try_recv() == Err(oneshot::error::TryRecvError::Empty)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
 
     fn prompt() -> ApprovalPrompt {
         ApprovalPrompt {
@@ -238,44 +397,189 @@ mod tests {
 
     #[test]
     fn the_main_window_cannot_answer_a_pending_request() {
-        let (label, mut receiver) = register(prompt());
-        assert!(decide("main", YES).is_err());
-        assert!(prompt_for("main").is_err());
+        let board = Board::new();
+        let (label, mut receiver) = board.register(prompt(), board.selection()).unwrap();
+        assert!(board.decide("main", YES).is_err());
+        assert!(board.prompt_for("main").is_err());
         // Still pending, still unanswered.
         assert!(receiver.try_recv().is_err());
-        assert!(prompt_for(&label).is_ok());
-        forget(&label);
+        assert!(board.prompt_for(&label).is_ok());
+        board.forget(&label);
     }
 
     #[test]
     fn an_unknown_approval_label_cannot_answer_either() {
-        let (label, mut receiver) = register(prompt());
-        assert!(decide(&format!("{LABEL_PREFIX}forged"), YES).is_err());
+        let board = Board::new();
+        let (label, mut receiver) = board.register(prompt(), board.selection()).unwrap();
+        assert!(board.decide(&format!("{LABEL_PREFIX}forged"), YES).is_err());
         assert!(receiver.try_recv().is_err());
-        forget(&label);
+        board.forget(&label);
     }
 
     #[test]
     fn the_approval_window_answers_once() {
-        let (label, mut receiver) = register(prompt());
-        assert_eq!(prompt_for(&label).unwrap(), prompt());
-        decide(&label, YES).unwrap();
+        let board = Board::new();
+        let (label, mut receiver) = board.register(prompt(), board.selection()).unwrap();
+        assert_eq!(board.prompt_for(&label).unwrap(), prompt());
+        board.decide(&label, YES).unwrap();
         assert_eq!(receiver.try_recv(), Ok(YES));
         assert!(
-            decide(&label, YES).is_err(),
+            board.decide(&label, YES).is_err(),
             "a second decision must be refused"
         );
     }
 
     #[test]
     fn closing_the_window_without_answering_is_a_refusal() {
-        let (label, receiver) = register(prompt());
-        forget(&label);
+        let board = Board::new();
+        let (label, receiver) = board.register(prompt(), board.selection()).unwrap();
+        board.forget(&label);
         let answer = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(async { receiver.await.unwrap_or(REFUSED) });
         assert!(!answer.approved);
+    }
+
+    /// Asks with a window that opens at once and calls `opened` when it is up.
+    /// The answer (`None`: the turn is over, as the page is told), whether a
+    /// window was opened, whether it was closed.
+    fn ask_and(
+        board: &Board,
+        asked: Selection,
+        stop: &CancellationToken,
+        opened: impl FnOnce(&str),
+    ) -> (Option<ApprovalDecision>, bool, bool) {
+        ask_while(board, asked, stop, std::future::pending(), opened)
+    }
+
+    /// [`ask_and`], with the account in use gone when `left` resolves.
+    fn ask_while(
+        board: &Board,
+        asked: Selection,
+        stop: &CancellationToken,
+        left: impl Future<Output = ()>,
+        opened: impl FnOnce(&str),
+    ) -> (Option<ApprovalDecision>, bool, bool) {
+        let (shown, closed) = (Cell::new(false), Cell::new(false));
+        let open = |label: String| {
+            shown.set(true);
+            opened(&label);
+            std::future::ready(Ok(()))
+        };
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let asking = ask_on(board, prompt(), asked, stop, left, open, |_| {
+                    closed.set(true)
+                });
+                tokio::time::timeout(Duration::from_secs(5), asking)
+                    .await
+                    .expect("the window still waits for an answer")
+            });
+        let over = |e: String| assert!(e.starts_with("CONNECTION_CHANGED:"), "{e}");
+        (answer.map_err(over).ok(), shown.get(), closed.get())
+    }
+
+    #[test]
+    fn stop_closes_the_window_of_its_turn_and_no_other() {
+        let board = Board::new();
+        let (stopped, other) = (CancellationToken::new(), CancellationToken::new());
+        let answer = ask_and(&board, board.selection(), &stopped, |_| stopped.cancel());
+        assert_eq!(answer, (Some(REFUSED), true, true));
+        let answer = ask_and(&board, board.selection(), &other, |label| {
+            board.decide(label, YES).unwrap();
+        });
+        assert_eq!(answer, (Some(YES), true, false));
+    }
+
+    #[test]
+    fn a_turn_already_stopped_opens_no_window() {
+        let board = Board::new();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let answer = ask_and(&board, board.selection(), &stopped, |label| {
+            board.forget(label);
+        });
+        assert_eq!(answer, (Some(REFUSED), false, false));
+    }
+
+    #[test]
+    fn a_request_from_before_the_change_opens_no_window() {
+        let board = Board::new();
+        let asked = board.selection();
+        board.refuse_all();
+        let answer = ask_and(&board, asked, &CancellationToken::new(), |label| {
+            board.forget(label);
+        });
+        assert_eq!(answer, (None, false, false));
+    }
+
+    /// The request is registered before its window is up.
+    #[test]
+    fn a_change_while_the_window_is_built_closes_it_unread() {
+        let board = Board::new();
+        let read = Cell::new(true);
+        let answer = ask_and(
+            &board,
+            board.selection(),
+            &CancellationToken::new(),
+            |label| {
+                board.refuse_all();
+                read.set(board.prompt_for(label).is_ok());
+            },
+        );
+        assert_eq!(answer, (None, true, true));
+        assert!(!read.get(), "the window can still read the request");
+    }
+
+    /// The window answered, and the account changed before the answer was read.
+    #[test]
+    fn an_approval_given_just_before_the_change_is_refused() {
+        let board = Board::new();
+        let answer = ask_and(
+            &board,
+            board.selection(),
+            &CancellationToken::new(),
+            |label| {
+                board.decide(label, YES).unwrap();
+                board.refuse_all();
+            },
+        );
+        assert_eq!(answer.0, None);
+    }
+
+    /// Another process selects another account: nothing here refuses the
+    /// request, so the open window has to find out by itself. A read that
+    /// fails says nothing about the account, and does not close it.
+    #[test]
+    fn a_window_closes_when_another_process_changes_the_account() {
+        let board = Board::new();
+        let reads = Cell::new(0);
+        let still_there = || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1 => Ok(true),
+                2 => Err("the database is busy".to_string()),
+                _ => Ok(false),
+            }
+        };
+        let label = std::cell::RefCell::new(String::new());
+        let answer = ask_while(
+            &board,
+            board.selection(),
+            &CancellationToken::new(),
+            account_left(still_there),
+            |opened| *label.borrow_mut() = opened.to_string(),
+        );
+        assert_eq!(answer, (None, true, true));
+        assert_eq!(reads.get(), 3);
+        assert!(
+            board.prompt_for(&label.borrow()).is_err(),
+            "the window can still read the request"
+        );
     }
 
     /// L14 of the 4.2.1 review: Linux release builds load this window from

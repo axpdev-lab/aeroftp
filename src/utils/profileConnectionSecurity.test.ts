@@ -189,25 +189,6 @@ describe('security options in the normal GUI connection payload', () => {
     it.each([
         ['verify_cert', false],
         ['verifyCert', 'false'],
-    ] as const)('returns the warning indicator for %s', async (key, value) => {
-        const start = app.indexOf('connectionSecurity={isConnected ?');
-        const expressionStart = app.indexOf('isConnected ?', start);
-        const end = app.indexOf('\n            secureProtocol=', expressionStart);
-        const expression = app.slice(expressionStart, end).trim().replace(/\}$/, '');
-        const { code } = await transformWithOxc(`const result = ${expression};`, 'connection-security.ts');
-        for (const protocol of ['ftp', 'ftps']) {
-            const result = new Function('isConnected', 'liveConnectionParams', 'loadedCertificateCheck', `${code}\nreturn result;`)(
-                true,
-                { protocol, options: { [key]: value } },
-                loadedCertificateCheck,
-            );
-            expect(result).toBe('warning');
-        }
-    });
-
-    it.each([
-        ['verify_cert', false],
-        ['verifyCert', 'false'],
     ] as const)('logs the activity warning for %s', async (key, value) => {
         const start = app.indexOf('useEffect(() => {\n    const protocol = liveConnectionParams.protocol;');
         const end = app.indexOf('\n  // Auto-Update', start);

@@ -642,8 +642,10 @@ pub(crate) fn create_segmented_temp(
     let claim = crate::providers::atomic_write::temp_claim::create_fresh(&temp)?;
     #[cfg(unix)]
     let sized = claim.file().set_len(total_size);
-    // Windows locks are not advisory: the windows write through handles of
-    // their own, so the handle is closed at once, as before.
+    // Windows locks are not advisory and the windows write through handles of
+    // their own, so the name is reserved instead, before the file is emptied.
+    #[cfg(not(unix))]
+    let reserved = crate::providers::atomic_write::temp_claim::reserve(&temp)?;
     #[cfg(windows)]
     let sized = {
         use std::os::windows::fs::OpenOptionsExt;
@@ -678,9 +680,13 @@ pub(crate) fn create_segmented_temp(
         .set_len(total_size);
     let made = SegmentedTemp {
         held: Some(ClaimedTemp {
+            #[cfg(not(unix))]
+            file: std::fs::File::open(&temp)?,
             path: temp,
             #[cfg(unix)]
-            _claim: claim,
+            claim,
+            #[cfg(not(unix))]
+            _reserved: reserved,
         }),
     };
     sized?;
@@ -717,8 +723,9 @@ impl SegmentedRun {
 /// then publish, holes included. Dropped without being published, the
 /// temporary is removed while still claimed.
 ///
-/// The claim is taken only where `atomic_write::temp_claim` uses locks (Linux,
-/// local filesystems); elsewhere the temporary is handled as before it.
+/// Where `atomic_write::temp_claim` uses no lock the claim is a reservation of
+/// the temporary's name, which another computer that shares the disk does not
+/// see: the temporary is looked at once more before it is published.
 #[must_use = "a completed segmented run is published or discarded"]
 #[derive(Debug)]
 pub struct SegmentedTemp {
@@ -733,13 +740,28 @@ pub struct SegmentedTemp {
 struct ClaimedTemp {
     path: PathBuf,
     #[cfg(unix)]
-    _claim: crate::providers::atomic_write::temp_claim::Claimed,
+    claim: crate::providers::atomic_write::temp_claim::Claimed,
+    /// The temporary, open for as long as it is ours.
+    #[cfg(not(unix))]
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    _reserved: crate::providers::temp_reservation::Reservation,
 }
 
 impl ClaimedTemp {
-    /// Remove the temporary; the claim is released afterwards, with `self`.
+    fn file(&self) -> &std::fs::File {
+        #[cfg(unix)]
+        return self.claim.file();
+        #[cfg(not(unix))]
+        return &self.file;
+    }
+
+    /// Remove the temporary, unless its name is another download's by now;
+    /// the claim is released afterwards, with `self`.
     fn remove(self) {
-        let _ = std::fs::remove_file(&self.path);
+        if crate::providers::atomic_write::is_still_at(&self.path, self.file()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -760,7 +782,8 @@ impl SegmentedTemp {
         };
         let final_path = final_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let renamed = std::fs::rename(&held.path, &final_path);
+            let renamed = crate::providers::atomic_write::may_publish(&held.path, held.file())
+                .and_then(|()| std::fs::rename(&held.path, &final_path));
             if renamed.is_err() {
                 held.remove();
             }
@@ -5502,6 +5525,32 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// Where the temporary takes no lock: a second run of the same file is
+    /// refused, not given a temporary the first would then publish with holes;
+    /// and one another computer replaced is neither published nor removed.
+    #[tokio::test]
+    async fn a_segmented_temporary_without_locks_is_its_run_s_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let _no_locks = crate::providers::atomic_write::temp_claim::NoLocksUnder::new(dir.path());
+        let final_path = dir.path().join("f.bin");
+        let path = segmented_temp_path_for(&final_path);
+        std::fs::write(&path, b"left by a crash").unwrap();
+        let first = create_segmented_temp(path.clone(), 10).expect("refused over a leftover");
+        assert_eq!(std::fs::read(&path).unwrap(), [0; 10]);
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert!(create_segmented_temp(path.clone(), 10).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        first.publish(&final_path).await.unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"0123456789");
+
+        let second = create_segmented_temp(path.clone(), 10).expect("the first run ended");
+        std::fs::rename(&path, dir.path().join("gone")).unwrap();
+        std::fs::write(&path, b"another").unwrap();
+        assert!(second.publish(&final_path).await.is_err());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"0123456789");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+    }
+
     /// A dup shares the same open-file description, as a descriptor inherited
     /// across fork does. Closing only our copy must not prolong the claim until
     /// a concurrent child execs or exits.
@@ -5514,7 +5563,7 @@ mod tests {
         let inherited = claim.file().try_clone().unwrap();
         let claim = ClaimedTemp {
             path: path.clone(),
-            _claim: claim,
+            claim,
         };
         let probe = std::fs::File::open(&path).unwrap();
         assert!(probe.try_lock().is_err(), "setup must hold the real lock");

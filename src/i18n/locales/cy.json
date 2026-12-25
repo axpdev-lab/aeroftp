@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Mewnbwn llais yn barod ({language}).",
             "voiceTranscriptionFailed": "Methodd y trawsgrifio lleol.",
             "voiceListeningLocally": "Yn gwrando'n lleol...",
-            "voiceMicrophoneFailed": "Methu cyrchu'r meicroffon."
+            "voiceMicrophoneFailed": "Methu cyrchu'r meicroffon.",
+            "turnStoppedByConnection": "Wedi stopio: cafodd yr ap ei gloi neu newidiodd y cysylltiad. Anfonwch neges newydd i barhau. Os ydych wedi newid cyfrif, ailgysylltwch â'r gweinydd yn gyntaf."
         },
         "archive": {
             "passwordRequired": "Mae'r archif hwn wedi'i ddiogelu â chyfrinair",

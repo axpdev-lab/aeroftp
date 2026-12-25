@@ -401,3 +401,131 @@ describe('the AeroSync intents', () => {
         expect((await controller.run({ name: 'state' })).ok).toBe(true);
     });
 });
+
+describe('a request held to the connection of its turn', () => {
+    const forTurn = (name: string, args = {}, target: number | undefined = 4) =>
+        controller.run({ name, args, pace: 'fast' }, undefined, undefined, undefined, target);
+
+    it('names the target to what works on the open connection, and to nothing else', async () => {
+        handlers.aeroSyncCompare = vi.fn(() => { source.aerosync = { open: true, scanning: false, entries: 0, busy: false, scan_failed: false }; });
+        await forTurn('navigate', { panel: 'remote', path: '/a' });
+        expect(handlers.navigate).toHaveBeenLastCalledWith('remote', '/a', 4, expect.any(Function));
+        await forTurn('refresh', { panel: 'remote' });
+        expect(handlers.refresh).toHaveBeenLastCalledWith('remote', 4);
+        await forTurn('navigate', { panel: 'local', path: '/b' });
+        // Navigation Sync moves the remote panel along: on this connection.
+        expect(handlers.navigate).toHaveBeenLastCalledWith('local', '/b', 4, expect.any(Function));
+        await forTurn('disconnect');
+        expect(handlers.disconnect).toHaveBeenLastCalledWith(4);
+        await forTurn('aerosync_compare');
+        expect(handlers.aeroSyncCompare).toHaveBeenLastCalledWith(4);
+    });
+
+    it('names the target to a selection on the remote panel, and to nothing on a local one', async () => {
+        handlers.select = vi.fn(async (panel: GuiPanel) => { source.panels[panel]!.selection = new Set(); });
+        await forTurn('refresh', { panel: 'local' });
+        expect(handlers.refresh).toHaveBeenLastCalledWith('local');
+        await forTurn('select', { panel: 'remote', mode: 'none' });
+        expect(handlers.select).toHaveBeenLastCalledWith('remote', [], 'none', 4);
+        await forTurn('select', { panel: 'local', mode: 'none' });
+        expect(handlers.select).toHaveBeenLastCalledWith('local', [], 'none');
+    });
+
+    it('answers with the target a navigate moved itself, never with one read afterwards', async () => {
+        handlers.guiTarget = vi.fn(async () => 9);
+        handlers.navigate = vi.fn(async (_panel: GuiPanel, path: string, _target?: number, moved?: (target: number) => void) => {
+            source.panels.remote!.path = path; if (path === '/plain') moved?.(5); return path;
+        });
+        expect(await forTurn('navigate', { panel: 'remote', path: '/plain' })).toMatchObject({ ok: true, gui_target: 5 });
+        expect(await forTurn('navigate', { panel: 'remote', path: '/b' })).not.toHaveProperty('gui_target');
+        expect(await forTurn('refresh', { panel: 'remote' })).not.toHaveProperty('gui_target');
+        // A connect already on its way can install behind it: what is open now
+        // is not known to be nothing.
+        expect(await forTurn('disconnect')).not.toHaveProperty('gui_target');
+        expect(handlers.guiTarget).not.toHaveBeenCalled();
+    });
+
+    it('answers with the target a navigate moved before it failed, unless the user took over', async () => {
+        handlers.navigate = vi.fn(async (_panel: GuiPanel, path: string, _target?: number, moved?: (target: number) => void) => {
+            moved?.(6); if (path === '/taken') controller.interrupt(); throw new GuiError('action_failed');
+        });
+        expect(await forTurn('navigate', { panel: 'remote', path: '/missing' })).toMatchObject({ ok: false, gui_target: 6 });
+        const taken = await forTurn('navigate', { panel: 'remote', path: '/taken' });
+        expect(taken.ok).toBe(false); expect(taken).not.toHaveProperty('gui_target');
+    });
+
+    it('sends the account each tab was opened under, for the backend to choose', () => {
+        source.sessions = [{ ...source.sessions[0], owner: '1:1' }, { id: 's2', name: 'Two', protocol: 'ftp', status: 'cached' }];
+        expect(buildGuiSnapshot(source).sessions.map(tab => tab.owner)).toEqual(['1:1', undefined]);
+    });
+
+    describe('a connect', () => {
+        const connect = () => forTurn('connect', { profile_id: 'p2' });
+        beforeEach(() => {
+            handlers.connect = vi.fn(async () => { source.connected = true; source.activeSessionId = 's2';
+                source.sessions = [{ id: 's2', name: 'Two', protocol: 'sftp', status: 'connected', savedProfileId: 'p2' }]; return 'connected' as const; });
+        });
+        it('answers with the target it left open', async () => {
+            handlers.guiTarget = async () => 5;
+            expect(await connect()).toMatchObject({ ok: true, gui_target: 5 });
+        });
+        it('answers none when the user takes over while it is read, or it cannot be read', async () => {
+            handlers.guiTarget = async () => { controller.interrupt(); return 9; };
+            const taken = await connect();
+            expect(taken).toMatchObject({ ok: true }); expect(taken).not.toHaveProperty('gui_target');
+            handlers.guiTarget = async () => { throw new Error('CONNECTION_CHANGED'); };
+            const unread = await connect();
+            expect(unread).toMatchObject({ ok: true }); expect(unread).not.toHaveProperty('gui_target');
+        });
+    });
+});
+
+describe('a connection of another account', () => {
+    const waits = (condition: string, timeout_ms = 1000) => controller.run({ name: 'wait', args: { condition }, timeout_ms });
+
+    it('does not count as connected for who waits, and counts as disconnected', async () => {
+        const open = { target: 4, holds: false };
+        handlers.connection = vi.fn(async () => open);
+        expect(await waits('connected', 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
+        expect((await waits('disconnected')).ok).toBe(true);
+        open.holds = true;
+        expect((await waits('connected')).ok).toBe(true);
+        expect(await waits('disconnected', 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
+    });
+
+    it('is not what is on screen after the user opened one while it was asked', async () => {
+        source.panels.remote!.owner = '1:1';
+        let answers = 0;
+        // Asked of the one before: the user connects while the answer is on its way.
+        handlers.connection = vi.fn(async () => {
+            if (answers++) return { target: 5, holds: true };
+            source.panels.remote!.owner = '2:2';
+            return { target: 4, holds: false };
+        });
+        expect(await waits('disconnected', 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
+        expect(answers).toBeGreaterThan(1);
+    });
+
+    it('decides nothing while whose it is cannot be read', async () => {
+        handlers.connection = vi.fn(async () => { throw new Error('STORE_NOT_READY'); });
+        for (const condition of ['connected', 'disconnected']) expect(await waits(condition, 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
+        source.connected = false;
+        expect((await waits('disconnected')).ok).toBe(true);
+    });
+
+    it('is named by its account on the remote panel, for the backend to leave out', () => {
+        source.panels.remote!.owner = '1:1';
+        expect(controller.state().panels.remote).toMatchObject({ path: '/remote', owner: '1:1' });
+        expect(controller.state().panels.local).not.toHaveProperty('owner');
+    });
+
+    it('ends a compare of the turn as a refusal, and a scan that only failed as a failure', async () => {
+        const open = { target: 4, holds: true };
+        handlers.connection = async () => open;
+        handlers.aeroSyncCompare = vi.fn(() => { source.aerosync = { open: true, scanning: false, entries: 0, busy: false, scan_failed: true }; });
+        const compare = () => { source.aerosync = undefined; return controller.run({ name: 'aerosync_compare', pace: 'fast', timeout_ms: 5000 }, undefined, undefined, undefined, 4); };
+        expect(await compare()).toMatchObject({ ok: false, error: 'action_failed' });
+        open.target = 5;
+        expect(await compare()).toMatchObject({ ok: false, error: 'connection_changed' });
+    });
+});

@@ -3,7 +3,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Check, X, ChevronDown, ChevronRight, Loader2, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { invoke } from '@tauri-apps/api/core';
 import { AgentToolCall, AITool, getToolByName, getToolByNameFromAll, DangerLevel, requestsNonAtomicReplace } from '../../types/tools';
 import { DiffPreview } from './DiffPreview';
 import { CodingPatchReview } from './CodingPatchReview';
@@ -13,6 +12,7 @@ import { CodingChecksApprovalPreview, CodingVerifyApprovalPreview } from './Codi
 import { ToolProgressIndicator } from './ToolProgressIndicator';
 import { useI18n } from '../../i18n';
 import { getToolLabel } from './aiChatToolLabels';
+import type { PreviewEdit } from './aiChatTurnTarget';
 
 interface ToolApprovalProps {
     toolCall: AgentToolCall;
@@ -20,7 +20,8 @@ interface ToolApprovalProps {
     onReject: () => void;
     allowSessionApproval?: boolean;
     allTools?: AITool[];
-    sessionId?: string;
+    /** Asks for the preview of an edit as a call of the turn, which Stop ends. */
+    previewEdit?: PreviewEdit;
 }
 
 const dangerIcons: Record<DangerLevel, typeof Shield> = {
@@ -49,7 +50,7 @@ function getMainArg(_toolName: string, args: Record<string, unknown>): string {
     return '';
 }
 
-export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove, onReject, allowSessionApproval, allTools, sessionId }) => {
+export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove, onReject, allowSessionApproval, allTools, previewEdit }) => {
     const [expanded, setExpanded] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
     const [diffData, setDiffData] = useState<{ original: string; modified: string } | null>(null);
@@ -108,19 +109,15 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
     }, [menuOpen]);
 
     useEffect(() => {
-        if (!isEditTool || toolCall.status !== 'pending') return;
+        if (!previewEdit || !isEditTool || toolCall.status !== 'pending') return;
         setDiffLoading(true);
         setDiffError(null);
-        invoke('execute_ai_tool', {
-            toolName: 'preview_edit',
-            args: {
-                path: toolCall.args.path,
-                find: toolCall.args.find,
-                replace: toolCall.args.replace,
-                replace_all: toolCall.args.replace_all ?? true,
-                remote: toolCall.toolName === 'remote_edit',
-            },
-            sessionId,
+        void previewEdit({
+            path: toolCall.args.path,
+            find: toolCall.args.find,
+            replace: toolCall.args.replace,
+            replace_all: toolCall.args.replace_all ?? true,
+            remote: toolCall.toolName === 'remote_edit',
         })
         .then((result: unknown) => {
             const r = result as Record<string, unknown>;
@@ -132,7 +129,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
         })
         .catch((err: unknown) => setDiffError(String(err)))
         .finally(() => setDiffLoading(false));
-    }, [isEditTool, sessionId, toolCall.args.find, toolCall.args.path, toolCall.args.replace, toolCall.args.replace_all, toolCall.id, toolCall.status, toolCall.toolName, t]);
+    }, [previewEdit, isEditTool, toolCall.args.find, toolCall.args.path, toolCall.args.replace, toolCall.args.replace_all, toolCall.id, toolCall.status, toolCall.toolName, t]);
 
     const label = getToolLabel(toolCall.toolName, t);
     const mainArg = getMainArg(toolCall.toolName, toolCall.args);

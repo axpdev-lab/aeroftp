@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Input suara sedia ({language}).",
             "voiceTranscriptionFailed": "Transkripsi setempat gagal.",
             "voiceListeningLocally": "Mendengar secara setempat...",
-            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon."
+            "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon.",
+            "turnStoppedByConnection": "Dihentikan: aplikasi telah dikunci atau sambungan telah berubah. Hantar mesej baharu untuk meneruskan. Jika anda menukar akaun, sambung semula ke pelayan dahulu."
         },
         "archive": {
             "passwordRequired": "Arkib ini dilindungi kata laluan",

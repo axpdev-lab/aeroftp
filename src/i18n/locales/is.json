@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Raddinnsláttur tilbúinn ({language}).",
             "voiceTranscriptionFailed": "Staðbundin umritun mistókst.",
             "voiceListeningLocally": "Hlustar staðbundið...",
-            "voiceMicrophoneFailed": "Ekki tókst að fá aðgang að hljóðnema."
+            "voiceMicrophoneFailed": "Ekki tókst að fá aðgang að hljóðnema.",
+            "turnStoppedByConnection": "Stöðvað: forritinu var læst eða tengingin breyttist. Sendu ný skilaboð til að halda áfram. Ef þú skiptir um reikning skaltu fyrst tengjast netþjóninum aftur."
         },
         "archive": {
             "passwordRequired": "Þetta skjalasafn er varið með lykilorði",

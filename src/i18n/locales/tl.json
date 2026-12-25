@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Handa na ang pag-input ng boses ({language}).",
             "voiceTranscriptionFailed": "Nabigo ang lokal na transkripsyon.",
             "voiceListeningLocally": "Nakikinig nang lokal...",
-            "voiceMicrophoneFailed": "Hindi ma-access ang mikropono."
+            "voiceMicrophoneFailed": "Hindi ma-access ang mikropono.",
+            "turnStoppedByConnection": "Itinigil: na-lock ang app o nagbago ang koneksyon. Magpadala ng bagong mensahe para magpatuloy. Kung nagpalit ka ng account, kumonekta muna ulit sa server."
         },
         "archive": {
             "passwordRequired": "Ang archive na ito ay protektado ng password",

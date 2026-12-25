@@ -794,6 +794,30 @@ async fn probe_capability_cached(
     report
 }
 
+/// Reserve the temporary of a delta download of `local_path` until it ends.
+/// Its writer uses the name of the app's other download writers and cannot use
+/// their reservations: where its file takes no lock, one of them would take it
+/// for a leftover. `None` where the name cannot be reserved (its folder is not
+/// there yet).
+fn reserve_download_temp(
+    local_path: &Path,
+) -> Result<Option<crate::providers::temp_reservation::Reservation>, RsyncError> {
+    let temp = crate::providers::multi_thread::aerotmp_path_for(local_path);
+    match crate::providers::atomic_write::temp_claim::reserve(&temp) {
+        Ok(reserved) => Ok(Some(reserved)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                || crate::credential_store::out_of_files(&e) =>
+        {
+            Err(RsyncError::Io(e))
+        }
+        Err(e) => {
+            tracing::debug!("{} is not reserved: {e}", temp.display());
+            Ok(None)
+        }
+    }
+}
+
 /// Attempt a delta-sync transfer. Returns a result regardless of success:
 /// if delta cannot be used (any reason: no capability, missing key, small file,
 /// transfer error), `used_delta = false` and `fallback_reason` is populated so
@@ -857,9 +881,14 @@ pub async fn transfer_with_delta(
                 .await
         }
         SyncDirection::Download => {
-            let (outcome, owed) = transport
-                .download_observed(remote_path, local_path, progress)
-                .await;
+            let (outcome, owed) = match reserve_download_temp(local_path) {
+                Ok(_reserved) => {
+                    transport
+                        .download_observed(remote_path, local_path, progress)
+                        .await
+                }
+                Err(e) => (Err(e), None),
+            };
             owed_metadata = owed.or(policy);
             outcome
         }
@@ -1408,7 +1437,10 @@ pub async fn try_delta_transfer_with_batch(
 ) -> DeltaSyncResult {
     let (outcome, owed_metadata) = match direction {
         SyncDirection::Upload => (batch.upload(local_path, remote_path).await, None),
-        SyncDirection::Download => batch.download_observed(remote_path, local_path).await,
+        SyncDirection::Download => match reserve_download_temp(local_path) {
+            Ok(_reserved) => batch.download_observed(remote_path, local_path).await,
+            Err(e) => (Err(e), None),
+        },
     };
 
     let result = match outcome {
@@ -2426,6 +2458,69 @@ mod tests {
                 .contains("host key mismatch"),
             "hard rejection must surface in hard_error with the original message"
         );
+    }
+
+    /// The delta writer uses the name of the app's other download writers, and
+    /// takes a lock on it only where that works: elsewhere one of them took its
+    /// temporary for a leftover. The name is reserved while it runs, and free
+    /// for the classic download that takes over.
+    #[tokio::test]
+    async fn a_delta_download_has_its_temporary_reserved_while_it_runs() {
+        use crate::delta_transport::DeltaTransport;
+        use crate::providers::atomic_write::temp_claim::reserve;
+        use async_trait::async_trait;
+
+        fn temp_of(local: &Path) -> std::path::PathBuf {
+            crate::providers::multi_thread::aerotmp_path_for(local)
+        }
+
+        struct Looks;
+
+        #[async_trait]
+        impl DeltaTransport for Looks {
+            fn name(&self) -> &'static str {
+                "looks-at-the-reservation"
+            }
+            async fn probe_remote(&self) -> Result<RsyncCapability, RsyncError> {
+                Ok(RsyncCapability {
+                    version: "test".into(),
+                    protocol: 31,
+                })
+            }
+            async fn probe_local(&self) -> Result<(), RsyncError> {
+                Ok(())
+            }
+            async fn download(
+                &self,
+                _remote: &str,
+                local: &Path,
+            ) -> Result<RsyncStats, RsyncError> {
+                let free = reserve(&temp_of(local)).is_ok();
+                Err(RsyncError::ProbeFailed(format!("the name is free: {free}")))
+            }
+            async fn upload(&self, _local: &Path, _remote: &str) -> Result<RsyncStats, RsyncError> {
+                unreachable!("a download")
+            }
+        }
+
+        let _cache_guard = PROBE_CACHE_TEST_GUARD.lock().await;
+        clear_probe_cache().await;
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        let download = || async {
+            let down = SyncDirection::Download;
+            transfer_with_delta(&Looks, down, &local, "/f.bin", "test-reserved", None)
+                .await
+                .unwrap()
+                .fallback_reason
+                .expect("setup: this transport always fails")
+        };
+        let reason = download().await;
+        assert!(reason.contains("the name is free: false"), "{reason}");
+        let classic = reserve(&temp_of(&local)).expect("still reserved after the attempt");
+        let reason = download().await;
+        assert!(reason.contains("another download of this file"), "{reason}");
+        drop(classic);
     }
 
     #[tokio::test]

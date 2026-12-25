@@ -7,8 +7,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use std::path::Path;
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -294,6 +294,45 @@ fn canonicalize_fingerprint(fp: &str) -> String {
 /// Progress callback: (bytes_transferred, total_bytes_or_zero_if_unknown).
 pub type MtpProgress = Box<dyn Fn(u64, u64) + Send>;
 
+/// The file an object is received into, held by whoever writes it as well as by
+/// the download: one dropped half way does not stop a blocking task, which can
+/// create the file later. A temporary one goes with the last of them, unless it
+/// took its name.
+pub struct MtpDestination {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl MtpDestination {
+    /// The user's own file, written in place: it stays.
+    pub fn in_place(path: PathBuf) -> Self {
+        Self {
+            path,
+            temporary: false,
+        }
+    }
+
+    /// A file of ours beside the user's.
+    pub fn temporary(path: PathBuf) -> Self {
+        Self {
+            path,
+            temporary: true,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for MtpDestination {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Platform backend for one process. `Send + Sync` matches `StorageProvider`
 /// so the provider can live in shared session maps; ops are still serialized
 /// by the single-session model (`max_file_slots = 1`).
@@ -317,10 +356,12 @@ pub trait MtpBackend: Send + Sync {
         storage_id: Option<&str>,
     ) -> Result<Vec<MtpObject>, ProviderError>;
 
+    /// Receive the whole object into `dest`. A backend that writes in a
+    /// blocking task keeps its clone of `dest` there until it is done.
     async fn get_object(
         &mut self,
         id: &MtpObjectId,
-        dest: &Path,
+        dest: Arc<MtpDestination>,
         on_progress: Option<MtpProgress>,
     ) -> Result<(), ProviderError>;
 
@@ -427,7 +468,7 @@ impl MtpBackend for NullMtpBackend {
     async fn get_object(
         &mut self,
         _id: &MtpObjectId,
-        _dest: &Path,
+        _dest: Arc<MtpDestination>,
         _on_progress: Option<MtpProgress>,
     ) -> Result<(), ProviderError> {
         Err(ProviderError::NotSupported(Self::NOT_LINKED.to_string()))
@@ -470,6 +511,13 @@ pub struct FakeMtpBackend {
     /// key: parent handle ("" or "storage:{id}" for storage root, else object handle)
     children: std::collections::HashMap<String, Vec<MtpObject>>,
     next_handle: u64,
+    /// The device goes away after the first bytes of a download.
+    #[cfg(test)]
+    pub(crate) unplugged_half_way: bool,
+    /// The object is written by a blocking task, as the real backends do: it
+    /// waits here when it starts, before it writes, and when it is done.
+    #[cfg(test)]
+    pub(crate) written_by_a_worker: Option<Arc<std::sync::Barrier>>,
 }
 
 impl FakeMtpBackend {
@@ -510,6 +558,10 @@ impl FakeMtpBackend {
             storages: vec![storage],
             children,
             next_handle: 10,
+            #[cfg(test)]
+            unplugged_half_way: false,
+            #[cfg(test)]
+            written_by_a_worker: None,
         }
     }
 }
@@ -586,7 +638,7 @@ impl MtpBackend for FakeMtpBackend {
     async fn get_object(
         &mut self,
         id: &MtpObjectId,
-        dest: &Path,
+        dest: Arc<MtpDestination>,
         on_progress: Option<MtpProgress>,
     ) -> Result<(), ProviderError> {
         if !self.open {
@@ -607,10 +659,29 @@ impl MtpBackend for FakeMtpBackend {
             ));
         }
         let data = b"JPEG";
+        #[cfg(test)]
+        if let Some(gate) = self.written_by_a_worker.clone() {
+            return tokio::task::spawn_blocking(move || {
+                gate.wait();
+                gate.wait();
+                let written = std::fs::write(dest.path(), data).map_err(ProviderError::IoError);
+                drop(dest);
+                gate.wait();
+                written
+            })
+            .await
+            .unwrap();
+        }
+        let dest = dest.path();
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(ProviderError::IoError)?;
             }
+        }
+        #[cfg(test)]
+        if self.unplugged_half_way {
+            std::fs::write(dest, &data[..2]).map_err(ProviderError::IoError)?;
+            return Err(ProviderError::TransferFailed("device unplugged".into()));
         }
         std::fs::write(dest, data).map_err(ProviderError::IoError)?;
         if let Some(cb) = on_progress {

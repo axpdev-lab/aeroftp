@@ -79,7 +79,7 @@ Example tool calls, in order:
 
 The `tool`/`args` envelope above illustrates tool calls; it is not a CLI or new IPC protocol. `gui_run` mutations require backend approval (medium tier); `settings_read` and `tools_read` are safe observations. `gui_state` and `gui_wait` are observations. This does not grant arbitrary DOM clicks, script execution, shell access, file writes or weaker approval settings.
 
-Replies contain `ok`, a bounded `error` code and `snapshot`. The snapshot includes `schema_version`, `state_revision`, view/connection state, sessions and panel paths/counts/loading/selection. Session projection may include `saved_profile_id`; it never includes connection parameters, passwords or API keys. A locked app returns a redacted snapshot. Lists are bounded; the active session is retained. `timeout_ms` defaults to 10000 and must be between 100 and 30000. Use an observed `state_revision` as `if_revision` when an action must reject intervening changes.
+Replies contain `ok`, a bounded `error` code and `snapshot`. The snapshot includes `schema_version`, `state_revision`, view/connection state, sessions and panel paths/counts/loading/selection. Session projection may include `saved_profile_id`; it never includes connection parameters, passwords or API keys. `connected`, the remote panel and the sessions are those of the account in use, and `gui_wait` reads `connected` and `disconnected` the same way. A locked app returns a redacted snapshot. Lists are bounded; the active session is retained. `timeout_ms` defaults to 10000 and must be between 100 and 30000. Use an observed `state_revision` as `if_revision` when an action must reject intervening changes.
 
 Handle outcomes explicitly:
 

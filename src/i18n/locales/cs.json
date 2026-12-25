@@ -3546,7 +3546,8 @@
             "voiceReadyLanguage": "Hlasový vstup je připraven ({language}).",
             "voiceTranscriptionFailed": "Místní přepis selhal.",
             "voiceListeningLocally": "Místní poslech...",
-            "voiceMicrophoneFailed": "Nelze získat přístup k mikrofonu."
+            "voiceMicrophoneFailed": "Nelze získat přístup k mikrofonu.",
+            "turnStoppedByConnection": "Zastaveno: aplikace byla uzamčena nebo se změnilo připojení. Pokračujte odesláním nové zprávy. Pokud jste přepnuli účet, nejprve se znovu připojte k serveru."
         },
         "archive": {
             "passwordRequired": "Tento archiv je chráněn heslem",
