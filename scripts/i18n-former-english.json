@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "f237607eae7932286f92e038fb34cf33419a348ff37133d2efde3e5b01de2675",
+    "enHash": "ca2990bba88ce55878695a961cade5478a436dedda07e759b3701de79fc1013e",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -173,6 +173,10 @@
         "ai.settings.knownModelHint": [
             "Known model — specs auto-filled"
         ],
+        "ai.settings.maxResponseOrder": [
+            "A limit you set on the model comes first, then this value. While this value is 4096, Claude and Gemini use the maximum of the model.",
+            "A limit you set on the model comes first. Claude and Gemini use the maximum of the model; the other providers use this value."
+        ],
         "ai.settings.modelsAvailable": [
             "{{count}} model(s) available"
         ],
@@ -334,6 +338,9 @@
         ],
         "devtools.terminalPanel.commandNotSent": [
             "Command not sent, the terminal is not open: {command}"
+        ],
+        "devtools.terminalPanel.lineNotEmpty": [
+            "The command was not sent to the terminal. The terminal already holds text you have not submitted. Press Ctrl+C to clear it, then try again. Pressing Enter would run that text."
         ],
         "devtools.title": [
             "DevTools"
@@ -837,6 +844,9 @@
         ],
         "ui.session.transferInProgress": [
             "Transfer in progress — tab switching disabled"
+        ],
+        "update.cliInUse": [
+            "The update did not start because aeroftp-cli is still running. Close the terminal or AI client that uses it, or end aeroftp-cli.exe in Task Manager, then try again."
         ],
         "vault.exportParityHint": [
             "Write a detached .aerovault.rec recovery file from the current data"

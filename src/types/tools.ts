@@ -719,15 +719,12 @@ export const AGENT_TOOLS: AITool[] = [
     },
     {
         name: 'server_exec',
-        description: 'Execute a file operation on any saved server. Creates a temporary connection using credentials from the vault, executes the operation, then disconnects. Passwords are resolved internally and never exposed. Operations: ls (list files), cat (read file content), get (download), put (upload), mkdir (create directory), rm (delete), mv (rename/move), stat (metadata), find (search by pattern), df (disk usage).',
+        description: 'Execute a file operation on any saved server. Creates a temporary connection using credentials from the vault, executes the operation, then disconnects. Passwords are resolved internally and never exposed. Read-only operations: ls (list files), cat (read file content), stat (metadata), find (search by pattern), df (disk usage). To download, upload, create, delete or rename, use remote_download, remote_upload, remote_mkdir, remote_delete or remote_rename with the same server.',
         parameters: [
             { name: 'server', type: 'string', description: 'Server name or ID from server_list_saved', required: true },
-            { name: 'operation', type: 'string', description: 'Operation: ls, cat, get, put, mkdir, rm, mv, stat, find, df', required: true },
+            { name: 'operation', type: 'string', description: 'Operation to run', required: true, enum: ['ls', 'cat', 'stat', 'find', 'df'] },
             { name: 'path', type: 'string', description: 'Remote path for the operation', required: false },
-            { name: 'local_path', type: 'string', description: 'Local file path (required for get/put)', required: false },
-            { name: 'destination', type: 'string', description: 'Destination path (required for mv)', required: false },
             { name: 'pattern', type: 'string', description: 'Search pattern (required for find)', required: false },
-            { name: 'recursive', type: 'boolean', description: 'Recursive delete (default: false)', required: false },
         ],
         dangerLevel: 'high',
     },

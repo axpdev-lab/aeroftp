@@ -2943,7 +2943,8 @@
                 "familyHintMistral": "Orientēts uz norādījumu izpildi. Uzvednes veidojiet strukturētas, ar skaidriem uzdevumu aprakstiem.",
                 "familyHintPhi": "Kompakts modelis: norādījumiem jābūt kodolīgiem. Vislabākais mērķtiecīgiem uzdevumiem, nevis gariem tekstiem.",
                 "familyHintGemma": "Google stila norādījumu formāts. Labs kopsavilkumu veidošanā un analīzē.",
-                "familyHintStarcoder": "Vērsts uz koda pabeigšanu. Labākiem rezultātiem sniedziet faila kontekstu un importus."
+                "familyHintStarcoder": "Vērsts uz koda pabeigšanu. Labākiem rezultātiem sniedziet faila kontekstu un importus.",
+                "maxResponseOrder": "Modelim iestatītais ierobežojums ir prioritārs, pēc tam šī vērtība. Ja modelim ierobežojums nav iestatīts un šī vērtība ir 4096, Claude un Gemini izmanto modeļa maksimumu, līdz 32000 marķieriem, bet tikai tiešā savienojumā ar Anthropic un Google."
             },
             "copy": "Kopēt",
             "attachImage": "Pievienot attēlu",
@@ -6191,7 +6192,8 @@
                 "protectionNote": "Jūsu konts ir aizsargāts ar Argon2id + AES-KW + AES-256-GCM šifrēšanu",
                 "users": "Lietotāji",
                 "setup": "Iestatīšana"
-            }
+            },
+            "changedReconnect": "Parole tika nomainīta, bet atvērto savienojumu vairs nevar izmantot. Atkārtoti savienojieties ar serveri."
         },
         "aerocryptNative": {
             "title": "AeroCrypt pārklājums",

@@ -1,0 +1,284 @@
+{
+  "_doc": [
+    "One case table for the Max Tokens of a request, run by the TS tests (src/components/DevTools/aiChatMaxTokens.test.ts) and the Rust tests (src-tauri/src/ai_max_tokens.rs), so the app and the CLI agent ask for the same number.",
+    "The preset is 4096 in every case. A field that is not there is not saved."
+  ],
+  "cases": [
+    {
+      "name": "Claude with the catalog value gets a long reply, not the longest there is",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 4096,
+      "want": 32000
+    },
+    {
+      "name": "Claude that is not saved uses the catalog too",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "want": 32000
+    },
+    {
+      "name": "a limit set on the model wins over the general one",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 16000,
+      "general": 8192,
+      "want": 16000
+    },
+    {
+      "name": "a low limit set on a known model is kept",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 4096,
+      "general": 8192,
+      "want": 4096
+    },
+    {
+      "name": "a limit past the catalog is refused by the API, so it is cut",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 500000,
+      "want": 128000
+    },
+    {
+      "name": "a Claude model the catalog does not know takes the general setting",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-not-in-the-catalog",
+      "saved": 4096,
+      "general": 8192,
+      "want": 8192
+    },
+    {
+      "name": "the same model behind another host is not known to be free",
+      "provider": "anthropic",
+      "base_url": "https://proxy.example/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 4096,
+      "want": 4096
+    },
+    {
+      "name": "a host that only looks like it is another host",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com.proxy.example/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 4096,
+      "want": 4096
+    },
+    {
+      "name": "Gemini counts what it writes",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "model": "gemini-2.5-pro",
+      "saved": 65536,
+      "general": 4096,
+      "want": 32000
+    },
+    {
+      "name": "a general setting that was lowered is the user's choice, for Claude too",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 2048,
+      "want": 2048
+    },
+    {
+      "name": "and for Gemini",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "model": "gemini-2.5-pro",
+      "saved": 65536,
+      "general": 1024,
+      "want": 1024
+    },
+    {
+      "name": "a general setting that was raised is kept as well",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 16000,
+      "want": 16000
+    },
+    {
+      "name": "a general setting past the catalog is cut to it",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 128000,
+      "general": 500000,
+      "want": 128000
+    },
+    {
+      "name": "OpenAI holds the maximum against the rate limit: the general setting",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-5.6-sol",
+      "saved": 128000,
+      "general": 4096,
+      "want": 4096
+    },
+    {
+      "name": "a limit set on an OpenAI model is what the user asked for",
+      "provider": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-5.6-sol",
+      "saved": 32000,
+      "general": 4096,
+      "want": 32000
+    },
+    {
+      "name": "OpenRouter refuses what the credit does not cover: the general setting",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/model",
+      "saved": 4096,
+      "ceiling": 65536,
+      "general": 4096,
+      "want": 4096
+    },
+    {
+      "name": "a general setting that was raised still counts",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/model",
+      "saved": 4096,
+      "ceiling": 65536,
+      "general": 32768,
+      "want": 32768
+    },
+    {
+      "name": "the general setting stays under the ceiling of the provider",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "vendor/model",
+      "saved": 2048,
+      "ceiling": 2048,
+      "general": 4096,
+      "want": 2048
+    },
+    {
+      "name": "nothing saved at all: the preset",
+      "provider": "custom",
+      "base_url": "https://llm.example/v1",
+      "model": "some-model",
+      "want": 4096
+    },
+    {
+      "name": "a catalog value under what is asked by itself is used whole",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-sonnet-4-5-20250929",
+      "saved": 8192,
+      "general": 4096,
+      "want": 8192
+    },
+    {
+      "name": "a longer reply set on the model is the user's choice",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-opus-5-5",
+      "saved": 64000,
+      "general": 4096,
+      "want": 64000
+    },
+    {
+      "name": "what the catalog said of Gemini 2.5 before is not a limit of the user",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "saved": 8192,
+      "general": 4096,
+      "want": 32000
+    },
+    {
+      "name": "and a general setting that was raised is no longer cut to it",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "saved": 8192,
+      "general": 32768,
+      "want": 32768
+    },
+    {
+      "name": "a custom endpoint is not held to the catalog by the name of its model",
+      "provider": "custom",
+      "base_url": "https://llm.example/v1",
+      "model": "gpt-4-turbo",
+      "saved": 4096,
+      "general": 16384,
+      "want": 16384
+    },
+    {
+      "name": "nor is a limit set on its model",
+      "provider": "custom",
+      "base_url": "https://llm.example/v1",
+      "model": "gpt-4-turbo",
+      "saved": 16384,
+      "general": 4096,
+      "want": 16384
+    },
+    {
+      "name": "a catalog value the settings wrote there is not a choice",
+      "provider": "custom",
+      "base_url": "https://llm.example/v1",
+      "model": "gpt-4o",
+      "saved": 16384,
+      "general": 8192,
+      "want": 8192
+    }
+  ],
+  "fit": [
+    {
+      "name": "fits",
+      "max": 128000,
+      "context": 1000000,
+      "chars": 30000,
+      "want": 128000
+    },
+    {
+      "name": "leaves room for the prompt",
+      "max": 128000,
+      "context": 200000,
+      "chars": 300000,
+      "want": 100000
+    },
+    {
+      "name": "a full window still asks for a short reply: the estimate is high",
+      "max": 128000,
+      "context": 200000,
+      "chars": 900000,
+      "want": 1024
+    },
+    {
+      "name": "a small limit is left alone",
+      "max": 1024,
+      "context": 8192,
+      "chars": 60000,
+      "want": 1024
+    },
+    {
+      "name": "an unknown window changes nothing",
+      "max": 8192,
+      "context": null,
+      "chars": 900000,
+      "want": 8192
+    },
+    {
+      "name": "asks for the little room there is",
+      "max": 6000,
+      "context": 8192,
+      "chars": 18000,
+      "want": 2192
+    }
+  ]
+}

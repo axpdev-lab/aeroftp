@@ -434,7 +434,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
         beginUserOp(user.id);
         setError('');
         try {
-            await changeUserPassphrase(
+            const connectionRefused = await changeUserPassphrase(
                 user.id,
                 user.hasPassphrase ? passphraseForm.oldPassphrase : null,
                 passphraseForm.newPassphrase || null,
@@ -442,6 +442,11 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
             setPassphraseForm(null);
             setAcknowledgeNoRecoveryForm(false);
             await refresh();
+            // After the notice, the error of a refresh that failed: the list is not the one of now.
+            if (connectionRefused) {
+                const notice = t('manageUsers.changedReconnect');
+                setError(failed => failed ? `${notice}\n${failed}` : notice);
+            }
             notifyProfilesChanged(onChanged);
         } catch (err) {
             setError(mapUserPartitionError(err, t));
@@ -567,7 +572,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
                         {t('accountLock.offlineNote')}
                     </p>
                     {error && (
-                        <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                        <div className="mb-3 whitespace-pre-line rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
                             {error}
                         </div>
                     )}

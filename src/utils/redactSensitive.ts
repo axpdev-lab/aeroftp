@@ -516,6 +516,9 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<RedactionRule> = [
     { pattern: AUTHORIZATION_CREDENTIALS, replacement: 'authorization: ***REDACTED***' },
     // API keys (Anthropic, OpenAI projects, generic sk-*)
     { pattern: /sk-(ant|proj|live|test)-[A-Za-z0-9_\-]{16,}/g, replacement: 'sk-***REDACTED***' },
+    // The families `sanitize_error_message` (src-tauri/src/ai.rs) knows: any other
+    // `sk-` key, NVIDIA and xAI. On a word boundary: `task-...` is not a key.
+    { pattern: /\b(sk|nvapi|xai)-[A-Za-z0-9_-]{20,}/g, replacement: '$1-***REDACTED***' },
     { pattern: /sk_(live|test)_[A-Za-z0-9]{16,}/g, replacement: 'sk_***REDACTED***' },
     // OAuth Bearer / x-api-key headers
     { pattern: /\bBearer\s+[A-Za-z0-9_\-.~+/]{8,}=*/g, replacement: 'Bearer ***REDACTED***' },

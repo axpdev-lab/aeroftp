@@ -2943,7 +2943,8 @@
                 "familyHintMistral": "Orienté vers le suivi d'instructions. Gardez des prompts structurés avec des descriptions de tâche claires.",
                 "familyHintPhi": "Modèle compact : gardez des instructions concises. Idéal pour des tâches ciblées, pas pour les textes longs.",
                 "familyHintGemma": "Format d'instructions de style Google. Efficace pour la synthèse et l'analyse.",
-                "familyHintStarcoder": "Axé sur la complétion de code. Fournissez le contexte du fichier et les imports pour de meilleurs résultats."
+                "familyHintStarcoder": "Axé sur la complétion de code. Fournissez le contexte du fichier et les imports pour de meilleurs résultats.",
+                "maxResponseOrder": "Une limite définie sur le modèle est prioritaire, puis vient cette valeur. Si vous n'avez pas défini de limite sur le modèle et que cette valeur est 4096, Claude et Gemini utilisent le maximum du modèle, jusqu'à 32000 tokens, mais seulement en connexion directe avec Anthropic et Google."
             },
             "copy": "Copier",
             "attachImage": "Joindre une image",
@@ -6191,7 +6192,8 @@
                 "protectionNote": "Votre compte est protégé par un chiffrement Argon2id + AES-KW + AES-256-GCM",
                 "users": "Utilisateurs",
                 "setup": "Configuration"
-            }
+            },
+            "changedReconnect": "Le mot de passe a été changé, mais la connexion ouverte ne peut plus être utilisée. Reconnectez-vous au serveur."
         },
         "aerocryptNative": {
             "title": "Superposition AeroCrypt",
