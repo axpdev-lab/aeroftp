@@ -1055,6 +1055,82 @@ mod webdav_methods {
     }
 }
 
+/// The used and total space a PROPFIND answered. A server that knows neither
+/// property (RFC 4331 is optional) reports no quota at all: reading that as
+/// 0 bytes used without a cap showed an empty, unlimited account.
+fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
+    let used = props
+        .get("quota-used-bytes")
+        .and_then(|s| s.parse::<u64>().ok());
+    // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
+    //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
+    // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
+    // returning total=0 / free=0, which the frontend StatusBar already renders
+    // as "used (no cap)". Without this, u64::parse rejects negative values,
+    // free falls back to 0, total collapses to `used`, and the UI shows
+    // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
+    let free_raw = props
+        .get("quota-available-bytes")
+        .and_then(|s| s.parse::<i64>().ok());
+    if used.is_none() && free_raw.is_none() {
+        return Err(ProviderError::NotSupported("storage_info".to_string()));
+    }
+    let used = used.unwrap_or(0);
+    let (free, total) = match free_raw {
+        Some(v) if v < 0 => (0u64, 0u64),
+        Some(v) => {
+            let f = v as u64;
+            (f, used.saturating_add(f))
+        }
+        None => (0u64, 0u64),
+    };
+
+    Ok(super::StorageInfo {
+        used,
+        total,
+        free,
+        versioning_bytes: None,
+    })
+}
+
+/// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
+/// answers that root with an empty listing (it used to be a 400) and every
+/// write there with 404, so a profile without its workspace looked connected
+/// to an empty account. The start folder counts when it names the workspace,
+/// and may repeat the `/webdav/` of the address. A route outside `/webdav`
+/// (the bare host with the start folder `/ws_1/All`) names none either.
+pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if !url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("api.dosya.dev")
+    }) {
+        return false;
+    }
+    let names_none = |path: &str| {
+        matches!(
+            path.trim().trim_matches('/').to_ascii_lowercase().as_str(),
+            "" | "webdav" | "webdav/mount"
+        )
+    };
+    let start = start.unwrap_or_default();
+    let start_names_none = names_none(start)
+        || (url.path().trim_matches('/').eq_ignore_ascii_case("webdav")
+            && start.trim().trim_matches('/').eq_ignore_ascii_case("mount"));
+    let first = |path: &str| {
+        path.split('/')
+            .map(str::trim)
+            .find(|step| !step.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let outside_webdav = first(url.path())
+        .or_else(|| first(start))
+        .is_some_and(|step| step != "webdav");
+    outside_webdav || (names_none(url.path()) && start_names_none)
+}
+
 /// Pure boundary check used by `cd()` and `cd_up()`.
 ///
 /// Returns `true` when `path` resolves above the configured WebDAV root.
@@ -6568,6 +6644,20 @@ impl StorageProvider for WebDavProvider {
             }
         }
 
+        // Only for the preset: a custom profile can open the bare root and
+        // name the workspace in each path (`ls /<workspace>/All`).
+        let is_dosya_preset =
+            self.config.provider_id.as_deref().map(str::trim) == Some("dosya-webdav");
+        if is_dosya_preset
+            && names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref())
+        {
+            return Err(ProviderError::InvalidConfig(
+                "Dosya needs your workspace in the address: \
+                 https://api.dosya.dev/webdav/<workspace id or name>/All/"
+                    .to_string(),
+            ));
+        }
+
         // A3-03: Warn when using unencrypted HTTP: credentials and data sent in plaintext
         if self.config.url.starts_with("http://") {
             tracing::warn!(
@@ -7369,6 +7459,13 @@ impl StorageProvider for WebDavProvider {
             .await
             .map_err(ProviderError::IoError)?;
         let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+        if let Some(max) = webdav_request_body_ceiling(&self.config.url) {
+            if total_size > max {
+                return Err(ProviderError::FileTooLarge(format!(
+                    "{remote_path} has {total_size} bytes, and this server takes at most {max} bytes in one WebDAV upload"
+                )));
+            }
+        }
         let cursor = super::upload_cursor::SharedUploadCursor::from_tokio(file).await;
         // A refusal or Digest replay waits out the prior reader and rewinds
         // this handle. A renamed/replaced source path cannot change its bytes.
@@ -7967,35 +8064,7 @@ impl StorageProvider for WebDavProvider {
         let xml = response.text().await.map_http_err(body_read_error)?;
 
         let props = self.extract_xml_properties(&xml, &self.current_path)?;
-        let used = props
-            .get("quota-used-bytes")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
-        //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
-        // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
-        // returning total=0 / free=0, which the frontend StatusBar already renders
-        // as "used (no cap)". Without this, u64::parse rejects negative values,
-        // free falls back to 0, total collapses to `used`, and the UI shows
-        // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
-        let free_raw = props
-            .get("quota-available-bytes")
-            .and_then(|s| s.parse::<i64>().ok());
-        let (free, total) = match free_raw {
-            Some(v) if v < 0 => (0u64, 0u64),
-            Some(v) => {
-                let f = v as u64;
-                (f, used.saturating_add(f))
-            }
-            None => (0u64, 0u64),
-        };
-
-        Ok(super::StorageInfo {
-            used,
-            total,
-            free,
-            versioning_bytes: None,
-        })
+        quota_from_props(&props)
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9077,8 +9146,70 @@ fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
     }
 }
 
+/// The largest file one WebDAV PUT can carry on servers that cap the request
+/// body below any size worth sending: Dosya's gateway refuses a body over
+/// about 100 MB (the vendor calls the ceiling approximate and untested), so
+/// the app stops at 95 MiB with a clear message instead of a failed upload.
+fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
+    let host = super::s3_vendor_limits::endpoint_host(url)?;
+    (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_server_without_quota_properties_reports_no_quota() {
+        let read = |props: &[(&str, &str)]| {
+            quota_from_props(
+                &props
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            )
+            .map(|info| (info.used, info.total, info.free))
+        };
+        let (used, free) = ("quota-used-bytes", "quota-available-bytes");
+        assert!(matches!(read(&[]), Err(ProviderError::NotSupported(_))));
+        // Listed under a 404 propstat, the properties come back empty.
+        assert!(matches!(
+            read(&[(used, ""), (free, "")]),
+            Err(ProviderError::NotSupported(_))
+        ));
+        assert_eq!(read(&[(used, "5"), (free, "7")]).unwrap(), (5, 12, 7));
+        assert_eq!(read(&[(used, "5"), (free, "-3")]).unwrap(), (5, 0, 0));
+        assert_eq!(read(&[(used, "0")]).unwrap(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_dosya_address_without_its_workspace_is_told_apart() {
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/", None),
+            ("https://api.dosya.dev/webdav", Some("/")),
+            ("https://API.dosya.dev/WebDAV/", Some(" ")),
+            ("https://api.dosya.dev", None),
+            ("https://api.dosya.dev", Some("/webdav/")),
+            ("https://api.dosya.dev/webdav/mount/", None),
+            ("https://api.dosya.dev/webdav/", Some("/mount")),
+            ("https://api.dosya.dev./webdav/", None),
+            // The request would go to `/ws_1/All`, outside the gateway.
+            ("https://api.dosya.dev", Some("/ws_1/All")),
+            ("https://api.dosya.dev/ws_1/All/", None),
+            ("https://api.dosya.dev/s3", None),
+        ] {
+            assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/ws_1/All/", None),
+            ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
+            ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
+            ("https://api.dosya.dev", Some("/webdav/ws_1/All")),
+            ("https://api.dosya.dev./webdav/ws_1/All/", None),
+            ("https://dav.example.com/webdav/", None),
+        ] {
+            assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+    }
 
     #[test]
     fn puter_rejected_credentials_name_the_api_token() {
@@ -9116,6 +9247,73 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn dosya_webdav_caps_one_upload_under_its_gateway_ceiling() {
+        let max = webdav_request_body_ceiling("https://api.dosya.dev/webdav/ws_123/").unwrap();
+        assert!(max < 100_000_000, "under the 100 MB gateway ceiling: {max}");
+        assert_eq!(webdav_request_body_ceiling("api.dosya.dev"), Some(max));
+        for other in [
+            "https://storage-file-eu.gmx.com/",
+            "https://api.dosya.dev.example/webdav/",
+            "https://notdosya.dev/",
+            "https://cloud.example.org/remote.php/dav/files/me/",
+        ] {
+            assert_eq!(webdav_request_body_ceiling(other), None, "{other}");
+        }
+    }
+
+    /// The two Dosya limits, through the provider: `api.dosya.dev` is made to
+    /// answer from a loopback stub, which counts what reaches it.
+    #[tokio::test]
+    async fn the_dosya_limits_are_refused_before_any_request() {
+        const OK: &str = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base, hits) = spawn_http_stub(vec![OK]).await;
+        let stub: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        let make = |path: &str| {
+            let mut config = test_config(&format!("http://api.dosya.dev:{}{path}", stub.port()));
+            config.provider_id = Some("dosya-webdav".to_string());
+            let mut provider = WebDavProvider::new(config).unwrap();
+            provider.client = Client::builder()
+                .no_proxy()
+                .resolve("api.dosya.dev", stub)
+                .build()
+                .unwrap();
+            provider
+        };
+
+        let no_workspace = make("/webdav/").connect().await;
+        assert!(
+            matches!(&no_workspace, Err(ProviderError::InvalidConfig(said)) if said.contains("workspace")),
+            "{no_workspace:?}"
+        );
+
+        let mut provider = make("/webdav/ws_1/All/");
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let local = path.to_str().unwrap();
+        // Sparse: a length and no bytes on the disk.
+        let max = 95 * 1024 * 1024;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(max + 1).unwrap();
+        let refused = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::FileTooLarge(_))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // At the limit the upload is sent; how the stub takes 95 MiB is not
+        // this test's business.
+        file.set_len(max).unwrap();
+        let sent = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            !matches!(sent, Err(ProviderError::FileTooLarge(_))),
+            "{sent:?}"
+        );
+        assert!(hits.load(Ordering::SeqCst) > 0, "{sent:?}");
+    }
 
     /// A window the connection drops is resumed from its mark: a body cut
     /// halfway was a `TransferFailed`, which failed the download.

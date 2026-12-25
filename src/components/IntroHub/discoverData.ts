@@ -169,6 +169,12 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'fastly': 'protocol.discoverFastly',
     'neon-s3': 'protocol.discoverNeon',
     'coritan': 'protocol.discoverCoritan',
+    'dosya-s3': 'protocol.discoverDosya',
+    'strg': 'protocol.discoverStrg',
+    'telnyx': 'protocol.discoverTelnyx',
+    'edge-storage': 'protocol.discoverEdgeStorage',
+    'altare-u3': 'protocol.discoverAltareU3',
+    'scaleway': 'protocol.discoverScaleway',
     'yandex-storage': 'protocol.discoverYandexStorage',
     'digitalocean-spaces': 'protocol.discoverDigitalOceanSpaces',
     'oracle-cloud': 'protocol.discoverOracleCloud',
@@ -193,6 +199,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'lifetimecloud': 'protocol.discoverLifetimeCloud',
     // FTP registry providers
     'hetzner-storage-box': 'protocol.discoverHetzner',
+    'dosya-sftp': 'protocol.discoverDosyaSftp',
     'sourceforge': 'protocol.discoverSourceForge',
     'filelu-ftp': 'protocol.discoverFileLuFtp',
     'filelu-ftps': 'protocol.discoverFileLuFtps',
@@ -219,6 +226,9 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'filen-desktop-webdav': 'protocol.discoverFilenDesktopWebdav',
     'ibm-cos': 'protocol.discoverIbmCos',
     'mailru-cloud': 'protocol.discoverMailruCloud',
+    'dosya-webdav': 'protocol.discoverDosyaWebdav',
+    'gmx-webdav': 'protocol.discoverGmxWebdav',
+    'mailcom-webdav': 'protocol.discoverMailcomWebdav',
     'megacmd-webdav': 'protocol.discoverMegacmdWebdav',
     'opendrive-webdav': 'protocol.discoverOpenDriveWebdav',
     's3drive': 'protocol.discoverS3Drive',
@@ -312,10 +322,11 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
                 'digitalocean-spaces': 10, 'filelu-s3': 11, 'wasabi': 12,
                 'oracle-cloud': 13, 's3drive': 14, 'filen-desktop-s3': 15,
                 'filebase': 16, 'tigris': 17, 'fastly': 18, 'coritan': 19,
+                'dosya-s3': 20, 'strg': 21, 'telnyx': 22, 'edge-storage': 23, 'altare-u3': 24,
                 // Asian providers
-                'alibaba-oss': 20, 'tencent-cos': 21, 'yandex-storage': 22,
+                'alibaba-oss': 25, 'tencent-cos': 26, 'yandex-storage': 27,
                 // Trial-only / restricted signup: kept at the end
-                'quotaless-s3': 99,
+                'quotaless-s3': 99, 'scaleway': 99,
             };
             const pa = priority[a.id] ?? 15;
             const pb = priority[b.id] ?? 15;
@@ -334,6 +345,9 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
                 'koofr': 4,
                 'megacmd-webdav': 5,
                 'filen-desktop-webdav': 6,
+                'dosya-webdav': 7,
+                'gmx-webdav': 8,
+                'mailcom-webdav': 9,
                 'quotaless-webdav': 99,
             };
             const pa = priority[a.id] ?? 10;
@@ -357,9 +371,12 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
     // FileLu FTP surfaced in the Protocols grid (EF-13): FileLu already appears in
     // Cloud / S3 / WebDAV, so FTP was the only method missing from Add Service.
     const fileluFtp = ftpProviders.find(p => p.id === 'filelu-ftp');
+    // Dosya SFTP: Dosya's S3 and WebDAV presets sit in their own grids.
+    const dosyaSftp = ftpProviders.find(p => p.id === 'dosya-sftp');
     const protoItems = [
         ...PROTOCOL_ITEMS.filter(p => !p.demo),
         ...(hetzner ? [hetzner] : []),
+        ...(dosyaSftp ? [dosyaSftp] : []),
         ...(fileluFtp ? [fileluFtp] : []),
         ...PROTOCOL_ITEMS.filter(p => !!p.demo),
     ];

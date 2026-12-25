@@ -9,7 +9,7 @@ import {
     Upload, Download, AlertCircle, CheckCircle2, Lock, RefreshCw,
     FolderInput, Shield, Info,
 } from 'lucide-react';
-import { ServerProfile } from '../types';
+import { ServerProfile, shownUsername } from '../types';
 import { useTranslation } from '../i18n';
 import { Checkbox } from './ui/Checkbox';
 import { BridgeSourceDescriptor, BridgeSourceMeta } from './bridge/bridgeSources';
@@ -635,7 +635,7 @@ export const BridgeSourcePanel: React.FC<Props> = ({
                                 <div className="min-w-0 flex-1">
                                     <div className="text-sm font-medium truncate">{s.name}</div>
                                     <div className="text-xs text-gray-500 dark:text-gray-400 truncate" title={ok ? undefined : unsupportedText}>
-                                        {ok ? `${s.host}:${s.port} - ${s.username}` : unsupportedText}
+                                        {ok ? `${s.host}:${s.port} - ${shownUsername(s)}` : unsupportedText}
                                     </div>
                                 </div>
                                 <span className="text-[10px] text-gray-400 uppercase flex-shrink-0">{s.protocol || 'ftp'}</span>

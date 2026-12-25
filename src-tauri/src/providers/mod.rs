@@ -78,6 +78,7 @@ pub mod s3;
 pub(crate) mod s3_delta;
 pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
+pub(crate) mod s3_vendor_limits;
 pub mod scp;
 pub mod served_file;
 pub mod server_copy_progress;
@@ -2648,6 +2649,15 @@ pub struct TransferOptimizationHints {
     pub multipart_threshold: u64,
     pub multipart_part_size: u64,
     pub multipart_max_parallel: u8,
+    /// Most parts one multipart upload may carry when the provider allows
+    /// fewer than the 10000 of the S3 specification (Scaleway: 1000). `None`
+    /// means the specification limit. The DAG grows the part size to stay
+    /// within it, as the legacy upload path does.
+    pub multipart_max_parts: Option<u64>,
+    /// Largest part an S3 upload may take when the DAG rounds the part size up
+    /// to the delta grid of the file, which a later delta upload needs. `None`
+    /// means the parts follow no grid.
+    pub multipart_delta_part_max: Option<u64>,
     pub supports_resume_download: bool,
     pub supports_resume_upload: bool,
     pub supports_range_download: bool,
@@ -2682,6 +2692,8 @@ impl Default for TransferOptimizationHints {
             multipart_threshold: 0,
             multipart_part_size: 0,
             multipart_max_parallel: 1,
+            multipart_max_parts: None,
+            multipart_delta_part_max: None,
             supports_resume_download: false,
             supports_resume_upload: false,
             supports_range_download: false,
@@ -9554,6 +9566,14 @@ mod http_timeout_class_tests {
         ("multi_thread.rs", "try_http_concurrent_range_download"),
         // A reason string for "did the object change", not an error.
         ("multi_thread.rs", "http_range_source_moved"),
+        // The answer to a copy that the server already took (a 2xx): a body
+        // that cannot be read, a timeout included, leaves the copy
+        // unconfirmed. Its destination is read, and a copy not seen there is
+        // `applied_unconfirmed`: a plain `Timeout` would be sent again. An
+        // upload completed in parts stands on the 2xx itself, and any other
+        // status is the error.
+        ("s3.rs", "copy_object_single_detailed"),
+        ("s3.rs", "complete_multipart_upload_answered"),
     ];
 
     /// The body of the arm that starts at `start` (just past its `=>`): a

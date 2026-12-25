@@ -1389,4 +1389,32 @@ mod secval_a_tests {
             opts.get("peerTicket")
         );
     }
+
+    /// A Telnyx profile can hold its API key as the user name: an export
+    /// without credentials carries the key's label.
+    #[tokio::test]
+    async fn a_credentials_off_export_does_not_carry_a_telnyx_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("telnyx.aeroftp");
+        let servers = serde_json::json!([{
+            "id": "t", "name": "telnyx", "host": "", "port": 443,
+            "username": "KEY123", "protocol": "s3", "providerId": "custom-s3",
+            "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}
+        }]);
+        crate::export_server_profiles_core(
+            servers.to_string(),
+            "pw-12345678".to_string(),
+            false,
+            path.to_string_lossy().to_string(),
+            None,
+        )
+        .await
+        .expect("credentials-off export");
+        let (out, _, meta) = import_profiles(&path, "pw-12345678").expect("import");
+        assert!(!meta.has_credentials);
+        assert_eq!(
+            out[0].username,
+            crate::bridge_shared::telnyx_profile_label("KEY123")
+        );
+    }
 }

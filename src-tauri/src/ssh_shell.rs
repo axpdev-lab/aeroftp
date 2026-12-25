@@ -1,16 +1,19 @@
 //! SSH Remote Shell module
 //!
 //! Opens interactive shell sessions over SSH to remote servers.
-//! Reuses the same russh library and authentication flow as the SFTP provider.
+//! Logs in through the SFTP provider's own login, so a profile that connects
+//! over SFTP opens its terminal with the same host-key check and credentials.
 //! Each shell session has its own SSH connection.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use russh::client::AuthResult;
+use crate::providers::sftp::{ssh_login_over, SshHandler};
+use crate::providers::types::SftpConfig;
+use crate::providers::ProviderError;
 use russh::client::{self, Config, Handle, Handler, Msg};
-use russh::keys::{self, known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelId, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -23,81 +26,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
-/// SSH handler for shell connections (key verification reuses known_hosts)
-struct ShellSshHandler {
-    host: String,
-    port: u16,
-}
-
-impl ShellSshHandler {
-    fn new(host: &str, port: u16) -> Self {
-        Self {
-            host: host.to_string(),
-            port,
-        }
-    }
-}
-
-impl Handler for ShellSshHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        // See the sibling handlers for the full reasoning and the two edits
-        // that would make this arm live: `providers/sftp.rs`,
-        // `host_key_check.rs`, `aerorsync/russh_session_transport.rs`. In
-        // short: the certificate arm is unreachable while
-        // `Preferred::host_key_certificates` stays empty, and refusing keeps
-        // today's behaviour exactly. Whoever enables host certificates must
-        // come back to all FOUR of these first.
-        let server_public_key = match server_public_key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key,
-            PublicKeyOrCertificate::Certificate(_) => {
-                tracing::warn!(
-                    "SSH Shell: refusing a host certificate; certificate algorithms are not \
-                     offered by this client, so this should be unreachable"
-                );
-                return Ok(false);
-            }
-        };
-        match known_hosts::check_known_hosts(&self.host, self.port, server_public_key) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                // SEC-P1-06: Host not in known_hosts: reject here.
-                // Frontend must call sftp_check_host_key + sftp_accept_host_key first.
-                tracing::warn!(
-                    "SSH Shell: Host key for {} not pre-approved via TOFU dialog: rejecting",
-                    self.host
-                );
-                Ok(false)
-            }
-            Err(keys::Error::KeyChanged { line }) => {
-                tracing::error!(
-                    "SSH Shell: REJECTING {} - host key changed at line {} (possible MITM)",
-                    self.host,
-                    line
-                );
-                Ok(false)
-            }
-            Err(e) => {
-                // SEC: Reject on unknown errors: do not silently accept.
-                tracing::error!(
-                    "SSH Shell: REJECTING {} - known_hosts verification error: {}",
-                    self.host,
-                    e
-                );
-                Ok(false)
-            }
-        }
-    }
-}
-
-/// An SSH shell session with handle for writing and channel ID
+/// An SSH shell session: its connection, and the half of its channel that
+/// takes input and window sizes
 struct SshShellSession {
-    handle: Handle<ShellSshHandler>,
-    channel_id: ChannelId,
+    handle: Handle<SshHandler>,
+    input: ChannelWriteHalf<Msg>,
     /// Lets the reader start; taken by [`ssh_shell_ready`].
     ready: Option<oneshot::Sender<()>>,
     /// Its place among the [`MAX_SSH_SESSIONS`], given back with it.
@@ -206,6 +139,12 @@ enum OpeningState {
 struct Opening(oneshot::Sender<()>);
 
 impl Opening {
+    /// With what [`connect`] needs to see it dropped.
+    fn new() -> (Self, oneshot::Receiver<()>) {
+        let (opening, dropped) = oneshot::channel();
+        (Self(opening), dropped)
+    }
+
     /// The session is open, and its handle ends it from now on.
     fn done(self) {
         let _ = self.0.send(());
@@ -261,20 +200,24 @@ impl AsyncWrite for OpeningStream {
     }
 }
 
-/// [`client::connect`], for a session whose opening can be given up on.
+/// [`client::connect`], for a session whose [`Opening`] can be given up on.
 async fn connect<H: Handler<Error = russh::Error> + Send + 'static>(
-    config: Config,
+    config: Arc<Config>,
     addr: impl ToSocketAddrs,
     handler: H,
-) -> Result<(Handle<H>, Opening), russh::Error> {
+    dropped: oneshot::Receiver<()>,
+) -> Result<Handle<H>, russh::Error> {
     let socket = TcpStream::connect(addr).await?;
-    let (opening, dropped) = oneshot::channel();
+    if config.nodelay {
+        if let Err(e) = socket.set_nodelay(true) {
+            tracing::warn!("SSH Shell: set_nodelay failed: {e}");
+        }
+    }
     let stream = OpeningStream {
         socket,
         opening: OpeningState::Pending(dropped),
     };
-    let handle = client::connect_stream(Arc::new(config), stream, handler).await?;
-    Ok((handle, Opening(opening)))
+    client::connect_stream(config, stream, handler).await
 }
 
 /// Open an SSH shell session to a remote server.
@@ -294,18 +237,19 @@ pub async fn ssh_shell_open(
     private_key_path: Option<String>,
     key_passphrase: Option<String>,
 ) -> Result<String, String> {
-    let open = connect_shell(
-        &host,
+    let config = login_config(
+        host,
         port,
-        &username,
-        password.as_deref(),
-        private_key_path.as_deref(),
-        key_passphrase.as_deref(),
+        username,
+        password,
+        private_key_path,
+        key_passphrase,
     );
+    let open = connect_shell(&config);
     let ((handle, channel, answered), place) =
         open_in_place(state.inner(), &opening_id, OPEN_LIMIT, open).await?;
 
-    let channel_id = channel.id();
+    let (output, input) = channel.split();
 
     // Held until the session is in the map: a reader that ends at once must
     // find the entry it removes.
@@ -325,7 +269,7 @@ pub async fn ssh_shell_open(
     let state_clone = state.inner().clone();
     let (ready, on_ready) = oneshot::channel();
     let reader = crate::util::AbortOnDrop::spawn(async move {
-        read_channel(channel, answered, on_ready, READY_LIMIT, |text| {
+        read_channel(output, answered, on_ready, READY_LIMIT, |text| {
             let _ = app_clone.emit(&event_name, text);
         })
         .await;
@@ -338,7 +282,7 @@ pub async fn ssh_shell_open(
         session_id.clone(),
         SshShellSession {
             handle,
-            channel_id,
+            input,
             ready: Some(ready),
             _place: place,
             _reader: reader,
@@ -349,67 +293,67 @@ pub async fn ssh_shell_open(
     Ok(format!("SSH shell opened [session:{}]", session_id))
 }
 
-/// Connect, log in and get a shell from the server.
-async fn connect_shell(
-    host: &str,
+/// The login of a terminal: the profile's own, as SFTP uses it. A host key
+/// that is not known yet is refused here: the frontend asks about it first
+/// (`sftp_check_host_key`, `sftp_accept_host_key`).
+fn login_config(
+    host: String,
     port: u16,
-    username: &str,
-    password: Option<&str>,
-    private_key_path: Option<&str>,
-    key_passphrase: Option<&str>,
-) -> Result<OpenedShell, String> {
-    let config = Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
-        keepalive_interval: Some(std::time::Duration::from_secs(15)),
-        keepalive_max: 3,
-        preferred: crate::ssh_client_config::preferred(),
-        ..Default::default()
-    };
+    username: String,
+    password: Option<String>,
+    private_key_path: Option<String>,
+    key_passphrase: Option<String>,
+) -> SftpConfig {
+    SftpConfig {
+        host,
+        port,
+        username,
+        password: password.map(Into::into),
+        private_key_path,
+        key_passphrase: key_passphrase.map(Into::into),
+        initial_path: None,
+        timeout_secs: 60,
+        trust_unknown_hosts: false,
+    }
+}
 
-    let addr = format!("{}:{}", host, port);
-    let (mut handle, opening) = connect(config, &addr, ShellSshHandler::new(host, port))
-        .await
-        .map_err(|e| format!("SSH connect failed: {}", e))?;
+/// Connect and log in as SFTP does.
+async fn log_in_once(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let (opening, dropped) = Opening::new();
+    let handle = ssh_login_over(
+        config,
+        false,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        |ssh_config, handler| connect(ssh_config, addr, handler, dropped),
+    )
+    .await?;
+    Ok((handle, opening))
+}
 
-    // Authenticate. `none` first, as the SFTP provider does: an account the
-    // server lets in with no credential (OpenWrt's root with no password
-    // set) is reachable only through it.
-    let mut authenticated = matches!(
-        handle.authenticate_none(username).await,
-        Ok(AuthResult::Success)
-    );
-
-    // Then the key
-    if !authenticated {
-        if let Some(key_path) = private_key_path {
-            let path = std::path::Path::new(key_path);
-            if path.exists() {
-                if let Ok(key_data) = std::fs::read_to_string(path) {
-                    if let Ok(key) = keys::decode_secret_key(&key_data, key_passphrase) {
-                        let key_pair = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                        if let Ok(AuthResult::Success) =
-                            handle.authenticate_publickey(username, key_pair).await
-                        {
-                            authenticated = true;
-                        }
-                    }
-                }
-            }
+/// [`log_in_once`], and once more with the profile's password alone when the
+/// key did not log in: it could not be read, or the server refused it or hung
+/// up on it. The second connection checks the host key again. A refused host
+/// key, and a server that cannot be reached, are other errors and end here.
+async fn log_in(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), ProviderError> {
+    match log_in_once(config).await {
+        Err(ProviderError::AuthenticationFailed(why))
+            if config.private_key_path.is_some() && config.password.is_some() =>
+        {
+            tracing::info!("SSH terminal: the key did not log in ({why}), trying the password");
+            let mut with_password = config.clone();
+            with_password.private_key_path = None;
+            log_in_once(&with_password).await
         }
+        done => done,
     }
+}
 
-    // Try password auth
-    if !authenticated {
-        if let Some(pw) = password {
-            if let Ok(AuthResult::Success) = handle.authenticate_password(username, pw).await {
-                authenticated = true;
-            }
-        }
-    }
-
-    if !authenticated {
-        return Err("SSH authentication failed".to_string());
-    }
+/// Connect, log in and get a shell from the server.
+async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+    let (handle, opening) = log_in(config).await.map_err(|e| e.to_string())?;
 
     // Open shell channel with PTY
     let mut channel = handle
@@ -429,7 +373,13 @@ async fn connect_shell(
 
     // A refusal is this command's error, not an event of a session that never
     // came to be.
-    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    let sent: Vec<String> = config
+        .password
+        .iter()
+        .chain(&config.key_passphrase)
+        .map(|secret| secret.expose_secret().to_string())
+        .collect();
+    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT, &sent).await?;
     opening.done();
 
     Ok((handle, channel, answered))
@@ -437,7 +387,7 @@ async fn connect_shell(
 
 /// The connection, its shell channel, and what [`await_shell`] gave.
 type OpenedShell = (
-    Handle<ShellSshHandler>,
+    Handle<SshHandler>,
     Channel<Msg>,
     (Vec<ChannelMsg>, OwedAnswers),
 );
@@ -502,13 +452,51 @@ impl OwedAnswers {
     }
 }
 
+/// [`SHELL_REFUSED`] with what the server wrote before it, which is often the
+/// reason ("This service allows sftp connections only."), on one line, without
+/// control characters and cut to a length an error message can hold. A server
+/// can repeat the login: a value of `sent` in it is cut out, before anything
+/// is shortened, or the whole text is left out when it is too short to cut.
+fn refusal_with_reason(early: &[ChannelMsg], sent: &[String]) -> String {
+    const LIMIT: usize = 300;
+    fn one_line(text: &str) -> String {
+        text.split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let mut said = Vec::new();
+    // All of it: `await_shell` bounds it at `EARLY_OUTPUT_LIMIT`, and a cut
+    // here could leave the first half of a password.
+    for msg in early {
+        if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = msg {
+            said.extend_from_slice(data);
+        }
+    }
+    // Looked for as sent, then as one line joins it (`pass\0word` or a line
+    // break inside it would else hide it from the first pass).
+    let joined: Vec<String> = sent.iter().map(|value| one_line(value)).collect();
+    let said: String = crate::providers::without_sent_values(&String::from_utf8_lossy(&said), sent)
+        .and_then(|text| crate::providers::without_sent_values(&one_line(&text), &joined))
+        .unwrap_or_default()
+        .chars()
+        .take(LIMIT)
+        .collect();
+    match said.as_str() {
+        "" => SHELL_REFUSED.to_string(),
+        said => format!("{SHELL_REFUSED}: {said}"),
+    }
+}
+
 /// Wait for the server's answers to the PTY and the shell request, and
 /// return what it sent before them, for the reader to show, with the answers
 /// not given within `limit`, for the reader to watch for. More output than
-/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error.
+/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error. `sent` holds the
+/// secrets of the login, which a refusal must not repeat.
 async fn await_shell(
     channel: &mut Channel<Msg>,
     limit: Duration,
+    sent: &[String],
 ) -> Result<(Vec<ChannelMsg>, OwedAnswers), String> {
     let mut early = Vec::new();
     let mut early_size = 0;
@@ -525,7 +513,7 @@ async fn await_shell(
             Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                 return Err("The server closed the channel without opening a shell".to_string())
             }
-            Some(msg) if owed.refuses_shell(&msg) => return Err(SHELL_REFUSED.to_string()),
+            Some(msg) if owed.refuses_shell(&msg) => return Err(refusal_with_reason(&early, sent)),
             Some(msg) => {
                 if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = &msg {
                     // With the message itself, so that a flood of tiny ones
@@ -549,7 +537,7 @@ async fn await_shell(
 /// (or `ready_limit`), as events sent while nobody listens are lost; until
 /// then the output waits in the channel.
 async fn read_channel(
-    mut channel: Channel<Msg>,
+    mut channel: ChannelReadHalf,
     (early, mut owed): (Vec<ChannelMsg>, OwedAnswers),
     ready: oneshot::Receiver<()>,
     ready_limit: Duration,
@@ -638,29 +626,40 @@ pub async fn ssh_shell_write(
 
     session
         .handle
-        .data(session.channel_id, data.into_bytes())
+        .data(session.input.id(), data.into_bytes())
         .await
         .map_err(|_| "SSH write error".to_string())?;
 
     Ok(())
 }
 
-/// Resize an SSH shell session PTY
-///
-/// Note: russh Handle doesn't expose window_change directly.
-/// Resize is handled by opening a new PTY request or is a no-op
-/// if the server doesn't support it through the current API.
+/// Tell the remote shell the terminal's size
 #[tauri::command]
 pub async fn ssh_shell_resize(
-    _state: State<'_, SshShellManager>,
-    _session_id: String,
-    _cols: u32,
-    _rows: u32,
+    state: State<'_, SshShellManager>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
 ) -> Result<(), String> {
-    // window_change is only available on Channel/ChannelWriteHalf which is consumed by the read task.
-    // This is a known limitation: the terminal will use the initial 80x24 size.
-    // A future refactor could use Channel::split() if russh exposes ChannelWriteHalf publicly.
-    Ok(())
+    let mgr = state.lock().await;
+    let session = mgr
+        .sessions
+        .get(&session_id)
+        .ok_or("SSH shell session not found")?;
+    resize_terminal(&session.input, cols, rows).await
+}
+
+/// Send a window size to the remote terminal, whose output another half of
+/// the channel is being read from.
+async fn resize_terminal(
+    input: &ChannelWriteHalf<Msg>,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    input
+        .window_change(cols, rows, 0, 0)
+        .await
+        .map_err(|e| format!("SSH resize error: {e}"))
 }
 
 /// Close an SSH shell session, or end one still opening by the id its caller
@@ -684,6 +683,9 @@ pub async fn ssh_shell_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::client::AuthResult;
+    use russh::keys::{self, PublicKeyOrCertificate};
+    use russh::ChannelId;
 
     struct AnyHost;
 
@@ -709,6 +711,33 @@ mod tests {
         delay: Duration,
         flood: usize,
         ends: bool,
+        accepts: Accepts,
+        /// The key of [`Accepts::KeyThenPassword`] or
+        /// [`Accepts::KeyThenPrompt`] was given on this connection: each one
+        /// has its own copy of the answers.
+        key_given: bool,
+    }
+
+    /// Who may log in; with a credential, only the user `u`.
+    #[derive(Clone, Copy)]
+    enum Accepts {
+        Anyone,
+        Password(&'static str),
+        /// The public half of an Ed25519 key.
+        Key([u8; 32]),
+        /// That key, and then this password on the same connection.
+        KeyThenPassword([u8; 32], &'static str),
+        /// The same, but the password only as the answer to a prompt
+        /// (keyboard-interactive).
+        KeyThenPrompt([u8; 32], &'static str),
+    }
+
+    fn allow(yes: bool) -> russh::server::Auth {
+        if yes {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        }
     }
 
     impl Answers {
@@ -720,6 +749,8 @@ mod tests {
                 delay: Duration::ZERO,
                 flood: 0,
                 ends: false,
+                accepts: Accepts::Anyone,
+                key_given: false,
             }
         }
     }
@@ -740,7 +771,65 @@ mod tests {
         type Error = russh::Error;
 
         async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
-            Ok(russh::server::Auth::Accept)
+            Ok(allow(matches!(self.accepts, Accepts::Anyone)))
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(allow(
+                user == "u"
+                    && match self.accepts {
+                        Accepts::Password(right) => right == password,
+                        Accepts::KeyThenPassword(_, right) => self.key_given && right == password,
+                        _ => false,
+                    },
+            ))
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            let offered = key.public_key.key_data().ed25519().map(|key| key.0);
+            if let Accepts::KeyThenPassword(right, _) | Accepts::KeyThenPrompt(right, _) =
+                self.accepts
+            {
+                self.key_given = user == "u" && Some(right) == offered;
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: self.key_given,
+                });
+            }
+            Ok(allow(
+                user == "u"
+                    && matches!(self.accepts, Accepts::Key(right) if Some(right) == offered),
+            ))
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            let Accepts::KeyThenPrompt(_, right) = self.accepts else {
+                return Ok(russh::server::Auth::reject());
+            };
+            let Some(mut answers) = response else {
+                return Ok(russh::server::Auth::Partial {
+                    name: "".into(),
+                    instructions: "".into(),
+                    prompts: std::borrow::Cow::Owned(vec![("Password: ".into(), false)]),
+                });
+            };
+            let given = answers.next();
+            Ok(allow(
+                user == "u" && self.key_given && given.as_deref() == Some(right.as_bytes()),
+            ))
         }
 
         async fn channel_open_session(
@@ -767,6 +856,18 @@ mod tests {
         ) -> Result<(), Self::Error> {
             tokio::time::sleep(self.pty_delay).await;
             answer(self.pty, channel, session)
+        }
+
+        async fn window_change_request(
+            &mut self,
+            channel: ChannelId,
+            col_width: u32,
+            row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, format!("{row_height} {col_width}").into_bytes())
         }
 
         async fn shell_request(
@@ -810,19 +911,36 @@ mod tests {
         (client, channel)
     }
 
+    fn random_key() -> keys::PrivateKey {
+        keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap()
+    }
+
     async fn start_server(answers: Answers) -> std::net::SocketAddr {
-        let host_key =
-            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        start_server_with_key(random_key(), answers).await
+    }
+
+    async fn start_server_with_key(
+        host_key: keys::PrivateKey,
+        answers: Answers,
+    ) -> std::net::SocketAddr {
         let config = Arc::new(russh::server::Config {
             keys: vec![host_key],
+            // A refused credential is answered at once.
+            auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
-                let _ = running.await;
+            // A terminal whose key fails connects again with its password.
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
+                        let _ = running.await;
+                    }
+                });
             }
         });
         address
@@ -835,9 +953,51 @@ mod tests {
     async fn a_refused_shell_is_an_error_with_or_without_a_pty() {
         for pty in [true, false] {
             let (_client, mut channel) = requested(Answers::new(Some(pty), Some(false))).await;
-            let error = await_shell(&mut channel, PLENTY).await.err();
-            assert_eq!(error.as_deref(), Some(SHELL_REFUSED));
+            let error = await_shell(&mut channel, PLENTY, &[]).await.err();
+            // The test server writes "motd" before it answers.
+            assert_eq!(error, Some(format!("{SHELL_REFUSED}: motd")));
         }
+    }
+
+    #[test]
+    fn a_refusal_carries_a_short_clean_reason() {
+        let data = |text: &str| ChannelMsg::Data {
+            data: text.as_bytes().to_vec().into(),
+        };
+        assert_eq!(refusal_with_reason(&[], &[]), SHELL_REFUSED);
+        assert_eq!(
+            refusal_with_reason(
+                &[data("This service\x07 allows\r\n"), data("sftp only.\n")],
+                &[]
+            ),
+            format!("{SHELL_REFUSED}: This service allows sftp only.")
+        );
+        let long = refusal_with_reason(&[data(&"x".repeat(9000)), data("y")], &[]);
+        assert_eq!(long.len(), SHELL_REFUSED.len() + 2 + 300);
+    }
+
+    /// A server that repeats the login password in its refusal: the reason is
+    /// shown without it, split over two messages or at the cut included, and
+    /// a password too short to cut out hides the reason.
+    #[test]
+    fn a_refusal_never_repeats_the_login_secrets() {
+        let data = |text: &str| ChannelMsg::Data {
+            data: text.as_bytes().to_vec().into(),
+        };
+        let sent = ["correct horse".to_string(), "key-passphrase".to_string()];
+        let error = refusal_with_reason(
+            &[data("denied for correct ho"), data("rse / key-passphrase")],
+            &sent,
+        );
+        assert_eq!(
+            error,
+            format!("{SHELL_REFUSED}: denied for [REDACTED] / [REDACTED]")
+        );
+        let at_the_cut = format!("{}correct horse", "x ".repeat(147));
+        let error = refusal_with_reason(&[data(&at_the_cut)], &sent);
+        assert!(!error.contains("corr"), "{error}");
+        let error = refusal_with_reason(&[data("no shell for pw")], &["pw".to_string()]);
+        assert_eq!(error, SHELL_REFUSED);
     }
 
     /// A shell without a PTY is usable, and a server that leaves a request
@@ -850,7 +1010,7 @@ mod tests {
             (Some(true), None, SHORT, 1),
         ] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
-            let (_, owed) = await_shell(&mut channel, limit).await.unwrap();
+            let (_, owed) = await_shell(&mut channel, limit, &[]).await.unwrap();
             assert_eq!(owed.left, still_owed, "{pty:?} {shell:?}");
             assert!(!owed.leaves_shell_in_doubt(), "{pty:?} {shell:?}");
         }
@@ -866,7 +1026,7 @@ mod tests {
             ..Answers::new(Some(true), shell)
         };
         let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT + 1, None)).await;
-        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2))
+        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2, &[]))
             .await
             .expect("must not wait for the answer")
             .err()
@@ -874,8 +1034,8 @@ mod tests {
         assert!(error.contains("too much output"), "{error}");
 
         let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT / 2, Some(false))).await;
-        let error = await_shell(&mut channel, PLENTY).await.err();
-        assert_eq!(error.as_deref(), Some(SHELL_REFUSED));
+        let error = await_shell(&mut channel, PLENTY, &[]).await.err().unwrap();
+        assert!(error.starts_with(SHELL_REFUSED), "{error}");
     }
 
     /// With one place left, two shells opening at the same time are one
@@ -893,7 +1053,7 @@ mod tests {
                         ..Answers::new(Some(true), shell)
                     })
                     .await;
-                    await_shell(&mut channel, PLENTY).await.map(|_| ())
+                    await_shell(&mut channel, PLENTY, &[]).await.map(|_| ())
                 };
                 let ((), place) = open_in_place(&state, id, PLENTY, open).await?;
                 Ok::<_, String>(place)
@@ -911,7 +1071,8 @@ mod tests {
         assert!(error.contains("limit reached"), "{error}");
 
         stored.pop();
-        assert_eq!(open("one", Some(false)).await.unwrap_err(), SHELL_REFUSED);
+        let error = open("one", Some(false)).await.unwrap_err();
+        assert!(error.starts_with(SHELL_REFUSED), "{error}");
         let reopened = open("one", Some(true)).await;
         assert!(reopened.is_ok(), "{reopened:?}");
         assert!(open("one", Some(true)).await.is_err(), "full again");
@@ -1025,7 +1186,8 @@ mod tests {
             };
             let state = create_ssh_shell_state();
             let open = async {
-                connect(Config::default(), address, AnyHost)
+                let (_opening, dropped) = Opening::new();
+                connect(Arc::new(Config::default()), address, AnyHost, dropped)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -1050,7 +1212,10 @@ mod tests {
     #[tokio::test]
     async fn an_opened_session_outlives_its_opening() {
         let address = start_server(Answers::new(Some(true), Some(true))).await;
-        let (mut client, opening) = connect(Config::default(), address, AnyHost).await.unwrap();
+        let (opening, dropped) = Opening::new();
+        let mut client = connect(Arc::new(Config::default()), address, AnyHost, dropped)
+            .await
+            .unwrap();
         opening.done();
         tokio::time::sleep(SHORT).await;
         assert!(matches!(
@@ -1068,11 +1233,12 @@ mod tests {
             ..Answers::new(Some(true), Some(true))
         })
         .await;
-        let answered = await_shell(&mut channel, PLENTY).await.unwrap();
+        let answered = await_shell(&mut channel, PLENTY, &[]).await.unwrap();
         let (ready, on_ready) = oneshot::channel();
         let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+        let (output, _input) = channel.split();
         let reader = tokio::spawn(read_channel(
-            channel,
+            output,
             answered,
             on_ready,
             PLENTY,
@@ -1099,12 +1265,13 @@ mod tests {
             ..Answers::new(Some(true), Some(false))
         })
         .await;
-        let answered = await_shell(&mut channel, SHORT).await.unwrap();
+        let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
         let (_ready, on_ready) = oneshot::channel();
         let mut all = String::new();
+        let (output, _input) = channel.split();
         tokio::time::timeout(
             PLENTY,
-            read_channel(channel, answered, on_ready, SHORT, |text| {
+            read_channel(output, answered, on_ready, SHORT, |text| {
                 all.push_str(&text)
             }),
         )
@@ -1119,12 +1286,13 @@ mod tests {
     async fn a_refusal_with_the_other_answer_missing_is_reported() {
         for (pty, shell) in [(None, Some(false)), (Some(false), None)] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
-            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
             let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
             let (ready, on_ready) = oneshot::channel();
             ready.send(()).unwrap();
+            let (output, _input) = channel.split();
             let reader = crate::util::AbortOnDrop::spawn(read_channel(
-                channel,
+                output,
                 answered,
                 on_ready,
                 PLENTY,
@@ -1153,13 +1321,14 @@ mod tests {
                 ..Answers::new(Some(false), shell)
             })
             .await;
-            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
             assert_eq!(answered.1.left, 2, "both answers are late");
             let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
             let (ready, on_ready) = oneshot::channel();
             ready.send(()).unwrap();
+            let (output, _input) = channel.split();
             let reader = crate::util::AbortOnDrop::spawn(read_channel(
-                channel,
+                output,
                 answered,
                 on_ready,
                 PLENTY,
@@ -1173,5 +1342,322 @@ mod tests {
             assert_eq!(all, expected, "{shell:?}");
             drop(reader);
         }
+    }
+
+    /// The half kept for the session resizes the remote terminal while the
+    /// reader holds the other one.
+    #[tokio::test]
+    async fn the_remote_terminal_is_resized_while_it_is_read() {
+        let (_client, mut channel) = requested(Answers::new(Some(true), Some(true))).await;
+        let answered = await_shell(&mut channel, PLENTY, &[]).await.unwrap();
+        let (output, input) = channel.split();
+        let (ready, on_ready) = oneshot::channel();
+        ready.send(()).unwrap();
+        let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+        let _reader = crate::util::AbortOnDrop::spawn(read_channel(
+            output,
+            answered,
+            on_ready,
+            PLENTY,
+            move |text| {
+                let _ = shown_tx.send(text);
+            },
+        ));
+        resize_terminal(&input, 132, 40).await.unwrap();
+        let mut all = String::new();
+        while !all.contains("132") {
+            let text = tokio::time::timeout(PLENTY, shown.recv()).await;
+            all.push_str(&text.expect("the server answers the resize").unwrap());
+        }
+        // The server answers with the rows, then the columns, it was given.
+        assert_eq!(all, "motd$ 40 132");
+    }
+
+    /// The key a server is saved with in known_hosts before the login.
+    #[derive(Clone, Copy)]
+    enum Saved {
+        ItsOwn,
+        Another,
+        None,
+    }
+
+    /// Open a terminal through [`connect_shell`], as the command does, on a
+    /// server that lets `accepts` in. The login reads a known_hosts of its
+    /// own, never the user's.
+    async fn open_terminal(
+        accepts: Accepts,
+        saved: Saved,
+        password: Option<&str>,
+        key: Option<(&std::path::Path, Option<&str>)>,
+    ) -> Result<(), String> {
+        use crate::providers::sftp::TEST_KNOWN_HOSTS;
+        let host_key = random_key();
+        let address = start_server_with_key(
+            host_key.clone(),
+            Answers {
+                accepts,
+                ..Answers::new(Some(true), Some(true))
+            },
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let known_hosts = home.path().join("known_hosts");
+        let entry = match saved {
+            Saved::ItsOwn => Some(host_key),
+            Saved::Another => Some(random_key()),
+            Saved::None => None,
+        };
+        if let Some(entry) = entry {
+            keys::known_hosts::learn_known_hosts_path(
+                "127.0.0.1",
+                address.port(),
+                entry.public_key(),
+                &known_hosts,
+            )
+            .unwrap();
+        }
+        TEST_KNOWN_HOSTS.set(Some(known_hosts));
+        let config = login_config(
+            "127.0.0.1".into(),
+            address.port(),
+            "u".into(),
+            password.map(String::from),
+            key.map(|(path, _)| path.to_str().unwrap().to_string()),
+            key.and_then(|(_, phrase)| phrase).map(String::from),
+        );
+        let opened = tokio::time::timeout(PLENTY, connect_shell(&config)).await;
+        TEST_KNOWN_HOSTS.set(None);
+        opened.expect("the login ends").map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn the_terminal_opens_with_the_right_password_only() {
+        let accepts = Accepts::Password("right");
+        let opened = open_terminal(accepts, Saved::ItsOwn, Some("right"), None).await;
+        assert_eq!(opened, Ok(()));
+        let refused = open_terminal(accepts, Saved::ItsOwn, Some("wrong"), None).await;
+        let message = refused.unwrap_err();
+        assert!(
+            message.contains("Authentication rejected by server"),
+            "{message}"
+        );
+    }
+
+    /// A key opens the terminal, in the clear or behind its passphrase;
+    /// another key, a wrong passphrase and a missing one do not.
+    #[tokio::test]
+    async fn the_terminal_opens_with_the_right_key_and_passphrase_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, key: &keys::PrivateKey| {
+            let path = dir.path().join(name);
+            let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let key = random_key();
+        let accepts = Accepts::Key(key.public_key().key_data().ed25519().unwrap().0);
+        let clear = write("clear", &key);
+        let other = write("other", &random_key());
+        let locked = write(
+            "locked",
+            &key.encrypt(&mut rand_010::rng(), "phrase").unwrap(),
+        );
+        for (path, phrase, refusal) in [
+            (&clear, None, None),
+            (&locked, Some("phrase"), None),
+            (&other, None, Some("Authentication rejected by server")),
+            (&locked, Some("wrong"), Some("Failed to load key")),
+            (&locked, None, Some("Failed to load key")),
+        ] {
+            let case = format!("{}, passphrase {phrase:?}", path.display());
+            let opened = open_terminal(accepts, Saved::ItsOwn, None, Some((path, phrase))).await;
+            match refusal {
+                None => assert_eq!(opened, Ok(()), "{case}"),
+                Some(refusal) => {
+                    let message = opened.expect_err(&case);
+                    assert!(message.contains(refusal), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    /// A key the server refuses, one that cannot be read and one that is not
+    /// there give way to the profile's password, which must be right.
+    #[tokio::test]
+    async fn the_terminal_falls_back_to_the_password_when_the_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = dir.path().join("refused");
+        let text = random_key().to_openssh(keys::ssh_key::LineEnding::LF);
+        std::fs::write(&refused, text.unwrap().as_bytes()).unwrap();
+        let unreadable = dir.path().join("unreadable");
+        std::fs::write(&unreadable, "not a key").unwrap();
+        let missing = dir.path().join("missing");
+        let accepts = Accepts::Password("right");
+        for path in [&refused, &unreadable, &missing] {
+            let key = Some((path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, Some("right"), key).await;
+            assert_eq!(opened, Ok(()), "{}", path.display());
+            let wrong = open_terminal(accepts, Saved::ItsOwn, Some("wrong"), key).await;
+            let message = wrong.expect_err("the password is wrong");
+            assert!(message.contains("Authentication rejected"), "{message}");
+            // The server's key is checked before either.
+            let elsewhere = open_terminal(accepts, Saved::Another, Some("right"), key).await;
+            let message = elsewhere.expect_err("another host key");
+            assert!(message.contains("a different key"), "{message}");
+        }
+    }
+
+    /// A server that wants the key and then the password on one connection:
+    /// both open the terminal, and neither does alone. A new connection for
+    /// the password would start from the key again.
+    #[tokio::test]
+    async fn the_terminal_gives_the_password_after_the_key_on_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, key: &keys::PrivateKey| {
+            let path = dir.path().join(name);
+            let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let key = random_key();
+        let public = key.public_key().key_data().ed25519().unwrap().0;
+        let accepts = Accepts::KeyThenPassword(public, "right");
+        let (right_key, other_key) = (write("right", &key), write("other", &random_key()));
+        for (path, password, refusal) in [
+            (Some(&right_key), Some("right"), None),
+            (Some(&right_key), Some("wrong"), Some("rejected by server")),
+            (Some(&right_key), None, Some("also asks for a password")),
+            (Some(&other_key), Some("right"), Some("rejected by server")),
+            (None, Some("right"), Some("rejected by server")),
+        ] {
+            let case = format!("{path:?}, {password:?}");
+            let key = path.map(|path| (path.as_path(), None));
+            let opened = open_terminal(accepts, Saved::ItsOwn, password, key).await;
+            match refusal {
+                None => assert_eq!(opened, Ok(()), "{case}"),
+                Some(refusal) => {
+                    let message = opened.expect_err(&case);
+                    assert!(message.contains(refusal), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    /// CodeRabbit on #1771: after the key, a server can take the password as
+    /// such or only as the answer to a prompt. The session keeps which, so
+    /// a new connection gets in the same way or is a changed target, as with
+    /// the password alone.
+    #[tokio::test]
+    async fn a_redial_after_the_key_keeps_how_the_password_was_given() {
+        use crate::providers::sftp::{ssh_login_pinned, SshAuthMethod, TEST_KNOWN_HOSTS};
+        let dir = tempfile::tempdir().unwrap();
+        let key = random_key();
+        let path = dir.path().join("key");
+        let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let public = key.public_key().key_data().ed25519().unwrap().0;
+        let password = Accepts::KeyThenPassword(public, "right");
+        let prompt = Accepts::KeyThenPrompt(public, "right");
+        for (first, method, other) in [
+            (password, SshAuthMethod::PrivateKeyAndPassword, prompt),
+            (
+                prompt,
+                SshAuthMethod::PrivateKeyAndKeyboardInteractive,
+                password,
+            ),
+        ] {
+            let host_key = random_key();
+            let known_hosts = dir.path().join(format!("known_hosts {method:?}"));
+            TEST_KNOWN_HOSTS.set(Some(known_hosts.clone()));
+            let (host_print, pinned_key, pinned_method) = (
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+            );
+            for (dial, accepts, same) in [(1, first, true), (2, first, true), (3, other, false)] {
+                let answers = Answers {
+                    accepts,
+                    ..Answers::new(Some(true), Some(true))
+                };
+                let address = start_server_with_key(host_key.clone(), answers).await;
+                keys::known_hosts::learn_known_hosts_path(
+                    "127.0.0.1",
+                    address.port(),
+                    host_key.public_key(),
+                    &known_hosts,
+                )
+                .unwrap();
+                let config = login_config(
+                    "127.0.0.1".into(),
+                    address.port(),
+                    "u".into(),
+                    Some("right".into()),
+                    Some(path.to_str().unwrap().into()),
+                    None,
+                );
+                let login = tokio::time::timeout(
+                    PLENTY,
+                    ssh_login_pinned(
+                        &config,
+                        false,
+                        Arc::clone(&host_print),
+                        Arc::clone(&pinned_key),
+                        Arc::clone(&pinned_method),
+                    ),
+                )
+                .await
+                .expect("the login ends");
+                match login {
+                    Ok(_) => assert!(same, "{method:?}, login {dial}"),
+                    Err(ProviderError::TargetChanged) => {
+                        assert!(!same, "{method:?}, login {dial}")
+                    }
+                    Err(e) => panic!("{method:?}, login {dial}: {e}"),
+                }
+                assert_eq!(pinned_method.get(), Some(&method), "login {dial}");
+            }
+            TEST_KNOWN_HOSTS.set(None);
+        }
+    }
+
+    /// The right password does not open a terminal on a server whose key is
+    /// not the one saved, nor on one never seen.
+    #[tokio::test]
+    async fn the_terminal_refuses_a_server_whose_key_changed_or_is_not_saved() {
+        for (saved, refusal) in [
+            (Saved::Another, "presented a different key"),
+            (Saved::None, "has no key saved"),
+        ] {
+            let opened =
+                open_terminal(Accepts::Password("right"), saved, Some("right"), None).await;
+            let message = opened.expect_err(refusal);
+            assert!(message.contains(refusal), "{message}");
+        }
+    }
+
+    /// The terminal logs in as SFTP does, key path and all, and never trusts
+    /// a host key by itself.
+    #[test]
+    fn the_login_is_the_profiles_and_trusts_no_new_host() {
+        use secrecy::ExposeSecret;
+        let config = login_config(
+            "h".into(),
+            2222,
+            "u".into(),
+            Some("pw".into()),
+            Some("~/.ssh/id_ed25519".into()),
+            Some("phrase".into()),
+        );
+        assert_eq!(
+            (config.host.as_str(), config.port, config.username.as_str()),
+            ("h", 2222, "u")
+        );
+        assert_eq!(
+            config.private_key_path.as_deref(),
+            Some("~/.ssh/id_ed25519")
+        );
+        assert_eq!(config.password.unwrap().expose_secret(), "pw");
+        assert_eq!(config.key_passphrase.unwrap().expose_secret(), "phrase");
+        assert!(!config.trust_unknown_hosts);
     }
 }

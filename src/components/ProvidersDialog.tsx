@@ -91,7 +91,7 @@ const SHARE_LINK_DETAILS: Record<string, (t: TranslationFunction) => string> = {
   'amazon-s3': (t) => t('providers.shareLinkDetails.presigned'),
 };
 
-type SectionId = 'oauth' | 'media' | 's3' | 'webdav' | 'swift' | 'other';
+type SectionId = 'oauth' | 'media' | 's3' | 'webdav' | 'sftp' | 'swift' | 'other';
 
 // Section headers of the table.
 const SECTION_LABELS: Record<SectionId, (t: TranslationFunction) => string> = {
@@ -99,6 +99,7 @@ const SECTION_LABELS: Record<SectionId, (t: TranslationFunction) => string> = {
   media: (t) => t('providers.sectionMedia'),
   s3: (t) => t('providers.tabS3'),
   webdav: (t) => t('providers.tabWebDAV'),
+  sftp: () => 'SFTP',
   swift: () => 'Swift',
   other: (t) => t('providers.sectionOther'),
 };
@@ -223,6 +224,24 @@ const ALL_PROVIDERS: ProviderFeatures[] = [
   { name: 'Coritan Object Storage', logoId: 'coritan',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
+  { name: 'Dosya', logoId: 'dosya',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'STRG', logoId: 'strg',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'Telnyx Cloud Storage', logoId: 'telnyx',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'Edge Storage', logoId: 'edge-storage',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'Altare U3', logoId: 'altare',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'Scaleway Object Storage', logoId: 'scaleway',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
   { name: 'Storj', logoId: 'storj',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
@@ -292,7 +311,21 @@ const ALL_PROVIDERS: ProviderFeatures[] = [
   { name: 'TAB.DIGITAL', logoId: 'tabdigital',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search', 'shareLink', 'trash', 'versioning'],
     advanced: [] },
-  { name: 'Hetzner Storage Box', logoId: 'hetzner',
+  { name: 'Dosya (WebDAV)', logoId: 'dosya',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'GMX (WebDAV)', logoId: 'gmx',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'mail.com (WebDAV)', logoId: 'mailcom',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+
+  // ── SFTP ──
+  { name: 'Hetzner Storage Box', logoId: 'hetzner', section: 'sftp',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
+  { name: 'Dosya (SFTP)', logoId: 'dosya',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
 

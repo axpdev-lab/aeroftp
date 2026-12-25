@@ -59,7 +59,9 @@ describe('username pattern warning in the dedicated credential forms', () => {
         // preset; the dedicated forms are pinned above. A new patterned preset
         // on a protocol with its own form must be added here and wired.
         const dedicated = new Set(['mega', 'swift', 'koofr']);
-        const traditional = new Set(['webdav', 's3']);
+        // SFTP has no form of its own: it falls through to the traditional
+        // fields (Dosya SFTP's account email).
+        const traditional = new Set(['webdav', 's3', 'sftp']);
         for (const p of PROVIDERS) {
             const f = p.fields?.find((x) => x.key === 'username');
             if (!f?.pattern) continue;
@@ -102,5 +104,12 @@ describe('which preset pattern a form uses', () => {
         expect(credentialShapePresetId('opendrive', 'dev.opendrive.com', undefined)).toBeNull();
         expect(credentialShapePresetId('webdav', 'https://dav.example.com', '4shared-webdav')).toBe('4shared-webdav');
         expect(credentialShapePresetId('webdav', 'https://dav.example.com', undefined)).toBeNull();
+    });
+
+    it('the Dosya SFTP preset warns on a plain user name and accepts the account email', () => {
+        expect(formWarning('sftp', 'sftp.dosya.dev', 'dosya-sftp', 'alice')).toBe('connection.fieldExpectsEmail');
+        expect(formWarning('sftp', 'sftp.dosya.dev', 'dosya-sftp', 'Alice@Example.com')).toBeNull();
+        // A generic SFTP form carries no pattern.
+        expect(formWarning('sftp', 'nas.local', undefined, 'alice')).toBeNull();
     });
 });

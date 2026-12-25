@@ -28,7 +28,10 @@ const backend = vi.hoisted(() => ({
     notes: [] as string[],
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: unknown) => {
-    if (command.startsWith('ssh_shell_')) backend.steps.push(command);
+    if (command === 'ssh_shell_resize') {
+        const { cols, rows } = args as { cols: number; rows: number };
+        backend.steps.push(`${command} ${cols}x${rows}`);
+    } else if (command.startsWith('ssh_shell_')) backend.steps.push(command);
     if (command === 'ssh_shell_close' || command === 'pty_close') backend.closed.push((args as { sessionId: string }).sessionId);
     if (command === 'ssh_shell_open') {
         const { openingId, host } = args as { openingId: string; host: string };
@@ -76,7 +79,7 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class {
     }
     onData(listener: (data: string) => void) { backend.type.push(listener); return { dispose() {} }; }
 } }));
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() { return undefined; } } }));
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() { return { cols: 132, rows: 40 }; } } }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
 
 let root: Root;
@@ -136,6 +139,8 @@ it('reports ready only once both listeners are registered and the screen is clea
         'clear',
         'listening pty-output-ssh-shell-7',
         'listening ssh-shell-closed-ssh-shell-7',
+        // Before the prompt is let through, so it is drawn at this size.
+        'ssh_shell_resize 132x40',
         'ssh_shell_ready',
     ]);
 });

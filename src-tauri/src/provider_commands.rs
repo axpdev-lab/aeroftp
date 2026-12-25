@@ -3123,6 +3123,10 @@ impl ProviderConnectionParams {
 pub struct ConnectionTarget {
     pub value: String,
     pub label: String,
+    /// The bucket's region, when the service binds a bucket to the endpoint
+    /// of its region (Telnyx): the form takes it with the bucket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// Stand-in value for the not-yet-chosen bucket/drive, so discovery can build a
@@ -3178,6 +3182,7 @@ pub async fn provider_discover_targets(
     // discovery bound already used elsewhere; 10s was rejected because kDrive
     // discovery needs several round trips and would fail on a slow link.
     const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+    let started = std::time::Instant::now();
     let discovery = async {
         Ok::<Vec<ConnectionTarget>, String>(match config.provider_type {
             ProviderType::S3 => {
@@ -3186,15 +3191,30 @@ pub async fn provider_discover_targets(
                 // A Fetch comes before any connect: the bridge scheme is
                 // reconciled here too, or an HTTP bridge is asked over HTTPS.
                 crate::providers::s3::reconcile_bridge_endpoint(&mut s3_config).await;
-                crate::providers::S3Provider::new(s3_config)
-                    .map_err(|error| error.to_string())?
+                let provider = crate::providers::S3Provider::new(s3_config)
+                    .map_err(|error| error.to_string())?;
+                let buckets = provider
                     .discover_buckets()
                     .await
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                // Inside what is left of the discovery's own limit, or the
+                // list would be lost with a region that stalls.
+                let left = DISCOVERY_TIMEOUT
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(std::time::Duration::from_secs(1));
+                let regions = provider
+                    .discovered_bucket_regions(
+                        &buckets,
+                        crate::providers::s3::REGION_LOOKUP_LIMIT.min(left),
+                    )
+                    .await;
+                buckets
                     .into_iter()
-                    .map(|bucket| ConnectionTarget {
+                    .zip(regions)
+                    .map(|(bucket, region)| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region,
                     })
                     .collect()
             }
@@ -3209,6 +3229,7 @@ pub async fn provider_discover_targets(
                     .map(|bucket| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region: None,
                     })
                     .collect()
             }
@@ -3220,7 +3241,11 @@ pub async fn provider_discover_targets(
                     .await
                     .map_err(|error| error.to_string())?
                     .into_iter()
-                    .map(|(value, label)| ConnectionTarget { value, label })
+                    .map(|(value, label)| ConnectionTarget {
+                        value,
+                        label,
+                        region: None,
+                    })
                     .collect()
             }
             _ => unreachable!("protocol guard and provider mapping must agree"),
@@ -29321,6 +29346,67 @@ mod tests {
             let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
             assert_eq!(s3.region, signing);
             assert!(s3.path_style, "{region:?}");
+        }
+    }
+
+    #[test]
+    fn test_s3_provider_params_b1_presets_fetch_resolves_endpoint_region_and_path_style() {
+        // A Fetch with no endpoint gets the preset's endpoint (static, or
+        // the region template filled with the picked region), that region
+        // as the signing region, and path-style addressing.
+        let fetch = |preset: &str, region: Option<&str>| {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(preset.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = None;
+            params.to_provider_config().unwrap()
+        };
+        for (preset, region, endpoint, signing) in [
+            (
+                "strg",
+                None,
+                "https://s3.eu-central-1.strg.net",
+                "eu-central-1",
+            ),
+            (
+                "strg",
+                Some("us-east-1"),
+                "https://s3.us-east-1.strg.net",
+                "us-east-1",
+            ),
+            (
+                "telnyx",
+                None,
+                "https://us-central-1.telnyxcloudstorage.com",
+                "us-central-1",
+            ),
+            (
+                "telnyx",
+                Some("eu-central-1"),
+                "https://eu-central-1.telnyxcloudstorage.com",
+                "eu-central-1",
+            ),
+            ("scaleway", None, "https://s3.fr-par.scw.cloud", "fr-par"),
+            (
+                "scaleway",
+                Some("nl-ams"),
+                "https://s3.nl-ams.scw.cloud",
+                "nl-ams",
+            ),
+            ("altare-u3", None, "https://u3.altare.global", "auto"),
+            ("dosya-s3", None, "https://api.dosya.dev/s3", "us-east-1"),
+        ] {
+            let config = fetch(preset, region);
+            assert_eq!(
+                config.extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "{preset} {region:?}"
+            );
+            let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
+            assert_eq!(s3.region, signing, "{preset} {region:?}");
+            assert!(s3.path_style, "{preset} {region:?}");
         }
     }
 

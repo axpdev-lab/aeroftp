@@ -14,6 +14,12 @@ pub struct ServerProfile {
     pub name: String,
     pub host: String,
     pub port: u16,
+    /// The name to show ([`crate::bridge_shared::shown_profile_username`]),
+    /// not always the saved one: a Telnyx profile can hold its API key there,
+    /// and this record reaches a model, an MCP client and the approval keys.
+    /// The label shown instead is distinct per key, so the connection
+    /// identity still tells two accounts apart. A connection reads the login
+    /// from the saved profile, never from here.
     pub username: String,
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,14 +67,22 @@ impl ServerProfile {
     /// What the profile connects to, and nothing that only names or labels
     /// it: an approval is bound to this as well as to the id, because a
     /// profile edited to another host keeps its id.
+    ///
+    /// A field the saved profile leaves out counts as the default the listed
+    /// record writes in its place (`mcp::safe_profile_record`): approved from
+    /// the list, the profile was refused as changed when it was opened.
     pub fn connection_identity(&self) -> String {
+        let protocol = match self.protocol.as_str() {
+            "" => "ftp",
+            protocol => protocol,
+        };
         serde_json::json!([
-            self.protocol,
+            protocol,
             self.host,
             self.port,
             self.username,
-            self.initial_path,
-            self.provider_id,
+            self.initial_path.as_deref().unwrap_or("/"),
+            self.provider_id.as_deref().unwrap_or(""),
             self.crypt_overlay,
             self.destination,
             self.start_folder,
@@ -121,7 +135,7 @@ impl ServerProfile {
             name: str_or("name", ""),
             host: str_or("host", ""),
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-            username: str_or("username", ""),
+            username: crate::bridge_shared::shown_profile_username(p),
             protocol: str_or("protocol", "ftp"),
             initial_path: p
                 .get("initialPath")

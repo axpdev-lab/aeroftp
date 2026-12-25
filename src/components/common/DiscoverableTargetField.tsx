@@ -8,7 +8,27 @@ import { useTranslation } from '../../i18n';
 export interface ConnectionTarget {
     value: string;
     label: string;
+    /** The bucket's region, sent only by a service that binds a bucket to its region's endpoint (Telnyx). */
+    region?: string;
 }
+
+/**
+ * The region a form should switch to when the user picks `target`: the
+ * target's own region, only when the preset offers it and the form is not
+ * already there, by its region or by the region its endpoint names (an edited
+ * endpoint can name another one than the region field). A region the preset
+ * does not list is never written.
+ */
+export const regionFromDiscoveredTarget = (
+    target: ConnectionTarget | undefined,
+    currentRegion: string | undefined,
+    regionOptions: ReadonlyArray<{ value: string }> | undefined,
+    endpointRegion?: string,
+): string | undefined =>
+    target?.region && (target.region !== currentRegion || (!!endpointRegion && endpointRegion !== target.region))
+        && regionOptions?.some((option) => option.value === target.region)
+        ? target.region
+        : undefined;
 
 /** Non-secret change token for clearing results when credential inputs change. */
 export function discoveryResetKey(...parts: Array<string | undefined>): string {
@@ -23,7 +43,12 @@ export function discoveryResetKey(...parts: Array<string | undefined>): string {
 interface DiscoverableTargetFieldProps {
     label: string;
     value: string;
-    onChange: (value: string) => void;
+    /**
+     * `target` is the discovered entry the value names, given once the value is
+     * settled (picked by Fetch, or left with Enter or blur): while typing
+     * `app-backup`, a bucket `app` is only on the way.
+     */
+    onChange: (value: string, target?: ConnectionTarget) => void;
     onDiscover: () => Promise<ConnectionTarget[]>;
     canDiscover: boolean;
     /** Why Fetch is disabled, when the form can tell the user what to fill in. */
@@ -95,7 +120,7 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
             if (requested !== epoch.current) return;
             setTargets(discovered);
             setHasFetched(true);
-            if (discovered.length === 1) onChange(discovered[0].value);
+            if (discovered.length === 1) onChange(discovered[0].value, discovered[0]);
         } catch (reason) {
             if (requested !== epoch.current) return;
             setError(reason instanceof Error ? reason.message : String(reason));
@@ -104,6 +129,11 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
             // reply must not stop the spinner of the one that replaced it.
             if (requested === epoch.current) setLoading(false);
         }
+    };
+
+    const settle = () => {
+        const target = targets.find((entry) => entry.value === value);
+        if (target) onChange(value, target);
     };
 
     return (
@@ -115,6 +145,8 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
                     list={targets.length > 0 ? listId : undefined}
                     value={value}
                     onChange={(event) => onChange(event.target.value)}
+                    onBlur={settle}
+                    onKeyDown={(event) => { if (event.key === 'Enter') settle(); }}
                     disabled={disabled}
                     className="min-w-0 flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
                     placeholder={placeholder}

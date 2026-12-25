@@ -111,6 +111,36 @@ describe('Fastly regional endpoint', () => {
     });
 });
 
+describe('S3 bundle B-1 presets', () => {
+    it('resolves the template presets with their default region and endpoint', () => {
+        expect(resolveProfileS3Location('strg', {}, ''))
+            .toEqual({ endpoint: 'https://s3.eu-central-1.strg.net', region: 'eu-central-1', signingRegion: 'eu-central-1' });
+        expect(resolveProfileS3Location('strg', { region: 'us-east-1' }, ''))
+            .toEqual({ endpoint: 'https://s3.us-east-1.strg.net', region: 'us-east-1', signingRegion: 'us-east-1' });
+        expect(resolveProfileS3Location('telnyx', {}, ''))
+            .toEqual({ endpoint: 'https://us-central-1.telnyxcloudstorage.com', region: 'us-central-1', signingRegion: 'us-central-1' });
+        expect(resolveProfileS3Location('telnyx', { region: 'eu-central-1' }, ''))
+            .toEqual({ endpoint: 'https://eu-central-1.telnyxcloudstorage.com', region: 'eu-central-1', signingRegion: 'eu-central-1' });
+        expect(resolveProfileS3Location('scaleway', {}, ''))
+            .toEqual({ endpoint: 'https://s3.fr-par.scw.cloud', region: 'fr-par', signingRegion: 'fr-par' });
+        expect(resolveProfileS3Location('scaleway', { region: 'it-mil' }, ''))
+            .toEqual({ endpoint: 'https://s3.it-mil.scw.cloud', region: 'it-mil', signingRegion: 'it-mil' });
+    });
+
+    it('resolves the static presets to their fixed endpoint, with no region select', () => {
+        expect(resolveProfileS3Location('dosya-s3', {}, ''))
+            .toEqual({ endpoint: 'https://api.dosya.dev/s3', region: 'us-east-1', signingRegion: 'us-east-1' });
+        expect(resolveProfileS3Location('edge-storage', {}, ''))
+            .toEqual({ endpoint: 'https://storage.edge.network', region: 'us-east-1', signingRegion: 'us-east-1' });
+        expect(resolveProfileS3Location('altare-u3', {}, ''))
+            .toEqual({ endpoint: 'https://u3.altare.global', region: 'auto', signingRegion: 'auto' });
+        for (const id of ['dosya-s3', 'edge-storage', 'altare-u3']) {
+            expect(getProviderById(id)?.defaults?.pathStyle).toBe(true);
+            expect(getProviderById(id)?.fields.some(f => f.key === 'region')).toBe(false);
+        }
+    });
+});
+
 describe('signing region read back from an explicit endpoint', () => {
     // Same case table as s3_region_is_read_back_from_a_regional_endpoint in
     // src-tauri/src/profile_loader.rs: the two sides must agree.
@@ -156,6 +186,25 @@ describe('signing region read back from an explicit endpoint', () => {
         ['coritan', 'https://bucket.s3.fra.coritan.com:7337', undefined],
         // Read as Rust reads it: a Kelvin sign is not ASCII and does not fold to `k`.
         ['coritan', 'https://s3.fra\u212a.coritan.com:7337', undefined],
+        // STRG, Telnyx and Scaleway: the region is the host label the template
+        // names. A bucket subdomain is not a region. The strg.com mirror
+        // serves the same regions, so its label reads back too.
+        ['strg', 'https://s3.eu-central-1.strg.net', 'eu-central-1'],
+        ['strg', 'https://s3.us-east-1.strg.net', 'us-east-1'],
+        ['strg', 'https://s3.us-east-1.strg.com', 'us-east-1'],
+        ['strg', 'https://my-bucket.s3.us-east-1.strg.com', undefined],
+        ['strg', 'https://my-bucket.s3.eu-central-1.strg.net', undefined],
+        ['telnyx', 'https://us-central-1.telnyxcloudstorage.com', 'us-central-1'],
+        ['telnyx', 'https://eu-central-1.telnyxcloudstorage.com', 'eu-central-1'],
+        ['telnyx', 'https://my-bucket.us-central-1.telnyxcloudstorage.com', undefined],
+        ['scaleway', 'https://s3.fr-par.scw.cloud', 'fr-par'],
+        ['scaleway', 'https://s3.it-mil.scw.cloud', 'it-mil'],
+        ['scaleway', 'https://bucket.s3.fr-par.scw.cloud', undefined],
+        // The static presets have no template: an explicit endpoint reads back
+        // no region and signs with the preset default.
+        ['dosya-s3', 'https://api.dosya.dev/s3', undefined],
+        ['edge-storage', 'https://storage.edge.network', undefined],
+        ['altare-u3', 'https://u3.altare.global', undefined],
     ];
     it.each(cases)('%s %s -> %s', (preset, endpoint, readBack) => {
         // Through both explicit forms: stored endpoint option and host. A host
