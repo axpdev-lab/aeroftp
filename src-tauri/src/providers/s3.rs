@@ -81,6 +81,7 @@ type AttemptHasher = Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<Bas
 /// deleted afterwards, so a value that cannot be sent again is an error.
 fn carried_object_headers(
     headers: &reqwest::header::HeaderMap,
+    sent: &SentSecrets,
 ) -> Result<HashMap<String, String>, ProviderError> {
     const STANDARD: [&str; 6] = [
         "content-type",
@@ -99,8 +100,10 @@ fn carried_object_headers(
         let values: Result<Vec<&str>, _> =
             headers.get_all(name).iter().map(|v| v.to_str()).collect();
         let values = values.map_err(|_| {
+            // A metadata name is the server's text, as a value is.
+            let shown = shown_header_name(name, sent);
             ProviderError::NotSupported(format!(
-                "the {name} header of the source cannot be written again, and this server has \
+                "the {shown} header of the source cannot be written again, and this server has \
                  no server-side copy that would keep it: nothing was copied"
             ))
         })?;
@@ -162,23 +165,46 @@ async fn file_md5(path: &str) -> Result<String, ProviderError> {
 }
 
 /// The request headers as the debug log shows them: the credentials
-/// masked, and any other value that repeats one this session sent (an
-/// `If-Match` with an ETag a server built from the session token) withheld.
-fn logged_headers<'a>(
-    headers: &'a HashMap<String, String>,
+/// masked, and any other name or value that repeats one this session sent (an
+/// `If-Match` with an ETag a server built from the session token, a metadata
+/// name carried from the source of a copy) withheld.
+fn logged_headers(
+    headers: &HashMap<String, String>,
     sent: &SentSecrets,
-) -> std::collections::BTreeMap<&'a String, String> {
+) -> std::collections::BTreeMap<String, String> {
     headers
         .iter()
         .map(|(k, v)| {
             let lower = k.to_lowercase();
             if lower == "authorization" || lower == "x-amz-security-token" {
-                (k, "[REDACTED]".to_string())
+                (k.clone(), "[REDACTED]".to_string())
             } else {
-                (k, text_without_sent_values(v, sent, "value"))
+                (
+                    shown_header_name(k, sent),
+                    text_without_sent_values(v, sent, "value"),
+                )
             }
         })
         .collect()
+}
+
+/// A header name as a log or an error shows it. Only a metadata name is text
+/// a server chose (a copy carries it from the source), and HTTP lowercases it,
+/// so a value this session sent is looked for in any case.
+fn shown_header_name(name: &str, sent: &SentSecrets) -> String {
+    let lower = name.to_ascii_lowercase();
+    let Some(chosen) = lower.strip_prefix("x-amz-meta-") else {
+        return name.to_string();
+    };
+    let repeats = sent
+        .values
+        .iter()
+        .any(|value| !value.is_empty() && chosen.contains(value.to_ascii_lowercase().as_str()));
+    if sent.missing_token || repeats {
+        "x-amz-meta-[REDACTED]".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 /// `text` with this session's sent values removed, or `what` withheld when
@@ -3864,7 +3890,7 @@ impl S3Provider {
             .headers()
             .get("x-amz-tagging-count")
             .is_some_and(|count| count.as_bytes() != b"0");
-        let carried = carried_object_headers(head.headers());
+        let carried = carried_object_headers(head.headers(), &self.sent_secrets());
         let etag = match head.status() {
             StatusCode::OK => single_strong_etag(head.headers()),
             StatusCode::NOT_FOUND => return Err(ProviderError::NotFound(shown)),
@@ -5382,7 +5408,7 @@ impl S3Provider {
             )));
         };
         let opaque = response_declares_opaque_etag(source_response.headers());
-        let carried = carried_object_headers(source_response.headers())?;
+        let carried = carried_object_headers(source_response.headers(), &self.sent_secrets())?;
         let source_bytes = source_response
             .bytes()
             .await
@@ -11821,7 +11847,7 @@ impl S3Provider {
                     "Value" => in_value = false,
                     "Tag" => {
                         if let (Some(k), Some(v)) = (current_key.take(), current_value.take()) {
-                            tags.insert(k.trim().to_string(), v.trim().to_string());
+                            tags.insert(k, v);
                         }
                     }
                     _ => {}
@@ -13003,6 +13029,7 @@ fn tigris_dotted_bucket_message(bucket: &str) -> String {
 
 #[path = "s3_bucket_location.rs"]
 mod bucket_location;
+pub(crate) use bucket_location::REGION_LOOKUP_LIMIT;
 
 #[cfg(test)]
 mod tests {
@@ -21862,6 +21889,30 @@ mod tests {
         assert!(!logged.contains("SESSIONTOKEN123456"), "{logged}");
         assert!(!logged.contains("Credential=x"), "{logged}");
         assert!(logged.contains("20261221T000000Z"), "{logged}");
+    }
+
+    /// A metadata name comes from the server too, and a copy by transfer sends
+    /// it again: neither the log nor the refusal shows a token in it.
+    #[test]
+    fn a_header_name_never_shows_a_value_this_session_sent() {
+        // Sent in capitals, repeated as HTTP writes a name.
+        let sent = SentSecrets::of(&["SessionToken123456"]);
+        let name = "x-amz-meta-sessiontoken123456";
+        let headers = HashMap::from([(name.to_string(), "blue".to_string())]);
+        let logged = format!("{:?}", logged_headers(&headers, &sent));
+        assert!(!logged.contains("sessiontoken123456"), "{logged}");
+        assert!(logged.contains("blue"), "{logged}");
+
+        let mut source = reqwest::header::HeaderMap::new();
+        source.insert(
+            reqwest::header::HeaderName::from_static("x-amz-meta-sessiontoken123456"),
+            reqwest::header::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let refused = carried_object_headers(&source, &sent)
+            .expect_err("not text")
+            .to_string();
+        assert!(!refused.contains("sessiontoken123456"), "{refused}");
+        assert!(refused.contains("header of the source"), "{refused}");
     }
 
     /// Gral R1: the FileLu rename (GET, PUT, delete) binds its delete to the
