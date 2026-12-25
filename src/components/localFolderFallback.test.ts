@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { transformWithOxc } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { useLatestCallback } from '../hooks/useLatestCallback';
 import { localFolderHere, localRootOf, systemRoot } from '../utils/localStartFolder';
 
 /**
@@ -76,6 +77,17 @@ function loader(currentLocalPathRef: { current: string }, list: (path: string) =
     load: (path: string) => Promise<boolean>; connect: (path: string) => Promise<string>;
   };
 }
+
+const refresh = await transformWithOxc(`function Panels({ currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, api }) {
+  const flattenSearchParse = { active: false };
+${section('  const refreshLocalPanelForPath =', '\n  const changeLocalDirectory2 =')}
+  api.refresh ??= refreshLocalPanelForPath;
+  return null;
+}`, 'local-panel-refresh.ts');
+/** The two local panels, whose `api.refresh` stays the one of the first render, as in a download. */
+const Panels = new Function('useCallback', 'useLatestCallback', 'localPanelShows', `${refresh.code}; return Panels;`)(
+  useCallback, useLatestCallback, (dir: string, panel: string) => dir === panel,
+) as (props: Record<string, unknown>) => null;
 
 let root: Root | null = null;
 afterEach(async () => { await act(async () => root?.unmount()); root = null; Object.assign(system, answers); });
@@ -258,6 +270,26 @@ describe('the local folder of a new tab on Windows', () => {
     await user.connect('D:\\Work');
     await vi.waitFor(() => expect(shown.current).toBe('G:\\Music'));
     expect(asked).toEqual(early ? ['G:\\Music'] : ['D:\\Work', 'G:\\Music']);
+  });
+
+  it('leaves the panels where the user went while a download ran', async () => {
+    const [Old, New] = ['F:\\Old', 'F:\\New'];
+    const [loadLocalFiles, loadLocalFiles2] = [vi.fn(async () => true), vi.fn(async () => true)];
+    const api = {} as { refresh: (dir: string) => Promise<void> };
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    root = createRoot(document.createElement('div'));
+    const show = (folder: string) => act(async () => root!.render(createElement(Panels, { currentLocalPath: folder, currentLocalPath2: folder, loadLocalFiles, loadLocalFiles2, api })));
+    await show(Old);
+    await show(New);
+    await api.refresh(Old);
+    expect(loadLocalFiles).not.toHaveBeenCalled();
+    expect(loadLocalFiles2).not.toHaveBeenCalled();
+    await api.refresh(New);
+    expect(loadLocalFiles).toHaveBeenCalledExactlyOnceWith(New);
+    expect(loadLocalFiles2).toHaveBeenCalledExactlyOnceWith(New);
+    // The reloads after a copy between the panels, a sync and a change made by the agent.
+    expect(app).not.toMatch(/\n\s*(if \(\w+\) )?await loadLocalFiles2?\(currentLocalPath2?\);/);
+    expect(section('onFileMutation={', 'onSaveFile=')).toContain('loadLocalFiles(currentLocalPathRef.current)');
   });
 
   it('reports the folder still shown when nothing opens', async () => {

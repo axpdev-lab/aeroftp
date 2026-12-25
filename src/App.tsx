@@ -6695,8 +6695,9 @@ const App: React.FC = () => {
   ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, loadLocalFiles]);
 
   // The local panels that show `dirs` (one folder, or each folder a batch
-  // wrote to), each reloaded once however many of them it shows.
-  const refreshLocalPanelForPath = useCallback(async (dirs: string | null | undefined | readonly (string | null | undefined)[]) => {
+  // wrote to), each reloaded once however many of them it shows. A download
+  // that ends after the user moved on reloads what the panel shows by then.
+  const refreshLocalPanelForPath = useLatestCallback(async (dirs: string | null | undefined | readonly (string | null | undefined)[]) => {
     const list = (typeof dirs === 'string' || dirs == null ? [dirs] : dirs).filter((dir): dir is string => !!dir);
     if (list.length === 0) return;
     const tasks: Promise<unknown>[] = [];
@@ -6709,7 +6710,7 @@ const App: React.FC = () => {
       tasks.push(loadLocalFiles2(currentLocalPath2));
     }
     if (tasks.length > 0) await Promise.all(tasks);
-  }, [currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, flattenSearchParse.active]);
+  });
 
   const changeLocalDirectory2 = useCallback(async (path: string) => {
     return await loadLocalFiles2(path) ? path : null;
@@ -14411,8 +14412,8 @@ const App: React.FC = () => {
     // Refresh both panels after the transfer so the source pane drops
     // moved entries and the target pane shows the new ones. Skip the
     // refresh when one side has no current path (panel never opened).
-    if (currentLocalPath) await loadLocalFiles(currentLocalPath);
-    if (currentLocalPath2) await loadLocalFiles2(currentLocalPath2);
+    if (currentLocalPathRef.current) await loadLocalFiles(currentLocalPathRef.current);
+    if (currentLocalPath2Ref.current) await loadLocalFiles2(currentLocalPath2Ref.current);
     if (ok > 0) {
       // Rich activity-log line: name(s) + sourceDir → targetDir. The
       // previous "1 → /target/path" form was ambiguous about which file
@@ -15602,8 +15603,8 @@ const App: React.FC = () => {
         ));
         setRemoteSyncResult({ report, localLocal: true });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
-          await loadLocalFiles(currentLocalPath);
-          await loadLocalFiles2(currentLocalPath2);
+          await loadLocalFiles(currentLocalPathRef.current);
+          await loadLocalFiles2(currentLocalPath2Ref.current);
         }
       } catch (err) {
         notify.error(t('aerosync.title') || 'AeroSync', String(err).includes('SYNC_RESUME_NEEDS_COMPARE')
@@ -25730,7 +25731,7 @@ const App: React.FC = () => {
                 if (isConnected) loadRemoteFiles(undefined, true);
               }
               if (target === 'local' || target === 'both') {
-                loadLocalFiles(currentLocalPath);
+                loadLocalFiles(currentLocalPathRef.current);
               }
             }, 300);
           }}
