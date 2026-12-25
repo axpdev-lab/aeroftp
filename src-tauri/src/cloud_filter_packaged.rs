@@ -4935,20 +4935,39 @@ mod windows_tests {
         set_file_attributes(&root, root_attributes & !FILE_ATTRIBUTE_READONLY.0).unwrap();
     }
 
+    /// Disables the root a test registered, after a failure too.
+    struct Disable<'a>(&'a Path);
+
+    impl Drop for Disable<'_> {
+        fn drop(&mut self) {
+            if let Err(e) = disable_and_unregister_packaged_root(self.0) {
+                eprintln!("cleanup: {e}");
+            }
+        }
+    }
+
+    /// No saved setup names the folder of a test, so a registration leaves its
+    /// files alone: they are marked here with what it marks them with. The icon
+    /// named after this test program is not known as AeroFTP's, so it is
+    /// replaced with one that is.
+    fn finish_registration(root: &Path) {
+        let id = path_dir_identity(root).unwrap().1;
+        let mut files = collect_tree_entries(root, root, id, None, TreeWalkMode::Sync).unwrap();
+        convert_unconverted_for_registration(root, &mut files).unwrap();
+        pin_entries_non_recursive(&files).unwrap();
+        let ini = root.join("desktop.ini");
+        std::fs::remove_file(&ini).unwrap();
+        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
+        ensure_root_attributes(root, &icon).unwrap();
+        assert!(ini.exists(), "setup: the icon of the folder");
+    }
+
     /// The icons of the Store package start on a disk where no cloud program was
     /// ever set up, and Disable leaves the folder as it was. In CI the disk of
     /// the live tests is one, until this test registers its root there.
     #[test]
     #[ignore = "registers a Cloud Files root: test account or CI only"]
     fn first_activation_in_the_store_package() {
-        struct Disable<'a>(&'a Path);
-        impl Drop for Disable<'_> {
-            fn drop(&mut self) {
-                if let Err(e) = disable_and_unregister_packaged_root(self.0) {
-                    eprintln!("cleanup: {e}");
-                }
-            }
-        }
         let dir = live_cloud_files_dir();
         let root = dir.path();
         let file = root.join("mine.txt");
@@ -4966,23 +4985,15 @@ mod windows_tests {
         assert_eq!(exact_root(root, &info), Ok(true));
         assert_eq!(info.identity, PACKAGED_SYNC_ROOT_CONTEXT);
         assert_ne!(attributes(root) & PINNED, 0, "the root is pinned");
-        // No saved setup names this folder, so its files are left alone: they
-        // are marked here with what a registration marks them with.
-        let id = path_dir_identity(root).unwrap().1;
-        let mut files = collect_tree_entries(root, root, id, None, TreeWalkMode::Sync).unwrap();
-        convert_unconverted_for_registration(root, &mut files).unwrap();
-        pin_entries_non_recursive(&files).unwrap();
+        finish_registration(root);
         assert_ne!(attributes(&file) & PINNED, 0, "setup: pinned");
-        // The icon named after this test program is not known as AeroFTP's.
-        let ini = root.join("desktop.ini");
-        std::fs::remove_file(&ini).unwrap();
-        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
-        ensure_root_attributes(root, &icon).unwrap();
-        assert!(ini.exists(), "setup: the icon of the folder");
 
         disable_and_unregister_packaged_root(root).unwrap();
         assert!(query_sync_root_by_path(root).unwrap().is_none());
-        assert!(!ini.exists(), "the icon of the folder is gone");
+        assert!(
+            !root.join("desktop.ini").exists(),
+            "the icon of the folder is gone"
+        );
         // Windows sets the archive bit when it reverts a placeholder.
         let but_archive = |now: [u32; 2]| now.map(|bits| bits & !FILE_ATTRIBUTE_ARCHIVE.0);
         assert_eq!(
@@ -5202,23 +5213,27 @@ mod windows_tests {
         );
     }
 
-    /// The certification of `name` under `root`, with the proof it has now.
-    fn certify_now(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    /// The rules of a folder that leaves nothing out.
+    fn nothing_left_out() -> CombinedSyncTreeFilter {
         let rules = PackagedExclusionRuleSet {
             excluded_folders: Vec::new(),
             exclude_patterns: Vec::new(),
         };
-        let filter = CombinedSyncTreeFilter {
+        CombinedSyncTreeFilter {
             filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
             fail_closed: false,
-        };
+        }
+    }
+
+    /// The certification of `name` under `root`, with the proof it has now.
+    fn certify_now(root: &Path, name: &str) -> Result<Option<PathBuf>, String> {
         let entry = VerifiedLocalEntry {
             relative_path: name.to_string(),
             is_dir: false,
             proof: capture_local_proof(&root.join(name)).unwrap(),
         };
         let root_id = path_dir_identity(root).unwrap().1;
-        certify_single_verified_entry(root, root_id, &entry, &filter)
+        certify_single_verified_entry(root, root_id, &entry, &nothing_left_out())
     }
 
     /// Read-only files made by a test, writable again at its end so that its
@@ -5504,6 +5519,63 @@ mod windows_tests {
             restore_entries.iter().any(|e| e.path == backup),
             "restore walk must include preserved backup artifacts so placeholder tags revert"
         );
+    }
+
+    /// The app stopped while it was replacing a synced file: the user's version
+    /// is left under its internal name, still a cloud item, and the next cycle
+    /// marks it as left out. Disable gives it back as a plain file, unchanged.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_recovery_copy_is_a_plain_file_after_disable() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let file = root.join("docs").join("mine.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        let time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&file, time).unwrap();
+        // Windows sets the archive bit when it reverts a placeholder.
+        let state = |path: &Path| {
+            let _exposed = exposed();
+            let attributes = file_attributes(path).unwrap() & !FILE_ATTRIBUTE_ARCHIVE.0;
+            (attributes, reparse_tag(path).unwrap())
+        };
+        let before = state(&file);
+
+        let _cleanup = Disable(root);
+        register_and_connect_root(root, None, "recovery copy").unwrap();
+        finish_registration(root);
+        certify_now(root, "docs/mine.txt").unwrap();
+        assert!(is_marked_in_sync(&file), "setup: a synced file");
+
+        let staging = root.join("docs").join(".aeroftp_dl_never.aerotmp");
+        let copy = unique_sibling_backup_path(&file);
+        let mut replace = WindowsTransactionalReplace {
+            staging_path: &staging,
+            dest_path: &file,
+            backup_path: copy.clone(),
+            remote_mtime: None,
+            staging_handle: None,
+        };
+        let proof = capture_local_proof(&file).unwrap();
+        let moved = replace.verify_and_backup_destination(&proof).unwrap();
+        replace.preserve_backup(moved);
+        assert!(!file.exists(), "setup: stopped before the new version");
+        mark_excluded_items(root, &nothing_left_out(), || false);
+        let (attributes, tag) = state(&copy);
+        assert!(
+            is_cloud_files_reparse_tag(tag),
+            "setup: the copy is a cloud item, tag {tag:#010x}"
+        );
+        let left_out = PINNED | FILE_ATTRIBUTE_UNPINNED.0;
+        assert_eq!(attributes & left_out, left_out, "setup: marked as left out");
+
+        disable_and_unregister_packaged_root(root).unwrap();
+        assert!(query_sync_root_by_path(root).unwrap().is_none());
+        assert_eq!(state(&copy), before, "the copy is a plain file again");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"mine");
+        let meta = std::fs::metadata(&copy).unwrap();
+        assert_eq!(filetime::FileTime::from_last_modification_time(&meta), time);
     }
 
     /// N4 Windows regression: promotion failure followed by clean rollback via
