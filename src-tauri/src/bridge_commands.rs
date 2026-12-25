@@ -2184,13 +2184,17 @@ fn zoho_folder_id_from_initial_path(initial_path: Option<&str>) -> Option<String
 /// for a pinned S3 bucket. Only path-rooted protocols qualify; a root of `/`
 /// or an empty value means "the remote itself" and carries nothing.
 /// kDrive uses an explicit `root_folder_id` and the start path is carried by
-/// the alias.
+/// the alias. Dosya's start path is under the workspace root and also travels
+/// in the alias (`remote = <name>:<folder>`, relative to that root).
 pub fn inject_rclone_path_export_options(
     options: &mut Option<Value>,
     protocol: &str,
     initial_path: Option<&str>,
 ) {
-    if !matches!(protocol, "sftp" | "ftp" | "ftps" | "webdav" | "kdrive") {
+    if !matches!(
+        protocol,
+        "sftp" | "ftp" | "ftps" | "webdav" | "kdrive" | "dosya"
+    ) {
         return;
     }
     let Some(path) = initial_path.filter(|p| !p.is_empty() && *p != "/") else {
@@ -2730,7 +2734,7 @@ async fn export_bridge_profiles_for_owner(
                         inject_rclone_proton_export_options(&mut opts, st, read_user, &proto, &id);
                         inject_rclone_onedrive_export_options(&mut opts, st, read_user, &proto, &id);
                         let initial_path = e.get("initialPath").and_then(|v| v.as_str());
-                        if proto == "kdrive" {
+                        if proto == "kdrive" || proto == "dosya" {
                             inject_rclone_path_export_options(&mut opts, &proto, initial_path);
                         }
                         inject_rclone_zoho_export_options(&mut opts, &proto, initial_path);
@@ -3736,6 +3740,20 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("/Private/Documents")
         );
+    }
+
+    #[test]
+    fn inject_dosya_export_adds_only_a_real_start_folder() {
+        let mut opts = Some(json!({ "bucket": "ws_team" }));
+        inject_rclone_path_export_options(&mut opts, "dosya", Some("/docs"));
+        assert_eq!(opts.as_ref().unwrap()["initial_path"], json!("/docs"));
+        assert_eq!(opts.as_ref().unwrap()["bucket"], json!("ws_team"));
+
+        for root in [None, Some("/"), Some("")] {
+            let mut opts = Some(json!({ "bucket": "ws_team" }));
+            inject_rclone_path_export_options(&mut opts, "dosya", root);
+            assert!(opts.as_ref().unwrap().get("initial_path").is_none());
+        }
     }
 
     fn server_count(v: &Value) -> usize {
