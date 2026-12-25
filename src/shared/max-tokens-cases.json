@@ -1,7 +1,7 @@
 {
   "_doc": [
     "One case table for the Max Tokens of a request, run by the TS tests (src/components/DevTools/aiChatMaxTokens.test.ts) and the Rust tests (src-tauri/src/ai_max_tokens.rs), so the app and the CLI agent ask for the same number.",
-    "`chosen` is the mark the model editor leaves when the user writes Max Tokens.",
+    "`chosen` is the mark the model editor leaves when the user writes Max Tokens. In `window` it is the one of Context Window, and `server` is the window the provider gave.",
     "The preset is 4096 in every case. A field that is not there is not saved."
   ],
   "cases": [
@@ -350,6 +350,67 @@
       "context": 8192,
       "chars": 18000,
       "want": 2192
+    }
+  ],
+  "window": [
+    {
+      "name": "a catalog window behind a custom address",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 128000,
+      "want": null
+    },
+    {
+      "name": "a catalog window behind a custom address, written by hand",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 128000,
+      "chosen": true,
+      "want": 128000
+    },
+    {
+      "name": "a user window behind a custom address",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 64000,
+      "want": 64000
+    },
+    {
+      "name": "a user window above the catalog behind a custom address",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 1000000,
+      "want": 1000000
+    },
+    {
+      "name": "a server window equal to the catalog",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 128000,
+      "server": 128000,
+      "want": 128000
+    },
+    {
+      "name": "a server window behind a custom address",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": 256000,
+      "server": 256000,
+      "want": 256000
+    },
+    {
+      "name": "no window behind a custom address",
+      "provider": "custom",
+      "model": "gpt-4-turbo",
+      "context": null,
+      "want": null
+    },
+    {
+      "name": "the catalog window on a named provider",
+      "provider": "openrouter",
+      "model": "gpt-4-turbo",
+      "context": 128000,
+      "want": 128000
     }
   ]
 }

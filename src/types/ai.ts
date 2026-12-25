@@ -25,6 +25,7 @@ export interface AIModel {
     maxTokens: number;
     maxTokensChosen?: boolean;         // The user wrote maxTokens: it counts even where it equals a value the app fills in
     maxContextTokens?: number;         // Input context window size (distinct from maxTokens output limit)
+    maxContextTokensChosen?: boolean;  // The user wrote maxContextTokens, as above
     supportsStreaming: boolean;
     supportsTools: boolean;
     supportsVision: boolean;

@@ -138,6 +138,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
         maxTokens: model?.maxTokens || 4096,
         maxTokensChosen: model?.maxTokensChosen ?? false,
         maxContextTokens: model?.maxContextTokens ?? 0,
+        maxContextTokensChosen: model?.maxContextTokensChosen ?? false,
         supportsStreaming: model?.supportsStreaming ?? true,
         supportsTools: model?.supportsTools ?? false,
         supportsVision: model?.supportsVision ?? false,
@@ -157,7 +158,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
         setFormData((prev) => {
             const spec = lookupModelSpec(name);
             const discovered = provider && providerModelSnapshot(provider, name);
-            if (discovered) return { ...prev, name, maxContextTokens: discovered.maxContextTokens || 0,
+            if (discovered) return { ...prev, name, maxContextTokens: discovered.maxContextTokens || 0, maxContextTokensChosen: false,
                 supportsStreaming: discovered.supportsStreaming ?? true, supportsTools: discovered.supportsTools ?? false,
                 supportsVision: discovered.supportsVision ?? false, supportsThinking: discovered.supportsThinking ?? false };
             if (!spec) return { ...prev, name };
@@ -168,6 +169,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                 maxTokens: spec.maxTokens,
                 maxTokensChosen: false,
                 maxContextTokens: spec.maxContextTokens,
+                maxContextTokensChosen: false,
                 supportsStreaming: spec.supportsStreaming,
                 supportsTools: spec.supportsTools,
                 supportsVision: spec.supportsVision,
@@ -250,6 +252,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                                 setFormData({
                                     ...formData,
                                     maxContextTokens: parseInt(e.target.value) || 0,
+                                    maxContextTokensChosen: parseInt(e.target.value) > 0,
                                 })
                             }
                             placeholder={t('ai.settings.contextWindowPlaceholder')}

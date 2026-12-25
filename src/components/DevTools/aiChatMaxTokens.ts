@@ -81,15 +81,16 @@ export function resolveMaxTokens(input: MaxTokensInput): number {
 }
 
 /** The context window for `fitMaxTokens`. Behind a custom address a catalog
- *  window can belong to another model, while a user value or a server value is
- *  about this model. */
+ *  window can belong to another model, while a value the user wrote or a server
+ *  value is about this model. */
 export function contextWindowForReply(
     providerType: string,
     model: string,
     contextTokens: number | undefined,
     serverContextTokens?: number,
+    chosen?: boolean,
 ): number | undefined {
-    if (providerType !== 'custom') return contextTokens;
+    if (providerType !== 'custom' || chosen) return contextTokens;
     if (contextTokens && contextTokens === serverContextTokens) return contextTokens;
     return contextTokens === lookupModelSpec(model)?.maxContextTokens ? undefined : contextTokens;
 }

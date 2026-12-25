@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import type { AIModel, AIProvider, AISettings } from './ai';
-import { applyDiscoveredModelDefaults, reconcilePersistedModel } from './aiModelRegistry';
+import { applyDiscoveredModelDefaults, lookupModelSpec, reconcilePersistedModel } from './aiModelRegistry';
 import { usesModelStudioContract } from './aiModelStudio';
 
 export type CapabilityFlags = Pick<AIModel, 'supportsStreaming' | 'supportsTools' | 'supportsVision' | 'supportsThinking' | 'supportsParallelTools'>;
@@ -105,7 +105,7 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
             ...model,
             // Values equal to the old endpoint ceiling were derived/clamped by
             // discovery. Only a strictly lower user budget may survive a move.
-            maxContextTokens: saved.maxContextTokens && model.maxContextTokens === saved.maxContextTokens ? undefined : model.maxContextTokens,
+            ...(saved.maxContextTokens && model.maxContextTokens === saved.maxContextTokens ? { maxContextTokens: undefined, maxContextTokensChosen: undefined } : {}),
             ...(saved.maxTokens && model.maxTokens === saved.maxTokens ? { maxTokens: undefined, maxTokensChosen: undefined } : {}),
             providerCapabilities: undefined, capabilityOverrides: undefined, nativeCapabilities: undefined, capabilitySource: 'unknown',
         };
@@ -115,6 +115,10 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
         if (saved) return applyDiscoveredModelDefaults(model);
         return reconcilePersistedModel(model);
     }
+    // A limit that was the server's follows the server. One the user wrote, or a
+    // lower one, stays.
+    if (saved?.maxTokens && model.maxTokens === saved.maxTokens && !model.maxTokensChosen) model = { ...model, maxTokens: snapshot.maxTokens };
+    if (saved?.maxContextTokens && model.maxContextTokens === saved.maxContextTokens && !model.maxContextTokensChosen) model = { ...model, maxContextTokens: snapshot.maxContextTokens };
     const resolved: Partial<AIModel> = {
         ...model,
         maxTokens: Math.min(model.maxTokens && model.maxTokens > 0 ? model.maxTokens : 4096, snapshot.maxTokens || Number.MAX_SAFE_INTEGER),
@@ -131,12 +135,15 @@ export function resolveProviderModel(model: Partial<AIModel> & {name: string}, p
 }
 
 /** What a server says now, for a saved model nobody has edited. A model with a
- *  single value that is not the starting one keeps them all. */
+ *  single value that is not the starting one keeps them all. The starting values
+ *  are the last ones of the server, or before it was ever read the registry's. */
 export function refreshUntouchedModel(model: AIModel, provider: AIProvider, info?: DiscoveredModelInfo): AIModel {
-    const start = model.providerCapabilities;
-    const untouched = !Object.keys(model.capabilityOverrides ?? {}).length && !model.maxTokensChosen
-        && model.maxTokens === Math.min(4096, start?.maxTokens || 4096)
-        && (model.maxContextTokens || undefined) === start?.maxContextTokens
+    const spec = lookupModelSpec(model.name);
+    const start: Partial<ProviderCapabilitySnapshot> | null = model.providerCapabilities ?? spec;
+    const ceiling = start?.maxTokens || Infinity;
+    const untouched = !Object.keys(model.capabilityOverrides ?? {}).length && !model.maxTokensChosen && !model.maxContextTokensChosen
+        && [Math.min(4096, ceiling), Math.min(spec?.maxTokens ?? 4096, ceiling), ceiling].includes(model.maxTokens)
+        && [start?.maxContextTokens, Math.min(spec?.maxContextTokens ?? Infinity, start?.maxContextTokens ?? Infinity)].includes(model.maxContextTokens || undefined)
         && CAPABILITY_KEYS.every(key => (model[key] ?? key === 'supportsStreaming') === (start?.[key] ?? key === 'supportsStreaming'));
     return untouched ? resolveProviderModel(model, provider, info) as AIModel : model;
 }

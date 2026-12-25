@@ -6,7 +6,7 @@ import type { AIModel, AIProvider, AISettings } from './ai';
 import { normalizeModelCatalog, pickerModels, providerModelSnapshot, reconcileProviderNames, refreshUntouchedModel, resolveProviderModel, withProviderEdit } from './aiModelDiscovery';
 import { isModelStudioEndpoint, MODEL_STUDIO_MODELS } from './aiModelStudio';
 import { requiresNativeTurn } from '../components/DevTools/aiChatNativeTurn';
-import { resolveModelContext } from './aiModelRegistry';
+import { applyDiscoveredModelDefaults, resolveModelContext } from './aiModelRegistry';
 
 const nvidia = { id: 'n', type: 'nvidia', baseUrl: 'https://integrate.api.nvidia.com/v1' } as AIProvider;
 const router = { id: 'r', type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1' } as AIProvider;
@@ -162,7 +162,7 @@ describe('model picker', () => {
         });
 
         it.each([
-            ['context window', { maxContextTokens: 64000 }], ['tools', { supportsTools: true }], ['streaming', { supportsStreaming: false }],
+            ['context window', { maxContextTokens: 64000 }], ['context window, marked,', { maxContextTokensChosen: true }], ['tools', { supportsTools: true }], ['streaming', { supportsStreaming: false }],
             ['reply limit, at the starting value,', { maxTokensChosen: true }],
         ])('leaves a model alone whose %s the user has set', (_name, choice) => {
             const chosen = { ...start, ...choice };
@@ -175,6 +175,45 @@ describe('model picker', () => {
             const chosen = save({ ...learned, maxContextTokens: 64000, capabilityOverrides: { supportsTools: false, supportsStreaming: false } }) as AIModel;
             expect(chosen).toMatchObject({ maxContextTokens: 64000, supportsTools: false, supportsStreaming: false });
             expect(refreshUntouchedModel(chosen, provider, says)).toEqual(chosen);
+        });
+
+        // The registry says no to the tools of the first and yes to those of the second.
+        it.each([['llama3.1:8b', true], ['grok-3-mini', false]])('teaches %s, saved from the registry before the server was read', (name, supportsTools) => {
+            const old = applyDiscoveredModelDefaults({ id: '1', providerId: 'o', name }) as AIModel;
+            expect(old).toMatchObject({ capabilitySource: 'registry', supportsTools: !supportsTools });
+            const now = { ...says, id: name, maxContextTokens: 262144, supportsTools };
+            const learned = refreshUntouchedModel(old, provider, now);
+            expect(learned).toMatchObject({ supportsTools, supportsVision: true, capabilitySource: 'provider' });
+            expect(refreshUntouchedModel(learned, provider, { ...now, supportsVision: false }).supportsVision).toBe(false);
+            const edited = { ...old, supportsStreaming: false };
+            expect(refreshUntouchedModel(edited, provider, now)).toEqual(edited);
+        });
+    });
+
+    describe.each([
+        ['openrouter', router, resolveProviderModel],
+        ['neon', { id: 'n', type: 'neon', baseUrl: 'https://br-x.aws.neon.tech/v1' } as AIProvider, refreshUntouchedModel],
+    ] as const)('the limits of a %s model when its catalog grows', (_name, provider, refresh) => {
+        const says = (maxTokens?: number, maxContextTokens?: number, supportsVision = false) => ({ id: 'v/m', supportsTools: true, supportsVision, maxTokens, maxContextTokens });
+        const start = resolveProviderModel({ name: 'v/m' }, provider, says(1000, 32000)) as AIModel;
+        const after = (model: AIModel, ...lists: ReturnType<typeof says>[]) => lists.reduce((last, list) => refresh(last, provider, list) as AIModel, model);
+
+        it('follow it, twice in a row, and back down', () => {
+            expect(start).toMatchObject({ maxTokens: 1000, maxContextTokens: 32000 });
+            expect(after(start, says(8000, 64000))).toMatchObject({ maxTokens: 8000, maxContextTokens: 64000 });
+            expect(after(start, says(8000, 64000), says(16000, 128000, true))).toMatchObject({ maxTokens: 16000, maxContextTokens: 128000, supportsVision: true });
+            expect(after(start, says(8000, 64000), says(2000, 16000))).toMatchObject({ maxTokens: 2000, maxContextTokens: 16000 });
+            // A list that no longer says, and then does.
+            expect(after(start, says(), says(8000, 64000))).toMatchObject({ maxContextTokens: 64000 });
+        });
+
+        it.each([
+            ['a lower one', { maxTokens: 500, maxContextTokens: 16000 }],
+            ['the same one, written by hand', { maxTokensChosen: true, maxContextTokensChosen: true }],
+        ])('stay where the user put %s', (_which, choice) => {
+            const chosen = { ...start, ...choice };
+            const { maxTokens, maxContextTokens } = chosen;
+            expect(after(chosen, says(8000, 64000), says(16000, 128000))).toMatchObject({ maxTokens, maxContextTokens });
         });
     });
 

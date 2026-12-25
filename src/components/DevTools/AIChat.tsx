@@ -924,7 +924,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         aiRequest: Record<string, unknown>;
         messageHistory: Array<Record<string, unknown>>;
         modelInfo: { modelName: string; providerName: string; providerType: AIProviderType };
-        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number } | undefined;
+        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number; maxContextTokensChosen?: boolean } | undefined;
     } | null>(null);
     const streamingMsgIdRef = useRef<string | null>(null);
     const activeStreamIdRef = useRef<string | null>(null);
@@ -2197,7 +2197,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         aiRequest: Record<string, unknown>,
         messageHistory: Array<Record<string, unknown>>,
         modelInfo: { modelName: string; providerName: string; providerType: AIProviderType },
-        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number; providerCapabilities?: { maxContextTokens?: number } } | undefined,
+        modelDef: { supportsStreaming?: boolean; supportsTools?: boolean; supportsThinking?: boolean; supportsParallelTools?: boolean; maxContextTokens?: number; maxContextTokensChosen?: boolean; providerCapabilities?: { maxContextTokens?: number } } | undefined,
     ) => {
         if (autoStopRef.current || activeTurnRef.current !== aiRequest.turn_scope) return;
         // Every step counts under the chat this loop runs for, even if a reply lands after a switch.
@@ -2236,7 +2236,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     ...aiRequest, messages: messageHistory,
                     ...(loadedTools ? { tools: loadedTools } : {}),
                     // The history grew by a step, so there is less room for the reply.
-                    max_tokens: fitMaxTokens(aiRequest.max_tokens as number, contextWindowForReply(modelInfo.providerType, aiRequest.model as string, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens), promptChars(messageHistory, loadedTools)),
+                    max_tokens: fitMaxTokens(aiRequest.max_tokens as number, contextWindowForReply(modelInfo.providerType, aiRequest.model as string, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens, modelDef?.maxContextTokensChosen), promptChars(messageHistory, loadedTools)),
                 });
 
                 // Each step was billed whether or not the loop goes on, and a step
@@ -2778,7 +2778,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         general: settings.advancedSettings?.maxTokens,
                         generalChosen: settings.advancedSettings?.maxTokensChosen,
                         preset: preset.maxTokens,
-                    }), contextWindowForReply(activeModel.providerType, activeModel.modelName, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens), promptChars(messageHistory, useNativeTools ? exposure.definitions() : [])),
+                    }), contextWindowForReply(activeModel.providerType, activeModel.modelName, modelDef?.maxContextTokens, modelDef?.providerCapabilities?.maxContextTokens, modelDef?.maxContextTokensChosen), promptChars(messageHistory, useNativeTools ? exposure.definitions() : [])),
                     temperature: settings.advancedSettings?.temperature ?? preset.temperature,
                     ...(() => { const rawTopP = settings.advancedSettings?.topP ?? preset.topP; return rawTopP != null ? { top_p: Math.max(0, Math.min(1, rawTopP)) } : {}; })(),
                     ...(() => { const rawTopK = settings.advancedSettings?.topK ?? preset.topK; return rawTopK != null ? { top_k: Math.max(1, Math.min(500, Math.round(rawTopK))) } : {}; })(),

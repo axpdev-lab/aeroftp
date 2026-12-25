@@ -65,6 +65,10 @@ pub struct SavedLimits {
     pub general_chosen: bool,
     /// The context window saved on the model.
     pub context: Option<u32>,
+    /// The user wrote it in the model editor.
+    pub context_chosen: bool,
+    /// The context window the provider gave for this model.
+    pub server_context: Option<u32>,
 }
 
 fn positive(value: &Value) -> Option<u32> {
@@ -131,6 +135,8 @@ impl SavedLimits {
             general: positive(&settings["advancedSettings"]["maxTokens"]),
             general_chosen: settings["advancedSettings"]["maxTokensChosen"] == true,
             context: positive(&entry["maxContextTokens"]),
+            context_chosen: entry["maxContextTokensChosen"] == true,
+            server_context: positive(&entry["providerCapabilities"]["maxContextTokens"]),
         }
     }
 }
@@ -191,19 +197,22 @@ pub fn resolve_max_tokens(
 
 /// The context window of a model: the smaller of the saved one and the
 /// catalog's, or `None` when neither says. The catalog says nothing of a model
-/// behind a custom address.
+/// behind a custom address: there its figure, saved by the app when the model
+/// was added, counts only when the user or the server gave it too.
 pub fn context_tokens(
     provider_type: &AIProviderType,
     model: &str,
     limits: &SavedLimits,
 ) -> Option<u32> {
-    MODEL_LIMITS
-        .get(model)
-        .filter(|_| *provider_type != AIProviderType::Custom)
-        .map(|known| known.context)
-        .into_iter()
-        .chain(limits.context)
-        .min()
+    let table = MODEL_LIMITS.get(model).map(|known| known.context);
+    if *provider_type == AIProviderType::Custom {
+        return limits.context.filter(|_| {
+            limits.context_chosen
+                || limits.context == limits.server_context
+                || limits.context != table
+        });
+    }
+    table.into_iter().chain(limits.context).min()
 }
 
 /// Leaves room for the prompt: a maximum that does not fit in the context
@@ -240,7 +249,7 @@ mod tests {
                 ceiling: positive(&case["ceiling"]),
                 general: positive(&case["general"]),
                 general_chosen: case["general_chosen"] == true,
-                context: None,
+                ..SavedLimits::default()
             };
             let got = resolve_max_tokens(
                 &provider,
@@ -282,7 +291,8 @@ mod tests {
                 {"providerId": "off", "name": "claude-opus-5-5", "maxTokens": 2000},
                 {"providerId": "path", "name": "claude-opus-5-5", "maxTokens": 3000},
                 {"providerId": "own", "name": "claude-opus-5-5", "maxTokens": 16000, "maxTokensChosen": true,
-                 "maxContextTokens": 200000, "providerCapabilities": {"maxTokens": 64000}},
+                 "maxContextTokens": 200000, "maxContextTokensChosen": true,
+                 "providerCapabilities": {"maxTokens": 64000, "maxContextTokens": 300000}},
                 {"providerId": "own-too", "name": "claude-opus-5-5", "maxTokens": 5000},
             ],
             "advancedSettings": {"maxTokens": 8192, "maxTokensChosen": true},
@@ -309,6 +319,8 @@ mod tests {
                 general: Some(8192),
                 general_chosen: true,
                 context: Some(200000),
+                context_chosen: true,
+                server_context: Some(300000),
             }
         );
         // Another model, or no settings at all, leaves the next in the order.
@@ -327,19 +339,32 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_says_nothing_of_the_window_of_a_custom_endpoint() {
+    fn the_shared_cases_give_the_window_the_app_gives() {
+        let cases = cases();
+        let cases = cases["window"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let provider = AIProviderType::deserialize(&case["provider"]).unwrap();
+            let limits = SavedLimits {
+                context: positive(&case["context"]),
+                context_chosen: case["chosen"] == true,
+                server_context: positive(&case["server"]),
+                ..SavedLimits::default()
+            };
+            let got = context_tokens(&provider, case["model"].as_str().unwrap(), &limits);
+            assert_eq!(got, positive(&case["want"]), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn a_window_past_the_catalog_is_cut_to_it_on_a_named_provider() {
         let saved = SavedLimits {
             context: Some(1_000_000),
             ..SavedLimits::default()
         };
-        let window = |provider: AIProviderType, limits: &SavedLimits| {
-            context_tokens(&provider, "gpt-4-turbo", limits)
-        };
-        assert_eq!(window(AIProviderType::OpenAI, &saved), Some(128_000));
-        assert_eq!(window(AIProviderType::Custom, &saved), Some(1_000_000));
         assert_eq!(
-            window(AIProviderType::Custom, &SavedLimits::default()),
-            None
+            context_tokens(&AIProviderType::OpenAI, "gpt-4-turbo", &saved),
+            Some(128_000)
         );
     }
 }

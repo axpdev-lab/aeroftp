@@ -18,17 +18,10 @@ describe('the Max Tokens of a request', () => {
         expect(fitMaxTokens(max, context ?? undefined, chars)).toBe(want);
     });
 
-    it.each([
-        ['a catalog window behind a custom address', 'custom', 'qwen-max', 32_768, undefined, undefined],
-        ['a user window behind a custom address', 'custom', 'qwen-max', 16_384, undefined, 16_384],
-        ['a user window above the catalog behind a custom address', 'custom', 'qwen-max', 65_536, undefined, 65_536],
-        ['a server window equal to the catalog', 'custom', 'qwen-max', 32_768, 32_768, 32_768],
-        ['a server window behind a custom address', 'custom', 'qwen-max', 65_536, 65_536, 65_536],
-        ['no window behind a custom address', 'custom', 'qwen-max', undefined, undefined, undefined],
-        ['the catalog window on a named provider', 'openrouter', 'qwen-max', 32_768, undefined, 32_768],
-    ])('gives the window for fitMaxTokens: %s', (_, provider, model, context, serverContext, want) => {
-        expect(contextWindowForReply(provider, model, context, serverContext)).toBe(want);
-    });
+    it.each(cases.window as { name: string; provider: string; model: string; context: number | null; server?: number; chosen?: boolean; want: number | null }[])(
+        'gives the window for fitMaxTokens: $name', ({ provider, model, context, server, chosen, want }) => {
+            expect(contextWindowForReply(provider, model, context ?? undefined, server, chosen)).toBe(want ?? undefined);
+        });
 
     it('counts an image the same whatever its size, and each one', () => {
         const message = { role: 'user', content: 'look' };
