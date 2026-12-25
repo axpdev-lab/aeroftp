@@ -410,6 +410,11 @@ export const shownUsername = (
   return telnyx && name.trim().startsWith('KEY') ? maskCredential(name) : name;
 };
 
+/** `shownUsername` of an open connection: what the AI chat tells the model and the debug panel shows. */
+export const shownConnectionUsername = (
+  params: Pick<ConnectionParams, 'username' | 'protocol' | 'providerId' | 'server' | 'options'>,
+): string => shownUsername({ ...params, host: params.server });
+
 export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
   canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
 

@@ -391,6 +391,9 @@ fn build_plan(
     let mut out = Vec::with_capacity(eval.servers.len());
     for (file_index, raw_server) in eval.servers.iter().enumerate() {
         let mut server = raw_server.clone();
+        // Telnyx: the API key a template keeps as `access_key_id` becomes the
+        // profile secret before anything is listed, compared or stored.
+        crate::bridge_shared::normalize_telnyx_import(&mut server);
         let source_block_name = server.name.clone();
         let trimmed_name = server.name.trim().to_string();
         let start_line = eval
@@ -3251,6 +3254,27 @@ override.no_check_certificate = true
         }
         assert_ne!(preview.rows[0].target_name, preview.rows[1].target_name);
         assert!(preview.rows.iter().all(|row| row.target_name != "vault"));
+    }
+
+    /// A template keeps the Telnyx API key as `access_key_id`: the preview,
+    /// as text, as JSON and in the app, lists the key's label, and the
+    /// profile is stored with the key as its secret, as the rclone import
+    /// stores it.
+    #[test]
+    fn a_template_never_lists_a_telnyx_key() {
+        let input = TemplateInput::Text {
+            content: "[telnyx]\ntype = s3\nprovider = Other\naccess_key_id = KEY123\n\
+                      endpoint = https://us-central-1.telnyxcloudstorage.com\n"
+                .to_string(),
+        };
+        let preview =
+            preview_template_with_current(&input, &TemplatePreviewOptions::default(), &[]).unwrap();
+        let label = crate::bridge_shared::telnyx_profile_label("KEY123");
+        assert_eq!(preview.rows.len(), 1);
+        assert_eq!(preview.rows[0].username, label);
+        assert!(preview.rows[0].has_credential);
+        let listed = serde_json::to_string(&preview).unwrap();
+        assert!(!listed.contains("KEY123"), "{listed}");
     }
 
     #[test]

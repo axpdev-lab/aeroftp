@@ -6,11 +6,13 @@ import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import { getProviderById, s3PresetCredentialLabel } from './registry';
-import { type ServerProfile, shownUsername, telnyxFormCredentials, telnyxProfileLabel } from '../types';
+import { type ServerProfile, shownConnectionUsername, shownUsername, telnyxFormCredentials, telnyxProfileLabel } from '../types';
 import { getServerSubtitle } from '../utils/serverSubtitle';
+import { buildContextBlock } from '../components/DevTools/aiChatSystemPrompt';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const connectionScreen = readFileSync(path.join(here, '../components/ConnectionScreen.tsx'), 'utf8');
+const app = readFileSync(path.join(here, '../App.tsx'), 'utf8');
 
 describe('Telnyx form asks only the API key', () => {
     it('declares no username field and names the secret as the API key', () => {
@@ -81,6 +83,21 @@ describe('a Telnyx key saved as the user name', () => {
         for (const credentialsMasked of [true, false]) {
             expect(getServerSubtitle(profile(over), { credentialsMasked })).toBe('KEY***');
         }
+    });
+    it('never reaches the model or the debug panel from an open connection', () => {
+        const live = {
+            server: '', username: 'KEY123', password: '', protocol: 's3' as const, providerId: 'custom-s3',
+            options: { endpoint: 'https://us-central-1.telnyxcloudstorage.com' },
+        };
+        const prompt = buildContextBlock({
+            isConnected: true, providerType: 's3', serverUser: shownConnectionUsername(live),
+        } as Parameters<typeof buildContextBlock>[0]);
+        expect(prompt).toContain('- User: KEY***');
+        expect(prompt).not.toContain('KEY123');
+        expect(shownConnectionUsername({ ...live, options: { endpoint: 'https://s3.example.com' } })).toBe('KEY123');
+        // The two places App.tsx hands the name of the open connection to.
+        expect(app).toContain('serverUser={shownConnectionUsername(liveConnectionParams)}');
+        expect(app).toMatch(/<DebugPanel[\s\S]{0,400}username: shownConnectionUsername\(liveConnectionParams\),/);
     });
     it('leaves a label, a typed name and other providers as saved', () => {
         expect(shownUsername(profile({ providerId: 'telnyx', username: 'telnyx-b80026d579eb' }))).toBe('telnyx-b80026d579eb');

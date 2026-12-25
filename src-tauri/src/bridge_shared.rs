@@ -2009,7 +2009,10 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
 // in an import) and a non-secret label in `username`, because `username` is
 // shown in lists, search, MCP and exports without credentials. Third-party
 // tools hold the key as their access key id, so imports move it into the
-// secret and exports move it back.
+// secret and exports move it back. A profile saved before that, or made as
+// Custom S3, still holds the key in `username`: every surface that hands the
+// name out reads it through `shown_profile_username` or
+// `shown_config_username`, never from the field.
 
 const TELNYX_PROVIDER_ID: &str = "telnyx";
 const TELNYX_LABEL_PREFIX: &str = "telnyx-";
@@ -2079,7 +2082,7 @@ pub fn telnyx_api_key<'a>(username: &'a str, secret: Option<&'a str>) -> Option<
 /// profile can hold its API key as `username` (one made as Custom S3, or saved
 /// before the form kept only the key's label): its label is shown instead. The
 /// profile is not changed, since that key is what it signs with.
-pub fn shown_username(
+fn shown_username(
     username: &str,
     provider_id: Option<&str>,
     protocol: Option<&str>,
@@ -2100,6 +2103,28 @@ pub fn shown_profile_username(profile: &serde_json::Value) -> String {
         text("protocol"),
         [text("host"), endpoint_option(profile.get("options"))],
     )
+}
+
+/// [`shown_username`] of the configuration a connection is opened with.
+pub fn shown_config_username(config: &crate::providers::ProviderConfig) -> String {
+    let extra = |key: &str| config.extra.get(key).map(String::as_str);
+    shown_username(
+        config.username.as_deref().unwrap_or_default(),
+        extra("provider_id"),
+        (config.provider_type == crate::providers::ProviderType::S3).then_some("s3"),
+        [Some(&config.host), extra("endpoint")],
+    )
+}
+
+/// Leaves the label in place of an API key kept as `username`, for an export
+/// without credentials.
+pub fn drop_telnyx_key_from_username(server: &mut crate::profile_export::ServerProfileExport) {
+    server.username = shown_username(
+        &server.username,
+        server.provider_id.as_deref(),
+        server.protocol.as_deref(),
+        [Some(&server.host), endpoint_option(server.options.as_ref())],
+    );
 }
 
 /// Moves the API key of a Telnyx profile into `credential` (see

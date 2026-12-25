@@ -101,7 +101,7 @@ describe('in-session readers use the live connection, not the connection form', 
         expect(at, 'DebugPanel is rendered by App.tsx').toBeGreaterThan(-1);
         const element = APP.slice(at, APP.indexOf('/>', at));
         expect(element).toContain('server: liveConnectionParams.server');
-        expect(element).toContain('username: liveConnectionParams.username');
+        expect(element).toContain('username: shownConnectionUsername(liveConnectionParams)');
         expect(element).toContain('protocol: liveConnectionParams.protocol');
         // An unknown protocol is shown as unknown ('-'), never as SFTP.
         expect(element).not.toMatch(/\|\|\s*'sftp'/);

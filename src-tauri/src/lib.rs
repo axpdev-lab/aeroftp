@@ -35513,6 +35513,7 @@ pub async fn export_server_profiles_core_with_policy(
         // Those never go through the vault gate above, so they would otherwise
         // ride into a file labelled has_credentials=false.
         for server in &mut servers {
+            bridge_shared::drop_telnyx_key_from_username(server);
             profile_export::strip_options_borne_secrets(&mut server.options);
         }
     }

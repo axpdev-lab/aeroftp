@@ -11279,7 +11279,12 @@ fn dump_connection_info(cli: &Cli, config: &ProviderConfig) {
         );
         eprintln!(
             "  username: {}",
-            config.username.as_deref().unwrap_or("(none)")
+            Some(ftp_client_gui_lib::bridge_shared::shown_config_username(
+                config
+            ))
+            .filter(|name| !name.is_empty())
+            .as_deref()
+            .unwrap_or("(none)")
         );
         if has_auth {
             let pass = config.password.as_deref().unwrap_or("");
@@ -26303,6 +26308,13 @@ fn interactive_profiles_loop(
                         serde_json::Value::Null => String::new(),
                         v => v.to_string(),
                     };
+                    // The prompt names the label of a Telnyx key, not the key;
+                    // an empty answer still keeps the saved value.
+                    let current_str = if *key == "username" {
+                        ftp_client_gui_lib::bridge_shared::shown_profile_username(&profile)
+                    } else {
+                        current_str
+                    };
                     let suffix = if *allow_clear { " (`-` to clear)" } else { "" };
                     eprint!("{} [{}]{}: ", label, current_str, suffix);
                     let _ = io::stderr().flush();
@@ -34434,6 +34446,8 @@ fn opened_profile_destination(
 struct ConnectMetadata {
     host: String,
     port: u16,
+    /// The name `connect` reports, never the API key a Telnyx profile can
+    /// hold as its user name.
     username: String,
     /// The login a saved profile's connect resolved from the profile and its
     /// saved credential ([`profile_login_and_password`]); `None` for a URL,
@@ -34456,7 +34470,7 @@ impl ConnectMetadata {
                 config.host.clone()
             },
             port: config.effective_port(),
-            username: config.username.clone().unwrap_or_default(),
+            username: ftp_client_gui_lib::bridge_shared::shown_config_username(config),
             profile_login: None,
             destination: None,
         }
@@ -34482,11 +34496,7 @@ impl ConnectMetadata {
                 .unwrap_or_default()
                 .to_string(),
             port,
-            username: profile
-                .get("username")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            username: ftp_client_gui_lib::bridge_shared::shown_profile_username(profile),
             profile_login: None,
             destination: None,
         }
@@ -48885,7 +48895,10 @@ mod export_vault_secret_tests {
 
 #[cfg(test)]
 mod telnyx_bridge_cli_tests {
-    use super::{collect_export_scaffold_with, normalize_telnyx_import_servers};
+    use super::{
+        collect_export_scaffold_with, normalize_telnyx_import_servers, read_filezilla_import,
+        read_winscp_import, ConnectMetadata, ProviderConfig, ProviderType,
+    };
     use ftp_client_gui_lib::rclone_import::ServerProfileExport;
 
     /// `import rclone` keeps the Telnyx API key as the profile secret, with
@@ -48921,6 +48934,75 @@ mod telnyx_bridge_cli_tests {
         assert!(!servers[0].username.contains("KEY123"));
         assert_eq!(servers[1].username, "AKID");
         assert_eq!(servers[1].credential.as_deref(), Some("secret"));
+    }
+
+    /// `import winscp` and `import filezilla` print the user name of every
+    /// session, as text and as JSON: a Telnyx one holds the API key there.
+    #[test]
+    fn a_winscp_or_filezilla_listing_never_shows_a_telnyx_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("WinSCP.ini");
+        std::fs::write(
+            &ini,
+            "[Sessions\\Telnyx]\nHostName=us-central-1.telnyxcloudstorage.com\n\
+             UserName=KEY123\nFSProtocol=7\n",
+        )
+        .unwrap();
+        let xml = dir.path().join("sitemanager.xml");
+        std::fs::write(
+            &xml,
+            "<?xml version=\"1.0\"?><FileZilla3><Servers><Server>\
+             <Host>us-central-1.telnyxcloudstorage.com</Host><Port>443</Port>\
+             <Protocol>7</Protocol><User>KEY123</User><Name>Telnyx</Name>\
+             </Server></Servers></FileZilla3>",
+        )
+        .unwrap();
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        for (source, servers) in [
+            ("winscp", read_winscp_import(&ini).unwrap().servers),
+            ("filezilla", read_filezilla_import(&xml).unwrap().servers),
+        ] {
+            assert_eq!(servers.len(), 1, "{source}");
+            assert_eq!(servers[0].username, label, "{source}");
+            assert_eq!(servers[0].credential.as_deref(), Some("KEY123"), "{source}");
+        }
+    }
+
+    /// `connect` reports the user name it signed in with, as text and as
+    /// JSON: a profile that keeps the Telnyx key there, its address only in
+    /// the endpoint option, reports the key's label, and still signs in with
+    /// the key.
+    #[test]
+    fn connect_never_reports_a_telnyx_key() {
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        let endpoint = "https://us-central-1.telnyxcloudstorage.com";
+        let config = ProviderConfig {
+            name: "telnyx".to_string(),
+            provider_type: ProviderType::S3,
+            host: String::new(),
+            port: None,
+            username: Some("KEY123".to_string()),
+            password: None,
+            initial_path: None,
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                endpoint.to_string(),
+            )]),
+        };
+        assert_eq!(ConnectMetadata::from_config(&config).username, label);
+        assert_eq!(config.username.as_deref(), Some("KEY123"));
+        let profile = serde_json::json!({"name": "telnyx", "protocol": "s3", "host": "",
+            "providerId": "custom-s3", "username": "KEY123", "options": {"endpoint": endpoint}});
+        assert_eq!(ConnectMetadata::from_profile(&profile).username, label);
+        // Another provider's access key id is reported as before.
+        let other = ProviderConfig {
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "https://s3.example.com".to_string(),
+            )]),
+            ..config
+        };
+        assert_eq!(ConnectMetadata::from_config(&other).username, "KEY123");
     }
 
     /// `profile-add` with the key as `--username`, as the password, or as
@@ -50090,6 +50172,16 @@ fn _scaffold_secret_is_used(p: &ProfileExportScaffold) -> &str {
     &p.secret
 }
 
+/// The WinSCP sessions `import winscp` lists: a Telnyx session keeps the
+/// account API key as its user name, which is listed as its label.
+fn read_winscp_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::winscp_import::WinScpImportResult, String> {
+    let mut result = ftp_client_gui_lib::winscp_import::import_winscp(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::winscp_import;
 
@@ -50136,7 +50228,7 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match winscp_import::import_winscp(&config_path) {
+    match read_winscp_import(&config_path) {
         Ok(result) => {
             if json {
                 // Redact credentials: never output plaintext passwords to stdout
@@ -50228,6 +50320,15 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     }
 }
 
+/// The FileZilla sites `import filezilla` lists, as [`read_winscp_import`].
+fn read_filezilla_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::filezilla_import::FileZillaImportResult, String> {
+    let mut result = ftp_client_gui_lib::filezilla_import::import_filezilla(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::filezilla_import;
 
@@ -50264,7 +50365,7 @@ async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match filezilla_import::import_filezilla(&config_path) {
+    match read_filezilla_import(&config_path) {
         Ok(result) => {
             if json {
                 let redacted: serde_json::Value = serde_json::json!({

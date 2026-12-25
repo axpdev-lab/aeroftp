@@ -44,7 +44,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, supportsNativeShareLink, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, shownConnectionUsername, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -25410,7 +25410,7 @@ const App: React.FC = () => {
           selectedFiles={Array.from(selectedRemoteFiles)}
           serverHost={liveConnectionParams.server}
           serverPort={liveConnectionParams.port}
-          serverUser={liveConnectionParams.username}
+          serverUser={shownConnectionUsername(liveConnectionParams)}
           activeFilePanel={activePanel}
           isCloudConnection={isCloudActive}
           sshConnection={isConnected && isSshProtocol(liveConnectionParams.protocol) ? {
@@ -25571,7 +25571,7 @@ const App: React.FC = () => {
             isConnected={isConnected}
             connectionParams={{
               server: liveConnectionParams.server || '',
-              username: liveConnectionParams.username || '',
+              username: shownConnectionUsername(liveConnectionParams),
               // No default: an unknown protocol shows as unknown ('-').
               protocol: liveConnectionParams.protocol,
             }}
