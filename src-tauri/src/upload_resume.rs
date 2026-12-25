@@ -144,17 +144,23 @@ pub struct UploadTicket {
 impl UploadTicket {
     /// The upload finished: the record has done its job and is removed.
     pub fn completed(self) {
+        remove_record(&self.record_path, &self._lock);
+    }
+}
+
+/// Remove the record at `path`, whose lock `held` is: the one way a holder
+/// does it, under the [`GUARD`] (see [`open_record_lock`]).
+fn remove_record(path: &Path, held: &File) {
+    match lock_guard(path, GUARD_WAIT) {
         // std opens files on Windows with delete sharing, so a held record can
         // be removed there too.
-        match lock_guard(&self.record_path, GUARD_WAIT) {
-            Ok(Some(_guard)) => {
-                let _ = fs::remove_file(&self.record_path);
-            }
-            // Emptied, it proves nothing. The next upload to this place, or a
-            // prune, takes the file.
-            _ => {
-                let _ = self._lock.set_len(0);
-            }
+        Ok(Some(_guard)) => {
+            let _ = fs::remove_file(path);
+        }
+        // Emptied, it proves nothing. The next upload to this place, or a
+        // prune, takes the file.
+        _ => {
+            let _ = held.set_len(0);
         }
     }
 }
@@ -398,8 +404,7 @@ impl UploadReservation {
     pub fn release(self) {
         let Some(held) = self.held else { return };
         if held.lock.metadata().is_ok_and(|meta| meta.len() == 0) {
-            // Under the lock, as in `UploadTicket::completed`.
-            let _ = fs::remove_file(&held.record_path);
+            remove_record(&held.record_path, &held.lock);
         }
     }
 }
@@ -2214,15 +2219,40 @@ mod tests {
         assert_eq!(parsed.schema_version, UPLOAD_RESUME_SCHEMA_VERSION);
     }
 
+    /// The reservation of an upload of `source` that holds `lock` on `path`.
+    fn reservation(path: &Path, lock: File, source: &str) -> UploadReservation {
+        let file = File::open(source).unwrap();
+        UploadReservation {
+            held: Some(HeldRecord {
+                record_path: path.to_path_buf(),
+                lock,
+                local_path: source.to_string(),
+                remote_path: "/f".to_string(),
+                source: source_identity(&file, source).unwrap(),
+                local_file: file,
+                destination: CheckpointDestinationIdentity {
+                    provider: String::new(),
+                    protocol: String::new(),
+                    host: String::new(),
+                    account: String::new(),
+                    remote_path: "/f".to_string(),
+                },
+            }),
+            waited: false,
+        }
+    }
+
     /// CodeRabbit 5051091377 on #1789: an upload that opened the record of one
     /// that was ending got the lock of a file already removed, next to a third
-    /// upload that held the new record. Records come and go here while others
-    /// ask for them; one at a time has the destination.
+    /// upload that held the new record. Records come and go here, of uploads
+    /// that finish and of ones given up, while others ask for them; one at a
+    /// time has the destination.
     #[test]
     fn a_destination_has_one_upload_at_a_time_while_its_record_comes_and_goes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a".repeat(64));
+        let source = local_file(dir.path(), "source", b"");
         let (holders, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -2235,12 +2265,15 @@ mod tests {
                         let others = holders.fetch_add(1, Ordering::SeqCst);
                         std::thread::yield_now();
                         holders.fetch_sub(1, Ordering::SeqCst);
-                        taken.fetch_add(1, Ordering::SeqCst);
-                        UploadTicket {
-                            record_path: path.clone(),
-                            _lock: lock,
+                        if taken.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                            UploadTicket {
+                                record_path: path.clone(),
+                                _lock: lock,
+                            }
+                            .completed();
+                        } else {
+                            reservation(&path, lock, &source).release();
                         }
-                        .completed();
                         assert_eq!(others, 0, "two uploads to one place");
                     }
                 });
