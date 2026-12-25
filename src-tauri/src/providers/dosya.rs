@@ -1997,6 +1997,49 @@ impl DosyaProvider {
         )))
     }
 
+    /// The end of a move that kept the old name and whose rename then failed
+    /// with `why`: the item goes back where it was, so the call that fails
+    /// changed nothing. When it cannot, the error says where the item is.
+    async fn undo_move(
+        &mut self,
+        id: &str,
+        is_folder: bool,
+        from_abs: &str,
+        to_parent_id: Option<&str>,
+        to_abs: &str,
+        why: ProviderError,
+    ) -> Result<(), ProviderError> {
+        let (from_parent, from_name) = Self::split_path(from_abs);
+        let (to_parent, to_name) = Self::split_path(to_abs);
+        // Only the answer of the rename may have been lost.
+        if matches!(self.is_named(id, to_parent_id, &to_name).await, Ok(true)) {
+            return Ok(());
+        }
+        let back = async {
+            let parent = self.folder_id_fresh(&from_parent).await?;
+            let (route, holder) = if is_folder {
+                ("folders", "parent_id")
+            } else {
+                ("files", "folder_id")
+            };
+            let mut body = serde_json::json!({ "name": from_name });
+            body[holder] = serde_json::json!(parent);
+            let path = format!("/{route}/{}/move", urlencoding::encode(id));
+            let resp = self
+                .send(Method::PUT, &path, Some(&body), true, false)
+                .await?;
+            Self::expect_ok(resp, from_abs).await
+        }
+        .await;
+        Err(match back {
+            Ok(()) => why,
+            Err(e) => ProviderError::Other(format!(
+                "'{from_abs}' was moved but could not take the name '{to_name}' ({why}), nor go back ({e}): it is now at '{}'",
+                Self::join_path(&to_parent, &from_name)
+            )),
+        })
+    }
+
     // ─── Downloads ───
 
     /// The presigned URL of a file (a version of it when given): the 302 of
@@ -3500,7 +3543,18 @@ impl StorageProvider for DosyaProvider {
                     .await?;
                 if !took {
                     // A server that ignores `name` on a move kept the old one.
-                    self.rename_file_id(&file.id, &to_name, &to_abs).await?;
+                    if let Err(why) = self.rename_file_id(&file.id, &to_name, &to_abs).await {
+                        return self
+                            .undo_move(
+                                &file.id,
+                                false,
+                                &from_abs,
+                                to_parent_id.as_deref(),
+                                &to_abs,
+                                why,
+                            )
+                            .await;
+                    }
                 }
                 Ok(())
             }
@@ -3545,16 +3599,25 @@ impl StorageProvider for DosyaProvider {
                     if !took {
                         // A server that ignores `name` on a move kept the old one.
                         let body = serde_json::json!({ "name": to_name });
-                        let resp = self
-                            .send(
-                                Method::PUT,
-                                &format!("/folders/{id}/rename"),
-                                Some(&body),
+                        let path = format!("/folders/{id}/rename");
+                        let renamed = match self
+                            .send(Method::PUT, &path, Some(&body), true, false)
+                            .await
+                        {
+                            Ok(resp) => Self::expect_ok(resp, &to_abs).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(why) = renamed {
+                            self.undo_move(
+                                &row.id,
                                 true,
-                                false,
+                                &from_abs,
+                                to_parent_id.as_deref(),
+                                &to_abs,
+                                why,
                             )
                             .await?;
-                        Self::expect_ok(resp, &to_abs).await?;
+                        }
                     }
                 }
                 self.forget_folder(&from_abs);
@@ -7000,6 +7063,68 @@ mod tests {
             "only the move the server got wrong is followed by a rename: {log:?}"
         );
         assert_eq!(state.lock().unwrap().files[0].name, "c.txt");
+    }
+
+    /// A move whose server kept the old name, to a folder where the name
+    /// asked is taken, leaves the item where it was; when it cannot go back
+    /// the error says where it is.
+    #[tokio::test]
+    async fn a_move_that_cannot_take_its_name_goes_back() {
+        for is_folder in [false, true] {
+            for returns in [true, false] {
+                let (state, mut provider) = connected().await;
+                let docs = add_folder(&state, "docs", None);
+                let (id, from, to) = if is_folder {
+                    add_folder(&state, "b", Some(&docs));
+                    (add_folder(&state, "a", None), "/a", "/docs/b")
+                } else {
+                    add_file(&state, "b", Some(&docs), b"other");
+                    (add_file(&state, "a", None, b"a"), "/a", "/docs/b")
+                };
+                {
+                    let mut fs = state.lock().unwrap();
+                    fs.move_ignores_name = true;
+                    let renamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    fs.on_request = Some(Arc::new(move |line, fs| {
+                        if line.ends_with("/rename") {
+                            renamed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else if !returns
+                            && line.ends_with("/move")
+                            && renamed.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            fs.unavailable = 1;
+                        }
+                    }));
+                }
+                let case = format!("folder {is_folder}, returns {returns}");
+                let error = provider.rename(from, to).await.unwrap_err();
+                let (name, holder) = {
+                    let fs = state.lock().unwrap();
+                    if is_folder {
+                        let f = fs.folders.iter().find(|f| f.id == id).unwrap();
+                        (f.name.clone(), f.parent.clone())
+                    } else {
+                        let f = fs.files.iter().find(|f| f.id == id).unwrap();
+                        (f.name.clone(), f.folder.clone())
+                    }
+                };
+                assert_eq!(name, "a", "{case}");
+                if returns {
+                    assert_eq!(holder, None, "{case}: not where it was");
+                    assert!(
+                        matches!(error, ProviderError::AlreadyExists(_)),
+                        "{case}: {error:?}"
+                    );
+                    assert!(provider.exists("/a").await.unwrap(), "{case}");
+                } else {
+                    assert_eq!(holder.as_deref(), Some(docs.as_str()), "{case}");
+                    assert!(
+                        error.to_string().contains("it is now at '/docs/a'"),
+                        "{case}: {error}"
+                    );
+                }
+            }
+        }
     }
 
     /// D7: a folder-move reply without `name` sends no rename when the
