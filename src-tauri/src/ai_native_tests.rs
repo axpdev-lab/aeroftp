@@ -1652,7 +1652,7 @@ async fn what_a_server_adds_to_a_call_goes_back_with_it() {
         json!({"reasoning_details":[details[0]]}),
         json!({"reasoning_details":[details[1]],"tool_calls":[call(1, "one")]}),
         // The rest of a call can say again, empty, what came before.
-        json!({"tool_calls":[{"index":1,"id":"","thoughtSignature":"","function":{"name":"","arguments":""}}, call(2, "two")]}),
+        json!({"tool_calls":[{"index":1,"id":"","thoughtSignature":"","function":{"name":"","arguments":" "}}, call(2, "two")]}),
     ]
     .map(|delta| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]})))
     .concat();
@@ -1671,19 +1671,99 @@ async fn what_a_server_adds_to_a_call_goes_back_with_it() {
     }
 }
 
+/// Kilo drops the thinking of Claude that has no signature, and a stream signs
+/// only its last piece: sent back in pieces, it kept a signature for nothing.
+#[tokio::test]
+async fn streamed_reasoning_details_go_back_as_whole_blocks() {
+    let text = |text: Value, signature: Value| json!({"type":"reasoning.text","text":text,"signature":signature,"format":"anthropic-claude-v1","index":0});
+    let summary = |text: &str| json!({"type":"reasoning.summary","summary":text});
+    let encrypted = |data: &str| json!({"type":"reasoning.encrypted","data":data});
+    let unknown = |text: &str| json!({"type":"reasoning.new","text":text});
+    let sent = [
+        json!({"type":"reasoning.text","text":"both "}),
+        text(json!("files"), Value::Null),
+        text(Value::Null, json!("signed")),
+        text(json!("then "), Value::Null),
+        encrypted("one"),
+        encrypted("two"),
+        text(json!("again"), json!("signed too")),
+        summary("in "),
+        summary("short"),
+        unknown("a"),
+        unknown("b"),
+    ];
+    let whole = [
+        text(json!("both files"), json!("signed")),
+        text(json!("then "), Value::Null),
+        encrypted("one"),
+        encrypted("two"),
+        text(json!("again"), json!("signed too")),
+        summary("in short"),
+        unknown("a"),
+        unknown("b"),
+    ];
+    let calls = json!([{"index":0,"id":"one","type":"function","function":{"name":"inspect","arguments":"{}"}}]);
+    let piece = |delta: Value| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}));
+    let pieces: String = sent
+        .iter()
+        .map(|detail| piece(json!({"reasoning_details":[detail]})))
+        .collect();
+    let stream = format!(
+        "{pieces}{}data: [DONE]\n\n",
+        piece(json!({"tool_calls":calls}))
+    );
+    let (_, message) = chat_turn(true, stream).await.unwrap();
+    assert_eq!(message["reasoning_details"], json!(whole));
+
+    // A whole reply is already as the server wants it back.
+    let reply = json!({"choices":[{"message":{"reasoning_details":sent,"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let (_, message) = chat_turn(false, reply.to_string()).await.unwrap();
+    assert_eq!(message["reasoning_details"], json!(sent));
+}
+
 /// No tool answers to no name, and a provider can refuse the call when it comes back.
 #[tokio::test]
 async fn a_call_without_a_name_ends_the_reply() {
-    let calls =
-        json!([{"index":0,"id":"one","type":"function","function":{"name":"","arguments":"{}"}}]);
+    for (id, arguments) in [("one", "{}"), ("one", "null"), ("one", ""), ("", "{}")] {
+        let calls = json!([{"index":0,"id":id,"type":"function","function":{"name":"","arguments":arguments}}]);
+        let whole =
+            json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let piece =
+            json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        for (streamed, reply) in [
+            (false, whole.to_string()),
+            (true, format!("data: {piece}\n\n")),
+        ] {
+            let error = chat_turn(streamed, reply).await.expect_err("no name");
+            assert!(error.contains("did not arrive whole"), "{error}");
+        }
+    }
+}
+
+/// A call that says nothing at all is left out, and the fields of the others
+/// stay with their own call.
+#[tokio::test]
+async fn an_empty_call_does_not_stop_the_others() {
+    let call = |index: u64, id: &str| {
+        json!({"index":index,"id":id,"type":"function","thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}"}})
+    };
+    let empty = |index: u64| json!({"index":index,"id":"","type":"function","function":{"name":"","arguments":""}});
+    let calls = json!([call(0, "one"), empty(1), call(2, "two"), empty(3)]);
     let whole = json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
     let piece = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
     for (streamed, reply) in [
         (false, whole.to_string()),
         (true, format!("data: {piece}\n\n")),
     ] {
-        let error = chat_turn(streamed, reply).await.expect_err("no name");
-        assert!(error.contains("did not arrive whole"), "{error}");
+        let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+        assert_eq!(calls.len(), 2);
+        let echoes = message["tool_calls"].as_array().unwrap();
+        assert_eq!(echoes.len(), 2);
+        for (echo, id) in echoes.iter().zip(["one", "two"]) {
+            assert_eq!(echo["id"], id);
+            assert_eq!(echo["thoughtSignature"], format!("sign-{id}"));
+        }
     }
 }
 

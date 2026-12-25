@@ -1115,13 +1115,17 @@ mod openai_compat {
             .ok_or_else(|| AIError::InvalidResponse("No choices in response".to_string()))?;
 
         // Parse native tool calls if present
+        let whole: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let whole = &whole["choices"][0]["message"];
         let mut tool_calls = choice
             .message
             .tool_calls
             .map(|calls| {
                 calls
                     .into_iter()
-                    .map(|call| {
+                    .zip(whole["tool_calls"].as_array().into_iter().flatten())
+                    .filter(|(_, call)| !crate::ai_native::empty_call(call))
+                    .map(|(call, _)| {
                         let (name, raw) = (call.function.name, call.function.arguments);
                         crate::ai_native::whole_arguments(&name, &raw).map(|arguments| AIToolCall {
                             id: call.id,
@@ -1134,8 +1138,7 @@ mod openai_compat {
             .transpose()
             .map_err(AIError::InvalidResponse)?;
         let mut turn = crate::ai_native::ChatTurn::default();
-        let whole: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        turn.add_whole(&whole["choices"][0]["message"]);
+        turn.add_whole(whole);
 
         Ok(AIResponse {
             native_turn: turn.finish(request, tool_calls.as_mut()),

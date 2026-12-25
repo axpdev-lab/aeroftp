@@ -47,9 +47,9 @@ pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
         Some(Value::String(inner)) => tool_arguments(&inner),
         parsed => parsed,
     };
-    match parsed {
+    match parsed.filter(|_| !tool.is_empty()) {
         Some(Value::Null) => Ok(json!({})),
-        Some(arguments) if arguments.is_object() && !tool.is_empty() => Ok(arguments),
+        Some(arguments) if arguments.is_object() => Ok(arguments),
         _ => Err(format!(
             "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",
             if tool.is_empty() { "a tool" } else { tool }
@@ -661,6 +661,37 @@ pub(crate) fn call_places(delta: &Value) -> impl Iterator<Item = (u64, &Value)> 
     (0..)
         .zip(calls)
         .map(|(position, call)| (call["index"].as_u64().unwrap_or(position), call))
+        .filter(|(_, call)| !empty_call(call))
+}
+
+/// Whether a call, or a piece of one, says nothing but its place.
+pub(crate) fn empty_call(call: &Value) -> bool {
+    let mut said = json!({});
+    keep_fields(&mut said, call, &["index", "type", "function"]);
+    keep_fields(&mut said, &call["function"], &[]);
+    said == json!({})
+}
+
+/// Adds a streamed piece of `reasoning_details` to the block it belongs to, as
+/// the client of OpenRouter does. A signature closes its text; what is encrypted
+/// or of a kind not known here is always whole.
+fn join_detail(details: &mut Vec<Value>, piece: &Value) {
+    let field = match piece["type"].as_str() {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => return details.push(piece.clone()),
+    };
+    let open = |last: &&mut Value| {
+        let signature = last["signature"].as_str().unwrap_or_default();
+        last["type"] == piece["type"] && signature.is_empty()
+    };
+    let Some(last) = details.last_mut().filter(open) else {
+        return details.push(piece.clone());
+    };
+    let text = |detail: &Value| detail[field].as_str().unwrap_or_default().to_owned();
+    let joined = text(last) + &text(piece);
+    keep_fields(last, piece, &[field]);
+    last[field] = json!(joined);
 }
 
 /// Adds to `kept` the fields of `sent` that say something. A later piece can
@@ -677,14 +708,20 @@ impl ChatTurn {
     /// A whole message. Its calls go by their order, whatever index they say.
     pub(crate) fn add_whole(&mut self, message: &Value) {
         self.add_text(message);
+        let details = message["reasoning_details"].as_array();
+        self.details.extend(details.into_iter().flatten().cloned());
         let calls = message["tool_calls"].as_array().into_iter().flatten();
         (0..)
-            .zip(calls)
+            .zip(calls.filter(|call| !empty_call(call)))
             .for_each(|(place, call)| self.add_call(place, call));
     }
 
     pub(crate) fn add_delta(&mut self, delta: &Value) {
         self.add_text(delta);
+        let details = delta["reasoning_details"].as_array();
+        for piece in details.into_iter().flatten() {
+            join_detail(&mut self.details, piece);
+        }
         call_places(delta).for_each(|(place, call)| self.add_call(place, call));
     }
 
@@ -707,8 +744,6 @@ impl ChatTurn {
                 }
             }
         }
-        let details = message["reasoning_details"].as_array();
-        self.details.extend(details.into_iter().flatten().cloned());
     }
 
     /// The turn `calls` belong to; nothing without calls. A call the server gave
