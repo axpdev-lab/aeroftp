@@ -28774,9 +28774,9 @@ where
 /// [`cloud_account::resume_for_active`]. What still waits for its account
 /// refuses the Resume, except after a pause of the user when something else is
 /// the active account's (`others`): the worker starts for that, and the rest
-/// waits on. When the account was the only thing to wait for, a worker that runs
-/// looks again at its next turn; one that cannot start leaves AeroCloud paused,
-/// for another Resume.
+/// waits on. When the account was the only thing to wait for, or is already
+/// back, a worker that runs looks again at its next turn; one that cannot start
+/// for a folder given its account leaves AeroCloud paused, for another Resume.
 async fn resume_aerocloud_after<SetPaused, Start, StartFut>(
     claimed: Result<bool, String>,
     paused_by_user: bool,
@@ -28789,6 +28789,7 @@ where
     Start: FnOnce() -> StartFut,
     StartFut: std::future::Future<Output = Result<String, String>>,
 {
+    let ready = claimed.is_ok() && !paused_by_user;
     let taken = match claimed {
         Err(e) if !(paused_by_user && others) => return Err(e),
         Err(e) => {
@@ -28797,7 +28798,7 @@ where
         }
         Ok(taken) => taken && !paused_by_user,
     };
-    if taken && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
+    if ready && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return set_paused(false);
     }
     let resumed = resume_aerocloud_with(&mut set_paused, start).await;
@@ -31914,7 +31915,8 @@ mod background_sync_quit_guard_tests {
 
     /// Resume gave a folder its account while the worker of before is still
     /// finishing: none can start, and AeroCloud is left paused, so that Resume
-    /// can be used again. A worker that runs needs no start.
+    /// can be used again. A worker that runs needs no start, also when nothing
+    /// waits any more because the account is active again.
     #[tokio::test]
     async fn resume_of_a_waiting_folder_can_be_retried_when_no_worker_starts() {
         let _serial = TEST_SERIALIZE.lock().await;
@@ -31931,9 +31933,9 @@ mod background_sync_quit_guard_tests {
         .unwrap();
         let paused = AtomicBool::new(false);
         let starts = std::sync::atomic::AtomicUsize::new(0);
-        let resume = || {
+        let resume = |taken| {
             resume_aerocloud_after(
-                Ok(true),
+                Ok(taken),
                 false,
                 true,
                 |now| {
@@ -31946,21 +31948,23 @@ mod background_sync_quit_guard_tests {
                 },
             )
         };
-        resume().await.expect("the worker runs");
-        assert_eq!(starts.load(Ordering::SeqCst), 0);
-        assert!(!paused.load(Ordering::SeqCst));
+        for taken in [true, false] {
+            resume(taken).await.expect("the worker runs");
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert!(!paused.load(Ordering::SeqCst));
+        }
 
         assert_eq!(
             stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
             StopWorkerState::StillDraining
         );
-        let err = resume().await.expect_err("the worker of before drains");
+        let err = resume(true).await.expect_err("the worker of before drains");
         assert!(err.contains("still finishing"), "{err}");
         assert!(paused.load(Ordering::SeqCst), "Resume can be used again");
 
         release.notify_one();
         assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
-        resume().await.expect("the worker of before ended");
+        resume(true).await.expect("the worker of before ended");
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(!paused.load(Ordering::SeqCst));
     }
