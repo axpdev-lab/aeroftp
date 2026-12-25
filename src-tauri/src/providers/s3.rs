@@ -1502,6 +1502,19 @@ fn shows_a_new_copy(
     (-1..=longest).contains(&now.saturating_sub(modified))
 }
 
+/// The source of a copy made by an upload, as [`shows_a_new_copy`] compares
+/// it: its size, its ETag, and its MD5 when the ETag is one.
+fn uploaded_source(key: &str, size: u64, etag: &str, opaque: bool) -> RemoteEntry {
+    let mut source = RemoteEntry::file(key.to_string(), format!("/{key}"), size);
+    if let Some(md5) = etag_to_md5(etag, opaque) {
+        source.metadata.insert("md5".to_string(), md5);
+    }
+    source
+        .metadata
+        .insert("etag".to_string(), etag.trim_matches('"').to_string());
+    source
+}
+
 /// What a HEAD or a listing names of an object besides its ETag. A fact the
 /// server leaves out is `None` and is not compared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3974,17 +3987,10 @@ impl S3Provider {
             )));
         }
         transferred?;
-        let mut source = RemoteEntry::file(from_key.clone(), from.to_string(), source_size);
-        if let Some(md5) = etag_to_md5(&etag, opaque) {
-            source.metadata.insert("md5".to_string(), md5);
-        }
-        source
-            .metadata
-            .insert("etag".to_string(), etag.trim_matches('"').to_string());
         self.confirm_copy_made(
             to.trim_start_matches('/'),
             source_size,
-            Some(&source),
+            Some(&uploaded_source(&from_key, source_size, &etag, opaque)),
             started,
             "the answer to an upload does not prove it",
         )
@@ -5435,6 +5441,7 @@ impl S3Provider {
             }
         }
 
+        let started = std::time::Instant::now();
         let put_response = self
             .s3_request_ext(
                 Method::PUT,
@@ -5469,11 +5476,22 @@ impl S3Provider {
             }
         }
 
+        // A 2xx does not prove that the bytes were stored, and a replace finds
+        // an older object there: the destination must show the new one.
+        let size = source_bytes.len() as u64;
+        self.confirm_copy_made(
+            to_key,
+            size,
+            Some(&uploaded_source(from_key, size, &etag, opaque)),
+            started,
+            "the answer to an upload does not prove it",
+        )
+        .await?;
         self.delete_validated_source(
             from_key,
             &SourceValidation::Transferred(TaggedSource {
                 etag,
-                size: u64::try_from(source_bytes.len()).ok(),
+                size: Some(size),
             }),
         )
         .await?;
@@ -19891,12 +19909,13 @@ mod tests {
         }
     }
 
-    /// A replace on a server without CopyObject, over a file of the size of
-    /// the source: the source ETag, then the ETag and the age in seconds of
-    /// what each HEAD of the destination finds after the upload (the last one
-    /// repeats). The 200 of the PUT carries `answer`. Returns the outcome and
-    /// the requests.
+    /// A replace on a server without CopyObject, or on FileLu, over a file of
+    /// the size of the source: the source ETag, then the ETag and the age in
+    /// seconds of what each HEAD of the destination finds after the upload
+    /// (the last one repeats). The 200 of the PUT carries `answer`. Returns
+    /// the outcome and the requests.
     async fn replace_by_transfer(
+        filelu: bool,
         source: &'static str,
         answer: &'static str,
         found: &'static [(&'static str, i64)],
@@ -19981,6 +20000,7 @@ mod tests {
             server_copy: false,
             ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
         });
+        provider.force_filelu = filelu;
         let outcome = provider.replace("/src.md", "/dst.md").await;
         server.abort();
         let lines = lines.lock().unwrap().clone();
@@ -20006,7 +20026,7 @@ mod tests {
                 &[(OTHER_MD5, 86400)],
             ),
         ] {
-            let (replaced, log) = replace_by_transfer(source, NOT_STORED, old).await;
+            let (replaced, log) = replace_by_transfer(false, source, NOT_STORED, old).await;
             assert!(log.iter().any(|l| l == "PUT dst.md"), "{source}: {log:?}");
             let message = replaced.expect_err(source).to_string();
             assert!(message.contains("was not deleted"), "{source}: {message}");
@@ -20036,7 +20056,7 @@ mod tests {
             ),
         ];
         for (case, found, reads) in cases {
-            let (replaced, log) = replace_by_transfer(HELLO_MD5, "", found).await;
+            let (replaced, log) = replace_by_transfer(false, HELLO_MD5, "", found).await;
             assert!(replaced.is_ok(), "{case}: {replaced:?}");
             assert!(log.iter().any(|l| l == "DELETE src.md"), "{case}: {log:?}");
             let at = |line: &str| log.iter().position(|l| l.starts_with(line));
@@ -20045,6 +20065,23 @@ mod tests {
             let read = log[put..tagged].iter().filter(|l| *l == "HEAD dst.md");
             assert_eq!(read.count(), reads, "{case}: {log:?}");
         }
+    }
+
+    /// The FileLu replace (GET, PUT, delete) deletes its source only once the
+    /// destination shows the new object: a 200 that carries an `Error` with a
+    /// namespace and stored nothing keeps the source.
+    #[tokio::test]
+    async fn a_filelu_replace_deletes_its_source_only_once_it_is_stored() {
+        let (replaced, log) =
+            replace_by_transfer(true, HELLO_MD5, NOT_STORED, &[(OTHER_MD5, 0)]).await;
+        assert!(log.iter().any(|l| l == "PUT dst.md"), "{log:?}");
+        let message = replaced.expect_err("not stored").to_string();
+        assert!(message.contains("was not deleted"), "{message}");
+        assert!(!log.iter().any(|l| l.starts_with("DELETE")), "{log:?}");
+
+        let (replaced, log) = replace_by_transfer(true, HELLO_MD5, "", &[(HELLO_MD5, 0)]).await;
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert!(log.iter().any(|l| l == "DELETE src.md"), "{log:?}");
     }
 
     /// Review A2: `stat` strips the quotes of an ETag, so a source copied by
