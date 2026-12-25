@@ -1139,7 +1139,7 @@ impl DosyaProvider {
     ///
     /// The end is `pagination.total_pages`, or an empty page. An answer
     /// without `pagination` is read on until a page shorter than
-    /// [`LIST_PER_PAGE`]; one that repeats a full page, an empty page before
+    /// [`LIST_PER_PAGE`]; a page that repeats files only, an empty page before
     /// the last one the server counts, or a listing past
     /// [`LIST_MAX_PAGES`], is an error: a partial listing is never success,
     /// since a sync would act on it.
@@ -1201,22 +1201,19 @@ impl DosyaProvider {
                 }
                 break;
             }
-            match total_pages {
-                Some(total) => {
-                    if page >= total.max(1) {
-                        break;
-                    }
-                }
-                None => {
-                    if files_on_page < LIST_PER_PAGE as usize {
-                        break;
-                    }
-                    if new_files == 0 {
-                        return Err(ProviderError::ServerError(format!(
-                            "{what}: Dosya sent page {page} of a listing again without saying how many pages there are, so the listing is not complete"
-                        )));
-                    }
-                }
+            let last = match total_pages {
+                Some(total) => page >= total.max(1),
+                None => files_on_page < LIST_PER_PAGE as usize,
+            };
+            // A page that adds no file is one already read, so the files of
+            // the page asked for are missing.
+            if new_files == 0 && (total_pages.is_some() || !last) {
+                return Err(ProviderError::ServerError(format!(
+                    "{what}: Dosya sent for page {page} of a listing only files of the pages before it, so the listing is not complete"
+                )));
+            }
+            if last {
+                break;
             }
             page += 1;
         }
@@ -7433,6 +7430,26 @@ mod tests {
                 "{route} without {missing}: {found:?}"
             );
         }
+    }
+
+    /// The first page sent for every page, with the page count stated: the
+    /// listing is an error, not the first page alone.
+    #[tokio::test]
+    async fn a_page_sent_again_with_a_page_count_is_an_error() {
+        let (state, mut provider) = connected().await;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            add_file(&state, name, None, b"1");
+        }
+        {
+            let mut fs = state.lock().unwrap();
+            fs.per_page = 1;
+            fs.ignore_page = true;
+        }
+        let err = provider.list("/").await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::ServerError(ref m) if m.contains("not complete")),
+            "{err:?}"
+        );
     }
 
     /// Bam D11: a folder purge that says it only trashed is sent once more,
