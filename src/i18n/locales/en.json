@@ -600,7 +600,7 @@
                 "macrosCustomNote": "Custom macro creation will be available in a future update. Currently showing built-in macros.",
                 "macrosDescription": "Macros are reusable multi-step tool sequences. They appear as tools in AeroAgent's available actions.",
                 "maxResponseHelp": "Higher values allow longer responses but use more API credits.",
-                "maxResponseOrder": "A limit you set on the model comes first, then this value. While this value is 4096, Claude and Gemini use the maximum of the model.",
+                "maxResponseOrder": "A limit you set on the model comes first, then this value. If the model has no limit of yours and this value is 4096, Claude and Gemini use the maximum of the model, up to 32000 tokens, but only when reached directly at Anthropic and Google.",
                 "maxResponseLength": "Max Response Length",
                 "maxTokens": "Max Tokens",
                 "missingApiKey": "Missing API Key",

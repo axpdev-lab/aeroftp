@@ -82583,11 +82583,20 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
     None
 }
 
+/// An AI provider of the desktop app, with its key.
+struct VaultAiProvider {
+    name: String,
+    key: String,
+    url: String,
+    /// Its id in the settings: two providers can share a type and an address.
+    id: String,
+}
+
 /// Detect AI provider from the encrypted vault (desktop app configuration).
 /// Falls back here when no environment variable is set.
 /// Reads config_ai_settings to find enabled providers, then resolves API keys
 /// using the GUI-generated unique IDs (e.g. ai_apikey_mmw96fix-hqlohwhwr).
-fn detect_ai_provider_from_vault(cli: &Cli) -> Option<(String, String, String)> {
+fn detect_ai_provider_from_vault(cli: &Cli) -> Option<VaultAiProvider> {
     let store = open_vault(cli).ok()?;
     resolve_vault_ai_provider(&store, None)
 }
@@ -82609,7 +82618,7 @@ fn vault_ai_settings(
 fn resolve_vault_ai_provider(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     target_type: Option<&str>,
-) -> Option<(String, String, String)> {
+) -> Option<VaultAiProvider> {
     let settings = vault_ai_settings(store)?;
     let providers = settings.get("providers")?.as_array()?;
 
@@ -82701,7 +82710,12 @@ fn resolve_vault_ai_provider(
             ftp_client_gui_lib::ai::clean_api_key(read_server_cred(store, ai_key_uid, &vault_key))
         {
             eprintln!("Using AI provider '{}' from AeroFTP vault.", ptype);
-            return Some((ptype.clone(), key, url.clone()));
+            return Some(VaultAiProvider {
+                name: ptype.clone(),
+                key,
+                url: url.clone(),
+                id: id.clone(),
+            });
         }
     }
 
@@ -84484,6 +84498,8 @@ async fn cmd_agent(
     _cancelled: Arc<AtomicBool>,
 ) -> i32 {
     // Detect provider
+    // The id of a provider of the desktop app, when the key is one of its own.
+    let mut saved_provider: Option<String> = None;
     let (prov_name, api_key, base_url) = if let Some(ref name) = provider_name {
         let env_key = if name == "bedrock" {
             "AWS_BEARER_TOKEN_BEDROCK".to_string()
@@ -84518,12 +84534,13 @@ async fn cmd_agent(
         // Ollama doesn't require API key; all others do
         if key.is_empty() && name != "ollama" {
             // Try vault: resolve via config_ai_settings (GUI uses unique IDs, not provider names)
-            if let Some((_, vault_key, vault_url)) = open_vault(_cli)
+            if let Some(saved) = open_vault(_cli)
                 .ok()
                 .and_then(|s| resolve_vault_ai_provider(&s, Some(name)))
             {
                 eprintln!("Using '{}' API key from AeroFTP vault.", name);
-                (name.clone(), vault_key, vault_url)
+                saved_provider = Some(saved.id);
+                (name.clone(), saved.key, saved.url)
             } else {
                 eprintln!("Error: {} is not set or empty.", env_key);
                 eprintln!("Set it: export {}=your-api-key", env_key);
@@ -84535,8 +84552,9 @@ async fn cmd_agent(
         }
     } else if let Some(detected) = detect_ai_provider() {
         detected
-    } else if let Some(vault_detected) = detect_ai_provider_from_vault(_cli) {
-        vault_detected
+    } else if let Some(saved) = detect_ai_provider_from_vault(_cli) {
+        saved_provider = Some(saved.id);
+        (saved.name, saved.key, saved.url)
     } else {
         eprintln!("Error: No AI provider configured.");
         eprintln!("Set an API key environment variable:");
@@ -84563,6 +84581,7 @@ async fn cmd_agent(
     let provider_type = provider_type_from_name(&prov_name);
     let limits = ftp_client_gui_lib::ai_max_tokens::SavedLimits::from_settings(
         &ai_settings,
+        saved_provider.as_deref(),
         &provider_type,
         &base_url,
         &model,
@@ -84573,7 +84592,8 @@ async fn cmd_agent(
         &model,
         &limits,
     );
-    let context_tokens = ftp_client_gui_lib::ai_max_tokens::context_tokens(&model, &limits);
+    let context_tokens =
+        ftp_client_gui_lib::ai_max_tokens::context_tokens(&provider_type, &model, &limits);
     let approve_level = parse_approve_level(&auto_approve);
     let mut system = build_agent_system_prompt(&system_prompt);
 

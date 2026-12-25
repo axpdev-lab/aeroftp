@@ -2938,7 +2938,7 @@
                 "familyHintPhi": "Kompaktiškas modelis: nurodymai turi būti glausti. Geriausias konkrečioms užduotims, ne ilgiems tekstams.",
                 "familyHintGemma": "Google stiliaus nurodymų formatas. Geras apibendrinant ir analizuojant.",
                 "familyHintStarcoder": "Skirtas kodo užbaigimui. Geriausiems rezultatams pateikite failo kontekstą ir importus.",
-                "maxResponseOrder": "Modeliui nustatytas apribojimas turi pirmenybę, po jo ši reikšmė. Kol ši reikšmė yra 4096, Claude ir Gemini naudoja modelio maksimumą."
+                "maxResponseOrder": "Modeliui nustatytas apribojimas turi pirmenybę, po jo ši reikšmė. Jei modeliui apribojimo nenustatėte ir ši reikšmė yra 4096, Claude ir Gemini naudoja modelio maksimumą, iki 32000 žetonų, bet tik tiesiogiai prisijungus prie Anthropic ir Google."
             },
             "copy": "Kopijuoti",
             "attachImage": "Pridėti vaizdą",

@@ -2938,7 +2938,7 @@
                 "familyHintPhi": "Siksik na modelo: panatilihing maikli ang mga tagubilin. Pinakamainam para sa nakatuong gawain, hindi sa mahahabang teksto.",
                 "familyHintGemma": "Format ng tagubilin na istilong Google. Mahusay sa pagbubuod at pagsusuri.",
                 "familyHintStarcoder": "Nakatuon sa pagkumpleto ng code. Ibigay ang konteksto ng file at mga import para sa pinakamahusay na resulta.",
-                "maxResponseOrder": "Nauuna ang limitasyong itinakda mo sa modelo, pagkatapos ang halagang ito. Habang 4096 ang halagang ito, ginagamit ng Claude at Gemini ang maximum ng modelo."
+                "maxResponseOrder": "Nauuna ang limitasyong itinakda mo sa modelo, pagkatapos ang halagang ito. Kung wala kang itinakdang limitasyon sa modelo at 4096 ang halagang ito, ginagamit ng Claude at Gemini ang maximum ng modelo, hanggang 32000 token, ngunit kapag direktang nakakonekta lamang sa Anthropic at Google."
             },
             "copy": "Kopyahin",
             "attachImage": "Mag-attach ng larawan",

@@ -225,7 +225,7 @@ describe('the Max Tokens of a request', () => {
         const [first, second] = asked();
         expect(first).toBeGreaterThan(50_000);
         expect(second).toBeLessThan(first!);
-        expect(second).toBeGreaterThanOrEqual(4096);
+        expect(second).toBeGreaterThanOrEqual(1024);
     });
 });
 

@@ -2938,7 +2938,7 @@
                 "familyHintPhi": "Kompakt modell: hold instruksjonene korte. Best for fokuserte oppgaver, ikke lange tekster.",
                 "familyHintGemma": "Instruksjonsformat i Google-stil. God på oppsummering og analyse.",
                 "familyHintStarcoder": "Fokusert på kodefullføring. Oppgi filkontekst og importer for best resultat.",
-                "maxResponseOrder": "En grense du setter på modellen, går foran, deretter denne verdien. Så lenge denne verdien er 4096, bruker Claude og Gemini modellens maksimum."
+                "maxResponseOrder": "En grense du setter på modellen, går foran, deretter denne verdien. Hvis du ikke har satt en grense på modellen og denne verdien er 4096, bruker Claude og Gemini modellens maksimum, opptil 32000 tokens, men bare ved direkte tilkobling til Anthropic og Google."
             },
             "copy": "Kopier",
             "attachImage": "Legg ved bilde",

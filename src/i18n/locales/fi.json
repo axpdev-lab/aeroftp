@@ -2938,7 +2938,7 @@
                 "familyHintPhi": "Kompakti malli: pidä ohjeet tiiviinä. Paras rajattuihin tehtäviin, ei pitkiin teksteihin.",
                 "familyHintGemma": "Google-tyylinen ohjemuoto. Hyvä tiivistämisessä ja analyysissä.",
                 "familyHintStarcoder": "Keskittyy koodin täydentämiseen. Anna tiedoston konteksti ja tuonnit parhaiden tulosten saamiseksi.",
-                "maxResponseOrder": "Mallille asettamasi raja on etusijalla, sen jälkeen tämä arvo. Kun tämä arvo on 4096, Claude ja Gemini käyttävät mallin enimmäisarvoa."
+                "maxResponseOrder": "Mallille asettamasi raja on etusijalla, sen jälkeen tämä arvo. Jos et ole asettanut mallille rajaa ja tämä arvo on 4096, Claude ja Gemini käyttävät mallin enimmäisarvoa, enintään 32000 tokenia, mutta vain suorassa yhteydessä Anthropiciin ja Googleen."
             },
             "copy": "Kopioi",
             "attachImage": "Liitä kuva",

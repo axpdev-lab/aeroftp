@@ -2938,7 +2938,7 @@
                 "familyHintPhi": "Modelo compacto: mantén las instrucciones concisas. Ideal para tareas concretas, no para textos largos.",
                 "familyHintGemma": "Formato de instrucciones al estilo de Google. Bueno en resúmenes y análisis.",
                 "familyHintStarcoder": "Centrado en completar código. Proporciona el contexto del archivo y las importaciones para obtener mejores resultados.",
-                "maxResponseOrder": "Un límite que establezca en el modelo tiene prioridad, y después este valor. Mientras este valor sea 4096, Claude y Gemini usan el máximo del modelo."
+                "maxResponseOrder": "Un límite que establezca en el modelo tiene prioridad, y después este valor. Si no ha establecido un límite en el modelo y este valor es 4096, Claude y Gemini usan el máximo del modelo, hasta 32000 tokens, pero solo cuando la conexión es directa con Anthropic y Google."
             },
             "copy": "Copiar",
             "attachImage": "Adjuntar imagen",

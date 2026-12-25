@@ -18,9 +18,13 @@ describe('the Max Tokens of a request', () => {
         expect(fitMaxTokens(max, context ?? undefined, chars)).toBe(want);
     });
 
-    it('does not count an image as text', () => {
+    it('counts an image the same whatever its size, and each one', () => {
         const message = { role: 'user', content: 'look' };
-        expect(promptChars([{ ...message, images: [{ data: 'A'.repeat(100_000) }] }], [])).toBe(promptChars([message], undefined));
+        const size = (...images: string[]) => promptChars([{ ...message, images: images.map(data => ({ data })) }], []);
+        const none = promptChars([message], undefined);
+        expect(size('A'.repeat(100_000))).toBe(size('A'));
+        expect(size('A') - none).toBe(4800);
+        expect(size('A', 'B') - none).toBe(9600);
     });
 });
 
