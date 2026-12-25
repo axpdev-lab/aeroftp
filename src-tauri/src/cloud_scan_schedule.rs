@@ -57,9 +57,19 @@ pub fn pair_key(config: &CloudConfig) -> String {
     )
 }
 
-/// Minimum backoff before retrying a pending reconciliation scan whose
-/// previous attempt failed (e.g. offline/connect error; 7Abf1K).
+/// The first wait before a pending full scan whose last attempt failed runs
+/// again (e.g. offline/connect error; 7Abf1K). It doubles with each failure in
+/// a row up to [`FAILED_SCAN_RETRY_CAP`]: a wrong password is not sent to a
+/// server that may lock the account, and a folder that never reads in full is
+/// not read again, every half minute.
 pub const FAILED_SCAN_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const FAILED_SCAN_RETRY_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// The wait after `attempts` failures in a row: `base`, doubled each time.
+fn backoff(attempts: u32, base: Duration, cap: Duration) -> Duration {
+    base.saturating_mul(1u32 << attempts.saturating_sub(1).min(16))
+        .min(cap)
+}
 
 #[derive(Debug, Default, Clone)]
 struct PairScanState {
@@ -67,10 +77,26 @@ struct PairScanState {
     last_full_scan: Option<Instant>,
     /// Earliest instant a failed pending full scan may be retried.
     retry_after: Option<Instant>,
+    /// Full scans that failed in a row, see [`FAILED_SCAN_RETRY_BACKOFF`].
+    failed_scans: u32,
+    /// Cycles in a row whose Explorer states did not hold when published.
+    diverged_badges: u32,
     /// What the provider said the last time a cycle connected.
     traits: Option<ProviderScanTraits>,
-    /// Why a full scan was asked for and has not run yet.
+    /// Why a retryable full scan was asked for and has not run yet (triggers
+    /// automatic retry respecting provider floor and failure backoff).
     pending: Option<String>,
+    /// Persistent non-looping reconciliation debt (policy-withheld skips such
+    /// as review-required Update files, non-authoritative listings, or
+    /// unverified packaged badge commits). Keeps root status Pending without
+    /// triggering continuous retry scans; cleared only by a complete,
+    /// error-free, conflict-free, authoritative full scan with zero unresolved
+    /// skips.
+    awaiting_full_reconciliation: bool,
+    /// Persistent unresolved conflict state for this pair (Group 11). Cleared
+    /// only by a complete, error-free, conflict-free, authoritative full scan
+    /// (never cleared by an unrelated incremental pass or partial full scan).
+    unresolved_conflicts: bool,
 }
 
 impl PairScanState {
@@ -119,12 +145,123 @@ impl ScanLedger {
         }
     }
 
-    /// Whether a full scan was asked for and may run now.
-    pub fn pending_full_scan_due(&self, key: &str, now: Instant) -> bool {
+    /// Whether a full scan was asked for this specific pair and is still
+    /// pending, independent of whether the provider's floor currently permits
+    /// running it.
+    pub fn has_pending_full_scan(&self, key: &str) -> bool {
         self.pairs
             .get(key)
             .is_some_and(|state| state.pending.is_some())
-            && self.full_scan_allowed(key, now)
+    }
+
+    /// Whether this pair still has any unreconciled badge debt (either a
+    /// retryable pending full scan OR non-looping reconciliation debt from
+    /// policy skips / non-authoritative listings).
+    pub fn has_unreconciled_badge_state(&self, key: &str) -> bool {
+        self.pairs
+            .get(key)
+            .is_some_and(|state| state.pending.is_some() || state.awaiting_full_reconciliation)
+    }
+
+    /// Whether this pair still has unresolved conflicts from an earlier cycle.
+    pub fn has_unresolved_conflicts(&self, key: &str) -> bool {
+        self.pairs
+            .get(key)
+            .is_some_and(|state| state.unresolved_conflicts)
+    }
+
+    /// Mark non-looping reconciliation debt for `key` (keeps badge Pending
+    /// without scheduling continuous retry scans).
+    pub fn note_awaiting_reconciliation(&mut self, key: &str) {
+        self.pairs
+            .entry(key.to_string())
+            .or_default()
+            .awaiting_full_reconciliation = true;
+    }
+
+    /// Mark persistent unresolved conflicts for `key` (keeps badge Conflict
+    /// across unrelated incremental passes without triggering continuous
+    /// retry scans).
+    pub fn note_unresolved_conflicts(&mut self, key: &str) {
+        self.pairs
+            .entry(key.to_string())
+            .or_default()
+            .unresolved_conflicts = true;
+    }
+
+    /// Record the outcome of a full scan (both normal `PairRun::Full` and
+    /// `PairRun::Incremental` fallback that ran a full scan, Contract B):
+    /// - `started` records `last_full_scan` for scan spacing/floor enforcement.
+    /// - `completed` anchors the backoff when a retry is armed, so a failed scan
+    ///   lasting longer than the backoff still waits all of it after completion.
+    /// - When `fully_reconciled` is true, clears `pending`, `retry_after`,
+    ///   `awaiting_full_reconciliation`, and `unresolved_conflicts`.
+    /// - When `needs_retry` is true (error, incomplete listing, failed paths,
+    ///   or deferred paths), arms `pending` if `arm_retry_if_absent` (packaged)
+    ///   and sets `retry_after`, further away with each failure in a row.
+    /// - When `has_policy_or_non_auth_pending` is true (and `!needs_retry`),
+    ///   clears any continuous retry loop while retaining
+    ///   `awaiting_full_reconciliation` without arming a continuous retry loop.
+    /// - When `has_conflicts` is true, sets `unresolved_conflicts` without
+    ///   arming a continuous retry loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full_scan_reconciliation(
+        &mut self,
+        key: &str,
+        started: Instant,
+        completed: Instant,
+        fully_reconciled: bool,
+        needs_retry: bool,
+        arm_retry_if_absent: bool,
+        has_policy_or_non_auth_pending: bool,
+        has_conflicts: bool,
+    ) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        state.last_full_scan = Some(started);
+        if fully_reconciled {
+            state.pending = None;
+            state.retry_after = None;
+            state.failed_scans = 0;
+            state.awaiting_full_reconciliation = false;
+            state.unresolved_conflicts = false;
+            return;
+        }
+        if has_conflicts {
+            state.unresolved_conflicts = true;
+        }
+        if has_policy_or_non_auth_pending {
+            state.awaiting_full_reconciliation = true;
+        }
+        if needs_retry {
+            if arm_retry_if_absent && state.pending.is_none() {
+                state.pending = Some("incomplete or failed full scan".to_string());
+            }
+            state.failed_scans = state.failed_scans.saturating_add(1);
+            if state.pending.is_some() {
+                let wait = backoff(
+                    state.failed_scans,
+                    FAILED_SCAN_RETRY_BACKOFF,
+                    FAILED_SCAN_RETRY_CAP,
+                );
+                state.retry_after = Some(completed.max(started) + wait);
+            }
+        } else {
+            // Non-transient hold (e.g. policy skip, persistent conflict, or
+            // non-authoritative provider): clear any retryable `pending` loop
+            // so the worker waits for an event, user resolution, or ordinary
+            // scheduled scan instead of spinning.
+            state.pending = None;
+            state.retry_after = None;
+            state.failed_scans = 0;
+            if !has_conflicts {
+                state.awaiting_full_reconciliation = true;
+            }
+        }
+    }
+
+    /// Whether a full scan was asked for and may run now.
+    pub fn pending_full_scan_due(&self, key: &str, now: Instant) -> bool {
+        self.has_pending_full_scan(key) && self.full_scan_allowed(key, now)
     }
 
     /// Whether any pair waits for a full scan it asked for.
@@ -142,9 +279,120 @@ impl ScanLedger {
         }
     }
 
+    /// Ask for a full scan of the pair with a retry backoff window so a
+    /// repeated commit/replay divergence waits longer each time (and the
+    /// provider floor) instead of spinning, until [`Self::note_badges_held`].
+    pub fn request_full_scan_with_backoff(&mut self, key: &str, reason: &str, now: Instant) {
+        self.request_full_scan(key, reason);
+        let state = self.pairs.entry(key.to_string()).or_default();
+        state.diverged_badges = state.diverged_badges.saturating_add(1);
+        let ready = now
+            + backoff(
+                state.diverged_badges,
+                FAILED_SCAN_RETRY_BACKOFF,
+                FAILED_SCAN_RETRY_CAP,
+            );
+        state.retry_after = Some(state.retry_after.map_or(ready, |prev| prev.max(ready)));
+    }
+
+    /// A cycle of the pair published its Explorer states and they held.
+    pub fn note_badges_held(&mut self, key: &str) {
+        if let Some(state) = self.pairs.get_mut(key) {
+            state.diverged_badges = 0;
+        }
+    }
+
+    /// The scan that ended at `completed` could not read everything. The
+    /// changes it may have missed stay for a pass of their own; when that pass
+    /// asks for a full scan again, this keeps the two from taking turns.
+    pub fn hold_full_scan_after_incomplete(&mut self, key: &str, completed: Instant) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        let ready = completed + FAILED_SCAN_RETRY_BACKOFF;
+        state.retry_after = state.retry_after.max(Some(ready));
+    }
+
+    /// The worker starts, at launch or after a change of the settings: what
+    /// failed under the old ones is tried again without the wait it earned.
+    pub fn forget_retry_waits(&mut self) {
+        for state in self.pairs.values_mut() {
+            state.failed_scans = 0;
+            state.diverged_badges = 0;
+            state.retry_after = None;
+        }
+    }
+
     /// A full scan of the pair started at `at`: it answers any request.
+    #[cfg(test)]
     pub fn record_full_scan(&mut self, key: &str, at: Instant) {
         self.record_full_scan_attempt(key, at, true);
+    }
+
+    /// "Sync now" starts a full scan of the pair at `at`. Only the time is
+    /// recorded, for the provider's floor: how the scan ends is not known yet.
+    ///
+    /// On an unpackaged build the scan answers the request made before it, so
+    /// that request is handed to the caller. It must leave the ledger now: the
+    /// background worker keeps asking while the scan runs, and a request made
+    /// in the meantime is about something the scan may have missed. A packaged
+    /// request stays, since only the background cycle publishes the Explorer
+    /// states it waits for.
+    fn start_manual_full_scan(
+        &mut self,
+        key: &str,
+        at: Instant,
+        packaged: bool,
+    ) -> Option<AnsweredRequest> {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        state.last_full_scan = Some(at);
+        // The user asks again: the waits earned by failures start over.
+        state.failed_scans = 0;
+        state.diverged_badges = 0;
+        let retry_after = state.retry_after.take();
+        if packaged {
+            return None;
+        }
+        state.pending.take().map(|reason| AnsweredRequest {
+            reason,
+            retry_after,
+        })
+    }
+
+    /// "Sync now" did not finish its scan: the request it had answered counts
+    /// again, unless a newer one took its place, and the pair waits the longer
+    /// of the delays. A packaged pair asks for a scan if it had not, as it does
+    /// after a failed background scan.
+    fn manual_full_scan_unfinished(
+        &mut self,
+        key: &str,
+        now: Instant,
+        answered: Option<AnsweredRequest>,
+        packaged: bool,
+    ) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        if let Some(answered) = answered {
+            state.pending.get_or_insert(answered.reason);
+            state.retry_after = state.retry_after.max(answered.retry_after);
+        }
+        if packaged && state.pending.is_none() {
+            state.pending = Some("Sync now did not finish its scan".to_string());
+        }
+        if state.pending.is_some() {
+            state.retry_after = state.retry_after.max(Some(now + FAILED_SCAN_RETRY_BACKOFF));
+        }
+    }
+
+    /// The key the scan started at `started` under `key` is kept under now: a
+    /// pair keyed again while it ran took its state along (see [`Self::moved`]).
+    /// No other scan can change `last_full_scan` meanwhile: every scan path
+    /// holds the same `CloudSyncGuard`.
+    fn key_of_scan(&self, key: &str, started: Instant) -> String {
+        if self.pairs.contains_key(key) {
+            return key.to_string();
+        }
+        self.pairs
+            .iter()
+            .find(|(_, state)| state.last_full_scan == Some(started))
+            .map_or_else(|| key.to_string(), |(moved, _)| moved.clone())
     }
 
     /// Record a full-scan attempt at `at`. Always updates `last_full_scan` for
@@ -152,6 +400,7 @@ impl ScanLedger {
     /// `succeeded` is true; on failure (e.g. connect error) keeps `pending`
     /// armed with retry backoff so gap edits sync once connectivity returns
     /// without needing a second watcher event (7Abf1K).
+    #[cfg(test)]
     pub fn record_full_scan_attempt(&mut self, key: &str, at: Instant, succeeded: bool) {
         let state = self.pairs.entry(key.to_string()).or_default();
         state.last_full_scan = Some(at);
@@ -179,6 +428,9 @@ impl ScanLedger {
         state.last_full_scan = state.last_full_scan.max(old.last_full_scan);
         state.traits = state.traits.or(old.traits);
         state.pending = state.pending.take().or(old.pending);
+        state.retry_after = state.retry_after.max(old.retry_after);
+        state.awaiting_full_reconciliation |= old.awaiting_full_reconciliation;
+        state.unresolved_conflicts |= old.unresolved_conflicts;
     }
 
     /// As [`Self::moved`], for a key that another pair still uses: the state
@@ -194,6 +446,9 @@ impl ScanLedger {
         state.last_full_scan = state.last_full_scan.max(old.last_full_scan);
         state.traits = state.traits.or(old.traits);
         state.pending = state.pending.take().or(old.pending);
+        state.retry_after = state.retry_after.max(old.retry_after);
+        state.awaiting_full_reconciliation |= old.awaiting_full_reconciliation;
+        state.unresolved_conflicts |= old.unresolved_conflicts;
     }
 
     /// Remember what a connected provider said about scanning.
@@ -212,6 +467,67 @@ impl ScanLedger {
             // The compress overlay always sizes on the wire.
             compare_size: exact_sizes && !config.compress_enabled,
         }
+    }
+}
+
+/// A request a "Sync now" took out of the ledger, to put back if it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredRequest {
+    reason: String,
+    retry_after: Option<Instant>,
+}
+
+/// The full scan of a "Sync now", from its start to its end. Dropped without
+/// [`Self::complete`] (an error, an early return, a cancelled task), it puts
+/// back the request the scan had answered.
+#[derive(Debug)]
+#[must_use = "dropping it at once reports the scan as unfinished"]
+pub struct ManualFullScan {
+    key: String,
+    started: Instant,
+    packaged: bool,
+    answered: Option<AnsweredRequest>,
+    completed: bool,
+}
+
+impl ManualFullScan {
+    pub fn start(key: &str, packaged: bool) -> Self {
+        let started = Instant::now();
+        Self {
+            key: key.to_string(),
+            started,
+            packaged,
+            answered: ledger().start_manual_full_scan(key, started, packaged),
+            completed: false,
+        }
+    }
+
+    /// The scan read everything and nothing failed. On a packaged build,
+    /// `badges_to_confirm` says that it left files whose Explorer state only a
+    /// background cycle can publish: one is asked for.
+    pub fn complete(mut self, badges_to_confirm: bool) {
+        self.completed = true;
+        if self.packaged && badges_to_confirm {
+            let mut ledger = ledger();
+            let key = ledger.key_of_scan(&self.key, self.started);
+            ledger.request_full_scan(&key, "Sync now left Explorer states to confirm");
+        }
+    }
+}
+
+impl Drop for ManualFullScan {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut ledger = ledger();
+        let key = ledger.key_of_scan(&self.key, self.started);
+        ledger.manual_full_scan_unfinished(
+            &key,
+            Instant::now(),
+            self.answered.take(),
+            self.packaged,
+        );
     }
 }
 
@@ -234,9 +550,7 @@ const RETRY_DELAY_CAP: Duration = Duration::from_secs(30 * 60);
 
 /// The wait before the next try of a path that failed `attempts` times.
 pub fn retry_delay(attempts: u32) -> Duration {
-    RETRY_DELAY_BASE
-        .saturating_mul(1u32 << attempts.saturating_sub(1).min(16))
-        .min(RETRY_DELAY_CAP)
+    backoff(attempts, RETRY_DELAY_BASE, RETRY_DELAY_CAP)
 }
 
 #[derive(Debug, Clone)]
@@ -560,6 +874,117 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
     const FIVE_MIN: Duration = Duration::from_secs(300);
+
+    /// What the shared ledger holds for a pair of its own per test.
+    fn pending(key: &str) -> Option<String> {
+        ledger()
+            .pairs
+            .get(key)
+            .and_then(|state| state.pending.clone())
+    }
+
+    fn waits_a_backoff(key: &str) -> bool {
+        let now = Instant::now();
+        let ledger = ledger();
+        !ledger.full_scan_allowed(key, now)
+            && ledger.full_scan_allowed(key, now + FAILED_SCAN_RETRY_BACKOFF)
+    }
+
+    /// A packaged pair whose badges diverged keeps its request through a
+    /// successful "Sync now", which publishes none: the next background cycle
+    /// confirms them, closes the request, and asks for nothing more.
+    #[test]
+    fn a_packaged_sync_now_leaves_the_confirmation_to_the_background_cycle() {
+        let key = "manual|packaged|diverged";
+        ledger().request_full_scan(key, "badge verification diverged");
+        ManualFullScan::start(key, true).complete(false);
+        assert_eq!(pending(key).as_deref(), Some("badge verification diverged"));
+        assert!(ledger().pending_full_scan_due(key, Instant::now()));
+
+        let now = Instant::now();
+        ledger().record_full_scan_reconciliation(key, now, now, true, false, true, false, false);
+        assert_eq!(pending(key), None);
+        let job = choose_pair_job(
+            &ledger(),
+            key,
+            now + Duration::from_secs(60),
+            HOUR,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(job, PairJob::Changes, "no scan starts on its own");
+    }
+
+    /// Without a request, a packaged "Sync now" asks for one only when it left
+    /// states to confirm.
+    #[test]
+    fn a_packaged_sync_now_asks_for_a_cycle_only_for_states_it_left() {
+        let quiet = "manual|packaged|quiet";
+        ManualFullScan::start(quiet, true).complete(false);
+        assert_eq!(pending(quiet), None);
+        let wrote = "manual|packaged|wrote";
+        ManualFullScan::start(wrote, true).complete(true);
+        assert!(ledger().pending_full_scan_due(wrote, Instant::now()));
+        let unpackaged = "manual|unpackaged|wrote";
+        ManualFullScan::start(unpackaged, false).complete(true);
+        assert_eq!(pending(unpackaged), None);
+    }
+
+    /// An unfinished "Sync now" answered nothing: the request it had taken is
+    /// back, with a delay, however the scan ended.
+    #[test]
+    fn an_unfinished_sync_now_puts_the_request_back() {
+        for packaged in [false, true] {
+            let key = format!("manual|unfinished|{packaged}");
+            ledger().request_full_scan(&key, "the watcher lost events");
+            drop(ManualFullScan::start(&key, packaged));
+            assert_eq!(pending(&key).as_deref(), Some("the watcher lost events"));
+            assert!(waits_a_backoff(&key));
+        }
+        let idle = "manual|unfinished|idle";
+        drop(ManualFullScan::start(idle, false));
+        assert_eq!(pending(idle), None, "nothing had been asked for");
+    }
+
+    /// The background worker keeps asking while an unpackaged "Sync now" runs:
+    /// its scan answers the earlier request, never the one made meanwhile.
+    #[test]
+    fn an_unpackaged_sync_now_answers_only_the_requests_made_before_it() {
+        let key = "manual|unpackaged|answered";
+        ledger().request_full_scan(key, "earlier");
+        ManualFullScan::start(key, false).complete(false);
+        assert_eq!(pending(key), None);
+
+        let key = "manual|unpackaged|meanwhile";
+        ledger().request_full_scan(key, "earlier");
+        let scan = ManualFullScan::start(key, false);
+        ledger().request_full_scan(key, "meanwhile");
+        scan.complete(false);
+        assert_eq!(pending(key).as_deref(), Some("meanwhile"));
+
+        // The scan fails: the newer request stays, the longer delay holds.
+        let far = Instant::now() + HOUR;
+        ledger().request_full_scan_with_backoff(key, "meanwhile", far);
+        let scan = ManualFullScan::start(key, false);
+        ledger().request_full_scan(key, "newer");
+        drop(scan);
+        assert_eq!(pending(key).as_deref(), Some("newer"));
+        assert!(!ledger().full_scan_allowed(key, far));
+    }
+
+    /// The pair can be keyed again while the scan runs (its `~/...` folder is
+    /// placed): the request goes back under the key it has then.
+    #[test]
+    fn an_unfinished_sync_now_follows_the_pair_to_its_new_key() {
+        let (from, to) = ("manual|moved|~/docs", "manual|moved|/home/u/docs");
+        ledger().request_full_scan(from, "the watcher lost events");
+        let scan = ManualFullScan::start(from, false);
+        ledger().moved(from, to);
+        drop(scan);
+        assert_eq!(pending(from), None);
+        assert_eq!(pending(to).as_deref(), Some("the watcher lost events"));
+    }
 
     fn traits(floor: Option<Duration>) -> ProviderScanTraits {
         ProviderScanTraits {
@@ -1077,5 +1502,276 @@ mod tests {
             backlog.settle(&[("b", Path::new(other), PairJob::FullScan)], now);
             assert!(backlog.is_empty());
         }
+    }
+
+    /// P1 Round 7 regression: a pending reconciliation requested for pair A
+    /// (e.g. after a remote rename) MUST keep `has_pending_full_scan("pair-a")`
+    /// true across an intervening clean incremental pass on another file while
+    /// the provider floor holds back the full scan, MUST NOT leak into another
+    /// root `"pair-b"`, and MUST clear to `Synced` once a full scan succeeds.
+    #[test]
+    fn pending_full_scan_survives_intervening_incremental_until_full_scan_succeeds() {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+
+        let mut ledger = ScanLedger::default();
+        let t0 = Instant::now();
+        // Record a prior full scan and a provider floor (300s) that holds back
+        // immediate reconciliation.
+        ledger.learn(
+            "pair-a",
+            ProviderScanTraits {
+                min_full_scan_interval: Some(Duration::from_secs(300)),
+                exact_sizes: true,
+            },
+        );
+        ledger.record_full_scan("pair-a", t0);
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+
+        // 1. Remote rename requests reconciliation -> Pending.
+        ledger.request_full_scan(
+            "pair-a",
+            "incremental cycle left unverified renames or deferred paths",
+        );
+        assert!(ledger.has_pending_full_scan("pair-a"));
+        assert!(!ledger.has_pending_full_scan("pair-b"));
+        assert!(!ledger.full_scan_allowed("pair-a", t0 + Duration::from_secs(10)));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Pending
+        );
+
+        // 2. Intervening clean incremental pass on another file (own cycle
+        //    has_pending == false, floor still blocks full scan) -> still Pending!
+        assert!(ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Pending
+        );
+        // Another root is unaffected.
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-b")),
+            RootBadgeOutcome::Synced
+        );
+
+        // 3. Failed full scan keeps pending armed -> still Pending/Error.
+        ledger.record_full_scan_attempt("pair-a", t0 + Duration::from_secs(301), false);
+        assert!(ledger.has_pending_full_scan("pair-a"));
+
+        // 4. Successful full scan clears pending -> Synced.
+        ledger.record_full_scan_attempt("pair-a", t0 + Duration::from_secs(400), true);
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Synced
+        );
+    }
+
+    /// Group 11 + Contract B regression:
+    /// - Persistent unresolved conflicts survive unrelated clean incremental
+    ///   passes and partial/incomplete full scans without spinning in a retry loop.
+    /// - Isolated per pair and preserved across `moved` and `copied`.
+    /// - First failed/incomplete full scan on an empty ledger arms retry debt
+    ///   when `arm_retry_if_absent = true`, whereas policy skips / non-auth
+    ///   providers set `awaiting_full_reconciliation` without a retry loop.
+    #[test]
+    fn persistent_conflicts_and_reconciliation_debt_isolate_pairs_and_avoid_retry_loops() {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+
+        let mut ledger = ScanLedger::default();
+        let t0 = Instant::now();
+
+        // 1. Conflict on file A in pair-a -> persistent Conflict, NO retry loop!
+        ledger.note_unresolved_conflicts("pair-a");
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert!(!ledger.has_unresolved_conflicts("pair-b"));
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a"),
+                ledger.has_unreconciled_badge_state("pair-a"),
+            ),
+            RootBadgeOutcome::Conflict
+        );
+
+        // 2. Clean incremental pass on unrelated file B does not clear conflict.
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a"),
+                ledger.has_unreconciled_badge_state("pair-a"),
+            ),
+            RootBadgeOutcome::Conflict
+        );
+
+        // 3. Partial / incomplete full scan (not fully reconciled) keeps conflict!
+        ledger.record_full_scan_reconciliation("pair-a", t0, t0, false, true, true, false, false);
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert!(ledger.has_pending_full_scan("pair-a"));
+
+        // 4. Key migration (`moved` and `copied`) preserves conflict and reconciliation debt.
+        ledger.moved("pair-a", "pair-a-placed");
+        assert!(!ledger.has_unresolved_conflicts("pair-a"));
+        assert!(ledger.has_unresolved_conflicts("pair-a-placed"));
+        assert!(ledger.has_pending_full_scan("pair-a-placed"));
+
+        ledger.copied("pair-a-placed", "pair-a-copy");
+        assert!(ledger.has_unresolved_conflicts("pair-a-copy"));
+
+        // 5. Complete, clean, authoritative full scan clears conflict and pending -> Synced.
+        ledger.record_full_scan_reconciliation(
+            "pair-a-placed",
+            t0 + Duration::from_secs(60),
+            t0 + Duration::from_secs(60),
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(!ledger.has_unresolved_conflicts("pair-a-placed"));
+        assert!(!ledger.has_unreconciled_badge_state("pair-a-placed"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a-placed"),
+                ledger.has_unreconciled_badge_state("pair-a-placed"),
+            ),
+            RootBadgeOutcome::Synced
+        );
+        // Copy remains isolated and unaffected.
+        assert!(ledger.has_unresolved_conflicts("pair-a-copy"));
+
+        // 6. Empty ledger + first incomplete full scan arms retry debt (packaged).
+        let mut fresh = ScanLedger::default();
+        fresh.record_full_scan_reconciliation(
+            "pair-fresh",
+            t0,
+            t0,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(fresh.has_pending_full_scan("pair-fresh"));
+        assert!(fresh.has_unreconciled_badge_state("pair-fresh"));
+        assert!(!fresh.full_scan_allowed("pair-fresh", t0 + Duration::from_secs(5)));
+
+        // 7. Policy-withheld skip / non-authoritative listing marks non-looping
+        //    reconciliation debt (Pending) WITHOUT arming a continuous retry scan.
+        let mut policy_ledger = ScanLedger::default();
+        policy_ledger.record_full_scan_reconciliation(
+            "pair-policy",
+            t0,
+            t0,
+            false,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!policy_ledger.has_pending_full_scan("pair-policy"));
+        assert!(policy_ledger.has_unreconciled_badge_state("pair-policy"));
+    }
+
+    /// N5 regression: a failed scan whose duration exceeds `FAILED_SCAN_RETRY_BACKOFF`
+    /// MUST anchor its retry backoff to scan completion time (while keeping `started`
+    /// for provider floor spacing), so the worker does not immediately spin.
+    #[test]
+    fn failed_scan_longer_than_backoff_still_waits_full_backoff_after_completion() {
+        let mut ledger = ScanLedger::default();
+        let started = Instant::now();
+        let completed = started + FAILED_SCAN_RETRY_BACKOFF + Duration::from_secs(30);
+
+        ledger.record_full_scan_reconciliation(
+            "pair-slow",
+            started,
+            completed,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(ledger.has_pending_full_scan("pair-slow"));
+        // Immediately after completion (even though `completed - started > backoff`),
+        // retry MUST remain blocked until `completed + FAILED_SCAN_RETRY_BACKOFF`.
+        assert!(
+            !ledger.full_scan_allowed("pair-slow", completed),
+            "retry must not fire immediately when scan duration exceeded backoff"
+        );
+        assert!(
+            !ledger.full_scan_allowed(
+                "pair-slow",
+                completed + FAILED_SCAN_RETRY_BACKOFF - Duration::from_secs(1)
+            ),
+            "retry must still wait until full completion-anchored backoff elapses"
+        );
+        assert!(
+            ledger.full_scan_allowed("pair-slow", completed + FAILED_SCAN_RETRY_BACKOFF),
+            "retry becomes due once completion-anchored backoff elapses"
+        );
+    }
+
+    /// A scan that fails the same way each time is tried less and less often,
+    /// at most once an hour; a scan that ends well, "Sync now" or a restart of
+    /// the worker starts the waits over.
+    #[test]
+    fn a_scan_that_keeps_failing_waits_longer_each_time() {
+        let mut ledger = ScanLedger::default();
+        let mut now = Instant::now();
+        let fail = |ledger: &mut ScanLedger, at: Instant| {
+            ledger.record_full_scan_reconciliation("p", at, at, false, true, true, false, false);
+        };
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            fail(&mut ledger, now);
+            let wait = (1..=4000)
+                .find(|secs| ledger.pending_full_scan_due("p", now + Duration::from_secs(*secs)))
+                .expect("a failed scan is tried again");
+            waits.push(wait);
+            now += Duration::from_secs(wait);
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
+
+        let soon = Duration::from_secs(30);
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        fail(&mut ledger, now);
+        assert!(ledger.pending_full_scan_due("p", now + soon), "a good scan");
+
+        fail(&mut ledger, now);
+        fail(&mut ledger, now);
+        assert!(!ledger.pending_full_scan_due("p", now + soon), "setup");
+        ledger.forget_retry_waits();
+        assert!(ledger.pending_full_scan_due("p", now), "a restart");
+
+        fail(&mut ledger, now);
+        fail(&mut ledger, now);
+        let answered = ledger.start_manual_full_scan("p", now, true);
+        ledger.manual_full_scan_unfinished("p", now, answered, true);
+        assert!(ledger.pending_full_scan_due("p", now + soon), "Sync now");
+    }
+
+    /// Explorer states that never hold ask for a scan less and less often, too.
+    #[test]
+    fn badges_that_never_hold_do_not_scan_every_half_minute() {
+        let mut ledger = ScanLedger::default();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(31);
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(ledger.pending_full_scan_due("p", soon));
+        // The scan itself ends well each time: that alone must not reset it.
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(!ledger.pending_full_scan_due("p", soon));
+        ledger.record_full_scan_reconciliation("p", now, now, true, false, true, false, false);
+        ledger.note_badges_held("p");
+        ledger.request_full_scan_with_backoff("p", "diverged", now);
+        assert!(ledger.pending_full_scan_due("p", soon));
     }
 }
