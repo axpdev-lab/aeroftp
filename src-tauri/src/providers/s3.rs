@@ -26112,6 +26112,10 @@ mod tests {
                     gilt. (os error -2146762487)";
         assert!(aws.dotted_bucket_error_for(root).is_none());
         assert!(tigris.dotted_bucket_error_for(root).is_some());
+        // CERT_E_INVALID_NAME: a name its issuer may not certify. Path-style
+        // addressing changes nothing there.
+        let constrained = "Il certificato ha un nome non valido. (os error -2146762476)";
+        assert!(aws.dotted_bucket_error_for(constrained).is_none());
         let refused = "Impossibile stabilire la connessione. (os error 10061)";
         assert!(aws.dotted_bucket_error_for(refused).is_none());
         assert!(tigris.dotted_bucket_error_for(refused).is_none());

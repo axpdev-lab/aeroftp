@@ -2932,12 +2932,11 @@ fn os_error_code(message: &str) -> Option<i32> {
 }
 
 /// The codes with which Windows says that a server's certificate does not
-/// cover the host name: CERT_E_CN_NO_MATCH, CERT_E_INVALID_NAME and
-/// SEC_E_WRONG_PRINCIPAL.
-const WINDOWS_CERTIFICATE_NAME_CODES: [u32; 3] = [0x800B_010F, 0x800B_0114, 0x8009_0322];
+/// cover the host name: CERT_E_CN_NO_MATCH and SEC_E_WRONG_PRINCIPAL.
+const WINDOWS_CERTIFICATE_NAME_CODES: [u32; 2] = [0x800B_010F, 0x8009_0322];
 
 /// The other codes with which Windows refuses a server's certificate.
-const WINDOWS_CERTIFICATE_CODES: [u32; 18] = [
+const WINDOWS_CERTIFICATE_CODES: [u32; 22] = [
     0x800B_0101, // CERT_E_EXPIRED
     0x800B_0102, // CERT_E_VALIDITYPERIODNESTING
     0x800B_0103, // CERT_E_ROLE
@@ -2950,10 +2949,14 @@ const WINDOWS_CERTIFICATE_CODES: [u32; 18] = [
     0x800B_010A, // CERT_E_CHAINING
     0x800B_010C, // CERT_E_REVOKED
     0x800B_010D, // CERT_E_UNTRUSTEDTESTROOT
+    0x800B_010E, // CERT_E_REVOCATION_FAILURE
     0x800B_0110, // CERT_E_WRONG_USAGE
     0x800B_0111, // TRUST_E_EXPLICIT_DISTRUST
     0x800B_0112, // CERT_E_UNTRUSTEDCA
+    0x800B_0114, // CERT_E_INVALID_NAME: outside the issuer's name constraints
     0x8009_2010, // CRYPT_E_REVOKED
+    0x8009_2012, // CRYPT_E_NO_REVOCATION_CHECK
+    0x8009_2013, // CRYPT_E_REVOCATION_OFFLINE
     0x8009_0325, // SEC_E_UNTRUSTED_ROOT
     0x8009_0328, // SEC_E_CERT_EXPIRED
 ];
