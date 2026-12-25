@@ -155,6 +155,25 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     }
   });
 
+  it('treats an empty Dosya user in a link as api-key for profiles and open tabs', () => {
+    const link = (over: Partial<OpenRequest> = {}) =>
+      req({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: '', options: { bucket: 'ws_team' }, ...over });
+    const saved = { id: 'd', name: 'D', protocol: 'dosya', host: 'api.dosya.dev', port: 443, username: 'api-key', options: { workspace_id: 'ws_team' } } as ServerProfile;
+    const open = (username: string) => session({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username, options: { bucket: 'ws_team' } });
+
+    expect(savedProfileMatchesLaunch(saved, link())).toBe(true);
+    expect(openSessionMatchesLaunch(open('api-key'), link())).toBe(true);
+    expect(openSessionMatchesLaunch(open(''), link())).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, username: '' }, link())).toBe(true);
+
+    // A link that names another user is still another identity.
+    expect(savedProfileMatchesLaunch(saved, link({ username: 'other' }))).toBe(false);
+    expect(openSessionMatchesLaunch(open('other'), link())).toBe(false);
+    // The workspace still decides on both sides.
+    expect(savedProfileMatchesLaunch(saved, link({ options: { bucket: 'ws_other' } }))).toBe(false);
+    expect(openSessionMatchesLaunch(open('api-key'), link({ options: { bucket: 'ws_other' } }))).toBe(false);
+  });
+
   it('takes the secret only from a profile of the same endpoint and user', () => {
     const saved = { id: 's', name: 'S3', protocol: 's3', host: 's3.example.com', port: 443, username: 'AK', options: { bucket: 'b1' } } as ServerProfile;
     expect(savedProfileMatchesLaunch(saved, req({}))).toBe(true);

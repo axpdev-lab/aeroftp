@@ -297,6 +297,38 @@ const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onCo
     );
 };
 
+/** Whether converting a mode with a password field left empty would drop the
+ *  login. Follows `resolveModeSwitchCredentials` (only non-shared groups have
+ *  their own credential) and the forms that need no password: OAuth, Proton
+ *  (sign-in or external CLI), shared groups, the MEGAcmd WebDAV bridge and an
+ *  SFTP mode that signs in with a private key. */
+export const modeConvertNeedsPassword = (
+    protocol: ProviderType | undefined,
+    providerId: string | undefined,
+    password: string | undefined,
+    privateKeyPath?: string,
+): boolean => {
+    if (protocol === 'sftp' && privateKeyPath) return false;
+    if (password || !protocol || isOAuthProvider(protocol) || protocol === 'proton') return false;
+    if (protocol === 'webdav' && providerId === 'megacmd-webdav') return false;
+    const group = findActiveModeGroup(providerId, protocol);
+    return !!group && !group.sharedCredentials;
+};
+
+/** A workspace id or name that fits `<workspace>` in
+ *  `https://api.dosya.dev/webdav/<workspace>/All/` as one URL segment. */
+const dosyaWebdavUrlForWorkspace = (workspace: string | undefined): string | undefined => {
+    const ws = (workspace || '').trim();
+    if (!ws || ws === '.' || ws === '..' || /[\s\\/%?#]/.test(ws)) return undefined;
+    return `https://api.dosya.dev/webdav/${ws}/All/`;
+};
+
+/** The workspace of a `https://api.dosya.dev/webdav/<workspace>/All/` URL, when it has exactly that shape. */
+const dosyaWorkspaceFromWebdavUrl = (url: string): string | undefined => {
+    const match = /^https:\/\/api\.dosya\.dev\/webdav\/([^/?#]+)\/All\/?$/.exec((url || '').trim());
+    return match && dosyaWebdavUrlForWorkspace(match[1]) ? match[1] : undefined;
+};
+
 export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     active = true,
     connectionParams,
@@ -2152,6 +2184,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // Defense-in-depth behind the disabled button.
         if (remotePathEscapesOverlay) return;
         if (overlaySaveBlocked) return;
+        // Same guard as the disabled Convert button: a mode that needs its own
+        // key never replaces a working profile with an empty credential.
+        if (!connectionParams.password && modeConvertNeedsPassword(protocol, activeProviderId, connectionParams.password, connectionParams.options?.private_key_path)) {
+            setGitHubAlert({ title: t('toast.saveFailed'), message: t('settings.passwordRequired'), type: 'error' });
+            return;
+        }
 
         const profilesRead = await readProfilesForSave();
         if (!profilesRead) return;
@@ -2208,6 +2246,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
         const newId = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
         const credentialStored = await tryStoreCredential(`server_${newId}`, connectionParams.password, credentials.write);
+        if (connectionParams.password && !credentialStored) {
+            // Why the vault refused it, as the journal recorded it.
+            let reason = '';
+            try { credentials.assertReady(); } catch (err) { reason = String(err); }
+            setGitHubAlert({ title: t('toast.saveFailed'), message: reason, type: 'error' });
+            await credentials.rollback().catch((e: unknown) => logger.warn('Saved profile credential restoration failed', e));
+            return;
+        }
         const filenKeyStored = await stashFilenApiKey(newId, optionsToSave, undefined, credentials.write);
         // #385: carry the crypt overlay secrets from the edited profile to the
         // new id so the converted/duplicated profile can auto-unlock its overlay.
@@ -2680,6 +2726,10 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 // #389: the password now shown for the mode we switched to becomes
                 // the baseline for the "was it explicitly cleared?" check on Save.
                 editHydratedPasswordRef.current = switchCreds.password;
+                // Dosya's workspace is the WebDAV URL segment and the S3/native bucket.
+                const dosyaWorkspaceToCarry = oldGroup.id === 'dosya'
+                    ? (dosyaWorkspace(connectionParams.options) || (protocol === 'webdav' ? dosyaWorkspaceFromWebdavUrl(connectionParams.server) : undefined))
+                    : undefined;
                 if (providerId) {
                     const provider = getProviderById(providerId);
                     if (provider) {
@@ -2701,7 +2751,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             // An S3 mode takes its endpoint from the preset, never
                             // from the host of the mode being left (MEGA native ->
                             // MEGA S4 kept `mega.nz` with no region or endpoint).
-                            server: restored ? restored.server : (provider.defaults?.server || (newProtocol === 's3' ? '' : connectionParams.server) || ''),
+                            server: restored ? restored.server : (dosyaWebdavUrlForWorkspace(providerId === 'dosya-webdav' ? dosyaWorkspaceToCarry : undefined) || provider.defaults?.server || (newProtocol === 's3' ? '' : connectionParams.server) || ''),
                             username: switchCreds.username,
                             password: switchCreds.password,
                             options: restored ? (restored.options ?? {}) : {
@@ -2712,6 +2762,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                 webdavScheme: provider.defaults?.webdavScheme,
                                 verifyCert: provider.defaults?.verifyCert,
                                 allowCleartextStorage: provider.defaults?.allowCleartextStorage,
+                                ...(dosyaWorkspaceToCarry && oldGroup.id === 'dosya' && newProtocol === 's3' ? { bucket: dosyaWorkspaceToCarry } : {}),
                             },
                         });
                         return;
@@ -2733,12 +2784,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                     // wins; other protocols keep the current server as before.
                     server: restored
                         ? restored.server
-                        : newProtocol === 'opendrive'
-                            ? 'dev.opendrive.com'
-                            : connectionParams.server,
+                        : oldGroup.id === 'dosya' && newProtocol === 'dosya'
+                            ? 'api.dosya.dev'
+                            : newProtocol === 'opendrive'
+                                ? 'dev.opendrive.com'
+                                : connectionParams.server,
                     username: switchCreds.username,
                     password: switchCreds.password,
-                    options: restored ? (restored.options ?? {}) : {},
+                    options: restored ? (restored.options ?? {}) : (oldGroup.id === 'dosya' && newProtocol === 'dosya' && dosyaWorkspaceToCarry ? withDosyaWorkspace({}, dosyaWorkspaceToCarry) : {}),
                 });
                 return;
             }
@@ -3048,7 +3101,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
      * original is preserved), Convert (the original is replaced in slot
      * with a 10s Undo toast).
      */
-    const renderModeChangedFooter = () => (
+    const renderModeChangedFooter = () => {
+        const convertMissingPassword = modeConvertNeedsPassword(protocol, activeProviderId, connectionParams.password, connectionParams.options?.private_key_path);
+        return (
         <>
             <div className="flex flex-wrap gap-2 pt-2">
                 <button
@@ -3069,7 +3124,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 </button>
                 <button
                     onClick={handleConvertMode}
-                    disabled={loading || remotePathEscapesOverlay || overlaySaveBlocked}
+                    disabled={loading || remotePathEscapesOverlay || overlaySaveBlocked || convertMissingPassword}
                     className="flex-1 min-w-[140px] py-3 px-4 rounded-lg font-medium text-white bg-orange-600 hover:bg-orange-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                     title={t('connection.convertReplacesOriginal')}
                 >
@@ -3081,7 +3136,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 {t('connection.convertReplacesOriginal')}
             </p>
         </>
-    );
+        );
+    };
 
     /**
      * Renders the right column (paths + save + button) for the 2-column layout.
