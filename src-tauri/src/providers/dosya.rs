@@ -3904,21 +3904,27 @@ impl StorageProvider for DosyaProvider {
             )
             .await?;
         let created: ShareCreated = Self::json(resp, &abs).await?;
-        if let Some((asked_at, until)) = asked_until {
-            if let Some(why) = share_expiry_refusal(created.link.expires_at, asked_at, until) {
-                let revoked = match created.link.id.as_deref() {
-                    Some(link) => self.revoke_link(link, &abs).await.is_ok(),
-                    None => false,
-                };
-                let state = if revoked {
-                    "so it was revoked"
-                } else {
-                    "and it could not be revoked: remove it in Dosya"
-                };
-                return Err(ProviderError::ServerError(format!(
-                    "{abs}: Dosya made the share link {why}, {state}"
-                )));
-            }
+        let not_as_asked = asked_until
+            .and_then(|(asked_at, until)| {
+                share_expiry_refusal(created.link.expires_at, asked_at, until)
+            })
+            .or_else(|| {
+                (options.password.is_some() && !created.link.is_password_protected)
+                    .then(|| "without the password asked".to_string())
+            });
+        if let Some(why) = not_as_asked {
+            let revoked = match created.link.id.as_deref() {
+                Some(link) => self.revoke_link(link, &abs).await.is_ok(),
+                None => false,
+            };
+            let state = if revoked {
+                "so it was revoked"
+            } else {
+                "and it could not be revoked: remove it in Dosya"
+            };
+            return Err(ProviderError::ServerError(format!(
+                "{abs}: Dosya made the share link {why}, {state}"
+            )));
         }
         let url = created.link.url.filter(|u| !u.is_empty()).ok_or_else(|| {
             ProviderError::ServerError(format!("{abs}: Dosya made a share link without a URL"))
@@ -4197,6 +4203,9 @@ mod tests {
         /// The `expires_at` a new share link comes back with, in place of
         /// the one asked.
         share_expiry: Option<serde_json::Value>,
+        /// What the created link says of its password, in place of the
+        /// truth: a value, or nothing for `null`.
+        share_protected: Option<serde_json::Value>,
         /// A move keeps the old name whatever `name` asks.
         move_ignores_name: bool,
         /// A move answers `{ok}` alone, without the `name` it applied.
@@ -5148,11 +5157,16 @@ mod tests {
             .share_expiry
             .clone()
             .unwrap_or_else(|| b["expires_at"].clone());
-        reply(
-            201,
-            serde_json::json!({ "ok": true, "link": { "id": link,
-            "url": format!("https://dosya.dev/s/{link}"), "expires_at": expires_at } }),
-        )
+        let mut made = serde_json::json!({ "id": link,
+            "url": format!("https://dosya.dev/s/{link}"), "expires_at": expires_at });
+        let protected = fs
+            .share_protected
+            .clone()
+            .unwrap_or_else(|| b["password"].is_string().into());
+        if !protected.is_null() {
+            made["is_password_protected"] = protected;
+        }
+        reply(201, serde_json::json!({ "ok": true, "link": made }))
     }
 
     async fn revoke(
@@ -6702,6 +6716,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(provider.list_share_links("/a.txt").await.unwrap().len(), 2);
+    }
+
+    /// A link asked with a password never comes back open: one whose answer
+    /// does not say it is protected is revoked and the call fails.
+    #[tokio::test]
+    async fn a_share_link_without_the_password_asked_is_revoked_and_refused() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        let with_password = ShareLinkOptions {
+            password: Some("secret-pass".into()),
+            ..Default::default()
+        };
+        for said in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!(0),
+        ] {
+            state.lock().unwrap().share_protected = Some(said.clone());
+            let made = provider
+                .create_share_link("/a.txt", with_password.clone())
+                .await;
+            assert!(
+                matches!(made, Err(ProviderError::ServerError(ref m))
+                    if m.contains("without the password asked") && m.contains("so it was revoked")),
+                "{said}: {made:?}"
+            );
+        }
+        assert!(
+            state.lock().unwrap().links.iter().all(|l| l.2),
+            "a link was left open"
+        );
+        // Without a password asked nothing is expected of the answer.
+        provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .unwrap();
+        for said in [serde_json::json!(true), serde_json::json!(1)] {
+            state.lock().unwrap().share_protected = Some(said);
+            provider
+                .create_share_link("/a.txt", with_password.clone())
+                .await
+                .unwrap();
+        }
     }
 
     /// D6: an answer without `pagination` is read on until a short page;
