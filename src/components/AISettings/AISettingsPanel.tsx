@@ -708,6 +708,10 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                 includeMetadata: true,
             }));
 
+            // The list is about the server that was asked, not about one the user has typed since.
+            const current = settingsRef.current;
+            const live = current.providers.find(p => p.id === provider.id && p.type === provider.type && p.baseUrl === provider.baseUrl);
+            if (!live) return;
             if (metadata.length === 0) {
                 setTestResults((prev) => ({
                     ...prev,
@@ -716,12 +720,11 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                 return;
             }
 
-            const current = settingsRef.current;
             const existingNames = current.models.filter((m) => m.providerId === provider.id).map((m) => m.name);
             // Models saved before the server said what they can do learn it here,
             // unless the user has edited them.
             const known = current.models.map(model => model.providerId === provider.id
-                ? refreshUntouchedModel(model, provider, metadata.find(info => info.id === model.name)) : model);
+                ? refreshUntouchedModel(model, live, metadata.find(info => info.id === model.name)) : model);
             const added = metadata
                 .filter(info => !existingNames.includes(info.id))
                 .map((info, index) => resolveProviderModel(applyDiscoveredModelDefaults({
@@ -734,7 +737,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                         .replace(/\b\w/g, (c: string) => c.toUpperCase()),
                     isEnabled: true,
                     isDefault: existingNames.length === 0 && index === 0,
-                }) as AIModel, provider, info) as AIModel);
+                }) as AIModel, live, info) as AIModel);
             const models = [...known, ...added];
             if (JSON.stringify(models) !== JSON.stringify(current.models)) saveSettings({ ...current, models });
             setTestResults((prev) => ({
@@ -776,8 +779,9 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                     setIsPulling(false);
                     setPullProgress(null);
                     setPullModelName('');
-                    // Refresh model list
-                    detectOllamaModels(provider);
+                    // Refresh model list, of the provider as it is after the download
+                    const live = settingsRef.current.providers.find(p => p.id === provider.id && p.type === provider.type);
+                    if (live) detectOllamaModels(live);
                 }, 1500);
                 return;
             }

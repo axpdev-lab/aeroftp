@@ -4,7 +4,9 @@
 
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AISettingsPanel } from './AISettingsPanel';
 import { getDefaultAISettings, type AISettings } from '../../types/ai';
 import { updateAiSettingsBlob } from '../../utils/aiSettingsStore';
@@ -288,4 +290,55 @@ it('remembers that the user wrote Max Tokens, even at the value the app fills in
     // An emptied field, and a known name that brings its own value, are no choice.
     expect(await edit(['number', ''])).toEqual([4096, undefined]);
     expect(await edit(['number', '2048'], ['text', 'gpt-4o'])).toEqual([16384, undefined]);
+});
+
+describe('Detect while the provider changes', () => {
+    const saved = () => JSON.parse(backend.blob) as AISettings;
+    const type = async (input: HTMLInputElement, value: string) => {
+        await typeKey(input, value);
+        await act(async () => { input.focus(); input.blur(); });
+    };
+    const address = () => [...host.querySelectorAll('input')].find(input => input.value.startsWith('http://127.0.0.1'))!;
+    const click = async (text: string) => act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(text))!.click());
+
+    beforeEach(async () => {
+        await act(async () => root.unmount());
+        const settings = getDefaultAISettings();
+        settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'ollama', baseUrl: 'http://127.0.0.1:1',
+            isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+        settings.models = [];
+        backend.blob = JSON.stringify(settings);
+        root = createRoot(host);
+        await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+        await expand();
+    });
+
+    it.each([[false, ['own:7b']], [true, []]])('a list that lands after the address was edited is dropped: edited %s', async (edited, names) => {
+        let land = (_: unknown) => {};
+        backend.models = new Promise(resolve => { land = resolve; }) as unknown as unknown[];
+        await click('ai.settings.detectModels');
+        if (edited) await type(address(), 'http://127.0.0.1:2');
+        await act(async () => { land([{ id: 'own:7b', supportsTools: true }]); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+        expect(saved().models.map(model => model.name)).toEqual(names);
+        expect(saved().providers[0].baseUrl).toBe(`http://127.0.0.1:${edited ? 2 : 1}`);
+    });
+
+    it('after a download asks the server the provider has now', async () => {
+        let progress: ((event: { payload: unknown }) => void) | undefined;
+        vi.mocked(listen).mockImplementation((async (name: string, handler: typeof progress) => {
+            if (name.startsWith('ollama-pull-')) progress = handler;
+            return () => {};
+        }) as unknown as typeof listen);
+        backend.models = [{ id: 'own:7b', supportsTools: true }];
+        await typeKey(host.querySelector<HTMLInputElement>('input[placeholder="ai.settings.pullModelPlaceholder"]')!, 'own:7b');
+        await click('ai.settings.pull');
+        await until(() => !!progress);
+        await type(address(), 'http://127.0.0.1:2');
+        vi.mocked(invoke).mockClear();
+        await act(async () => progress!({ payload: { status: 'success', done: true } }));
+        await until(() => saved().models.length > 0);
+        const asked = vi.mocked(invoke).mock.calls.filter(([command]) => command === 'ai_list_models').map(([, args]) => (args as { baseUrl: string }).baseUrl);
+        expect(asked).toEqual(['http://127.0.0.1:2']);
+    });
 });
