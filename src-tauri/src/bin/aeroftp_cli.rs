@@ -5958,6 +5958,9 @@ enum CryptCommands {
         /// server refuses and nothing is written. A copy of the old marker
         /// that cannot be deleted afterwards is an error: it still opens with
         /// the revoked slot.
+        /// A copy that the server keeps in its trash (Dosya, for one)
+        /// or among the file versions is not reached: it too still opens with
+        /// the revoked slot until it is purged there.
         #[arg(long)]
         allow_non_atomic: bool,
     },
@@ -5994,6 +5997,9 @@ enum CryptCommands {
         /// server refuses and nothing is written. A copy of the old marker
         /// that cannot be deleted afterwards is an error: it still opens with
         /// the old factor.
+        /// A copy that the server keeps in its trash (Dosya, for one)
+        /// or among the file versions is not reached: it too still opens with
+        /// the old factor until it is purged there.
         #[arg(long)]
         allow_non_atomic: bool,
     },
