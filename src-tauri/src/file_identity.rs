@@ -17,9 +17,15 @@ use crate::transfer_dag::checkpoint::held_file_id;
 use std::fs::{File, Metadata};
 use std::path::Path;
 
-/// Whether `path` names the open file `file`; `None` where nobody can say.
+/// Whether `path` names the open file `file`, a regular one; `None` where
+/// nobody can say.
 pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
-    let named = match File::open(path) {
+    let mut options = File::options();
+    options.read(true);
+    // A pipe put there meanwhile would be waited for until someone writes it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let named = match options.open(path) {
         Ok(named) => named,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
         // Removed, and named until its last handle closes: `file` was just
@@ -29,6 +35,9 @@ pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<boo
         }
         Err(e) => return Err(e),
     };
+    if !named.metadata()?.is_file() {
+        return Ok(Some(false));
+    }
     if number_of(&named)
         .zip(number_of(file))
         .is_some_and(|(named, held)| named == held)
@@ -262,21 +271,17 @@ mod tests {
     /// another put there or not.
     #[test]
     fn another_number_is_another_file_only_where_the_disk_keeps_it() {
-        let (known, unknown) = (Some(false), None);
-        for (case, volume, itself, moved) in [
-            ("a disk that keeps the numbers", None, Some(true), known),
-            ("no numbers", Some(&NO_FILE_ID_HERE), unknown, unknown),
-            ("made up numbers", Some(&NEW_FILE_ID_HERE), unknown, unknown),
+        for (case, volume, itself) in [
+            ("the disk of this test", None, Some(true)),
+            ("no numbers", Some(&NO_FILE_ID_HERE), None),
+            ("made up numbers", Some(&NEW_FILE_ID_HERE), None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("record");
             std::fs::write(&path, "held").unwrap();
             let held = File::open(&path).unwrap();
-            assert!(
-                keeps_numbers_of(&held),
-                "setup: this disk is not one of the list"
-            );
             let _volume = volume.map(VolumeIs::new);
+            let moved = keeps_numbers_of(&held).then_some(false);
             let names = || path_names(&path, &held).unwrap();
             assert_eq!(names(), itself, "{case}: itself");
             std::fs::rename(&path, dir.path().join("moved")).unwrap();
@@ -284,6 +289,55 @@ mod tests {
             std::fs::write(&path, "another").unwrap();
             assert_eq!(names(), moved, "{case}: another file");
         }
+    }
+
+    /// CodeRabbit 5052569099 on #1789: the tests here run on any disk, listed
+    /// or not. The list itself is told which one it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_listed_disk_keeps_the_numbers() {
+        let mut stat = rustix::fs::statfs("/").unwrap();
+        for (disk, kind, keeps) in [
+            ("ext4", 0xEF53_u32, true),
+            ("Btrfs", 0x9123_683E, true),
+            ("tmpfs", 0x0102_1994, true),
+            ("FAT", 0x4D44, false),
+            ("exFAT", 0x2011_BAB0, false),
+            ("overlayfs", 0x794C_7630, false),
+            ("NFS", 0x6969, false),
+            ("FUSE", 0x6573_5546, false),
+        ] {
+            stat.f_type = kind as _;
+            assert_eq!(disk_keeps_numbers(&stat), keeps, "{disk}");
+        }
+    }
+
+    /// CodeRabbit 5052569093 on #1789: a pipe put at the name of a temporary
+    /// held a cancelled download, and one about to publish, for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_the_file_and_is_not_waited_for() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "held").unwrap();
+        let held = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a string that ends with a zero, alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| tell.send(path_names(&path, &held).unwrap()).unwrap());
+            let named = told.recv_timeout(std::time::Duration::from_secs(5)).ok();
+            if named.is_none() {
+                // Someone to write it lets the look that waits go.
+                let mut writer = File::options();
+                writer.write(true).custom_flags(libc::O_NONBLOCK);
+                let _ = writer.open(&path);
+            }
+            assert_eq!(named, Some(Some(false)), "None: it waits for the pipe");
+        });
     }
 
     /// CodeRabbit 5051091377 on #1789: a removed file is no path's file, also
@@ -345,17 +399,19 @@ mod tests {
     }
 
     /// A link has the number of its own disk, and one that leads nowhere has
-    /// one all the same.
+    /// one all the same, where that disk keeps them.
     #[cfg(unix)]
     #[test]
     fn a_number_is_given_only_where_the_disk_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
+        let kept = keeps_numbers(dir.path());
         let (file, link) = (dir.path().join("file"), dir.path().join("link"));
         std::fs::write(&file, "").unwrap();
         std::os::unix::fs::symlink("nowhere", &link).unwrap();
         for path in [&file, &link] {
             let meta = std::fs::symlink_metadata(path).unwrap();
-            assert!(kept_number(path, &meta).is_some(), "{}", path.display());
+            let number = kept_number(path, &meta);
+            assert_eq!(number.is_some(), kept, "{}", path.display());
             let _volume = VolumeIs::new(&NEW_FILE_ID_HERE);
             assert!(kept_number(path, &meta).is_none(), "{}", path.display());
         }
