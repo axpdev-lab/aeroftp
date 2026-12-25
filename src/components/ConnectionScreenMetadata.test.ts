@@ -466,6 +466,34 @@ describe('A 4shared sign-in of the connection form', () => {
     });
 });
 
+describe('An address the user completes', () => {
+    const openWebDav = async (providerId: string, host: string) => {
+        profiles = [{ id: 'edited', name: 'Account', host, port: 443, username: 'me@example.com', protocol: 'webdav', providerId, password: 'fixture-password' } as ServerProfile];
+        await renderEditor();
+        return [...container.querySelectorAll<HTMLInputElement>('input')].find(input => input.value === host);
+    };
+
+    it('is an open field of the Dosya WebDAV form, with its help and nothing under Advanced', async () => {
+        const server = await openWebDav('dosya-webdav', 'https://api.dosya.dev/webdav/');
+        expect(server, 'server field').toBeDefined();
+        expect(server!.readOnly || server!.disabled).toBe(false);
+        expect(container.textContent).toContain('/webdav/<workspace id or name>/All/');
+        const full = 'https://api.dosya.dev/webdav/ws_1/All/';
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(server, full);
+            server!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => button('common.save').click());
+        expect(profiles[0].host).toBe(full);
+        expect([...container.querySelectorAll('button')].some(b => b.textContent?.trim() === 'protocol.advanced')).toBe(false);
+    });
+
+    it('stays under Advanced for a preset that manages its address', async () => {
+        expect(await openWebDav('koofr', 'https://app.koofr.net/dav/Koofr')).toBeUndefined();
+        expect(button('protocol.advanced')).toBeDefined();
+    });
+});
+
 describe('IntroHub form drafts across tab switches', () => {
     async function openHub() {
         profiles = ['First', 'Second'].map((name, index) => ({

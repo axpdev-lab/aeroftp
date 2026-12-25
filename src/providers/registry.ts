@@ -1827,6 +1827,7 @@ export const PROVIDERS: ProviderConfig[] = [
         icon: 'Cloud',
         color: '#16A34A',
         stable: true,
+        serverCompletedByUser: true,
         fields: [
             {
                 ...COMMON_FIELDS.server,
