@@ -1835,11 +1835,13 @@ impl CloudService {
         self.reconcile_fallback_preserved_backups(config, true)
     }
 
-    pub(super) fn emit_completion_events(
+    /// `all_compared`: see [`Self::cycle_payload`].
+    pub(super) async fn emit_completion_events(
         &self,
         config: &CloudConfig,
         result: &SyncOperationResult,
         complete: bool,
+        all_compared: bool,
     ) {
         let Some(app) = &self.app_handle else {
             return;
@@ -1862,7 +1864,8 @@ impl CloudService {
         }
         let _ = app.emit(
             "cloud_sync_complete",
-            Self::completion_payload(config, result, complete, &preserved),
+            self.cycle_payload(config, result, complete, all_compared, &preserved)
+                .await,
         );
     }
 
@@ -5128,6 +5131,7 @@ impl CloudService {
         let mut last_status_update = std::time::Instant::now();
         let status_interval = std::time::Duration::from_millis(500);
         let mut ahead = bulk::BulkAhead::new(plan.update_policy);
+        let mut all_compared = true;
         for (index, comparison) in comparisons.iter().enumerate() {
             // Update progress (throttled)
             let is_last = index == comparisons.len() - 1;
@@ -5178,6 +5182,7 @@ impl CloudService {
                         result
                             .errors
                             .push("Sync aborted: re-authorization required".to_string());
+                        all_compared = false;
                         break;
                     }
                 }
@@ -5254,7 +5259,9 @@ impl CloudService {
             &config,
             &result,
             plan.inventory_complete && result.errors.is_empty(),
-        );
+            all_compared && plan.inventory_complete,
+        )
+        .await;
 
         Ok(result)
     }
@@ -5304,6 +5311,28 @@ impl CloudService {
                 .collect();
             value["preserved_backups"] = serde_json::Value::Array(items);
         }
+        value
+    }
+
+    /// [`Self::completion_payload`] with the files the cycle left as conflicts,
+    /// by name: the panel keeps those of each pair until they are settled.
+    /// `all_compared`: the cycle went through the whole pair, on listings with
+    /// nothing missing, so a file it does not name is no conflict any more.
+    async fn cycle_payload(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        complete: bool,
+        all_compared: bool,
+        preserved_backups: &[(String, String)],
+    ) -> serde_json::Value {
+        let mut value = Self::completion_payload(config, result, complete, preserved_backups);
+        let conflicts = self.conflicts.read().await;
+        value["conflict_paths"] = conflicts
+            .iter()
+            .map(|conflict| conflict.relative_path.as_str())
+            .collect();
+        value["conflicts_complete"] = all_compared.into();
         value
     }
 

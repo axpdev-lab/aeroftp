@@ -1712,7 +1712,8 @@ impl CloudService {
             })
             .await;
         }
-        self.emit_completion_events(&config, &result, false);
+        self.emit_completion_events(&config, &result, false, false)
+            .await;
         Ok((IncrementalRun::Done(result, failed), saved))
     }
 

@@ -1204,6 +1204,48 @@ async fn a_file_changed_on_both_sides_is_a_conflict_not_an_upload() {
     assert_eq!(saved.files["doc.txt"].size, 2, "the baseline stays");
 }
 
+/// The panel keeps the conflicts of each pair from what the event names: the
+/// files, whether the cycle went through the whole pair, and the pair in the
+/// form `pairOfScope` and `isScopeOf` read in `CloudPanel.tsx`.
+#[tokio::test]
+async fn the_event_of_a_cycle_names_its_conflicts_and_its_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let config = CloudConfig {
+        server_profile: "nas".to_string(),
+        ..pair(root.path())
+    };
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "doc.txt", b"v1");
+    synced(&mut index, &remote, root.path(), "fine.txt", b"v1");
+    std::fs::write(root.path().join("doc.txt"), b"local edit").unwrap();
+    std::fs::write(root.path().join("fine.txt"), b"local edit").unwrap();
+    remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let plan = work(prep(&config, &index, &["doc.txt", "fine.txt"]));
+    let (run, _) = svc
+        .execute_incremental(&mut remote, plan, None)
+        .await
+        .expect("the pass runs");
+    let (result, _) = done(run);
+    assert_eq!((result.conflicts, result.uploaded), (1, 1));
+
+    let quick = svc.cycle_payload(&config, &result, false, false, &[]).await;
+    assert_eq!(quick["conflict_paths"], serde_json::json!(["doc.txt"]));
+    assert_eq!(quick["conflicts_complete"], false);
+    assert_eq!(quick["file_details"][0]["path"], "fine.txt");
+    let scope: serde_json::Value =
+        serde_json::from_str(quick["review_scope"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        scope,
+        serde_json::json!([null, "nas", root.path(), "/remote"])
+    );
+    let full = svc.cycle_payload(&config, &result, true, true, &[]).await;
+    assert_eq!(full["conflicts_complete"], true);
+}
+
 #[tokio::test]
 async fn one_way_update_incremental_bulk_keeps_newer_files_and_propagates_deletes() {
     for bulk in [false, true] {

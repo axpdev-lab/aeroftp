@@ -143,6 +143,118 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'paused' } }));
         expect(host.querySelector('.status-text')!.textContent).toContain('cloud.paused');
     });
+    describe('the green check after a quick pass', () => {
+        // The configuration of `mount`, as `completion_payload` names it.
+        const scopeOf = (local: string, id: string | null = null, profile = 'nas') => JSON.stringify([id, profile, local, '/remote']);
+        const MAIN = scopeOf('/local');
+        const pair = (local: string, enabled = true) => ({ id: local, enabled, server_profile: 'nas', local_path: local, remote_path: '/remote' });
+        const open = async (pairs: unknown[] = [], remote_folder = '/remote') => {
+            await mount(pairs);
+            const base = mocks.invoke.getMockImplementation()!;
+            let listed = pairs;
+            mocks.invoke.mockImplementation(async (command: string) => {
+                if (command === 'get_cloud_config') return { ...await base(command) as object, server_profile: 'nas', remote_folder };
+                if (command === 'get_cloud_status') return { type: 'idle' };
+                if (command === 'get_cloud_pairs_config') return { pairs: listed };
+                return base(command);
+            });
+            await React.act(async () => mocks.closePairsEditor!());
+            return async (next: unknown[]) => { listed = next; await React.act(async () => mocks.closePairsEditor!()); };
+        };
+        // A cycle as the backend reports it: its own status first, then the event.
+        const cycle = async (scope: string, { conflicts = [], moved = [], errors = [], complete = false, aborted = false }: {
+            conflicts?: string[]; moved?: string[]; errors?: string[]; complete?: boolean; aborted?: boolean;
+        }) => {
+            const result = {
+                uploaded: moved.length, downloaded: 0, skipped: 0, deleted: 0, conflicts: conflicts.length, errors, skipped_details: [],
+                file_details: moved.map(path => ({ path, direction: 'upload', size: 1 })),
+            };
+            await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: conflicts.length > 0
+                ? { type: 'has_conflicts', count: conflicts.length }
+                : errors.length > 0 ? { type: 'error', message: `${errors.length} errors during sync` } : { type: 'idle' } }));
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                ...result, review_scope: scope, review_inventory_complete: complete && errors.length === 0,
+                conflict_paths: conflicts, conflicts_complete: complete && !aborted,
+            } }));
+            // The worker's own event, which names no pair.
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: result }));
+        };
+        const icon = () => host.querySelector('.status-indicator')!.className.replace('status-indicator ', '');
+        const text = () => host.querySelector('.status-text')!.textContent!;
+        const green = () => icon() === 'status-idle' && text().includes('cloud.synced');
+
+        it('stays away while a conflict found before is open, and comes back when a full cycle no longer finds it', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt', 'b.txt'], complete: true });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            expect(text()).toContain('cloud.conflictsCount');
+            // A cycle cut short did not look at every file.
+            await cycle(MAIN, { complete: true, aborted: true });
+            expect(green()).toBe(false);
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('comes back at the quick pass that moves the last conflicted file', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt', 'b.txt'] });
+            await cycle(MAIN, { moved: ['a.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { moved: ['b.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('is shown after a pass without conflicts, as before', async () => {
+            await open();
+            await cycle(MAIN, { moved: ['a.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('does not mix the pairs, and drops the conflicts of one removed or turned off', async () => {
+            const list = await open([pair('/one'), pair('/two')]);
+            await cycle(scopeOf('/one'), { conflicts: ['same.txt'], complete: true });
+            // The other pair moves a file of the same name, then scans clean.
+            await cycle(scopeOf('/two'), { moved: ['same.txt'] });
+            await cycle(scopeOf('/two'), { complete: true });
+            expect(icon()).toBe('status-has_conflicts');
+            await list([pair('/one', false), pair('/two')]);
+            expect(green()).toBe(true);
+            await list([pair('/one'), pair('/two')]);
+            expect(icon()).toBe('status-has_conflicts');
+            await list([pair('/two')]);
+            expect(green()).toBe(true);
+        });
+
+        it('lets a background cycle settle what Sync Now found on the same folders', async () => {
+            await open([pair('/local')]);
+            await cycle(scopeOf('/local', 'srv_"1"'), { conflicts: ['a.txt'], complete: true });
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('knows the pair whose saved folder is still under the login folder', async () => {
+            await open([], '~/docs');
+            await cycle(JSON.stringify([null, 'nas', '/local', '/home/me/docs']), { conflicts: ['a.txt'], complete: true });
+            await cycle(JSON.stringify([null, 'nas', '/local', '/home/me/docs']), { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+        });
+
+        it('stays away while an error of an earlier cycle is open, until its file is sent or a full cycle ends', async () => {
+            await open();
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(green()).toBe(false);
+            expect(host.textContent).toContain('bad.txt: refused');
+            await cycle(MAIN, { moved: ['bad.txt'] });
+            expect(green()).toBe(true);
+            expect(host.textContent).not.toContain('bad.txt: refused');
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+    });
     it('keeps per-pair warnings across partial watcher events and retires only a complete inventory', async () => {
         await mount([]);
         const complete = async (scope: string | undefined, entries: string[], inventory: boolean) => {
@@ -1668,7 +1780,7 @@ describe('every reply applied belongs to the operation that asked', () => {
 
     it('CloudPanel', () => expectEveryAwaitGuarded('CloudPanel', panelSource, [
         ["cfg = await invoke<CloudConfig>('get_cloud_config');", 'if (superseded()) return;'],
-        ["const pairs = await invoke<{ pairs: unknown[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
+        ["const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
         ["const sts = await invoke<CloudSyncStatus>('get_cloud_status');", 'if (disowned()) return;'],
         ['await startBackgroundSync();', ASKED],
         ["const result = await invoke<string>('trigger_cloud_sync');", ASKED],
