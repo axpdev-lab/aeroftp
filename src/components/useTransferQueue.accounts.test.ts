@@ -153,6 +153,7 @@ describe('a folder still running when another account comes in', () => {
     });
     let hook: ReturnType<typeof useTransferEvents>;
     let listedAt = 0;
+    const counted: string[] = [];
 
     beforeEach(async () => {
         const quiet = { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null };
@@ -163,11 +164,12 @@ describe('a folder still running when another account comes in', () => {
                 transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => { listedAt = Date.now(); told.push('refresh'); },
                 remoteRefreshStartedAt: () => listedAt,
                 loadLocalFiles: () => told.push('refresh'), currentLocalPath: '/home/a', currentRemotePath: '/a',
-                onTransferStart: () => told.push('open'),
+                onTransferStart: () => told.push('open'), onTransferComplete: ({ direction, bytes }: { direction: string; bytes: number }) => counted.push(`${direction} ${bytes}`),
             } as unknown as Parameters<typeof useTransferEvents>[0]);
             return null;
         };
         told.length = 0;
+        counted.length = 0;
         listedAt = 0;
         await act(async () => root.render(createElement(Window)));
         await change(() => queue.setAccount(ANNA));
@@ -431,6 +433,19 @@ describe('a folder still running when another account comes in', () => {
             expect(await refreshes(BRUNO)).toBe(0);
             await change(() => queue.setAccount(undefined));
             expect(await refreshes(BRUNO), 'nor later').toBe(0);
+        });
+
+        it('counts in the used space what the same account sent during a lock', async () => {
+            for (const back of [ANNA, BRUNO]) {
+                await change(() => queue.setAccount(ANNA));
+                counted.length = 0;
+                await emit('start', `up-${back}`, 'up', undefined, { direction: 'upload' });
+                await change(() => queue.setAccount(undefined));
+                await emit('complete', `up-${back}`, 'up', undefined, { direction: 'upload', progress: { total: 7 } });
+                expect(counted, 'nobody is there yet').toEqual([]);
+                await change(() => queue.setAccount(back));
+                expect(counted).toEqual(back === ANNA ? ['upload 7'] : []);
+            }
         });
 
         it('refreshes for the first account what ended while it was being created', async () => {

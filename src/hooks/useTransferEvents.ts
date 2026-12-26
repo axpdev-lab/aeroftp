@@ -221,9 +221,11 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   const pendingLogAccounts = useRef<Map<string, number | null | undefined>>(new Map());
   // The account the card, its timers and the deferred refresh are for.
   const cardAccount = useRef(options.transferQueue.rowAccount);
-  // While the account is not known: the last one that was, and which lists to
-  // refresh when it comes back.
-  const awayFrom = useRef<{ account: number | null; remote: boolean; local: boolean } | null>(null);
+  // While the account is not known: the last one that was, which lists to
+  // refresh and which transfers to count in the used space when it comes back.
+  const awayFrom = useRef<{
+    account: number | null; remote: boolean; local: boolean; completed: { direction: string; bytes: number }[];
+  } | null>(null);
   const remoteRefreshAskedAt = useRef(0);
   // transfer_id -> logId of the failure line finalized for that transfer when
   // its invoke rejected before its `start` arrived (invoke-reject-before-start
@@ -306,7 +308,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     }
     const away = awayFrom.current;
     awayFrom.current = now !== undefined || before === undefined ? null : {
-      account: before, local: false,
+      account: before, local: false, completed: [],
       remote: remoteRefreshAskedAt.current > (optRef.current.remoteRefreshStartedAt?.() ?? 0),
     };
     remoteRefreshAskedAt.current = 0;
@@ -315,6 +317,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     if (away && (away.account === now || away.account === null)) {
       if (away.remote) refreshRemoteSoon();
       if (away.local) optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
+      for (const info of away.completed) optRef.current.onTransferComplete?.(info);
     }
     if (before === undefined) return false;
     const waiting = [...pendingFileLogIds.current.values()].flat();
@@ -763,6 +766,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (quiet && away && away.account === owner) {
         optRef.current.loadRemoteFiles = () => { away.remote = true; };
         optRef.current.loadLocalFiles = () => { away.local = true; };
+        optRef.current.onTransferComplete = info => { away.completed.push(info); };
       }
       try {
         onTransferEvent(event, row);
