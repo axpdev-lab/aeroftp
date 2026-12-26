@@ -8974,7 +8974,8 @@ mod tests {
         let app = axum::Router::new().fallback(axum::routing::any(
             move |uri: axum::http::Uri| async move {
                 let record = serde_json::json!({ "id": "T", "attributes": attributes });
-                let (status, body) = match (uri.path(), lists) {
+                let path = uri.path().trim_start_matches("/workdrive/api/v1");
+                let (status, body) = match (path, lists) {
                     ("/teams", Some([first, _])) => (first.0, first.1.to_string()),
                     ("/teams", None) => (status, serde_json::json!({"data": [record]}).to_string()),
                     ("/users/U/teams", lists) => {

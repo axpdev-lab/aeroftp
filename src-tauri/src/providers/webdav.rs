@@ -9195,6 +9195,9 @@ fn failed_quota_props(xml: &str) -> [Option<StatusCode>; 2] {
             },
             Ok(Event::Empty(ref e)) => name(&mut named, &local_name(e.name().as_ref())),
             Ok(Event::Text(ref e)) if in_status => status.push_str(e.as_ref()),
+            Ok(Event::GeneralRef(ref e)) if in_status => {
+                status.extend(super::xml_text::xml_entity_to_str(e.as_ref()));
+            }
             Ok(Event::End(ref e)) => match local_name(e.name().as_ref()).as_str() {
                 "status" => in_status = false,
                 "propstat" => {
@@ -9333,6 +9336,8 @@ mod tests {
         for (props, status) in [
             (EMPTY, "500 Internal Server Error"),
             (EMPTY, "503 Service Unavailable"),
+            // The same status with a digit written as a character reference.
+            (EMPTY, "50&#51; Service Unavailable"),
             // The figure of a failed property is not read either.
             (USED, "500 Internal Server Error"),
         ] {
