@@ -9779,7 +9779,9 @@ impl StorageProvider for S3Provider {
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
-                let body = response.text().await.unwrap_or_default();
+                // Only for the message: a server that sends it slowly, or
+                // never ends it, does not hold the refusal back.
+                let body = super::error_body_excerpt(response, 16 * 1024).await;
                 let message = format_s3_error(
                     "Open folder failed",
                     status,
@@ -13394,6 +13396,33 @@ mod tests {
         for query in &queries[2..] {
             assert!(query.contains("prefix=top/"), "{query}");
         }
+    }
+
+    /// The body of a refusal is only for its message: one that never ends does
+    /// not keep the folder opening.
+    #[tokio::test]
+    async fn a_refused_s3_folder_does_not_wait_for_a_body_that_never_ends() {
+        let app = axum::Router::new().fallback(|| async {
+            use futures_util::StreamExt;
+            let start = bytes::Bytes::from_static(b"<Error><Code>AccessDenied</Code>");
+            let body = futures_util::stream::iter([Ok::<_, std::io::Error>(start)])
+                .chain(futures_util::stream::pending());
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::body::Body::from_stream(body),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut p = make_provider(Some(&format!("http://{addr}")));
+        p.connected = true;
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(30), p.cd("/cloud")).await;
+        server.abort();
+        assert!(
+            matches!(&opened, Ok(Err(ProviderError::ServerError(e))) if e.contains("403")),
+            "{opened:?}"
+        );
     }
 
     /// A refused folder is not a missing one: the folder picker of AeroCloud
