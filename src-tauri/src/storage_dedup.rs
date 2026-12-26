@@ -980,8 +980,8 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
 
     #[derive(Default)]
     struct Bucket {
-        used: Option<u64>,
-        total: Option<u64>,
+        used: u64,
+        total: u64,
         protocol_classes: BTreeMap<ProtocolClass, ()>,
     }
 
@@ -1000,24 +1000,20 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
 
         let entry = buckets.entry(key).or_default();
         entry.protocol_classes.insert(class, ());
-        if let (Some(u), Some(t)) = (p.used, p.total) {
-            if t > 0 {
-                entry.used = Some(entry.used.unwrap_or(0).max(u));
-                entry.total = Some(entry.total.unwrap_or(0).max(t));
-            }
-        }
+        // One profile may know the used space and another the total of the
+        // same storage.
+        entry.used = entry.used.max(p.used.unwrap_or(0));
+        entry.total = entry.total.max(p.total.unwrap_or(0));
     }
 
     let mut total_used: u128 = 0;
     let mut total_total: u128 = 0;
     let mut deduped_quota_count: usize = 0;
     for bucket in buckets.values() {
-        if let (Some(u), Some(t)) = (bucket.used, bucket.total) {
-            if t > 0 {
-                total_used += u as u128;
-                total_total += t as u128;
-                deduped_quota_count += 1;
-            }
+        if bucket.total > 0 {
+            total_used += bucket.used as u128;
+            total_total += bucket.total as u128;
+            deduped_quota_count += 1;
         }
     }
 
@@ -1041,12 +1037,10 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
             let Some(bucket) = buckets.get(key) else {
                 continue;
             };
-            if let (Some(u), Some(t)) = (bucket.used, bucket.total) {
-                if t > 0 {
-                    class_used += u as u128;
-                    class_total += t as u128;
-                    class_quota_count += 1;
-                }
+            if bucket.total > 0 {
+                class_used += bucket.used as u128;
+                class_total += bucket.total as u128;
+                class_quota_count += 1;
             }
         }
         breakdown.push(ProtocolBreakdownRow {
@@ -1442,6 +1436,37 @@ mod tests {
         let summary = aggregate(&profiles);
         assert_eq!(summary.profiles, 2);
         assert_eq!(summary.unique_count, 2);
+    }
+
+    /// A scan gives the used space without a total, a manual total comes
+    /// without a reading, and both can be of one storage.
+    #[test]
+    fn the_used_space_and_the_total_of_one_storage_are_joined() {
+        let sftp = |id, used, total| p(id, "sftp", None, "nas.local", 22, "axp", used, total);
+        let read = |profiles: &[ProfileView<'_>]| {
+            let summary = aggregate(profiles);
+            assert_eq!(summary.unique_count, 1);
+            let class = &summary.by_protocol_class[0];
+            let figures = (
+                summary.total_used,
+                summary.total_total,
+                summary.deduped_quota_count,
+            );
+            assert_eq!((class.used, class.total, class.quota_count), figures);
+            figures
+        };
+        let capped = sftp("b", None, Some(1000));
+        for no_total in [None, Some(0)] {
+            let scanned = sftp("a", Some(700), no_total);
+            for profiles in [
+                [scanned.clone(), capped.clone()],
+                [capped.clone(), scanned.clone()],
+            ] {
+                assert_eq!(read(&profiles), (700, 1000, 1), "{profiles:?}");
+            }
+            assert_eq!(read(&[scanned]), (0, 0, 0), "no total, no sum");
+        }
+        assert_eq!(read(&[capped]), (0, 1000, 1), "a manual total alone");
     }
 
     #[test]
