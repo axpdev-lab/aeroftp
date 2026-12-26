@@ -9780,13 +9780,14 @@ impl StorageProvider for S3Provider {
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 let body = response.text().await.unwrap_or_default();
-                Err(ProviderError::ServerError(format_s3_error(
+                let message = format_s3_error(
                     "Open folder failed",
                     status,
                     &body,
                     retry_header.as_deref(),
                     &self.sent_secrets(),
-                )))
+                );
+                Err(ProviderError::ServerError(message))
             }
         }
     }
