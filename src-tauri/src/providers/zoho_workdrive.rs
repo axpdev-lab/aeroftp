@@ -5266,14 +5266,17 @@ impl StorageProvider for ZohoWorkdriveProvider {
                 let raw: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
                     ProviderError::Other(format!("Parse error: {}", super::json_parse_error(&e)))
                 })?;
-                // In a list without this team every figure is of another one.
-                let quota_source = match raw.get("data").and_then(|data| data.as_array()) {
-                    Some(teams) => teams.iter().find(|team| {
-                        team.get("id").and_then(|id| id.as_str()) == Some(team_id.as_str())
-                    }),
-                    None => Some(&raw),
+                // Neither address names this team, so without its id every
+                // figure is of another one, in a list as in a single record.
+                let teams = match raw.get("data") {
+                    Some(serde_json::Value::Array(teams)) => teams.as_slice(),
+                    Some(team) => std::slice::from_ref(team),
+                    None => &[],
                 };
-                if let Some(source) = quota_source {
+                let this_team = teams.iter().find(|team| {
+                    team.get("id").and_then(|id| id.as_str()) == Some(team_id.as_str())
+                });
+                if let Some(source) = this_team {
                     used = find_byte_amount_by_keys(source, ZOHO_USED_QUOTA_KEYS).or(used);
                     total =
                         find_byte_amount_by_keys(source, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(total);
@@ -9081,7 +9084,8 @@ mod tests {
     }
 
     /// The first figure of the answer was read when this team was not in the
-    /// list, so the card showed the space of another team.
+    /// list, or when the answer was the record of a single team, so the card
+    /// showed the space of another team.
     #[tokio::test]
     async fn the_figures_of_another_team_are_not_read() {
         let read = |lists| {
@@ -9090,9 +9094,26 @@ mod tests {
         };
         assert_eq!(read([OTHERS, OTHERS]).await.unwrap(), (26, 0, 0));
         assert_eq!(read([OTHERS, LISTED]).await.unwrap(), (26, 100, 74));
-        // An answer that is no list speaks of the team that was asked.
-        const ALONE: (u16, &str) = (200, r#"{"data":{"attributes":{"storage_quota":100}}}"#);
+        const ALONE: (u16, &str) = (
+            200,
+            r#"{"data":{"id":"T","attributes":{"storage_quota":100}}}"#,
+        );
+        const OTHER: (u16, &str) = (
+            200,
+            r#"{"data":{"id":"A","attributes":{"storage_used":7,"storage_quota":100}}}"#,
+        );
+        const UNNAMED: (u16, &str) = (
+            200,
+            r#"{"data":{"attributes":{"storage_used":7,"storage_quota":100}}}"#,
+        );
         assert_eq!(read([ALONE, REFUSED]).await.unwrap(), (26, 100, 74));
+        assert_eq!(read([REFUSED, ALONE]).await.unwrap(), (26, 100, 74));
+        for single in [OTHER, UNNAMED] {
+            let own = read([REFUSED, single]).await;
+            assert_eq!(own.unwrap(), (26, 0, 0), "{single:?}");
+            let next = read([single, LISTED]).await;
+            assert_eq!(next.unwrap(), (26, 100, 74), "{single:?}");
+        }
     }
 
     /// A WorkDrive file can carry several external links, and the Manage
