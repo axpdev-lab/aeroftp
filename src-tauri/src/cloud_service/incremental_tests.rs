@@ -2649,7 +2649,7 @@ async fn filen_bridge_incremental_folder_is_not_probed_as_an_object() {
 #[test]
 fn the_emblem_follows_what_a_pass_leaves_out() {
     run_with_isolated_sync_index(|| async {
-        use crate::sync_badge::{register_sync_root, set_left_out, status_for_test};
+        use crate::sync_badge::{set_left_out, status_for_test, track_sync_root_for_test};
         let root = tempfile::tempdir().unwrap();
         let config = CloudConfig {
             pair_id: Some(uuid::Uuid::new_v4().to_string()),
@@ -2666,7 +2666,7 @@ fn the_emblem_follows_what_a_pass_leaves_out() {
         for name in ["album/new.jpg", "album/old.jpg", "single.txt"] {
             std::fs::write(root.path().join(name), name).unwrap();
         }
-        register_sync_root(root.path().to_path_buf()).await;
+        track_sync_root_for_test(root.path());
         let id = config.pair_id.as_deref();
         set_left_out(id, root.path(), ["earlier"].into_iter());
         let status = |path: &str| status_for_test(&root.path().join(path));

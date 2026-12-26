@@ -1219,6 +1219,15 @@ pub(crate) fn add_left_out<'a>(
     tracker.add_left_out(pair, root, paths);
 }
 
+/// The part of [`register_sync_root`] that stays in this process. On Windows
+/// the rest registers a real cloud folder for the user, which no ordinary test
+/// may do: the disk stays under the cloud filter until Windows restarts.
+#[cfg(test)]
+pub(crate) fn track_sync_root_for_test(root: &Path) {
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.add_sync_root(root.to_path_buf());
+}
+
 /// What a file manager is told of `path`.
 #[cfg(test)]
 pub(crate) fn status_for_test(path: &Path) -> &'static str {
