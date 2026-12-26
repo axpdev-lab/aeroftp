@@ -15,7 +15,9 @@
 //! later one. Its date is read again right after the writer has closed it: some
 //! disks settle it only then ([`Publication::publish_and_close`]).
 //!
-//! A download the user asked for states nothing and replaces the file as always.
+//! A download the user asked for states nothing and replaces the file as always,
+//! except where a run that still goes on has a statement: a file changed since is
+//! then kept until the run has ended.
 //! The register is one for the process, not a task-local: the last step of a
 //! download can run in another task or on the blocking pool.
 //!
