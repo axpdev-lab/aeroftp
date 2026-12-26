@@ -8032,10 +8032,22 @@ impl StorageProvider for WebDavProvider {
         }
 
         let xml = response.text().await.map_http_err(body_read_error)?;
-        if let Some(status) = failed_quota_status(&xml) {
+        let [used_failed, limit_failed] = failed_quota_props(&xml);
+        if let Some(status) = used_failed.or(limit_failed.filter(|s| !refused_for_good(*s))) {
             return Err(quota_refusal(status));
         }
-        quota_from_props(&self.extract_xml_properties(&xml, &self.current_path)?)
+        let read = quota_from_props(&self.extract_xml_properties(&xml, &self.current_path)?);
+        match limit_failed {
+            None => read,
+            // The limit alone is refused: the used bytes stand without one.
+            Some(status) => read
+                .map(|info| super::StorageInfo {
+                    total: 0,
+                    free: 0,
+                    ..info
+                })
+                .map_err(|_| quota_refusal(status)),
+        }
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9126,63 +9138,72 @@ fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
     (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
 }
 
-/// What a refused quota question means. Never `NotSupported`, which is
-/// remembered as "this server has no quota": only a server that answered, and
-/// left the figure out, says that. A 403 can be an expired session or a
-/// folder this account may not read. A 400, 405 or 501 is a refusal that
-/// asking again does not change, so it counts as a 403: the app then saves
-/// nothing and goes on showing the figure it has.
+/// Whether asking the same quota question again gets the same refusal. A 401
+/// may be an expired session and a 404 a folder that is gone.
+fn refused_for_good(status: StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        400 | 403 | 405 | 406 | 409 | 415 | 422 | 501
+    )
+}
+
+/// What a quota question without an answer means. A lasting refusal is
+/// `NotSupported`, so `df` offers `--scan` and an agent reads "unsupported",
+/// but it is not a server that answered without a quota: the app knows it by
+/// "Quota request refused" and keeps the figure saved on the profile.
+/// Anything else is a failure, which says nothing of the quota.
 fn quota_refusal(status: StatusCode) -> ProviderError {
+    if refused_for_good(status) {
+        return ProviderError::NotSupported(format!("Quota request refused: HTTP {status}"));
+    }
     let message = format!("Quota request failed: HTTP {status}");
     match status {
         StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
-        StatusCode::FORBIDDEN
-        | StatusCode::BAD_REQUEST
-        | StatusCode::METHOD_NOT_ALLOWED
-        | StatusCode::NOT_IMPLEMENTED => ProviderError::PermissionDenied(message),
         StatusCode::NOT_FOUND => ProviderError::NotFound(message),
         _ => ProviderError::ServerError(message),
     }
 }
 
-/// The failure a 207 gives for a quota property in the `status` of its
-/// `propstat`. A 404 there is the answer of a server without that property
-/// (RFC 4918 section 9.1), so it is no failure.
-fn failed_quota_status(xml: &str) -> Option<StatusCode> {
+/// The failures a 207 gives for `quota-used-bytes` and `quota-available-bytes`
+/// in the `status` of their `propstat`. A 404 there is the answer of a server
+/// without that property (RFC 4918 section 9.1), so it is no failure.
+fn failed_quota_props(xml: &str) -> [Option<StatusCode>; 2] {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let mut quota = false;
+    let mut failed = [None; 2];
+    let mut named = [false; 2];
     let mut in_status = false;
     let mut status = String::new();
+    let name = |named: &mut [bool; 2], property: &str| match property {
+        "quota-used-bytes" => named[0] = true,
+        "quota-available-bytes" => named[1] = true,
+        _ => {}
+    };
     loop {
         match reader.read_event_into(&mut buf) {
-            Err(_) | Ok(Event::Eof) => return None,
+            Err(_) | Ok(Event::Eof) => return failed,
             Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()).as_str() {
                 "propstat" => {
-                    quota = false;
+                    named = [false; 2];
                     status.clear();
                 }
-                "quota-used-bytes" | "quota-available-bytes" => quota = true,
                 "status" => in_status = true,
-                _ => {}
+                property => name(&mut named, property),
             },
-            Ok(Event::Empty(ref e)) => {
-                quota |= matches!(
-                    local_name(e.name().as_ref()).as_str(),
-                    "quota-used-bytes" | "quota-available-bytes"
-                );
-            }
+            Ok(Event::Empty(ref e)) => name(&mut named, &local_name(e.name().as_ref())),
             Ok(Event::Text(ref e)) if in_status => status.push_str(e.as_ref()),
             Ok(Event::End(ref e)) => match local_name(e.name().as_ref()).as_str() {
                 "status" => in_status = false,
-                "propstat" if quota => {
+                "propstat" => {
                     let code = status
                         .split_whitespace()
                         .nth(1)
-                        .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok());
-                    let failed = code.filter(|c| !c.is_success() && *c != StatusCode::NOT_FOUND);
-                    if failed.is_some() {
-                        return failed;
+                        .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok())
+                        .filter(|c| !c.is_success() && *c != StatusCode::NOT_FOUND);
+                    for (failed, named) in failed.iter_mut().zip(named) {
+                        if named && code.is_some() {
+                            *failed = code;
+                        }
                     }
                 }
                 _ => {}
@@ -9267,17 +9288,20 @@ mod tests {
     }
 
     /// "No quota" is remembered on the profile and replaces the figure saved
-    /// there, so a refused question must not read as one.
+    /// there. A lasting refusal carries the words the app tells it by, and any
+    /// other failure is not `NotSupported` at all.
     #[tokio::test]
     async fn a_refused_quota_question_is_a_failure() {
-        // Asking again does not change these: the app keeps the known figure.
-        const LASTING: [u16; 4] = [400, 403, 405, 501];
-        for code in [400, 401, 403, 404, 405, 408, 429, 500, 501, 503] {
+        const LASTING: [u16; 8] = [400, 403, 405, 406, 409, 415, 422, 501];
+        for code in LASTING.into_iter().chain([401, 404, 408, 429, 500, 503]) {
             let read = quota_against(code, String::new()).await;
             assert!(
                 match &read {
                     Err(ProviderError::AuthenticationFailed(_)) => code == 401,
-                    Err(ProviderError::PermissionDenied(_)) => LASTING.contains(&code),
+                    Err(e @ ProviderError::NotSupported(_)) =>
+                        LASTING.contains(&code)
+                            && e.to_string()
+                                .starts_with("Operation not supported: Quota request refused"),
                     Err(ProviderError::NotFound(_)) => code == 404,
                     Err(ProviderError::ServerError(_)) => [408, 429, 500, 503].contains(&code),
                     _ => false,
@@ -9318,10 +9342,19 @@ mod tests {
         for status in ["403 Forbidden", "501 Not Implemented"] {
             let refused = answer(propstat(EMPTY, status)).await;
             assert!(
-                matches!(refused, Err(ProviderError::PermissionDenied(_))),
+                matches!(&refused, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
                 "{status}: {refused:?}"
             );
         }
+        // The limit alone is refused: the used bytes are the server's own.
+        let limit_refused = propstat("<d:quota-available-bytes/>", "403 Forbidden");
+        let read = answer(propstat(USED, "200 OK") + &limit_refused).await;
+        assert_eq!(read.unwrap(), (5, 0, 0));
+        let neither = answer(limit_refused).await;
+        assert!(
+            matches!(&neither, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
+            "{neither:?}"
+        );
         // The limit alone failed: "5 used, no limit" would replace a saved one.
         let half = propstat(USED, "200 OK")
             + &propstat("<d:quota-available-bytes/>", "500 Internal Server Error");
@@ -9339,7 +9372,7 @@ mod tests {
         ] {
             let read = answer(none.clone()).await;
             assert!(
-                matches!(read, Err(ProviderError::NotSupported(_))),
+                matches!(&read, Err(ProviderError::NotSupported(m)) if !m.contains("refused")),
                 "{none}: {read:?}"
             );
         }
