@@ -9671,7 +9671,7 @@ mod local_delete_cancel_tests {
     #[tokio::test]
     async fn a_delete_of_a_sync_keeps_a_file_saved_after_the_comparison() {
         use crate::providers::seen_local::SeenLocalParam;
-        use tauri::Manager;
+        use tauri::{Listener, Manager};
         let app = tauri::test::mock_app();
         app.manage(super::AppState::new());
         app.manage(crate::provider_commands::ProviderState::new());
@@ -9702,6 +9702,11 @@ mod local_delete_cancel_tests {
                 .await
             }
         };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = events.clone();
+        app.listen("transfer_event", move |event| {
+            heard.lock().unwrap().push(event.payload().to_string());
+        });
         let folder_size = std::fs::metadata(&folder).unwrap().len();
         for (path, seen) in [
             (&file, Some(3)),
@@ -9713,6 +9718,8 @@ mod local_delete_cancel_tests {
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
         assert!(folder.join("inside.txt").exists());
+        let said = events.lock().unwrap().join("\n");
+        assert_eq!(said, "", "a kept file is not a failed delete");
         delete(&file, Some(17)).await.unwrap();
         assert!(!file.exists(), "the file the comparison saw");
     }
@@ -10164,7 +10171,12 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
             &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
         )
     };
-    if is_dir && seen.is_some() {
+    // A comparison states what it saw for a file only: a folder there now is not
+    // it, and would be deleted whole. A file kept here is not a failed delete, so
+    // no event says so; the worker asks once more right before it removes the file.
+    if seen.as_ref().is_some_and(|seen| {
+        is_dir || providers::seen_local::unchanged(&path_buf, seen.clone()).is_err()
+    }) {
         return Err(changed());
     }
     if !is_dir {
