@@ -2229,6 +2229,7 @@ pub(crate) async fn create_temp_provider_expecting(
         user_id,
     };
     if let Some(mut provider) = crate::profile_auth::provider_for_profile(&scope, profile).await? {
+        let before = crate::profile_auth::saved_sign_in_secrets(&scope, profile).ok();
         if let Err(e) = provider.connect().await {
             // It signs in on its own, but the profile can have a password too.
             let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile);
@@ -2237,10 +2238,9 @@ pub(crate) async fn create_temp_provider_expecting(
                 secrets.extend(password);
                 Ok(secrets)
             });
-            let clean = crate::providers::redact_connection_secrets(
-                &e.to_string(),
-                secrets.as_deref().ok(),
-            );
+            let secrets = crate::mcp::pool::with_renewed_secrets(before, secrets);
+            let clean =
+                crate::providers::redact_connection_secrets(&e.to_string(), secrets.as_deref());
             return Err(format!("Connection to '{}' failed: {clean}", server.name));
         }
         return crate::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(

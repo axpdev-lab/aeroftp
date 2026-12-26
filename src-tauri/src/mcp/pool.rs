@@ -334,8 +334,21 @@ impl ConnectionPool {
         // overlay unlock, which may publish a missing marker.
         admit(&opened)?;
         let mut connected = provider;
+        let connect_result = connected.connect().await;
+        if connect_result.is_err() {
+            let now = crate::credential_store::CredentialStore::from_cache()
+                .ok_or_else(|| "Credential vault not open".to_string())
+                .and_then(|store| {
+                    let scope = crate::profile_auth::AuthScope {
+                        store: &store,
+                        user_id: saved_user,
+                    };
+                    crate::profile_auth::saved_sign_in_secrets(&scope, &saved_profile)
+                });
+            *connect_secrets = with_renewed_secrets(connect_secrets.take(), now);
+        }
         let connect_result = connect_or_scrubbed_error(
-            connected.connect(),
+            async { connect_result },
             connect_secrets.as_deref(),
             server_query,
         )
@@ -1053,6 +1066,18 @@ async fn create_provider_from_vault_with_secrets(
     .await
 }
 
+/// The secrets of a connection that failed: those read `before` it, and the ones the
+/// vault has `now`, because the connection itself can have renewed its token. `None`
+/// when either could not be read.
+pub(crate) fn with_renewed_secrets(
+    before: Option<Vec<String>>,
+    now: Result<Vec<String>, String>,
+) -> Option<Vec<String>> {
+    let mut secrets = before?;
+    secrets.extend(now.ok()?);
+    Some(secrets)
+}
+
 /// Connects once and keeps the config's known secrets out of the error text, which
 /// is not shown when they could not be read (`None`).
 async fn connect_or_scrubbed_error(
@@ -1499,6 +1524,35 @@ mod tests {
         assert!(message.contains("Connection to 'lab' failed"), "{message}");
         assert!(message.contains("421 go away [REDACTED]"), "{message}");
         assert!(!message.contains("fixture-pw-9911"), "{message}");
+    }
+
+    /// CodeRabbit on #1794: Google Drive renews an expired token inside `connect`, and
+    /// the server can repeat the new one, which nobody had read.
+    #[tokio::test]
+    async fn a_failed_connect_does_not_repeat_the_token_it_renewed() {
+        let (old, new) = ("opaqueaccess77", "opaquerenewed88");
+        let said = |secrets: Option<Vec<String>>| async move {
+            let failed = crate::providers::ProviderError::ConnectionFailed(format!(
+                "500 after {old} came {new}"
+            ));
+            connect_or_scrubbed_error(async { Err::<(), _>(failed) }, secrets.as_deref(), "lab")
+                .await
+                .expect_err("the fake connect fails")
+        };
+        let before = || Some(vec![old.to_string()]);
+        let message = said(with_renewed_secrets(before(), Ok(vec![new.to_string()]))).await;
+        assert!(
+            message.contains("500 after [REDACTED] came [REDACTED]"),
+            "{message}"
+        );
+        for unread in [
+            with_renewed_secrets(before(), Err("locked".to_string())),
+            with_renewed_secrets(None, Ok(vec![new.to_string()])),
+        ] {
+            let message = said(unread).await;
+            assert!(message.contains("could not be read again"), "{message}");
+            assert!(!message.contains("opaque"), "{message}");
+        }
     }
 
     /// The saved sign-in is read a second time for the scrub: when that read fails,

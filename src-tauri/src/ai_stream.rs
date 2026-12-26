@@ -1132,6 +1132,21 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 })
                 .collect();
             let bound = index.and_then(|index| by_index.get(&index).copied());
+            // A call without an id yet does not take the one of another tool, nor one
+            // that another call has when no name says whose it is.
+            let foreign = |place: usize| {
+                let called = &calls[place].name;
+                let other = !called.is_empty() && *called != name;
+                let theirs = if name.is_empty() {
+                    !own.is_empty()
+                } else {
+                    other
+                };
+                !id.is_empty() && calls[place].ids.is_empty() && theirs
+            };
+            if bound.is_some_and(foreign) {
+                return undecided();
+            }
             // One not said yet can be that of a call that came without any.
             let guess = index
                 .and_then(|index| usize::try_from(index).ok())
@@ -1956,6 +1971,7 @@ async fn stream_anthropic(
                             opened_with = block["input"].clone();
                             match block["type"].as_str() {
                                 Some("tool_use") => {
+                                    crate::ai_native::names_its_call(block)?;
                                     tool_calls.push(PartialToolCall {
                                         id: block["id"].as_str().unwrap_or("").to_string(),
                                         name: block["name"].as_str().unwrap_or("").to_string(),

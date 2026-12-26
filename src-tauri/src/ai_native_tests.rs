@@ -1767,6 +1767,47 @@ async fn the_input_of_an_older_claude_goes_back_as_the_tool_ran_with_it() {
     }
 }
 
+/// CodeRabbit on #1794: a call without a name or an id was left out of the calls that
+/// run and kept in the turn that goes back, which then waited for its result.
+#[tokio::test]
+async fn a_nameless_call_of_an_older_claude_runs_nothing() {
+    let block = |field: &str| {
+        let mut block = json!({"type":"tool_use","id":"two","name":"inspect","input":{}});
+        block.as_object_mut().unwrap().remove(field);
+        block
+    };
+    let good = json!({"type":"tool_use","id":"one","name":"inspect","input":{}});
+    for missing in ["name", "id"] {
+        let blocks = [good.clone(), block(missing)];
+        let whole = json!({"content":blocks,"stop_reason":"tool_use"}).to_string();
+        let mut events = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            events.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+            events.push(json!({"type":"content_block_stop","index":index}));
+        }
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        events.push(json!({"type":"message_stop"}));
+        let events = events.iter().map(|event| format!("data: {event}\n\n"));
+        for (streamed, reply) in [(false, whole), (true, events.collect::<String>())] {
+            let mut req = request("anthropic", "claude-haiku-4-5");
+            req.api_key = Some("fixture-key".into());
+            let (base, server) = one_shot_server("200 OK", "application/json", reply.clone()).await;
+            req.base_url = base;
+            let refused = if streamed {
+                let sink = Sink::default();
+                let ended =
+                    crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "nameless").await;
+                let told = sink.0.lock().unwrap();
+                ended.is_err() && told.iter().all(|chunk| chunk.tool_calls.is_none())
+            } else {
+                crate::ai::call_ai(req).await.is_err()
+            };
+            server.await.unwrap();
+            assert!(refused, "without {missing}: {reply}");
+        }
+    }
+}
+
 /// Every gateway has its own place for the signature of Gemini, and refuses the
 /// next request without it: Databricks, behind Neon, writes `thoughtSignature`
 /// beside the call, and Kilo `reasoning_details` beside the message.
@@ -2767,6 +2808,29 @@ async fn pieces_without_a_place_find_their_call_by_id() {
         (
             &[json!([list("")]), json!([placed(1, list(y))])],
             placed(0, list(x)),
+        ),
+        // The place of a call without an id, with the id and the name of another.
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, piece("two", "other", "")),
+        ),
+        // The same without the name, and with an id that no call has.
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, rest("two", "")),
+        ),
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, piece("three", "other", y)),
         ),
         // A tool of another call, or of none, for one that has an id.
         (&two_open[..], tool("inspect", x)),

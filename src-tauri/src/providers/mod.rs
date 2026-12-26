@@ -2386,7 +2386,33 @@ pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
         Some(Err(_)) | None => Vec::new(),
     };
     let labelled = crate::ai::sanitize_around(text, known);
-    redact_values(&labelled, &values, "[REDACTED]")
+    without_cut_secrets(&redact_values(&labelled, &values, "[REDACTED]"), &values)
+}
+
+/// `text` without the first characters of one of `secrets`, eight or more, right
+/// before a `...`: [`sanitize_plain_error`] can have cut the text of a provider
+/// inside it, and what is left is no longer the secret.
+fn without_cut_secrets(text: &str, secrets: &[String]) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("...") {
+        let before = &rest[..at];
+        let held = |secret: &String| {
+            let ends = secret.char_indices().skip(8).map(|(end, _)| end);
+            ends.filter(|end| before.ends_with(&secret[..*end])).last()
+        };
+        match secrets.iter().filter_map(held).max() {
+            Some(cut) => {
+                clean.push_str(&before[..at - cut]);
+                clean.push_str("[REDACTED]");
+            }
+            None => clean.push_str(before),
+        }
+        clean.push_str("...");
+        rest = &rest[at + 3..];
+    }
+    clean.push_str(rest);
+    clean
 }
 
 /// `reason` in place of `text`, which cannot be shown. A refused sign-in still says
@@ -10391,6 +10417,25 @@ mod connect_secret_tests {
             &values,
         );
         assert_eq!(clean, "echo [REDACTED], [REDACTED], ordinary-bucket");
+    }
+
+    /// CodeRabbit on #1794: Google Drive cuts what the server said to 200
+    /// characters before anyone compares it with the token.
+    #[test]
+    fn a_token_the_provider_cut_in_half_is_not_shown() {
+        let token = "opaque-token-0123456789".repeat(4);
+        let secrets = [token.clone()];
+        for shown in [8, 60] {
+            let body = format!("{} {token}", "a".repeat(200 - shown));
+            let cut = sanitize_api_error(&body);
+            assert!(cut.contains(&token[..8]), "setup: {cut}");
+            let error = format!("About failed 500: {cut} [retry]");
+            let clean = redact_secret_values(&error, &secrets);
+            assert!(clean.ends_with(" [REDACTED]... [retry]"), "{clean}");
+            assert!(!clean.contains("opaque"), "{clean}");
+        }
+        let text = "opaque... reading the folder...";
+        assert_eq!(redact_secret_values(text, &secrets), text);
     }
 }
 

@@ -14,8 +14,8 @@ const NOTE_LIKE = new RegExp(`[[\uFF3B](?=${[...'aeroftp']
     .map(letter => `${BLANK}[${letter}${String.fromCodePoint(letter.codePointAt(0)! + 0xFEE0)}]`).join('')})`, 'giu');
 
 /** `[AeroFTP]` in the name of a file or folder: closed after a filename, so it holds
- *  no note, and with a path or the rest of the name against it. */
-const IN_A_PATH = /(?:(?<=[\w./\\-])\[aeroftp[\w.-]*\]|\[aeroftp[\w.-]*\](?=[\w./\\-]))/iy;
+ *  no note, and with a path or the rest of the name against it. A full stop after it is none. */
+const IN_A_PATH = /(?:(?<=[\w./\\-])\[aeroftp[\w.-]*\]|\[aeroftp[\w.-]*\](?=\.?[\w/\\-]))/iy;
 
 /** `text` with nothing in it that could pass for a note of the app: the file of a
  *  server can hold a line written like one. */

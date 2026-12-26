@@ -95,6 +95,10 @@ pub(crate) fn sanitize_around(
             (r"nvapi-[A-Za-z0-9_\-]{20,}", "[REDACTED]"),  // NVIDIA API keys
             (r"xai-[A-Za-z0-9_\-]{20,}", "[REDACTED]"),    // xAI API keys
             (r"nt_live_[A-Za-z0-9_\-]{20,}", "[REDACTED]"), // Neon AI Gateway tokens
+            (
+                r"\b(?:gh[oprsu]|github_pat)_[A-Za-z0-9._\-]{20,}",
+                "[REDACTED]",
+            ), // GitHub tokens
             (r"(?i)Bearer\s+[A-Za-z0-9._\-/+=]{20,}", "[REDACTED]"), // Bearer tokens in error bodies
             (r"(?i)x-api-key:\s*\S+", "[REDACTED]"),                 // x-api-key header reflections
         ]
@@ -2123,12 +2127,15 @@ mod api_key_tests {
             concat!("nt_live_", "Fake0fake_Fake1fake_Fake2fake_Fake3fake"),
             "nvapi-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z_-Ab3dEf6hIj9kLm2nOp5",
             "xai-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z",
+            // The token of a GitHub App is made for the connection and kept nowhere.
+            concat!("ghs_", "Fake0fakeFake1fakeFake2fakeFake3fake"),
+            concat!("github_pat_", "Fake0fake_Fake1fake_Fake2fake"),
         ] {
             let message = sanitize_error_message(&format!("401: invalid key {key} for this model"));
             assert_eq!(message, "401: invalid key [REDACTED] for this model");
         }
         // Model names that merely start the same way are not keys.
-        let names = "model xai-grok-4.7 on nvapi-docs";
+        let names = "model xai-grok-4.7 on nvapi-docs, branch ghs_notes";
         assert_eq!(sanitize_error_message(names), names);
     }
 

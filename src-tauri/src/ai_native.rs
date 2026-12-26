@@ -972,9 +972,22 @@ pub(crate) fn gemini_turn(
     (Some(calls), turn)
 }
 
+/// Refuses a call of Claude without a name or an id. Its result could not be told
+/// apart, and the turn that goes back would wait for it.
+pub(crate) fn names_its_call(block: &Value) -> Result<(), String> {
+    let missing = |field: &str| block[field].as_str().unwrap_or_default().is_empty();
+    if missing("name") || missing("id") {
+        return Err(
+            "Claude asked for a tool without its name or its id, so no tool was run".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Writes the arguments of a call of Claude as the object its tool runs with:
 /// those `streamed`, else those of the block.
 pub(crate) fn claude_input(block: &mut Value, streamed: &str) -> Result<(), String> {
+    names_its_call(block)?;
     let tool = tool_name(block);
     let input = if streamed.trim().is_empty() {
         arguments_text(&tool, "", &block["input"])?
