@@ -1883,14 +1883,44 @@ impl DosyaProvider {
     /// again while a large folder goes in passes. On an item restored
     /// meanwhile it only sends it back to the trash and says so
     /// (`permanent:false`): the item is then put back, and the request is
-    /// never repeated, since a second one would purge it.
+    /// never repeated, since a second one would purge it. When the answer is
+    /// lost nothing tells which of the two happened, and the error says so.
     async fn purge_if_trashed(&mut self, id: &str, is_folder: bool) -> Result<(), ProviderError> {
         let route = if is_folder { "folders" } else { "files" };
         let path = format!("/{route}/{}", urlencoding::encode(id));
+        let unconfirmed = |why: String| {
+            super::applied_unconfirmed(format!(
+                "the purge of '{id}' was sent, but {why}: it may be deleted for good, still in the Dosya trash, or back in its place if it was restored meanwhile, so look in both"
+            ))
+        };
         for _ in 0..FOLDER_DELETE_MAX_PASSES {
-            let resp = self.send(Method::DELETE, &path, None, true, false).await?;
-            let accepted = resp.status() == StatusCode::ACCEPTED;
-            let reply: DeleteReply = Self::json(resp, id).await?;
+            let resp = self
+                .send(Method::DELETE, &path, None, true, false)
+                .await
+                .map_err(|e| match e {
+                    // The key could not be put in a header: nothing was sent.
+                    ProviderError::AuthenticationFailed(_) => e,
+                    e => unconfirmed(format!("no answer came ({e})")),
+                })?;
+            let status = resp.status();
+            if status.is_server_error() {
+                return Err(unconfirmed(format!(
+                    "Dosya answered HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let accepted = status == StatusCode::ACCEPTED;
+            let reply: DeleteReply = Self::json(resp, id).await.map_err(|e| match e {
+                // A success whose body was cut short or is not Dosya's.
+                ProviderError::Timeout
+                | ProviderError::TransferFailed(_)
+                | ProviderError::ParseError(_)
+                    if status.is_success() =>
+                {
+                    unconfirmed(format!("its answer could not be read ({e})"))
+                }
+                e => e,
+            })?;
             if reply.permanent == Some(false) {
                 return Err(match self.restore_from_trash(id, is_folder).await {
                     Ok(()) => restored_meanwhile(id),
@@ -8173,6 +8203,47 @@ mod tests {
             );
             let sent = fs.log.iter().filter(|l| **l == purge).count();
             assert_eq!(sent as u32, passes + 1, "{:?}", fs.log);
+        }
+    }
+
+    /// The answer to the purge itself is lost: the item is deleted, or was
+    /// restored meanwhile and is in the trash again with nothing to put it
+    /// back. The error sends to both places, and the purge is not sent again:
+    /// a second one would delete the restored item.
+    #[tokio::test]
+    async fn a_purge_whose_answer_is_lost_says_to_look_in_both_places() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for answer in [
+            "",
+            "HTTP/1.1 200 OK\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"ok\":",
+            "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\noops",
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 4\r\nconnection: close\r\n\r\noops",
+        ] {
+            let (_state, mut provider) = connected().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.api_base = format!("http://{}/api", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&requests);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = [0u8; 4096];
+                    if socket.read(&mut request).await.unwrap_or(0) > 0 {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        socket.write_all(answer.as_bytes()).await.ok();
+                    }
+                }
+            });
+            let error = provider
+                .purge_if_trashed("file_1", false)
+                .await
+                .unwrap_err();
+            assert!(crate::providers::was_applied(&error), "{answer:?}: {error}");
+            assert!(
+                error.to_string().contains("so look in both"),
+                "{answer:?}: {error}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{answer:?}");
         }
     }
 
