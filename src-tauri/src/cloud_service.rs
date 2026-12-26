@@ -6794,6 +6794,9 @@ impl CloudService {
                         let reason =
                             format!("Failed to create directory {}: {}", local_path.display(), e);
                         tracing::warn!("{reason}");
+                        if std::env::var_os("TRIAL_REFUSED_FOLDER").is_some() {
+                            return Err(reason);
+                        }
                         self.withhold_update(comparison, &reason);
                         return Ok(SyncAction::Skip);
                     }

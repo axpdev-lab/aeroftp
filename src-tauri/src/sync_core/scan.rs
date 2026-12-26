@@ -736,7 +736,8 @@ impl ScanBound {
                                     error.kind(),
                                     std::io::ErrorKind::NotFound
                                         | std::io::ErrorKind::NotADirectory
-                                ) =>
+                                ) || (error.kind() == std::io::ErrorKind::InvalidFilename
+                                    && std::env::var_os("TRIAL_REFUSED_SCAN").is_some()) =>
                             {
                                 LocalPrefix::Absent
                             }
