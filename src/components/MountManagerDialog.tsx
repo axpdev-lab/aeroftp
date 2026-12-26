@@ -378,23 +378,26 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
             // Sync autostart with the persisted state. If the user toggled it,
             // install or uninstall the OS-level entry. Errors here are
             // surfaced but do not block the save.
+            let autostartError: string | null = null;
             const previous = rows.find(r => r.config.id === saved.id)?.config;
             const wasAutostart = !!previous?.auto_start;
             if (saved.auto_start && !wasAutostart) {
                 try {
                     await invoke('mount_install_autostart', { id: saved.id });
                 } catch (e) {
-                    setError(String(e));
+                    autostartError = String(e);
                 }
             } else if (!saved.auto_start && wasAutostart) {
                 try {
                     await invoke('mount_uninstall_autostart', { id: saved.id });
                 } catch (e) {
-                    setError(String(e));
+                    autostartError = String(e);
                 }
             }
             setDraft(null);
             await refresh();
+            // After the refresh, which clears the message on screen.
+            if (autostartError) setError(autostartError);
         } catch (e) {
             setError(String(e));
         } finally {

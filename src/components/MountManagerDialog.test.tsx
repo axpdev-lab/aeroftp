@@ -158,6 +158,44 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         expect(container.textContent).toContain('Windows kept the task');
     });
 
+    it.each([
+        ['made', false, 'mount_install_autostart'],
+        ['removed', true, 'mount_uninstall_autostart'],
+    ])('says that the login entry of a saved mount was not %s', async (_what, before, command) => {
+        // jsdom has no layout: the list of the profiles scrolls when the form opens.
+        Element.prototype.scrollTo ??= () => {};
+        const calls: string[] = [];
+        const mount = (auto_start: boolean) => ({ ...SAMPLE_MOUNT, config: { ...SAMPLE_MOUNT.config, auto_start } });
+        let current = mount(before);
+        mockedInvoke.mockImplementation(async (cmd: string) => {
+            calls.push(cmd);
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [current] };
+            if (cmd === 'mount_autostart_blocked') return null;
+            if (cmd === 'mount_save_config') return (current = mount(!before)).config;
+            if (cmd === command) throw new Error('Windows refused the task');
+            return undefined;
+        });
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        const button = (name: string) =>
+            [...container.querySelectorAll('button')].find(
+                (b) => b.title === name || b.textContent?.trim() === name
+            ) as HTMLButtonElement;
+        await act(async () => {
+            button('common.edit').click();
+        });
+        await act(async () => {
+            button('common.save').click();
+        });
+        await vi.waitFor(() => expect(calls[calls.length - 1], 'setup: the list is read again').toBe('mount_list'));
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(calls, 'setup: the login entry was asked for').toContain(command);
+        expect(container.textContent).toContain('Windows refused the task');
+    });
+
     it('7AX0Qr: keeps retry unmount button visible after refresh when mount status is unmounting', async () => {
         let cleared = false;
         const calls: string[] = [];
