@@ -1119,7 +1119,7 @@ impl AzureProvider {
 
         let mut state = ParseState::Root;
         let mut current_name = String::new();
-        let mut current_size: u64 = 0;
+        let mut current_size = String::new();
         let mut current_modified: Option<String> = None;
         let mut current_resource_type: Option<String> = None;
         let mut hdi_isfolder: Option<bool> = None;
@@ -1172,7 +1172,7 @@ impl AzureProvider {
                                 in_blob = true;
                                 in_prefix = false;
                                 current_name.clear();
-                                current_size = 0;
+                                current_size.clear();
                                 current_modified = None;
                                 current_resource_type = None;
                                 hdi_isfolder = None;
@@ -1192,6 +1192,7 @@ impl AzureProvider {
                             }
                             "Content-Length" if in_blob => {
                                 state = ParseState::BlobContentLength;
+                                current_size.clear();
                             }
                             "Last-Modified" if in_blob => {
                                 state = ParseState::BlobLastModified;
@@ -1237,7 +1238,7 @@ impl AzureProvider {
                             current_name.push_str(&text);
                         }
                         ParseState::BlobContentLength => {
-                            current_size = text.trim().parse().unwrap_or(current_size);
+                            current_size.push_str(&text);
                         }
                         ParseState::BlobLastModified => {
                             current_modified
@@ -1264,10 +1265,21 @@ impl AzureProvider {
                             ParseState::BlobPrefixName | ParseState::BlobName => {
                                 current_name.push_str(&ch);
                             }
+                            ParseState::BlobContentLength => {
+                                current_size.push_str(&ch);
+                            }
                             ParseState::BlobLastModified => {
                                 current_modified
                                     .get_or_insert_with(String::new)
                                     .push_str(&ch);
+                            }
+                            ParseState::BlobResourceType => {
+                                current_resource_type
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&ch);
+                            }
+                            ParseState::BlobMetaValue => {
+                                current_meta_value.push_str(&ch);
                             }
                             ParseState::NextMarker => {
                                 next_marker.get_or_insert_with(String::new).push_str(&ch);
@@ -1320,7 +1332,7 @@ impl AzureProvider {
                                         &mut directories,
                                         BlobItem {
                                             name: relative,
-                                            size: current_size,
+                                            size: current_size.trim().parse().unwrap_or(0),
                                             last_modified: current_modified
                                                 .as_ref()
                                                 .map(|modified| modified.trim().to_string()),
@@ -3513,9 +3525,9 @@ impl AzureProvider {
             let mut buf = Vec::new();
             let mut in_blob = false;
             let mut blob_name = String::new();
-            let mut blob_size: u64 = 0;
+            let mut blob_size = String::new();
             let mut blob_modified: Option<String> = None;
-            let mut is_deleted = false;
+            let mut deleted = String::new();
             let mut tag_name = String::new();
 
             loop {
@@ -3525,9 +3537,15 @@ impl AzureProvider {
                         if name == "Blob" {
                             in_blob = true;
                             blob_name.clear();
-                            blob_size = 0;
+                            blob_size.clear();
                             blob_modified = None;
-                            is_deleted = false;
+                            deleted.clear();
+                        }
+                        // Read from its own element only, whatever came before.
+                        match name.as_str() {
+                            "Content-Length" => blob_size.clear(),
+                            "Deleted" => deleted.clear(),
+                            _ => {}
                         }
                         tag_name = name;
                     }
@@ -3543,10 +3561,8 @@ impl AzureProvider {
                         if in_blob {
                             match tag_name.as_str() {
                                 "Name" => blob_name.push_str(&text),
-                                "Deleted" => is_deleted = text.trim() == "true",
-                                "Content-Length" => {
-                                    blob_size = text.trim().parse().unwrap_or(blob_size);
-                                }
+                                "Deleted" => deleted.push_str(&text),
+                                "Content-Length" => blob_size.push_str(&text),
                                 "Last-Modified" => {
                                     blob_modified
                                         .get_or_insert_with(String::new)
@@ -3563,6 +3579,8 @@ impl AzureProvider {
                             if in_blob {
                                 match tag_name.as_str() {
                                     "Name" => blob_name.push_str(&ch),
+                                    "Deleted" => deleted.push_str(&ch),
+                                    "Content-Length" => blob_size.push_str(&ch),
                                     "Last-Modified" => {
                                         blob_modified.get_or_insert_with(String::new).push_str(&ch);
                                     }
@@ -3574,7 +3592,7 @@ impl AzureProvider {
                         }
                     }
                     Ok(quick_xml::events::Event::End(ref e)) if e.name().as_ref() == "Blob" => {
-                        if in_blob && is_deleted && !blob_name.is_empty() {
+                        if in_blob && deleted.trim() == "true" && !blob_name.is_empty() {
                             let mut meta = std::collections::HashMap::new();
                             meta.insert("deleted".to_string(), "true".to_string());
                             all_entries.push(super::RemoteEntry {
@@ -3585,7 +3603,7 @@ impl AzureProvider {
                                     .to_string(),
                                 path: blob_name.clone(),
                                 is_dir: false,
-                                size: blob_size,
+                                size: blob_size.trim().parse().unwrap_or(0),
                                 modified: blob_modified.as_ref().map(|m| m.trim().to_string()),
                                 permissions: None,
                                 owner: None,
@@ -6519,6 +6537,62 @@ Time:2026-01-01</Message>
         assert!(children
             .iter()
             .any(|item| item.name == "nested" && item.is_prefix));
+    }
+
+    /// Requested 141: a value split by a reference is one value. The size of a
+    /// blob and both ways it is marked as a directory kept the last piece only.
+    #[test]
+    fn a_blob_listing_joins_values_split_by_a_reference() {
+        let xml = "<EnumerationResults><Blobs>\
+            <Blob><Name>notes.txt</Name>\
+            <Properties><Content-Length>1&#50;3</Content-Length></Properties></Blob>\
+            <Blob><Name>typed</Name><Properties><Content-Length>0</Content-Length>\
+            <ResourceType>direct&#111;ry</ResourceType></Properties></Blob>\
+            <Blob><Name>stub</Name><Properties><Content-Length>0</Content-Length></Properties>\
+            <Metadata><hdi_isfolder>tr&#117;e</hdi_isfolder></Metadata></Blob>\
+            </Blobs></EnumerationResults>";
+        let (items, _) = AzureProvider::parse_blob_list(xml, "").unwrap();
+        let rows: Vec<(&str, u64, bool)> = items
+            .iter()
+            .map(|item| (item.name.as_str(), item.size, item.is_prefix))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("notes.txt", 123, false),
+                ("typed", 0, true),
+                ("stub", 0, true)
+            ]
+        );
+    }
+
+    /// The same in the list of deleted blobs: a mark that lost a piece hid the
+    /// blob from the trash.
+    #[tokio::test]
+    async fn the_deleted_blobs_join_values_split_by_a_reference() {
+        let app = axum::Router::new().fallback(|| async {
+            "<EnumerationResults><Blobs>\
+             <Blob><Name>gone.txt</Name><Deleted>tr&#117;e</Deleted>\
+             <Properties><Content-Length>1&#50;3</Content-Length></Properties></Blob>\
+             <Blob><Name>here.txt</Name><Deleted>false</Deleted>\
+             <Properties><Content-Length>4</Content-Length></Properties></Blob>\
+             </Blobs><NextMarker/></EnumerationResults>"
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut config = test_config();
+        config.endpoint = Some(format!("http://{addr}"));
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        let deleted = provider.list_deleted_blobs().await;
+        server.abort();
+        let rows: Vec<(String, u64)> = deleted
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.size))
+            .collect();
+        assert_eq!(rows, [("gone.txt".to_string(), 123)]);
     }
 
     /// Azure metadata keys are ASCII names and may themselves be `Metadata`

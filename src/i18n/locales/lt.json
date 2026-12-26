@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Norėdami tęsti, pasirinkite failą rankiniu būdu",
             "bridgeSelectConfig": "Pasirinkite {app} konfigūracijos failą",
             "bridgeFound": "Rasta įrašų: {total}, importuojama: {supported}",
+            "bridgeImportAccountChanged": "Aktyvi paskyra pasikeitė po nuskaitymo, todėl niekas nebuvo pašalinta ar įrašyta. Vėl suaktyvinkite nuskaitytą paskyrą ir dar kartą importuokite tą patį failą.",
+            "bridgeImportUnreadable": "Importuoti nepavyko. Nepavyko nuskaityti įrašytų profilių, todėl niekas nepakeista.",
+            "bridgeImportFailed": "Importuoti nepavyko. Jokių pakeitimų neatlikta. {error}",
+            "bridgeImportProfilesChanged": "Importuoti nepavyko. Tuo tarpu įrašyti profiliai pasikeitė kitame lange, todėl niekas nepakeista. Dar kartą importuokite tą patį failą.",
             "bridgeSelectProfiles": "Pasirinkite importuotinus profilius",
             "bridgeImportSelected": "Importuoti profilius ({count})",
             "bridgeSkipped": "Praleista",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Komanda įterpta į terminalą. Paspauskite Enter, kad paleistumėte.",
                 "commandNotSent": "Komanda į terminalą neišsiųsta.",
                 "commandUnconfirmed": "Komanda galėjo pasiekti terminalą tik iš dalies arba visai nepasiekti. Prieš siųsdami ją dar kartą, patikrinkite terminalą.",
+                "lineNotEmpty": "Komanda į terminalą neišsiųsta. Terminale jau yra tekstas, kurio nepateikėte. Komandų eilutėje paspauskite Ctrl+C, kad jį išvalytumėte. Jei veikia programa, pirmiausia palaukite, kol ji baigs darbą, nes Ctrl+C ją nutrauktų. Tada bandykite dar kartą. Paspaudus Enter, tas tekstas būtų įvykdytas.",
                 "decreaseFont": "Sumažinti šrifto dydį (Ctrl+-)",
                 "emptyClickPlus": "Spustelėkite {plus}, kad atidarytumėte terminalą",
                 "emptySshHint": "arba {ssh} nuotoliniam apvalkalui į {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Atnaujinimas sėkmingai baigtas"
         },
         "update": {
+            "cliInUse": "Naujinimas neprasidėjo, nes aeroftp-cli vis dar veikia arba diskas vis dar prijungtas. Leiskite užbaigti failų kopijavimą, atjunkite diską Failų naršyklėje, o tada ir programoje AeroFTP. Uždarykite aeroftp-cli naudojantį terminalą arba DI klientą arba užbaikite aeroftp-cli.exe užduočių tvarkytuvėje ir bandykite dar kartą.",
             "downloadNow": "Atsisiųsti dabar",
             "starting": "Paleidžiama...",
             "downloadComplete": "Atsisiuntimas baigtas!",

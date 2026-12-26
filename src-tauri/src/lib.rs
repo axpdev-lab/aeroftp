@@ -1136,6 +1136,8 @@ pub mod user_partitions;
 pub use user_crypto::SecretKey;
 #[cfg(any(windows, test))]
 mod portable_docs;
+#[cfg(any(windows, test))]
+mod update_cli_in_use;
 #[cfg(windows)]
 pub mod windows_update_helper;
 // `pub` transitively so integration tests can construct `RsyncStats`
@@ -5197,6 +5199,10 @@ async fn install_rpm_update(
 ///     the running exe to `*.old`, swaps in the new exe, copies the
 ///     marker/README/LICENSE, relaunches with `--post-update-cleanup`.
 ///
+/// None starts while `aeroftp-cli.exe` of the app folder runs or a drive of
+/// this app is mounted: the answer is then `UPDATE_CLI_IN_USE`, and nothing is
+/// stopped (see `update_cli_in_use`).
+///
 /// All three paths use a transient `.cmd` helper in `%TEMP%` spawned
 /// detached (`CREATE_NO_WINDOW | DETACHED_PROCESS`); the helper waits
 /// 2s for AeroFTP to exit, runs the install, relaunches, and self-deletes.
@@ -5230,6 +5236,18 @@ async fn install_windows_update(
             "zip" => "portable",
             other => return Err(format!("Unknown Windows update format: .{other}")),
         };
+
+        // Before any installer, for all three formats: none can replace a CLI
+        // that is running.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+        update_cli_in_use::refuse_while_the_cli_is_in_use(
+            mount_manager::has_mounted_drives(),
+            exe_dir,
+            update_cli_in_use::cli_holders,
+        )
+        .await?;
 
         info!("Installing Windows update: format={format}, path={downloaded_path}");
 
@@ -29328,8 +29346,25 @@ async fn walk_cloud_folder_tree(
         if depth > max_d {
             continue;
         }
-        if provider.cd(&path).await.is_err() {
-            continue;
+        if let Err(e) = provider.cd(&path).await {
+            // A folder below: its row is already shown, only its own folders
+            // are missing.
+            if !rel.is_empty() {
+                warn!("AeroCloud folder tree: the folders of {path} are not shown, it did not open: {e}");
+                continue;
+            }
+            // The synced folder itself: one that is not there yet is made by
+            // the first sync and has no folders. Any other refusal is an error
+            // the picker shows, never an empty tree. S3 says a missing folder
+            // by itself, and its `exists` asks for an object of that name,
+            // which a folder made only of its files does not have.
+            if matches!(e, providers::ProviderError::NotFound(_))
+                || (provider.provider_type() != providers::ProviderType::S3
+                    && matches!(provider.exists(&path).await, Ok(false)))
+            {
+                continue;
+            }
+            return Err(format!("Cannot open the remote folder {path}: {e}"));
         }
         let entries = provider
             .list(".")
@@ -39703,11 +39738,14 @@ pub(crate) fn collect_provider_secrets_for_server_for_user(
         // Zoho's region singleton picks the API host, so it belongs with the app
         // credentials: without it an import silently falls back to `us` and a
         // European account talks to the wrong data centre.
-        if let Ok(region) = store.get(&format!("oauth_{}_region", cred_slug)) {
-            if !region.is_empty() {
-                out.oauth_region = Some(region);
-            }
-        }
+        // A pCloud token names its own.
+        out.oauth_region = out
+            .oauth
+            .as_deref()
+            .filter(|_| cred_slug == "pcloud")
+            .and_then(providers::oauth2::token_json_region)
+            .or_else(|| store.get(&format!("oauth_{}_region", cred_slug)).ok())
+            .filter(|region| !region.is_empty());
     }
 
     // CWP-20B: bundle the crypt-overlay secrets (BOTH kinds — native AeroCrypt
@@ -40818,6 +40856,21 @@ fn vault_value(
     }
 }
 
+/// The pCloud region the user chose for a profile. The default `us` is not a
+/// choice: a sign-in tries both hosts, so a profile left on it can hold an
+/// account of the other, and the region exported beside its token then knows
+/// better. Nor is a value that names no region: a profile made from the command
+/// line keeps whatever was typed, and a connection knows only `eu`, in
+/// lowercase.
+fn chosen_pcloud_region(options: Option<&serde_json::Value>) -> Option<&'static str> {
+    let options = options?;
+    ["pcloudRegion", "region"]
+        .iter()
+        .find_map(|key| options.get(key)?.as_str())
+        .filter(|region| region.trim().eq_ignore_ascii_case("eu"))
+        .map(|_| "eu")
+}
+
 /// The per-profile secrets of `servers`, the profiles the import stores: each
 /// one's credential and the `provider_secrets` kept under its id, under the same
 /// vault keys the connect paths read. A secret whose protocol gives it no key, or
@@ -40866,10 +40919,23 @@ pub(crate) fn import_secret_writes(
         let protocol = server.protocol.clone().unwrap_or_default().to_lowercase();
         if let Some(oauth_json) = &secrets.oauth {
             if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
+                // pCloud: a file written before the region was recorded with
+                // the token carries it beside. It goes into this token, never
+                // where the other accounts read theirs.
+                let beside = if protocol == "pcloud" {
+                    chosen_pcloud_region(server.options.as_ref())
+                        .or(secrets.oauth_region.as_deref())
+                } else {
+                    None
+                };
+                let oauth_json = match beside {
+                    Some(region) => providers::oauth2::token_json_with_region(oauth_json, region),
+                    None => oauth_json.clone(),
+                };
                 writes.push(SecretWrite::new(
                     providers::oauth2::oauth_token_key(slug, id),
                     Some("oauth"),
-                    oauth_json,
+                    &oauth_json,
                 ));
             }
         }
@@ -41059,7 +41125,14 @@ pub(crate) fn restore_shared_import_secrets(
                             [
                                 ("client_id", secrets.oauth_client_id.as_deref()),
                                 ("client_secret", secrets.oauth_client_secret.as_deref()),
-                                ("region", secrets.oauth_region.as_deref()),
+                                // pCloud keeps it with each token instead.
+                                (
+                                    "region",
+                                    secrets
+                                        .oauth_region
+                                        .as_deref()
+                                        .filter(|_| cred_slug != "pcloud"),
+                                ),
                             ],
                         ) {
                             log::warn!("Import: {profile_id} oauth app: {e}");
@@ -50815,6 +50888,78 @@ mod legacy_ftp_walk_tests {
                 .collect();
             paths.sort();
             assert_eq!(paths, shape.folders, "{case}");
+        }
+    }
+
+    fn picker_paths(rows: Vec<serde_json::Value>) -> Vec<String> {
+        let mut paths: Vec<String> = rows
+            .iter()
+            .map(|row| row["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Requested 242. On a Nextcloud profile saved with the bare server
+    /// address the synced folder is `/cloud/`: `cd` refused it, the picker
+    /// skipped it, and the tree was empty.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_shows_a_short_folder_of_a_nextcloud() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        use crate::providers::StorageProvider;
+        let server = NextcloudStandIn::start(&[
+            ("cloud", true),
+            ("cloud/a", true),
+            ("cloud/a/b", true),
+            ("cloud/note.txt", false),
+            ("outside", true),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(
+            provider.list("/cloud").await.unwrap().len(),
+            2,
+            "setup, the synced folder is there"
+        );
+        // As the setup wizard saves it, with the slash at the end.
+        let rows = walk_cloud_folder_tree(&mut provider, "/cloud/", 3, &[])
+            .await
+            .unwrap();
+        assert_eq!(picker_paths(rows), ["a", "a/b"]);
+    }
+
+    /// Requested 242. A synced folder that is there and does not open is an
+    /// error the picker shows, not an empty tree; one that is not there yet
+    /// has no folders.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_says_when_the_synced_folder_does_not_open() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        use crate::providers::StorageProvider;
+        let server = NextcloudStandIn::start_plain(&[
+            ("Docs", true),
+            ("Docs/cloud", true),
+            ("Docs/cloud/a", true),
+        ])
+        .await;
+        let mut provider = server.provider_at(&server.origin, Some("/Docs")).await;
+        assert!(
+            provider.exists("/cloud").await.unwrap(),
+            "setup, the folder is there"
+        );
+        assert!(
+            provider.cd("/cloud").await.is_err(),
+            "setup, the start folder keeps cd inside"
+        );
+        let shown = walk_cloud_folder_tree(&mut provider, "/cloud", 3, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            shown.starts_with("Cannot open the remote folder /cloud: "),
+            "{shown}"
+        );
+        for missing in ["/missing", "/Docs/missing"] {
+            let rows = walk_cloud_folder_tree(&mut provider, missing, 3, &[]).await;
+            assert_eq!(rows, Ok(Vec::new()), "{missing}");
         }
     }
 

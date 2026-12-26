@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "A folytatáshoz válassza ki kézzel a fájlt",
             "bridgeSelectConfig": "Válassza ki a(z) {app} konfigurációs fájlját",
             "bridgeFound": "{total} bejegyzés található, {supported} importálható",
+            "bridgeImportAccountChanged": "Az aktív fiók megváltozott a beolvasás óta, ezért semmi sem lett eltávolítva vagy mentve. Tegye újra aktívvá a beolvasáskor használt fiókot, és importálja újra ugyanazt a fájlt.",
+            "bridgeImportUnreadable": "Az importálás nem sikerült. A mentett profilokat nem lehetett beolvasni, ezért semmi sem változott.",
+            "bridgeImportFailed": "Az importálás nem sikerült. Nem történt módosítás. {error}",
+            "bridgeImportProfilesChanged": "Az importálás nem sikerült. A mentett profilok időközben megváltoztak egy másik ablakban, ezért itt semmi sem változott. Importálja újra ugyanazt a fájlt.",
             "bridgeSelectProfiles": "Válassza ki az importálandó profilokat",
             "bridgeImportSelected": "{count} profil importálása",
             "bridgeSkipped": "Kihagyva",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Parancs beillesztve a Terminálba. Nyomjon Enter-t a futtatáshoz.",
                 "commandNotSent": "A parancs nem lett elküldve a terminálnak.",
                 "commandUnconfirmed": "Lehet, hogy a parancs csak részben vagy egyáltalán nem jutott el a terminálhoz. Ellenőrizze a terminált, mielőtt újra elküldi.",
+                "lineNotEmpty": "A parancs nem lett elküldve a terminálnak. A terminálban már van olyan szöveg, amelyet nem küldött el. A parancssorban a törléséhez nyomja meg a Ctrl+C billentyűkombinációt. Ha éppen fut egy program, előbb várja meg, amíg befejeződik, mert a Ctrl+C megszakítaná. Ezután próbálja újra. Az Enter lenyomása futtatná ezt a szöveget.",
                 "decreaseFont": "Betűméret csökkentése (Ctrl+-)",
                 "emptyClickPlus": "Kattintson a {plus} gombra egy terminál megnyitásához",
                 "emptySshHint": "vagy {ssh} távoli héjhoz itt: {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "A frissítés sikeresen befejeződött"
         },
         "update": {
+            "cliInUse": "A frissítés nem indult el, mert az aeroftp-cli még fut, vagy egy meghajtó még csatolva van. Várja meg, amíg a fájlmásolások befejeződnek, válassza le a meghajtót a Fájlkezelőben, majd az AeroFTP-ben is. Zárja be az aeroftp-cli-t használó terminált vagy MI-klienst, vagy állítsa le az aeroftp-cli.exe folyamatot a Feladatkezelőben, majd próbálja újra.",
             "downloadNow": "Letöltés most",
             "starting": "Indítás...",
             "downloadComplete": "Letöltés kész!",

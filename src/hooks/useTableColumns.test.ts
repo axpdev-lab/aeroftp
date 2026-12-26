@@ -31,7 +31,7 @@ const SORTABLE: ColId[] = ['a', 'b', 'd'];
 
 describe('useTableColumns helpers', () => {
     it('buildDefaults respects defaultVisible/defaultWidth and registry order', () => {
-        const def = buildDefaults<ColId>(cols, undefined);
+        const def = buildDefaults<ColId>(cols);
         expect(def.visibility).toEqual({ a: true, b: true, c: false, d: true });
         expect(def.widths).toEqual({ a: 100, b: 120, c: 80, d: 60 });
         expect(def.order).toEqual(['a', 'b', 'c', 'd']);
@@ -81,7 +81,7 @@ describe('useTableColumns helpers', () => {
 
     it('sanitizeConfig produces a fully-populated, defensive config from a partial blob', () => {
         const blob = { visibility: { c: true }, order: ['evil', 'b'], widths: { b: 1000 }, sort: { colId: 'd', dir: 'desc' } };
-        const config = sanitizeConfig<ColId>(blob, cols, undefined, SORTABLE);
+        const config = sanitizeConfig<ColId>(blob, cols, SORTABLE);
         expect(config.visibility.c).toBe(true);
         expect(config.visibility.a).toBe(true);                         // fallback retained
         expect(config.order[0]).toBe('b');                              // 'evil' stripped
@@ -110,16 +110,5 @@ describe('useTableColumns helpers', () => {
         const order: ColId[] = ['a', 'b', 'c', 'd'];
         const result = computeOrderedColumns(cols, order, null).map(c => c.id);
         expect(result).toEqual(['a', 'b', 'c', 'd']);
-    });
-
-    it('overrideDefaultVisibility hook (compact ↔ detailed) flips defaults at build time', () => {
-        const detailedOnly: TableColumnDef<ColId>[] = [
-            { id: 'a', labelKey: 'a', sortable: true, defaultVisible: true, defaultWidth: 100, pinnedStart: true },
-            { id: 'b', labelKey: 'b', sortable: true, defaultVisible: true, defaultWidth: 120 },
-        ];
-        const override = (id: ColId) => id === 'b' ? false : true;
-        const def = buildDefaults<ColId>(detailedOnly as unknown as TableColumnDef<ColId>[], override);
-        expect(def.visibility.a).toBe(true);
-        expect(def.visibility.b).toBe(false);
     });
 });

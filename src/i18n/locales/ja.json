@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "続行するにはファイルを手動で選択してください",
             "bridgeSelectConfig": "{app} の設定ファイルを選択",
             "bridgeFound": "{total} 件のエントリが見つかり、{supported} 件がインポート可能です",
+            "bridgeImportAccountChanged": "スキャン後にアクティブなアカウントが変更されたため、何も削除・保存されませんでした。スキャン時のアカウントを再びアクティブにして、同じファイルをもう一度インポートしてください。",
+            "bridgeImportUnreadable": "インポートに失敗しました。保存済みプロファイルを読み取れなかったため、何も変更されていません。",
+            "bridgeImportFailed": "インポートに失敗しました。変更は行われていません。{error}",
+            "bridgeImportProfilesChanged": "インポートに失敗しました。その間に保存済みプロファイルが別のウィンドウで変更されたため、何も変更されていません。同じファイルをもう一度インポートしてください。",
             "bridgeSelectProfiles": "インポートするプロファイルを選択",
             "bridgeImportSelected": "{count} 件のプロファイルをインポート",
             "bridgeSkipped": "スキップ済み",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "コマンドを Terminal に挿入しました。Enter を押して実行します。",
                 "commandNotSent": "コマンドはターミナルに送信されませんでした。",
                 "commandUnconfirmed": "コマンドは一部しかターミナルに届いていないか、まったく届いていない可能性があります。再送信する前にターミナルを確認してください。",
+                "lineNotEmpty": "コマンドはターミナルに送信されませんでした。ターミナルには、まだ実行していない入力が残っています。プロンプトが表示されている場合は、Ctrl+C を押して消去してください。プログラムが実行中の場合は、Ctrl+C を押すと中断されるため、先に終了するまで待ってください。その後、もう一度お試しください。Enter を押すと、その入力が実行されます。",
                 "decreaseFont": "フォントサイズを小さく (Ctrl+-)",
                 "emptyClickPlus": "{plus} をクリックしてターミナルを開く",
                 "emptySshHint": "または {ssh} で {host} へのリモートシェル",
@@ -2662,6 +2667,7 @@
             "updateSuccess": "更新が正常に完了しました"
         },
         "update": {
+            "cliInUse": "aeroftp-cli がまだ実行中か、ドライブがまだマウントされているため、アップデートは開始されませんでした。ファイルのコピーが終わるのを待ち、エクスプローラーでドライブを切断してから、AeroFTP でアンマウントしてください。aeroftp-cli を使用しているターミナルまたは AI クライアントを閉じるか、タスク マネージャーで aeroftp-cli.exe を終了してから、もう一度お試しください。",
             "downloadNow": "今すぐダウンロード",
             "starting": "開始中...",
             "downloadComplete": "ダウンロード完了！",

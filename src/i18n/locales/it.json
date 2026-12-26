@@ -1654,6 +1654,10 @@
             "bridgeNotFoundHint": "Seleziona il file manualmente per continuare",
             "bridgeSelectConfig": "Seleziona il file di configurazione di {app}",
             "bridgeFound": "{total} voci trovate, {supported} importabili",
+            "bridgeImportAccountChanged": "L'account attivo è cambiato dopo la scansione, quindi non è stato rimosso né salvato nulla. Rendi di nuovo attivo l'account usato per la scansione e importa di nuovo lo stesso file.",
+            "bridgeImportUnreadable": "Importazione non riuscita. Non è stato possibile leggere i profili salvati, quindi non è stato modificato nulla.",
+            "bridgeImportFailed": "Importazione non riuscita. Non è stata apportata alcuna modifica. {error}",
+            "bridgeImportProfilesChanged": "Importazione non riuscita. Nel frattempo i profili salvati sono cambiati in un'altra finestra, quindi non è stato modificato nulla. Importa di nuovo lo stesso file.",
             "bridgeSelectProfiles": "Seleziona i profili da importare",
             "bridgeImportSelected": "Importa {count} profili",
             "bridgeSkipped": "Ignorati",
@@ -1887,6 +1891,7 @@
                 "commandInsertedReview": "Comando inserito nel terminale. Premi Invio per eseguirlo.",
                 "commandNotSent": "Il comando non è stato inviato al terminale.",
                 "commandUnconfirmed": "Il comando potrebbe essere arrivato al terminale solo in parte, o per niente. Controlla il terminale prima di inviarlo di nuovo.",
+                "lineNotEmpty": "Il comando non è stato inviato al terminale. Nel terminale c'è già un testo che non hai inviato. Al prompt dei comandi, premi Ctrl+C per cancellarlo. Se è in esecuzione un programma, attendi prima che termini, perché Ctrl+C lo interromperebbe. Poi riprova. Premendo Invio quel testo verrebbe eseguito.",
                 "remoteServer": "server remoto",
                 "restart": "Riavvia shell",
                 "start": "Avvia",
@@ -2917,6 +2922,7 @@
             "updateSuccess": "Aggiornamento completato con successo"
         },
         "update": {
+            "cliInUse": "L'aggiornamento non è partito perché aeroftp-cli è ancora in esecuzione o un'unità è ancora montata. Lascia terminare le copie dei file, disconnetti l'unità in Esplora file e smontala in AeroFTP. Chiudi il terminale o il client AI che usa aeroftp-cli, oppure termina aeroftp-cli.exe da Gestione attività, poi riprova.",
             "downloadNow": "Scarica Ora",
             "starting": "Avvio...",
             "downloadComplete": "Download completato!",

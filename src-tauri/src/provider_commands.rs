@@ -11362,11 +11362,11 @@ pub async fn oauth2_connect(
                 Box::new(p)
             }
             "pcloud" => {
-                // pCloud tokens are region-locked: always prefer vault-stored region
-                // (detected during token exchange) over serde default "us"
-                let region = crate::credential_store::CredentialStore::from_cache()
-                    .and_then(|store| store.get("oauth_pcloud_region").ok())
-                    .unwrap_or(params.region.clone());
+                let region = pcloud_connect_region(
+                    &params.profile_id,
+                    owner.user(),
+                    Some(params.region.clone()),
+                );
                 let config = PCloudConfig {
                     client_id: params.client_id.clone(),
                     client_secret: params.client_secret.clone(),
@@ -11702,6 +11702,32 @@ pub async fn oauth2_full_auth(
     Ok("Authentication successful! You can now connect.".to_string())
 }
 
+/// The region the pCloud account of `profile_id` is reached in. A pCloud token
+/// only works on the host that issued it, so the region recorded with it
+/// decides. A record from before it was kept falls back to the last region any
+/// sign-in stored (`oauth_pcloud_region`), then to `configured`.
+pub(crate) fn pcloud_connect_region(
+    profile_id: &str,
+    credential_user: Option<i64>,
+    configured: Option<String>,
+) -> String {
+    use crate::providers::{OAuth2Manager, OAuthProvider};
+    // A record that cannot be read fails the connection itself, which reads
+    // the same one.
+    OAuth2Manager::new()
+        .with_credential_user(credential_user)
+        .token_region(OAuthProvider::PCloud, profile_id)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            crate::credential_store::CredentialStore::from_cache()
+                .and_then(|store| store.get("oauth_pcloud_region").ok())
+                .filter(|region| !region.trim().is_empty())
+        })
+        .or(configured)
+        .unwrap_or_else(default_region)
+}
+
 /// pCloud uses a non-standard OAuth2 token exchange:
 /// - GET request (not POST)
 /// - No PKCE support
@@ -11713,31 +11739,39 @@ async fn pcloud_exchange_code(
     code: &str,
     credential_user: Option<i64>,
 ) -> Result<(), crate::providers::ProviderError> {
+    // pCloud accounts are region-locked (US=api.pcloud.com, EU=eapi.pcloud.com).
+    // The auth code is only valid on the account's region endpoint.
+    // Try configured endpoint first, fallback to the other region.
+    let mut endpoints = [
+        ("us", "https://api.pcloud.com/oauth2_token"),
+        ("eu", "https://eapi.pcloud.com/oauth2_token"),
+    ];
+    if config.token_region() == Some("eu") {
+        endpoints.reverse();
+    }
+    pcloud_exchange_code_at(config, code, credential_user, &endpoints).await
+}
+
+/// [`pcloud_exchange_code`] against `endpoints`, each a region and its token
+/// address, in the order they are tried. The region that answers is recorded
+/// with the token: written where every profile reads it, it would send the
+/// accounts of the other region to the wrong host.
+async fn pcloud_exchange_code_at(
+    config: &crate::providers::OAuthConfig,
+    code: &str,
+    credential_user: Option<i64>,
+    endpoints: &[(&str, &str)],
+) -> Result<(), crate::providers::ProviderError> {
     use crate::providers::{oauth2::StoredTokens, OAuth2Manager, ProviderError};
 
     let client_secret = config.client_secret.as_deref().ok_or_else(|| {
         ProviderError::InvalidConfig("Missing client_secret for pCloud".to_string())
     })?;
 
-    // pCloud accounts are region-locked (US=api.pcloud.com, EU=eapi.pcloud.com).
-    // The auth code is only valid on the account's region endpoint.
-    // Try configured endpoint first, fallback to the other region.
-    let endpoints = if config.token_url.contains("eapi.pcloud.com") {
-        vec![
-            "https://eapi.pcloud.com/oauth2_token",
-            "https://api.pcloud.com/oauth2_token",
-        ]
-    } else {
-        vec![
-            "https://api.pcloud.com/oauth2_token",
-            "https://eapi.pcloud.com/oauth2_token",
-        ]
-    };
-
     let http = reqwest::Client::new();
     let mut last_error = String::new();
 
-    for endpoint in &endpoints {
+    for &(region, endpoint) in endpoints {
         let url = format!(
             "{}?client_id={}&client_secret={}&code={}",
             endpoint,
@@ -11797,25 +11831,13 @@ async fn pcloud_exchange_code(
         };
 
         let manager = OAuth2Manager::new().with_credential_user(credential_user);
-        manager.store_tokens_with_client(
+        manager.store_authorization(
             config.provider,
             config.profile_id(),
             &tokens,
             Some(&config.client_id),
+            Some(region),
         )?;
-
-        // Persist detected region so oauth2_connect uses the correct API endpoint
-        let region = if endpoint.contains("eapi") {
-            "eu"
-        } else {
-            "us"
-        };
-        if let Some(store) = crate::credential_store::CredentialStore::from_cache() {
-            // The wrong region sends every later request to the wrong API.
-            store
-                .store("oauth_pcloud_region", region)
-                .map_err(|e| ProviderError::Other(format!("Failed to store pCloud region: {e}")))?;
-        }
 
         info!(
             "pCloud OAuth tokens obtained via {} ({}, permanent, no expiry)",
@@ -38358,6 +38380,107 @@ mod gui_dav_folder_binding_tests {
             dav_folder_for_compare(&GuiDavFolder::Unbound).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod pcloud_region_tests {
+    use super::{pcloud_connect_region, pcloud_exchange_code_at};
+    use crate::providers::{oauth2::StoredTokens, OAuth2Manager, OAuthConfig, OAuthProvider};
+
+    /// A pCloud token host that knows the accounts of `region` only: a code of
+    /// the other region gets the error pCloud answers with, in a 200.
+    async fn token_host(region: &'static str) -> String {
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            axum::Json(if query.contains(&format!("code=code-{region}")) {
+                serde_json::json!({
+                    "result": 0, "access_token": format!("token-{region}"),
+                    "token_type": "bearer", "userid": 1,
+                })
+            } else {
+                serde_json::json!({"result": 2012, "error": "Invalid 'code' provided."})
+            })
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}/oauth2_token")
+    }
+
+    /// Requested 144: one region was kept for every pCloud account, so the
+    /// last sign-in decided the host of all of them.
+    #[test]
+    fn two_pcloud_accounts_in_two_regions_each_keep_their_own() {
+        if !super::isolated_account_fixture::in_isolated_child(
+            "provider_commands::pcloud_region_tests::two_pcloud_accounts_in_two_regions_each_keep_their_own",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        CredentialStore::bootstrap_master_password("pcloud-region-test").unwrap();
+        CredentialStore::unlock_with_master("pcloud-region-test", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        // A profile signed in before the region was kept with the token.
+        OAuth2Manager::new()
+            .store_tokens(
+                OAuthProvider::PCloud,
+                "before",
+                &StoredTokens {
+                    access_token: "token-before".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Bearer".into(),
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let region = |profile: &str| pcloud_connect_region(profile, None, None);
+        // Nothing stored anywhere: what the caller says, then the US.
+        assert_eq!(region("before"), "us");
+        assert_eq!(
+            pcloud_connect_region("before", None, Some("eu".into())),
+            "eu"
+        );
+        store.store("oauth_pcloud_region", "eu").unwrap();
+        assert_eq!(region("before"), "eu", "an old record reads the old key");
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let us = token_host("us").await;
+                let eu = token_host("eu").await;
+                let endpoints = [("us", us.as_str()), ("eu", eu.as_str())];
+                // Each order: whichever signs in last changes nothing else.
+                for accounts in [["us", "eu"], ["eu", "us"]] {
+                    for account in accounts {
+                        let config =
+                            OAuthConfig::pcloud("app", "app-secret", "us").with_profile_id(account);
+                        pcloud_exchange_code_at(
+                            &config,
+                            &format!("code-{account}"),
+                            None,
+                            &endpoints,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    for account in accounts {
+                        let token = OAuth2Manager::new()
+                            .load_tokens(OAuthProvider::PCloud, account)
+                            .unwrap();
+                        assert_eq!(token.access_token, format!("token-{account}"));
+                        assert_eq!(region(account), account, "after {accounts:?}");
+                    }
+                    assert_eq!(region("before"), "eu", "after {accounts:?}");
+                }
+            });
+        CredentialStore::clear_cache();
     }
 }
 

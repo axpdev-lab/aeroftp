@@ -1949,22 +1949,28 @@ async fn create_pcloud(
     config: &CloudConfig,
     account: Option<i64>,
 ) -> Result<OpenedCloudProvider, String> {
-    let mut app = oauth_app(config, "client_id", "client_secret", account)?;
-    // pCloud tokens are region-locked: the region detected during the token
-    // exchange (vault) wins, as in the normal connect path.
-    let region = credential_store::CredentialStore::from_cache()
-        .and_then(|store| store.get("oauth_pcloud_region").ok())
-        .or(app.region.clone())
-        .unwrap_or_else(|| "us".to_string());
-    app.region = Some(region.clone());
+    let app = oauth_app(config, "client_id", "client_secret", account)?;
+    let region = crate::provider_commands::pcloud_connect_region(
+        &app.profile_id,
+        account,
+        app.region.clone(),
+    );
     let pc = PCloudConfig::new(&app.client_id, &app.client_secret, &region);
     let mut p = PCloudProvider::new(pc)
         .with_profile_id(&app.profile_id)
         .with_credential_user(account);
     p.connect().await.map_err(|e| format!("pCloud: {}", e))?;
     enter_profile_root(&mut p, app.root.as_deref()).await?;
-    info!("AeroCloud: connected to pCloud ({})", region);
-    Ok(opened_oauth(Box::new(p), &app))
+    Ok(opened_pcloud(p, app))
+}
+
+/// The region of the receipt is the one that answered, not the one the
+/// connection started with: the next open starts from the first, and must find
+/// the same receipt.
+fn opened_pcloud(p: PCloudProvider, mut app: OAuthApp) -> OpenedCloudProvider {
+    app.region = Some(p.region().to_owned());
+    info!("AeroCloud: connected to pCloud ({})", p.region());
+    opened_oauth(Box::new(p), &app)
 }
 
 async fn create_zoho(
@@ -2635,6 +2641,31 @@ mod tests {
             legacy_ftp_target_identity("ftp.example:2121", "alice")
         );
         assert_ne!(legacy, legacy_ftp_target_identity("ftp.example:21", "bob"));
+    }
+
+    #[test]
+    fn a_pcloud_receipt_names_the_region_that_answered() {
+        let identity = |started: Option<&str>, answered: &str, account: u64| {
+            let app = OAuthApp {
+                overlay_binding: serde_json::Value::Null,
+                client_id: "app".into(),
+                client_secret: "secret".into(),
+                profile_id: "profile".into(),
+                region: started.map(str::to_owned),
+                root: Some("/root".into()),
+            };
+            opened_pcloud(
+                PCloudProvider::connected_as_for_test(answered, account),
+                app,
+            )
+            .identity
+            .expect("an authenticated account has a receipt")
+        };
+        let known = identity(Some("us"), "us", 7);
+        assert_eq!(identity(Some("eu"), "us", 7), known);
+        assert_eq!(identity(None, "us", 7), known);
+        assert_ne!(identity(Some("us"), "eu", 7), known);
+        assert_ne!(identity(Some("us"), "us", 8), known);
     }
 
     #[test]

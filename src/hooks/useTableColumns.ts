@@ -20,8 +20,6 @@ export interface TableColumnDef<TColId extends string> {
     className?: string;
     /** Optional className applied to body <td>. */
     bodyClassName?: string;
-    /** Hidden until the table is wide enough for a "detailed" layout. */
-    detailedOnly?: boolean;
     /** Default text alignment when the user has not picked one. */
     defaultAlign?: TableColAlign;
 }
@@ -71,21 +69,18 @@ export interface UseTableColumnsOpts<TColId extends string> {
     storageKey: string;
     /** Re-read after vault initialization/unlock, when the startup cache may be stale. */
     refreshKey?: number;
-    /** Override defaultVisible per-column at runtime (e.g. compact vs detailed). */
-    overrideDefaultVisibility?: (id: TColId, def: TableColumnDef<TColId>) => boolean;
     /** Restrict which sort col ids are accepted from the persisted blob. */
     sortableColIds?: TColId[];
 }
 
 const buildDefaults = <TColId extends string>(
     columns: TableColumnDef<TColId>[],
-    overrideVisible: ((id: TColId, def: TableColumnDef<TColId>) => boolean) | undefined,
 ): TableColumnsConfig<TColId> => {
     const visibility = {} as Record<TColId, boolean>;
     const widths = {} as Record<TColId, number>;
     const order: TColId[] = [];
     for (const col of columns) {
-        visibility[col.id] = overrideVisible ? overrideVisible(col.id, col) : col.defaultVisible;
+        visibility[col.id] = col.defaultVisible;
         widths[col.id] = col.defaultWidth;
         order.push(col.id);
     }
@@ -178,10 +173,9 @@ const sanitizeSort = <TColId extends string>(
 const sanitizeConfig = <TColId extends string>(
     raw: unknown,
     columns: TableColumnDef<TColId>[],
-    overrideVisible: ((id: TColId, def: TableColumnDef<TColId>) => boolean) | undefined,
     sortableColIds: TColId[],
 ): TableColumnsConfig<TColId> => {
-    const fallback = buildDefaults(columns, overrideVisible);
+    const fallback = buildDefaults(columns);
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const knownIds = columns.map(col => col.id);
     return {
@@ -243,37 +237,19 @@ const computeOrderedColumns = <TColId extends string>(
 export function useTableColumns<TColId extends string>(
     opts: UseTableColumnsOpts<TColId>,
 ): UseTableColumnsResult<TColId> {
-    const { columns, storageKey, refreshKey, overrideDefaultVisibility, sortableColIds } = opts;
+    const { columns, storageKey, refreshKey, sortableColIds } = opts;
     const sortableIds = useMemo<TColId[]>(
         () => sortableColIds ?? columns.filter(col => col.sortable).map(col => col.id),
         [columns, sortableColIds],
     );
 
     const initialConfig = useMemo(
-        () => buildDefaults(columns, overrideDefaultVisibility),
+        () => buildDefaults(columns),
         // eslint-disable-next-line react-hooks/exhaustive-deps
         [],
     );
     const [config, setConfig] = useState<TableColumnsConfig<TColId>>(initialConfig);
     const [hasPersisted, setHasPersisted] = useState(false);
-
-    // Re-apply override when the runtime hint changes (compact ↔ detailed)
-    // but only as long as the user has not persisted their own value.
-    useEffect(() => {
-        if (hasPersisted || !overrideDefaultVisibility) return;
-        setConfig(prev => {
-            const nextVisibility = { ...prev.visibility };
-            let mutated = false;
-            for (const col of columns) {
-                const want = overrideDefaultVisibility(col.id, col);
-                if (nextVisibility[col.id] !== want) {
-                    nextVisibility[col.id] = want;
-                    mutated = true;
-                }
-            }
-            return mutated ? { ...prev, visibility: nextVisibility } : prev;
-        });
-    }, [hasPersisted, overrideDefaultVisibility, columns]);
 
     useEffect(() => {
         let cancelled = false;
@@ -285,7 +261,7 @@ export function useTableColumns<TColId extends string>(
                 const rawSettings = readSettingsBlob(blob, storageKey);
                 if (!cancelled && version === loadVersion && rawSettings !== undefined) {
                     setHasPersisted(true);
-                    setConfig(sanitizeConfig(rawSettings, columns, overrideDefaultVisibility, sortableIds));
+                    setConfig(sanitizeConfig(rawSettings, columns, sortableIds));
                 }
             } catch {
                 /* defaults already applied */
@@ -300,7 +276,7 @@ export function useTableColumns<TColId extends string>(
             if (rawSettings !== undefined) {
                 ++loadVersion;
                 setHasPersisted(true);
-                setConfig(sanitizeConfig(rawSettings, columns, overrideDefaultVisibility, sortableIds));
+                setConfig(sanitizeConfig(rawSettings, columns, sortableIds));
             }
         };
         window.addEventListener(EVENT_NAME, onChanged);
@@ -411,11 +387,11 @@ export function useTableColumns<TColId extends string>(
     }, [config.aligns, columns]);
 
     const reset = useCallback(() => {
-        const defaults = buildDefaults(columns, overrideDefaultVisibility);
+        const defaults = buildDefaults(columns);
         setConfig(defaults);
         setHasPersisted(true);
         void persist(defaults);
-    }, [columns, overrideDefaultVisibility, persist]);
+    }, [columns, persist]);
 
     const orderedVisibleColumns = useMemo(
         () => computeOrderedColumns(columns, config.order, config.visibility),

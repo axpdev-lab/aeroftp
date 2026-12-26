@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Seleccioni el fitxer manualment per continuar",
             "bridgeSelectConfig": "Seleccioni el fitxer de configuració de {app}",
             "bridgeFound": "{total} entrades trobades, {supported} importables",
+            "bridgeImportAccountChanged": "El compte actiu ha canviat després de l'anàlisi; no s'ha eliminat ni desat res. Torna a activar el compte de l'anàlisi i importa el mateix fitxer una altra vegada.",
+            "bridgeImportUnreadable": "La importació ha fallat. No s'han pogut llegir els perfils desats; no s'ha canviat res.",
+            "bridgeImportFailed": "La importació ha fallat. No s'ha fet cap canvi. {error}",
+            "bridgeImportProfilesChanged": "La importació ha fallat. Mentrestant, els perfils desats han canviat en una altra finestra; no s'ha canviat res. Importa el mateix fitxer una altra vegada.",
             "bridgeSelectProfiles": "Seleccioni els perfils per importar",
             "bridgeImportSelected": "Importa {count} perfils",
             "bridgeSkipped": "Omesos",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Ordre inserida al Terminal. Premi Enter per executar.",
                 "commandNotSent": "L'ordre no s'ha enviat al terminal.",
                 "commandUnconfirmed": "És possible que l'ordre hagi arribat al terminal només en part, o gens. Comprova el terminal abans de tornar-la a enviar.",
+                "lineNotEmpty": "L'ordre no s'ha enviat al terminal. Al terminal ja hi ha un text que no has enviat. A l'indicador d'ordres, prem Ctrl+C per esborrar-lo. Si s'està executant un programa, espera primer que acabi, perquè Ctrl+C l'interrompria. Després torna-ho a provar. Si prems Retorn, aquest text s'executarà.",
                 "decreaseFont": "Redueix la mida de la lletra (Ctrl+-)",
                 "emptyClickPlus": "Faci clic a {plus} per obrir un terminal",
                 "emptySshHint": "o {ssh} per a un intèrpret remot a {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Actualització completada correctament"
         },
         "update": {
+            "cliInUse": "L'actualització no ha començat perquè aeroftp-cli encara s'està executant o encara hi ha una unitat muntada. Deixa que acabin les còpies de fitxers, desconnecta la unitat a l'Explorador de fitxers i desmunta-la a AeroFTP. Tanca el terminal o el client d'IA que utilitza aeroftp-cli, o finalitza aeroftp-cli.exe a l'Administrador de tasques, i torna-ho a provar.",
             "downloadNow": "Descarregar ara",
             "starting": "Iniciant...",
             "downloadComplete": "Descàrrega completada!",

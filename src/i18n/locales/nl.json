@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Selecteer het bestand handmatig om door te gaan",
             "bridgeSelectConfig": "Selecteer het configuratiebestand van {app}",
             "bridgeFound": "{total} items gevonden, {supported} importeerbaar",
+            "bridgeImportAccountChanged": "Het actieve account is sinds de scan gewijzigd, dus er is niets verwijderd of opgeslagen. Maak het gescande account weer actief en importeer hetzelfde bestand opnieuw.",
+            "bridgeImportUnreadable": "Importeren mislukt. De opgeslagen profielen konden niet worden gelezen, dus er is niets gewijzigd.",
+            "bridgeImportFailed": "Importeren mislukt. Er zijn geen wijzigingen aangebracht. {error}",
+            "bridgeImportProfilesChanged": "Importeren mislukt. De opgeslagen profielen zijn intussen in een ander venster gewijzigd, dus hier is niets gewijzigd. Importeer hetzelfde bestand opnieuw.",
             "bridgeSelectProfiles": "Selecteer profielen om te importeren",
             "bridgeImportSelected": "{count} profielen importeren",
             "bridgeSkipped": "Overgeslagen",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Opdracht ingevoegd in Terminal. Druk op Enter om uit te voeren.",
                 "commandNotSent": "De opdracht is niet naar de terminal verzonden.",
                 "commandUnconfirmed": "De opdracht is mogelijk maar gedeeltelijk of helemaal niet in de terminal aangekomen. Controleer de terminal voordat u deze opnieuw verzendt.",
+                "lineNotEmpty": "De opdracht is niet naar de terminal verzonden. In de terminal staat al tekst die u niet hebt ingevoerd met Enter. Druk bij de opdrachtprompt op Ctrl+C om die te wissen. Als er een programma actief is, wacht dan eerst tot het klaar is, omdat Ctrl+C het zou onderbreken. Probeer het daarna opnieuw. Als u op Enter drukt, wordt die tekst uitgevoerd.",
                 "decreaseFont": "Lettergrootte verkleinen (Ctrl+-)",
                 "emptyClickPlus": "Klik op {plus} om een terminal te openen",
                 "emptySshHint": "of {ssh} voor een externe shell naar {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Update succesvol voltooid"
         },
         "update": {
+            "cliInUse": "De update is niet gestart omdat aeroftp-cli nog actief is of er nog een station is gekoppeld. Laat het kopiëren van bestanden voltooien, verbreek de verbinding met het station in Verkenner en ontkoppel het in AeroFTP. Sluit de terminal of AI-client die aeroftp-cli gebruikt, of beëindig aeroftp-cli.exe in Taakbeheer, en probeer het opnieuw.",
             "downloadNow": "Nu downloaden",
             "starting": "Starten...",
             "downloadComplete": "Download voltooid!",

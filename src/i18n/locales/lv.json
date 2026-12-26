@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Lai turpinātu, izvēlieties failu manuāli",
             "bridgeSelectConfig": "Izvēlieties {app} konfigurācijas failu",
             "bridgeFound": "Atrasti ieraksti: {total}, importējami: {supported}",
+            "bridgeImportAccountChanged": "Aktīvais konts kopš skenēšanas ir mainījies, tāpēc nekas netika noņemts vai saglabāts. Padariet skenēto kontu atkal par aktīvo un vēlreiz importējiet to pašu failu.",
+            "bridgeImportUnreadable": "Importēšana neizdevās. Saglabātos profilus nevarēja nolasīt, tāpēc nekas netika mainīts.",
+            "bridgeImportFailed": "Importēšana neizdevās. Izmaiņas netika veiktas. {error}",
+            "bridgeImportProfilesChanged": "Importēšana neizdevās. Saglabātie profili pa to laiku tika mainīti citā logā, tāpēc nekas netika mainīts. Vēlreiz importējiet to pašu failu.",
             "bridgeSelectProfiles": "Izvēlieties importējamos profilus",
             "bridgeImportSelected": "Importēt profilus ({count})",
             "bridgeSkipped": "Izlaists",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Komanda ievietota Terminal. Nospiediet Enter, lai palaistu.",
                 "commandNotSent": "Komanda netika nosūtīta uz termināli.",
                 "commandUnconfirmed": "Iespējams, komanda termināli sasniedza tikai daļēji vai nesasniedza nemaz. Pirms sūtāt to vēlreiz, pārbaudiet termināli.",
+                "lineNotEmpty": "Komanda netika nosūtīta uz termināli. Terminālī jau ir teksts, ko neesat iesniedzis. Komandu uzvednē nospiediet Ctrl+C, lai to notīrītu. Ja darbojas kāda programma, vispirms sagaidiet, līdz tā beidz darbu, jo Ctrl+C to pārtrauktu. Pēc tam mēģiniet vēlreiz. Nospiežot Enter, šis teksts tiktu izpildīts.",
                 "decreaseFont": "Samazināt fonta lielumu (Ctrl+-)",
                 "emptyClickPlus": "Noklikšķiniet uz {plus}, lai atvērtu termināli",
                 "emptySshHint": "vai {ssh} attālai čaulai uz {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Atjaunināšana veiksmīgi pabeigta"
         },
         "update": {
+            "cliInUse": "Atjaunināšana netika sākta, jo aeroftp-cli joprojām darbojas vai kāds disks joprojām ir uzmontēts. Ļaujiet failu kopēšanai pabeigties, atvienojiet disku Failu pārlūkā un demontējiet to programmā AeroFTP. Aizveriet termināli vai MI klientu, kas izmanto aeroftp-cli, vai pārtrauciet aeroftp-cli.exe uzdevumu pārvaldniekā un mēģiniet vēlreiz.",
             "downloadNow": "Lejupielādēt tagad",
             "starting": "Sāk...",
             "downloadComplete": "Lejupielāde pabeigta!",

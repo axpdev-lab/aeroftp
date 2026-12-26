@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Za nadaljevanje ročno izberite datoteko",
             "bridgeSelectConfig": "Izberite konfiguracijsko datoteko {app}",
             "bridgeFound": "Najdeni vnosi: {total}, uvozljivi: {supported}",
+            "bridgeImportAccountChanged": "Aktivni račun se je po pregledu spremenil, zato ni bilo nič odstranjeno ali shranjeno. Znova aktivirajte pregledani račun in še enkrat uvozite isto datoteko.",
+            "bridgeImportUnreadable": "Uvoz ni uspel. Shranjenih profilov ni bilo mogoče prebrati, zato ni bilo nič spremenjeno.",
+            "bridgeImportFailed": "Uvoz ni uspel. Nobena sprememba ni bila narejena. {error}",
+            "bridgeImportProfilesChanged": "Uvoz ni uspel. Shranjeni profili so se medtem spremenili v drugem oknu, zato ni bilo nič spremenjeno. Še enkrat uvozite isto datoteko.",
             "bridgeSelectProfiles": "Izberite profile za uvoz",
             "bridgeImportSelected": "Uvozi profile ({count})",
             "bridgeSkipped": "Preskočeno",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
                 "commandNotSent": "Ukaz ni bil poslan v terminal.",
                 "commandUnconfirmed": "Ukaz je morda prispel v terminal le delno ali pa sploh ne. Preden ga pošljete znova, preverite terminal.",
+                "lineNotEmpty": "Ukaz ni bil poslan v terminal. V terminalu je že besedilo, ki ga niste poslali. V ukaznem pozivu pritisnite Ctrl+C, da ga počistite. Če se izvaja kak program, najprej počakajte, da se konča, ker bi ga Ctrl+C prekinil. Nato poskusite znova. S pritiskom na Enter bi se to besedilo izvedlo.",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Posodobitev uspešno zaključena"
         },
         "update": {
+            "cliInUse": "Posodobitev se ni začela, ker se aeroftp-cli še izvaja ali pa je pogon še priklopljen. Počakajte, da se kopiranje datotek konča, prekinite povezavo s pogonom v Raziskovalcu in ga odklopite v AeroFTP. Zaprite terminal ali odjemalca UI, ki uporablja aeroftp-cli, ali končajte aeroftp-cli.exe v upravitelju opravil in poskusite znova.",
             "downloadNow": "Prenesi zdaj",
             "starting": "Začenjanje...",
             "downloadComplete": "Prenos končan!",

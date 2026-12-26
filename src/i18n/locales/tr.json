@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Devam etmek için dosyayı elle seçin",
             "bridgeSelectConfig": "{app} yapılandırma dosyasını seçin",
             "bridgeFound": "{total} kayıt bulundu, {supported} tanesi içe aktarılabilir",
+            "bridgeImportAccountChanged": "Etkin hesap taramadan sonra değişti, bu nedenle hiçbir şey kaldırılmadı veya kaydedilmedi. Taranan hesabı yeniden etkin yapın ve aynı dosyayı tekrar içe aktarın.",
+            "bridgeImportUnreadable": "İçe aktarma başarısız oldu. Kayıtlı profiller okunamadı, bu nedenle hiçbir şey değiştirilmedi.",
+            "bridgeImportFailed": "İçe aktarma başarısız oldu. Hiçbir değişiklik yapılmadı. {error}",
+            "bridgeImportProfilesChanged": "İçe aktarma başarısız oldu. Bu sırada kayıtlı profiller başka bir pencerede değişti, bu nedenle hiçbir şey değiştirilmedi. Aynı dosyayı tekrar içe aktarın.",
             "bridgeSelectProfiles": "İçe aktarılacak profilleri seçin",
             "bridgeImportSelected": "{count} profili içe aktar",
             "bridgeSkipped": "Atlandı",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Komut Terminal'a eklendi. Çalıştırmak için Enter'a basın.",
                 "commandNotSent": "Komut terminale gönderilmedi.",
                 "commandUnconfirmed": "Komut terminale yalnızca kısmen ulaşmış veya hiç ulaşmamış olabilir. Yeniden göndermeden önce terminali kontrol edin.",
+                "lineNotEmpty": "Komut terminale gönderilmedi. Terminalde henüz göndermediğiniz bir metin var. Komut isteminde, silmek için Ctrl+C tuşlarına basın. Bir program çalışıyorsa önce bitmesini bekleyin, çünkü Ctrl+C programı kesintiye uğratır. Ardından yeniden deneyin. Enter tuşuna basmak bu metni çalıştırır.",
                 "decreaseFont": "Yazı tipini küçült (Ctrl+-)",
                 "emptyClickPlus": "Terminal açmak için {plus} öğesine tıklayın",
                 "emptySshHint": "veya {host} üzerinde uzak kabuk için {ssh}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Güncelleme başarıyla tamamlandı"
         },
         "update": {
+            "cliInUse": "aeroftp-cli hâlâ çalıştığı veya bir sürücü hâlâ bağlı olduğu için güncelleme başlamadı. Dosya kopyalamalarının bitmesini bekleyin, Dosya Gezgini'nde sürücünün bağlantısını kesin ve AeroFTP'de sürücüyü çıkarın. aeroftp-cli kullanan terminali veya yapay zekâ istemcisini kapatın ya da Görev Yöneticisi'nde aeroftp-cli.exe işlemini sonlandırın, ardından tekrar deneyin.",
             "downloadNow": "Şimdi İndir",
             "starting": "Başlatılıyor...",
             "downloadComplete": "İndirme tamamlandı!",

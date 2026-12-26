@@ -365,7 +365,7 @@ pub const REFUSED_CERTIFICATE: &str = "the server's TLS certificate was refused"
 /// rustls says so in its type (`InvalidCertificate`), found through each
 /// link of the chain and inside an `io::Error`, whose `source()` skips the
 /// error it wraps. The native backends do not: `native_tls::Error` exposes
-/// only its text, so their refusal is recognised by its wording
+/// only its text, so their refusal is recognised by its code or its wording
 /// ([`names_a_refused_certificate`]).
 fn refused_certificate(e: &reqwest::Error) -> bool {
     fn rustls_refused(cause: &(dyn std::error::Error + 'static)) -> bool {
@@ -391,17 +391,21 @@ fn refused_certificate(e: &reqwest::Error) -> bool {
     false
 }
 
-/// The phrases TLS backends use for a server certificate they refused:
-/// OpenSSL on Linux ("certificate verify failed", measured), rustls ("invalid
-/// peer certificate"), SChannel on Windows ("... root certificate which is not
-/// trusted ...", "... issued by an authority that is not trusted") and
-/// Security.framework on macOS ("invalid certificate chain", "The trust policy
+/// Whether a TLS backend's text says that it refused a server certificate.
+///
+/// SChannel on Windows is read by its error code, because its text is in the
+/// language of Windows. The others by their phrases: OpenSSL on Linux
+/// ("certificate verify failed", measured), rustls ("invalid peer
+/// certificate") and Security.framework on macOS ("invalid certificate chain", "The trust policy
 /// was not trusted."). Phrases, not the bare word "certificate": a server that
 /// asks for a client certificate ("alert certificate required", "alert bad
 /// certificate") refuses our side, and AeroFTP's WebDAV client presents none.
 /// A refused connection, a failed name lookup, a reset or a timeout says
 /// none of them either.
 fn names_a_refused_certificate(text: &str) -> bool {
+    if super::types::os_error_refuses_a_certificate(text) {
+        return true;
+    }
     let text = text.to_ascii_lowercase();
     [
         "certificate verify failed",
@@ -1127,6 +1131,10 @@ fn path_violates_root(path: &str, boundary: Option<&str>) -> bool {
     path_trimmed != root_trimmed && !path_trimmed.starts_with(&format!("{root_trimmed}/"))
 }
 
+fn first_step(path: &str) -> Option<&str> {
+    path.split('/').find(|step| !step.is_empty())
+}
+
 /// WebDAV Storage Provider
 #[derive(Clone)]
 pub struct WebDavProvider {
@@ -1153,6 +1161,10 @@ pub struct WebDavProvider {
     /// Populated in every successful branch of `connect()`. `None` when
     /// disconnected. When `Some`, takes precedence over `config.initial_path`.
     server_root: Option<String>,
+    /// `server_root` is a files root this connect found by itself (Nextcloud /
+    /// ownCloud behind a bare server address), not the start folder the user
+    /// wrote. Only there does `cd` read a short path under the root.
+    root_found_at_connect: bool,
     /// Multi-thread concurrent-Range download (rclone `--multi-thread-streams`).
     /// `1` = disabled (default). Set via `set_multi_thread_download`.
     multi_thread_streams: usize,
@@ -1976,10 +1988,18 @@ fn parse_nextcloud_file_id_listing(xml: &str) -> Result<Vec<ListedFileId>, Provi
             Ok(Event::GeneralRef(ref event)) => {
                 if let Some(ch) = super::xml_text::xml_entity_to_str(event.as_ref()) {
                     if let Some(ref tag) = current_tag {
-                        if tag == "href" && !in_propstat {
+                        if tag == "status" && in_propstat {
+                            propstat_status.push_str(&ch);
+                        } else if tag == "status" {
+                            response_status.push_str(&ch);
+                        } else if tag == "href" && !in_propstat {
                             href.push_str(&ch);
                         } else if tag == "fileid" && in_propstat {
                             staged_id.push_str(&ch);
+                        } else if tag == "getcontentlength" && in_propstat {
+                            staged_size.push_str(&ch);
+                        } else if tag == "getlastmodified" && in_propstat {
+                            staged_modified.push_str(&ch);
                         } else if tag == "getetag" && in_propstat {
                             staged_etag.push_str(&ch);
                         }
@@ -2028,6 +2048,7 @@ impl WebDavProvider {
             connected: false,
             digest_auth: None,
             server_root: None,
+            root_found_at_connect: false,
             download_time: Default::default(),
             multi_thread_streams: 1,
             multi_thread_cutoff: 8 * 1024 * 1024,
@@ -2258,6 +2279,27 @@ impl WebDavProvider {
         } else {
             format!("{}/{}", base, rel)
         }
+    }
+
+    /// The folder a short absolute path (`/Documents`) names under a files
+    /// root found at connect, as `list` and every other verb read it. `None`
+    /// leaves the path to the boundary check of `cd` as written: a root that is
+    /// the start folder the user wrote keeps out what is not under it, a path
+    /// already under the root is in its full form, and `.` or `..` steps could
+    /// climb out.
+    fn short_path_under_found_root(&self, path: &str) -> Option<String> {
+        let root = self
+            .server_root
+            .as_deref()
+            .filter(|_| self.root_found_at_connect)?;
+        let climbs = path.split('/').any(|step| step == "." || step == "..");
+        let short = path.starts_with('/')
+            && first_step(path).is_some()
+            && path_violates_root(
+                &self.boundary_form(path, false),
+                Some(&self.boundary_form(root, false)),
+            );
+        (short && !climbs).then(|| self.resolve_root(path))
     }
 
     /// The URL a profile's start folder is requested at (`build_url` of its
@@ -4291,7 +4333,9 @@ impl WebDavProvider {
                     // names containing these characters are not silently truncated.
                     if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
                         if let Some(ref tag) = current_tag {
-                            if tag != "status" {
+                            if tag == "status" && in_propstat {
+                                propstat_status.push_str(&ch);
+                            } else {
                                 active_trash_buf(&mut kept, &mut staged, in_propstat)
                                     .push_fragment(tag, &ch);
                             }
@@ -5264,6 +5308,7 @@ impl WebDavProvider {
         let mut getetag = String::new();
         let mut is_collection = false;
         let mut is_collection_by_iscollection = false;
+        let mut iscollection = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5301,6 +5346,9 @@ impl WebDavProvider {
                         | "getcontenttype" | "getetag" | "iscollection"
                             if in_response =>
                         {
+                            if local == "iscollection" {
+                                iscollection.clear();
+                            }
                             current_tag = Some(local);
                         }
                         _ => {}
@@ -5433,6 +5481,12 @@ impl WebDavProvider {
                         "resourcetype" if in_resourcetype => {
                             in_resourcetype = false;
                         }
+                        "iscollection" => {
+                            if current_tag.as_deref() == Some("iscollection") {
+                                is_collection_by_iscollection |= iscollection.trim() == "1";
+                                current_tag = None;
+                            }
+                        }
                         _ => {
                             if current_tag.as_deref() == Some(local.as_str()) {
                                 current_tag = None;
@@ -5456,9 +5510,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified.push_str(&raw),
                                 "getcontenttype" => getcontenttype.push_str(&raw),
                                 "getetag" => getetag.push_str(&raw),
-                                "iscollection" if raw.trim() == "1" => {
-                                    is_collection_by_iscollection = true;
-                                }
+                                "iscollection" => iscollection.push_str(&raw),
                                 _ => {}
                             }
                         }
@@ -5475,6 +5527,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified.push_str(&ch),
                                 "getcontenttype" => getcontenttype.push_str(&ch),
                                 "getetag" => getetag.push_str(&ch),
+                                "iscollection" => iscollection.push_str(&ch),
                                 _ => {}
                             }
                         }
@@ -5495,9 +5548,7 @@ impl WebDavProvider {
                                 "getlastmodified" => getlastmodified = text,
                                 "getcontenttype" => getcontenttype = text,
                                 "getetag" => getetag = text,
-                                "iscollection" if text == "1" => {
-                                    is_collection_by_iscollection = true;
-                                }
+                                "iscollection" => iscollection.push_str(&text),
                                 _ => {}
                             }
                         }
@@ -5529,6 +5580,8 @@ impl WebDavProvider {
         let mut buf = Vec::new();
         let mut current_tag: Option<String> = None;
         let mut in_resourcetype = false;
+        // The folder mark, read whole when its element ends, as in `list`.
+        let mut iscollection = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5560,6 +5613,9 @@ impl WebDavProvider {
                     }
                     if current_tag.as_deref() == Some(local.as_str()) {
                         current_tag = None;
+                        if std::mem::take(&mut iscollection).trim() == "1" {
+                            props.insert("_is_collection".to_string(), "true".to_string());
+                        }
                         // Values accumulated raw so entity-adjacent spaces
                         // survive; trim once here so scalar consumers (quota,
                         // dates) can parse without caring about indentation.
@@ -5573,8 +5629,8 @@ impl WebDavProvider {
                     if let Some(ref tag) = current_tag {
                         let raw = e.as_ref().to_string();
                         if !raw.trim().is_empty() {
-                            if tag == "iscollection" && raw.trim() == "1" {
-                                props.insert("_is_collection".to_string(), "true".to_string());
+                            if tag == "iscollection" {
+                                iscollection.push_str(&raw);
                             }
                             props
                                 .entry(tag.clone())
@@ -5587,8 +5643,8 @@ impl WebDavProvider {
                     if let Some(ref tag) = current_tag {
                         let text = e.as_ref().trim().to_string();
                         if !text.is_empty() {
-                            if tag == "iscollection" && text == "1" {
-                                props.insert("_is_collection".to_string(), "true".to_string());
+                            if tag == "iscollection" {
+                                iscollection.push_str(&text);
                             }
                             props.insert(tag.clone(), text);
                         }
@@ -5597,6 +5653,9 @@ impl WebDavProvider {
                 Ok(Event::GeneralRef(ref e)) => {
                     if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
                         if let Some(ref tag) = current_tag {
+                            if tag == "iscollection" {
+                                iscollection.push_str(&ch);
+                            }
                             props
                                 .entry(tag.clone())
                                 .and_modify(|v| v.push_str(&ch))
@@ -6524,6 +6583,7 @@ impl StorageProvider for WebDavProvider {
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.reset_infinity_memory();
+        self.root_found_at_connect = false;
         // #389: the Filen Desktop WebDAV bridge protocol (HTTP vs HTTPS) is a
         // user setting in the Filen app, independent of the scheme saved in
         // this profile. Reconcile the base URL against the live bridge so the
@@ -6845,6 +6905,7 @@ impl StorageProvider for WebDavProvider {
                             };
                             self.current_path = starting_path;
                             self.server_root = Some(wk_path.clone());
+                            self.root_found_at_connect = true;
                             return Ok(());
                         }
                     }
@@ -6888,6 +6949,7 @@ impl StorageProvider for WebDavProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.server_root = None;
+        self.root_found_at_connect = false;
         self.single_file_mode = None;
         Ok(())
     }
@@ -7004,7 +7066,17 @@ impl StorageProvider for WebDavProvider {
             .filter(|root| !root.is_empty())
             .unwrap_or("/")
             .to_string();
-        let path = if path == "/" { root.as_str() } else { path };
+        let under_found_root = self.short_path_under_found_root(path);
+        // `/remote.php/dav/files/someone` can also be meant from the top of the
+        // server: when the root holds no such folder, that is what it was.
+        let maybe_above_root = under_found_root.is_some() && first_step(path) == first_step(&root);
+        let above_root =
+            || ProviderError::InvalidPath(format!("Cannot navigate above WebDAV root: {root}"));
+        let path = match &under_found_root {
+            Some(composed) => composed.as_str(),
+            None if path == "/" => root.as_str(),
+            None => path,
+        };
         // The target and the boundary are compared in the spelling a request
         // names (`canonical_path` hands the overlay the short form under a URL
         // that carries the files root, and `/docs` for a start folder written
@@ -7013,10 +7085,7 @@ impl StorageProvider for WebDavProvider {
         let relative_root = boundary.is_some_and(|b| !b.is_empty() && !b.starts_with('/'));
         let bounded = boundary.map(|b| self.boundary_form(b, relative_root));
         if path_violates_root(&self.boundary_form(path, relative_root), bounded.as_deref()) {
-            return Err(ProviderError::InvalidPath(format!(
-                "Cannot navigate above WebDAV root: {}",
-                boundary.unwrap_or("/")
-            )));
+            return Err(above_root());
         }
 
         // Verify the path exists and is a directory. `cd` only ever targets a
@@ -7068,6 +7137,7 @@ impl StorageProvider for WebDavProvider {
                     "{} is not a directory",
                     path
                 ))),
+                Ok(_) | Err(ProviderError::NotFound(_)) if maybe_above_root => Err(above_root()),
                 Ok(_) | Err(ProviderError::NotFound(_)) => {
                     Err(ProviderError::NotFound(path.to_string()))
                 }
@@ -15451,6 +15521,111 @@ exit 1
         );
     }
 
+    /// Requested 141: a value split by a reference is one value. The folder
+    /// mark `iscollection` was read piece by piece: a `1` written as a
+    /// reference left a folder listed as a file, and a `10` listed a file as a
+    /// folder.
+    #[test]
+    fn a_folder_mark_split_by_a_reference_is_read_whole() {
+        let provider = WebDavProvider::new(test_config("https://example.com/dav"))
+            .expect("Failed to create WebDavProvider");
+        for (mark, is_dir) in [
+            ("&#49;", true),
+            ("1", true),
+            ("<![CDATA[1]]>", true),
+            ("1&#48;", false),
+            ("0", false),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/docs</d:href><d:propstat><d:prop><d:displayname>docs</d:displayname><d:iscollection>{mark}</d:iscollection></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            );
+            let entries = provider.parse_propfind_response(&xml, "/dav").unwrap();
+            assert_eq!(entries.len(), 1, "{mark}");
+            assert_eq!(entries[0].is_dir, is_dir, "{mark}");
+            // `stat` and `cd` read the same mark in a Depth 0 answer.
+            let props = provider.extract_xml_properties(&xml, "/dav/docs").unwrap();
+            assert_eq!(props.contains_key("_is_collection"), is_dir, "{mark}");
+        }
+    }
+
+    /// The same against a server: `cd` enters what `list` shows as a folder,
+    /// and nothing else.
+    #[tokio::test]
+    async fn cd_enters_the_folders_the_listing_marks_and_no_other() {
+        for (mark, is_dir) in [("&#49;", true), ("1&#48;", false)] {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/docs</d:href><d:propstat><d:prop><d:displayname>docs</d:displayname><d:iscollection>{mark}</d:iscollection></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    ),
+                )
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let listed = provider.list("/").await.unwrap();
+            let entered = provider.cd("/docs").await;
+            server.abort();
+            assert_eq!(listed.len(), 1, "{mark}");
+            assert_eq!(listed[0].is_dir, is_dir, "list, {mark}");
+            match entered {
+                Ok(()) => assert!(is_dir, "cd entered a file, {mark}"),
+                Err(ProviderError::InvalidPath(text)) if text.contains("not a directory") => {
+                    assert!(!is_dir, "cd refused a folder, {mark}: {text}")
+                }
+                Err(other) => panic!("{mark}: {other:?}"),
+            }
+        }
+    }
+
+    /// The same in the file-id listing: each status, the size and the date.
+    #[test]
+    fn a_file_id_listing_joins_values_split_by_a_reference() {
+        let answer = |response_status: &str, propstat_status: &str| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/a.txt</d:href>{response_status}<d:propstat><d:prop><oc:fileid>7</oc:fileid><d:getcontentlength>1&#50;3</d:getcontentlength><d:getlastmodified>Mon, 0&#49; Jan 2026 12:00:00 GMT</d:getlastmodified></d:prop><d:status>{propstat_status}</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        for (response_status, propstat_status) in [
+            ("", "HTTP/1.1 200 OK"),
+            ("", "HTTP/1.1 2&#48;0 OK"),
+            (
+                "<d:status>HTTP/1.1 2&#48;0 OK</d:status>",
+                "HTTP/1.1 200 OK",
+            ),
+        ] {
+            let case = format!("{response_status:?} {propstat_status:?}");
+            let rows =
+                parse_nextcloud_file_id_listing(&answer(response_status, propstat_status)).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].file_id, "7", "{case}");
+            assert_eq!(rows[0].size, Some(123), "{case}");
+            assert_eq!(
+                rows[0].modified.as_deref(),
+                Some("Mon, 01 Jan 2026 12:00:00 GMT"),
+                "{case}"
+            );
+        }
+    }
+
+    /// The same in the trash listing: a status that lost a piece dropped the
+    /// deleted file from it.
+    #[test]
+    fn a_trash_listing_joins_a_status_split_by_a_reference() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href>/remote.php/dav/trashbin/user/trash/a.txt.d1700000000</d:href><d:propstat><d:prop><nc:trashbin-filename>a.txt</nc:trashbin-filename><d:getcontentlength>10</d:getcontentlength></d:prop><d:status>HTTP/1.1 2&#48;0 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let entries = provider.parse_trashbin_response(xml).unwrap();
+        let rows: Vec<(&str, u64)> = entries.iter().map(|e| (e.name.as_str(), e.size)).collect();
+        assert_eq!(rows, [("a.txt", 10)]);
+    }
+
     /// CR-536 regression, Nextcloud trashbin parser: same whitespace-only
     /// fragment preservation for trashbin-filename / original-location.
     #[test]
@@ -15632,6 +15807,155 @@ exit 1
             provider.cd_up().await.unwrap();
             assert_eq!(provider.current_path, "/Docs", "{outside}");
         }
+    }
+
+    /// The names alone: a listing spells its paths as the folder was asked for.
+    fn listed_names(entries: Vec<RemoteEntry>) -> Vec<String> {
+        let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+        names.sort();
+        names
+    }
+
+    fn refused_as_above_the_root(result: &Result<(), ProviderError>) -> bool {
+        matches!(result, Err(ProviderError::InvalidPath(m)) if m.starts_with("Cannot navigate above"))
+    }
+
+    /// Requested 242. A Nextcloud profile saved with the bare server address
+    /// finds its files root at connect: `cd /Documents` was refused as above
+    /// that root while `list /Documents` opened the folder.
+    #[tokio::test]
+    async fn a_short_path_opens_the_same_folder_with_cd_and_list_under_a_found_root() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[
+            ("Documents", true),
+            ("Documents/a.txt", false),
+            ("Documents/Sub", true),
+            ("other.txt", false),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        let folder = format!("{NC_ROOT}Documents");
+        let content = ["Sub", "a.txt"];
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        assert_eq!(
+            listed_names(provider.list("/Documents").await.unwrap()),
+            content,
+            "setup, list opens the short path"
+        );
+
+        for written in ["/Documents", folder.as_str()] {
+            provider
+                .cd(written)
+                .await
+                .unwrap_or_else(|e| panic!("cd {written}: {e}"));
+            assert_eq!(provider.pwd().await.unwrap(), folder, "{written}");
+            assert_eq!(
+                listed_names(provider.list(".").await.unwrap()),
+                content,
+                "{written}"
+            );
+            provider.cd_up().await.unwrap();
+            assert_eq!(
+                provider.pwd().await.unwrap().trim_end_matches('/'),
+                NC_ROOT.trim_end_matches('/'),
+                "up from {written}"
+            );
+        }
+    }
+
+    /// A folder of the user's can have the name the root starts with: `list`
+    /// opened it by its short path and `cd` refused it as above the root.
+    #[tokio::test]
+    async fn a_folder_named_as_the_first_step_of_a_found_root_opens_by_its_short_path() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[
+            ("remote.php", true),
+            ("remote.php/projects", true),
+            ("remote.php/projects/a.txt", false),
+        ])
+        .await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        for (short, content) in [
+            ("/remote.php", "projects"),
+            ("/remote.php/projects", "a.txt"),
+        ] {
+            assert_eq!(
+                listed_names(provider.list(short).await.unwrap()),
+                [content],
+                "setup, list opens {short}"
+            );
+            provider
+                .cd(short)
+                .await
+                .unwrap_or_else(|e| panic!("cd {short}: {e}"));
+            assert_eq!(
+                provider.pwd().await.unwrap(),
+                format!("{NC_ROOT}{}", &short[1..])
+            );
+            assert_eq!(listed_names(provider.list(".").await.unwrap()), [content]);
+        }
+        for above in ["/remote.php/dav/files", "/remote.php/dav/files/someoneelse"] {
+            let result = provider.cd(above).await;
+            assert!(refused_as_above_the_root(&result), "{above}: {result:?}");
+        }
+    }
+
+    /// Requested 242. Under a found root, a folder above it, another user's
+    /// root and a path that climbs out stay refused, and nothing moves.
+    #[tokio::test]
+    async fn a_folder_above_a_found_root_stays_refused() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[("Documents", true)]).await;
+        let mut provider = server.provider(&server.origin).await;
+        assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "setup, root found");
+        for above in [
+            "/remote.php",
+            "/remote.php/dav/files",
+            "/remote.php/dav/files/someoneelse",
+            "/..",
+            "/../x",
+            "/Documents/../..",
+        ] {
+            let result = provider.cd(above).await;
+            assert!(refused_as_above_the_root(&result), "{above}: {result:?}");
+            assert_eq!(provider.pwd().await.unwrap(), NC_ROOT, "{above}");
+        }
+    }
+
+    /// Requested 242. A start folder the user wrote is a boundary: `cd` keeps
+    /// refusing an absolute folder outside it, also when a folder of that name
+    /// lies inside, and also after the provider found a root on its own.
+    #[tokio::test]
+    async fn a_start_folder_the_user_wrote_still_keeps_cd_inside() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        let server = NextcloudStandIn::start_plain(&[
+            ("Docs", true),
+            ("Docs/Other", true),
+            ("Docs/Other/in.txt", false),
+            ("Other", true),
+        ])
+        .await;
+        let mut provider = server.provider_at(&server.origin, Some("/Docs")).await;
+        provider.root_found_at_connect = true;
+        provider.disconnect().await.unwrap();
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.pwd().await.unwrap(),
+            "/Docs",
+            "setup, start folder"
+        );
+        assert_eq!(
+            listed_names(provider.list("/Other").await.unwrap()),
+            ["in.txt"],
+            "setup, list reads it under the start folder"
+        );
+
+        let result = provider.cd("/Other").await;
+        assert!(refused_as_above_the_root(&result), "{result:?}");
+        assert_eq!(provider.pwd().await.unwrap(), "/Docs");
+        provider.cd("/Docs/Other").await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/Docs/Other");
     }
 
     /// The boundary reads `.` and `..` steps as the request URL does.
@@ -19830,6 +20154,48 @@ mod error_text_tests {
             assert!(message.contains(REFUSED_CERTIFICATE), "{message}");
         }
         server.abort();
+    }
+
+    /// SChannel's text is in the language of Windows: the code decides.
+    #[test]
+    fn a_certificate_windows_refused_is_recognised_in_every_language() {
+        for refusal in [
+            // CERT_E_UNTRUSTEDROOT
+            "Catena di certificati elaborata correttamente, ma interrotta in un certificato \
+             radice non considerato attendibile dal provider di attendibilità. \
+             (os error -2146762487)",
+            "Eine Zertifikatkette wurde zwar verarbeitet, endete jedoch mit einem \
+             Stammzertifikat, das beim Vertrauensanbieter nicht als vertrauenswürdig gilt. \
+             (os error -2146762487)",
+            // CERT_E_CN_NO_MATCH
+            "Il nome CN del certificato non corrisponde al valore passato. \
+             (os error -2146762481)",
+            "Der CN-Name des Zertifikats stimmt nicht mit dem übergebenen Wert überein. \
+             (os error -2146762481)",
+            // CERT_E_EXPIRED, in English too: no phrase covered it.
+            "A required certificate is not within its validity period when verifying against \
+             the current system clock or the timestamp in the signed file. \
+             (os error -2146762495)",
+            // CERT_E_INVALID_NAME
+            "Il certificato ha un nome non valido. (os error -2146762476)",
+            // CERT_E_REVOCATION_FAILURE, CRYPT_E_NO_REVOCATION_CHECK and
+            // CRYPT_E_REVOCATION_OFFLINE
+            "Impossibile continuare il processo di revoca. (os error -2146762482)",
+            "Impossibile controllare la revoca. (os error -2146885614)",
+            "Il server di revoca è offline. (os error -2146885613)",
+        ] {
+            assert!(names_a_refused_certificate(refusal), "{refusal}");
+        }
+        for other in [
+            "Impossibile stabilire la connessione. Rifiuto persistente del computer di \
+             destinazione. (os error 10061)",
+            "Eine vorhandene Verbindung wurde vom Remotehost geschlossen. (os error 10054)",
+            // SEC_E_ILLEGAL_MESSAGE: a TLS failure that is not the certificate.
+            "Il messaggio ricevuto è imprevisto o in un formato non corretto. \
+             (os error -2146893018)",
+        ] {
+            assert!(!names_a_refused_certificate(other), "{other}");
+        }
     }
 
     #[test]

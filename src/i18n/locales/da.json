@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Vælg filen manuelt for at fortsætte",
             "bridgeSelectConfig": "Vælg konfigurationsfil for {app}",
             "bridgeFound": "{total} poster fundet, {supported} kan importeres",
+            "bridgeImportAccountChanged": "Den aktive konto er ændret siden scanningen, så intet blev fjernet eller gemt. Gør den scannede konto aktiv igen, og importér den samme fil igen.",
+            "bridgeImportUnreadable": "Importen mislykkedes. De gemte profiler kunne ikke læses, så intet blev ændret.",
+            "bridgeImportFailed": "Importen mislykkedes. Der blev ikke foretaget nogen ændringer. {error}",
+            "bridgeImportProfilesChanged": "Importen mislykkedes. De gemte profiler blev i mellemtiden ændret i et andet vindue, så intet blev ændret. Importér den samme fil igen.",
             "bridgeSelectProfiles": "Vælg profiler der skal importeres",
             "bridgeImportSelected": "Importér {count} profiler",
             "bridgeSkipped": "Sprunget over",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Kommando indsat i Terminal. Tryk Enter for at køre.",
                 "commandNotSent": "Kommandoen blev ikke sendt til terminalen.",
                 "commandUnconfirmed": "Kommandoen er måske kun nået delvist frem til terminalen eller slet ikke. Tjek terminalen, før du sender den igen.",
+                "lineNotEmpty": "Kommandoen blev ikke sendt til terminalen. Der står allerede tekst i terminalen, som du ikke har sendt. Ved kommandoprompten skal du trykke på Ctrl+C for at rydde den. Hvis et program kører, skal du først vente, til det er færdigt, da Ctrl+C ville afbryde det. Prøv derefter igen. Hvis du trykker på Enter, køres teksten.",
                 "decreaseFont": "Formindsk skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klik på {plus} for at åbne en terminal",
                 "emptySshHint": "eller {ssh} for fjern-shell til {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Opdatering gennemført"
         },
         "update": {
+            "cliInUse": "Opdateringen startede ikke, fordi aeroftp-cli stadig kører, eller et drev stadig er monteret. Lad filkopieringer blive færdige, afbryd forbindelsen til drevet i Stifinder, og afmonter det i AeroFTP. Luk den terminal eller AI-klient, der bruger aeroftp-cli, eller afslut aeroftp-cli.exe i Jobliste, og prøv igen.",
             "downloadNow": "Download nu",
             "starting": "Starter...",
             "downloadComplete": "Download fuldført!",

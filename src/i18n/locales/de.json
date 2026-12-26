@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Wählen Sie die Datei manuell aus, um fortzufahren",
             "bridgeSelectConfig": "Konfigurationsdatei von {app} auswählen",
             "bridgeFound": "{total} Einträge gefunden, {supported} importierbar",
+            "bridgeImportAccountChanged": "Das aktive Konto hat sich seit dem Scan geändert, daher wurde nichts entfernt oder gespeichert. Machen Sie das gescannte Konto wieder zum aktiven Konto und importieren Sie dieselbe Datei erneut.",
+            "bridgeImportUnreadable": "Import fehlgeschlagen. Die gespeicherten Profile konnten nicht gelesen werden, daher wurde nichts geändert.",
+            "bridgeImportFailed": "Import fehlgeschlagen. Es wurden keine Änderungen vorgenommen. {error}",
+            "bridgeImportProfilesChanged": "Import fehlgeschlagen. Die gespeicherten Profile wurden inzwischen in einem anderen Fenster geändert, daher wurde hier nichts geändert. Importieren Sie dieselbe Datei erneut.",
             "bridgeSelectProfiles": "Profile zum Importieren auswählen",
             "bridgeImportSelected": "{count} Profile importieren",
             "bridgeSkipped": "Übersprungen",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Befehl im Terminal eingefügt. Enter drücken zum Ausführen.",
                 "commandNotSent": "Der Befehl wurde nicht an das Terminal gesendet.",
                 "commandUnconfirmed": "Der Befehl ist möglicherweise nur teilweise oder gar nicht im Terminal angekommen. Prüfen Sie das Terminal, bevor Sie ihn erneut senden.",
+                "lineNotEmpty": "Der Befehl wurde nicht an das Terminal gesendet. Im Terminal steht bereits Text, den Sie nicht abgeschickt haben. Drücken Sie an der Eingabeaufforderung Strg+C, um ihn zu löschen. Wenn gerade ein Programm läuft, warten Sie zuerst, bis es beendet ist, da Strg+C es unterbrechen würde. Versuchen Sie es dann erneut. Mit der Eingabetaste würde dieser Text ausgeführt.",
                 "decreaseFont": "Schrift verkleinern (Ctrl+-)",
                 "emptyClickPlus": "Klicken Sie auf {plus}, um ein Terminal zu öffnen",
                 "emptySshHint": "oder {ssh} für eine Remote-Shell zu {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Update erfolgreich abgeschlossen"
         },
         "update": {
+            "cliInUse": "Das Update wurde nicht gestartet, weil aeroftp-cli noch läuft oder noch ein Laufwerk eingebunden ist. Lassen Sie Dateikopien zu Ende laufen, trennen Sie das Laufwerk im Explorer und hängen Sie es in AeroFTP aus. Schließen Sie das Terminal oder den KI-Client, der aeroftp-cli verwendet, oder beenden Sie aeroftp-cli.exe im Task-Manager, und versuchen Sie es erneut.",
             "downloadNow": "Jetzt herunterladen",
             "starting": "Starte...",
             "downloadComplete": "Download abgeschlossen!",

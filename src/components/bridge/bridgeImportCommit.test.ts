@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerProfile } from '../../types';
 import { appendImportedProfiles, bridgeProfileKey, commitImportedServers, commitImportedServersForScan, createScanSettler, importedServerProfile, type ImportedServer } from './bridgeImportCommit';
 import panelSource from '../BridgeSourcePanel.tsx?raw';
+import en from '../../i18n/locales/en.json';
 import { announceServersImported, readSavedServerProfilesForWrite, storeSavedServerProfiles } from '../../utils/serverProfileStore';
 
 vi.mock('../../utils/serverProfileStore', () => ({
@@ -50,7 +51,7 @@ describe('Crypt bridge import', () => {
             new Set([bridgeProfileKey(crypt)]),
             async (servers, expected, removeKeys) => { await appendImportedProfiles(servers, expected, removeKeys); },
         );
-        expect(outcome.error).toContain('No changes were made');
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportFailed', params: { error: 'vault write failed' } });
         expect(outcome.updated).toBe(0);
         // The single atomic write failed: nothing was removed, so there is
         // nothing to restore and no second write runs.
@@ -179,10 +180,25 @@ describe('the import callback and the commit helper together', () => {
         const replacement: ServerProfile = { ...base, id: 'replacement', name: 'Koofr renamed' };
         const outcome = await commitImportedServers([replacement], new Set([bridgeProfileKey(base)]),
             async (servers, expected, removeKeys) => { await appendImportedProfiles(servers, expected, removeKeys); });
-        expect(outcome.error).toContain('No changes were made');
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportFailed', params: { error: 'vault write failed' } });
         expect(outcome.updated).toBe(0);
         expect(vault.profiles.map(s => s.id)).toEqual(['base']);
         expect(vault.writes).toBe(0);
+    });
+
+    it.each([
+        ['the vault cannot be read', () => { vi.mocked(readSavedServerProfilesForWrite).mockRejectedValueOnce(new Error('locked')); }, 'settings.bridgeImportUnreadable'],
+        ['the account changes before the write', () => { vi.mocked(storeSavedServerProfiles).mockRejectedValueOnce('ACCOUNT_CHANGED: nothing was saved'); }, 'settings.bridgeImportAccountChanged'],
+        ['another window saves the same profile', () => { vi.mocked(readSavedServerProfilesForWrite).mockResolvedValueOnce({ profiles: [], userId: 3 }); }, 'settings.bridgeImportProfilesChanged'],
+    ])('names its text in the user language when %s', async (_when, fail, key) => {
+        fakeVault([base]);
+        fail();
+        const id = key.endsWith('ProfilesChanged') ? base.id : 'imported';
+        const outcome = await commitImportedServers([{ ...base, id }], new Set(),
+            async (servers, expected, removeKeys) => { await appendImportedProfiles(servers, expected, removeKeys); });
+        expect(outcome).toEqual({ added: 0, updated: 0, error: { key } });
+        const text = key.split('.').reduce<unknown>((node, part) => (node as Record<string, unknown>)[part], en.translations);
+        expect(text).toEqual(expect.any(String));
     });
 
     // The write carries the revision of its own read, so a save from another
@@ -203,7 +219,7 @@ describe('the import callback and the commit helper together', () => {
         const replacement: ServerProfile = { ...base, id: 'replacement', name: 'Koofr renamed' };
         const outcome = await commitImportedServers([replacement], new Set([bridgeProfileKey(base)]),
             async (servers, expected, removeKeys) => { await appendImportedProfiles(servers, expected, removeKeys); });
-        expect(outcome.error).toContain('No changes were made');
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportProfilesChanged' });
         expect(outcome.updated).toBe(0);
         // The vault still holds exactly what it held before the import: the
         // removal and the append were one write, and it never landed.
@@ -217,7 +233,7 @@ describe('the import callback and the commit helper together', () => {
         const onImport = vi.fn();
         const replacement: ServerProfile = { ...base, id: 'replacement', name: 'Koofr renamed' };
         const outcome = await commitImportedServers([replacement], new Set([bridgeProfileKey(base)]), onImport);
-        expect(outcome).toEqual({ added: 0, updated: 0, error: expect.stringContaining('could not be read') });
+        expect(outcome).toEqual({ added: 0, updated: 0, error: { key: 'settings.bridgeImportUnreadable' } });
         // Nothing ran on the vault: no removal, no callback, so no second read
         // could disagree with the first and leave the old profile next to the new one.
         expect(onImport).not.toHaveBeenCalled();
@@ -379,7 +395,7 @@ describe('a scan-bound commit', () => {
         const outcome = await commitImportedServersForScan([crypt], new Set([bridgeProfileKey(base)]), 7, onImport);
         // The scan account is validated BEFORE anything is written: no removal,
         // no append, the commit reports failure.
-        expect(outcome.error).toMatch(/active account changed since the scan/);
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportAccountChanged' });
         expect(outcome.added).toBe(0);
         expect(outcome.updated).toBe(0);
         expect(onImport).not.toHaveBeenCalled();
@@ -399,7 +415,7 @@ describe('a scan-bound commit', () => {
             7,
             onImport,
         );
-        expect(outcome.error).toMatch(/active account changed since the scan/);
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportAccountChanged' });
         // The removal write must not have run either.
         expect(storeSavedServerProfiles).not.toHaveBeenCalled();
         expect(onImport).not.toHaveBeenCalled();
@@ -456,7 +472,7 @@ describe('a scan-bound commit', () => {
         vi.mocked(storeSavedServerProfiles).mockClear();
         const onImport = vi.fn();
         const outcome = await commitImportedServersForScan([crypt], new Set(), null, onImport);
-        expect(outcome.error).toMatch(/active account changed since the scan/);
+        expect(outcome.error).toEqual({ key: 'settings.bridgeImportAccountChanged' });
         expect(onImport).not.toHaveBeenCalled();
         expect(storeSavedServerProfiles).not.toHaveBeenCalled();
     });

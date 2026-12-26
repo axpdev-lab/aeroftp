@@ -2759,6 +2759,182 @@ fn an_unreadable_oauth_token_fails_the_profile_export() {
     });
 }
 
+/// Requested 144: a pCloud token only works on the host that issued it. A
+/// headless sign-in records its region with it, and the connection uses that
+/// one while the key every account shared (`oauth_pcloud_region`) and the
+/// profile say the other.
+#[test]
+fn a_headless_pcloud_sign_in_connects_in_the_region_of_its_token() {
+    if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+        "profile_auth::tests::a_headless_pcloud_sign_in_connects_in_the_region_of_its_token",
+    ) {
+        return;
+    }
+    with_unreadable_profile_vault(|store| {
+        let key = "oauth_pcloud_mine";
+        let scope = AuthScope {
+            store,
+            user_id: None,
+        };
+        let profile = json!({"id":"mine","name":"synthetic","protocol":"pcloud","host":""});
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = axum::Router::new().fallback(|| async {
+                axum::Json(json!({"access_token":"pcloud-access","token_type":"bearer"}))
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let endpoints = AuthEndpoints {
+                oauth2_token: Some(format!("http://{address}/eapi.pcloud.com/oauth2_token")),
+                ..AuthEndpoints::default()
+            };
+            execute_at(
+                &scope,
+                &profile,
+                &json!({"action":"configure","client_id":"app","client_secret":"app-secret","region":"eu"}),
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            let begun = execute_at(&scope, &profile, &json!({"action":"begin"}), &endpoints)
+                .await
+                .unwrap();
+            let url = url::Url::parse(field(&begun, "authorization_url")).unwrap();
+            let state = url
+                .query_pairs()
+                .find(|(name, _)| name == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            execute_at(
+                &scope,
+                &profile,
+                &json!({"action":"finish","code":"fixture-code","state":state}),
+                &endpoints,
+            )
+            .await
+            .unwrap();
+        });
+        store.store("oauth_pcloud_region", "us").unwrap();
+        let token = store.get(key).unwrap();
+        assert_eq!(oauth2::token_json_region(&token).as_deref(), Some("eu"));
+        // The profile now says the other region: the token still decides, and
+        // a new sign-in starts from what the profile says.
+        let moved = json!({"region":"us"});
+        assert_eq!(pcloud_region(&scope, &profile, &moved), "eu");
+        assert_eq!(client_region(&scope, &profile, &moved), "us");
+        assert_eq!(client_region(&scope, &profile, &json!({})), "eu");
+    });
+}
+
+/// The region leaves with the token too: in a `.aeroftp` file and in an rclone
+/// file, whatever the profile and the shared key say.
+#[test]
+fn a_pcloud_export_and_import_keep_the_region_of_the_token() {
+    if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+        "profile_auth::tests::a_pcloud_export_and_import_keep_the_region_of_the_token",
+    ) {
+        return;
+    }
+    with_unreadable_profile_vault(|store| {
+        let key = "oauth_pcloud_mine";
+        let token = json!({
+            "access_token": "pcloud-access", "refresh_token": null, "expires_at": null,
+            "token_type": "Bearer", "scopes": [], "region": "eu",
+        })
+        .to_string();
+        store.store(key, &token).unwrap();
+        store.store("oauth_pcloud_region", "us").unwrap();
+
+        // The file names the token's region, and a file from before it was
+        // recorded puts the one beside it into the token, also when the
+        // profile is on the default: the sign-in may have been answered by the
+        // other host.
+        let server = crate::profile_export::ServerProfileExport {
+            id: "mine".into(),
+            name: "pcloud".into(),
+            protocol: Some("pcloud".into()),
+            options: Some(json!({"pcloudRegion": "us"})),
+            ..Default::default()
+        };
+        let mut secrets = crate::collect_provider_secrets_for_server(store, &server).unwrap();
+        assert_eq!(secrets.oauth.as_deref(), Some(token.as_str()));
+        assert_eq!(secrets.oauth_region.as_deref(), Some("eu"));
+        let mut old: Value = serde_json::from_str(&token).unwrap();
+        old.as_object_mut().unwrap().remove("region");
+        for exported in [token.clone(), old.to_string()] {
+            secrets.oauth = Some(exported);
+            let writes = crate::import_secret_writes(
+                std::slice::from_ref(&server),
+                &std::collections::HashMap::from([("mine".to_string(), secrets.clone())]),
+            );
+            let write = writes.iter().find(|write| write.key == key).unwrap();
+            assert_eq!(
+                oauth2::token_json_region(&write.value).as_deref(),
+                Some("eu")
+            );
+        }
+
+        // A region the profile chose wins over the one beside an old token,
+        // which another account may have written: the CLI already connects
+        // there, and the app does too once the token names it.
+        for (option, chosen, beside_token) in [
+            ("pcloudRegion", "eu", "us"),
+            ("region", "eu", "us"),
+            // Typed on the command line: only `eu` in lowercase connects there.
+            ("region", "EU", "us"),
+            // Not a region: the one beside the token stays.
+            ("region", "xx", "eu"),
+        ] {
+            let chosen = crate::profile_export::ServerProfileExport {
+                options: Some(json!({option: chosen})),
+                ..server.clone()
+            };
+            let mut beside = secrets.clone();
+            beside.oauth = Some(old.to_string());
+            beside.oauth_region = Some(beside_token.into());
+            let writes = crate::import_secret_writes(
+                &[chosen],
+                &std::collections::HashMap::from([("mine".to_string(), beside)]),
+            );
+            let write = writes.iter().find(|write| write.key == key).unwrap();
+            assert_eq!(
+                oauth2::token_json_region(&write.value).as_deref(),
+                Some("eu"),
+                "{option} beside {beside_token}"
+            );
+        }
+
+        // rclone: the token's region over the profile's and the shared key.
+        for options in [None, Some(json!({"region":"us"}))] {
+            let mut options = options;
+            crate::bridge_commands::inject_rclone_oauth_export_options(
+                &mut options,
+                store,
+                None,
+                "pcloud",
+                "mine",
+            )
+            .unwrap();
+            assert_eq!(options.unwrap()["region"], "eu");
+        }
+        // A token with no region of its own: the profile's, then the shared key.
+        store.store(key, &old.to_string()).unwrap();
+        for (options, region) in [(Some(json!({"region":"eu"})), "eu"), (None, "us")] {
+            let mut options = options;
+            crate::bridge_commands::inject_rclone_oauth_export_options(
+                &mut options,
+                store,
+                None,
+                "pcloud",
+                "mine",
+            )
+            .unwrap();
+            assert_eq!(options.unwrap()["region"], region);
+        }
+    });
+}
+
 /// G1: inside the blocked-read rule a failed vault read is not an absent
 /// value. `Ok(None)` on a `get_secret` error would lift the
 /// `vault_blocked_secret:` record, and a later read would deliver the

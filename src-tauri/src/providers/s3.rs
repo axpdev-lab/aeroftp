@@ -10575,11 +10575,31 @@ impl StorageProvider for S3Provider {
         };
         let response = self.s3_request(Method::GET, "", Some(probe), None).await?;
 
-        if response.status() == StatusCode::OK {
-            self.current_prefix = new_prefix;
-            Ok(())
-        } else {
-            Err(ProviderError::NotFound(path.to_string()))
+        match response.status() {
+            StatusCode::OK => {
+                self.current_prefix = new_prefix;
+                Ok(())
+            }
+            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
+            // A refusal says nothing about whether the folder is there.
+            status => {
+                let retry_header = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                // Only for the message: a server that sends it slowly, or
+                // never ends it, does not hold the refusal back.
+                let body = super::error_body_excerpt(response, 16 * 1024).await;
+                let message = format_s3_error(
+                    "Open folder failed",
+                    status,
+                    &body,
+                    retry_header.as_deref(),
+                    &self.sent_secrets(),
+                );
+                Err(ProviderError::ServerError(message))
+            }
         }
     }
 
@@ -12134,13 +12154,13 @@ impl StorageProvider for S3Provider {
             let mut v_last_modified: Option<String> = None;
             let mut v_size: Option<String> = None;
             // Tigris flags an entry of its soft-delete bin `SoftDeleted` (C4).
-            let mut v_soft_deleted = false;
+            let mut v_soft_deleted = String::new();
 
             // A key past this one (`a.txt.bak` after `a.txt`) was listed.
             let mut past_the_key = false;
             let mut document_closed = false;
             // Pagination fields
-            let mut is_truncated = false;
+            let mut is_truncated = String::new();
             let mut next_key_marker: Option<String> = None;
             let mut next_version_id_marker: Option<String> = None;
             let mut in_is_truncated = false;
@@ -12160,9 +12180,12 @@ impl StorageProvider for S3Provider {
                                 v_is_latest = None;
                                 v_last_modified = None;
                                 v_size = None;
-                                v_soft_deleted = false;
+                                v_soft_deleted.clear();
                             }
-                            "IsTruncated" => in_is_truncated = true,
+                            "IsTruncated" => {
+                                in_is_truncated = true;
+                                is_truncated.clear();
+                            }
                             "NextKeyMarker" => in_next_key_marker = true,
                             "NextVersionIdMarker" => in_next_version_id_marker = true,
                             _ => {
@@ -12186,7 +12209,7 @@ impl StorageProvider for S3Provider {
                         }
 
                         if in_is_truncated {
-                            is_truncated = text.trim() == "true";
+                            is_truncated.push_str(text);
                         }
                         if in_next_key_marker {
                             next_key_marker
@@ -12213,7 +12236,7 @@ impl StorageProvider for S3Provider {
                                     .push_str(text),
                                 "Size" => v_size.get_or_insert_with(String::new).push_str(text),
                                 "SoftDeleted" => {
-                                    v_soft_deleted = text.trim().eq_ignore_ascii_case("true");
+                                    v_soft_deleted.push_str(text);
                                 }
                                 _ => {}
                             }
@@ -12221,6 +12244,9 @@ impl StorageProvider for S3Provider {
                     }
                     Ok(Event::GeneralRef(ref e)) => {
                         if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                            if in_is_truncated {
+                                is_truncated.push_str(&ch);
+                            }
                             if in_next_key_marker {
                                 next_key_marker
                                     .get_or_insert_with(String::new)
@@ -12244,6 +12270,7 @@ impl StorageProvider for S3Provider {
                                         .get_or_insert_with(String::new)
                                         .push_str(&ch),
                                     "Size" => v_size.get_or_insert_with(String::new).push_str(&ch),
+                                    "SoftDeleted" => v_soft_deleted.push_str(&ch),
                                     _ => {}
                                 }
                             }
@@ -12267,7 +12294,9 @@ impl StorageProvider for S3Provider {
                                     if listed != key {
                                         past_the_key = true;
                                     }
-                                    if listed == key && !v_soft_deleted {
+                                    let soft_deleted =
+                                        v_soft_deleted.trim().eq_ignore_ascii_case("true");
+                                    if listed == key && !soft_deleted {
                                         // Every row names its version (`null`
                                         // in a bucket never versioned): a row
                                         // without one would be acted on as
@@ -12341,7 +12370,7 @@ impl StorageProvider for S3Provider {
                 break;
             }
             match next_versions_page(
-                is_truncated,
+                is_truncated.trim() == "true",
                 next_key_marker,
                 next_version_id_marker,
                 &mut sent_markers,
@@ -13904,7 +13933,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
     let mut e_size: Option<String> = None;
 
     // Pagination fields
-    let mut is_truncated = false;
+    let mut is_truncated = String::new();
     let mut next_key_marker: Option<String> = None;
     let mut next_version_id_marker: Option<String> = None;
     let mut in_is_truncated = false;
@@ -13928,7 +13957,10 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
                         e_last_modified = None;
                         e_size = None;
                     }
-                    "IsTruncated" => in_is_truncated = true,
+                    "IsTruncated" => {
+                        in_is_truncated = true;
+                        is_truncated.clear();
+                    }
                     "NextKeyMarker" => in_next_key_marker = true,
                     "NextVersionIdMarker" => in_next_version_id_marker = true,
                     _ => {
@@ -13951,7 +13983,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
                 }
 
                 if in_is_truncated {
-                    is_truncated = text.trim() == "true";
+                    is_truncated.push_str(text);
                 }
                 if in_next_key_marker {
                     next_key_marker
@@ -13979,6 +14011,9 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
             }
             Ok(Event::GeneralRef(ref e)) => {
                 if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                    if in_is_truncated {
+                        is_truncated.push_str(&ch);
+                    }
                     if in_next_key_marker {
                         next_key_marker
                             .get_or_insert_with(String::new)
@@ -14061,7 +14096,7 @@ fn parse_object_versions_page(xml_str: &str) -> Result<VersionsPage, ProviderErr
     // marker whole (a key is a name) and trims the opaque version id.
     Ok((
         entries,
-        is_truncated,
+        is_truncated.trim() == "true",
         next_key_marker,
         next_version_id_marker,
     ))
@@ -14207,14 +14242,15 @@ fn is_tls_name_failure(text: &str) -> bool {
     lower.contains("certificate")
         || lower.contains("notvalidforname")
         || lower.contains("not valid for name")
+        || super::types::os_error_refuses_a_certificate(text)
 }
 
 /// Whether a transport error text is a certificate that does not cover the
 /// host name, in the wording of rustls (`NotValidForName`) and of the native
-/// TLS stacks (OpenSSL "hostname mismatch", Schannel and Secure Transport
-/// "not valid for" / "does not match"). Narrower than
-/// [`is_tls_name_failure`]: it is used where any other certificate problem
-/// must keep its own text.
+/// TLS stacks (OpenSSL "hostname mismatch", Secure Transport "not valid for" /
+/// "does not match"), or by its code on Windows, whose text is translated.
+/// Narrower than [`is_tls_name_failure`]: it is used where any other
+/// certificate problem must keep its own text.
 fn is_tls_hostname_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("notvalidforname")
@@ -14222,6 +14258,7 @@ fn is_tls_hostname_failure(text: &str) -> bool {
         || lower.contains("hostname mismatch")
         || lower.contains("does not match the target host")
         || lower.contains("certificate is not valid for")
+        || super::types::os_error_names_another_host(text)
 }
 
 /// The message for a TLS name failure on a bucket with dots in its name under
@@ -14310,6 +14347,80 @@ mod tests {
         assert!(queries[1].contains("prefix=a/b/"), "{queries:?}");
         for query in &queries[2..] {
             assert!(query.contains("prefix=top/"), "{query}");
+        }
+    }
+
+    /// The body of a refusal is only for its message: one that never ends does
+    /// not keep the folder opening.
+    #[tokio::test]
+    async fn a_refused_s3_folder_does_not_wait_for_a_body_that_never_ends() {
+        let app = axum::Router::new().fallback(|| async {
+            use futures_util::StreamExt;
+            let start = bytes::Bytes::from_static(b"<Error><Code>AccessDenied</Code>");
+            let body = futures_util::stream::iter([Ok::<_, std::io::Error>(start)])
+                .chain(futures_util::stream::pending());
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::body::Body::from_stream(body),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut p = make_provider(Some(&format!("http://{addr}")));
+        p.connected = true;
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(30), p.cd("/cloud")).await;
+        server.abort();
+        assert!(
+            matches!(&opened, Ok(Err(ProviderError::ServerError(e))) if e.contains("403")),
+            "{opened:?}"
+        );
+    }
+
+    /// A refused folder is not a missing one: the folder picker of AeroCloud
+    /// showed an empty tree for it, as for a folder the first sync will make.
+    #[tokio::test]
+    async fn a_refused_s3_folder_is_an_error_and_a_missing_one_is_not_found() {
+        for (status, code) in [(403, "AccessDenied"), (404, "NoSuchBucket")] {
+            // A folder has no object of its own name, so HEAD finds nothing.
+            let app = axum::Router::new().fallback(move |method: axum::http::Method| async move {
+                let status = if method == axum::http::Method::HEAD {
+                    404
+                } else {
+                    status
+                };
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    format!("<Error><Code>{code}</Code><Message>refused</Message></Error>"),
+                )
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut p = make_provider(Some(&format!("http://{addr}")));
+            p.connected = true;
+            p.current_prefix = "before".to_string();
+            let opened = p.cd("/cloud").await;
+            let picker = crate::walk_cloud_folder_tree(&mut p, "/cloud", 3, &[]).await;
+            server.abort();
+            assert_eq!(p.current_prefix, "before", "{status}");
+            if status == 404 {
+                assert!(
+                    matches!(&opened, Err(ProviderError::NotFound(_))),
+                    "{opened:?}"
+                );
+                assert_eq!(picker, Ok(Vec::new()));
+            } else {
+                assert!(
+                    matches!(&opened, Err(ProviderError::ServerError(e)) if e.contains("403")),
+                    "{opened:?}"
+                );
+                let shown = picker.unwrap_err();
+                assert!(
+                    shown.starts_with("Cannot open the remote folder /cloud: "),
+                    "{shown}"
+                );
+            }
         }
     }
 
@@ -28512,6 +28623,62 @@ mod tests {
         );
     }
 
+    /// Requested 141: `IsTruncated` and `SoftDeleted` split by a reference are
+    /// one value each. Read as their last piece, the first ended the history at
+    /// its first page and the second listed a deleted object as a version.
+    #[tokio::test]
+    async fn a_version_listing_joins_values_split_by_a_reference() {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            let row = |id: &str, latest: bool, more: &str| {
+                format!(
+                    "<Version><Key>a.txt</Key><VersionId>{id}</VersionId>\
+                     <IsLatest>{latest}</IsLatest>\
+                     <LastModified>2026-11-05T10:00:00.000Z</LastModified>\
+                     <Size>1</Size>{more}</Version>"
+                )
+            };
+            if uri.query().unwrap_or_default().contains("key-marker=") {
+                format!(
+                    "<ListVersionsResult><IsTruncated>false</IsTruncated>{}{}</ListVersionsResult>",
+                    row("v2", false, "<SoftDeleted>tr&#117;e</SoftDeleted>"),
+                    row("v1", false, "")
+                )
+            } else {
+                format!(
+                    "<ListVersionsResult><IsTruncated>tr&#117;e</IsTruncated>\
+                     <NextKeyMarker>a.txt</NextKeyMarker>\
+                     <NextVersionIdMarker>v3</NextVersionIdMarker>{}</ListVersionsResult>",
+                    row("v3", true, "")
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let listed = provider.list_versions("/a.txt").await;
+        server.abort();
+        let ids: Vec<String> = listed.unwrap().into_iter().map(|v| v.id).collect();
+        assert_eq!(ids, ["v3", "v1"]);
+    }
+
+    /// The same for the pages the trash is read from.
+    #[test]
+    fn a_page_of_object_versions_joins_a_truncated_mark_split_by_a_reference() {
+        for (mark, truncated) in [("tr&#117;e", true), ("true", true), ("fals&#101;", false)] {
+            let page = format!(
+                "<ListVersionsResult><IsTruncated>{mark}</IsTruncated>\
+                 <NextKeyMarker>k</NextKeyMarker></ListVersionsResult>"
+            );
+            assert_eq!(
+                parse_object_versions_page(&page).unwrap().1,
+                truncated,
+                "{mark}"
+            );
+        }
+    }
+
     /// With the version listing denied the restore has no preflight to
     /// confirm against: only the copy answer says it completed, so a failed
     /// copy in a 200 body is still refused, a body delivered whole that
@@ -29139,6 +29306,42 @@ mod tests {
         )
         .expect("tigris");
         assert!(tigris.contains("t3.storage.dev"), "{tigris}");
+    }
+
+    /// Windows words both refusals in its own language: the code tells the
+    /// name that does not match from every other certificate problem.
+    #[test]
+    fn dotted_bucket_advice_reads_the_windows_code_in_every_language() {
+        let provider = |endpoint: &str| {
+            let mut provider = make_provider(Some(endpoint));
+            provider.config.bucket = "my.bucket".to_string();
+            provider.config.path_style = false;
+            provider
+        };
+        let aws = provider("https://s3.us-east-1.amazonaws.com");
+        let tigris = provider("https://t3.storage.dev");
+        for name in [
+            "Il nome CN del certificato non corrisponde al valore passato. \
+             (os error -2146762481)",
+            "Der CN-Name des Zertifikats stimmt nicht mit dem übergebenen Wert überein. \
+             (os error -2146762481)",
+            "The certificate's CN name does not match the passed value. (os error -2146762481)",
+        ] {
+            assert!(aws.dotted_bucket_error_for(name).is_some(), "{name}");
+            assert!(tigris.dotted_bucket_error_for(name).is_some(), "{name}");
+        }
+        let root = "Eine Zertifikatkette wurde zwar verarbeitet, endete jedoch mit einem \
+                    Stammzertifikat, das beim Vertrauensanbieter nicht als vertrauenswürdig \
+                    gilt. (os error -2146762487)";
+        assert!(aws.dotted_bucket_error_for(root).is_none());
+        assert!(tigris.dotted_bucket_error_for(root).is_some());
+        // CERT_E_INVALID_NAME: a name its issuer may not certify. Path-style
+        // addressing changes nothing there.
+        let constrained = "Il certificato ha un nome non valido. (os error -2146762476)";
+        assert!(aws.dotted_bucket_error_for(constrained).is_none());
+        let refused = "Impossibile stabilire la connessione. (os error 10061)";
+        assert!(aws.dotted_bucket_error_for(refused).is_none());
+        assert!(tigris.dotted_bucket_error_for(refused).is_none());
     }
 
     #[tokio::test]

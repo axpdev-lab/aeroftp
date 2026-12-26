@@ -378,6 +378,8 @@ windows = { version = "0.58", features = [
     # domain user out of their own vault.key / vault.db.
     "Win32_Security_Authorization",
     "Win32_System_Threading",
+    # update_cli_in_use.rs: which process runs the CLI an update must replace.
+    "Win32_System_RestartManager",
     # ACCESS_ALLOWED_ACE_TYPE, used by the handle-based owner-only DACL
     # verification in windows_acl.rs.
     "Win32_System_SystemServices",

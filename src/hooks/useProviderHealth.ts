@@ -65,38 +65,43 @@ export function markProfileHealthy(id: string, latencyMs = 0): void {
     }
 }
 
+/** A scan whose results are still arriving. */
+interface RunningScan {
+    /** The servers it answers for: one asked again since is not among them. */
+    ids: Set<string>;
+    /** A single server the user asked to check again. */
+    retry: boolean;
+    dispose: () => void;
+}
+
 export function useProviderHealth() {
     const [results, setResults] = useState<Map<string, ProviderHealthState>>(new Map());
     const [scanning, setScanning] = useState(false);
-    // Per-hook-instance listener disposers: prevents cross-mount pollution.
-    const unlistenRef = useRef<Array<() => void>>([]);
-    // Per-instance safety timer: previously module-level, which meant two
-    // concurrent mounts would clobber each other's timer reference.
-    const safetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const scanInProgressRef = useRef(false);
-    const activeScanIdRef = useRef<string | null>(null);
+    // Per hook instance, by scan id, oldest first: a retry runs beside the scan
+    // that is still waiting for other servers, and each keeps its own listeners.
+    const scansRef = useRef<Map<string, RunningScan>>(new Map());
     const mountedRef = useRef(true);
 
-    const resetScanState = useCallback(() => {
-        scanInProgressRef.current = false;
-        activeScanIdRef.current = null;
-        if (safetyTimerRef.current) {
-            clearTimeout(safetyTimerRef.current);
-            safetyTimerRef.current = null;
-        }
+    /** Ends a scan. A server it leaves without an answer is not pending any
+     *  more, or it could be neither scanned nor retried until the cache expires. */
+    const endScan = useCallback((scanId: string) => {
+        const scan = scansRef.current.get(scanId);
+        if (!scan) return;
+        const unanswered = [...scan.ids].filter(id => healthCache.get(id)?.state.status === 'pending');
+        scan.dispose();
+        scansRef.current.delete(scanId);
+        unanswered.forEach(id => healthCache.delete(id));
     }, []);
 
-    // Cleanup listeners on unmount + reset scan lock
+    // Cleanup listeners on unmount, so future mounts can scan
     useEffect(() => {
         mountedRef.current = true;
+        const scans = scansRef.current;
         return () => {
             mountedRef.current = false;
-            unlistenRef.current.forEach(fn => fn());
-            unlistenRef.current = [];
-            // Critical: reset the module-level lock so future mounts can scan
-            resetScanState();
+            [...scans.keys()].forEach(endScan);
         };
-    }, [resetScanState]);
+    }, [endScan]);
 
     // Build current view from cache
     const syncFromCache = useCallback(() => {
@@ -125,12 +130,8 @@ export function useProviderHealth() {
      */
     const scanItems = useCallback(async (items: HealthTarget[], force = false) => {
         if (!navigator.onLine) return;
-        const allowInterrupt = force && items.length === 1;
-        if (scanInProgressRef.current && !allowInterrupt) return;
-        if (allowInterrupt && safetyTimerRef.current) {
-            clearTimeout(safetyTimerRef.current);
-            safetyTimerRef.current = null;
-        }
+        const retry = force && items.length === 1;
+        if (!retry && [...scansRef.current.values()].some(scan => !scan.retry)) return;
 
         const now = Date.now();
 
@@ -159,29 +160,21 @@ export function useProviderHealth() {
 
         // Capture generation for this scan
         const scanId = `health-${Date.now()}-${++scanGeneration}`;
-        const activeIds = new Set(toScan.map(item => item.id));
-        activeScanIdRef.current = scanId;
-        scanInProgressRef.current = true;
-        if (mountedRef.current) setScanning(true);
+        const finish = () => {
+            endScan(scanId);
+            syncFromCache();
+            if (mountedRef.current) setScanning(scansRef.current.size > 0);
+        };
 
-        // Safety timeout: auto-reset if scan hangs
-        safetyTimerRef.current = setTimeout(() => {
-            if (scanInProgressRef.current && activeScanIdRef.current === scanId) {
-                resetScanState();
-                if (mountedRef.current) setScanning(false);
-            }
-        }, SCAN_SAFETY_TIMEOUT_MS);
-
-        // Register listeners FIRST so no event can slip through the gap
-        // between the old cleanup and the new subscription. createTauriListener
-        // returns a synchronous disposer and handles late resolution safely.
+        // Register the listeners before the scan starts, so no event slips
+        // through. createTauriListener returns a synchronous disposer and
+        // handles late resolution safely.
         const unlisten1 = createTauriListener<{ id: string; status: string; latency_ms: number; scan_id?: string }>(
             'health-scan-result',
             (event) => {
-                if (activeScanIdRef.current !== scanId) return; // stale event
                 const { id, status, latency_ms, scan_id } = event.payload;
                 if (scan_id && scan_id !== scanId) return;
-                if (!activeIds.has(id)) return;
+                if (!scansRef.current.get(scanId)?.ids.has(id)) return; // not asked, or asked again since
                 healthCache.set(id, {
                     state: { status: status as HealthStatus, latencyMs: latency_ms },
                     timestamp: Date.now(),
@@ -191,16 +184,21 @@ export function useProviderHealth() {
         );
 
         const unlisten2 = createTauriListener<{ scan_id?: string }>('health-scan-complete', (event) => {
-            if (activeScanIdRef.current !== scanId) return; // stale event
             if (event.payload?.scan_id && event.payload.scan_id !== scanId) return;
-            resetScanState();
-            if (mountedRef.current) setScanning(false);
+            finish();
         });
 
-        // Swap in the new listeners atomically after they are registered.
-        const previous = unlistenRef.current;
-        unlistenRef.current = [unlisten1, unlisten2];
-        previous.forEach(fn => fn());
+        // Safety timeout: auto-reset if scan hangs
+        const safetyTimer = setTimeout(finish, SCAN_SAFETY_TIMEOUT_MS);
+        // The answer shown is the one of the last scan that asked: the others
+        // have no say on these servers any more, also once this one is over.
+        for (const scan of scansRef.current.values()) toScan.forEach(item => scan.ids.delete(item.id));
+        scansRef.current.set(scanId, {
+            ids: new Set(toScan.map(item => item.id)),
+            retry,
+            dispose: () => { clearTimeout(safetyTimer); unlisten1(); unlisten2(); },
+        });
+        if (mountedRef.current) setScanning(true);
 
         // Fire scan
         try {
@@ -215,12 +213,9 @@ export function useProviderHealth() {
                 scanId,
             });
         } catch {
-            if (activeScanIdRef.current === scanId) {
-                resetScanState();
-                if (mountedRef.current) setScanning(false);
-            }
+            finish();
         }
-    }, [syncFromCache, resetScanState]);
+    }, [syncFromCache, endScan]);
 
     const getStatus = useCallback((id: string): ProviderHealthState => {
         return results.get(id) || { status: 'unknown', latencyMs: 0 };

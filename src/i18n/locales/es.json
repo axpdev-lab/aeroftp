@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Selecciona el archivo manualmente para continuar",
             "bridgeSelectConfig": "Selecciona el archivo de configuración de {app}",
             "bridgeFound": "{total} entradas encontradas, {supported} importables",
+            "bridgeImportAccountChanged": "La cuenta activa cambió después del análisis, así que no se eliminó ni se guardó nada. Vuelve a activar la cuenta del análisis e importa de nuevo el mismo archivo.",
+            "bridgeImportUnreadable": "La importación falló. No se pudieron leer los perfiles guardados, así que no se cambió nada.",
+            "bridgeImportFailed": "La importación falló. No se hizo ningún cambio. {error}",
+            "bridgeImportProfilesChanged": "La importación falló. Mientras tanto, los perfiles guardados cambiaron en otra ventana, así que no se cambió nada. Importa de nuevo el mismo archivo.",
             "bridgeSelectProfiles": "Selecciona los perfiles que deseas importar",
             "bridgeImportSelected": "Importar {count} perfiles",
             "bridgeSkipped": "Omitidos",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Comando insertado en el Terminal. Pulsa Enter para ejecutar.",
                 "commandNotSent": "El comando no se envió a la terminal.",
                 "commandUnconfirmed": "Es posible que el comando haya llegado a la terminal solo en parte, o que no haya llegado. Revisa la terminal antes de enviarlo de nuevo.",
+                "lineNotEmpty": "El comando no se envió a la terminal. En la terminal ya hay un texto que no has enviado. En la línea de comandos, pulsa Ctrl+C para borrarlo. Si hay un programa en ejecución, espera primero a que termine, porque Ctrl+C lo interrumpiría. Después vuelve a intentarlo. Si pulsas Intro, ese texto se ejecutará.",
                 "decreaseFont": "Reducir tamaño de fuente (Ctrl+-)",
                 "emptyClickPlus": "Haz clic en {plus} para abrir una terminal",
                 "emptySshHint": "o {ssh} para una shell remota en {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Actualización completada con éxito"
         },
         "update": {
+            "cliInUse": "La actualización no se inició porque aeroftp-cli sigue en ejecución o todavía hay una unidad montada. Deja que terminen las copias de archivos, desconecta la unidad en el Explorador de archivos y desmóntala en AeroFTP. Cierra el terminal o el cliente de IA que usa aeroftp-cli, o finaliza aeroftp-cli.exe en el Administrador de tareas, y vuelve a intentarlo.",
             "downloadNow": "Descargar ahora",
             "starting": "Iniciando...",
             "downloadComplete": "¡Descarga completada!",

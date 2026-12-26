@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "계속하려면 파일을 수동으로 선택하세요",
             "bridgeSelectConfig": "{app} 구성 파일 선택",
             "bridgeFound": "{total}개 항목을 찾았으며 {supported}개를 가져올 수 있습니다",
+            "bridgeImportAccountChanged": "스캔 이후 활성 계정이 변경되어 아무것도 제거하거나 저장하지 않았습니다. 스캔한 계정을 다시 활성화하고 같은 파일을 다시 가져오세요.",
+            "bridgeImportUnreadable": "가져오기에 실패했습니다. 저장된 프로필을 읽을 수 없어 아무것도 변경하지 않았습니다.",
+            "bridgeImportFailed": "가져오기에 실패했습니다. 변경된 내용이 없습니다. {error}",
+            "bridgeImportProfilesChanged": "가져오기에 실패했습니다. 그 사이 다른 창에서 저장된 프로필이 변경되어 아무것도 변경하지 않았습니다. 같은 파일을 다시 가져오세요.",
             "bridgeSelectProfiles": "가져올 프로필 선택",
             "bridgeImportSelected": "{count}개 프로필 가져오기",
             "bridgeSkipped": "건너뜀",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Terminal에 명령이 삽입되었습니다. 실행하려면 Enter를 누르세요.",
                 "commandNotSent": "명령이 터미널로 전송되지 않았습니다.",
                 "commandUnconfirmed": "명령이 터미널에 일부만 전달되었거나 전혀 전달되지 않았을 수 있습니다. 다시 보내기 전에 터미널을 확인하세요.",
+                "lineNotEmpty": "명령이 터미널로 전송되지 않았습니다. 터미널에 아직 실행하지 않은 텍스트가 있습니다. 명령 프롬프트에서는 Ctrl+C를 눌러 지우세요. 프로그램이 실행 중이면 Ctrl+C가 프로그램을 중단시키므로 먼저 끝날 때까지 기다리세요. 그런 다음 다시 시도하세요. Enter를 누르면 그 텍스트가 실행됩니다.",
                 "decreaseFont": "글꼴 크기 줄이기 (Ctrl+-)",
                 "emptyClickPlus": "{plus}을(를) 클릭하여 터미널 열기",
                 "emptySshHint": "또는 {ssh}(으)로 {host}에 원격 셸 연결",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "업데이트가 성공적으로 완료되었습니다"
         },
         "update": {
+            "cliInUse": "aeroftp-cli가 아직 실행 중이거나 드라이브가 아직 마운트되어 있어 업데이트가 시작되지 않았습니다. 파일 복사가 끝나도록 기다린 후 파일 탐색기에서 드라이브 연결을 끊고 AeroFTP에서 마운트를 해제하세요. aeroftp-cli를 사용하는 터미널이나 AI 클라이언트를 닫거나 작업 관리자에서 aeroftp-cli.exe를 종료한 다음 다시 시도하세요.",
             "downloadNow": "지금 다운로드",
             "starting": "시작 중...",
             "downloadComplete": "다운로드 완료!",

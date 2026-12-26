@@ -77,17 +77,27 @@
         <Property Id="ARPURLUPDATEINFO" Value="{{homepage}}"/>
         {{/if}}
 
-        <!-- NOTE: The order of RegistrySearch elements below matters. In WIX, when multiple
-             RegistrySearch elements are listed under a single Property, the LAST successful
-             match wins. We list the NSIS default-key search first and the MSI InstallDir
-             search second so that the MSI-specific path takes priority when both keys exist. -->
+        <!-- The folder of the MSI already on this computer. The folder of the setup exe
+             (NSIS, the default value of the same key, which its uninstaller leaves behind)
+             is not read: it belongs to one user, and this package installs for every user. -->
         <Property Id="AEROFTP_PREVINSTALLDIR">
-          <!-- First attempt: Search for the default key value (this is how the nsis installer stores the path) -->
-          <RegistrySearch Id="PrevInstallDirNoName" Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Type="raw" />
-
-          <!-- Second attempt: Search for "InstallDir" which takes priority if found (this is how the msi installer stores the path) -->
           <RegistrySearch Id="PrevInstallDirWithName" Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Name="InstallDir" Type="raw" />
         </Property>
+
+        <!-- The copy of the setup exe has to go first: in the same folder its uninstaller
+             deletes the files of this package, in another one its shortcuts and link
+             handlers win for that user. Both its entry and its uninstaller must be there,
+             or an entry left behind would block for ever. An AeroFTP MSI already here
+             (update, maintenance, removal) is never stopped. -->
+        <Property Id="AEROFTP_SETUPENTRY">
+          <RegistrySearch Id="SetupUninstallEntry" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\\{{product_name}}" Name="UninstallString" Type="raw" />
+        </Property>
+        <Property Id="AEROFTP_SETUPUNINSTALLER">
+          <RegistrySearch Id="SetupInstallDir" Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Type="directory">
+            <FileSearch Id="SetupUninstaller" Name="uninstall.exe" />
+          </RegistrySearch>
+        </Property>
+        <Condition Message="AeroFTP is already installed with the setup program (.exe). Uninstall it in Windows Settings, Apps, then run this installer again. If the uninstaller asks to remove saved servers, credentials and vaults, choose No to keep them.">Installed OR WIX_UPGRADE_DETECTED OR NOT (AEROFTP_SETUPENTRY AND AEROFTP_SETUPUNINSTALLER)</Condition>
 
         <!-- A saved path is a default only. Never overwrite an explicit INSTALLDIR,
              including Settings maintenance bound to the running installation. -->

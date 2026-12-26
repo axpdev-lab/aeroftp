@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Pilih berkas secara manual untuk melanjutkan",
             "bridgeSelectConfig": "Pilih berkas konfigurasi {app}",
             "bridgeFound": "{total} entri ditemukan, {supported} dapat diimpor",
+            "bridgeImportAccountChanged": "Akun aktif berubah sejak pemindaian, jadi tidak ada yang dihapus atau disimpan. Aktifkan kembali akun yang dipindai, lalu impor lagi berkas yang sama.",
+            "bridgeImportUnreadable": "Impor gagal. Profil tersimpan tidak dapat dibaca, jadi tidak ada yang diubah.",
+            "bridgeImportFailed": "Impor gagal. Tidak ada perubahan yang dibuat. {error}",
+            "bridgeImportProfilesChanged": "Impor gagal. Sementara itu profil tersimpan berubah di jendela lain, jadi tidak ada yang diubah. Impor lagi berkas yang sama.",
             "bridgeSelectProfiles": "Pilih profil untuk diimpor",
             "bridgeImportSelected": "Impor {count} profil",
             "bridgeSkipped": "Dilewati",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Perintah disisipkan di Terminal. Tekan Enter untuk menjalankan.",
                 "commandNotSent": "Perintah tidak dikirim ke terminal.",
                 "commandUnconfirmed": "Perintah mungkin hanya sampai sebagian ke terminal, atau tidak sampai sama sekali. Periksa terminal sebelum mengirimnya lagi.",
+                "lineNotEmpty": "Perintah tidak dikirim ke terminal. Di terminal sudah ada teks yang belum Anda kirim. Pada prompt perintah, tekan Ctrl+C untuk menghapusnya. Jika ada program yang sedang berjalan, tunggu dulu sampai selesai, karena Ctrl+C akan menghentikannya. Lalu coba lagi. Menekan Enter akan menjalankan teks itu.",
                 "decreaseFont": "Perkecil ukuran font (Ctrl+-)",
                 "emptyClickPlus": "Klik {plus} untuk membuka terminal",
                 "emptySshHint": "atau {ssh} untuk shell jarak jauh ke {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Pembaruan berhasil diselesaikan"
         },
         "update": {
+            "cliInUse": "Pembaruan tidak dimulai karena aeroftp-cli masih berjalan atau sebuah drive masih di-mount. Biarkan penyalinan file selesai, putuskan sambungan drive di Penjelajah File, lalu lepas drive tersebut di AeroFTP. Tutup terminal atau klien AI yang menggunakan aeroftp-cli, atau akhiri aeroftp-cli.exe di Pengelola Tugas, lalu coba lagi.",
             "downloadNow": "Unduh Sekarang",
             "starting": "Memulai...",
             "downloadComplete": "Pengunduhan Selesai",

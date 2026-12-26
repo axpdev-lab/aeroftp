@@ -497,6 +497,18 @@ impl OAuthConfig {
         }
     }
 
+    /// The region whose host issues the tokens of this configuration, for a
+    /// provider whose tokens only work there (see `TokenRecord::region`).
+    pub(crate) fn token_region(&self) -> Option<&'static str> {
+        (self.provider == OAuthProvider::PCloud).then(|| {
+            if self.token_url.contains("eapi.pcloud.com") {
+                "eu"
+            } else {
+                "us"
+            }
+        })
+    }
+
     /// Create pCloud OAuth config (default port for token refresh only)
     pub fn pcloud(client_id: &str, client_secret: &str, region: &str) -> Self {
         Self::pcloud_with_port(client_id, client_secret, 0, region)
@@ -603,6 +615,13 @@ struct TokenRecord {
     /// record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
+    /// The region whose host issued these tokens, for a provider whose tokens
+    /// only work there (pCloud, `us` or `eu`), kept by every rewrite of the
+    /// record. It travels with the token, so two profiles signed in to
+    /// accounts in different regions each keep their own host. Absent on a
+    /// record written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
     #[serde(skip)]
     source: TokenSource,
     #[serde(skip)]
@@ -650,6 +669,31 @@ impl TokenRecord {
             .map(|tag| format!("legacy-v2:{tag}"))
             .map_err(|_| token_owner_changed())
     }
+}
+
+/// The region recorded in a stored token's JSON (see `TokenRecord::region`).
+pub(crate) fn token_json_region(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    recorded_region(value.get("region")?.as_str()?)
+}
+
+fn recorded_region(region: &str) -> Option<String> {
+    let region = region.trim();
+    (!region.is_empty()).then(|| region.to_owned())
+}
+
+/// A stored token's JSON with `region` recorded in it, for a token that comes
+/// from elsewhere (an import) together with the host that issued it. One that
+/// names its region already, or that is no JSON object, is returned as it is.
+pub(crate) fn token_json_with_region(json: &str, region: &str) -> String {
+    let Some(region) = recorded_region(region).filter(|_| token_json_region(json).is_none()) else {
+        return json.to_owned();
+    };
+    let Ok(serde_json::Value::Object(mut record)) = serde_json::from_str(json) else {
+        return json.to_owned();
+    };
+    record.insert("region".into(), region.into());
+    serde_json::to_string_pretty(&record).unwrap_or_else(|_| json.to_owned())
 }
 
 struct TokenOwner {
@@ -1620,11 +1664,12 @@ impl OAuth2Manager {
         };
 
         let tokens = self.exchange_auth_code(config, code, verifier).await?;
-        self.store_tokens_with_client(
+        self.store_authorization(
             config.provider,
             &config.profile_id,
             &tokens,
             Some(&config.client_id),
+            config.token_region(),
         )?;
         Ok(tokens)
     }
@@ -1821,6 +1866,19 @@ impl OAuth2Manager {
         tokens: &StoredTokens,
         client_id: Option<&str>,
     ) -> Result<(), ProviderError> {
+        self.store_authorization(provider, profile_id, tokens, client_id, None)
+    }
+
+    /// [`Self::store_tokens_with_client`], recording also the region whose
+    /// host issued the tokens (see `TokenRecord::region`).
+    pub(crate) fn store_authorization(
+        &self,
+        provider: OAuthProvider,
+        profile_id: &str,
+        tokens: &StoredTokens,
+        client_id: Option<&str>,
+        region: Option<&str>,
+    ) -> Result<(), ProviderError> {
         let record = TokenRecord {
             tokens: tokens.clone(),
             owner_family: Some(format!("v1:{}", uuid::Uuid::new_v4())),
@@ -1828,6 +1886,7 @@ impl OAuth2Manager {
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
+            region: region.and_then(recorded_region),
             source: TokenSource::Unavailable,
             credential_owner: self.credential_user,
             raw: Zeroizing::new(String::new()),
@@ -1915,6 +1974,39 @@ impl OAuth2Manager {
     ) -> Result<Option<String>, ProviderError> {
         self.load_token_record(provider, profile_id)
             .map(|record| record.client_id)
+    }
+
+    /// The region recorded with the stored tokens (the one whose host issued
+    /// them), `None` for a record written before it was kept.
+    pub(crate) fn token_region(
+        &self,
+        provider: OAuthProvider,
+        profile_id: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        self.load_token_record(provider, profile_id)
+            .map(|record| record.region.as_deref().and_then(recorded_region))
+    }
+
+    /// Record with the stored tokens the region whose host accepted
+    /// `access_token`, when they name another or none. The sign-in stays the
+    /// same one, and one made meanwhile, with another token, is left alone.
+    pub(crate) fn keep_token_region(
+        &self,
+        config: &OAuthConfig,
+        access_token: &str,
+        region: &str,
+    ) -> Result<(), ProviderError> {
+        let mut observed = self.load_token_record(config.provider, &config.profile_id)?;
+        let accepted = recorded_region(region);
+        if accepted.is_none()
+            || observed.tokens.access_token != access_token
+            || observed.region.as_deref().and_then(recorded_region) == accepted
+        {
+            return Ok(());
+        }
+        observed.region = accepted;
+        let account = Self::token_account_key(config.provider, &config.profile_id);
+        self.persist_refreshed_record(&account, &observed, &observed.tokens)
     }
 
     fn decode_record(
@@ -2073,6 +2165,7 @@ impl OAuth2Manager {
             tokens: tokens.clone(),
             owner_family: Some(observed.family()?),
             client_id: observed.client_id.clone(),
+            region: observed.region.clone(),
             source: TokenSource::Unavailable,
             credential_owner: observed.credential_owner,
             raw: Zeroizing::new(String::new()),
@@ -3228,6 +3321,94 @@ fn parse_callback_request(request: &str) -> Result<(String, String), ProviderErr
 
 #[cfg(test)]
 mod tests {
+    /// Requested 144: the region goes with the token through every rewrite of
+    /// the record, and a sign-in replaces it with its own.
+    #[test]
+    fn the_region_stays_with_the_token_when_its_record_is_rewritten() {
+        use super::{OAuth2Manager, OAuthProvider, StoredTokens};
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "providers::oauth2::tests::the_region_stays_with_the_token_when_its_record_is_rewritten",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        CredentialStore::bootstrap_master_password("token-region-test").unwrap();
+        CredentialStore::unlock_with_master("token-region-test", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let manager = OAuth2Manager::new();
+        let tokens = |access: &str| StoredTokens {
+            access_token: access.to_string(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: "Bearer".to_string(),
+            scopes: vec![],
+        };
+        let region = || manager.token_region(OAuthProvider::PCloud, "one").unwrap();
+        manager
+            .store_authorization(
+                OAuthProvider::PCloud,
+                "one",
+                &tokens("first"),
+                Some("app"),
+                Some("eu"),
+            )
+            .unwrap();
+        assert_eq!(region().as_deref(), Some("eu"));
+        let account = OAuth2Manager::token_account_key(OAuthProvider::PCloud, "one");
+        let observed = manager
+            .load_token_record(OAuthProvider::PCloud, "one")
+            .unwrap();
+        manager
+            .persist_refreshed_record(&account, &observed, &tokens("second"))
+            .unwrap();
+        assert_eq!(
+            manager
+                .load_tokens(OAuthProvider::PCloud, "one")
+                .unwrap()
+                .access_token,
+            "second"
+        );
+        assert_eq!(region().as_deref(), Some("eu"), "after the rewrite");
+        manager
+            .store_authorization(
+                OAuthProvider::PCloud,
+                "one",
+                &tokens("third"),
+                Some("app"),
+                Some("us"),
+            )
+            .unwrap();
+        assert_eq!(region().as_deref(), Some("us"), "after a new sign-in");
+        // The host that accepted a token names its region, never the region of
+        // a sign-in made meanwhile.
+        let config = OAuthConfig::pcloud("app", "secret", "us").with_profile_id("one");
+        manager.keep_token_region(&config, "second", "eu").unwrap();
+        assert_eq!(region().as_deref(), Some("us"), "another token");
+        manager.keep_token_region(&config, "third", "eu").unwrap();
+        assert_eq!(region().as_deref(), Some("eu"), "the stored token");
+        CredentialStore::clear_cache();
+    }
+
+    /// An imported token takes the region that came with it, never over one it
+    /// names itself, and a value that is no token record is left alone.
+    #[test]
+    fn an_imported_token_takes_a_region_only_when_it_names_none() {
+        use super::{token_json_region, token_json_with_region, StoredTokens};
+        let old = r#"{"access_token":"a","refresh_token":null,"expires_at":null,"token_type":"Bearer","scopes":[]}"#;
+        assert_eq!(token_json_region(old), None);
+        let stamped = token_json_with_region(old, "eu");
+        assert_eq!(token_json_region(&stamped).as_deref(), Some("eu"));
+        let tokens: StoredTokens = serde_json::from_str(&stamped).unwrap();
+        assert_eq!(tokens.access_token, "a");
+        assert_eq!(token_json_with_region(&stamped, "us"), stamped);
+        for (json, region) in [(old, " "), ("not json", "eu"), ("[1]", "eu")] {
+            assert_eq!(token_json_with_region(json, region), json);
+        }
+    }
+
     /// E1: the OAuth app a target names is the one that authorized the
     /// stored tokens. A token of app A, with the app changed to B in
     /// Settings and no new sign-in, keeps naming A, through a refresh too; a
@@ -6682,6 +6863,7 @@ mod tests {
                 },
                 owner_family: Some("v1:blocked-memory".into()),
                 client_id: None,
+                region: None,
                 source: TokenSource::Unavailable,
                 credential_owner: None,
                 raw: Zeroizing::new(String::new()),

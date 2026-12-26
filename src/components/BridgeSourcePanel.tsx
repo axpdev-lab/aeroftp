@@ -319,7 +319,7 @@ export const BridgeSourcePanel: React.FC<Props> = ({
             const outcome = await scans.confirming(
                 () => commitImportedServersForScan(selected, existingServerKeys, scanUserId, onImport),
             );
-            if (outcome.error) { setError(outcome.error); return; }
+            if (outcome.error) { setError(t(outcome.error.key, outcome.error.params)); return; }
             // A newer scan that landed during the save owns the preview now:
             // this commit is not its, so nothing is marked, released or
             // announced for it.

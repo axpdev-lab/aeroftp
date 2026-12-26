@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Chagua faili mwenyewe ili kuendelea",
             "bridgeSelectConfig": "Chagua faili ya usanidi ya {app}",
             "bridgeFound": "Vipengele {total} vimepatikana, {supported} vinaweza kuletwa",
+            "bridgeImportAccountChanged": "Akaunti hai ilibadilika tangu uchanganuzi, kwa hivyo hakuna kilichoondolewa wala kuhifadhiwa. Fanya akaunti iliyochanganuliwa iwe hai tena na uingize faili ileile tena.",
+            "bridgeImportUnreadable": "Uingizaji umeshindwa. Wasifu uliohifadhiwa haukuweza kusomwa, kwa hivyo hakuna kilichobadilishwa.",
+            "bridgeImportFailed": "Uingizaji umeshindwa. Hakuna mabadiliko yaliyofanywa. {error}",
+            "bridgeImportProfilesChanged": "Uingizaji umeshindwa. Wakati huohuo wasifu uliohifadhiwa ulibadilika katika dirisha lingine, kwa hivyo hakuna kilichobadilishwa. Ingiza faili ileile tena.",
             "bridgeSelectProfiles": "Chagua wasifu wa kuleta",
             "bridgeImportSelected": "Leta wasifu {count}",
             "bridgeSkipped": "Imerukwa",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
                 "commandNotSent": "Amri haikutumwa kwenye terminali.",
                 "commandUnconfirmed": "Huenda amri ilifika kwenye terminali kwa sehemu tu, au haikufika kabisa. Angalia terminali kabla ya kuituma tena.",
+                "lineNotEmpty": "Amri haikutumwa kwenye terminali. Terminali tayari ina maandishi ambayo hujayawasilisha. Kwenye kidokezo cha amri, bonyeza Ctrl+C ili kuyafuta. Ikiwa programu inaendeshwa, subiri kwanza imalize, kwa sababu Ctrl+C itaikatiza. Kisha ujaribu tena. Kubonyeza Enter kutaendesha maandishi hayo.",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Sasisho limekamilika kwa mafanikio"
         },
         "update": {
+            "cliInUse": "Sasisho halikuanza kwa sababu aeroftp-cli bado inaendeshwa au hifadhi bado imepachikwa. Acha unakili wa faili ukamilike, tenganisha hifadhi katika Kichunguzi cha Faili na uondoe upachikaji wake katika AeroFTP. Funga terminali au programu ya AI inayotumia aeroftp-cli, au simamisha aeroftp-cli.exe katika Kidhibiti cha Kazi, kisha ujaribu tena.",
             "downloadNow": "Pakua Sasa",
             "starting": "Inaanza...",
             "downloadComplete": "Upakuaji umekamilika!",

@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Vyberte súbor ručne a pokračujte",
             "bridgeSelectConfig": "Vyberte konfiguračný súbor {app}",
             "bridgeFound": "Nájdené položky: {total}, importovateľné: {supported}",
+            "bridgeImportAccountChanged": "Aktívny účet sa od prehľadania zmenil, preto nebolo nič odstránené ani uložené. Nastavte účet použitý pri prehľadaní znova ako aktívny a importujte ten istý súbor ešte raz.",
+            "bridgeImportUnreadable": "Import zlyhal. Uložené profily sa nepodarilo načítať, preto sa nič nezmenilo.",
+            "bridgeImportFailed": "Import zlyhal. Neboli vykonané žiadne zmeny. {error}",
+            "bridgeImportProfilesChanged": "Import zlyhal. Uložené profily sa medzitým zmenili v inom okne, preto sa nič nezmenilo. Importujte ten istý súbor ešte raz.",
             "bridgeSelectProfiles": "Vyberte profily na import",
             "bridgeImportSelected": "Importovať profily ({count})",
             "bridgeSkipped": "Preskočené",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Príkaz vložený do Terminalu. Stlačte Enter pre spustenie.",
                 "commandNotSent": "Príkaz nebol odoslaný do terminálu.",
                 "commandUnconfirmed": "Príkaz sa do terminálu mohol dostať len čiastočne alebo vôbec. Skôr než ho odošlete znova, skontrolujte terminál.",
+                "lineNotEmpty": "Príkaz nebol odoslaný do terminálu. V termináli už je text, ktorý ste neodoslali. V príkazovom riadku ho vymažte stlačením Ctrl+C. Ak je spustený nejaký program, najprv počkajte, kým sa skončí, pretože Ctrl+C by ho prerušilo. Potom to skúste znova. Stlačením klávesu Enter by sa tento text spustil.",
                 "decreaseFont": "Zmenšiť písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otvoríte terminál",
                 "emptySshHint": "alebo {ssh} pre vzdialený shell na {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Aktualizácia bola úspešne dokončená"
         },
         "update": {
+            "cliInUse": "Aktualizácia sa nespustila, pretože aeroftp-cli stále beží alebo je stále pripojená jednotka. Nechajte dokončiť kopírovanie súborov, odpojte jednotku v Prieskumníkovi a potom aj v AeroFTP. Zatvorte terminál alebo klienta AI, ktorý používa aeroftp-cli, alebo ukončite aeroftp-cli.exe v Správcovi úloh a skúste to znova.",
             "downloadNow": "Stiahnuť teraz",
             "starting": "Spúšťanie...",
             "downloadComplete": "Sťahovanie dokončené!",

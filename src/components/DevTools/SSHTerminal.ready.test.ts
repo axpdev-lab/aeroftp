@@ -20,7 +20,7 @@ const backend = vi.hoisted(() => ({
     failListen: false,
     failWrite: false,
     type: [] as Array<(data: string) => void>,
-    screens: [] as Array<{ active: { type: string } }>,
+    screens: [] as Array<{ active: { type: string; cursorX: number; cursorY: number } }>,
     openings: [] as string[],
     closed: [] as string[],
     hosts: [] as string[],
@@ -62,7 +62,8 @@ vi.mock('../../i18n', () => ({ useTranslation: () => backend.translate }));
 vi.mock('@xterm/xterm', () => ({ Terminal: class {
     options = {};
     rows = 24;
-    buffer = { active: { type: 'normal' } };
+    buffer = { active: { type: 'normal', cursorX: 0, cursorY: 0, baseY: 0, getLine: () => ({ isWrapped: false, translateToString: () => '~ $ ' }) } };
+    registerMarker() { return { line: this.buffer.active.cursorY, isDisposed: false, dispose() {} }; }
     constructor() { backend.screens.push(this.buffer); }
     reset() { this.buffer.active.type = 'normal'; }
     loadAddon() {}
@@ -112,6 +113,9 @@ afterEach(async () => {
     host.remove();
     vi.unstubAllGlobals();
 });
+
+/** Enter in a tab, and the prompt its shell answers with on the next row. */
+const enter = (tab = 0) => act(async () => { backend.type[tab]('\r'); backend.screens[tab].active.cursorY++; });
 
 const click = async (selector: string) => {
     const button = host.querySelector<HTMLButtonElement>(selector);
@@ -533,7 +537,8 @@ it('types nothing into a used local tab out of view, which may run another progr
 }));
 
 it('types a local script into the tab in view, used and back at its prompt', () => withLocalShell(async () => {
-    await act(async () => backend.type[0]('cd scripts\r'));
+    await act(async () => backend.type[0]('cd scripts'));
+    await enter();
     await runCommand(script);
     expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'bash uname.sh' }]]);
     expect(backend.spawns).toBe(1);
@@ -580,13 +585,74 @@ it.each([['normal', 1], ['alternate', 0]])('notes what the agent ran, but not ov
 
 it('joins no command to a text nobody has submitted in an SSH tab, and says so', async () => {
     vi.useFakeTimers();
+    const failed = vi.fn();
+    window.addEventListener('terminal-command-not-sent', failed);
     try {
         await openSshShell();
         await listenAndSettle();
         await runCommand({ command: 'uname 1', insertOnly: true });
         await runCommand({ command: 'uname 2' });
         expect(written().map(([, args]) => (args as { data: string }).data)).toEqual(['uname 1']);
-        expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandNotSent\x1b[0m']);
+        // Said by the panel: a notice in the terminal would hide the text.
+        expect(backend.notices).toEqual([]);
+        expect(failed.mock.calls.map(([event]) => event.detail)).toEqual([{ shown: false, lineNotEmpty: true }]);
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', failed);
+        vi.useRealTimers();
+    }
+});
+
+const refused = { shown: false, lineNotEmpty: true };
+
+it.each([
+    ['a command', { command: 'uname' }, 'uname\n'],
+    ['a text to review', { command: 'bash uname.sh', insertOnly: true, local: true }, 'bash uname.sh'],
+])('joins %s to no line typed by hand, and sends it once the line is cleared', (_what, request, data) => withLocalShell(async (failures) => {
+    await act(async () => { for (const key of 'rm -rf build/') backend.type[0](key); });
+    await runCommand(request);
+    await listenAndSettle();
+    expect(written()).toEqual([]);
+    expect(backend.spawns).toBe(1);
+    // Not in the terminal, where it would hide the line.
+    expect(backend.notices).toEqual([]);
+    expect(failures()).toEqual([refused]);
+
+    await act(async () => backend.type[0]('\x03'));
+    await runCommand(request);
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data }]]);
+    expect(failures()).toHaveLength(1);
+}));
+
+it('joins no command to a line typed by hand in an SSH tab', async () => {
+    vi.useFakeTimers();
+    const failed = vi.fn();
+    window.addEventListener('terminal-command-not-sent', failed);
+    try {
+        await openSshShell();
+        await listenAndSettle();
+        await act(async () => backend.type[0]('rm -rf build/'));
+        await runCommand({ command: 'uname' });
+        expect(written()).toEqual([]);
+        expect(failed.mock.calls.map(([event]) => event.detail)).toEqual([refused]);
+        await enter();
+        await runCommand({ command: 'uname' });
+        expect(written()).toEqual([['ssh_shell_write', { sessionId: 'ssh-shell-7', data: 'uname\n' }]]);
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', failed);
+        vi.useRealTimers();
+    }
+});
+
+it.each([['', 1], ['rm -rf build/', 0]])('clears the screen of a new shell only at an empty prompt (typed: "%s")', async (typed, clears) => {
+    vi.useFakeTimers();
+    try {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await click('button:has(svg.lucide-plus)');
+        await click('button[title="devtools.terminalPanel.start"]');
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        if (typed) await act(async () => backend.type[0](typed));
+        await settle();
+        expect(backend.writes.filter(([, args]) => /^(clear|cls)/.test((args as { data: string }).data))).toHaveLength(clears);
     } finally {
         vi.useRealTimers();
     }
@@ -630,7 +696,7 @@ it('runs a command apart from a text nobody has submitted, and after it once sub
     ]);
 
     await act(async () => host.querySelectorAll<HTMLElement>('span.font-mono.whitespace-nowrap')[0].click());
-    await act(async () => backend.type[0]('\r'));
+    await enter();
     await runCommand({ command: 'uname 2' });
     expect(written()[2]).toEqual(['pty_write', { sessionId: 'pty-3', data: 'uname 2\n' }]);
 }));

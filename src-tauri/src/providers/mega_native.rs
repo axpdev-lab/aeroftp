@@ -672,11 +672,6 @@ impl MegaApiClient {
                 mega_code
             );
             if let Some(code) = mega_code {
-                // MEGA's -13 is EINCOMPLETE, not a session rejection. On a 402
-                // it must not clear a saved session; -15 remains ESID.
-                if code == -13 {
-                    return Err(mega_402_error(challenges_answered));
-                }
                 return Err(map_mega_error_code(code));
             }
             // Like the SDK, PoW is only for an empty-body challenge. A body is
@@ -742,8 +737,9 @@ impl MegaApiClient {
                 mega_code
             );
             if let Some(code) = mega_code {
-                // Of the auth-mapped codes, only API_ESID (-15) is a session
-                // verdict. Other non-2xx failures keep the legacy NetworkError.
+                // Of the codes a failed sign-in answers with, only API_ESID
+                // (-15) is a session verdict. These others keep the legacy
+                // NetworkError on a non-2xx reply.
                 if !matches!(code, -13 | -14 | -22 | -26) {
                     return Err(map_mega_error_code(code));
                 }
@@ -848,35 +844,115 @@ fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
 const MEGA_EAGAIN_MESSAGE: &str = "MEGA requested a retry (EAGAIN)";
 const MEGA_RATE_LIMIT_MESSAGE: &str = "MEGA rate limit exceeded";
 
+/// The messages [`map_mega_sign_in_error`] matches, exactly: these codes mean
+/// something of their own in the answer to a sign-in.
+const MEGA_FAILED_MESSAGE: &str = "MEGA request failed permanently";
+const MEGA_TOO_MANY_MESSAGE: &str = "MEGA received too many requests for this resource";
+const MEGA_INCOMPLETE_MESSAGE: &str = "MEGA request incomplete";
+
+/// The message `MegaNativeProvider::try_resume_session` matches, exactly: ESID
+/// is the only code that says a saved session is over.
+const MEGA_SESSION_INVALID_MESSAGE: &str = "MEGA session ID invalid";
+
+/// Every code of the MEGA SDK (`error_t` in `include/mega/types.h`), with the
+/// meaning the SDK gives it. The variant decides what the callers do:
+/// `AlreadyExists` counts a folder as created, `QuotaExceeded` stops a
+/// transfer queue, `PermissionDenied` skips one file without a retry, and
+/// [`MEGA_SESSION_INVALID_MESSAGE`] alone clears the saved session. The text of
+/// a `ServerError` is classified by its words in the queue, so "quota" or
+/// "locked" does not belong in one that means something else.
 fn map_mega_error_code(code: i64) -> ProviderError {
     match code {
         -1 => ProviderError::ServerError("MEGA internal error".to_string()),
         -2 => ProviderError::InvalidConfig("MEGA rejected the request arguments".to_string()),
         -3 => ProviderError::ServerError(MEGA_EAGAIN_MESSAGE.to_string()),
         -4 => ProviderError::ServerError(MEGA_RATE_LIMIT_MESSAGE.to_string()),
-        -7 | -11 => ProviderError::PermissionDenied("MEGA access denied".to_string()),
-        -8 => ProviderError::AlreadyExists("MEGA resource already exists".to_string()),
+        -5 => ProviderError::ServerError(MEGA_FAILED_MESSAGE.to_string()),
+        -6 => ProviderError::ServerError(MEGA_TOO_MANY_MESSAGE.to_string()),
+        -7 => ProviderError::ServerError("MEGA request out of range".to_string()),
+        -8 => ProviderError::ServerError("MEGA resource expired".to_string()),
         -9 => ProviderError::NotFound("MEGA resource not found".to_string()),
-        -13 => ProviderError::AuthenticationFailed("MEGA session expired".to_string()),
-        -14 => ProviderError::AuthenticationFailed("MEGA account not confirmed".to_string()),
-        -15 => ProviderError::AuthenticationFailed("MEGA session ID invalid".to_string()),
-        -16 => ProviderError::ServerError("MEGA over quota".to_string()),
-        // MEGA authentication-related error codes:
-        //   -26 EMFAREQUIRED: account has 2FA enabled and the request was
-        //                       missing the `mfa` field
-        //   -27 EMASTERONLY : operation needs master account access
-        //   -28 EBUSINESSPASTDUE
-        //   -29 EPAYWALL
-        //   -22 EAPPKEY     : invalid or missing application key
-        // The legacy shared mapping is unchanged here; the user-facing 2FA
-        // messages remain specific so the UI can prompt for a fresh TOTP.
-        -22 => ProviderError::AuthenticationFailed(
-            "Wrong or already-used 2FA code. Generate a fresh code from your authenticator app.".to_string(),
+        -10 => ProviderError::ServerError("MEGA found a circular link".to_string()),
+        -11 => ProviderError::PermissionDenied("MEGA access denied".to_string()),
+        -12 => ProviderError::AlreadyExists("MEGA resource already exists".to_string()),
+        // EINCOMPLETE and EKEY: this request failed, the session is still good.
+        -13 => ProviderError::ServerError(MEGA_INCOMPLETE_MESSAGE.to_string()),
+        -14 => ProviderError::ServerError("MEGA cryptographic error".to_string()),
+        -15 => ProviderError::AuthenticationFailed(MEGA_SESSION_INVALID_MESSAGE.to_string()),
+        // EBLOCKED: a suspended account, or one file taken down. Not an
+        // authentication failure: the saved session must survive it.
+        -16 => ProviderError::PermissionDenied(
+            "MEGA has blocked this account or this item".to_string(),
         ),
+        // EOVERQUOTA is the storage space on an upload and the transfer
+        // allowance on a download; EPAYWALL is an account left over its space.
+        -17 => ProviderError::QuotaExceeded(
+            "the MEGA account has no storage space or transfer allowance left".to_string(),
+        ),
+        -18 => ProviderError::ServerError("MEGA resource temporarily not available".to_string()),
+        -19 => ProviderError::ServerError(
+            "MEGA has too many connections to this resource".to_string(),
+        ),
+        -20 => ProviderError::ServerError("MEGA could not write the file".to_string()),
+        -21 => ProviderError::ServerError("MEGA could not read the file".to_string()),
+        // EAPPKEY: AeroFTP sends no application key.
+        -22 => ProviderError::AuthenticationFailed(
+            "MEGA reports an invalid or missing application key".to_string(),
+        ),
+        -23 => ProviderError::ServerError("MEGA SSL verification failed".to_string()),
+        -24 => ProviderError::QuotaExceeded(
+            "the MEGA account has not enough quota for this request".to_string(),
+        ),
+        -25 => ProviderError::ServerError("MEGA rolled the request back".to_string()),
+        // EMFAREQUIRED: the account has 2FA enabled and the request had no
+        // `mfa` field. The app opens its code prompt on this text.
         -26 => ProviderError::AuthenticationFailed(
             "This MEGA account has two-factor authentication enabled. Open Edit on the saved profile, fill the 2FA Code field with a fresh 6-digit code from your authenticator app, then click Connect from the form.".to_string(),
         ),
+        -27 => ProviderError::PermissionDenied(
+            "MEGA allows this only to the administrator of the business account".to_string(),
+        ),
+        -28 => {
+            ProviderError::PermissionDenied("the MEGA business account has expired".to_string())
+        }
+        -29 => ProviderError::QuotaExceeded(
+            "the MEGA account is over its storage space: free some or upgrade".to_string(),
+        ),
+        -30 => ProviderError::PermissionDenied(
+            "this MEGA business user has not set up its encryption key for the administrator yet"
+                .to_string(),
+        ),
         other => ProviderError::ServerError(format!("MEGA API error {other}")),
+    }
+}
+
+/// What MEGA's own clients read in the answer to a sign-in (`us0`, `us`): -9
+/// is a wrong email or password, -5 a wrong 2FA code, -6 too many attempts and
+/// -13 a registration never confirmed. The app opens its 2FA prompt on the
+/// text of the second one.
+fn map_mega_sign_in_error(err: ProviderError, sent_mfa: bool) -> ProviderError {
+    match err {
+        ProviderError::NotFound(_) => {
+            ProviderError::AuthenticationFailed("Wrong MEGA email or password.".to_string())
+        }
+        ProviderError::ServerError(msg) if sent_mfa && msg == MEGA_FAILED_MESSAGE => {
+            ProviderError::AuthenticationFailed(
+                "Wrong or already-used 2FA code. Generate a fresh code from your authenticator app.".to_string(),
+            )
+        }
+        ProviderError::ServerError(msg) if msg == MEGA_TOO_MANY_MESSAGE => {
+            ProviderError::ServerError(
+                "MEGA refuses to sign in after too many attempts. Wait before trying again."
+                    .to_string(),
+            )
+        }
+        ProviderError::ServerError(msg) if msg == MEGA_INCOMPLETE_MESSAGE => {
+            ProviderError::AuthenticationFailed(
+                "This MEGA registration is not complete. Confirm it from the email MEGA sent."
+                    .to_string(),
+            )
+        }
+        other => other,
     }
 }
 
@@ -1201,7 +1277,9 @@ impl MegaNativeProvider {
                 self.current_path = "/".to_string();
                 Ok(true)
             }
-            Err(ProviderError::AuthenticationFailed(_)) => {
+            Err(ProviderError::AuthenticationFailed(msg))
+                if msg == MEGA_SESSION_INVALID_MESSAGE =>
+            {
                 self.clear_runtime_session();
                 self.clear_persisted_session()?;
                 Ok(false)
@@ -1227,20 +1305,22 @@ impl MegaNativeProvider {
         let login_result: Result<(), ProviderError> = async {
             // Build the `us` (user-session) request, optionally with the TOTP
             // 2FA code under the `mfa` field. Server returns -26 (E_MFAREQUIRED)
-            // when the account has 2FA on and the field is absent, and -9
-            // (E_NOENT) / -16 (E_BLOCKED) on a wrong code; both surface to the
-            // user as the same generic auth failure as a wrong password.
+            // when the account has 2FA on and the field is absent; the other
+            // refusals are read by `map_mega_sign_in_error`.
             let mut us_request = json!({
                 "a": "us",
                 "user": self.config.email.trim().to_lowercase(),
                 "uh": user_hash_b64,
             });
-            if let Some(mfa) = self.effective_mfa_code()? {
-                if let Some(obj) = us_request.as_object_mut() {
-                    obj.insert("mfa".into(), json!(mfa));
-                }
+            let mfa = self.effective_mfa_code()?;
+            let sent_mfa = mfa.is_some();
+            if let (Some(mfa), Some(obj)) = (mfa, us_request.as_object_mut()) {
+                obj.insert("mfa".into(), json!(mfa));
             }
-            let response: MegaLoginResponseWire = self.command_with_retry(us_request).await?;
+            let response: MegaLoginResponseWire = self
+                .command_with_retry(us_request)
+                .await
+                .map_err(|err| map_mega_sign_in_error(err, sent_mfa))?;
 
             let enc_mk = mega_base64_decode(&response.encrypted_master_key)?;
             let enc_mk_arr = <[u8; 16]>::try_from(enc_mk.as_slice())
@@ -1307,12 +1387,15 @@ impl MegaNativeProvider {
                 "user": self.config.email.trim().to_lowercase(),
                 "uh": uh_b64,
             });
-            if let Some(mfa) = self.effective_mfa_code()? {
-                if let Some(obj) = us_request.as_object_mut() {
-                    obj.insert("mfa".into(), json!(mfa));
-                }
+            let mfa = self.effective_mfa_code()?;
+            let sent_mfa = mfa.is_some();
+            if let (Some(mfa), Some(obj)) = (mfa, us_request.as_object_mut()) {
+                obj.insert("mfa".into(), json!(mfa));
             }
-            let response: MegaLoginResponseWire = self.command_with_retry(us_request).await?;
+            let response: MegaLoginResponseWire = self
+                .command_with_retry(us_request)
+                .await
+                .map_err(|err| map_mega_sign_in_error(err, sent_mfa))?;
 
             let enc_mk = mega_base64_decode(&response.encrypted_master_key)?;
             let enc_mk_arr = <[u8; 16]>::try_from(enc_mk.as_slice())
@@ -1881,7 +1964,8 @@ impl StorageProvider for MegaNativeProvider {
                 "a": "us0",
                 "user": self.config.email.trim().to_lowercase(),
             }))
-            .await?;
+            .await
+            .map_err(|err| map_mega_sign_in_error(err, false))?;
 
         let prelogin = MegaPreloginResponse {
             version: prelogin.version,
@@ -3156,8 +3240,95 @@ mod tests {
 
     #[test]
     fn mega_error_code_mapping_keeps_auth_specific_errors() {
-        let err = map_mega_error_code(-14);
-        assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
+        for code in [-15, -22, -26] {
+            let err = map_mega_error_code(code);
+            assert!(
+                matches!(err, ProviderError::AuthenticationFailed(_)),
+                "{code}: {err:?}"
+            );
+        }
+    }
+
+    /// The whole table, against `error_t` of the MEGA SDK. The kind is the one
+    /// the transfer queue acts on, so a text whose words mean something else
+    /// to the classifier ("blocked" holds "locked") fails here.
+    #[test]
+    fn every_mega_code_has_the_meaning_of_the_sdk() {
+        use crate::transfer_dag::{TransferError, TransferErrorKind as Queue};
+
+        let table = [
+            (-1, "ServerError", "internal error", Queue::Unknown),
+            (-2, "InvalidConfig", "arguments", Queue::NotFound),
+            (-3, "ServerError", "retry", Queue::Unknown),
+            (-4, "ServerError", "rate limit", Queue::RateLimited),
+            (-5, "ServerError", "failed permanently", Queue::Unknown),
+            (-6, "ServerError", "too many requests", Queue::RateLimited),
+            (-7, "ServerError", "out of range", Queue::Unknown),
+            (-8, "ServerError", "expired", Queue::Unknown),
+            (-9, "NotFound", "not found", Queue::NotFound),
+            (-10, "ServerError", "circular", Queue::Unknown),
+            (
+                -11,
+                "PermissionDenied",
+                "access denied",
+                Queue::PermissionDenied,
+            ),
+            (-12, "AlreadyExists", "already exists", Queue::RemoteIo),
+            (-13, "ServerError", "incomplete", Queue::Unknown),
+            (-14, "ServerError", "cryptographic", Queue::Unknown),
+            (-15, "AuthenticationFailed", "session ID", Queue::Auth),
+            (-16, "PermissionDenied", "blocked", Queue::PermissionDenied),
+            (-17, "QuotaExceeded", "storage space", Queue::QuotaExceeded),
+            (-18, "ServerError", "temporarily", Queue::Unknown),
+            (-19, "ServerError", "connections", Queue::MaxConnections),
+            (-20, "ServerError", "write", Queue::Unknown),
+            (-21, "ServerError", "read", Queue::Unknown),
+            (-22, "AuthenticationFailed", "application key", Queue::Auth),
+            (-23, "ServerError", "SSL", Queue::Unknown),
+            (
+                -24,
+                "QuotaExceeded",
+                "not enough quota",
+                Queue::QuotaExceeded,
+            ),
+            (-25, "ServerError", "rolled", Queue::Unknown),
+            (-26, "AuthenticationFailed", "two-factor", Queue::Auth),
+            (
+                -27,
+                "PermissionDenied",
+                "administrator",
+                Queue::PermissionDenied,
+            ),
+            (-28, "PermissionDenied", "expired", Queue::PermissionDenied),
+            (
+                -29,
+                "QuotaExceeded",
+                "over its storage",
+                Queue::QuotaExceeded,
+            ),
+            (
+                -30,
+                "PermissionDenied",
+                "encryption key",
+                Queue::PermissionDenied,
+            ),
+        ];
+        assert_eq!(table.len(), 30);
+        let mut wrong = Vec::new();
+        for (at, (code, kind, words, queue)) in (1_i64..).zip(table) {
+            assert_eq!(code, -at, "the table skips a code");
+            let err = map_mega_error_code(code);
+            let queued = TransferError::from_provider(&err).kind;
+            if !format!("{err:?}").starts_with(kind)
+                || !err.to_string().contains(words)
+                || queued != queue
+            {
+                wrong.push(format!("{code}: {err:?}, in the queue {queued:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let unknown = map_mega_error_code(-31);
+        assert_eq!(unknown.to_string(), "Server error: MEGA API error -31");
     }
 
     const SDK_TOKEN: &str = "wFqIT_wY3tYKcrm5zqwaUoWym3ZCz32cCsrJOgYBgihtpaWUhGyWJ--EY-zfwI-i";
@@ -3930,7 +4101,24 @@ mod tests {
                 assert_eq!(store.get(&key).unwrap(), serialized);
 
                 use crate::providers::StorageProvider;
-                for code in ["-13", "-14"] {
+                // API_EINCOMPLETE, API_EKEY, API_EAPPKEY and API_EMFAREQUIRED,
+                // bare or in the command's array, on a failed reply and on the
+                // 200 MEGA sends its codes with: none ends the session.
+                for (status, code) in [
+                    (500, "-13"),
+                    (500, "-14"),
+                    (200, "-13"),
+                    (200, "-14"),
+                    (200, "[-13]"),
+                    (200, "[-14]"),
+                    (402, "-22"),
+                    (402, "-26"),
+                    (200, "-22"),
+                    (200, "-26"),
+                    (200, "[-22]"),
+                    (200, "[-26]"),
+                ] {
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
                     let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                     let received = commands.clone();
                     let app = axum::Router::new().fallback(axum::routing::post(
@@ -3940,7 +4128,7 @@ mod tests {
                                 let command = body[0]["a"].as_str().unwrap().to_string();
                                 received.lock().unwrap().push(command.clone());
                                 let response = if command == "ug" { code } else { "-15" };
-                                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, response)
+                                (status, response)
                             }
                         },
                     ));
@@ -3948,7 +4136,7 @@ mod tests {
                     let addr = listener.local_addr().unwrap();
                     let server = tokio::spawn(async move { axum::serve(listener, app).await });
                     let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
-                        email: format!("non402-{code}@example.invalid"),
+                        email: format!("{}{code}@example.invalid", status.as_u16()),
                         password: secrecy::SecretString::new("synthetic-password".into()),
                         two_factor_code: None,
                         totp_secret: None,
@@ -3963,52 +4151,64 @@ mod tests {
                     let err = provider.connect().await.unwrap_err();
                     server.abort();
                     assert!(
-                        matches!(err, ProviderError::NetworkError(_)),
-                        "{code}: {err:?}"
+                        if code.contains("-2") {
+                            matches!(err, ProviderError::AuthenticationFailed(_))
+                        } else if status.is_success() {
+                            matches!(err, ProviderError::ServerError(_))
+                        } else {
+                            matches!(err, ProviderError::NetworkError(_))
+                        },
+                        "{status} {code}: {err:?}"
                     );
-                    assert_eq!(store.get(&key).unwrap(), serialized, "{code}");
+                    assert_eq!(store.get(&key).unwrap(), serialized, "{status} {code}");
                     assert_eq!(
                         commands.lock().unwrap().as_slice(),
                         &["ug".to_string()],
-                        "{code}"
+                        "{status} {code}"
                     );
                 }
 
                 use std::sync::atomic::{AtomicUsize, Ordering};
-                let requests = std::sync::Arc::new(AtomicUsize::new(0));
-                let received = requests.clone();
-                let rejected = axum::Router::new().fallback(axum::routing::post(move || {
-                    let received = received.clone();
-                    async move {
-                        received.fetch_add(1, Ordering::SeqCst);
-                        (axum::http::StatusCode::PAYMENT_REQUIRED, "-15")
-                    }
-                }));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let rejected_server =
-                    tokio::spawn(async move { axum::serve(listener, rejected).await });
-                let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
-                    email: "rejected@example.invalid".into(),
-                    password: secrecy::SecretString::new(String::new().into()),
-                    two_factor_code: None,
-                    totp_secret: None,
-                    save_session: true,
-                    logout_on_disconnect: None,
-                    connection_mode: crate::providers::types::MegaConnectionMode::Native,
-                });
-                provider.api_client.base_url_override = Some(format!("http://{addr}/cs"));
-                let rejected_key = provider.session_vault_key();
-                store.store(&rejected_key, &serialized).unwrap();
-                let err = provider.connect().await.unwrap_err();
-                rejected_server.abort();
-                assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
-                assert!(err.to_string().contains("password is required"));
-                assert!(matches!(
-                    store.get(&rejected_key),
-                    Err(crate::credential_store::CredentialError::NotFound(_))
-                ));
-                assert_eq!(requests.load(Ordering::SeqCst), 1);
+                // API_ESID ends the session, on a failed reply and on a 200.
+                for status in [
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    axum::http::StatusCode::OK,
+                ] {
+                    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+                    let received = requests.clone();
+                    let rejected = axum::Router::new().fallback(axum::routing::post(move || {
+                        let received = received.clone();
+                        async move {
+                            received.fetch_add(1, Ordering::SeqCst);
+                            (status, "-15")
+                        }
+                    }));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let rejected_server =
+                        tokio::spawn(async move { axum::serve(listener, rejected).await });
+                    let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
+                        email: format!("rejected-{}@example.invalid", status.as_u16()),
+                        password: secrecy::SecretString::new(String::new().into()),
+                        two_factor_code: None,
+                        totp_secret: None,
+                        save_session: true,
+                        logout_on_disconnect: None,
+                        connection_mode: crate::providers::types::MegaConnectionMode::Native,
+                    });
+                    provider.api_client.base_url_override = Some(format!("http://{addr}/cs"));
+                    let rejected_key = provider.session_vault_key();
+                    store.store(&rejected_key, &serialized).unwrap();
+                    let err = provider.connect().await.unwrap_err();
+                    rejected_server.abort();
+                    assert!(matches!(err, ProviderError::AuthenticationFailed(_)));
+                    assert!(err.to_string().contains("password is required"));
+                    assert!(matches!(
+                        store.get(&rejected_key),
+                        Err(crate::credential_store::CredentialError::NotFound(_))
+                    ));
+                    assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+                }
 
                 let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let received = commands.clone();
@@ -4093,6 +4293,66 @@ mod tests {
             "empty credentials must fail as auth/config, got {result:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_sign_in_says_what_to_correct() {
+        use crate::providers::StorageProvider;
+
+        // MEGA sends a code with a 200 or with a 402.
+        let cases = [
+            (-9, 0, None, "AuthenticationFailed", "email or password"),
+            (-13, 0, None, "AuthenticationFailed", "not complete"),
+            (2, -9, None, "AuthenticationFailed", "email or password"),
+            (2, -5, Some("123456"), "AuthenticationFailed", "2FA code"),
+            (2, -5, None, "ServerError", "failed permanently"),
+            (2, -6, None, "ServerError", "too many attempts"),
+            (2, -13, None, "AuthenticationFailed", "not complete"),
+            (2, -16, None, "PermissionDenied", "blocked"),
+        ];
+        for (status, (prelogin, login, code, kind, words)) in [200, 402]
+            .into_iter()
+            .flat_map(|status| cases.map(|case| (status, case)))
+        {
+            let refusal = axum::http::StatusCode::from_u16(status).unwrap();
+            let app = axum::Router::new().fallback(axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let command = &body[0];
+                    if command["a"] != "us0" {
+                        assert_eq!(command["mfa"].as_str(), code);
+                        (refusal, axum::Json(json!([login])))
+                    } else if prelogin < 0 {
+                        (refusal, axum::Json(json!([prelogin])))
+                    } else {
+                        let salt = "AAAAAAAAAAAAAAAAAAAAAA";
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!([{ "v": prelogin, "s": salt }])),
+                        )
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let mut provider = super::MegaNativeProvider::new(super::MegaConfig {
+                email: "refused@example.invalid".into(),
+                password: secrecy::SecretString::new("synthetic-password".into()),
+                two_factor_code: code.map(String::from),
+                totp_secret: None,
+                save_session: false,
+                logout_on_disconnect: None,
+                connection_mode: crate::providers::types::MegaConnectionMode::Native,
+            });
+            provider.api_client.base_url_override = Some(format!("http://{addr}/cs"));
+
+            let err = provider.connect().await.unwrap_err();
+            server.abort();
+            assert!(
+                format!("{err:?}").starts_with(kind) && err.to_string().contains(words),
+                "{status}: {prelogin} {login} {code:?}: {err:?}"
+            );
+        }
     }
 
     #[test]

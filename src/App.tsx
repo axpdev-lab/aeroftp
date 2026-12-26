@@ -318,6 +318,8 @@ import type { HeldConnectAttempt } from './utils/connectCancel';
 import { shouldPersistUsedScan } from './utils/usedScanPersist';
 import { usedScanBoundKey } from './utils/usedScanBound';
 import type { UpdateVerificationInfo } from './utils/updateVerification';
+import { updateInstallFailure } from './utils/updateInstallError';
+import { localFolderHere, localRootOf, systemRoot } from './utils/localStartFolder';
 import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
@@ -2227,6 +2229,8 @@ const App: React.FC = () => {
   // stale responses are discarded when callId !== current counter value.
   const loadLocalCallIdRef = React.useRef(0);
   const loadLocalPendingRef = React.useRef<number | null>(null);
+  // Counts the folders asked for over the one shown: a reload is not one.
+  const loadLocalNavigationRef = React.useRef(0);
   const loadLocalWaitersRef = useRef(new Set<() => void>());
   const syncRefreshAbortRef = useRef<AbortController | null>(null);
   const syncCancelPendingRef = useRef<Promise<void> | null>(null);
@@ -5589,7 +5593,7 @@ const App: React.FC = () => {
 
   const createLocalTab = useCallback(async () => {
     if (localTabs.length >= 12) return;
-    const home = await homeDir().catch(() => '/');
+    const home = await homeDir().catch(() => systemRoot());
     const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const label = localPathBasename(home) || '/';
     const newTab: LocalTab = { id, path: home, label, scrollTop: 0 };
@@ -6676,6 +6680,7 @@ const App: React.FC = () => {
       ownership?.check();
       return !ownership || currentLocalPathRef.current === initialFolder;
     };
+    if (initialFolder && path !== initialFolder) loadLocalNavigationRef.current++;
     let callId = ++loadLocalCallIdRef.current;
     loadLocalPendingRef.current = callId;
     try {
@@ -6694,8 +6699,9 @@ const App: React.FC = () => {
       if (isGvfsMtpPath(path)) {
         notify.error(t('common.error'), t('sidebar.portable_unplugged'));
         try {
-          const home = await homeDir().catch(() => '/');
+          const home = await homeDir().catch(() => systemRoot());
           if (home === path || callId !== loadLocalCallIdRef.current || !stillOwned()) return false;
+          loadLocalNavigationRef.current++;
           callId = ++loadLocalCallIdRef.current;
           loadLocalPendingRef.current = callId;
           const homeFiles: LocalFile[] = await invoke('get_local_files', {
@@ -6744,7 +6750,7 @@ const App: React.FC = () => {
           if (!isCurrent() || !isGvfsMtpPath(path)) throw error;
           notify.error(t('common.error'), t('sidebar.portable_unplugged'));
           try {
-            const home = await homeDir().catch(() => '/');
+            const home = await homeDir().catch(() => systemRoot());
             if (home === path || !isCurrent()) return null;
             const files = await invoke<LocalFile[]>('get_local_files', { path: home, showHidden: showHiddenFiles });
             return { files, path: home };
@@ -6803,8 +6809,9 @@ const App: React.FC = () => {
   ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, loadLocalFiles]);
 
   // The local panels that show `dirs` (one folder, or each folder a batch
-  // wrote to), each reloaded once however many of them it shows.
-  const refreshLocalPanelForPath = useCallback(async (dirs: string | null | undefined | readonly (string | null | undefined)[]) => {
+  // wrote to), each reloaded once however many of them it shows. A download
+  // that ends after the user moved on reloads what the panel shows by then.
+  const refreshLocalPanelForPath = useLatestCallback(async (dirs: string | null | undefined | readonly (string | null | undefined)[]) => {
     const list = (typeof dirs === 'string' || dirs == null ? [dirs] : dirs).filter((dir): dir is string => !!dir);
     if (list.length === 0) return;
     const tasks: Promise<unknown>[] = [];
@@ -6817,7 +6824,7 @@ const App: React.FC = () => {
       tasks.push(loadLocalFiles2(currentLocalPath2));
     }
     if (tasks.length > 0) await Promise.all(tasks);
-  }, [currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, flattenSearchParse.active]);
+  });
 
   const changeLocalDirectory2 = useCallback(async (path: string) => {
     return await loadLocalFiles2(path) ? path : null;
@@ -6825,7 +6832,7 @@ const App: React.FC = () => {
 
   const createLocalTab2 = useCallback(async () => {
     if (localTabs2.length >= 12) return;
-    const home = await homeDir().catch(() => '/');
+    const home = await homeDir().catch(() => systemRoot());
     const id = `tab2-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const label = localPathBasename(home) || '/';
     const newTab: LocalTab = { id, path: home, label, scrollTop: 0 };
@@ -8196,13 +8203,21 @@ const App: React.FC = () => {
       : maxConcurrentTransfers,
   });
 
+  // The folder AeroFile opens on. With none yet, the start-up listing still
+  // running picks it; after a start-up that opened none, it is the home
+  // folder: '/' is no absolute path on Windows ("Path must be absolute").
+  const showLocalFolder = useCallback(async () => {
+    if (!currentLocalPath && !localFilesInitDone.current) return;
+    await loadLocalFiles(currentLocalPath || await homeDir().catch(() => systemRoot()));
+  }, [currentLocalPath, loadLocalFiles]);
+
   // AeroFile toggle: shared between StatusBar, IntroHub header, and View > AeroFile menu
   const handleToggleAeroFile = useCallback(async () => {
     if (showConnectionScreen) {
       setShowConnectionScreen(false);
       setActivePanel('local');
       setShowSidebar(true);
-      await loadLocalFiles(currentLocalPath || '/');
+      await showLocalFolder();
     } else if (isConnected) {
       setShowRemotePanel(prev => {
         if (prev) { setActivePanel('local'); setShowSidebar(true); }
@@ -8215,7 +8230,7 @@ const App: React.FC = () => {
       // button is a true open/close toggle rather than acting like the Places button.
       setShowConnectionScreen(true);
     }
-  }, [showConnectionScreen, isConnected, currentLocalPath, loadLocalFiles]);
+  }, [showConnectionScreen, isConnected, showLocalFolder]);
   useLayoutEffect(() => { handleToggleAeroFileRef.current = handleToggleAeroFile; }, [handleToggleAeroFile]);
 
   // Listen for View > AeroFile menu event
@@ -8308,7 +8323,30 @@ const App: React.FC = () => {
     // effect and overwrite currentLocalPath after the user has already navigated.
     if (localFilesInitStarted.current) return;
     localFilesInitStarted.current = true;
+    const started = () => {
+      localFilesInitDone.current = true;
+      setLocalFilesBootstrapped(true);
+      signalAppReady();
+    };
     (async () => {
+      const home = await homeDir().catch(() => null);
+      // `loadLocalFiles` reports a failure by answering false, it does not
+      // throw: a saved folder that is gone must lead to the next choice, or the
+      // panel stays empty. Unless the user opened a folder meanwhile.
+      const taken = async () => {
+        // A folder still opening may fail, and then the next choice is due. The
+        // window does not wait for it: a stalled share would keep it hidden.
+        while (loadLocalPendingRef.current !== null) {
+          started();
+          await new Promise<void>(resolve => loadLocalWaitersRef.current.add(resolve));
+        }
+        return currentLocalPathRef.current !== '';
+      };
+      const openSaved = async (saved: string) => {
+        if (await taken()) return true;
+        const folder = localFolderHere(saved, home ?? systemRoot());
+        return (folder !== null && await loadLocalFiles(folder)) || await taken();
+      };
       // Check for saved settings with defaultLocalPath or last visited folder
       try {
         const parsed = await secureGetWithFallback<Record<string, unknown>>('app_settings', SETTINGS_KEY);
@@ -8316,30 +8354,26 @@ const App: React.FC = () => {
 
           // If rememberLastFolder is enabled, try to load last visited folder
           if (parsed.rememberLastFolder === true && typeof parsed.lastLocalPath === 'string') {
-            try {
-              await loadLocalFiles(parsed.lastLocalPath);
-              return;
-            } catch { /* Fall through to next option */ }
+            if (await openSaved(parsed.lastLocalPath)) return;
           }
 
           // Try defaultLocalPath from settings
           if (typeof parsed.defaultLocalPath === 'string' && parsed.defaultLocalPath.length > 0) {
-            try {
-              await loadLocalFiles(parsed.defaultLocalPath);
-              return;
-            } catch { /* Fall through to next option */ }
+            if (await openSaved(parsed.defaultLocalPath)) return;
           }
         }
       } catch { /* Fall through to default */ }
 
       // Default: try home directory, then downloads
-      try { await loadLocalFiles(await homeDir()); }
-      catch { try { await loadLocalFiles(await downloadDir()); } catch { } }
-    })().finally(() => {
-      localFilesInitDone.current = true;
-      setLocalFilesBootstrapped(true);
-      signalAppReady();
-    });
+      if (await taken() || (home && await loadLocalFiles(home)) || await taken()) return;
+      try {
+        const downloads = await downloadDir();
+        if (await taken() || await loadLocalFiles(downloads)) return;
+      } catch { }
+      // A Windows home and Downloads can both have moved within a share.
+      const share = home && localRootOf(home);
+      if (share && /^[\\/]{2}/.test(share) && share !== home && !await taken()) await loadLocalFiles(share);
+    })().finally(started);
   }, [loadLocalFiles, signalAppReady]);
 
   // Reload local files when showHiddenFiles setting changes
@@ -9802,7 +9836,7 @@ const App: React.FC = () => {
       }
       // Navigate to initial local directory if specified
       if (oauthLocalDir) {
-        await changeLocalDirectory(oauthLocalDir);
+        oauthLocalDir = await safeChangeLocalDirectory(oauthLocalDir);
       }
       // Create session: profile name titles the tab, fresh files avoid stale closure
       if (await createSession(
@@ -10280,8 +10314,9 @@ const App: React.FC = () => {
         }
 
         // Navigate to initial local directory if specified
+        let providerLocalPath = currentLocalPath;
         if (quickConnectDirs.localDir) {
-          await changeLocalDirectory(quickConnectDirs.localDir);
+          providerLocalPath = await safeChangeLocalDirectory(quickConnectDirs.localDir);
         }
 
         // Given no folder, the connect landed in the login folder the server
@@ -10315,7 +10350,7 @@ const App: React.FC = () => {
           providerName,
           sessionParams,
           response.current_path,
-          quickConnectDirs.localDir || currentLocalPath,
+          providerLocalPath,
           overlayHint && !overlayHint.opensOutside ? [] : files,
           undefined,
           overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
@@ -10454,15 +10489,16 @@ const App: React.FC = () => {
         logListingComplete(ftpResponse.current_path || '/', ftpResponse.files?.length || 0);
       }
       // Navigate to initial local directory if specified
+      let ftpLocalPath = currentLocalPath;
       if (quickConnectDirs.localDir) {
-        await changeLocalDirectory(quickConnectDirs.localDir);
+        ftpLocalPath = await safeChangeLocalDirectory(quickConnectDirs.localDir);
       }
       // Create session tab for FTP/FTPS/SFTP connections: pass fresh files to avoid stale closure
       if (await createSession(
         effectiveParams.displayName || effectiveParams.server,
         effectiveParams,
         ftpResponse?.current_path || remoteDirInput || currentRemotePath,
-        quickConnectDirs.localDir || currentLocalPath,
+        ftpLocalPath,
         ftpResponse?.files,
         undefined,
         undefined,
@@ -11266,16 +11302,18 @@ const App: React.FC = () => {
       // Also refresh local files for this session's local path. The remote
       // session is up by now: a local folder that is gone or unreadable must
       // not send the tab back to cached through the reconnect's catch.
-      try {
-        const localFilesData: LocalFile[] = await connectScope.step(() => invoke('get_local_files', {
-          path: targetSession.localPath,
-          showHidden: showHiddenFiles
-        }));
-        setLocalFiles(localFilesData);
-        setCurrentLocalPath(targetSession.localPath);
-      } catch (localError) {
-        connectScope.assert();
-        logger.warn('[switchSession] local folder refresh failed after the reconnect', localError);
+      if (targetSession.localPath) {
+        try {
+          const localFilesData: LocalFile[] = await connectScope.step(() => invoke('get_local_files', {
+            path: targetSession.localPath,
+            showHidden: showHiddenFiles
+          }));
+          setLocalFiles(localFilesData);
+          setCurrentLocalPath(targetSession.localPath);
+        } catch (localError) {
+          connectScope.assert();
+          logger.warn('[switchSession] local folder refresh failed after the reconnect', localError);
+        }
       }
       // A newer switch or connect that took the workspace meanwhile owns the
       // active tab: this one did not end on its target.
@@ -12203,14 +12241,23 @@ const App: React.FC = () => {
       // entering; only a live vault can be cleared when leaving.
       const overlayBinding = isProvider ? rawActiveCryptOverlay() : null;
       const overlayCapable = !!overlayBinding || !!(isProvider && activeSession?.savedServerId && activeSession.cryptOverlayKind);
-      const targetDisplay = resolveTargetDisplayPath(currentRemoteDisplayPath, path, plainPath);
+      // The anchor is kept as the session spells it: a short path typed for a
+      // folder of the overlay (`/Vault` on Nextcloud) is that folder, not one outside it.
+      const placedPath = overlayCapable ? await placeRemotePath(path, placeRemote) ?? path : path;
+      // Cancelled, or another tab has the page: nothing is done any more.
+      if (navId !== remoteNavCounter.current) return null;
+      const targetDisplay = resolveTargetDisplayPath(currentRemoteDisplayPath, placedPath, plainPath);
       const currentInScope = isWithinCryptScope(activeBoundRemoteScope, currentRemoteDisplayPath);
       const targetInScope = overlayCapable
         ? isWithinCryptScope(activeBoundRemoteScope, targetDisplay)
         : false;
       const crossingOut = !!overlayBinding && currentInScope && !targetInScope;
       const crossingIn = overlayCapable && !currentInScope && targetInScope;
-      const providerNavPath = (crossingOut || crossingIn) ? targetDisplay : path;
+      // Placing also tidies a path, to compare it. Where the session has no
+      // spelling of its own the folder is asked for as given: on an object
+      // store `a//b` and `a/b` are two prefixes.
+      const requested = placedPath === normCryptScope(path) ? resolveTargetDisplayPath(currentRemoteDisplayPath, path, plainPath) : targetDisplay;
+      const providerNavPath = (crossingOut || crossingIn) ? requested : path;
       const overlayKind = activeSession?.cryptOverlayKind ?? (overlayBinding
         ? overlayBinding.prefix === 'aerocrypt_provider' ? 'aerocrypt' : 'rclone-crypt'
         : null);
@@ -12224,7 +12271,7 @@ const App: React.FC = () => {
         // of an overlay somebody else put there.
         let left = navTarget;
         if (entered) {
-          left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: navTarget }) ?? navTarget;
+          left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: navTarget ?? reactivatedOverlayTarget }) ?? navTarget;
           // The page took the overlay for open when it was armed.
           if (current()) {
             setAeroCryptVaultId(aeroCryptVaultId);
@@ -12248,6 +12295,7 @@ const App: React.FC = () => {
       };
       let reactivatedOverlayForNav = false;
       let reactivatedOverlayGeneration: number | undefined;
+      let reactivatedOverlayTarget: number | undefined;
       let navTarget = guiTarget;
       let navGeneration: number | undefined;
       // An overlay that did not unlock, or could not be placed, is off, on the
@@ -12263,6 +12311,7 @@ const App: React.FC = () => {
       if (guiTarget !== undefined && (crossingOut || crossingIn)) {
         navGeneration = await invoke<number>('provider_connection_generation');
         if (await captureGuiTarget(() => {}) !== guiTarget) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+        if (navId !== remoteNavCounter.current) return null;
       }
 
       let response: FileListResponse;
@@ -12273,8 +12322,14 @@ const App: React.FC = () => {
         });
       } else if (isProvider) {
         if (crossingOut) {
-          const left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: guiTarget });
+          // It waits for the transfers to end, which no Cancel shortens: bound
+          // to this target, it takes no overlay off a tab opened meanwhile.
+          const clearing = guiTarget ?? await captureGuiTarget(() => {
+            if (navId !== remoteNavCounter.current) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+          });
+          const left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: clearing });
           if (guiTarget !== undefined) navTarget = left ?? guiTarget;
+          if (navId !== remoteNavCounter.current) return null;
           undoCrossing = undoAfter(false);
         } else if (crossingIn) {
           if (!activeSession?.savedServerId) {
@@ -12290,6 +12345,7 @@ const App: React.FC = () => {
             throw new Error('Failed to re-apply crypt overlay for this scope.');
           }
           reactivatedOverlayGeneration = reactivated.generation;
+          reactivatedOverlayTarget = reactivated.guiTarget;
           if (guiTarget !== undefined) navTarget = reactivated.guiTarget ?? guiTarget;
           reactivatedOverlayForNav = true;
           undoCrossing = undoAfter(true);
@@ -12588,6 +12644,17 @@ const App: React.FC = () => {
     })();
   };
 
+  /** What follows a folder the local panel opened: Trash is left, and the
+   *  folder is the one the next start opens when "remember" is on. */
+  const settleLocalFolder = (path: string) => {
+    setIsTrashView(false);
+    if (!rememberLastFolder) return;
+    updateAppSettings(existing => ({ ...(existing || {}), lastLocalPath: path }))
+      .catch((e) => {
+        console.error('Failed to save last local path:', e);
+      });
+  };
+
   // `localOnly` leaves Navigation Sync out of it: no base guard, no remote
   // mirror. A file the OS opened is not a step inside the paired tree.
   // `waitMs` makes the navigation wait for a listing still loading instead of
@@ -12617,24 +12684,22 @@ const App: React.FC = () => {
     setLocalListLoading(true);
     let success = false;
     try {
+      // A first explicit navigation also owns an empty panel. Automatic
+      // startup listings leave it available to the connecting profile.
+      if (path && !currentLocalPathRef.current) loadLocalNavigationRef.current++;
       success = await loadLocalFiles(path);
     } finally {
       setLocalListLoading(false);
       localNavGate.leave();
     }
     if (!success) return null; // Don't record failed navigations
-    humanLog.logNavigate(path, false);
-    addRecentPath(path);
-    // Exit trash view when navigating to a regular path
-    if (isTrashView) setIsTrashView(false);
-
-    // Save last local path if remember folder is enabled
-    if (rememberLastFolder) {
-      updateAppSettings(existing => ({ ...(existing || {}), lastLocalPath: path }))
-        .catch((e) => {
-          console.error('Failed to save last local path:', e);
-        });
-    }
+    // An unplugged phone sends the panel home. Remember that folder,
+    // without mirroring an involuntary move to the remote panel.
+    const opened = currentLocalPathRef.current;
+    humanLog.logNavigate(opened, false);
+    addRecentPath(opened);
+    settleLocalFolder(opened);
+    if (opened !== path) return opened;
 
     // Navigation Sync: mirror to remote panel if enabled.
     // Plain SFTP asks both inventories and then changes to the destination's
@@ -12821,24 +12886,50 @@ const App: React.FC = () => {
   // Safe local path navigation with fallback for invalid paths
   // (e.g. imported backup from another PC with different directory structure)
   const safeChangeLocalDirectory = async (path: string): Promise<string> => {
-    const success = await loadLocalFiles(path);
-    if (success) {
-      humanLog.logNavigate(path, false);
-      addRecentPath(path);
-      return path;
+    const before = loadLocalNavigationRef.current;
+    const home = await homeDir().catch(() => systemRoot());
+    if (loadLocalNavigationRef.current !== before) return currentLocalPathRef.current;
+    // A folder of another system is not tried: its error says nothing useful.
+    const folder = localFolderHere(path, home);
+    // A listing another one replaced did not fail: the user opened a folder
+    // meanwhile, which no fallback may cover.
+    let replaced = false;
+    const open = async (target: string) => {
+      for (;;) {
+        const opening = loadLocalFiles(target);
+        const call = loadLocalCallIdRef.current;
+        const navigation = loadLocalNavigationRef.current;
+        if (await opening) return true;
+        replaced = loadLocalNavigationRef.current !== navigation;
+        if (replaced || loadLocalCallIdRef.current === call) return false;
+        // Only the old folder was read again, as after a transfer: go on.
+      }
+    };
+    if (folder && await open(folder)) {
+      const opened = currentLocalPathRef.current;
+      humanLog.logNavigate(opened, false);
+      addRecentPath(opened);
+      settleLocalFolder(opened);
+      return opened;
     }
+    if (replaced) return currentLocalPathRef.current;
     // Path doesn't exist: fallback to home directory
-    const fallback = await homeDir().catch(() => '/');
-    const fallbackSuccess = await loadLocalFiles(fallback);
-    if (fallbackSuccess) {
-      humanLog.logNavigate(fallback, false);
+    if (await open(home)) {
+      humanLog.logNavigate(home, false);
+      settleLocalFolder(home);
       notify.warning?.(t('toast.localPathNotFound', { path })) ??
-        notify.error(t('common.error'), `Local path not found: ${path}. Navigated to ${fallback}`);
-      return fallback;
+        notify.error(t('common.error'), `Local path not found: ${path}. Navigated to ${home}`);
+      return home;
     }
+    if (replaced) return currentLocalPathRef.current;
     // Last resort: root
-    await loadLocalFiles('/');
-    return '/';
+    const root = localRootOf(home);
+    if (await loadLocalFiles(root)) {
+      settleLocalFolder(root);
+      return root;
+    }
+    // Nothing opened: the panel still shows the folder it had.
+    return currentLocalPathRef.current;
   };
 
   // Handle sync nav dialog actions
@@ -16080,8 +16171,8 @@ const App: React.FC = () => {
         ));
         setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
-          await loadLocalFiles(currentLocalPath);
-          await loadLocalFiles2(currentLocalPath2);
+          await loadLocalFiles(currentLocalPathRef.current);
+          await loadLocalFiles2(currentLocalPath2Ref.current);
         }
       } catch (err) {
         notify.error(t('aerosync.title') || 'AeroSync', String(err).includes('SYNC_RESUME_NEEDS_COMPARE')
@@ -22427,18 +22518,15 @@ const App: React.FC = () => {
                   ) : ['msi', 'exe', 'portable'].includes(updateAvailable.install_format) ? (
                     <button
                       onClick={async () => {
-                        setUpdateDownload(prev => prev ? { ...prev, installing: true } : null);
+                        setUpdateDownload(prev => prev ? { ...prev, installing: true, error: undefined } : null);
                         try {
                           await invoke('install_windows_update', {
                             downloadedPath: updateDownload.completedPath,
                             verificationMode: updateDownload.verification?.mode ?? 'VerificationUnavailable',
                           });
                         } catch (e) {
-                          // A refused portable update discards its downloaded ZIP, so
-                          // Install & Restart would only find a missing file: drop the
-                          // path and leave Retry, which downloads it again.
-                          const discarded = updateAvailable.install_format === 'portable';
-                          setUpdateDownload(prev => prev ? { ...prev, installing: false, error: String(e), ...(discarded ? { completedPath: undefined } : {}) } : null);
+                          const failure = updateInstallFailure(e, updateAvailable.install_format, t);
+                          setUpdateDownload(prev => prev ? { ...prev, installing: false, error: failure.message, ...(failure.keepsDownload ? {} : { completedPath: undefined }) } : null);
                         }
                       }}
                       className="bg-green-500 text-white px-3 py-2 rounded-lg font-medium text-sm hover:bg-green-400 transition-colors shadow-sm w-full flex items-center justify-center gap-1.5"
@@ -24513,7 +24601,7 @@ const App: React.FC = () => {
                   setShowConnectionScreen(false);
                   setActivePanel('local');
                   setShowSidebar(true);
-                  await loadLocalFiles(currentLocalPath || '/');
+                  await showLocalFolder();
                 }
               }}
             />
@@ -26188,7 +26276,7 @@ const App: React.FC = () => {
                 if (isConnected) loadRemoteFiles(undefined, true);
               }
               if (target === 'local' || target === 'both') {
-                loadLocalFiles(currentLocalPath);
+                loadLocalFiles(currentLocalPathRef.current);
               }
             }, 300);
           }}

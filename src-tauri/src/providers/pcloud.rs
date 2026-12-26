@@ -453,7 +453,14 @@ pub struct PCloudProvider {
 impl PCloudProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
-    pub fn new(config: PCloudConfig) -> Self {
+    pub fn new(mut config: PCloudConfig) -> Self {
+        // Keep the host, token and receipt on the same spelling. A profile
+        // can say "EU", which the export reads as Europe but api_base does not.
+        config.region = if config.region.trim().eq_ignore_ascii_case("eu") {
+            "eu".to_string()
+        } else {
+            "us".to_string()
+        };
         let client = reqwest::Client::builder()
             .user_agent(crate::providers::AEROFTP_USER_AGENT)
             .connect_timeout(crate::providers::http_limits::limit(
@@ -478,6 +485,14 @@ impl PCloudProvider {
             #[cfg(test)]
             test_access_token: None,
         }
+    }
+
+    /// Connected to `account_id` in `region` for unit tests (no network).
+    #[cfg(test)]
+    pub(crate) fn connected_as_for_test(region: &str, account_id: u64) -> Self {
+        let mut p = Self::connected_for_test(PCloudConfig::new("client-id", "secret", region));
+        p.account_id = Some(account_id);
+        p
     }
 
     /// Connected provider for unit tests (no network).
@@ -510,6 +525,65 @@ impl PCloudProvider {
             &self.config.region,
         )
         .with_profile_id(&self.profile_id)
+    }
+
+    /// The account of the token, asked of the host of the current region.
+    async fn user_info(&self, token: &str) -> Result<serde_json::Value, ProviderError> {
+        let url = format!("{}/userinfo", self.api_base());
+        let resp = self
+            .get_with_retry(&url, &format!("Bearer {token}"))
+            .await?;
+
+        // Only a refusal of the token says it may belong to the other host: a
+        // server that is down or throttling says nothing about it.
+        let status = resp.status();
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(ProviderError::AuthenticationFailed(
+                "pCloud authentication failed".to_string(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(ProviderError::ServerError(format!(
+                "pCloud answered HTTP {status} when asked for the account"
+            )));
+        }
+
+        // pCloud returns HTTP 200 even for errors: must check JSON result field
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
+
+        let result = body["result"].as_i64().unwrap_or(0);
+        match classify_pcloud_result(
+            u32::try_from(result).unwrap_or(u32::MAX),
+            body["error"].as_str(),
+        ) {
+            Some(refused) => Err(refused),
+            None => Ok(body),
+        }
+    }
+
+    /// The region whose host answers this account: after [`Self::connect`],
+    /// the one that accepted the token.
+    pub(crate) fn region(&self) -> &str {
+        &self.config.region
+    }
+
+    /// Keep the region that accepted the token with it, for what reads it
+    /// without connecting: an export, or the next open. A failure costs only
+    /// one more request then.
+    fn keep_region_with_token(&self, token: &str) {
+        #[cfg(test)]
+        if self.test_access_token.is_some() {
+            return;
+        }
+        if let Err(e) =
+            self.oauth_manager
+                .keep_token_region(&self.oauth_config(), token, self.region())
+        {
+            tracing::warn!("The pCloud region was not saved with its token: {e}");
+        }
     }
 
     /// Production region base, or the test-only local fixture base when set.
@@ -1152,32 +1226,30 @@ impl StorageProvider for PCloudProvider {
         self.connected = false;
         self.account_id = None;
         self.account_email = None;
-        let url = format!("{}/userinfo", self.api_base());
-        let auth = self.auth_header().await?;
-        let resp = self.get_with_retry(&url, &auth).await?;
-
-        if !resp.status().is_success() {
-            return Err(ProviderError::AuthenticationFailed(
-                "pCloud authentication failed".to_string(),
-            ));
-        }
-
-        // pCloud returns HTTP 200 even for errors: must check JSON result field
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
-
-        if let Some(result) = body["result"].as_i64() {
-            if result != 0 {
-                let error_msg = body["error"].as_str().unwrap_or("Authentication failed");
-                return Err(ProviderError::AuthenticationFailed(sanitize_api_error(
-                    error_msg,
-                )));
+        let token = self.access_token().await?;
+        let body = match self.user_info(&token).await {
+            // A token works on the host that issued it alone, and the region
+            // of one stored or exported before it was kept with the token may
+            // be another account's. The other host knows its own tokens.
+            Err(refused @ ProviderError::AuthenticationFailed(_)) => {
+                let other = if self.config.region == "eu" {
+                    "us"
+                } else {
+                    "eu"
+                };
+                let known = std::mem::replace(&mut self.config.region, other.to_string());
+                match self.user_info(&token).await {
+                    Ok(body) => body,
+                    Err(_) => {
+                        self.config.region = known;
+                        return Err(refused);
+                    }
+                }
             }
-        }
-
+            answer => answer?,
+        };
         self.apply_user_response(&body);
+        self.keep_region_with_token(&token);
 
         self.connected = true;
         self.current_path = "/".to_string();
@@ -2830,6 +2902,225 @@ mod tests {
             1,
             "a GET RPC can commit a create too"
         );
+    }
+
+    #[test]
+    fn a_pcloud_region_names_the_same_host_for_the_connection_and_export() {
+        for (hint, region, host) in [
+            ("EU", "eu", "https://eapi.pcloud.com"),
+            (" eu ", "eu", "https://eapi.pcloud.com"),
+            ("us", "us", "https://api.pcloud.com"),
+            ("unknown", "us", "https://api.pcloud.com"),
+        ] {
+            let p = PCloudProvider::new(PCloudConfig::new("app", "secret", hint));
+            assert_eq!(p.config.api_base(), host, "{hint}");
+            assert_eq!(p.region(), region, "{hint}");
+        }
+    }
+
+    /// A backup from before the region was kept with the token can name the
+    /// host of another account. The token connects on the one that knows it,
+    /// and one that neither knows keeps the first answer.
+    #[tokio::test]
+    async fn a_token_refused_by_the_host_of_its_region_is_tried_on_the_other() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        const REFUSED: &str = r#"{"result":2094,"error":"first"}"#;
+        const OTHER: &str = r#"{"result":2094,"error":"second"}"#;
+        const KNOWN: &str = r#"{"result":0,"userid":7,"email":"a@example.test"}"#;
+        for (region, answers, expected, calls) in [
+            ("eu", [REFUSED, KNOWN], Ok("us"), 2),
+            ("us", [REFUSED, KNOWN], Ok("eu"), 2),
+            ("eu", [KNOWN, OTHER], Ok("eu"), 1),
+            ("eu", [REFUSED, OTHER], Err("eu"), 2),
+        ] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let asked = seen.clone();
+            let app = axum::Router::new().route(
+                "/userinfo",
+                axum::routing::get(move || {
+                    let answer = answers[asked.fetch_add(1, Ordering::SeqCst).min(1)];
+                    async move { answer }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut p = PCloudProvider::new(PCloudConfig::new("client-id", "secret", region));
+            p.api_base_override = Some(format!("http://{addr}"));
+            p.test_access_token = Some("token".into());
+            let outcome = p.connect().await;
+            server.abort();
+            assert_eq!(seen.load(Ordering::SeqCst), calls, "{region}: {outcome:?}");
+            match expected {
+                Ok(host) => {
+                    outcome.unwrap();
+                    assert_eq!(p.config.region, host);
+                    let known = match host {
+                        "eu" => "https://eapi.pcloud.com",
+                        _ => "https://api.pcloud.com",
+                    };
+                    assert_eq!(p.config.api_base(), known);
+                    assert_eq!(p.account_id, Some(7));
+                }
+                Err(host) => {
+                    assert!(
+                        matches!(&outcome, Err(ProviderError::AuthenticationFailed(e)) if e.contains("first")),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(p.config.region, host);
+                    assert!(!p.is_connected());
+                }
+            }
+        }
+    }
+
+    /// A host that is down or throttling said nothing about the token: the
+    /// other one is not asked, and the error is not a refused sign-in.
+    #[tokio::test]
+    async fn an_account_check_that_fails_for_now_is_not_tried_on_the_other_region() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (status, body, refused) in [
+            (StatusCode::BAD_REQUEST, "", false),
+            (StatusCode::OK, r#"{"result":5000,"error":"later"}"#, false),
+            (StatusCode::OK, r#"{"result":4006,"error":"slow"}"#, false),
+            (StatusCode::UNAUTHORIZED, "", true),
+            (StatusCode::OK, r#"{"result":1000,"error":"log in"}"#, true),
+        ] {
+            let seen = std::sync::Arc::new(AtomicUsize::new(0));
+            let asked = seen.clone();
+            let app = axum::Router::new().route(
+                "/userinfo",
+                axum::routing::get(move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    async move { (status, body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut p = PCloudProvider::new(PCloudConfig::new("client-id", "secret", "eu"));
+            p.api_base_override = Some(format!("http://{addr}"));
+            p.test_access_token = Some("token".into());
+            let error = p.connect().await.unwrap_err();
+            server.abort();
+            assert_eq!(
+                matches!(error, ProviderError::AuthenticationFailed(_)),
+                refused,
+                "{status} {body}: {error:?}"
+            );
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                if refused { 2 } else { 1 },
+                "{status} {body}"
+            );
+            assert_eq!(p.region(), "eu", "{status} {body}");
+        }
+    }
+
+    /// The region that accepted a token is kept with it, so an export or the
+    /// next open does not name the host that refused it.
+    #[test]
+    fn the_region_that_accepts_a_token_is_kept_with_it() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "providers::pcloud::tests::the_region_that_accepts_a_token_is_kept_with_it",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        use crate::providers::{oauth2::StoredTokens, OAuthProvider};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        CredentialStore::bootstrap_master_password("pcloud-kept-region").unwrap();
+        CredentialStore::unlock_with_master("pcloud-kept-region", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let manager = OAuth2Manager::new();
+        let tokens = StoredTokens {
+            access_token: "token".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: "Bearer".into(),
+            scopes: vec![],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (profile, recorded, refusals, kept) in [
+            ("wrong", Some("eu"), 1, "us"),
+            ("absent", None, 0, "eu"),
+            ("right", Some("eu"), 0, "eu"),
+        ] {
+            manager
+                .store_authorization(
+                    OAuthProvider::PCloud,
+                    profile,
+                    &tokens,
+                    Some("app"),
+                    recorded,
+                )
+                .unwrap();
+            let config = OAuthConfig::pcloud("app", "secret", "eu").with_profile_id(profile);
+            // A manager knows whose sign-in it is once it has read the token.
+            let owner = |manager: &OAuth2Manager| {
+                runtime.block_on(manager.get_valid_token(&config)).unwrap();
+                manager.sync_owner_identity(&config).unwrap()
+            };
+            let before = owner(&manager);
+            runtime.block_on(async {
+                let seen = std::sync::Arc::new(AtomicUsize::new(0));
+                let app = axum::Router::new().route(
+                    "/userinfo",
+                    axum::routing::get(move || {
+                        let refused = seen.fetch_add(1, Ordering::SeqCst) < refusals;
+                        async move {
+                            if refused {
+                                r#"{"result":2094,"error":"Invalid 'access_token' provided."}"#
+                            } else {
+                                r#"{"result":0,"userid":7}"#
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut p = PCloudProvider::new(PCloudConfig::new("app", "secret", "eu"))
+                    .with_profile_id(profile);
+                p.api_base_override = Some(format!("http://{addr}"));
+                p.connect().await.unwrap();
+                server.abort();
+            });
+            assert_eq!(
+                manager
+                    .token_region(OAuthProvider::PCloud, profile)
+                    .unwrap()
+                    .as_deref(),
+                Some(kept),
+                "{profile}"
+            );
+            let stored = manager.load_tokens(OAuthProvider::PCloud, profile).unwrap();
+            assert_eq!(stored.access_token, "token", "{profile}");
+            assert_eq!(
+                manager
+                    .token_client_id(OAuthProvider::PCloud, profile)
+                    .unwrap()
+                    .as_deref(),
+                Some("app"),
+                "{profile}"
+            );
+            assert_eq!(
+                *owner(&OAuth2Manager::new()),
+                *before,
+                "the same sign-in: {profile}"
+            );
+        }
+        CredentialStore::clear_cache();
     }
 
     fn test_provider() -> PCloudProvider {

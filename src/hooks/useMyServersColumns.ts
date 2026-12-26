@@ -78,7 +78,7 @@ const TABLE_COLUMN_DEFS: TableColumnDef<MyServersTableColId>[] = [
     { id: 'savedpct', labelKey: 'introHub.table.columns.savedPct', sortable: false, defaultVisible: false, defaultWidth: 80, minWidth: 60, defaultAlign: 'right' },
     { id: 'paths', labelKey: 'introHub.table.columns.paths', sortable: false, defaultVisible: false, defaultWidth: 240, minWidth: 140, defaultAlign: 'right' },
     { id: 'time', labelKey: 'introHub.table.columns.time', sortable: true, defaultVisible: true, defaultWidth: 96, minWidth: 80, defaultAlign: 'right' },
-    { id: 'health', labelKey: 'introHub.table.columns.health', sortable: false, defaultVisible: false, defaultWidth: 80, minWidth: 60, detailedOnly: true, defaultAlign: 'center' },
+    { id: 'health', labelKey: 'introHub.table.columns.health', sortable: false, defaultVisible: false, defaultWidth: 80, minWidth: 60, defaultAlign: 'center' },
     { id: 'actions', labelKey: 'introHub.table.columns.actions', sortable: false, defaultVisible: true, defaultWidth: 112, minWidth: 96, pinnedEnd: true, defaultAlign: 'right' },
     { id: 'favorite', labelKey: 'introHub.table.columns.favorite', sortable: true, defaultVisible: true, defaultWidth: 56, minWidth: 48, pinnedEnd: true, defaultAlign: 'center' },
 ];
@@ -90,20 +90,11 @@ export type MyServersTableColumnsResult = UseTableColumnsResult<MyServersTableCo
     setColVisible: (id: MyServersTableColId, visible: boolean) => void;
 };
 
-export function useMyServersColumns(cardLayout: 'compact' | 'detailed', refreshKey?: number): MyServersTableColumnsResult {
-    const overrideDefaultVisibility = useMemo(
-        () => (id: MyServersTableColId, def: TableColumnDef<MyServersTableColId>) => {
-            if (def.detailedOnly) return cardLayout === 'detailed' && def.defaultVisible;
-            return def.defaultVisible;
-        },
-        [cardLayout],
-    );
-
+export function useMyServersColumns(refreshKey?: number): MyServersTableColumnsResult {
     const result = useTableColumns<MyServersTableColId>({
         columns: TABLE_COLUMN_DEFS,
         storageKey: 'my_servers_table',
         refreshKey,
-        overrideDefaultVisibility,
         sortableColIds: SORTABLE_IDS,
     });
 

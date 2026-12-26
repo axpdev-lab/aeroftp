@@ -241,6 +241,23 @@ fn app_ids(profile: &Value, config: &Value) -> Result<(String, String), String> 
     }
     Ok((app.into(), install.into()))
 }
+/// The region recorded with the profile's own pCloud token: the token only
+/// works on the host that issued it.
+fn pcloud_token_region(scope: &AuthScope<'_>, profile: &Value) -> Option<String> {
+    let (id, kind) = identity(profile).ok()?;
+    if kind != ProviderType::PCloud {
+        return None;
+    }
+    let raw = scope
+        .read_profile(id, &oauth_key(OAuthProvider::PCloud, id))
+        .ok()??;
+    oauth2::token_json_region(&raw)
+}
+/// The region a pCloud connection uses: its token's, whatever the profile says
+/// now, else the one a new sign-in would start with.
+fn pcloud_region(scope: &AuthScope<'_>, profile: &Value, config: &Value) -> String {
+    pcloud_token_region(scope, profile).unwrap_or_else(|| client_region(scope, profile, config))
+}
 fn client_region(scope: &AuthScope<'_>, profile: &Value, config: &Value) -> String {
     if !field(config, "region").is_empty() {
         return field(config, "region").into();
@@ -251,6 +268,7 @@ fn client_region(scope: &AuthScope<'_>, profile: &Value, config: &Value) -> Stri
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+        .or_else(|| pcloud_token_region(scope, profile))
         .or_else(|| {
             scope
                 .store
@@ -762,10 +780,11 @@ async fn execute_at(
                         .finish_headless(&pending, &code, &state)
                         .await
                         .map_err(|e| e.to_string())?;
-                    scope.write(
-                        &oauth_key(pending.config.provider, id),
-                        &serde_json::to_string(&tokens).map_err(|e| e.to_string())?,
-                    )?;
+                    let mut record = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
+                    if let Some(region) = pending.config.token_region() {
+                        record = oauth2::token_json_with_region(&record, region);
+                    }
+                    scope.write(&oauth_key(pending.config.provider, id), &record)?;
                 }
             }
             scope.delete(&pending_key)?;
@@ -944,7 +963,7 @@ async fn provider_at(
                 PCloudProvider::new(types::PCloudConfig {
                     client_id: client.0,
                     client_secret: client.1,
-                    region: client_region(scope, profile, &config),
+                    region: pcloud_region(scope, profile, &config),
                 })
                 .with_profile_id(id)
                 .with_credential_user(scope.user_id),

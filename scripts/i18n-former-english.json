@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "bf553d8b7b4afa686c5416b1c950971167040476f3e403a28c71ac923d5f4783",
+    "enHash": "97e139ff4d9c993dbcecf0ed1d6694192ac18fc7672d8f74e47f576a624d7290",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -346,6 +346,9 @@
         ],
         "devtools.terminalPanel.commandNotSent": [
             "Command not sent, the terminal is not open: {command}"
+        ],
+        "devtools.terminalPanel.lineNotEmpty": [
+            "The command was not sent to the terminal. The terminal already holds text you have not submitted. Press Ctrl+C to clear it, then try again. Pressing Enter would run that text."
         ],
         "devtools.title": [
             "DevTools"
@@ -856,6 +859,9 @@
         ],
         "ui.session.transferInProgress": [
             "Transfer in progress — tab switching disabled"
+        ],
+        "update.cliInUse": [
+            "The update did not start because aeroftp-cli is still running. Close the terminal or AI client that uses it, or end aeroftp-cli.exe in Task Manager, then try again."
         ],
         "vault.exportParityHint": [
             "Write a detached .aerovault.rec recovery file from the current data"

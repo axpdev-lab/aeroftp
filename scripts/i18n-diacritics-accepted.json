@@ -641,6 +641,13 @@
       "folded": "palete",
       "twin": "paletė",
       "reason": "Palete is the instrumental singular of paletė, required after su; paletė is the nominative."
+    },
+    "de\u001faerocryptNative.printKit\u001fDrucken": {
+      "locale": "de",
+      "key": "aerocryptNative.printKit",
+      "folded": "drucken",
+      "twin": "drücken",
+      "reason": "Drucken is to print, the label of a print button; drücken (to press) is a different word."
     }
   }
 }

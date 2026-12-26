@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Chọn tệp thủ công để tiếp tục",
             "bridgeSelectConfig": "Chọn tệp cấu hình {app}",
             "bridgeFound": "Tìm thấy {total} mục, {supported} mục có thể nhập",
+            "bridgeImportAccountChanged": "Tài khoản đang hoạt động đã thay đổi kể từ lần quét, nên không có gì bị xóa hay được lưu. Hãy kích hoạt lại tài khoản đã quét rồi nhập lại cùng tệp đó.",
+            "bridgeImportUnreadable": "Nhập không thành công. Không thể đọc các hồ sơ đã lưu, nên không có gì bị thay đổi.",
+            "bridgeImportFailed": "Nhập không thành công. Không có thay đổi nào được thực hiện. {error}",
+            "bridgeImportProfilesChanged": "Nhập không thành công. Trong lúc đó, các hồ sơ đã lưu đã thay đổi ở một cửa sổ khác, nên không có gì bị thay đổi. Hãy nhập lại cùng tệp đó.",
             "bridgeSelectProfiles": "Chọn hồ sơ để nhập",
             "bridgeImportSelected": "Nhập {count} hồ sơ",
             "bridgeSkipped": "Đã bỏ qua",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Đã chèn lệnh vào Terminal. Nhấn Enter để chạy.",
                 "commandNotSent": "Lệnh chưa được gửi đến terminal.",
                 "commandUnconfirmed": "Lệnh có thể chỉ đến terminal một phần hoặc không đến được. Hãy kiểm tra terminal trước khi gửi lại.",
+                "lineNotEmpty": "Lệnh chưa được gửi đến terminal. Terminal đang có văn bản mà bạn chưa gửi. Tại dấu nhắc lệnh, nhấn Ctrl+C để xóa. Nếu có chương trình đang chạy, hãy đợi nó kết thúc trước, vì Ctrl+C sẽ làm gián đoạn chương trình. Sau đó thử lại. Nếu nhấn Enter, văn bản đó sẽ được thực thi.",
                 "decreaseFont": "Giảm cỡ chữ (Ctrl+-)",
                 "emptyClickPlus": "Nhấp {plus} để mở thiết bị đầu cuối",
                 "emptySshHint": "hoặc {ssh} để mở shell từ xa tới {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Cập nhật thành công"
         },
         "update": {
+            "cliInUse": "Bản cập nhật chưa bắt đầu vì aeroftp-cli vẫn đang chạy hoặc vẫn còn ổ đĩa đang được gắn kết. Hãy đợi sao chép tệp xong, ngắt kết nối ổ đĩa trong Trình khám phá Tệp rồi ngắt gắn kết ổ đĩa trong AeroFTP. Đóng terminal hoặc ứng dụng AI đang dùng aeroftp-cli, hoặc kết thúc aeroftp-cli.exe trong Trình quản lý Tác vụ, rồi thử lại.",
             "downloadNow": "Tải ngay",
             "starting": "Đang bắt đầu...",
             "downloadComplete": "Tải xuống hoàn tất!",

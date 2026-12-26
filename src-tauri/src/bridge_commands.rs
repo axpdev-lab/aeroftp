@@ -1879,6 +1879,9 @@ pub fn inject_rclone_oauth_export_options(
         .as_mut()
         .and_then(|o| o.as_object_mut())
         .expect("options object");
+    let token_region = token
+        .as_deref()
+        .and_then(crate::providers::oauth2::token_json_region);
     if let Some(t) = token {
         opts.insert("__aeroftp_oauth_token".into(), Value::String(t));
     }
@@ -1890,12 +1893,15 @@ pub fn inject_rclone_oauth_export_options(
     }
     // #128-D: pCloud is region-split (US -> api.pcloud.com, EU -> eapi.pcloud.com)
     // and the OAuth token only validates against the host it was minted for. The
-    // region is NOT on the profile options: AeroFTP keeps it as the vault
+    // region recorded with the token decides, over the profile options; a token
+    // stored before it was recorded falls back to the options, then to the vault
     // singleton `oauth_pcloud_region` (the export arm reads `options.region` to
     // decide the rclone `hostname`). Inject it so an EU remote exports with
     // `hostname = eapi.pcloud.com` instead of silently defaulting to US and
     // failing at use with pcloud error 2094 "Invalid 'access_token'".
-    if protocol == "pcloud" && !opts.contains_key("region") {
+    if let Some(region) = token_region.filter(|_| protocol == "pcloud") {
+        opts.insert("region".into(), Value::String(region));
+    } else if protocol == "pcloud" && !opts.contains_key("region") {
         if let Some(region) = store
             .get("oauth_pcloud_region")
             .ok()

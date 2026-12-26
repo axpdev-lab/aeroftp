@@ -1104,6 +1104,10 @@
             "bridgeNotFoundHint": "Pilih fail secara manual untuk meneruskan",
             "bridgeSelectConfig": "Pilih fail konfigurasi {app}",
             "bridgeFound": "{total} entri ditemui, {supported} boleh diimport",
+            "bridgeImportAccountChanged": "Akaun aktif telah berubah sejak imbasan, jadi tiada apa yang dialih keluar atau disimpan. Aktifkan semula akaun yang diimbas dan import fail yang sama sekali lagi.",
+            "bridgeImportUnreadable": "Import gagal. Profil yang disimpan tidak dapat dibaca, jadi tiada apa yang diubah.",
+            "bridgeImportFailed": "Import gagal. Tiada perubahan dibuat. {error}",
+            "bridgeImportProfilesChanged": "Import gagal. Sementara itu profil yang disimpan telah berubah dalam tetingkap lain, jadi tiada apa yang diubah. Import fail yang sama sekali lagi.",
             "bridgeSelectProfiles": "Pilih profil untuk diimport",
             "bridgeImportSelected": "Import {count} profil",
             "bridgeSkipped": "Dilangkau",
@@ -1365,6 +1369,7 @@
                 "commandInsertedReview": "Arahan dimasukkan ke dalam Terminal. Tekan Enter untuk menjalankan.",
                 "commandNotSent": "Arahan tidak dihantar ke terminal.",
                 "commandUnconfirmed": "Arahan mungkin hanya sampai sebahagian ke terminal, atau tidak sampai langsung. Semak terminal sebelum menghantarnya semula.",
+                "lineNotEmpty": "Arahan tidak dihantar ke terminal. Terminal sudah mengandungi teks yang belum anda hantar. Pada gesaan arahan, tekan Ctrl+C untuk mengosongkannya. Jika sebuah program sedang berjalan, tunggu sehingga ia tamat dahulu, kerana Ctrl+C akan mengganggunya. Kemudian cuba lagi. Menekan Enter akan menjalankan teks itu.",
                 "decreaseFont": "Kecilkan saiz fon (Ctrl+-)",
                 "emptyClickPlus": "Klik {plus} untuk membuka terminal",
                 "emptySshHint": "atau {ssh} untuk shell jauh ke {host}",
@@ -2687,6 +2692,7 @@
             "updateSuccess": "Kemas kini berjaya diselesaikan"
         },
         "update": {
+            "cliInUse": "Kemas kini tidak bermula kerana aeroftp-cli masih berjalan atau sebuah pemacu masih dilekapkan. Biarkan penyalinan fail selesai, putuskan sambungan pemacu dalam Penjelajah Fail dan nyahlekapkannya dalam AeroFTP. Tutup terminal atau klien AI yang menggunakan aeroftp-cli, atau tamatkan aeroftp-cli.exe dalam Pengurus Tugas, kemudian cuba lagi.",
             "downloadNow": "Muat Turun Sekarang",
             "starting": "Memulakan...",
             "downloadComplete": "Muat turun selesai!",
