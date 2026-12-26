@@ -2638,7 +2638,8 @@
             "intervalHoursOne": "{count} ordu",
             "intervalHoursMany": "{count} ordu",
             "resumeNeedsCompare": "Ezin da etendako sinkronizazio hau segurtasunez berrekin. Egin konparazio berri bat sinkronizatu aurretik.",
-            "planStaleAfterBatch": "Beste fitxategi-eragiketa bat amaitu da plan hau kalkulatu ondoren. Egin konparazio berri bat sinkronizatu aurretik."
+            "planStaleAfterBatch": "Beste fitxategi-eragiketa bat amaitu da plan hau kalkulatu ondoren. Egin konparazio berri bat sinkronizatu aurretik.",
+            "leftOut": "Sinkronizatu gabe, bi aldeetan zeuden bezala utzita: {count}. Elementu bakoitza esteka sinbolikoa da, irakurri ezin izan den bidea, edo zerbitzarian behin baino gehiagotan dagoen izena."
         },
         "ui": {
             "syncing": "Sinkronizatzen...",

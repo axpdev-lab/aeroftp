@@ -455,8 +455,10 @@ impl StorageProvider for CompressOverlayProvider {
             .map_err(|e| ProviderError::TransferFailed(format!("read header: {e}")))?;
         let plan = parse_header_prefix(&prefix, wire_len);
 
-        let mut out = std::fs::File::create(local_path)
-            .map_err(|e| ProviderError::TransferFailed(format!("create local: {e}")))?;
+        // Created, the file is this download's: a retry may write on it again.
+        let mut out =
+            crate::providers::seen_local::InPlace::create(std::path::Path::new(local_path))
+                .map_err(|e| ProviderError::TransferFailed(format!("create local: {e}")))?;
         match plan {
             WirePlan::Legacy => {
                 // Whole blob is plaintext: emit the bytes we already read, then the rest.
@@ -1116,8 +1118,11 @@ mod tests {
             &mut self,
             _remote_path: &str,
             local_path: &str,
-            _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            if let Some(on_progress) = on_progress {
+                on_progress(1, 1);
+            }
             self.download_targets
                 .lock()
                 .unwrap()
@@ -1260,5 +1265,49 @@ mod tests {
         let targets = inner.download_targets.lock().unwrap();
         assert_eq!(targets.len(), 1, "one staged download: {targets:?}");
         assert_on_disk_scratch(std::path::Path::new(&targets[0]));
+    }
+
+    /// A sync says what it saw at the destination, and a file saved while the wire
+    /// arrives stays whole: the overlay creates its file only then, and creating it
+    /// empties what is there. A download nobody compared replaces it as always.
+    #[tokio::test]
+    async fn a_file_saved_while_the_wire_arrives_is_kept_for_a_sync_only() {
+        use crate::providers::seen_local::{expect, SeenLocal, CHANGED};
+        for compared in [true, false] {
+            let payload = b"from the server";
+            let mut wire = make_header(MODE_STORED, payload.len() as u64);
+            wire.extend_from_slice(payload);
+            let inner = RecordingProvider {
+                content: wire,
+                download_targets: std::sync::Mutex::new(Vec::new()),
+                trash_note: None,
+                purge_live: false,
+                purged: Default::default(),
+            };
+            let mut provider = CompressOverlayProvider::new(Box::new(inner), 3);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("out.txt");
+            std::fs::write(&local, b"old").unwrap();
+            let _held = compared.then(|| expect(&local, SeenLocal::now(&local)));
+            let saved = local.clone();
+            let outcome = provider
+                .download(
+                    "/docs/out.txt",
+                    local.to_str().unwrap(),
+                    Some(Box::new(move |_, _| {
+                        std::fs::write(&saved, b"saved by the user").unwrap();
+                    })),
+                )
+                .await;
+            let now = std::fs::read(&local).unwrap();
+            if compared {
+                let kept = outcome.expect_err("the saved file was replaced");
+                assert!(kept.to_string().contains(CHANGED), "{kept}");
+                assert_eq!(now, b"saved by the user");
+            } else {
+                outcome.unwrap();
+                assert_eq!(now, payload);
+            }
+        }
     }
 }

@@ -2638,7 +2638,8 @@
             "intervalHoursOne": "{count} oră",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Această sincronizare întreruptă nu poate fi reluată în siguranță. Efectuați o nouă comparație înainte de sincronizare.",
-            "planStaleAfterBatch": "O altă operațiune cu fișiere s-a încheiat după calcularea acestui plan. Efectuați o nouă comparație înainte de sincronizare."
+            "planStaleAfterBatch": "O altă operațiune cu fișiere s-a încheiat după calcularea acestui plan. Efectuați o nouă comparație înainte de sincronizare.",
+            "leftOut": "Nesincronizate, lăsate așa cum sunt pe ambele părți: {count}. Fiecare element este o legătură simbolică, o cale care nu a putut fi citită sau un nume care apare de mai multe ori pe server."
         },
         "ui": {
             "syncing": "Se sincronizează...",

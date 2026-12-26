@@ -549,7 +549,8 @@ impl ProtonCliProvider {
                         ))
                     }
                     Ok(metadata) if metadata.is_file() => {
-                        tokio::fs::rename(&staged, &items[index].local_path).await
+                        let local_path = Path::new(&items[index].local_path);
+                        super::seen_local::publish_off_runtime(&staged, local_path).await
                     }
                     Ok(_) => Err(std::io::Error::other(
                         "The native CLI wrote something other than a regular file",
@@ -2004,10 +2005,7 @@ impl StorageProvider for ProtonCliProvider {
                     )));
                 }
             }
-            if final_path.exists() {
-                let _ = tokio::fs::remove_file(&final_path).await;
-            }
-            tokio::fs::rename(&downloaded, &final_path)
+            super::seen_local::publish_off_runtime(&downloaded, &final_path)
                 .await
                 .map_err(ProviderError::IoError)?;
             Ok::<(), ProviderError>(())
@@ -3957,6 +3955,54 @@ mod cli_sequence_tests {
             .file_name()
             .to_string_lossy()
             .starts_with(".aeroftp-proton-bulk-")));
+    }
+
+    /// Both download paths ask before their file takes the name: the file the
+    /// user saved after the comparison stays.
+    #[tokio::test]
+    async fn a_download_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::{expect, SeenLocal, CHANGED};
+        let dir = tempfile::tempdir().unwrap();
+        let shim = link_shim(dir.path());
+        let items: Vec<_> = (0..2)
+            .map(|i| {
+                let name = format!("file-{i}.txt");
+                let local = dir.path().join(&name);
+                std::fs::write(&local, "OLD").unwrap();
+                BulkTransferItem {
+                    local_path: local.to_string_lossy().into_owned(),
+                    remote_path: format!("/my-files/bulk/{name}"),
+                    size: 14,
+                }
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join("bulk-summary.json"),
+            r#"{"transferredItems":2,"skippedItems":0,"failedItems":0,"failures":[]}"#,
+        )
+        .unwrap();
+        let saved = Path::new(&items[0].local_path);
+        let _held = expect(saved, SeenLocal::now(saved));
+        std::fs::write(saved, "saved by the user").unwrap();
+        let mut p = provider(&shim);
+        let results = p.download_bulk(&items, None).await.unwrap();
+        match &results[0] {
+            BulkTransferOutcome::Failed(error) => {
+                assert!(error.to_string().contains(CHANGED), "{error}")
+            }
+            other => panic!("the saved file was replaced: {other:?}"),
+        }
+        assert!(matches!(&results[1], BulkTransferOutcome::Completed));
+        let single = p
+            .download(&items[0].remote_path, &items[0].local_path, None)
+            .await
+            .unwrap_err();
+        assert!(single.to_string().contains(CHANGED), "{single}");
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "saved by the user");
+        assert_eq!(
+            std::fs::read_to_string(&items[1].local_path).unwrap(),
+            "REMOTE-CONTENT"
+        );
     }
 
     #[tokio::test]

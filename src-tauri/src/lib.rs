@@ -3127,6 +3127,9 @@ pub struct DownloadParams {
     modified: Option<String>,
     #[serde(default = "default_true")]
     use_delta: bool,
+    /// What the comparison of a sync saw at `local_path`.
+    #[serde(default)]
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -5565,8 +5568,28 @@ async fn download_file(
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     provider_commands::ipc_result(
         "download_file",
-        download_file_for_ipc(app, state, provider_state, params).await,
+        download_file_unless_changed(app, state, provider_state, params).await,
     )
+}
+
+/// [`download_file_for_ipc`] of a file a comparison saw first: one saved since
+/// then is kept, and the page is told so.
+async fn download_file_unless_changed<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
+    params: DownloadParams,
+) -> Result<String, crate::sync::IpcError> {
+    let destination = PathBuf::from(&params.local_path);
+    let _seen = params
+        .seen_local
+        .clone()
+        .map(|seen| providers::seen_local::expect(&destination, seen));
+    let result = match providers::seen_local::check(&destination) {
+        Ok(()) => download_file_for_ipc(app, state, provider_state, params).await,
+        Err(kept) => Err(kept.to_string().into()),
+    };
+    result.map_err(|error| providers::seen_local::ipc_error(&destination, error))
 }
 
 async fn download_file_for_ipc<R: tauri::Runtime>(
@@ -6542,8 +6565,7 @@ pub fn preserve_remote_mtime(local_path: &str, remote_modified: Option<&str>) {
         log::debug!("[mtime] {local_path}: '{text}' is not an instant with a known zone, mtime left as written");
         return;
     };
-    let ft = filetime::FileTime::from_unix_time(secs, 0);
-    let _ = filetime::set_file_mtime(local_path, ft);
+    providers::seen_local::date(std::path::Path::new(local_path), secs);
 }
 
 /// Unix seconds of a provider-reported modification time. Only an instant with
@@ -6923,8 +6945,7 @@ pub fn preserve_remote_mtime_dt(
     remote_modified: Option<chrono::DateTime<chrono::Utc>>,
 ) {
     if let Some(dt) = remote_modified {
-        let ft = filetime::FileTime::from_unix_time(dt.timestamp(), 0);
-        let _ = filetime::set_file_mtime(local_path, ft);
+        providers::seen_local::date(local_path, dt.timestamp());
     }
 }
 
@@ -9343,6 +9364,7 @@ async fn delete_local_file(
     is_provider: Option<bool>,
     sync_run_lease: Option<String>,
     operation_id: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<String, String> {
     delete_local_file_with(
         app,
@@ -9353,13 +9375,15 @@ async fn delete_local_file(
         is_provider,
         sync_run_lease,
         operation_id,
+        seen_local,
     )
     .await
 }
 
 /// The body of `delete_local_file`. The cancel state is taken before the
 /// target pin, which can wait: a Stop raised while it waits stops the
-/// delete (H8).
+/// delete (H8). `seen_local` is the file a comparison chose to delete: another
+/// one found there by then is kept, and the page is told so.
 #[allow(clippy::too_many_arguments)]
 async fn delete_local_file_with<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -9370,6 +9394,7 @@ async fn delete_local_file_with<R: tauri::Runtime>(
     is_provider: Option<bool>,
     sync_run_lease: Option<String>,
     operation_id: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<String, String> {
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let cancel = state.operation_cancel(sync_run_lease.is_some(), operation_id.as_deref());
@@ -9388,12 +9413,17 @@ async fn delete_local_file_with<R: tauri::Runtime>(
         .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error));
     };
     let _target = pinned?;
-    let result = delete_local_file_inner(app.clone(), cancel, path.clone())
-        .await
-        .and_then(|answer| {
-            run_cancel_is_an_error(sync_run_lease.is_some(), answer)
-                .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error))
-        });
+    let result = delete_local_file_inner(
+        app.clone(),
+        cancel,
+        path.clone(),
+        seen_local.map(Into::into),
+    )
+    .await
+    .and_then(|answer| {
+        run_cancel_is_an_error(sync_run_lease.is_some(), answer)
+            .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error))
+    });
     // A folder delete can stop half way and still return Ok: follow_delete only
     // forgets the tags of paths that are no longer on disk.
     file_tags::follow_delete(&app, &path);
@@ -9517,6 +9547,7 @@ mod local_delete_cancel_tests {
                 Some(false),
                 None,
                 Some("gesture-h8-0001".to_string()),
+                None,
             )
             .await
         });
@@ -9614,6 +9645,7 @@ mod local_delete_cancel_tests {
             Some(false),
             Some(token.clone()),
             None,
+            None,
         )
         .await;
         crate::sync_run_lease::release(&token).unwrap();
@@ -9634,6 +9666,81 @@ mod local_delete_cancel_tests {
         assert!(super::run_cancel_is_an_error(true, "Deleted".into()).is_ok());
     }
 
+    /// A sync deletes the file its comparison saw: one saved or created since,
+    /// or a folder in its place, stays, and the page gets the marker it reads.
+    #[tokio::test]
+    async fn a_delete_of_a_sync_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::SeenLocalParam;
+        use tauri::{Listener, Manager};
+        let app = tauri::test::mock_app();
+        app.manage(super::AppState::new());
+        app.manage(crate::provider_commands::ProviderState::new());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orphan.txt");
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside.txt"), b"a").unwrap();
+        let delete = |path: &std::path::Path, size: Option<u64>| {
+            let handle = app.handle().clone();
+            let path = path.to_string_lossy().into_owned();
+            async move {
+                super::delete_local_file_with(
+                    handle.clone(),
+                    handle.state::<super::AppState>(),
+                    path,
+                    handle.state::<crate::provider_commands::ProviderState>(),
+                    Some(0),
+                    Some(false),
+                    None,
+                    None,
+                    Some(SeenLocalParam {
+                        size,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            }
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = events.clone();
+        app.listen("transfer_event", move |event| {
+            heard.lock().unwrap().push(event.payload().to_string());
+        });
+        let folder_size = std::fs::metadata(&folder).unwrap().len();
+        for (path, seen) in [
+            (&file, Some(3)),
+            (&file, None),
+            (&folder, Some(folder_size)),
+        ] {
+            let kept = delete(path, seen).await.unwrap_err();
+            assert!(kept.starts_with("LOCAL_CHANGED:"), "{kept}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+        assert!(folder.join("inside.txt").exists());
+        let said = events.lock().unwrap().join("\n");
+        assert_eq!(said, "", "a kept file is not a failed delete");
+        delete(&file, Some(17)).await.unwrap();
+        assert!(!file.exists(), "the file the comparison saw");
+    }
+
+    #[test]
+    fn a_save_while_the_local_delete_waits_for_a_worker_stays() {
+        use crate::providers::seen_local::{is_refusal, SeenLocal};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orphan");
+        std::fs::write(&file, b"old").unwrap();
+        let seen = SeenLocal::now(&file);
+        let queued = || super::remove_local_entry(&file, Some(seen.into()));
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let result = queued();
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+        assert!(result.as_ref().is_err_and(is_refusal));
+        let current = SeenLocal::now(&file);
+        super::remove_local_entry(&file, Some(current.into())).unwrap();
+        assert!(!file.exists());
+    }
+
     /// K2: a single file is deleted only if no cancel came first: a later
     /// command of a cancelled gesture, and one whose cancel was raised while
     /// it waited for its target, leave the file and report the cancellation.
@@ -9652,6 +9759,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(false, Some("gesture-single-0001")),
             file.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -9676,6 +9784,7 @@ mod local_delete_cancel_tests {
                 Some(false),
                 None,
                 Some("gesture-single-0002".to_string()),
+                None,
             )
             .await
         });
@@ -9754,6 +9863,7 @@ mod local_delete_cancel_tests {
                 app.handle().clone(),
                 cancel,
                 folder.to_string_lossy().into_owned(),
+                None,
             )
         };
         state.cancel_operation("gesture-one-0001");
@@ -9897,6 +10007,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(false, None),
             folder.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -9988,6 +10099,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(true, None),
             folder.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -10002,13 +10114,33 @@ mod local_delete_cancel_tests {
 /// (a directory symlink or junction) with `remove_dir`, which does not touch
 /// the target; elsewhere `remove_file` removes any link.
 async fn remove_local_file_or_link(path: &std::path::Path) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
+    remove_local_checked(path.to_path_buf(), None).await
+}
+
+async fn remove_local_checked(
+    path: PathBuf,
+    seen: Option<providers::seen_local::Compared>,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || remove_local_entry(&path, seen))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn remove_local_entry(
+    path: &std::path::Path,
+    seen: Option<providers::seen_local::Compared>,
+) -> std::io::Result<()> {
+    // A save can happen after the start event while the blocking job waits.
+    if let Some(seen) = seen {
+        providers::seen_local::unchanged(path, seen)?;
+    }
+    match std::fs::remove_file(path) {
         Err(err)
             if cfg!(windows)
                 && std::fs::symlink_metadata(path)
                     .is_ok_and(|meta| meta.file_type().is_symlink()) =>
         {
-            tokio::fs::remove_dir(path).await.map_err(|_| err)
+            std::fs::remove_dir(path).map_err(|_| err)
         }
         other => other,
     }
@@ -10018,6 +10150,7 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
     app: AppHandle<R>,
     cancel: Arc<AtomicBool>,
     path: String,
+    seen: Option<providers::seen_local::Compared>,
 ) -> Result<String, String> {
     validate_path(&path)?;
     let path_buf = std::path::PathBuf::from(&path);
@@ -10032,6 +10165,20 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
     // (deep-scan 38). A link is deleted as itself.
     let is_dir = local_delete_walks_into(&path_buf);
 
+    let changed = || {
+        crate::sync::ipc_error_render(
+            "delete_local_file",
+            &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
+        )
+    };
+    // A comparison states what it saw for a file only: a folder there now is not
+    // it, and would be deleted whole. A file kept here is not a failed delete, so
+    // no event says so; the worker asks once more right before it removes the file.
+    if seen.as_ref().is_some_and(|seen| {
+        is_dir || providers::seen_local::unchanged(&path_buf, seen.clone()).is_err()
+    }) {
+        return Err(changed());
+    }
     if !is_dir {
         // Single file delete. A cancel raised before it (its gesture's, or
         // one while the command waited for its target) deletes nothing (K2).
@@ -10068,7 +10215,7 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
             },
         );
 
-        match remove_local_file_or_link(&path_buf).await {
+        match remove_local_checked(path_buf, seen).await {
             Ok(_) => {
                 crate::transfer_event_sink::emit_gui_transfer_event(
                     &app,
@@ -10101,6 +10248,9 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
                         fallback_reason: None,
                     },
                 );
+                if providers::seen_local::is_refusal(&e) {
+                    return Err(changed());
+                }
                 Err(format!("Failed to delete file: {}", e))
             }
         }
@@ -11299,18 +11449,55 @@ async fn copy_local_file(
     to: String,
     overwrite: Option<bool>,
     sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<(), String> {
-    copy_local_file_with(
+    copy_local_file_unless_changed(
         state.operation_cancel(sync_run_lease.is_some(), None),
         from,
         to,
         overwrite,
         sync_run_lease,
+        seen_local,
     )
     .await
 }
 
-/// The body of `copy_local_file`, with the flag a Stop raises.
+/// The body of `copy_local_file`, with the flag a Stop raises. A file that a
+/// comparison saw first and that was saved since is kept, and the page is told so.
+async fn copy_local_file_unless_changed(
+    cancel: Arc<AtomicBool>,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+    sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
+) -> Result<(), String> {
+    // Before anything is stated: a request of a run that is over must not hold
+    // back the copy of the one that goes on.
+    let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
+    let destination = PathBuf::from(&to);
+    // The copy goes on also when this command is dropped, and keeps it too.
+    let seen = seen_local.map(|seen| Arc::new(providers::seen_local::expect(&destination, seen)));
+    let result = match providers::seen_local::check(&destination) {
+        Ok(()) => {
+            copy_local_file_admitted(native_work, cancel, from, to, overwrite, seen.clone()).await
+        }
+        Err(kept) => Err(kept.to_string()),
+    };
+    result.map_err(|error| {
+        if providers::seen_local::was_refused(&destination) {
+            crate::sync::ipc_error_render(
+                "copy_local_file",
+                &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// The same copy for a file no comparison saw.
+#[cfg(test)]
 async fn copy_local_file_with(
     cancel: Arc<AtomicBool>,
     from: String,
@@ -11319,7 +11506,7 @@ async fn copy_local_file_with(
     sync_run_lease: Option<String>,
 ) -> Result<(), String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
-    copy_local_file_admitted(native_work, cancel, from, to, overwrite).await
+    copy_local_file_admitted(native_work, cancel, from, to, overwrite, None).await
 }
 
 async fn copy_local_file_admitted(
@@ -11328,6 +11515,7 @@ async fn copy_local_file_admitted(
     from: String,
     to: String,
     overwrite: Option<bool>,
+    seen: Option<Arc<providers::seen_local::Expectation>>,
 ) -> Result<(), String> {
     validate_path(&from)?;
     validate_path(&to)?;
@@ -11352,6 +11540,7 @@ async fn copy_local_file_admitted(
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _native_work = native_work;
+        let _seen = seen;
         let from_path = std::path::Path::new(&from);
         let copied = if from_path.is_dir() {
             // Recursive directory copy
@@ -11476,8 +11665,7 @@ pub(crate) mod held_local_copy {
 
     static HELD: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
 
-    // Held only by the Unix tests in sync_run_lease.rs; `wait` runs on
-    // every platform.
+    // Held only by Unix tests; `wait` runs on every platform.
     #[cfg(unix)]
     pub(crate) fn hold(source: &Path) {
         HELD.0
@@ -12379,10 +12567,17 @@ fn publish_local_copy<T>(
         }
     });
     let mut target = None;
+    let mut finish = Some(finish);
+    let mut finished = None;
     let published = written.and_then(|written| {
         target = Some(written);
         match publish {
-        LocalPublish::Replace => std::fs::rename(temp, to).map_err(local_copy_failed),
+        // `finish` closes the copy, which can change its date.
+        LocalPublish::Replace => providers::seen_local::Publication::of(to)
+            .publish_and_close(temp, || {
+                finished = finish.take().zip(target.take()).map(|(finish, copy)| finish(copy));
+            })
+            .map_err(local_copy_failed),
         LocalPublish::NoReplace => rename_no_replace(temp, to).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 crate::sync::IpcError::from(format!("{DEST_EXISTS_MARKER}: {}", to.display()))
@@ -12397,20 +12592,19 @@ fn publish_local_copy<T>(
         }),
         }
     });
-    match (published, target) {
-        (Ok(()), Some(target)) => finish(target).map_err(|e| {
-            crate::sync::IpcError::from(format!(
-                "Failed to copy file: {} holds the copy, but {e}",
-                to.display()
-            ))
-        }),
-        (published, _) => {
-            #[cfg(all(test, unix))]
-            local_copy_publication::observe("removing", temp);
-            remove_local_copy_temp(temp);
-            published
-        }
+    if let Err(refused) = published {
+        #[cfg(all(test, unix))]
+        local_copy_publication::observe("removing", temp);
+        remove_local_copy_temp(temp);
+        return Err(refused);
     }
+    let last = finish.zip(target).map(|(finish, copy)| finish(copy));
+    finished.or(last).unwrap_or(Ok(())).map_err(|e| {
+        crate::sync::IpcError::from(format!(
+            "Failed to copy file: {} holds the copy, but {e}",
+            to.display()
+        ))
+    })
 }
 
 fn remove_local_copy_temp(temp: &std::path::Path) {
@@ -14064,6 +14258,33 @@ mod native_local_copy_tests {
         assert!(!temp.exists());
     }
 
+    /// A copy whose date moves with its last step, or with its close, is still the
+    /// one just made: a second copy to the same place replaces it.
+    #[test]
+    fn a_local_copy_dated_when_it_is_closed_may_be_copied_over() {
+        use crate::providers::seen_local::{check, expect, SeenLocal};
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, to) = (dir.path().join("temp"), dir.path().join("copy.bin"));
+        let _run = expect(&to, SeenLocal::Absent);
+        for _ in 0..2 {
+            std::fs::write(&temp, b"data").unwrap();
+            let copied = publish_local_copy(
+                &temp,
+                &to,
+                Ok(()),
+                &AtomicBool::new(false),
+                LocalPublish::Replace,
+                |()| {
+                    let later = chrono::Utc::now().timestamp() + 60;
+                    let later = filetime::FileTime::from_unix_time(later, 0);
+                    filetime::set_file_mtime(&to, later)
+                },
+            );
+            assert!(copied.is_ok(), "{copied:?}");
+            assert!(check(&to).is_ok(), "the copy passes for a saved file");
+        }
+    }
+
     /// On macOS a folder's inheritable ACL entries reach what is made in it,
     /// and ACL entries are evaluated before the mode bits: an "everyone allow
     /// read" one opened the 0600 temporary to every account, and one removed
@@ -15493,8 +15714,9 @@ mod local_link_tests {
     #[cfg(unix)]
     use super::merges_into;
     use super::{
-        copy_dir_recursive_cancellable, copy_local_file_with, copy_then_delete_local,
-        local_delete_walks_into, remove_local_file_or_link, remove_moved_source,
+        copy_dir_recursive_cancellable, copy_local_file_unless_changed, copy_local_file_with,
+        copy_then_delete_local, local_delete_walks_into, remove_local_file_or_link,
+        remove_moved_source,
     };
 
     /// CodeRabbit on #1666 (review 6431368305): a cross-device move onto a
@@ -16979,6 +17201,178 @@ mod local_link_tests {
         .await;
         assert!(through.is_err(), "{through:?}");
         assert!(!elsewhere.exists(), "nothing written through the link");
+    }
+
+    /// Both sides of a sync can be on this computer: the copy keeps a file saved
+    /// after the comparison, and one the user asked for replaces as always.
+    #[tokio::test]
+    async fn a_local_copy_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::SeenLocalParam;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, to) = (dir.path().join("src.txt"), dir.path().join("to.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&to, b"saved by the user").unwrap();
+        let copy = |seen_local| {
+            copy_local_file_unless_changed(
+                std::sync::Arc::default(),
+                src.to_string_lossy().into(),
+                to.to_string_lossy().into(),
+                None,
+                None,
+                seen_local,
+            )
+        };
+        let compared = SeenLocalParam {
+            size: Some(3),
+            ..Default::default()
+        };
+        let created = SeenLocalParam::default();
+        for seen in [compared, created] {
+            let refused = copy(Some(seen)).await.unwrap_err();
+            assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+            assert_eq!(std::fs::read(&to).unwrap(), b"saved by the user");
+        }
+        let untouched = SeenLocalParam {
+            size: Some(17),
+            ..Default::default()
+        };
+        copy(Some(untouched)).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new", "untouched");
+        std::fs::write(&to, b"saved by the user").unwrap();
+        copy(None).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new", "asked by the user");
+
+        // CodeRabbit on #1795: a request of a run that is over ends before it says
+        // what it saw, which would have refused the copy of the run that goes on.
+        let stale = SeenLocalParam {
+            size: Some(17),
+            ..Default::default()
+        };
+        let over = copy_local_file_unless_changed(
+            std::sync::Arc::default(),
+            src.to_string_lossy().into(),
+            to.to_string_lossy().into(),
+            None,
+            Some("a lease that has ended".to_string()),
+            Some(stale),
+        )
+        .await
+        .unwrap_err();
+        assert!(over.starts_with("SYNC_RUN_BUSY:"), "{over}");
+    }
+
+    /// The copy goes on when the command that asked for it is dropped, and still
+    /// keeps a file saved since the comparison.
+    #[tokio::test]
+    async fn an_abandoned_local_copy_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::{expect_as_it_is, SeenLocalParam};
+        for saved in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, to) = (dir.path().join("src.txt"), dir.path().join("to.txt"));
+            std::fs::write(&src, b"new").unwrap();
+            std::fs::write(&to, b"old").unwrap();
+            crate::held_local_copy::hold(&src);
+            let copy = tokio::spawn(copy_local_file_unless_changed(
+                std::sync::Arc::default(),
+                src.to_string_lossy().into(),
+                to.to_string_lossy().into(),
+                None,
+                None,
+                Some(SeenLocalParam {
+                    size: Some(3),
+                    ..Default::default()
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let waited = !copy.is_finished();
+            copy.abort();
+            let _ = copy.await;
+            if saved {
+                std::fs::write(&to, b"saved by the user").unwrap();
+            }
+            crate::held_local_copy::release(&src);
+            assert!(waited, "setup: the held copy ended");
+            // Nobody speaks for the place once the copy has ended.
+            for _ in 0..400 {
+                if expect_as_it_is(&to).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let kept: &[u8] = if saved { b"saved by the user" } else { b"new" };
+            assert_eq!(std::fs::read(&to).unwrap(), kept, "saved: {saved}");
+        }
+    }
+
+    /// A repair mends the file that was there when it was asked for, and not one
+    /// the user saved while the sidecar was on its way.
+    #[test]
+    fn a_repair_keeps_a_file_saved_after_the_download() {
+        use crate::error_correction::aerosync::{
+            generate_sync_sidecar_for_bytes, SyncEcRepairResult,
+        };
+        use crate::providers::seen_local::{check, expect_as_it_is};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let hash = Sha256::digest(&original).into();
+        let sidecar = generate_sync_sidecar_for_bytes("a.bin", &original, 20).sidecar_bytes;
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        let _held = expect_as_it_is(&path);
+        let repair = || super::repair_unless_saved("a.bin", &hash, &path, &sidecar);
+        assert!(matches!(
+            repair().unwrap(),
+            SyncEcRepairResult::Repaired { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(
+            check(&path).is_ok(),
+            "the repaired file is the downloaded one"
+        );
+
+        // One byte changed: the parity takes the user's file for a damaged one.
+        std::fs::write(&path, &damaged).unwrap();
+        let later = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 60, 0);
+        filetime::set_file_mtime(&path, later).unwrap();
+        repair().expect_err("the saved file was taken for a damaged one");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+
+    /// A damaged download whose date moved when its writer closed it is repaired: it
+    /// was taken for a file the user saved.
+    #[tokio::test]
+    async fn a_download_dated_when_it_is_closed_is_repaired() {
+        use crate::error_correction::aerosync::{
+            generate_sync_sidecar_for_bytes, SyncEcRepairResult,
+        };
+        use crate::providers::seen_local::{expect, published_hook, SeenLocal};
+        use published_hook::At;
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let hash = Sha256::digest(&original).into();
+        let sidecar = generate_sync_sidecar_for_bytes("a.bin", &original, 20).sidecar_bytes;
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        let _held = expect(&path, SeenLocal::Absent);
+        let to = path.clone();
+        published_hook::set(At::Closing, &path, move || {
+            let later = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 60, 0);
+            filetime::set_file_mtime(&to, later).unwrap();
+        });
+        crate::providers::atomic_write::write_whole(path.to_str().unwrap(), &damaged)
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::repair_unless_saved("a.bin", &hash, &path, &sidecar).unwrap(),
+            SyncEcRepairResult::Repaired { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[tokio::test]
@@ -24351,6 +24745,30 @@ async fn sync_ec_verify_repair(
     .map(|result| result.for_ipc("sync_ec_verify_repair"))
 }
 
+/// The repair makes `path` the server's file again: one the user saved while the
+/// sidecar was on its way is not damaged, and stays.
+fn repair_unless_saved(
+    relative_path: &str,
+    expected_sha256: &[u8; 32],
+    path: &Path,
+    sidecar: &[u8],
+) -> Result<crate::error_correction::aerosync::SyncEcRepairResult, String> {
+    providers::seen_local::check(path).map_err(|kept| kept.to_string())?;
+    let result = crate::error_correction::aerosync::verify_repair_sync_file(
+        relative_path,
+        expected_sha256,
+        path,
+        sidecar,
+    )?;
+    if matches!(
+        result,
+        crate::error_correction::aerosync::SyncEcRepairResult::Repaired { .. }
+    ) {
+        providers::seen_local::repaired(path);
+    }
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_ec_verify_repair_for_ipc(
     state: State<'_, AppState>,
@@ -24381,6 +24799,8 @@ async fn sync_ec_verify_repair_for_ipc(
         };
     let sidecar_path =
         crate::error_correction::aerosync::sync_error_correction_sidecar_path(&remote_path);
+    // What is there now may be repaired, a file saved from now on may not.
+    let _seen = providers::seen_local::expect_as_it_is(Path::new(&local_path));
     let Some(sidecar_bytes) =
         sync_ec_download_remote_bytes(&state, &provider_state, is_provider, &sidecar_path).await?
     else {
@@ -24393,7 +24813,7 @@ async fn sync_ec_verify_repair_for_ipc(
 
     let repair_path = local_path.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::error_correction::aerosync::verify_repair_sync_file(
+        repair_unless_saved(
             &relative_path,
             &expected_sha256,
             Path::new(&repair_path),
@@ -24538,7 +24958,7 @@ async fn compare_directories(
     if cancel.is_cancelled() {
         return Err(COMPARE_CANCELLED.to_string());
     }
-    let (local_files, local_scan) =
+    let (local_files, local_scan, local_seen) =
         local_result.map_err(|e| format!("Failed to scan local directory: {}", e))?;
     let (remote_files, remote_scan) = remote_result?;
 
@@ -24589,8 +25009,8 @@ async fn compare_directories(
     let report = classify_walked_pair(
         &local_path,
         None,
-        local_files,
-        remote_files,
+        (local_files, local_seen),
+        (remote_files, Default::default()),
         &options,
         index.as_ref(),
     );
@@ -24605,6 +25025,9 @@ async fn compare_directories(
     Ok(report)
 }
 
+/// One side of a pair: its rows, and what its walk did not follow.
+type WalkedSide = (HashMap<String, FileInfo>, crate::sync_core::ScanBoundaries);
+
 /// Classify a pair whose local side (or both sides, when `right_root` is a
 /// local directory too) came from the walker above.
 ///
@@ -24612,30 +25035,35 @@ async fn compare_directories(
 /// link is absent from its side while the twin is still on the other one. The
 /// rows are bounded first, with the same bound the provider compare applies:
 /// a path under a local link is left out on both sides, and classifies as
-/// nothing instead of as a file that one side deleted.
+/// nothing instead of as a file that one side deleted. The report names those
+/// paths, and the links with no twin on the other side.
 fn classify_walked_pair(
     left_root: &str,
     right_root: Option<&str>,
-    mut left_files: HashMap<String, FileInfo>,
-    mut right_files: HashMap<String, FileInfo>,
+    (mut left_files, left_seen): WalkedSide,
+    (mut right_files, right_seen): WalkedSide,
     options: &CompareOptions,
     index: Option<&SyncIndex>,
 ) -> CompareReport {
-    provider_commands::bound_compare_rows(
+    let mut left_out = provider_commands::bound_compare_rows(
         left_root,
         &mut left_files,
         &mut right_files,
         crate::sync_core::ScanBoundaries::default(),
-    );
+    )
+    .left_out(&left_seen);
     if let Some(right_root) = right_root {
-        provider_commands::bound_compare_rows(
-            right_root,
-            &mut right_files,
-            &mut left_files,
-            crate::sync_core::ScanBoundaries::default(),
+        left_out.extend(
+            provider_commands::bound_compare_rows(
+                right_root,
+                &mut right_files,
+                &mut left_files,
+                crate::sync_core::ScanBoundaries::default(),
+            )
+            .left_out(&right_seen),
         );
     }
-    classify_with_summary(left_files, right_files, options, index)
+    classify_with_summary(left_files, right_files, options, index).with_left_out(left_out, options)
 }
 
 /// GAP-10: recursive comparison of two local directories.
@@ -24729,9 +25157,9 @@ async fn compare_local_directories(
     if cancel.is_cancelled() {
         return Err(COMPARE_CANCELLED.to_string());
     }
-    let (left_files, left_scan) =
+    let (left_files, left_scan, left_seen) =
         left_result.map_err(|e| format!("Failed to scan left directory: {}", e))?;
-    let (right_files, right_scan) =
+    let (right_files, right_scan, right_seen) =
         right_result.map_err(|e| format!("Failed to scan right directory: {}", e))?;
 
     // CLAUDE-AV-B3-13: a dual-local pair deletes in BOTH directions, so an
@@ -24758,8 +25186,8 @@ async fn compare_local_directories(
     let report = classify_walked_pair(
         &left_path,
         Some(&right_path),
-        left_files,
-        right_files,
+        (left_files, left_seen),
+        (right_files, right_seen),
         &options,
         index.as_ref(),
     );
@@ -24893,7 +25321,7 @@ pub async fn get_local_files_recursive_with_progress(
         None,
     )
     .await
-    .map(|(files, _)| files)
+    .map(|(files, _, _)| files)
 }
 
 /// Like [`get_local_files_recursive_with_progress`] but also reports
@@ -24903,6 +25331,9 @@ pub async fn get_local_files_recursive_with_progress(
 ///
 /// The walker used to swallow every traversal failure and answer `Ok(map)`, so a
 /// half-read tree was reported as a clean, complete one. CLAUDE-AV-B3-13.
+///
+/// The third element names the links the walk did not follow: they are in no
+/// row, and a compare must say so instead of calling the pair identical.
 pub async fn get_local_files_recursive_checked(
     base_path: &str,
     _current_path: &str,
@@ -24915,6 +25346,7 @@ pub async fn get_local_files_recursive_checked(
     (
         HashMap<String, FileInfo>,
         crate::sync_core::ScanCompleteness,
+        crate::sync_core::ScanBoundaries,
     ),
     String,
 > {
@@ -24922,6 +25354,7 @@ pub async fn get_local_files_recursive_checked(
     let excludes = crate::sync::compile_excludes(exclude_patterns)?;
     let mut files = HashMap::new();
     let mut completeness = crate::sync_core::ScanCompleteness::default();
+    let mut boundaries = crate::sync_core::ScanBoundaries::default();
     let base = PathBuf::from(base_path);
 
     // CLAUDE-AV-B3-13: an absent root is NOT an empty tree. For a compare that
@@ -24934,7 +25367,7 @@ pub async fn get_local_files_recursive_checked(
     // when the path really did go away underneath us.
     if !base.exists() {
         completeness.list_errors += 1;
-        return Ok((files, completeness));
+        return Ok((files, completeness, boundaries));
     }
 
     // Use a stack for iterative traversal instead of recursion
@@ -24958,7 +25391,7 @@ pub async fn get_local_files_recursive_checked(
                 // the scan as incomplete so delete propagation refuses it: a
                 // cancelled scan used to produce a full-looking delete plan.
                 completeness.truncated = true;
-                return Ok((files, completeness));
+                return Ok((files, completeness, boundaries));
             }
         }
 
@@ -25037,6 +25470,12 @@ pub async fn get_local_files_recursive_checked(
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
             {
+                boundaries
+                    .links
+                    .push(crate::sync_core::scan::SkippedLink::on_disk(
+                        &path,
+                        relative_path,
+                    ));
                 continue;
             }
 
@@ -25112,7 +25551,7 @@ pub async fn get_local_files_recursive_checked(
         );
     }
 
-    Ok((files, completeness))
+    Ok((files, completeness, boundaries))
 }
 
 /// Payload shape for the local arm of `sync_scan_progress`. Shared by the
@@ -28186,6 +28625,7 @@ fn save_cloud_pairs_config_cmd_blocking(
         *stored = saved;
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 #[tauri::command]
@@ -28218,6 +28658,7 @@ fn add_cloud_pair_blocking(
         config.pairs.push(pair);
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 #[tauri::command]
@@ -28237,6 +28678,7 @@ fn remove_cloud_pair_blocking(pair_id: String) -> Result<cloud_pairs::CloudPairs
         }
         Ok(())
     })
+    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
 }
 
 /// Update excluded folders for selective sync
@@ -28437,35 +28879,92 @@ async fn sync_backup_archive_local(
     stamp: String,
     rel: String,
     sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<Option<String>, String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let _target = provider_state
         .pin_gui_local_target(expected_gui_target, is_provider.unwrap_or(false))
         .await?;
-    sync_backup_archive_local_inner(native_work, root, dir, stamp, rel).await
+    sync_backup_archive_local_inner(native_work, root, dir, stamp, rel, seen_local).await
 }
 
 /// `native_work` is the command's admission. As in `copy_local_file`, the
 /// blocking work owns it: the move of the file counts as work of the run
-/// until it ends, not until the handler that awaited it is gone.
+/// until it ends, not until the handler that awaited it is gone. A file that is
+/// not the one the comparison saw (`seen_local`) stays where it is.
 async fn sync_backup_archive_local_inner(
     native_work: crate::sync_run_lease::NativeWork,
     root: String,
     dir: String,
     stamp: String,
     rel: String,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<Option<String>, String> {
     validate_path(&root)?;
     tokio::task::spawn_blocking(move || {
         let _native_work = native_work;
         let dir = sync_backup::BackupDir::parse(&dir).map_err(|e| e.to_string())?;
         sync::validate_relative_path(&rel)?;
-        sync_backup::archive_local(std::path::Path::new(&root), &dir, &stamp, &rel)
-            .map(|p| p.map(|p| p.to_string_lossy().to_string()))
-            .map_err(|e| format!("Backup of {} failed: {}", rel, e))
+        let root = std::path::Path::new(&root);
+        let archive = || {
+            sync_backup::archive_local(root, &dir, &stamp, &rel)
+                .map_err(|e| format!("Backup of {} failed: {}", rel, e))
+        };
+        match seen_local {
+            Some(seen) => archive_the_file_seen(&root.join(&rel), &rel, seen.into(), archive),
+            None => archive(),
+        }
+        .map(|kept| kept.map(|kept| kept.to_string_lossy().to_string()))
     })
     .await
     .unwrap_or_else(|err| Err(format!("sync_backup_archive_local task failed: {err}")))
+}
+
+/// `archive`, which moves `file` to the backup folder, for the file the
+/// comparison `seen` only. A move takes whatever has the name by then, so what
+/// was moved is looked at too: another file, saved after the check, goes back to
+/// its place. It never replaces one that took the place meanwhile: it is then
+/// left in the backup folder, and the error says where.
+fn archive_the_file_seen(
+    file: &std::path::Path,
+    rel: &str,
+    seen: providers::seen_local::Compared,
+    archive: impl FnOnce() -> Result<Option<std::path::PathBuf>, String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let changed = || {
+        sync::ipc_error_render(
+            "sync_backup_archive_local",
+            &sync::IpcError::Marker(providers::seen_local::MARKER),
+        )
+    };
+    // Of the entry itself, which a move leaves as it is: a relative link leads
+    // elsewhere from the backup folder. Read before the check, so that a file
+    // saved between the two is told apart.
+    let entry = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.file_type(), meta.len(), meta.modified().ok()))
+    };
+    let checked = entry(file);
+    // A comparison states what it saw for a file only: a folder there now is not
+    // it, and would be moved whole.
+    if local_delete_walks_into(file) || providers::seen_local::unchanged(file, seen).is_err() {
+        return Err(changed());
+    }
+    let Some(kept) = archive()? else {
+        return Ok(None);
+    };
+    if entry(&kept) == checked {
+        return Ok(Some(kept));
+    }
+    match rename_no_replace(&kept, file) {
+        Ok(()) => Err(changed()),
+        Err(e) => Err(format!(
+            "Backup of {rel} failed: it changed while it was being moved, and what was moved is \
+             now at {}, because it could not be put back: {e}",
+            kept.display()
+        )),
+    }
 }
 
 /// Move `<root>/<rel>` into the backup folder on the remote before the sync
@@ -28837,7 +29336,8 @@ async fn walk_cloud_folder_tree(
             .await
             .map_err(|e| format!("List failed: {}", e))?;
         for entry in entries {
-            if !entry.is_dir {
+            // A link to a folder is left out of the sync, so it is no choice.
+            if !entry.is_walkable_dir() {
                 continue;
             }
             let child = format!("{}/{}", path.trim_end_matches('/'), entry.name);
@@ -30025,12 +30525,51 @@ fn mark_scheduled_tick_done() {
     }
 }
 
+/// A starting worker leaves this much time before its first interval scan: the
+/// app is still loading, and AeroCloud can be paused first.
+const FIRST_INTERVAL_SCAN_DELAY: Duration = Duration::from_secs(60);
+
+/// How long after its start a worker runs the first full scan of the user's
+/// interval, with the scheduler off. The interval runs from the last scan, not
+/// from the start: a computer switched off every evening would never reach the
+/// end of a day-long one. No date, or one in the future (the clock was set
+/// back), is a scan that is due. Never longer than one interval.
+fn first_interval_scan_in(
+    last_scan: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+    interval: Duration,
+) -> Duration {
+    last_scan
+        .and_then(|last| now.signed_duration_since(last).to_std().ok())
+        .map_or(Duration::ZERO, |since| interval.saturating_sub(since))
+        .max(FIRST_INTERVAL_SCAN_DELAY)
+        .min(interval)
+}
+
+/// The scan the first interval of a worker counts from. A manual scan dates
+/// only the configuration, a scheduled one both, so the later date counts. The
+/// schedule keeps its date across a new setup; the configuration starts
+/// without one, and its first scan is due. With several pairs the
+/// configuration is dated by the scan of any one of them, which says nothing
+/// of the others: only the schedule's date is of all.
+fn last_interval_scan(
+    configured: Option<chrono::DateTime<chrono::Utc>>,
+    ticked: Option<chrono::DateTime<chrono::Utc>>,
+    several_pairs: bool,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if several_pairs {
+        configured.and(ticked)
+    } else {
+        configured.map(|configured| ticked.map_or(configured, |ticked| ticked.max(configured)))
+    }
+}
+
 fn build_cloud_sync_status_payload(
     result: &cloud_service::SyncOperationResult,
     preserved_backups: &[(String, String)],
     status: &str,
 ) -> serde_json::Value {
-    let base_message = format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded);
+    let base_message = cycle_end_message(result);
     if preserved_backups.is_empty() {
         serde_json::json!({
             "status": status,
@@ -30185,6 +30724,20 @@ fn stop_ended_event() -> (serde_json::Value, Option<tray_badge::TrayBadgeState>)
         serde_json::json!({ "status": status, "message": message, "finishing": false }),
         badge,
     )
+}
+
+/// The tray tooltip after a cycle: what moved, and how much was left out.
+fn cycle_end_message(result: &cloud_service::SyncOperationResult) -> String {
+    let moved = format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded);
+    match result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .count()
+    {
+        0 => moved,
+        left_out => format!("{moved}, {left_out} left out"),
+    }
 }
 
 /// Report a visible background cycle: log, badges, tray, events. `stopped`:
@@ -30468,8 +31021,20 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     // With the scheduler off, the legacy interval is a deadline: a watcher
     // event used to restart a sleep of the whole interval, so steady editing
     // kept the scan away for good.
-    let mut legacy_next_scan = tokio::time::Instant::now()
-        + Duration::from_secs(cloud_config::load_cloud_config().sync_interval_secs.max(30));
+    let mut legacy_next_scan = {
+        let config = cloud_config::load_cloud_config();
+        let last_scan = last_interval_scan(
+            config.last_sync,
+            sync_scheduler::load_sync_schedule().last_sync,
+            cloud_pairs::load_cloud_pairs_config_strict().map_or(true, |list| list.pairs.len() > 1),
+        );
+        tokio::time::Instant::now()
+            + first_interval_scan_in(
+                last_scan,
+                chrono::Utc::now(),
+                Duration::from_secs(config.sync_interval_secs.max(30)),
+            )
+    };
     // A scheduled tick is not taken again before this, whatever the schedule
     // file says: a schedule that cannot be saved must not scan back to back.
     let mut next_tick_not_before = tokio::time::Instant::now();
@@ -33678,6 +34243,7 @@ mod background_sync_quit_guard_tests {
                     src.to_string_lossy().into_owned(),
                     dst.to_string_lossy().into_owned(),
                     Some(false),
+                    None,
                 )
                 .await
             }
@@ -34836,6 +35402,186 @@ mod background_sync_quit_guard_tests {
         });
     }
 
+    #[test]
+    fn the_first_interval_scan_counts_from_the_last_one() {
+        let now = chrono::Utc::now();
+        let day = Duration::from_secs(86_400);
+        let ago = |secs: i64| Some(now - chrono::Duration::seconds(secs));
+        let wait = |last, interval| first_interval_scan_in(last, now, interval).as_secs();
+        assert_eq!(wait(None, day), 60, "never");
+        assert_eq!(wait(ago(3 * 86_400), day), 60, "overdue");
+        assert_eq!(wait(ago(86_400), day), 60, "due now");
+        assert_eq!(wait(ago(86_390), day), 60, "due while the app loads");
+        assert_eq!(wait(ago(6 * 3_600), day), 18 * 3_600, "part of the way");
+        assert_eq!(wait(ago(0), day), 86_400, "just done");
+        assert_eq!(wait(ago(-86_400 * 365), day), 60, "the clock was set back");
+        let short = Duration::from_secs(30);
+        assert_eq!(wait(None, short), 30, "never longer than the interval");
+    }
+
+    /// One pair that was synced by hand does not put off the scan of the
+    /// others: the date of the configuration is of whichever ran last.
+    #[test]
+    fn the_later_of_the_two_scan_dates_counts_unless_there_are_several_pairs() {
+        let now = chrono::Utc::now();
+        let ago = |hours: i64| Some(now - chrono::Duration::hours(hours));
+        let last = |configured, ticked| last_interval_scan(configured, ticked, false);
+        assert_eq!(last(ago(1), ago(72)), ago(1), "scanned by hand since");
+        assert_eq!(last(ago(72), ago(1)), ago(1), "the tick is later");
+        assert_eq!(last(ago(1), None), ago(1), "never ticked");
+        assert_eq!(last(None, ago(1)), None, "a new setup");
+        assert_eq!(last(None, None), None);
+        assert_eq!(last_interval_scan(ago(1), ago(72), true), ago(72));
+        assert_eq!(last_interval_scan(ago(1), None, true), None);
+        assert_eq!(last_interval_scan(None, ago(1), true), None);
+    }
+
+    /// Start a worker with the scheduler and the startup scan off, on a daily
+    /// interval, and see it scan `after` its start and not before.
+    fn first_interval_scan_runs(
+        case: &str,
+        configured_ago: Option<i64>,
+        ticked_ago: Option<i64>,
+        pairs: &[&str],
+        after: Duration,
+    ) {
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_interval", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("note.txt"), b"note").unwrap();
+            let ago = |secs: Option<i64>| {
+                secs.map(|secs| chrono::Utc::now() - chrono::Duration::seconds(secs))
+            };
+            let mut config = aerocloud_config(dir.path(), "/interval", "srv_interval");
+            config.sync_on_startup = false;
+            config.sync_on_change = false;
+            config.sync_interval_secs = 86_400;
+            config.last_sync = ago(configured_ago);
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                last_sync: ago(ticked_ago),
+                ..Default::default()
+            })
+            .unwrap();
+            for name in pairs {
+                let local = dir.path().join(name);
+                std::fs::create_dir(&local).unwrap();
+                std::fs::write(local.join("note.txt"), b"note").unwrap();
+                let mut pair = cloud_pairs::new_cloud_path_pair(
+                    name.to_string(),
+                    name.to_string(),
+                    local,
+                    format!("/{name}"),
+                    "nas".into(),
+                );
+                pair.protocol_type = "ftp".into();
+                pair.connection_params = serde_json::json!({});
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    list.pairs.push(pair);
+                    Ok(())
+                })
+                .unwrap();
+            }
+
+            tokio::time::pause();
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            // Turns of this thread, never an idle one: the paused clock moves
+            // only by the two steps below.
+            let turns = || async {
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The dates above are read with the real clock, a little later.
+            let margin = Duration::from_secs(20);
+            turns().await;
+            tokio::time::advance(after - margin).await;
+            turns().await;
+            assert!(ftp.log.lock().unwrap().is_empty(), "{case}: too early");
+            tokio::time::advance(margin + Duration::from_secs(1)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while ftp.control.received.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: no scan, commands {:?}",
+                    ftp.log.lock().unwrap()
+                );
+                tokio::task::yield_now().await;
+            }
+
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            stop.cancel();
+            worker.await.unwrap();
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
+    /// The app is started every morning and closed every evening: the daily
+    /// scan runs, and changes made elsewhere arrive.
+    #[test]
+    fn a_worker_started_after_the_interval_elapsed_scans() {
+        let days = Some(3 * 86_400);
+        first_interval_scan_runs("overdue", days, days, &[], Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_worker_started_within_the_interval_waits_for_its_end() {
+        let hour = Some(3_600);
+        first_interval_scan_runs(
+            "an hour ago",
+            hour,
+            hour,
+            &[],
+            Duration::from_secs(23 * 3_600),
+        );
+    }
+
+    /// Sync Now dates only the configuration.
+    #[test]
+    fn a_worker_started_after_a_scan_by_hand_counts_from_it() {
+        let (hour, days) = (Some(3_600), Some(3 * 86_400));
+        first_interval_scan_runs("by hand", hour, days, &[], Duration::from_secs(23 * 3_600));
+    }
+
+    /// With several pairs that date can be of one of them: the scan of all is
+    /// still due.
+    #[test]
+    fn a_scan_by_hand_of_one_pair_does_not_put_off_the_others() {
+        let (hour, days) = (Some(3_600), Some(3 * 86_400));
+        let pairs = ["first", "second"];
+        first_interval_scan_runs("one of two", hour, days, &pairs, Duration::from_secs(60));
+    }
+
+    /// A folder set up again: the date of the schedule is of the one before.
+    #[test]
+    fn a_new_setup_does_not_wait_for_the_interval_of_the_old_one() {
+        first_interval_scan_runs(
+            "set up again",
+            None,
+            Some(3_600),
+            &[],
+            Duration::from_secs(60),
+        );
+    }
+
     /// AeroCloud stopped while the first of two pairs uploads: the second does
     /// not start, and its scan waits for the next start. Stop, Pause and
     /// Disable all stop the worker through `stop_background_sync_worker`, and
@@ -35211,6 +35957,25 @@ mod background_sync_quit_guard_tests {
             std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
             assert!(!cloud_pairs::pair_setup_is_on(&running), "not readable");
         });
+    }
+
+    /// Requested 275: the tooltip does not say "Synced" alone when the cycle
+    /// left something out. An ordinary skip is not one of those.
+    #[test]
+    fn the_tray_tooltip_counts_what_was_left_out() {
+        let entry = |left_out: bool| cloud_service::SkippedEntry {
+            path: "link".into(),
+            reason: String::new(),
+            is_dir: false,
+            needs_review: false,
+            left_out,
+        };
+        let mut result = empty_sync_result();
+        result.uploaded = 2;
+        result.skipped_details = vec![entry(false)];
+        assert_eq!(cycle_end_message(&result), "Synced: ↑2 ↓0");
+        result.skipped_details.extend([entry(true), entry(true)]);
+        assert_eq!(cycle_end_message(&result), "Synced: ↑2 ↓0, 2 left out");
     }
 
     /// A cycle that ends after a Pause or a Disable does not put `active` back
@@ -48716,6 +49481,7 @@ mod scan_completeness_gate_tests {
         let right_root = right.path().to_str().unwrap();
         let options = CompareOptions::default();
         let paths = |report: CompareReport| -> Vec<String> {
+            assert_eq!(report.left_out, ["dir", "file.txt"], "not named");
             report
                 .differences
                 .into_iter()
@@ -48724,26 +49490,26 @@ mod scan_completeness_gate_tests {
         };
 
         // Remote pair: the right side stands for a server listing.
-        let (left_files, _) = scan(left_root).await;
-        let (right_files, _) = scan(right_root).await;
+        let (left_files, _, left_seen) = scan(left_root).await;
+        let (right_files, _, right_seen) = scan(right_root).await;
         let rows = paths(classify_walked_pair(
             left_root,
             None,
-            left_files,
-            right_files,
+            (left_files, left_seen),
+            (right_files, right_seen),
             &options,
             None,
         ));
         assert_eq!(rows, vec!["only-right.txt".to_string()], "remote pair");
 
         // Dual-local pair, with the links on the RIGHT this time.
-        let (left_files, _) = scan(right_root).await;
-        let (right_files, _) = scan(left_root).await;
+        let (left_files, _, left_seen) = scan(right_root).await;
+        let (right_files, _, right_seen) = scan(left_root).await;
         let rows = paths(classify_walked_pair(
             right_root,
             Some(left_root),
-            left_files,
-            right_files,
+            (left_files, left_seen),
+            (right_files, right_seen),
             &options,
             None,
         ));
@@ -48755,6 +49521,7 @@ mod scan_completeness_gate_tests {
     ) -> (
         HashMap<String, FileInfo>,
         crate::sync_core::ScanCompleteness,
+        crate::sync_core::ScanBoundaries,
     ) {
         get_local_files_recursive_checked(root, root, &[], false, None, None, None)
             .await
@@ -48772,7 +49539,7 @@ mod scan_completeness_gate_tests {
         std::fs::write(stage.join("file.bin"), b"staged").unwrap();
         std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
         std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
-        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        let (files, completeness, _) = scan(dir.path().to_str().unwrap()).await;
         assert!(completeness.is_complete());
         assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
         assert!(
@@ -48820,19 +49587,19 @@ mod scan_completeness_gate_tests {
         for (rel, bytes) in entries {
             assert_eq!(std::fs::read(&flat[rel]).unwrap(), bytes.as_bytes());
         }
-        let (files, complete) = scan(root_str).await;
+        let (files, complete, _) = scan(root_str).await;
         assert!(complete.is_complete());
         assert_eq!(files.values().filter(|e| !e.is_dir).count(), 4);
         for (rel, bytes) in entries {
             assert_eq!(std::fs::read(&files[rel].path).unwrap(), bytes.as_bytes());
         }
         for local_right in [None, Some(root_str)] {
-            let (right, _) = scan(root_str).await;
+            let (right, _, _) = scan(root_str).await;
             let report = classify_walked_pair(
                 root_str,
                 local_right,
-                files.clone(),
-                right,
+                (files.clone(), Default::default()),
+                (right, Default::default()),
                 &CompareOptions::default(),
                 None,
             );
@@ -48884,7 +49651,7 @@ mod scan_completeness_gate_tests {
         std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
         std::fs::write(dir.path().join("sub/b.txt"), b"b").expect("write b");
 
-        let (files, scan) = scan(dir.path().to_str().unwrap()).await;
+        let (files, scan, _) = scan(dir.path().to_str().unwrap()).await;
 
         assert!(scan.is_complete(), "a readable tree is a complete scan");
         assert!(files.contains_key("a.txt"));
@@ -48902,7 +49669,7 @@ mod scan_completeness_gate_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let gone = dir.path().join("never-existed");
 
-        let (files, scan) = scan(gone.to_str().unwrap()).await;
+        let (files, scan, _) = scan(gone.to_str().unwrap()).await;
 
         assert!(files.is_empty());
         assert!(!scan.is_complete(), "an absent root is not an empty tree");
@@ -48917,7 +49684,7 @@ mod scan_completeness_gate_tests {
         let not_a_dir = dir.path().join("file.txt");
         std::fs::write(&not_a_dir, b"x").expect("write");
 
-        let (files, scan) = scan(not_a_dir.to_str().unwrap()).await;
+        let (files, scan, _) = scan(not_a_dir.to_str().unwrap()).await;
 
         assert!(files.is_empty());
         assert_eq!(scan.list_errors, 1, "the failed listing must be counted");
@@ -48933,7 +49700,7 @@ mod scan_completeness_gate_tests {
         std::fs::write(dir.path().join("a.txt"), b"a").expect("write");
         let cancel = std::sync::atomic::AtomicBool::new(true);
 
-        let (_files, scan) = get_local_files_recursive_checked(
+        let (_files, scan, _) = get_local_files_recursive_checked(
             dir.path().to_str().unwrap(),
             dir.path().to_str().unwrap(),
             &[],
@@ -48990,7 +49757,7 @@ mod scan_completeness_gate_tests {
             .expect("chmod 0400");
         let blocked = std::fs::symlink_metadata(locked.join("link")).is_err();
 
-        let (_files, scan) = scan(dir.path().to_str().unwrap()).await;
+        let (_files, scan, _) = scan(dir.path().to_str().unwrap()).await;
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
             .expect("restore the mode");
@@ -49016,7 +49783,7 @@ mod scan_completeness_gate_tests {
         std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
         std::fs::write(dir.path().join("sub/b.txt"), b"world!").expect("write b");
 
-        let (files, _scan) = scan(dir.path().to_str().unwrap()).await;
+        let (files, _scan, _) = scan(dir.path().to_str().unwrap()).await;
         let files_found = files.len();
         let dirs_found = files.values().filter(|f| f.is_dir).count();
         let bytes_found: u64 = files.values().filter(|f| !f.is_dir).map(|f| f.size).sum();
@@ -49610,9 +50377,190 @@ mod sync_backup_archive_local_tests {
                 ".aeroftp-versions".to_string(),
                 "20260925T070000Z".to_string(),
                 "a.txt".to_string(),
+                None,
             )
             .await;
             assert!(outcome.is_err(), "{root:?} was accepted: {outcome:?}");
+        }
+    }
+
+    /// The move to the backup folder takes the file away, and the transfer after
+    /// it finds nothing to keep: a file saved since the comparison stays.
+    #[tokio::test]
+    async fn a_file_saved_after_the_comparison_is_not_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("docs/a.txt");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let archive = |size| {
+            super::sync_backup_archive_local_inner(
+                crate::sync_run_lease::admit(None).unwrap(),
+                root.path().to_string_lossy().into_owned(),
+                ".aeroftp-versions".to_string(),
+                "20260925T070000Z".to_string(),
+                "docs/a.txt".to_string(),
+                Some(crate::providers::seen_local::SeenLocalParam {
+                    size,
+                    ..Default::default()
+                }),
+            )
+        };
+        for seen in [Some(3), None] {
+            let kept = archive(seen).await.unwrap_err();
+            assert!(kept.starts_with("LOCAL_CHANGED:"), "{kept}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+            assert!(!root.path().join(".aeroftp-versions").exists());
+        }
+        let moved = archive(Some(17)).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(moved).unwrap(), b"saved by the user");
+        assert!(!file.exists());
+        assert_eq!(archive(Some(17)).await, Ok(None), "nothing to keep");
+    }
+
+    /// A folder with the size and the date of the compared file is not that file:
+    /// it stays where it is, with what it holds.
+    #[tokio::test]
+    async fn a_folder_in_the_place_of_the_compared_file_is_not_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("a.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside"), b"kept").unwrap();
+        let seen = crate::providers::seen_local::SeenLocal::now(&folder);
+        assert!(crate::providers::seen_local::unchanged(&folder, seen.into()).is_ok());
+        let crate::providers::seen_local::SeenLocal::File { size, modified_ms } = seen else {
+            panic!("setup: the folder was not read");
+        };
+        let refused = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".to_string(),
+            "20260925T070000Z".to_string(),
+            "a.txt".to_string(),
+            Some(crate::providers::seen_local::SeenLocalParam {
+                size: Some(size),
+                modified_ms,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(folder.join("inside").exists(), "moved whole: {refused:?}");
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+        assert!(!root.path().join(".aeroftp-versions").exists());
+    }
+
+    /// `a.txt` holds what the comparison saw; `before` and `after` run on it
+    /// right before and right after it is moved to the backup folder.
+    fn archive_while(
+        root: &std::path::Path,
+        before: impl FnOnce(&std::path::Path),
+        after: impl FnOnce(&std::path::Path),
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"compared").unwrap();
+        let seen = crate::providers::seen_local::SeenLocal::now(&file);
+        super::archive_the_file_seen(&file, "a.txt", seen.into(), || {
+            before(&file);
+            let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
+            let kept = crate::sync_backup::archive_local(root, &dir, "stamp", "a.txt");
+            after(&file);
+            kept.map_err(|e| e.to_string())
+        })
+    }
+
+    /// The move takes whatever has the name by then: what took it after the check
+    /// goes back to its place, and the run is told that the file changed.
+    #[test]
+    fn what_took_the_place_after_the_check_is_put_back() {
+        let saved_at_once = |file: &std::path::Path| {
+            // As long as the one compared, and saved within the same second.
+            let date = std::fs::metadata(file).unwrap().modified().unwrap();
+            std::fs::write(file, b"mine now").unwrap();
+            let open = std::fs::File::options().write(true).open(file).unwrap();
+            open.set_modified(date + std::time::Duration::from_micros(10))
+                .unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        for (saved, save) in [
+            (
+                "saved again",
+                &(|file: &std::path::Path| std::fs::write(file, b"saved again").unwrap())
+                    as &dyn Fn(&std::path::Path),
+            ),
+            ("mine now", &saved_at_once),
+        ] {
+            let refused = archive_while(root.path(), save, |_| ()).unwrap_err();
+            assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            assert!(!root.path().join(".v/stamp/a.txt").exists());
+        }
+        let a_folder = |file: &std::path::Path| {
+            std::fs::remove_file(file).unwrap();
+            std::fs::create_dir(file).unwrap();
+            std::fs::write(file.join("inside"), b"kept").unwrap();
+        };
+        let refused = archive_while(root.path(), a_folder, |_| ()).unwrap_err();
+        assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+        assert_eq!(std::fs::read(file.join("inside")).unwrap(), b"kept");
+    }
+
+    /// Putting it back never replaces a file born in its place meanwhile: both
+    /// stay, and the error names the one in the backup folder.
+    #[test]
+    fn a_file_born_during_the_move_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let refused = archive_while(
+            root.path(),
+            |file| std::fs::write(file, b"saved again").unwrap(),
+            |file| std::fs::write(file, b"born meanwhile").unwrap(),
+        )
+        .unwrap_err();
+        let kept = root.path().join(".v").join("stamp/a.txt");
+        assert_eq!(
+            std::fs::read(root.path().join("a.txt")).unwrap(),
+            b"born meanwhile"
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"saved again");
+        assert!(!refused.contains("LOCAL_CHANGED"), "{refused}");
+        assert!(
+            refused.contains(".v") && refused.contains("a.txt"),
+            "{refused}"
+        );
+    }
+
+    /// What was compared is moved as before, also a relative link, which from the
+    /// backup folder leads nowhere; a file born during the move stays.
+    #[test]
+    fn the_file_the_comparison_saw_is_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let born = |file: &std::path::Path| std::fs::write(file, b"born meanwhile").unwrap();
+        let kept = archive_while(root.path(), |_| (), born).unwrap().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"compared");
+        assert_eq!(
+            std::fs::read(root.path().join("a.txt")).unwrap(),
+            b"born meanwhile"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.txt", root.path().join("link")).unwrap();
+            let link = root.path().join("link");
+            let seen = crate::providers::seen_local::SeenLocal::now(&link);
+            let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
+            let kept = super::archive_the_file_seen(&link, "link", seen.into(), || {
+                Ok(crate::sync_backup::archive_local(root.path(), &dir, "links", "link").unwrap())
+            })
+            .unwrap()
+            .unwrap();
+            assert!(
+                !kept.exists(),
+                "setup: the moved link still leads somewhere"
+            );
+            assert_eq!(
+                std::fs::read_link(kept).unwrap(),
+                std::path::Path::new("a.txt")
+            );
+            assert!(std::fs::symlink_metadata(&link).is_err());
         }
     }
 }
@@ -49834,6 +50782,18 @@ mod legacy_ftp_walk_tests {
             assert_eq!(paths, ["a.txt", "d", "d/b.txt"], "{case}");
             assert_eq!(scan.list_errors, refused, "{case}: {scan:?}");
         }
+    }
+
+    /// AeroCloud leaves a link to a folder out of the sync, so the picker does
+    /// not offer it, nor what it leads to.
+    #[tokio::test]
+    async fn the_cloud_folder_picker_does_not_go_into_a_link() {
+        let mut provider = crate::sync_core::scan::tests::folder_link_listing();
+        let rows = walk_cloud_folder_tree(&mut provider, "/root", 5, &[])
+            .await
+            .unwrap();
+        let paths: Vec<&str> = rows.iter().filter_map(|row| row["path"].as_str()).collect();
+        assert_eq!(paths, ["real"]);
     }
 
     /// The AeroCloud selective-sync picker builds each folder's path from the

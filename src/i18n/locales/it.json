@@ -2868,7 +2868,8 @@
             "intervalHoursOne": "{count} ora",
             "intervalHoursMany": "{count} ore",
             "resumeNeedsCompare": "Impossibile riprendere in sicurezza questa sincronizzazione interrotta. Esegui un nuovo confronto prima di sincronizzare.",
-            "planStaleAfterBatch": "Un'altra operazione sui file è terminata dopo il calcolo di questo piano. Esegui un nuovo confronto prima di sincronizzare."
+            "planStaleAfterBatch": "Un'altra operazione sui file è terminata dopo il calcolo di questo piano. Esegui un nuovo confronto prima di sincronizzare.",
+            "leftOut": "Non sincronizzati, lasciati come sono su entrambi i lati: {count}. Ogni elemento è un collegamento simbolico, un percorso che non è stato possibile leggere o un nome presente più volte nella stessa cartella del server."
         },
         "ui": {
             "syncing": "Sincronizzazione...",

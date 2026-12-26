@@ -1216,7 +1216,7 @@ impl StorageProvider for ProtonNativeProvider {
             .map_err(|error| map_error(&remote, error))?;
         file.sync_all().await?;
         drop(file);
-        tokio::fs::rename(&path, destination).await?;
+        crate::providers::seen_local::publish_off_runtime(&path, destination).await?;
         partial.keep();
         Ok(())
     }

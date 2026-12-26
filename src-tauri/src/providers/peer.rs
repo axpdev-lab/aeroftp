@@ -341,7 +341,6 @@ impl StorageProvider for PeerProvider {
         local_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let vpath = self.virtual_path(remote_path)?;
         let src = self.contained(&self.fs_path(&vpath)?)?;
         let meta = tokio::fs::metadata(&src)
@@ -356,39 +355,10 @@ impl StorageProvider for PeerProvider {
             )));
         }
         let total = meta.len();
-        let mut reader = tokio::fs::File::open(&src)
+        let reader = tokio::fs::File::open(&src)
             .await
             .map_err(ProviderError::IoError)?;
-        if let Some(parent) = Path::new(local_path).parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(ProviderError::IoError)?;
-        }
-        // Counted, so a Ctrl-C cleanup waits for this truncating open.
-        let mut writer = crate::providers::atomic_write::open_to_write_whole(Path::new(local_path))
-            .await
-            .map_err(ProviderError::IoError)?;
-        let mut buf = vec![0u8; 1024 * 1024];
-        let mut done: u64 = 0;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .await
-                .map_err(ProviderError::IoError)?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..n])
-                .await
-                .map_err(ProviderError::IoError)?;
-            done += n as u64;
-            if let Some(ref cb) = on_progress {
-                cb(done, total);
-            }
-        }
-        writer.flush().await.map_err(ProviderError::IoError)?;
-        Ok(())
+        crate::providers::atomic_write::write_from(reader, local_path, total, on_progress).await
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -614,6 +584,36 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 4096]);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.last().copied(), Some((4096, 4096)));
+    }
+
+    /// The names a download clears next to its destination: a file of the shared
+    /// folder that has one of them, copied next to itself, is refused and stays.
+    #[tokio::test]
+    async fn a_download_never_clears_its_own_source_as_a_leftover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut p = connected_provider(dir.path()).await;
+        let destination = dir.path().join("report");
+        for suffix in [".aerosrctmp", ".aerotmp"] {
+            let source = dir.path().join(format!("report{suffix}"));
+            std::fs::write(&source, b"precious").unwrap();
+            let result = p
+                .download(
+                    &format!("/report{suffix}"),
+                    destination.to_str().unwrap(),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                std::fs::read(&source).ok().as_deref(),
+                Some(&b"precious"[..]),
+                "{suffix}: {result:?}"
+            );
+            assert!(
+                matches!(result, Err(ProviderError::InvalidPath(_))),
+                "{suffix}: {result:?}"
+            );
+            assert!(!destination.exists());
+        }
     }
 
     #[tokio::test]

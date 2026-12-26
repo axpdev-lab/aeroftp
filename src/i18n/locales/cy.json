@@ -2638,7 +2638,8 @@
             "intervalHoursOne": "{count} awr",
             "intervalHoursMany": "{count} awr",
             "resumeNeedsCompare": "Ni ellir ailddechrau’r cysoniad a amharwyd hwn yn ddiogel. Gwnewch gymhariaeth newydd cyn cysoni.",
-            "planStaleAfterBatch": "Gorffennodd gweithrediad ffeil arall ar ôl cyfrifo'r cynllun hwn. Gwnewch gymhariaeth newydd cyn cysoni."
+            "planStaleAfterBatch": "Gorffennodd gweithrediad ffeil arall ar ôl cyfrifo'r cynllun hwn. Gwnewch gymhariaeth newydd cyn cysoni.",
+            "leftOut": "Heb eu cysoni, wedi'u gadael fel y maent ar y ddwy ochr: {count}. Mae pob un yn ddolen symbolaidd, yn llwybr nad oedd modd ei ddarllen, neu'n enw sy'n ymddangos fwy nag unwaith ar y gweinydd."
         },
         "ui": {
             "syncing": "Yn cysoni...",

@@ -406,7 +406,7 @@ impl StorageProvider for MtpProvider {
         self.backend
             .get_object(&id, partial.clone(), on_progress)
             .await?;
-        tokio::fs::rename(partial.path(), dest)
+        crate::providers::seen_local::publish_off_runtime(partial.path(), dest)
             .await
             .map_err(ProviderError::IoError)
     }
