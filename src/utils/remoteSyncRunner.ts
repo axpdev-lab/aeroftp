@@ -293,6 +293,8 @@ export interface RemoteSyncConfig {
     transferBudget: number;
     /** Stored on the journal for resume bookkeeping. */
     direction: SyncDirection;
+    /** What the comparison left out. Stored on the journal for a resumed run, which has no comparison. */
+    leftOut?: string[];
     /** Optional bandwidth caps (KB/s, 0/undefined = unlimited) applied at start. */
     uploadLimitKbps?: number;
     downloadLimitKbps?: number;
@@ -1161,6 +1163,7 @@ const runSync = async (
         ec_max_file_size: errorCorrectionEnabled ? config.errorCorrection!.maxFileSize ?? null : null,
         remote_dirs: [...dirs.remote],
         local_dirs: [...dirs.local],
+        ...(config.leftOut?.length ? { left_out: [...config.leftOut] } : {}),
         direction: config.direction,
         retry_policy: config.retryPolicy,
         verify_policy: config.verifyPolicy,

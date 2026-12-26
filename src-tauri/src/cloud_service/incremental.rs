@@ -1425,6 +1425,11 @@ impl CloudService {
                 .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
         );
         self.note_left_out(&config.local_folder, &left_out);
+        crate::sync_badge::add_left_out(
+            config.pair_id.as_deref(),
+            &config.local_folder,
+            left_out.iter().map(|entry| entry.path.as_str()),
+        );
         result.skipped += left_out.len() as u32;
         result.skipped_details.extend(left_out);
 

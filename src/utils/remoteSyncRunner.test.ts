@@ -3015,6 +3015,8 @@ describe('the sync actions read the generation at the action (E1)', () => {
             buildRemoteSyncInput: () => plan({ files: [FILE], dirs: { remote: [], local: [] } }),
             filesFromJournal: () => plan([FILE]),
             runLocalLocalSync: vi.fn(),
+            comparedLocalRoots: () => ({ source: '/local', destination: '/other' }),
+            currentLocalPath2: '/other', loadLocalFiles2: vi.fn(async () => undefined),
             SPEED_PRESETS: { normal: { deltaSyncEnabled: false } },
             canaryRunningRef: { current: false },
             setCanaryResult: (shown: { onApprove: () => void } | null) => { approve = shown?.onApprove; },
@@ -3030,7 +3032,7 @@ describe('the sync actions read the generation at the action (E1)', () => {
             runTrackedSync: async (_ref: unknown, run: () => Promise<unknown>) => run(),
             syncRefreshAbortRef: { current: null }, normalizedSyncRoot: (root: string) => root,
         };
-        const state = ctx.aeroSync as { connection: unknown };
+        const state = ctx.aeroSync as { context: { pairKind: string }; connection: unknown };
         const actions = new Function(...Object.keys(ctx), `${await compile()}; return { ${ACTIONS.join(', ')}, connectionAtAction };`)(
             ...Object.values(ctx),
         ) as Record<Action, (...args: unknown[]) => void> & { connectionAtAction: () => unknown };
@@ -3059,6 +3061,23 @@ describe('the sync actions read the generation at the action (E1)', () => {
         canary: canary ? { percent: 10, selection: 'random' } : undefined,
     });
     const preset = { preset: 'mirror', direction: 'left-to-right' };
+
+    // A resumed run has no comparison: its journal says what was left out.
+    it.each(['local-remote', 'local-local'])('names in the result of a resumed run what the comparison left out (%s)', async (pairKind) => {
+        const s = await station();
+        const ctx = s.ctx as Record<string, unknown> & typeof s.ctx;
+        s.state.context.pairKind = pairKind;
+        const launcher = (await transformWithOxc(
+            block('  const runLocalLocalSync = useLatestCallback((', '  const handleCompareMirrorLeftToRight ='), 'local-launcher.ts',
+        )).code;
+        const names = Object.keys(ctx).filter((name) => name !== 'runLocalLocalSync');
+        const launch = new Function(...names, `${launcher}; return runLocalLocalSync;`)(...names.map((name) => ctx[name]));
+        vi.mocked(ctx.runLocalLocalSync as () => void).mockImplementation(launch);
+        s.actions.handleResumeJournal({ ...JOURNAL, left_out: ['album/link'] });
+        await vi.waitFor(() => expect(ctx.setRemoteSyncResult).toHaveBeenCalledWith(
+            expect.objectContaining({ localLocal: pairKind === 'local-local', leftOut: ['album/link'] })));
+        expect(ctx.runRemoteSync.mock.calls[0][2]).toMatchObject({ leftOut: ['album/link'] });
+    });
 
     it('launches nothing when the connection switches while the canary approval waits', async () => {
         const s = await station();
@@ -3783,6 +3802,21 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         expect(report.errors).toEqual([]);
         // What this run found is what a run resumed after it goes by.
         expect(journal.entries[1].seen_destination).toEqual({ size: 5, modifiedMs: Date.parse(savedLater.modified) });
+    });
+
+    it('keeps in the journal what the comparison left out, also when the resumed run is stopped again', async () => {
+        const leftOut = ['album/link', 'photos'];
+        const journal = await stopped(baseConfig({ leftOut }));
+        expect(journal.left_out).toEqual(leftOut);
+        const { invoke, calls } = makeInvoke({ get_file_properties: () => undefined });
+        // As `handleResumeJournal` launches it, up to its first file.
+        await runRemoteSync(filesFromJournal(journal), noDirs, baseConfig({ leftOut: journal.left_out }),
+            { isCancelled: () => calls.some((c) => c.cmd === 'download_file') }, noWaitDeps(invoke, { resumeJournal: journal }));
+        const again = lastSavedJournal(calls)!;
+        expect(again.completed, 'setup: stopped again').toBe(false);
+        expect(again.left_out).toEqual(leftOut);
+        // Nothing left out: the journal is as it always was.
+        expect(await stopped(baseConfig({ leftOut: [] }))).not.toHaveProperty('left_out');
     });
 
     it('writes in the journal only what was seen on this computer', async () => {

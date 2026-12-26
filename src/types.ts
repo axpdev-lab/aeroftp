@@ -1488,6 +1488,7 @@ export interface CloudPathPair {
   remote_path: string;
   enabled: boolean;
   server_profile: string;
+  server_profile_id?: string | null;
   protocol_type: string;
   connection_params: Record<string, unknown>;
   sync_direction: CloudSyncDirection;
@@ -1677,6 +1678,8 @@ export interface SyncJournal {
   ec_max_file_size?: number | null;
   remote_dirs?: string[];
   local_dirs?: string[];
+  /** What the comparison left out (`CompareResult.leftOut`), for the result of a resumed run. Absent in older journals. */
+  left_out?: string[];
   direction: SyncDirection;
   retry_policy: RetryPolicy;
   verify_policy: VerifyPolicy;

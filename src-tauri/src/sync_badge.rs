@@ -305,6 +305,13 @@ pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
     }
 }
 
+/// What was left out of the folder `root` of a pair, as absolute paths. True
+/// for a link on this computer.
+struct LeftOut {
+    root: PathBuf,
+    paths: HashMap<PathBuf, bool>,
+}
+
 /// File sync state tracker with LRU eviction
 struct SyncStateTracker {
     /// Per-file sync states
@@ -317,10 +324,10 @@ struct SyncStateTracker {
     /// Registered sync root directories
     sync_roots: Vec<PathBuf>,
     /// What the last full scan of each folder pair (by its id, None for the
-    /// main configuration) left out: links, unreadable paths, names the server
-    /// holds twice. Two pairs may share a folder. True for a link on this
-    /// computer. Outside `states`, whose every entry a cycle marks as synced.
-    left_out: HashMap<Option<String>, HashMap<PathBuf, bool>>,
+    /// main configuration) left out, and the incremental passes since: links,
+    /// unreadable paths, names the server holds twice. Two pairs may share a
+    /// folder. Outside `states`, whose every entry a cycle marks as synced.
+    left_out: HashMap<Option<String>, LeftOut>,
     /// Max tracked files before LRU eviction
     max_entries: usize,
 }
@@ -386,32 +393,47 @@ impl SyncStateTracker {
         if status != SyncBadgeState::Synced.to_status_str() {
             return status;
         }
-        let left_out = || self.left_out.values().flatten();
-        if left_out().any(|(left, _)| path.starts_with(left)) {
+        let left_out = || self.left_out.values().flat_map(|left| left.paths.keys());
+        if left_out().any(|left| path.starts_with(left)) {
             SyncBadgeState::Ignored.to_status_str()
-        } else if left_out().any(|(left, _)| left.starts_with(path)) {
+        } else if left_out().any(|left| left.starts_with(path)) {
             "NOP"
         } else {
             status
         }
     }
 
-    /// Replace what the last full scan of `pair` left out.
-    fn set_left_out(&mut self, pair: Option<&str>, paths: HashMap<PathBuf, bool>) {
+    /// Replace what the last full scan of `pair`, on its folder `root`, left out.
+    fn set_left_out(&mut self, pair: Option<&str>, root: &Path, paths: HashMap<PathBuf, bool>) {
         let pair = pair.map(str::to_owned);
         if paths.is_empty() {
             self.left_out.remove(&pair);
         } else {
-            self.left_out.insert(pair, paths);
+            let root = root.to_path_buf();
+            self.left_out.insert(pair, LeftOut { root, paths });
         }
     }
 
-    /// Forget what was left out for a pair that is gone from `pairs`: no scan
-    /// of its own replaces it any more. The main configuration syncs only
-    /// while there are no pairs.
+    /// Add what an incremental pass of `pair` left out: it saw only the paths
+    /// that changed, so what the last full scan left out stays.
+    fn add_left_out(&mut self, pair: Option<&str>, root: &Path, paths: HashMap<PathBuf, bool>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.left_out.get_mut(&pair.map(str::to_owned)) {
+            Some(left) if left.root == root => left.paths.extend(paths),
+            _ => self.set_left_out(pair, root, paths),
+        }
+    }
+
+    /// Forget what was left out for a pair that is gone from `pairs`, or that
+    /// has another local folder there: no scan of its own replaces it any
+    /// more. The main configuration syncs only while there are no pairs.
     fn keep_left_out_of(&mut self, pairs: &[crate::cloud_pairs::CloudPathPair]) {
-        self.left_out.retain(|of, _| match of {
-            Some(id) => pairs.iter().any(|pair| pair.id == *id),
+        self.left_out.retain(|of, left| match of {
+            Some(id) => pairs
+                .iter()
+                .any(|pair| pair.id == *id && pair.local_path == left.root),
             None => pairs.is_empty(),
         });
     }
@@ -1169,15 +1191,39 @@ pub(crate) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// Paths relative to `root` as the tracker holds them ([`LeftOut`]).
+fn left_out_paths<'a>(root: &Path, paths: impl Iterator<Item = &'a str>) -> HashMap<PathBuf, bool> {
+    paths
+        .map(|path| root.join(path))
+        .map(|path| (path.clone(), is_link(&path)))
+        .collect()
+}
+
 /// Replace what the last full scan of a folder pair (None: the main
 /// configuration) left out, as paths relative to its folder `root`.
 pub fn set_left_out<'a>(pair: Option<&str>, root: &Path, paths: impl Iterator<Item = &'a str>) {
-    let paths: HashMap<PathBuf, bool> = paths
-        .map(|path| root.join(path))
-        .map(|path| (path.clone(), is_link(&path)))
-        .collect();
+    let paths = left_out_paths(root, paths);
     let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-    tracker.set_left_out(pair, paths);
+    tracker.set_left_out(pair, root, paths);
+}
+
+/// Add what an incremental pass of a folder pair left out
+/// ([`SyncStateTracker::add_left_out`]).
+pub(crate) fn add_left_out<'a>(
+    pair: Option<&str>,
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) {
+    let paths = left_out_paths(root, paths);
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.add_left_out(pair, root, paths);
+}
+
+/// What a file manager is told of `path`.
+#[cfg(test)]
+pub(crate) fn status_for_test(path: &Path) -> &'static str {
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.status_of(path)
 }
 
 /// The folder pairs were saved as `pairs`: see
@@ -1797,9 +1843,11 @@ mod tests {
         let mut tracker = SyncStateTracker::new();
         tracker.add_sync_root(root.clone());
         assert_eq!(tracker.status_of(&root), "OK", "setup: nothing left out");
-        tracker
-            .left_out
-            .insert(None, HashMap::from([(root.join("album/link"), true)]));
+        tracker.set_left_out(
+            None,
+            &root,
+            HashMap::from([(root.join("album/link"), true)]),
+        );
         for (path, status) in [
             ("", "NOP"),
             ("album", "NOP"),
@@ -1828,30 +1876,62 @@ mod tests {
         let left = || HashMap::from([(twice.clone(), false)]);
         let pair = |id: &str| crate::cloud_pairs::CloudPathPair {
             id: id.to_string(),
+            local_path: root.clone(),
             ..crate::cloud_pairs::CloudPathPair::from_legacy(&Default::default())
         };
         let album = root.join("album");
-        tracker.set_left_out(Some("one"), left());
-        tracker.set_left_out(Some("two"), HashMap::new());
+        tracker.set_left_out(Some("one"), &root, left());
+        tracker.set_left_out(Some("two"), &root, HashMap::new());
         assert_eq!(tracker.status_of(&album), "NOP", "the scan of the other");
         tracker.keep_left_out_of(&[pair("one"), pair("two")]);
         assert_eq!(tracker.status_of(&twice), "IGNORE", "both are still there");
-        tracker.set_left_out(Some("one"), HashMap::new());
+        tracker.set_left_out(Some("one"), &root, HashMap::new());
         assert_eq!(
             tracker.status_of(&album),
             "OK",
             "its own scan found it whole"
         );
 
-        tracker.set_left_out(Some("one"), left());
+        tracker.set_left_out(Some("one"), &root, left());
         tracker.keep_left_out_of(&[pair("two")]);
         assert_eq!(tracker.status_of(&album), "OK", "its pair is gone");
 
-        tracker.set_left_out(None, left());
+        tracker.set_left_out(None, &root, left());
         tracker.keep_left_out_of(&[]);
         assert_eq!(tracker.status_of(&album), "NOP", "no pairs: the main one");
         tracker.keep_left_out_of(&[pair("one")]);
         assert_eq!(tracker.status_of(&album), "OK", "pairs sync in its place");
+    }
+
+    /// A pair that is off, and moved to another folder, never scans the old
+    /// one again: what it left out there does not keep the emblem of the pair
+    /// that still syncs it.
+    #[test]
+    fn a_pair_moved_to_another_folder_takes_what_it_left_out_with_it() {
+        let root = PathBuf::from("/cloud");
+        let mut tracker = SyncStateTracker::new();
+        tracker.add_sync_root(root.clone());
+        let twice = root.join("twice.txt");
+        let left = || HashMap::from([(twice.clone(), false)]);
+        let pair = |id: &str, folder: &str| crate::cloud_pairs::CloudPathPair {
+            id: id.to_string(),
+            local_path: folder.into(),
+            enabled: false,
+            ..crate::cloud_pairs::CloudPathPair::from_legacy(&Default::default())
+        };
+        tracker.set_left_out(Some("one"), &root, left());
+        tracker.keep_left_out_of(&[pair("one", "/cloud"), pair("two", "/cloud")]);
+        assert_eq!(tracker.status_of(&twice), "IGNORE", "not moved: it stays");
+        tracker.keep_left_out_of(&[pair("one", "/elsewhere"), pair("two", "/cloud")]);
+        assert_eq!(tracker.status_of(&twice), "OK");
+        assert_eq!(tracker.status_of(&root), "OK");
+
+        // A pass on the new folder does not bring the old one's back.
+        tracker.set_left_out(Some("one"), &root, left());
+        let new = PathBuf::from("/elsewhere");
+        let link = HashMap::from([(new.join("link"), true)]);
+        tracker.add_left_out(Some("one"), &new, link);
+        assert_eq!(tracker.status_of(&twice), "OK");
     }
 }
 

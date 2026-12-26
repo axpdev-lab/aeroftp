@@ -8306,6 +8306,10 @@ pub struct SyncJournal {
     pub remote_dirs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_dirs: Option<Vec<String>>,
+    /// What the comparison left out ([`CompareReport::left_out`]): a resumed
+    /// run has no comparison, and names it in its result all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<String>>,
     /// Sync direction
     pub direction: CompareDirection,
     /// Retry policy used
@@ -8344,6 +8348,7 @@ impl SyncJournal {
             ec_max_file_size: None,
             remote_dirs: None,
             local_dirs: None,
+            left_out: None,
             direction,
             retry_policy,
             verify_policy,
@@ -14506,6 +14511,54 @@ mod tests {
         value.as_object_mut().unwrap().remove("resume_safe");
         let legacy: SyncJournal = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.resume_safe, None);
+    }
+
+    /// What the comparison left out comes back from the disk, and a journal
+    /// signed before that field stays as it was: read, checked and written
+    /// again, it carries no trace of it and its signature holds.
+    #[test]
+    fn a_journal_keeps_what_was_left_out_and_an_older_signature_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let holds = || {
+            let key = journal_signing_key_in(dir.path(), "/local", "/remote").unwrap();
+            verify_journal_signature_in(dir.path(), "/local", "/remote", &key).unwrap()
+        };
+        let load = || {
+            load_sync_journal_in(dir.path(), "/local", "/remote")
+                .unwrap()
+                .unwrap()
+        };
+        let path = dir.path().join(journal_filename("/local", "/remote"));
+        let mut older = serde_json::to_value(SyncJournal::new(
+            "/local".into(),
+            "/remote".into(),
+            CompareDirection::Bidirectional,
+            RetryPolicy::default(),
+            VerifyPolicy::default(),
+        ))
+        .unwrap();
+        assert!(older.as_object_mut().unwrap().remove("left_out").is_none());
+        save_sync_journal_in(dir.path(), &serde_json::from_value(older).unwrap()).unwrap();
+        for written in ["once", "again"] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("left_out"), "{written}: {text}");
+            assert_eq!(serde_json::to_string(&load()).unwrap(), text, "{written}");
+            assert!(holds(), "{written}");
+            assert_eq!(load().left_out, None, "{written}");
+            save_sync_journal_in(dir.path(), &load()).unwrap();
+        }
+
+        let mut journal = load();
+        journal.left_out = Some(vec!["album/link".into(), "photos".into()]);
+        for _ in 0..2 {
+            save_sync_journal_in(dir.path(), &journal).unwrap();
+            assert!(holds());
+            journal = load();
+            assert_eq!(
+                journal.left_out.as_deref().unwrap(),
+                ["album/link", "photos"]
+            );
+        }
     }
 
     /// The journal keeps what the comparison saw as the page sends it, "no

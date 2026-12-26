@@ -15207,6 +15207,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       uploadLimitKbps: readLimit('aerosync.bandwidth.upload'),
       downloadLimitKbps: readLimit('aerosync.bandwidth.download'),
       // GAP-9a: Maniac drops the journal and runs a post-sync verify sweep.
@@ -15514,6 +15515,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       // Maniac drops the journal and runs a post-sync verify sweep.
       journalEnabled: !opts.maniac,
       postSyncVerification: opts.maniac === true,
@@ -15673,6 +15675,7 @@ const App: React.FC = () => {
         retryPolicy: journal.retry_policy,
         versionedBackup: journal.backup_dir ? { dir: journal.backup_dir } : null,
         resumeJournal: journal,
+        leftOut: journal.left_out,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15686,6 +15689,7 @@ const App: React.FC = () => {
       errorCorrection: journal.ec_enabled ? { enabled: true, pct: journal.ec_pct ?? 0,
         ...(journal.ec_max_file_size != null ? { maxFileSize: journal.ec_max_file_size } : {}) } : null,
       resumeJournal: journal,
+      leftOut: journal.left_out,
       profileId: context.activeProfileId,
       requestedConnection,
     });
