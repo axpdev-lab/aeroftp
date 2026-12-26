@@ -112,7 +112,16 @@ impl CloudService {
             crate::transfer_bulk::bulk_directions(&provider.transfer_capabilities());
         match self.resolve_action(config, comparison, policy) {
             SyncAction::Upload if upload && comparison.local_info.is_some() => Some(true),
-            SyncAction::Download if download && comparison.remote_info.is_some() => Some(false),
+            // Disable native bulk downloads on packaged (MSIX) builds so every
+            // download goes through the destination-guarded, pre-install-proved
+            // single-file path (unpackaged MSI/NSIS/portable remains unchanged).
+            SyncAction::Download
+                if download
+                    && !self.use_packaged_download_guard()
+                    && comparison.remote_info.is_some() =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -368,9 +377,14 @@ impl CloudService {
             } else {
                 None
             };
+            let local_rel = comparison
+                .local_relative_path
+                .as_deref()
+                .unwrap_or(&comparison.relative_path);
             self.note_upload_ended(&comparison.relative_path, ended);
             self.settle_upload(
                 &comparison.relative_path,
+                local_rel,
                 &upload.local_path,
                 &config.local_folder,
                 upload_root_before,
