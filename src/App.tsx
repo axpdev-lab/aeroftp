@@ -2215,7 +2215,9 @@ const App: React.FC = () => {
   // Track if any transfer is active (for Logo animation)
   const hasQueueActivity = transferQueue.hasActiveTransfers;
   // Force stop mode: soft cancel was pressed, current file still transferring
-  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.items.some(i => i.status === 'transferring');
+  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.visibleItems.some(i => i.status === 'transferring');
+  // Stop acts on the queue of the account in the window alone.
+  const hasOwnQueueActivity = transferQueue.visibleItems.some(i => i.status === 'transferring' || i.status === 'pending');
 
   // T-FLATTEN-DESCENDANTS: typing `*` or `**` (alone, or followed by a name
   // filter) flattens the entire subtree under currentLocalPath. We keep the
@@ -14329,7 +14331,10 @@ const App: React.FC = () => {
   const cancelTransfer = async () => {
     stopCountRef.current += 1;
     stopAllCountRef.current += 1;
-    batchCancelledRef.current = true;
+    // The backend's Stop ends whatever runs. While that is a transfer another
+    // account left running, only what this one has waiting is stopped here.
+    const leaveRunning = !activeTransferRef.current && transferQueue.onlyOthersTransferNow();
+    if (!leaveRunning) batchCancelledRef.current = true;
     const cancelledPreflight = syncPreflightPendingRef.current;
     if (cancelledPreflight) {
       syncPreflightPendingRef.current = null;
@@ -14344,6 +14349,10 @@ const App: React.FC = () => {
     if (cancelledPreflight && !remoteSyncRunningRef.current
       && !batchOperationPendingRef.current && !activeTransferRef.current && !transferQueue.hasActiveTransfersNow()) {
       setDeltaEligibilityPrompt(null);
+      return;
+    }
+    if (leaveRunning) {
+      transferQueue.stopPending();
       return;
     }
     // If batch is paused by circuit breaker, resolve the pause promise
@@ -24451,12 +24460,12 @@ const App: React.FC = () => {
                       <button
                         data-testid={TID.toolbarCancelAll}
                         onClick={cancelTransfer}
-                        disabled={!syncPreflightPending && !remoteSyncRunningRef.current && !syncCancelling && !isForceStopMode && !hasActiveTransfer && !hasQueueActivity}
+                        disabled={!syncPreflightPending && !remoteSyncRunningRef.current && !syncCancelling && !isForceStopMode && !hasActiveTransfer && !hasOwnQueueActivity}
                         className={`px-3 py-1.5 rounded-lg text-sm flex items-center gap-1.5 transition-all ${syncCancelling
                           ? 'bg-red-500 text-white shadow-sm cursor-wait'
                           : isForceStopMode
                             ? 'bg-orange-500 hover:bg-orange-600 text-white shadow-sm hover:shadow-md animate-pulse'
-                            : (syncPreflightPending || remoteSyncRunningRef.current || hasActiveTransfer || hasQueueActivity)
+                            : (syncPreflightPending || remoteSyncRunningRef.current || hasActiveTransfer || hasOwnQueueActivity)
                               ? 'bg-red-500 hover:bg-red-600 text-white shadow-sm hover:shadow-md animate-pulse'
                               : 'bg-gray-200 dark:bg-gray-600 text-gray-400 dark:text-gray-500 cursor-not-allowed'
                           }`}

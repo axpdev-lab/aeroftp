@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
 import { useLatestCallback } from '../hooks/useLatestCallback';
 import { useLockNow } from '../hooks/useLockNow';
-import { useTransferEvents } from '../hooks/useTransferEvents';
+import { pushPendingFileEntry, useTransferEvents } from '../hooks/useTransferEvents';
 import type { LockScope } from '../utils/lockNow';
 import { buildJournalEntries, type JournalDescriptorFields } from '../utils/transferQueueJournal';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
@@ -22,6 +22,13 @@ vi.mock('@tauri-apps/api/event', () => ({
         listeners.set(name, handler);
         return Promise.resolve(() => undefined);
     },
+}));
+
+/** What the window was told: log lines, cards and refreshes. */
+const told = vi.hoisted(() => [] as string[]);
+vi.mock('./Transfer/TransferToastContainer', async original => ({
+    ...await original<object>(),
+    dispatchTransferToast: (state: { summary: { filename: string } } | null) => { told.push(state ? `toast ${state.summary.filename}` : 'no toast'); },
 }));
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -138,20 +145,23 @@ describe('the queue of an account', () => {
 });
 
 describe('a folder still running when another account comes in', () => {
-    /** What the window was told: log lines, cards and refreshes. */
-    const told: string[] = [];
-    const emit = (event_type: string, transfer_id: string, filename: string, path?: string) => act(async () => {
-        listeners.get('transfer_event')!({ payload: { event_type, transfer_id, filename, path, direction: 'download' } });
+    const emit = (event_type: string, transfer_id: string, filename: string, path?: string, more: object = {}) => act(async () => {
+        listeners.get('transfer_event')!({ payload: { event_type, transfer_id, filename, path, direction: 'download', ...more } });
     });
+    const batchStarted = (batch_id: string) => act(async () => {
+        listeners.get('transfer_batch_started')!({ payload: { batch_id, display_name: '2 files', direction: 'download', total: 2 } });
+    });
+    let hook: ReturnType<typeof useTransferEvents>;
 
     beforeEach(async () => {
         const quiet = { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null };
         const Window = () => {
             queue = useTransferQueue();
-            useTransferEvents({
+            hook = useTransferEvents({
                 t: (key: string) => key, activityLog: { updateEntry: () => told.push('log') }, humanLog: { logStart: () => told.push('log'), logRaw: () => told.push('log') },
                 transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => told.push('refresh'),
                 loadLocalFiles: () => told.push('refresh'), currentLocalPath: '/home/a', currentRemotePath: '/a',
+                onTransferStart: () => told.push('open'),
             } as unknown as Parameters<typeof useTransferEvents>[0]);
             return null;
         };
@@ -214,6 +224,184 @@ describe('a folder still running when another account comes in', () => {
         await change(() => queue.setAccount(BRUNO));
         await reach('dl-folder-3', 90, 91);
         expect(shown()).toEqual(['photos', 'f1', 'f2']);
+    });
+
+    /** Anna sends a file, and Bruno comes in before its `start` arrives. */
+    const sentBeforeTheSwitch = async (filename: string) => {
+        let row = '';
+        await change(() => { row = queue.addItem(filename, `/a/${filename}`, 1, 'download'); queue.startTransfer(row); });
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        return row;
+    };
+
+    it('gives a start that arrives after the switch to the row that asked for it', async () => {
+        const ofAnna = await sentBeforeTheSwitch('report');
+        let ofBruno = '';
+        await change(() => { ofBruno = queue.addItem('report', '/a/report', 1, 'download'); });
+        await emit('start', 'dl-1', 'report');
+        expect(told).toEqual([]);
+        await emit('complete', 'dl-1', 'report');
+        expect(told).toEqual([]);
+        expect(status(ofAnna)).toBe('completed');
+        expect(status(ofBruno), 'the row with the same name waits').toBe('pending');
+
+        await change(() => queue.startTransfer(ofBruno));
+        await emit('start', 'dl-2', 'report');
+        expect(told).toContain('log');
+        await emit('complete', 'dl-2', 'report');
+        expect(status(ofBruno)).toBe('completed');
+    });
+
+    it('gives a start with no row, sent before the switch, to the account that sent it', async () => {
+        pushPendingFileEntry(hook.pendingFileLogIds.current, 'notes', 'log of Anna');
+        await change(() => queue.setAccount(BRUNO));
+        let ofBruno = '';
+        await change(() => { ofBruno = queue.addItem('notes', '/b/notes', 1, 'download'); });
+        told.length = 0;
+        await emit('start', 'dl-1', 'notes');
+        await emit('complete', 'dl-1', 'notes');
+        expect(told).toEqual([]);
+        expect(status(ofBruno)).toBe('pending');
+    });
+
+    it('leaves the row of another account that is still being sent to that account', async () => {
+        const ofAnna = await sentBeforeTheSwitch('same');
+        pushPendingFileEntry(hook.pendingFileLogIds.current, 'same', 'log of Bruno');
+        await emit('start', 'dl-1', 'same');
+        expect(told).toContain('open');
+        await emit('complete', 'dl-1', 'same');
+        expect(status(ofAnna)).toBe('transferring');
+    });
+
+    it('tells the window of the next account nothing about a batch that starts late', async () => {
+        let rows: string[] = [];
+        await change(() => { rows = queue.addItems(['f0', 'f1'].map(filename => ({ filename, path: `/a/${filename}`, size: 1, type: 'download' as const }))); });
+        hook.registerFileBatchRows('dl-files-1', rows);
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        await batchStarted('dl-files-1');
+        await emit('start', 'dl-files-1', '2 files');
+        await emit('file_start', 'dl-files-1-0', 'f0', '/a/f0');
+        await emit('file_complete', 'dl-files-1-0', 'f0', '/a/f0');
+        expect(told).toEqual([]);
+        expect(status(rows[0])).toBe('completed');
+
+        hook.registerFileBatchRows('dl-files-2', []);
+        await batchStarted('dl-files-2');
+        expect(told, 'its own batch is shown').toContain('toast 2 files');
+    });
+
+    it('does not settle a row of another account, nor a restored one, for a transfer with no row', async () => {
+        const ids = { waiting: '', restored: '' };
+        await change(() => { ids.waiting = queue.addItem('same', '/a/same', 1, 'download'); });
+        await change(() => queue.setAccount(BRUNO));
+        await change(() => { ids.restored = queue.addItem('same', '/b/same', 1, 'download', { restored: true }); });
+        await emit('start', 'dl-1', 'same');
+        expect(told).toContain('log');
+        await emit('complete', 'dl-1', 'same');
+        expect(status(ids.waiting)).toBe('pending');
+        expect(status(ids.restored)).toBe('pending');
+        await change(() => queue.setAccount(ANNA));
+        expect(status(ids.waiting)).toBe('pending');
+    });
+
+    it('knows whose folder it is after hundreds of other transfers, running or ended', async () => {
+        await change(() => { queue.startTransfer(queue.addItem('photos', '/a/photos', 0, 'download')); });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await act(async () => {
+            for (let n = 0; n < 300; n += 1) {
+                const payload = { transfer_id: `dl-${n}`, filename: `x${n}`, direction: 'download' };
+                listeners.get('transfer_event')!({ payload: { ...payload, event_type: 'start' } });
+                if (n % 2) listeners.get('transfer_event')!({ payload: { ...payload, event_type: 'complete' } });
+            }
+        });
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        await reach('dl-folder-1', 1, 1);
+        await emit('file_skip', 'dl-folder-1', 'f2', '/a/photos/f2');
+        expect(shown()).toEqual([]);
+        expect(told).toEqual([]);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['photos', 'f1', 'f2']);
+    });
+
+    describe('what is shown or done later', () => {
+        beforeEach(() => { vi.useFakeTimers(); });
+        afterEach(() => { vi.useRealTimers(); });
+        const later = () => act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        const progress = (filename: string, transferred: number, total_files?: number) => ({
+            progress: { transfer_id: 'x', filename, transferred, total: 9, percentage: 0, speed_bps: 1, eta_seconds: 0, direction: 'download', total_files },
+        });
+        const folderOfAnna = async () => {
+            await change(() => { queue.startTransfer(queue.addItem('photos', '/a/photos', 0, 'download')); });
+            await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+            await emit('progress', 'dl-folder-1', 'photos', '/a/photos', progress('photos', 1, 9));
+            await reach('dl-folder-1', 1, 2);
+        };
+
+        it('is not for the next account when it was due before the switch', async () => {
+            await folderOfAnna();
+            await emit('file_complete', 'dl-folder-1-1', 'f1', '/a/photos/f1');
+            await emit('start', 'ul-1', 'up', undefined, { direction: 'upload' });
+            await emit('complete', 'ul-1', 'up', undefined, { direction: 'upload' });
+            await change(() => queue.setAccount(BRUNO));
+            told.length = 0;
+            await later();
+            expect(told).toEqual([]);
+        });
+
+        it('is not for the next account when a transfer of the one before ends', async () => {
+            await folderOfAnna();
+            await change(() => { queue.startTransfer(queue.addItem('up', '/a/up', 1, 'upload')); });
+            await change(() => queue.setAccount(BRUNO));
+            told.length = 0;
+            await emit('file_complete', 'dl-folder-1-2', 'f2', '/a/photos/f2');
+            await emit('start', 'ul-1', 'up', undefined, { direction: 'upload' });
+            await emit('complete', 'ul-1', 'up', undefined, { direction: 'upload' });
+            await emit('complete', 'dl-folder-1', 'photos', '/a/photos');
+            await later();
+            expect(told).toEqual([]);
+        });
+
+        it('leaves the card of the window alone, and gives a folder its card back', async () => {
+            await emit('start', 'dl-7', 'other of Anna');
+            await folderOfAnna();
+            await change(() => queue.setAccount(BRUNO));
+            await emit('start', 'dl-folder-9', 'of Bruno', '/b');
+            await emit('progress', 'dl-folder-9', 'of Bruno', '/b', progress('of Bruno', 1, 9));
+            await emit('error', 'dl-7', 'other of Anna');
+            await emit('progress', 'dl-folder-1', 'photos', '/a/photos', progress('photos', 2, 9));
+            told.length = 0;
+            await emit('file_start', 'dl-folder-9-1', 'b1', '/b/b1');
+            expect(told, 'the card goes on after an error of the other account').toContain('toast of Bruno');
+            await emit('complete', 'dl-folder-9', 'of Bruno', '/b');
+            await emit('progress', 'dl-folder-1', 'photos', '/a/photos', progress('photos', 3, 9));
+            await later();
+            expect(told, 'and still goes away').toContain('no toast');
+            expect(told).not.toContain('toast photos');
+
+            await change(() => queue.setAccount(ANNA));
+            await emit('progress', 'dl-folder-1', 'photos', '/a/photos', progress('photos', 4, 9));
+            told.length = 0;
+            await emit('progress', 'dl-folder-1-2', 'f2', '/a/photos/f2', progress('f2', 5));
+            expect(told).toContain('toast photos');
+            expect(told).not.toContain('toast f2');
+        });
+    });
+
+    it('does not let a server copy of another account hold the card', async () => {
+        const copy = { direction: 'server-copy' };
+        await emit('start', 'cp-1', 'big', '/a/big', copy);
+        expect(told, 'setup: the copy has the card').toContain('toast big');
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        await emit('progress', 'cp-1', 'big', '/a/big', { ...copy, progress: { transferred: 1, total: 2, percentage: 50 } });
+        expect(told).toEqual([]);
+        await emit('start', 'dl-1', 'of Bruno');
+        expect(told).toContain('toast of Bruno');
+        await emit('complete', 'cp-1', 'big', '/a/big', copy);
+        expect(told).not.toContain('toast big');
     });
 
     it('keeps the rows a batch adds late for the account it started for', async () => {
@@ -401,6 +589,68 @@ describe('App', () => {
             ['save_transfer_queue_journal_cmd', BRUNO, 200, ['bruno']],
             ['clear_transfer_queue_journal_cmd', 3, 300, undefined],
         ]);
+    });
+
+    /** App's Stop, over the queue of the two accounts. */
+    async function stop(activeTransfer: object | null = null) {
+        const calls: string[] = [];
+        const ref = <T,>(current: T) => ({ current });
+        const flags = { batchCancelledRef: ref(false), cancelLevelRef: ref(0), stopCountRef: ref(0) };
+        const press = await compile(block('  const cancelTransfer = async () =>', '  // Circuit breaker: attempt reconnection'), 'cancelTransfer', {
+            ...flags, stopAllCountRef: ref(0), syncPreflightPendingRef: ref(null), syncRefreshAbortRef: ref(null), loadLocalWaitersRef: ref(new Set()),
+            remoteSyncRunningRef: ref(false), batchOperationPendingRef: ref(null), activeTransferRef: ref(activeTransfer), batchResumeResolverRef: ref(null),
+            syncCancelPendingRef: ref(null), setSyncPreflightPending: vi.fn(), setDeltaEligibilityPrompt: vi.fn(), setIsBatchPaused: vi.fn(),
+            setBatchPauseReason: vi.fn(), setSyncCancelling: vi.fn(), setActiveTransfer: vi.fn(), dispatchTransferToast: vi.fn(),
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
+            invoke: async (command: string) => { calls.push(command); },
+        });
+        return { calls, flags, press: () => act(async () => { await press(); }) };
+    }
+
+    it('stops the transfers of the account in the window, never one another account left running', async () => {
+        const ids = await brunoAfterAnna();
+        let waiting = '';
+        await change(() => {
+            waiting = queue.addItem('of Bruno', '/b', 1, 'upload');
+        });
+        const { calls, flags, press } = await stop();
+        await press();
+        await press();
+        expect(calls).toEqual([]);
+        expect(flags.batchCancelledRef.current).toBe(false);
+        expect(flags.stopCountRef.current).toBe(2);
+        expect(queue.getItemNow(waiting)).toMatchObject({ status: 'error', cancelled: true });
+        expect(status(ids.running)).toBe('transferring');
+        expect(status(ids.restored)).toBe('pending');
+        const fields = (filename: string): JournalDescriptorFields => ({ direction: 'upload', local_path: '/l', remote_path: '/r', profile_id: 'p', filename, size: 1, is_folder: false });
+        const journal = () => buildJournalEntries(queue.items.filter(item => item.account === ANNA),
+            new Map([[ids.running, fields('running')], [ids.restored, fields('restored')]])).map(entry => entry.id);
+        expect(journal(), 'both are still there to resume').toEqual([ids.restored, ids.running]);
+
+        // Back on Anna, the same button stops hers.
+        await change(() => queue.setAccount(ANNA));
+        const hers = await stop();
+        await hers.press();
+        expect(hers.calls).toEqual(['stop_starting_transfers']);
+        expect(status(ids.restored)).toBe('error');
+        expect(status(ids.running)).toBe('transferring');
+        await hers.press();
+        expect(hers.calls).toEqual(['stop_starting_transfers', 'cancel_transfer']);
+        expect(status(ids.running)).toBe('error');
+    });
+
+    it('stops a transfer of the window that has no row', async () => {
+        await brunoAfterAnna();
+        const { calls, press } = await stop({ filename: 'no row' });
+        await press();
+        expect(calls).toEqual(['stop_starting_transfers']);
+    });
+
+    it('offers Stop and Force stop for the rows of the window alone', () => {
+        expect(app).toContain("cancelLevelRef.current === 1 && transferQueue.visibleItems.some(i => i.status === 'transferring')");
+        const button = block('onClick={cancelTransfer}', 'onClick={toggleSyncNavigation}');
+        expect(button.match(/\bhas\w*QueueActivity\b/g)).toEqual(['hasOwnQueueActivity', 'hasOwnQueueActivity']);
+        expect(app).toContain("const hasOwnQueueActivity = transferQueue.visibleItems.some(");
     });
 
     it('asks whose queue it is at every account change, and shows only that account', () => {

@@ -173,7 +173,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   const optRef = useRef(options);
   useLayoutEffect(() => { optRef.current = options; });
   const remoteRefreshAfterUpload = useRef(createDeferredRefresh(
-    () => { optRef.current.loadRemoteFiles(); },
+    () => { if (!followWindowAccount()) optRef.current.loadRemoteFiles(); },
     () => optRef.current.remoteRefreshStartedAt?.() ?? 0,
   ));
   useEffect(() => () => remoteRefreshAfterUpload.current.cancel(), []);
@@ -204,10 +204,18 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // so a child's remote path in file_error can be mapped onto the parent's
   // bound local destination on downloads. Released with the terminal paths.
   const aggregateRemoteRoots = useRef<Map<string, string>>(new Map());
-  // The account each transfer started for, by its event id. A folder adds a row
-  // for each file as the backend reaches it, also after another account came
-  // in: those rows are of the account that started the folder.
+  // The account each running transfer is for, by its event id: decided once,
+  // before its first event shows anything. A folder adds a row for each file as
+  // the backend reaches it, also after another account came in: those rows are
+  // of the account that started the folder, however many transfers began since.
   const transferAccounts = useRef<Map<string, number | null | undefined>>(new Map());
+  // The same for those that ended, for their late events: the latest 250.
+  const endedTransferAccounts = useRef<Map<string, number | null | undefined>>(new Map());
+  // The account of the log lines that were waiting for their transfer's
+  // `start` when another account came in: a start this late is still its own.
+  const pendingLogAccounts = useRef<Map<string, number | null | undefined>>(new Map());
+  // The account the card, its timers and the deferred refresh are for.
+  const cardAccount = useRef(options.transferQueue.rowAccount);
   // transfer_id -> logId of the failure line finalized for that transfer when
   // its invoke rejected before its `start` arrived (invoke-reject-before-start
   // race). Keyed by transfer ID so a same-named other transfer cannot
@@ -254,6 +262,53 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // ETA (completed-file bytes from here + in-flight lane partials, over the
   // summed current lane speed). Null until the first snapshot arrives.
   const toastBatchBytesRef = useRef<{ total: number; completed: number } | null>(null);
+
+  const resetToastLanes = useCallback(() => {
+    toastLaneAssignments.current.clear();
+    toastLanesRef.current.clear();
+    toastReservedLaneSlots.current = 0;
+    for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
+    toastLaneCleanupTimers.current.clear();
+    toastSpeedProfile.current = emptySpeedProfile();
+    toastProfileBytes.current = 0;
+    toastBatchBytesRef.current = null;
+    optRef.current.onBatchProgress?.(null);
+  }, []);
+
+  /** When another account is in the window, drop what was shown or scheduled
+   *  for the one before: its card, the timers and the refresh. True when it
+   *  did, so a timer that fires right then does nothing else. */
+  const followWindowAccount = useCallback((): boolean => {
+    const now = optRef.current.transferQueue.rowAccount;
+    const before = cardAccount.current;
+    if (now === before) return false;
+    cardAccount.current = now;
+    if (before === undefined) {
+      // What started before the first account was known is its own.
+      for (const accounts of [transferAccounts.current, endedTransferAccounts.current]) {
+        for (const [id, account] of accounts) if (account === undefined) accounts.set(id, now);
+      }
+      return false;
+    }
+    const waiting = [...pendingFileLogIds.current.values()].flat();
+    pendingLogAccounts.current = new Map(waiting.map(logId =>
+      [logId, pendingLogAccounts.current.has(logId) ? pendingLogAccounts.current.get(logId) : before]));
+    remoteRefreshAfterUpload.current.cancel();
+    if (clearToastTimer.current) clearTimeout(clearToastTimer.current);
+    clearToastTimer.current = null;
+    serverCopyCard.current = null;
+    serverCopyCards.current.clear();
+    activeToastBatchId.current = null;
+    toastSummaryRef.current = null;
+    streamingScanActive.current = false;
+    lastFileSpeedRef.current = 0;
+    resetToastLanes();
+    optRef.current.setActiveTransfer(null);
+    dispatchTransferToast(null);
+    return true;
+  }, [resetToastLanes]);
+  // Also with no event to come: the card must not stay for the next account.
+  useLayoutEffect(() => { followWindowAccount(); });
 
   useEffect(() => {
     // An ordinary transfer's card and active state, held back while a server
@@ -392,13 +447,84 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     const isGroupedToastTransfer = (transferId: string): boolean =>
       transferId.includes('folder') || transferId.includes('files');
 
-    /** The account of the transfer `transferId`, or a file of it, belongs to:
-     *  the one in the window when its start was not seen. */
-    const accountOfTransfer = (transferId: string) => {
-      for (const [id, account] of transferAccounts.current) {
-        if (transferId === id || transferId.startsWith(`${id}-`)) return account;
+    /** The account decided for the transfer `transferId`, or for the folder or
+     *  batch it is a file of. A legacy folder upload names its files
+     *  `ul-<folder id>-<n>`, so the folder's id need not come first. */
+    const decidedAccount = (transferId: string): { account: number | null | undefined } | null => {
+      const maps = [transferAccounts.current, endedTransferAccounts.current];
+      for (const accounts of maps) {
+        if (accounts.has(transferId)) return { account: accounts.get(transferId) };
       }
-      return optRef.current.transferQueue.rowAccount;
+      for (const accounts of maps) {
+        for (const [id, account] of accounts) if (transferId.includes(`${id}-`)) return { account };
+      }
+      return null;
+    };
+
+    /** The account the transfer `transferId`, or a file of it, belongs to: the
+     *  one in the window when none of its events was seen. */
+    const accountOfTransfer = (transferId: string) => {
+      const decided = decidedAccount(transferId);
+      return decided ? decided.account : optRef.current.transferQueue.rowAccount;
+    };
+
+    const keepEndedAccount = (transferId: string, account: number | null | undefined) => {
+      const ended = endedTransferAccounts.current;
+      ended.delete(transferId);
+      ended.set(transferId, account);
+      if (ended.size > 250) ended.delete(ended.keys().next().value!);
+    };
+
+    /** The queue row that asked for this transfer. Whoever sends a row marks it
+     *  transferring first, so such a row with no transfer yet is the one,
+     *  whatever account is in the window by now. Any other row with that name is
+     *  taken only from the transfer's own account, and never one restored from
+     *  an earlier session: that one waits for its Resume. */
+    const rowThatAsked = (data: TransferEvent, account: number | null | undefined, decided: boolean) => {
+      const { transferQueue } = optRef.current;
+      const named = (transferQueue.itemsNow ?? transferQueue.items).filter(item =>
+        item.filename === data.filename && item.type === data.direction && (!decided || item.account === account));
+      const taken = new Set(transferIdToQueueId.current.values());
+      return named.find(item => item.status === 'transferring' && !taken.has(item.id))
+        ?? named.find(item => item.account === account
+          && (item.status === 'transferring' || (item.status === 'pending' && !item.restored)));
+    };
+
+    /** Decide whose transfer this event is about, once, before the event shows
+     *  anything, and find the row of a `start`. */
+    const settleOwner = (data: TransferEvent) => {
+      const { event_type, transfer_id } = data;
+      const decided = decidedAccount(transfer_id);
+      const starts = event_type === 'start' || event_type === 'delete_start';
+      if (decided && event_type !== 'start') return undefined;
+      // The log line its sender opened says who sent it, with a row or without:
+      // the account in the window, unless the line was there before the switch.
+      const { rowAccount } = optRef.current.transferQueue;
+      const logId = peekPendingFileEntry(pendingFileLogIds.current, data.filename);
+      const sender = decided ?? (logId === undefined ? null
+        : { account: pendingLogAccounts.current.has(logId) ? pendingLogAccounts.current.get(logId) : rowAccount });
+      const account = sender ? sender.account : rowAccount;
+      const row = rowThatAsked(data, account, sender !== null);
+      if (!decided) {
+        const owner = row ? row.account : account;
+        // A file whose folder or batch was never seen has no end of its own to
+        // wait for: it goes with the ones kept in a limited number.
+        if (starts) transferAccounts.current.set(transfer_id, owner);
+        else keepEndedAccount(transfer_id, owner);
+      }
+      return event_type === 'start' ? row : undefined;
+    };
+
+    /** The transfer ended: from now on its account is kept for late events. */
+    const retireOwner = ({ event_type, transfer_id }: TransferEvent) => {
+      const ends = ['complete', 'error', 'cancelled', 'delete_complete', 'delete_cancelled', 'delete_error'].includes(event_type)
+        || (event_type === 'file_skip' && !isGroupedToastTransfer(transfer_id));
+      if (!ends && !endedTransferAccounts.current.has(transfer_id)) return;
+      const accounts = transferAccounts.current.has(transfer_id) ? transferAccounts.current : endedTransferAccounts.current;
+      if (!accounts.has(transfer_id)) return;
+      const account = accounts.get(transfer_id);
+      transferAccounts.current.delete(transfer_id);
+      keepEndedAccount(transfer_id, account);
     };
 
     const tryResolveToastBatchId = (transferId: string): string | null => {
@@ -464,11 +590,6 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       dispatchToast(toastState);
     };
 
-    const resetToastSpeedProfile = () => {
-      toastSpeedProfile.current = emptySpeedProfile();
-      toastProfileBytes.current = 0;
-    };
-
     /** Record one point of the toast transfer on the speed graph. `total` 0
      *  (size unknown) keeps the speed as a recent sample instead. */
     const recordToastProgress = (transferred: number, total: number, speedBps: number) => {
@@ -531,9 +652,19 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       }
     };
 
+    /** The transfer of the card ended: no card, nothing of it kept. */
+    const endToast = () => {
+      setActiveTransferUnlessCopying(null);
+      dispatchToast(null);
+      activeToastBatchId.current = null;
+      toastSummaryRef.current = null;
+      resetToastLanes();
+    };
+
     const scheduleLaneCleanup = (laneId: string) => {
       clearLaneCleanupTimer(laneId);
       const timer = setTimeout(() => {
+        if (followWindowAccount()) return;
         toastLanesRef.current.delete(laneId);
         toastLaneAssignments.current.delete(laneId);
         toastLaneCleanupTimers.current.delete(laneId);
@@ -547,6 +678,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (!data?.batch_id || !data.batch_id.includes('files')) {
         return;
       }
+      followWindowAccount();
+      if (accountOfTransfer(data.batch_id) !== optRef.current.transferQueue.rowAccount) return;
       if (clearToastTimer.current) {
         clearTimeout(clearToastTimer.current);
         clearToastTimer.current = null;
@@ -565,14 +698,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         path: transferIdToDisplayPath.current.get(data.batch_id),
       };
       toastSummaryRef.current = batchSummary;
-      toastLaneAssignments.current.clear();
-      toastLanesRef.current.clear();
-      toastReservedLaneSlots.current = 0;
-      for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
-      toastLaneCleanupTimers.current.clear();
-      resetToastSpeedProfile();
-      toastBatchBytesRef.current = null;
-      optRef.current.onBatchProgress?.(null);
+      resetToastLanes();
       optRef.current.onTransferStart?.();
       setActiveTransferUnlessCopying(batchSummary);
       dispatchToast({ summary: batchSummary });
@@ -583,6 +709,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     // aggregate ETA. Cross-profile uses a NoopSink so this never fires for it.
     const unlistenBatchProgress = listen<BatchProgressSnapshot>('transfer_batch_progress', (event) => {
       const snap = event.payload;
+      followWindowAccount();
       if (!snap || !activeToastBatchId.current) return;
       // Reject a snapshot from a different (e.g. concurrent or just-finished)
       // batch: the event is unkeyed at the channel level, so correlate on the
@@ -599,29 +726,25 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     // rows up to date, and tells the window nothing: no log line, card, notice
     // or refresh names a file of the previous account.
     const unlisten = listen<TransferEvent>('transfer_event', (event) => {
+      followWindowAccount();
       const live = optRef.current;
-      const { event_type, transfer_id } = event.payload;
-      if (event_type === 'start' || event_type === 'delete_start') {
-        transferAccounts.current.set(transfer_id, live.transferQueue.rowAccount);
-        if (transferAccounts.current.size > 250) {
-          const [oldest] = transferAccounts.current.keys();
-          transferAccounts.current.delete(oldest);
-        }
-      }
-      quiet = accountOfTransfer(transfer_id) !== live.transferQueue.rowAccount;
+      const row = settleOwner(event.payload);
+      quiet = accountOfTransfer(event.payload.transfer_id) !== live.transferQueue.rowAccount;
       if (quiet) optRef.current = quietOptions(live);
       try {
-        onTransferEvent(event);
+        onTransferEvent(event, row);
       } finally {
         optRef.current = live;
         quiet = false;
+        retireOwner(event.payload);
       }
     });
-    const onTransferEvent = (event: { payload: TransferEvent }) => {
+    const onTransferEvent = (event: { payload: TransferEvent }, queueItem: ReturnType<typeof settleOwner>) => {
       const { t, activityLog, humanLog, transferQueue, notify } = optRef.current;
       const setActiveTransfer = setActiveTransferUnlessCopying;
       const data = event.payload;
-      window.dispatchEvent(new CustomEvent<TransferEvent>(TRANSFER_EVENT_BRIDGE, { detail: data }));
+      // The Debug panel lists the file, and a sync run counts it: both are the window's.
+      if (!quiet) window.dispatchEvent(new CustomEvent<TransferEvent>(TRANSFER_EVENT_BRIDGE, { detail: data }));
 
       // Cross-profile transfers render progress *inside* CrossProfilePanel.
       // Log to Activity Log (the user wants traceability), but skip the floating
@@ -676,6 +799,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       // transfer's events update their own state but do not take the card.
       if (data.direction === 'server-copy') {
         const showCard = (summary: TransferProgress) => {
+          if (quiet) return;
           serverCopyCard.current = summary;
           serverCopyCards.current.set(summary.transfer_id, summary);
           optRef.current.setActiveTransfer(summary);
@@ -747,9 +871,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             path: serverCopyCards.current.get(data.transfer_id)?.path || data.progress.path || data.path,
           };
           // Only the copy that owns the card updates it; the others keep
-          // their count for when they get it back.
-          if (serverCopyCard.current?.transfer_id === data.transfer_id) showCard(summary);
-          else serverCopyCards.current.set(data.transfer_id, summary);
+          // their count for when they get it back. No copy owns it when the
+          // account of this one left the window and came back.
+          if (!serverCopyCard.current || serverCopyCard.current.transfer_id === data.transfer_id) showCard(summary);
+          else if (!quiet) serverCopyCards.current.set(data.transfer_id, summary);
         } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
           const logId = transferIdToLogId.current.get(data.transfer_id);
           if (logId) {
@@ -793,13 +918,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (data.event_type === 'start') {
         // Auto-open activity log on transfer start
         optRef.current.onTransferStart?.();
-        if (clearToastTimer.current) {
-          clearTimeout(clearToastTimer.current);
-          clearToastTimer.current = null;
-        }
-        // Clean up completed set and reset speed tracking for this new transfer
+        // Late progress of this id counts again.
         completedTransferIds.current.delete(data.transfer_id);
-        lastFileSpeedRef.current = 0;
         // Resolve a late `start` of a transfer whose failure was already
         // finalized (the invoke rejected first) BEFORE consuming any pending
         // registration: another same-named transfer's target and log entries
@@ -850,42 +970,38 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           logId = humanLog.logStart(data.direction === 'download' ? 'DOWNLOAD' : 'UPLOAD', { filename: displayName });
         }
         transferIdToLogId.current.set(data.transfer_id, logId);
-        activeToastBatchId.current = data.transfer_id;
-        toastSummaryRef.current = data.progress
-          ? { ...data.progress, path: data.progress.path || data.path }
-          : !isGroupedToastTransfer(data.transfer_id)
-            ? {
-              transfer_id: data.transfer_id,
-              filename: data.filename,
-              transferred: 0,
-              total: 0,
-              percentage: 0,
-              speed_bps: 0,
-              eta_seconds: 0,
-              direction: data.direction === 'upload' ? 'upload' : 'download',
-              path: displayName,
-            }
-          : null;
-        toastLaneAssignments.current.clear();
-        toastLanesRef.current.clear();
-        toastReservedLaneSlots.current = 0;
-        for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
-        toastLaneCleanupTimers.current.clear();
-        resetToastSpeedProfile();
-        toastBatchBytesRef.current = null;
-        optRef.current.onBatchProgress?.(null);
-        if (toastSummaryRef.current) {
-          setActiveTransfer(toastSummaryRef.current);
-          dispatchToast({ summary: toastSummaryRef.current });
-          emitToastState();
+        // The card and its state are the window's: a transfer of another
+        // account leaves them as they are.
+        if (!quiet) {
+          if (clearToastTimer.current) {
+            clearTimeout(clearToastTimer.current);
+            clearToastTimer.current = null;
+          }
+          lastFileSpeedRef.current = 0;
+          activeToastBatchId.current = data.transfer_id;
+          toastSummaryRef.current = data.progress
+            ? { ...data.progress, path: data.progress.path || data.path }
+            : !isGroupedToastTransfer(data.transfer_id)
+              ? {
+                transfer_id: data.transfer_id,
+                filename: data.filename,
+                transferred: 0,
+                total: 0,
+                percentage: 0,
+                speed_bps: 0,
+                eta_seconds: 0,
+                direction: data.direction === 'upload' ? 'upload' : 'download',
+                path: displayName,
+              }
+              : null;
+          resetToastLanes();
+          if (toastSummaryRef.current) {
+            setActiveTransfer(toastSummaryRef.current);
+            dispatchToast({ summary: toastSummaryRef.current });
+            emitToastState();
+          }
         }
 
-        // A row of the account in the window first: another one can have a row
-        // with the same name, and its own transfers started before.
-        const waiting = transferQueue.items.filter(i =>
-          i.filename === data.filename && (i.status === 'pending' || i.status === 'transferring'));
-        const queueItem = waiting.find(i => i.account === transferQueue.rowAccount) ?? waiting[0];
-        transferAccounts.current.set(data.transfer_id, queueItem ? queueItem.account : transferQueue.rowAccount);
         // A folder command (`-folder-`) and a file batch (`-files-`) start
         // a row for many files; every other `start` is one file's.
         if (data.transfer_id.includes('-folder-') || data.transfer_id.includes('-files-')) {
@@ -922,7 +1038,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         }
         // Track streaming scan state: if message contains "dirs queued", scan is still active
         const stillScanning = data.message?.includes('dirs queued') && !data.message?.includes('0 dirs queued');
-        streamingScanActive.current = !!stillScanning;
+        if (!quiet) streamingScanActive.current = !!stillScanning;
         // Notify ScanningToast
         // Folder deletes use two backend conventions: 'delete' (generic provider
         // delete, provider_commands.rs) and 'remote' (recursive FTP delete, lib.rs).
@@ -1171,26 +1287,32 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         // terminal set still holds its id: its file_start maps it again.
         const retiredChild = !transferIdToQueueId.current.has(data.transfer_id)
           && [...startedAggregateIds.current, ...endedAggregateIds.current].some(id => data.transfer_id.startsWith(`${id}-`));
-          if (!completedTransferIds.current.has(data.transfer_id) && !retiredChild) {
-            // Cancel any pending toast-clear timer (prevents flicker between
-            // consecutive files): a live transfer's progress only. A late one
-            // of an ended transfer left the completed toast on screen.
-            if (clearToastTimer.current) {
-              clearTimeout(clearToastTimer.current);
-              clearToastTimer.current = null;
-            }
-            // Track file-level speed regardless of throttle
-            if (!data.progress.total_files && data.progress.speed_bps > 0) {
-              lastFileSpeedRef.current = data.progress.speed_bps;
-            }
-            if (!data.progress.total_files) {
-              const fileQueueId = transferIdToQueueId.current.get(data.transfer_id);
-              if (fileQueueId) {
-                transferQueue.setProgress(fileQueueId, data.progress.percentage, data.progress.speed_bps);
-              }
-            }
-            // Signal App that a transfer is active (boolean only: no frequent re-renders)
-            setActiveTransfer(data.progress);
+        const running = !completedTransferIds.current.has(data.transfer_id) && !retiredChild;
+        if (running && !data.progress.total_files) {
+          const fileQueueId = transferIdToQueueId.current.get(data.transfer_id);
+          if (fileQueueId) {
+            transferQueue.setProgress(fileQueueId, data.progress.percentage, data.progress.speed_bps);
+          }
+        }
+        // The card is the window's: another account's transfer does not touch it.
+        if (running && !quiet) {
+          // Cancel any pending toast-clear timer (prevents flicker between
+          // consecutive files): a live transfer's progress only. A late one
+          // of an ended transfer left the completed toast on screen.
+          if (clearToastTimer.current) {
+            clearTimeout(clearToastTimer.current);
+            clearToastTimer.current = null;
+          }
+          // The account of a folder or batch still running came back to the
+          // window: the card is that transfer's again.
+          activeToastBatchId.current ??= [...startedAggregateIds.current]
+            .find(id => data.transfer_id === id || data.transfer_id.startsWith(`${id}-`)) ?? null;
+          // Track file-level speed regardless of throttle
+          if (!data.progress.total_files && data.progress.speed_bps > 0) {
+            lastFileSpeedRef.current = data.progress.speed_bps;
+          }
+          // Signal App that a transfer is active (boolean only: no frequent re-renders)
+          setActiveTransfer(data.progress);
           // Dispatch progress to isolated TransferToastContainer (no App re-render)
           if (data.progress.total_files) {
             refreshBatchSummary(data.progress);
@@ -1245,28 +1367,19 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       } else if (data.event_type === 'complete') {
         window.dispatchEvent(new CustomEvent(TRANSFER_BATCH_FINISHED_EVENT, { detail: data }));
         // Dismiss scanning toast when transfer completes and reset streaming scan state
-        streamingScanActive.current = false;
+        if (!quiet) streamingScanActive.current = false;
         optRef.current.onScanningUpdate?.({ active: false, folderName: '', message: '', operation: 'download' });
         markTransferTerminal(data.transfer_id);
         // Debounce toast dismiss: wait 500ms before clearing to prevent flicker
         // between consecutive file transfers. If a new progress event arrives first,
         // the timer is cancelled and the toast stays visible.
-        if (clearToastTimer.current) clearTimeout(clearToastTimer.current);
-        clearToastTimer.current = setTimeout(() => {
-          setActiveTransfer(null);
-          dispatchToast(null);
-          activeToastBatchId.current = null;
-          toastSummaryRef.current = null;
-          toastLaneAssignments.current.clear();
-          toastLanesRef.current.clear();
-          toastReservedLaneSlots.current = 0;
-          for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
-          toastLaneCleanupTimers.current.clear();
-          resetToastSpeedProfile();
-          toastBatchBytesRef.current = null;
-          optRef.current.onBatchProgress?.(null);
-          clearToastTimer.current = null;
-        }, 500);
+        if (!quiet) {
+          if (clearToastTimer.current) clearTimeout(clearToastTimer.current);
+          clearToastTimer.current = setTimeout(() => {
+            clearToastTimer.current = null;
+            if (!followWindowAccount()) endToast();
+          }, 500);
+        }
 
         let size = '';
         let time = '';
@@ -1309,8 +1422,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           (orphanLogId) => activityLog.updateEntry(orphanLogId, { status: 'success', message: formattedMessage })
         );
 
-        if (data.direction === 'upload') remoteRefreshAfterUpload.current.schedule();
-        else if (data.direction === 'download') optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
+        if (data.direction === 'upload') {
+          if (!quiet) remoteRefreshAfterUpload.current.schedule();
+        } else if (data.direction === 'download') optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
 
         // Keep the storage "used" figure live after a transfer. `total` is a
         // byte count for single-file transfers and a FILE COUNT for folder
@@ -1320,18 +1434,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const bytes = prog && prog.total_files == null && prog.total > 0 ? prog.total : 0;
         optRef.current.onTransferComplete?.({ direction: data.direction, bytes });
       } else if (data.event_type === 'error') {
-        setActiveTransfer(null);
-        dispatchToast(null);
-        activeToastBatchId.current = null;
-        toastSummaryRef.current = null;
-        toastLaneAssignments.current.clear();
-        toastLanesRef.current.clear();
-        toastReservedLaneSlots.current = 0;
-        for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
-        toastLaneCleanupTimers.current.clear();
-        resetToastSpeedProfile();
-        toastBatchBytesRef.current = null;
-        optRef.current.onBatchProgress?.(null);
+        if (!quiet) endToast();
 
         const loc = data.direction === 'remote' ? t('browser.remote') : t('browser.local');
         // An error without a preceding `start` still knows the caller's real
@@ -1422,20 +1525,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         }
       } else if (data.event_type === 'cancelled') {
         window.dispatchEvent(new CustomEvent(TRANSFER_BATCH_FINISHED_EVENT, { detail: data }));
-        streamingScanActive.current = false;
+        if (!quiet) streamingScanActive.current = false;
         optRef.current.onScanningUpdate?.({ active: false, folderName: '', message: '', operation: 'download' });
-        setActiveTransfer(null);
-        dispatchToast(null);
-        activeToastBatchId.current = null;
-        toastSummaryRef.current = null;
-        toastLaneAssignments.current.clear();
-        toastLanesRef.current.clear();
-        toastReservedLaneSlots.current = 0;
-        for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
-        toastLaneCleanupTimers.current.clear();
-        resetToastSpeedProfile();
-        toastBatchBytesRef.current = null;
-        optRef.current.onBatchProgress?.(null);
+        if (!quiet) endToast();
 
         const cancelledMsg = t('transfer.cancelledByUser');
 
@@ -1591,6 +1683,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       // file_start (a batch's preflight) finds it by the bare id.
       singleFileTransferIds.current.add(`${batchId}-${index}`);
     });
+    // Its rows say whose batch it is, before any of its events.
+    const first = queueIds.length > 0 ? optRef.current.transferQueue.getItemNow?.(queueIds[0]) : undefined;
+    if (first) transferAccounts.current.set(batchId, first.account);
   }, []);
 
   // Payload completion is not final when a caller still owes a privacy

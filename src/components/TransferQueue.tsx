@@ -886,9 +886,13 @@ export const useTransferQueue = () => {
     const withAccount = (options?: AddItemOptions): AddItemOptions =>
         ({ ...options, account: options?.account ?? rowAccountRef.current });
 
+    /** Whether the row is of the account transfers start for now: the one in the
+     *  window, or while the next is not known yet, the last one. */
+    const isOfRowAccount = (item: TransferItem) => item.account === rowAccountRef.current;
+
     /** Apply `change`, which keeps every row, to the account's rows alone. */
-    const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[]) => {
-        const changed = new Map(change(prev.filter(isMine)).map(item => [item.id, item]));
+    const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[], mine = isMine) => {
+        const changed = new Map(change(prev.filter(mine)).map(item => [item.id, item]));
         return prev.map(item => changed.get(item.id) ?? item);
     };
 
@@ -1032,12 +1036,19 @@ export const useTransferQueue = () => {
 
     // Soft cancel: stop only pending items, let current transfer finish
     const stopPending = () => {
-        setItems(prev => stopItemsHelper(prev, ['pending'], 'Stopped by user'));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending'], 'Stopped by user'), isOfRowAccount));
     };
 
     // Hard cancel: stop everything including current transfer
     const stopAll = () => {
-        setItems(prev => stopItemsHelper(prev, ['pending', 'transferring'], 'Stopped by user'));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending', 'transferring'], 'Stopped by user'), isOfRowAccount));
+    };
+
+    /** Whether every row transferring now is of an account that is not in the
+     *  window: the backend's Stop, which stops whatever runs, would stop those. */
+    const onlyOthersTransferNow = () => {
+        const running = itemsRef.current.filter(item => item.status === 'transferring');
+        return running.length > 0 && !running.some(isOfRowAccount);
     };
 
     const removeItem = (id: string) => {
@@ -1125,6 +1136,8 @@ export const useTransferQueue = () => {
         /** Every row, also of an account that is not in the window: its running
          *  transfers go on, and its journal keeps them. */
         items,
+        /** The same rows as of this moment, also before the next render. */
+        get itemsNow() { return itemsRef.current; },
         /** The rows of the account in the window: what is shown. */
         visibleItems,
         account,
@@ -1151,6 +1164,7 @@ export const useTransferQueue = () => {
         clearCompleted,
         stopPending,
         stopAll,
+        onlyOthersTransferNow,
         removeItem,
         getItemNow,
         retryItem,
