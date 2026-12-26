@@ -17,11 +17,14 @@ use crate::credential_store::CredentialStore;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
-/// Mutex to prevent concurrent journal writes from corrupting the file.
-static QUEUE_JOURNAL_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Held while the journals are read or written. It guards the directories whose
+/// last load was of an account: the queue of a window without accounts passed on
+/// there, and a save of it that comes later would bring its rows back.
+static QUEUE_JOURNAL_WRITE_LOCK: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -134,7 +137,7 @@ fn old_shared_file(dir: &Path) -> PathBuf {
     dir.join("queue.json")
 }
 
-fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
+fn lock_writes() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
     QUEUE_JOURNAL_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -209,31 +212,43 @@ fn owners_in(store: &CredentialStore, profile: &str) -> Result<Vec<i64>, String>
     )
 }
 
-/// Take the file an older version reads away from it, and return the rows still
-/// to hand out with the file that now holds them. The rename comes first: from
-/// there on, stopped at any point, only this version finds them.
+/// Take the file an older version reads away from it. The rename comes before
+/// any copy: from there on, stopped at any point, only this version finds the
+/// rows. Unreadable, it stays with the version that wrote it.
+fn rename_old_file(dir: &Path) -> Result<(), String> {
+    let (old, renamed) = (old_shared_file(dir), renamed_old_file(dir));
+    if !old.exists() || renamed.exists() || read_other_journal(&old).is_none() {
+        return Ok(());
+    }
+    std::fs::rename(&old, &renamed).map_err(|e| format!("Take over the old transfer queue: {e}"))
+}
+
+fn renamed_old_file(dir: &Path) -> PathBuf {
+    dir.join("queue-old-since.json")
+}
+
+/// The rows of older versions still to hand out, with the file that holds them.
+/// An older version can be opened again while rows wait for their account: what
+/// it left is added to them.
 fn take_old_file(dir: &Path) -> Result<(PathBuf, Vec<TransferQueueJournalEntry>), String> {
-    let (old, taken) = (old_shared_file(dir), dir.join("queue-old.json"));
-    let Some(mut rows) = read_other_journal(&taken) else {
-        return Ok((taken, Vec::new()));
+    let (waiting, renamed) = (dir.join("queue-old.json"), renamed_old_file(dir));
+    let Some(mut rows) = read_other_journal(&waiting) else {
+        return Ok((waiting, Vec::new()));
     };
-    if !old.exists() {
-        return Ok((taken, rows));
+    // Twice: a load that was stopped can have left a renamed one.
+    for _ in 0..2 {
+        rename_old_file(dir)?;
+        if !renamed.exists() {
+            break;
+        }
+        let Some(more) = read_other_journal(&renamed) else {
+            break;
+        };
+        add_missing(&mut rows, more);
+        write_journal(&waiting, rows.clone())?;
+        write_journal(&renamed, Vec::new())?;
     }
-    // Unreadable, it stays with the version that wrote it.
-    let Some(left_since) = read_other_journal(&old) else {
-        return Ok((taken, rows));
-    };
-    if rows.is_empty() {
-        std::fs::rename(&old, &taken)
-            .map_err(|e| format!("Take over the old transfer queue: {e}"))?;
-        return Ok((taken, left_since));
-    }
-    // An older version was opened again while rows waited for their account.
-    add_missing(&mut rows, left_since);
-    write_journal(&taken, rows.clone())?;
-    write_journal(&old, Vec::new())?;
-    Ok((taken, rows))
+    Ok((waiting, rows))
 }
 
 fn add_missing(
@@ -245,6 +260,16 @@ fn add_missing(
             rows.push(row);
         }
     }
+}
+
+/// Whether two rows are one transfer, whatever became of it in between. The id
+/// alone does not say it: the window counts from 1 again at every start.
+fn same_transfer(a: &TransferQueueJournalEntry, b: &TransferQueueJournalEntry) -> bool {
+    a.id == b.id
+        && a.direction == b.direction
+        && a.local_path == b.local_path
+        && a.remote_path == b.remote_path
+        && a.profile_id == b.profile_id
 }
 
 /// Give the rows of the file every account shared up to 4.2.9 to who they
@@ -296,19 +321,21 @@ fn hand_out_old_rows(
         }
     }
     let (refused, passed) = (unclear.len(), local.len());
-    mine.retain(|row| !local.contains(row));
+    // Passed by a load that was stopped, one can have gone on since: the file of
+    // the window says how it is now.
+    mine.retain(|row| !local.iter().any(|now| same_transfer(row, now)));
     mine.append(&mut local);
 
     // Where the rows go first, and the files they come from last: stopped in
     // between, the next load finds them in both and takes them once.
-    if *mine != before {
-        write_journal(&own_file(dir, owner), mine.clone())?;
-    }
     if refused > 0 {
         let aside = dir.join("queue-set-aside.json");
         let mut kept = read_journal(&aside)?;
         add_missing(&mut kept, unclear);
         write_journal(&aside, kept)?;
+    }
+    if *mine != before {
+        write_journal(&own_file(dir, owner), mine.clone())?;
     }
     if others != rows {
         write_journal(&taken, others)?;
@@ -347,10 +374,15 @@ fn load_for(
     dir: &Path,
     owner: Option<Owner>,
 ) -> Result<RestoredQueue, String> {
-    let _lock = lock_writes();
+    let mut passed_on = lock_writes();
     let mut entries = read_journal(&own_file(dir, owner))?;
     drop_orphans(conn, dir)?;
     let (refused, local) = hand_out_old_rows(conn, owners_of, dir, owner, &mut entries)?;
+    if owner.is_some() {
+        passed_on.insert(dir.to_path_buf());
+    } else {
+        passed_on.remove(dir);
+    }
     Ok(RestoredQueue {
         account: owner.map(|owner| owner.id),
         created: owner.map(|owner| owner.created),
@@ -367,13 +399,17 @@ fn save_for(
     owner: Option<Owner>,
     entries: Vec<TransferQueueJournalEntry>,
 ) -> Result<(), String> {
-    let _lock = lock_writes();
+    let passed_on = lock_writes();
     if let Some(owner) = owner {
         // Deleted, or replaced by an import, with its transfers still in the
         // window: nobody can have them, least of all who has its id now.
         if Owner::of(conn, owner.id)? != Some(owner) {
             return Err("USER_NOT_FOUND".to_string());
         }
+    } else if passed_on.contains(dir) {
+        // Sent before the window knew of its account. The window has the rows,
+        // and saves them for that account.
+        return Err("The transfer queue passed to an account".to_string());
     }
     let path = own_file(dir, owner);
     read_journal(&path)?;
@@ -609,7 +645,7 @@ mod tests {
         for stopped in [false, true] {
             if stopped {
                 // The account's journal was written, the other one not removed.
-                bench.save(None, rows.clone());
+                write_journal(&bench.path("queue-local.json"), rows.clone()).unwrap();
                 let mut own = rows.clone();
                 own.push(entry("own", Pending, Some("p1")));
                 bench.save(Some(1), own);
@@ -621,6 +657,65 @@ mod tests {
             assert_eq!(bench.files(), ["queue-1-100.json"]);
         }
         assert_eq!(bench.restore(1).local, 0);
+    }
+
+    /// Stopped halfway, and a transfer that passed ended meanwhile: it came back
+    /// as one to resume. A row of an earlier start can have the same id.
+    #[test]
+    fn a_transfer_that_ended_during_a_stopped_handover_is_not_offered_again() {
+        let bench = Bench::new();
+        bench.sql("DELETE FROM users WHERE id = 2");
+        let mut earlier = entry("transfer-1", Failed, Some("p1"));
+        earlier.local_path = "/tmp/of an earlier start".into();
+        let runs = entry("transfer-1", InProgress, Some("p1"));
+        bench.save(Some(1), vec![earlier.clone(), runs.clone()]);
+        let mut ended = runs;
+        ended.status = Completed;
+        bench.save(None, vec![ended.clone()]);
+        let queue = bench.restore(1);
+        assert_eq!(queue.entries, [earlier, ended]);
+        assert_eq!(queue.local, 1);
+    }
+
+    /// Nothing passes while the rows to set aside cannot be: what the window
+    /// clears meanwhile would come back from the account's journal.
+    #[test]
+    fn a_handover_that_cannot_set_rows_aside_passes_none() {
+        let bench = Bench::new();
+        bench.sql("DELETE FROM users WHERE id = 2");
+        bench.save(None, vec![entry("early", Pending, Some("p1"))]);
+        let old = vec![entry("quick", Pending, None)];
+        write_journal(&old_shared_file(bench.dir.path()), old).unwrap();
+        std::fs::write(bench.path("queue-set-aside.json"), b"{").unwrap();
+        bench.try_load(Some(1)).unwrap_err();
+        assert!(!bench.path("queue-1-100.json").exists());
+
+        // Its rows are still of nobody, and so is what the window saves.
+        bench.save(None, vec![]);
+        std::fs::remove_file(bench.path("queue-set-aside.json")).unwrap();
+        assert_eq!(bench.load(1), (vec![], 1));
+    }
+
+    /// The window sends its saves without waiting: one from before the account
+    /// can arrive after its queue passed, and would be passed again.
+    #[test]
+    fn a_late_save_without_account_does_not_bring_its_rows_back() {
+        let bench = Bench::new();
+        bench.sql("DELETE FROM users WHERE id = 2");
+        let early = vec![entry("early", Pending, Some("p1"))];
+        // An account nobody loaded yet does not stop a window without one.
+        bench.save(None, early.clone());
+        assert_eq!(bench.load(1), (vec!["early".into()], 0));
+        bench.save(Some(1), vec![]);
+        save_for(&bench.conn, bench.dir.path(), None, early.clone()).unwrap_err();
+        assert_eq!(bench.load(1), (vec![], 0));
+        assert_eq!(bench.files(), Vec::<String>::new());
+
+        // Without accounts again, the window has a queue of its own again.
+        bench.sql("DELETE FROM users WHERE id = 1");
+        bench.try_load(None).unwrap();
+        bench.save(None, early);
+        assert_eq!(bench.ids_in("queue-local.json"), ["early"]);
     }
 
     #[test]
@@ -705,6 +800,31 @@ mod tests {
         // The older version was opened meanwhile and left a row of its own.
         write_journal(&old, vec![waits, entry("since", Pending, Some("p2"))]).unwrap();
         assert_eq!(bench.load(2), (vec!["waits".into(), "since".into()], 0));
+        assert_eq!(bench.files(), ["queue-2-200.json"]);
+    }
+
+    /// Opened again while rows wait, it leaves a second file. Its rows were
+    /// copied before it went, and a load stopped in between left them to both.
+    #[test]
+    fn an_older_version_opened_again_finds_no_row_of_a_stopped_move() {
+        let bench = Bench::new();
+        let row = |id: &str| entry(id, Pending, Some("p2"));
+        let old = old_shared_file(bench.dir.path());
+        write_journal(&old, vec![row("waits")]).unwrap();
+        assert_eq!(bench.load(1), (vec![], 0));
+
+        write_journal(&old, vec![row("since")]).unwrap();
+        rename_old_file(bench.dir.path()).unwrap();
+        assert!(!old.exists(), "stopped before the copy");
+        assert_eq!(bench.ids_in("queue-old.json"), ["waits"]);
+        assert_eq!(bench.load(1), (vec![], 0));
+        assert_eq!(bench.ids_in("queue-old.json"), ["waits", "since"]);
+
+        // Stopped after the copy, and the older version was opened once more.
+        write_journal(&renamed_old_file(bench.dir.path()), vec![row("since")]).unwrap();
+        write_journal(&old, vec![row("third")]).unwrap();
+        let all = ["waits", "since", "third"].map(String::from).to_vec();
+        assert_eq!(bench.load(2), (all, 0));
         assert_eq!(bench.files(), ["queue-2-200.json"]);
     }
 
@@ -796,7 +916,12 @@ mod tests {
     /// The files of nobody in particular do not hold an account's queue back.
     #[test]
     fn an_old_queue_that_cannot_be_read_is_left_alone() {
-        for name in ["queue.json", "queue-old.json", "queue-local.json"] {
+        for name in [
+            "queue.json",
+            "queue-old.json",
+            "queue-old-since.json",
+            "queue-local.json",
+        ] {
             let bench = Bench::new();
             bench.save(Some(1), vec![entry("own", Pending, Some("p1"))]);
             std::fs::write(bench.path(name), b"{").unwrap();
