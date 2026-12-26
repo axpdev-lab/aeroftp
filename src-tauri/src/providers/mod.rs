@@ -3946,6 +3946,13 @@ pub trait StorageProvider: Send + Sync {
         if self.provider_type() != ProviderType::GooglePhotos {
             return self.upload(local_path, remote_path, on_progress).await;
         }
+        // The library keeps one item per content, so only an album can get a
+        // photo that is already there.
+        if !remote_path.trim_matches('/').contains('/') {
+            return Err(ProviderError::NotSupported(
+                "Google Photos copies a photo only into an album, as in /Album/photo.jpg".into(),
+            ));
+        }
         // batchCreate can acknowledge an existing photo. Confirm that a
         // previously absent name actually appeared in the requested album.
         match self.stat(remote_path).await {
@@ -8596,6 +8603,11 @@ mod non_recursive_delete_tests {
             .await
             .is_err());
         assert_eq!(p.calls, ["stat", "upload", "stat"]);
+
+        p.calls.clear();
+        let outside = p.upload_copy("local", "/photo.jpg", None).await;
+        assert!(matches!(outside, Err(ProviderError::NotSupported(_))));
+        assert!(p.calls.is_empty(), "{:?}", p.calls);
     }
 
     #[async_trait]

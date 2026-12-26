@@ -41,7 +41,11 @@ export const tabConnectFolder = (
 /** `start` as a change of folder on a session already open, which may stand in the folder that is gone. */
 export const startFolderToEnter = (start: string | null, protocol: string | undefined, login?: string): string => {
     if ((protocol === 'ftp' || protocol === 'ftps') && !start?.startsWith('/')) {
-        if (!login?.startsWith('/')) throw new Error('FTP login folder unavailable');
+        // A server that does not tell its login folder, or tells it as a Windows path.
+        if (!login?.startsWith('/')) {
+            if (start) throw new Error('FTP login folder unavailable');
+            return '/';
+        }
         const rest = (start || '').replace(/^~(?:\/|$)/, '');
         return rest ? `${login.replace(/\/+$/, '')}/${rest}` : login;
     }

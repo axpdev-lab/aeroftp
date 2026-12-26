@@ -42,6 +42,8 @@ interface Setup {
     decrypted?: string[];
     /** Every connect fails with this text. */
     connectFails?: string;
+    /** The server does not tell its login folder. */
+    loginUnknown?: boolean;
     /** The reason an FTP server gives for refusing the folder of the tab. */
     denied?: string;
 }
@@ -73,7 +75,7 @@ async function reopen(s: Setup) {
         receipt.mark = { replacements: seq.current, confirmations: 0 };
     });
     const invoke = vi.fn(async (command: string, args?: { path?: string | null }) => {
-        if (command === 'provider_login_folder') return '/home/u';
+        if (command === 'provider_login_folder') { if (s.loginUnknown) throw new Error('unknown'); return '/home/u'; }
         if (command === 'provider_probe_alive') { if (s.live) server.cwd = s.at; return !!s.live; }
         if (command === 'provider_change_dir') {
             if (s.denied && args!.path === s.at) throw new Error(`Failed to change directory: Invalid path: FTP status 550: ${s.denied} (while opening ${s.at})`);
@@ -168,6 +170,11 @@ describe('a tab whose folder was deleted meanwhile', () => {
     it.each([['ftp', '', '/home/u'], ['ftps', 'docs', '/home/u/docs'], ['ftp', '~/docs', '/home/u/docs'], ['ftp', '/docs', '/docs']])('restores %s start "%s" after a live cd fails', async (protocol, start, at) => {
         const run = await reopen({ protocol, start, folders: [at], at: '/gone', live: true });
         expect(run).toMatchObject({ switched: true, at });
+    });
+
+    it('opens the root when an FTP server does not tell the login folder', async () => {
+        const run = await reopen({ protocol: 'ftp', start: '', folders: ['/'], at: '/gone', live: true, loginUnknown: true });
+        expect(run).toMatchObject({ switched: true, at: '/' });
     });
 
     it('does not show the current directory when FTP refuses cd', async () => {

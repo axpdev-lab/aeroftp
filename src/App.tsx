@@ -10963,7 +10963,7 @@ const App: React.FC = () => {
     };
     const enterStart = async (start: string | null) => {
       const login = (protocol === 'ftp' || protocol === 'ftps') && !start?.startsWith('/')
-        ? await connectScope.step(() => invoke<string>('provider_login_folder'))
+        ? await connectScope.step(() => invoke<string>('provider_login_folder')).catch(() => { connectScope.assert(); return undefined; })
         : undefined;
       return enterFolder(startFolderToEnter(start, protocol, login));
     };

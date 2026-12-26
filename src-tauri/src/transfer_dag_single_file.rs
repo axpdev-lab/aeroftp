@@ -1613,17 +1613,17 @@ where
     }
 }
 
+/// Close an old session on the server, with five seconds for its answer.
+/// `false` when it did not confirm; an error when the transfer is stopped.
 async fn cleanup_session(
     provider: &SharedProvider,
     handle: MultipartHandle,
     cancel: &Option<CancellationToken>,
 ) -> Result<bool, ProviderError> {
     race_cancel(cancel, async {
-        let abort = async {
-            let mut guard = provider.lock().await;
-            let p = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-            p.abort_multipart_upload(handle).await
-        };
+        let mut guard = provider.lock().await;
+        let p = guard.as_mut().ok_or(ProviderError::NotConnected)?;
+        let abort = p.abort_multipart_upload(handle);
         Ok(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(5), abort).await,
             Ok(Ok(()))
