@@ -883,8 +883,14 @@ impl SwiftProvider {
         if !status.is_success() {
             let message = format!("Quota request on the {level} failed: HTTP {status}");
             return Err(match status {
-                StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
-                StatusCode::FORBIDDEN => ProviderError::PermissionDenied(message),
+                // The container has just accepted the login that the account
+                // refuses, also after a new one: a refusal like the 403.
+                StatusCode::UNAUTHORIZED if level != "account" => {
+                    ProviderError::AuthenticationFailed(message)
+                }
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    ProviderError::PermissionDenied(message)
+                }
                 _ => ProviderError::ServerError(message),
             });
         }
@@ -2463,9 +2469,10 @@ impl StorageProvider for SwiftProvider {
     }
 
     /// The quota of the open container when it has one, else the account's.
-    /// When both answer without one the total stays 0: a server that sends no
-    /// quota has no figure here. A request that fails is an error, because the
-    /// limit it hides may be the one saved on the profile. The container comes
+    /// When both answer without one, or the account is refused, the total stays
+    /// 0: not determined, beside the used bytes of the container. A request
+    /// that fails is an error, because the next one may give the limit saved
+    /// on the profile. The container comes
     /// first because the profile works in it, and because Blomp sends its
     /// quota there.
     async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
@@ -2506,14 +2513,11 @@ fn quota_from_account(
 ) -> Result<(u64, u64), ProviderError> {
     match (account, published) {
         (Ok((used, Some(quota))), _) => Ok((used, quota)),
-        (Ok((_, None)), published) => Ok((container_used, published.unwrap_or(0))),
-        // Blomp refuses the account to its users, some proxies with a 401 that
-        // a new login does not change: its published plan does not depend on
-        // that answer, and the container has just accepted the same login.
-        (
-            Err(ProviderError::PermissionDenied(_) | ProviderError::AuthenticationFailed(_)),
-            Some(quota),
-        ) => Ok((container_used, quota)),
+        // Blomp refuses the account to its users, as any server may do to a
+        // user of one container: what the container said still holds.
+        (Ok((_, None)) | Err(ProviderError::PermissionDenied(_)), published) => {
+            Ok((container_used, published.unwrap_or(0)))
+        }
         (Err(e), _) => Err(e),
     }
 }
@@ -2642,21 +2646,52 @@ mod tests {
         }
     }
 
-    /// The account refused with a 401 after the new login is refused as with
-    /// a 403. Asked of the function, because that login goes to Blomp itself.
-    #[test]
-    fn a_refused_account_leaves_blomp_its_published_plan() {
-        let refusals: [fn(String) -> ProviderError; 2] = [
-            ProviderError::AuthenticationFailed,
-            ProviderError::PermissionDenied,
-        ];
-        for refusal in refusals {
-            let read = |published| quota_from_account(23, Err(refusal("no".into())), published);
-            assert_eq!(read(Some(40)).unwrap(), (23, 40));
-            assert!(read(None).is_err(), "only a published plan is known");
+    /// A user of one container may be refused the account for ever: the bytes
+    /// the container gave stay, with the plan its host publishes or no limit.
+    /// A 401 is such a refusal after a new login, and an error when that login
+    /// itself fails.
+    #[tokio::test]
+    async fn a_refused_account_leaves_the_bytes_of_the_container() {
+        let open: HeadAnswer = (204, "23", &[]);
+        let refused = quota_against(OWN, open, (403, "0", &[])).await;
+        assert_eq!(refused.unwrap(), (23, 0, 0));
+
+        for (login, expected) in [(200, Some((23, 0))), (403, None)] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap();
+                    let answer = axum::response::Response::builder();
+                    let answer = match uri.path() {
+                        "/auth/v1.0" => answer
+                            .status(login)
+                            .header("x-storage-url", format!("http://{host}/v1/AUTH_a"))
+                            .header("x-auth-token", "new"),
+                        "/v1/AUTH_a/c" => answer.status(204).header("x-container-bytes-used", "23"),
+                        "/v1/AUTH_a" => answer.status(401),
+                        _ => answer.status(404),
+                    };
+                    answer.body(axum::body::Body::empty()).unwrap()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut provider = cleartext_opted_in_provider();
+            provider.config.auth_url = origin.clone();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("old".to_string()),
+                storage_url: format!("{origin}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            provider.connected = true;
+            let read = provider.storage_info().await;
+            assert_eq!(
+                read.as_ref().ok().map(|info| (info.used, info.total)),
+                expected,
+                "login {login}: {read:?}"
+            );
         }
-        let broken = Err(ProviderError::ServerError("503".into()));
-        assert!(quota_from_account(23, broken, Some(40)).is_err());
     }
 
     /// A failed question hides a limit the profile may have saved. Answered as
@@ -2666,14 +2701,13 @@ mod tests {
         let open: HeadAnswer = (204, "23", &[]);
         for (host, container, account) in [
             (OWN, open, 503),
-            (OWN, open, 403),
             (BLOMP, open, 503),
             (OWN, (503, "0", &[]), 204),
             (OWN, (403, "0", &[]), 204),
             (OWN, (503, "0", &[]), 503),
         ] {
             let read = quota_against(host, container, (account, "50", &[])).await;
-            let refused = container.0 == 403 || account == 403;
+            let refused = container.0 == 403;
             assert!(
                 match &read {
                     Err(ProviderError::PermissionDenied(_)) => refused,
