@@ -4617,7 +4617,7 @@ impl CloudService {
                 &local_files,
                 &remote_files,
                 index.as_ref(),
-                &unseen_remote,
+                (&local_seen, &unseen_remote),
                 packaged,
             )?
         } else {
@@ -5432,7 +5432,7 @@ impl CloudService {
             locals,
             remotes,
             index,
-            remote_boundaries,
+            (&Default::default(), remote_boundaries),
             crate::windows_packaging::is_packaged(),
         )
     }
@@ -5443,7 +5443,10 @@ impl CloudService {
         locals: &HashMap<String, FileInfo>,
         remotes: &HashMap<String, FileInfo>,
         index: Option<&SyncIndex>,
-        remote_boundaries: &crate::sync_core::ScanBoundaries,
+        (local_boundaries, remote_boundaries): (
+            &crate::sync_core::ScanBoundaries,
+            &crate::sync_core::ScanBoundaries,
+        ),
         packaged: bool,
     ) -> Result<Vec<String>, String> {
         let Some(index) = index else {
@@ -5465,7 +5468,8 @@ impl CloudService {
         }
         // What `bound_scan_paths` leaves out, for these paths: a local link,
         // stage or unreadable folder above one, or the path itself a link,
-        // asked of the disk in the local spelling; and what the remote scan
+        // asked of the disk in the spelling of the key, and of the local scan
+        // for a link in another Unicode form; and what the remote scan
         // did not see, asked in the spelling the remote has the path in (a
         // key `cafe\u{301}/...` recorded as `café/...` there sits under a
         // remote boundary named `café/...`), or in another Unicode form when
@@ -5475,7 +5479,7 @@ impl CloudService {
             local_root,
             std::iter::empty(),
             candidates.iter().copied(),
-            &crate::sync_core::ScanBoundaries::default(),
+            local_boundaries,
             crate::sync_core::ScanBoundaries::default(),
         );
         let remote_bound = crate::sync_core::ScanBound::for_sync(
@@ -24872,6 +24876,77 @@ mod walk_scope_tests {
                 assert!(gone.is_empty(), "{case}: the history lost {gone:?}");
             }
         }
+    }
+
+    /// CodeRabbit, second review of #1795: a synced folder is replaced here by a
+    /// link that spells its name in another Unicode form. The compare leaves the
+    /// server's files out, and the cleanup does not read them as gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_link_in_another_spelling_keeps_the_history_under_it() {
+        let photo = "caf\u{e9}/photo.jpg";
+        let local = tempfile::tempdir().expect("temp dir");
+        let elsewhere = tempfile::tempdir().expect("temp dir");
+        std::os::unix::fs::symlink(elsewhere.path(), local.path().join("cafe\u{301}")).unwrap();
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in [photo, "deleted.txt"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let (mut locals, complete, local_seen) = CloudService::new()
+            .scan_local_folder(&config)
+            .await
+            .unwrap();
+        assert!(complete, "setup: only a complete scan cleans the history");
+        let mut remotes = HashMap::from([(
+            photo.to_string(),
+            FileInfo {
+                name: "photo.jpg".into(),
+                path: format!("/root/{photo}"),
+                size: 4,
+                modified: None,
+                is_dir: false,
+                checksum: None,
+                checksum_alg: None,
+            },
+        )]);
+        CloudService::bound_scan_paths(
+            &root,
+            &mut locals,
+            &mut remotes,
+            &local_seen,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(remotes.is_empty(), "setup: the link leaves the file out");
+        let gone = CloudService::gone_on_both_with_packaged(
+            &config,
+            &root,
+            &locals,
+            &remotes,
+            Some(&index),
+            (&local_seen, &Default::default()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gone,
+            ["deleted.txt"],
+            "a file still on the server is not gone"
+        );
     }
 
     /// Requested 160: a synced file whose name the server comes to hold twice.
