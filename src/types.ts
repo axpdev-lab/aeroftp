@@ -71,6 +71,7 @@ export type ProviderType =
   | "uploadcare"
   | "backblaze"
   | "cloudinary"
+  | "dosya"
   | "peer"
   /**
    * Portable device over MTP/WPD. Session from PLACES discovery, or a saved
@@ -155,7 +156,7 @@ export const getE2EBits = (type: ProviderType): 128 | 256 | null => {
 export const NATIVE_PROVIDER_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox", "onedrive",
-  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake",
+  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake", "dosya",
 ]);
 
 // Check if a provider uses non-FTP backend (provider_* Tauri commands)
@@ -193,6 +194,7 @@ export const isNonFtpProvider = (type: ProviderType): boolean => {
     "uploadcare",
     "backblaze",
     "cloudinary",
+    "dosya",
     // AeroShare peer drives browse a local replica through the provider_*
     // command surface (protocol "peer"), so they dispatch like any non-FTP
     // provider. The replica is read-only in Phase 1.
@@ -265,7 +267,7 @@ const NATIVE_API_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox",
   "onedrive", "fourshared", "zohoworkdrive", "github", "gitlab", "immich",
-  "jottacloud", "swift", "twake",
+  "jottacloud", "swift", "twake", "dosya",
 ]);
 
 export const isNativeApiProtocol = (protocol?: string | null): boolean => {
@@ -367,6 +369,7 @@ export const supportsStorageQuota = (type: ProviderType): boolean => {
     "cloudinary",
     "backblaze",
     "twake",
+    "dosya",
   ].includes(type);
 };
 
@@ -527,6 +530,7 @@ export const supportsNativeShareLink = (type: ProviderType): boolean => {
     "uploadcare",
     "cloudinary",
     "backblaze",
+    "dosya",
   ].includes(type);
 };
 
@@ -543,6 +547,8 @@ export interface ProviderOptions {
   bucket?: string;
   region?: string;
   endpoint?: string; // For S3-compatible (MinIO, etc.)
+  workspace_id?: string; // Dosya native: the workspace, read before `workspace` and `bucket` (utils/storageDedup.ts dosyaWorkspace)
+  workspace?: string; // Dosya native: another spelling of `workspace_id` (CLI options, launch URLs)
   accountId?: string; // Cloudflare R2 account ID (used to compute endpoint)
   jurisdiction?: string; // Cloudflare R2 jurisdiction ("", "eu", "us"): part of the endpoint host, fixed at bucket creation
   allowCleartextEndpoint?: boolean; // S3: consent to an http:// endpoint that is not on this machine
@@ -1516,6 +1522,9 @@ export interface CloudPathPair {
   remote_path: string;
   enabled: boolean;
   server_profile: string;
+  server_profile_id?: string | null;
+  // The account the pair belongs to, set by the backend alone.
+  account?: string | null;
   protocol_type: string;
   connection_params: Record<string, unknown>;
   sync_direction: CloudSyncDirection;

@@ -448,13 +448,14 @@ describe('a cancelled connect keeps the tabs that were open before it', () => {
             // The bounded teardown, with the cleanup it runs.
             boundedTeardown: vi.fn(async () => true),
             clearCryptOverlayState: vi.fn(),
+            useLatestCallback: <F,>(fn: F) => fn,
             humanLog: { logRaw: vi.fn() },
             showToastNotifications: false,
             toast: { info: vi.fn() },
             t: (key: string) => key,
         };
         const fn = await runSlice<(owns: () => boolean, version: number) => Promise<void>>(
-            '  const abortConnectAfterCancel = async', '  // V2: a cancelled tab SWITCH', 'abortConnectAfterCancel', ctx);
+            '  const leaveConnect = (', '  // V2: a cancelled tab SWITCH', 'abortConnectAfterCancel', ctx);
         await fn(() => true, phaseVersion);
         const setSessions = ctx.setSessions as ReturnType<typeof vi.fn>;
         const update = setSessions.mock.calls[0][0] as (prev: { id: string; status: string }[]) => { id: string; status: string }[];

@@ -978,6 +978,13 @@ impl FileLuProvider {
         }
     }
 
+    /// The names a clone of `source_name` may get, in the order they are tried.
+    pub(crate) fn clone_names(source_name: &str) -> Vec<String> {
+        (1..=20)
+            .map(|n| Self::build_clone_name(source_name, n))
+            .collect()
+    }
+
     fn build_clone_name(source_name: &str, n: usize) -> String {
         let (base, ext) = match source_name.rsplit_once('.') {
             Some((b, e)) if !b.is_empty() && !e.is_empty() => (b.to_string(), format!(".{}", e)),
@@ -2028,20 +2035,37 @@ impl FileLuProvider {
         Self::ensure_api_ok(resp).await
     }
 
-    /// Clone (server-side copy) a file. Returns the URL of the cloned file.
-    pub async fn clone_file(&mut self, path: &str) -> Result<String, ProviderError> {
+    /// The failure of a copy that FileLu made and that then did not get its
+    /// folder or its name. It names the file code: the copy is still there,
+    /// under a name of the server, and the user can only find it by that. Not
+    /// a kind that is tried again, which would leave one more copy.
+    fn stray_clone(code: &str, error: ProviderError) -> ProviderError {
+        ProviderError::Other(format!(
+            "FileLu made the copy (file code {code}), but it did not get its folder or its name: \
+             {error}. Look for that copy on FileLu before trying again."
+        ))
+    }
+
+    /// Clone (server-side copy) a file, under the first of `names` that the
+    /// server takes (see [`Self::clone_names`]). Returns the URL of the clone.
+    /// A clone that got none of them is an error: see [`Self::stray_clone`].
+    pub async fn clone_file(
+        &mut self,
+        path: &str,
+        names: &[String],
+    ) -> Result<String, ProviderError> {
         if !self.connected {
             self.connect().await?;
         }
         let norm = self.resolve_path(path);
         let file_code = self.resolve_file_code(&norm).await?;
 
-        let source_name = norm.rsplit('/').next().unwrap_or("file").to_string();
         // The clone is renamed to `<name>_copy` by FileLu's file rename, which
         // would store some characters of the name changed: refused before the
         // clone exists.
-        if let Some(refusal) =
-            filelu_name_refusal(&Self::build_clone_name(&source_name, 1), NameOp::FileRename)
+        if let Some(refusal) = names
+            .first()
+            .and_then(|name| filelu_name_refusal(name, NameOp::FileRename))
         {
             return Err(ProviderError::InvalidPath(refusal));
         }
@@ -2058,31 +2082,41 @@ impl FileLuProvider {
         let new_code = cloned.code;
         let mut out_url = cloned.url.unwrap_or_default();
 
-        // FileLu clone defaults to root on some accounts: force same source folder.
-        if source_parent_fld_id != 0 {
-            let fld_id_str = source_parent_fld_id.to_string();
-            let set_folder_url = self.api_url_with(
-                "file/set_folder",
-                &[("file_code", &new_code), ("fld_id", &fld_id_str)],
-            );
-            let set_folder_resp = self.get_with_retry(&set_folder_url).await?;
-            Self::ensure_api_ok(set_folder_resp).await?;
-            self.invalidate_cache_under(&source_parent);
-        }
-
-        // Keep cloned file path-unique in AeroFTP model (FileLu may allow same-name duplicates).
-        for n in 1..=20 {
-            let candidate_name = Self::build_clone_name(&source_name, n);
-            let rename_url = self.api_url_with(
-                "file/rename",
-                &[("file_code", &new_code), ("name", &candidate_name)],
-            );
-            let rename_resp = self.get_with_retry(&rename_url).await?;
-            if Self::ensure_api_ok(rename_resp).await.is_ok() {
-                self.invalidate_cache_under(&source_parent);
-                break;
+        let placed = async {
+            // FileLu clone defaults to root on some accounts: force same source folder.
+            if source_parent_fld_id != 0 {
+                let fld_id_str = source_parent_fld_id.to_string();
+                let set_folder_url = self.api_url_with(
+                    "file/set_folder",
+                    &[("file_code", &new_code), ("fld_id", &fld_id_str)],
+                );
+                let set_folder_resp = self.get_with_retry(&set_folder_url).await?;
+                Self::ensure_api_ok(set_folder_resp).await?;
             }
+
+            // Keep cloned file path-unique in AeroFTP model (FileLu may allow same-name duplicates).
+            let mut refused = ProviderError::Other("no name was tried".to_string());
+            for candidate_name in names {
+                let rename_url = self.api_url_with(
+                    "file/rename",
+                    &[("file_code", &new_code), ("name", candidate_name)],
+                );
+                let rename_resp = self.get_with_retry(&rename_url).await?;
+                match Self::ensure_api_ok(rename_resp).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => refused = error,
+                }
+            }
+            Err(refused)
         }
+        .await;
+        // A clone that is not in its folder may be in any other.
+        self.invalidate_cache_under(if placed.is_ok() {
+            source_parent.as_str()
+        } else {
+            "/"
+        });
+        placed.map_err(|error| Self::stray_clone(&new_code, error))?;
 
         if out_url.is_empty() {
             out_url = format!("https://filelu.com/{}", new_code);
@@ -3331,7 +3365,7 @@ impl StorageProvider for FileLuProvider {
         let cloned = read_filelu_clone(resp).await?.code;
 
         // The clone exists: a Stop does not keep it from its folder and name.
-        super::copy_stop::finish_anyway(async {
+        let placed = super::copy_stop::finish_anyway(async {
             let move_url = self.api_url_with(
                 "file/set_folder",
                 &[("file_code", &cloned), ("fld_id", &fld_id_str)],
@@ -3349,10 +3383,15 @@ impl StorageProvider for FileLuProvider {
             }
             Ok::<(), ProviderError>(())
         })
-        .await?;
+        .await;
 
-        self.invalidate_cache_under(&dest_dir);
-        Ok(())
+        // As in `clone_file`.
+        self.invalidate_cache_under(if placed.is_ok() {
+            dest_dir.as_str()
+        } else {
+            "/"
+        });
+        placed.map_err(|error| Self::stray_clone(&cloned, error))
     }
 
     fn transfer_optimization_hints(&self) -> super::TransferOptimizationHints {
@@ -6100,6 +6139,82 @@ mod tests {
         }
     }
 
+    /// A clone in the open encrypted folder is asked for by the name on the
+    /// server, and gets one that is encrypted too: `<name>_copy` put on the
+    /// ciphertext is a name the overlay cannot read, and the copy would not
+    /// be in the folder it shows.
+    #[tokio::test]
+    async fn a_clone_in_the_open_encrypted_folder_has_an_encrypted_name() {
+        use crate::crypt_overlay_provider::{
+            physical_write_path, CryptOverlayProvider, OverlayKeys,
+        };
+        use tauri::Manager;
+        let keys = || OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        let unused = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        let mut names = CryptOverlayProvider::new(Box::new(unused), keys(), "/v");
+        let mut on_server = Vec::new();
+        for path in ["/v/secret.txt", "/v/secret_copy.txt"] {
+            let wire = physical_write_path(&mut names, path, false).await.unwrap();
+            assert!(!wire.contains("secret"), "setup: {wire}");
+            on_server.push(wire.strip_prefix("/v/").unwrap().to_string());
+        }
+        let source = on_server[0].clone();
+        let (provider, calls) = provider_against(move |_, path, query| {
+            if path.ends_with("/file/clone") {
+                return r#"{"status":200,"result":{"filecode":"NEW"}}"#.into();
+            }
+            if !path.ends_with("/list") {
+                return r#"{"status":200,"msg":"OK"}"#.into();
+            }
+            let (files, folders) = match query.get("folder_path").map(String::as_str) {
+                Some("/v") => (
+                    serde_json::json!([{"name": source, "file_code": "SRC"}]),
+                    serde_json::json!([]),
+                ),
+                _ => (
+                    serde_json::json!([]),
+                    serde_json::json!([{"name": "v", "fld_id": 7}]),
+                ),
+            };
+            serde_json::json!({"status": 200, "msg": "OK",
+                "result": {"files": files, "folders": folders}})
+            .to_string()
+        })
+        .await;
+        let state = crate::provider_commands::ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(CryptOverlayProvider::new(
+            Box::new(provider),
+            keys(),
+            "/v",
+        )));
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        crate::provider_commands::filelu_clone_file(app.state(), "/v/secret.txt".into(), None)
+            .await
+            .expect("the file was not found by its name on the server");
+        let seen = calls.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|call| call == "/api/file/clone?file_code=SRC"),
+            "{seen:?}"
+        );
+        let renamed: Vec<_> = seen.iter().filter(|c| c.contains("/file/rename")).collect();
+        assert_eq!(
+            renamed,
+            [&format!(
+                "/api/file/rename?file_code=NEW&name={}",
+                on_server[1]
+            )],
+            "{seen:?}"
+        );
+    }
+
     /// Both copies rename the clone with FileLu's file rename, so a name it
     /// would change is refused before the clone exists.
     #[tokio::test]
@@ -6113,7 +6228,9 @@ mod tests {
         );
         let (mut provider, clone_calls) =
             provider_with_cached_tree(&[("/d", "7"), ("/d/it's.txt", "BBB")]).await;
-        let outcome = provider.clone_file("/d/it's.txt").await;
+        let outcome = provider
+            .clone_file("/d/it's.txt", &FileLuProvider::clone_names("it's.txt"))
+            .await;
         assert!(
             matches!(outcome, Err(ProviderError::InvalidPath(ref m)) if m.contains("it's_copy.txt")),
             "{outcome:?}"
@@ -6122,6 +6239,57 @@ mod tests {
             {
                 let seen_calls = calls.lock().unwrap().clone();
                 assert!(seen_calls.is_empty(), "{:?}", seen_calls);
+            }
+        }
+    }
+
+    /// The clone is made, then FileLu refuses its folder or every name it is
+    /// given: neither copy says that it is done, and the error carries the code
+    /// of the copy left on the server. It is not one that is tried again.
+    #[tokio::test]
+    async fn a_clone_left_without_its_name_or_folder_is_an_error_with_its_code() {
+        for refused in ["/file/rename", "/file/set_folder"] {
+            for by_command in [true, false] {
+                let (mut provider, calls) = provider_against(move |_, path, query| {
+                    if path.ends_with("/file/clone") {
+                        return r#"{"status":200,"result":{"filecode":"STRAY7"}}"#.into();
+                    }
+                    if path.ends_with(refused) {
+                        return r#"{"status":403,"msg":"denied"}"#.into();
+                    }
+                    if !path.ends_with("/list") {
+                        return r#"{"status":200,"msg":"OK"}"#.into();
+                    }
+                    let (files, folders) = match query.get("folder_path").map(String::as_str) {
+                        Some("/v") => (
+                            serde_json::json!([{"name": "a.txt", "file_code": "SRC"}]),
+                            serde_json::json!([]),
+                        ),
+                        _ => (
+                            serde_json::json!([]),
+                            serde_json::json!([{"name": "v", "fld_id": 7}]),
+                        ),
+                    };
+                    serde_json::json!({"status": 200, "msg": "OK",
+                        "result": {"files": files, "folders": folders}})
+                    .to_string()
+                })
+                .await;
+                let names = FileLuProvider::clone_names("a.txt");
+                let outcome = if by_command {
+                    provider.clone_file("/v/a.txt", &names).await.map(drop)
+                } else {
+                    provider.server_side_copy("/v/a.txt", "/v/b.txt").await
+                };
+                let error = outcome.expect_err("a copy with no name was called done");
+                assert!(error.to_string().contains("STRAY7"), "{error}");
+                assert!(!error.is_recoverable(), "{error:?}");
+                let seen = calls.lock().unwrap().clone();
+                let count = |call: &str| seen.iter().filter(|c| c.contains(call)).count();
+                assert_eq!(count("/file/clone"), 1, "{seen:?}");
+                if by_command && refused == "/file/rename" {
+                    assert_eq!(count("/file/rename"), names.len(), "{seen:?}");
+                }
             }
         }
     }

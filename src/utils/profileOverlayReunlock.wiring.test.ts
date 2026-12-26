@@ -223,7 +223,7 @@ it('re-derives the binding vault after a cache miss when it is the session one',
         const setPendingOverlayUnlock = vi.fn(() => done());
         const deps = { sess: { savedServerId: 'S', cryptOverlayScope: sessionScope }, kind: 'rclone-crypt', currentRemotePath: '/home/u/docs',
             invoke, getEnabledProfileOverlay, isLoginRelativeScope, isOverlayOfProfile, quotaConnectionRef: { current: 3 }, openAdHocCryptUnlock, setPendingOverlayUnlock,
-            overlayReloadedVaultRef: { current: 'x' } };
+            overlayReloadedVaultRef: { current: 'x' }, overlayUnlockInPlaceRef: { current: null } };
         new Function(...Object.keys(deps), `return (() => { ${reunlock} })();`)(...Object.values(deps));
         await finished;
         return { reDerived: setPendingOverlayUnlock.mock.calls.length === 1, adHoc: openAdHocCryptUnlock.mock.calls[0] };

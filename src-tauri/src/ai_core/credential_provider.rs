@@ -301,6 +301,7 @@ impl RemotePaths {
             | P::ImageKit
             | P::FileLu
             | P::Twake
+            | P::Dosya
             | P::Internxt
             | P::OpenDrive
             | P::FourShared
@@ -822,6 +823,7 @@ mod tests {
             P::ImageKit,
             P::FileLu,
             P::Twake,
+            P::Dosya,
             P::Internxt,
             P::OpenDrive,
             P::FourShared,

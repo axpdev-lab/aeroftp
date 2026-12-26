@@ -14,6 +14,9 @@ export interface ContextMenuItem {
     icon: React.ReactNode;
     action: () => void;
     disabled?: boolean;
+    /** Disabled for as long as a transfer runs (`transferRunning`), also when
+     *  it starts or ends while the menu is open. */
+    offDuringTransfer?: boolean;
     danger?: boolean;
     divider?: boolean;
     /** Small badge rendered after the label (e.g. PRO) */
@@ -28,10 +31,13 @@ export interface ContextMenuProps {
     x: number;
     y: number;
     items: ContextMenuItem[];
+    /** Said by the items that wait for a running transfer, none when nothing runs. */
+    transferRunning?: string;
     onClose: () => void;
 }
 
-export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }) => {
+export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, transferRunning, onClose }) => {
+    const isOff = (item: ContextMenuItem): boolean => !!item.disabled || (!!item.offDuringTransfer && !!transferRunning);
     const menuRef = useRef<HTMLDivElement>(null);
     const submenuRef = useRef<HTMLDivElement>(null);
     const [isVisible, setIsVisible] = useState(false);
@@ -169,17 +175,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
                             data-action={item.actionId}
                             onMouseEnter={(e) => handleItemMouseEnter(index, e)}
                             onClick={() => {
-                                if (!item.disabled && !item.children) {
+                                if (!isOff(item) && !item.children) {
                                     item.action();
                                     onClose();
                                 }
                             }}
-                            disabled={item.disabled}
+                            disabled={isOff(item)}
+                            title={item.offDuringTransfer ? transferRunning : undefined}
                             className={`
                                 w-full px-3 py-1.5 text-left text-[13px] flex items-center gap-2.5
                                 transition-all duration-100
                                 ${activeSubmenu === index ? 'bg-gray-100/80 dark:bg-gray-700/80' : ''}
-                                ${item.disabled
+                                ${isOff(item)
                                     ? 'text-gray-400 cursor-not-allowed'
                                     : item.danger
                                         ? 'text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/40'
@@ -224,16 +231,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
                                 data-testid={item.actionId ? TID.menuItem : undefined}
                                 data-action={item.actionId}
                                 onClick={() => {
-                                    if (!item.disabled) {
+                                    if (!isOff(item)) {
                                         item.action();
                                         onClose();
                                     }
                                 }}
-                                disabled={item.disabled}
+                                disabled={isOff(item)}
+                                title={item.offDuringTransfer ? transferRunning : undefined}
                                 className={`
                                     w-full px-3 py-1.5 text-left text-[13px] flex items-center gap-2.5
                                     transition-all duration-100
-                                    ${item.disabled
+                                    ${isOff(item)
                                         ? 'text-gray-400 cursor-not-allowed'
                                         : item.danger
                                             ? 'text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/40'

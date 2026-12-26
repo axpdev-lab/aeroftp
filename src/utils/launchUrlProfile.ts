@@ -5,6 +5,7 @@ import { connectionProtocol } from '../providers/connectionManifest';
 import { resolveProfileS3Location, s3RegionFromPresetHost } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
+import { dosyaWorkspace } from './storageDedup';
 import { joinRemotePath } from './transferQueueJournal';
 import { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 import type { ConnectionParams, OpenRequest, RemoteFile, ServerProfile } from '../types';
@@ -97,15 +98,21 @@ export const normalizedEndpoint = (endpoint: string | undefined) => {
 };
 
 /** The user name a connection stores when the link names none: GitHub
- *  connects as `token` (App.tsx), every other protocol keeps it empty. */
+ *  connects as `token` (App.tsx), Dosya as `api-key` (the API key is the
+ *  password), every other protocol keeps it empty. */
 export const effectiveUsername = (protocol: string, username: string | undefined) =>
-  username || (protocol === 'github' ? 'token' : '');
+  username || (protocol === 'github' ? 'token' : protocol === 'dosya' ? 'api-key' : '');
 
 /** The transport options a launch URL pins (`webdavScheme` from an
  *  `https://` or `http://` WebDAV link, `tlsMode` from `ftpes://`): an open
  *  session is reused only when it runs the same one, so a plain session never
  *  stands in for a link that asked for TLS. */
 const TRANSPORT_OPTIONS = ['webdavScheme', 'tlsMode'] as const;
+
+/** The bucket a profile or a session opens. A Dosya workspace sits there in a
+ *  launch, but under another option in a profile the CLI saved. */
+const ownBucket = (protocol: string, options: ServerProfile['options']): string =>
+  (protocol === 'dosya' ? dosyaWorkspace(options) : options?.bucket) || '';
 
 /** The endpoint a launch URL names: protocol, host (any case), port (the
  *  manifest default when absent), user, bucket, the S3 endpoint override and
@@ -394,7 +401,7 @@ export const openSessionMatchesLaunch = (
     && !sideRegionConflict((params.server || '').toLowerCase(), params.options?.region, params.options?.endpoint)
     && !launchS3RegionConflict(req)
     && (protocol !== 's3' || sessionS3SigningRegion(params) === (launchSigningRegion ?? launchS3Location(req).signingRegion))
-    && (params.options?.bucket || '') === target.bucket
+    && ownBucket(protocol, params.options) === target.bucket
     && normalizedEndpoint(params.options?.endpoint) === target.endpoint
     && (params.options?.githubBranch || '') === target.branch
     && TRANSPORT_OPTIONS.every(key => !req.options?.[key] || params.options?.[key] === req.options[key])
@@ -488,7 +495,7 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
     && !launchS3RegionConflict(req)
     && !launchDowngradesProfileTransport(profile, req, protocol, side.port)
     && effectiveUsername(target.protocol, profile.username) === target.username
-    && (!target.bucket || (profile.options?.bucket || '') === target.bucket)
+    && (!target.bucket || ownBucket(protocol, profile.options) === target.bucket)
     && (!target.endpoint || normalizedEndpoint(profile.options?.endpoint) === target.endpoint);
 };
 

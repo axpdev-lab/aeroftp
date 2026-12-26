@@ -104,7 +104,7 @@ describe('ConnectionScreen edit sessions', () => {
         }
         // And every save button says so before a click: Save as new and the
         // mode conversion (both footers), and the main Save.
-        expect(source.match(/disabled=\{loading \|\| remotePathEscapesOverlay \|\| overlaySaveBlocked\}/g)).toHaveLength(2);
+        expect(source.match(/disabled=\{loading \|\| remotePathEscapesOverlay \|\| overlaySaveBlocked(?: \|\| convertMissingPassword)?\}/g)).toHaveLength(2);
         expect(source).toContain('<button onClick={handleSaveAsNew} disabled={remotePathEscapesOverlay || overlaySaveBlocked}');
         expect(source).toMatch(/disabled=\{saveOverride \? [^\n]*\boverlaySaveBlocked\b/);
     });

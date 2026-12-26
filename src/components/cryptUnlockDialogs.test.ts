@@ -196,6 +196,29 @@ describe('AeroCryptUnlock default-salt choice', () => {
     });
 });
 
+describe('the Lock button of an open overlay', () => {
+    it.each([
+        ['rclone crypt', RcloneCryptUnlock as typeof AeroCryptUnlock],
+        ['AeroCrypt', AeroCryptUnlock],
+    ])('of the %s dialog is disabled while a transfer runs, and not after', async (_, dialog) => {
+        invoke.mockResolvedValue(undefined);
+        const onLocked = vi.fn(async () => false);
+        const render = (lockBlocked?: string) => act(async () => root.render(createElement(dialog, {
+            onClose: () => {}, onUnlocked: async () => {}, onLocked, lockBlocked, scope: '/Vault', activeVaultId: 'v',
+        })));
+        const lock = () => Array.from(host.querySelectorAll('button')).filter((b) => /^lock\b/i.test(b.textContent?.trim() ?? ''));
+        await render('Transfer in progress');
+        expect(lock()).toHaveLength(1);
+        expect([lock()[0].disabled, lock()[0].title]).toEqual([true, 'Transfer in progress']);
+        await act(async () => lock()[0].click());
+        expect(onLocked).not.toHaveBeenCalled();
+        await render();
+        expect([lock()[0].disabled, lock()[0].title]).toEqual([false, '']);
+        await act(async () => lock()[0].click());
+        expect(onLocked).toHaveBeenCalledOnce();
+    });
+});
+
 describe('unlock dialogs need the apply callback', () => {
     // Pinned by tsc, which type-checks this file: without onUnlocked an Open
     // would report "unlocked" with no overlay applied.

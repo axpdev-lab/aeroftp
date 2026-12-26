@@ -297,17 +297,27 @@ pub(crate) fn plan_in(
     pairs: &CloudPairsConfig,
     aerocloud_busy: Option<String>,
 ) -> Result<SwitchPlan, String> {
-    plan_with_held(dirs, profile, to, cloud, pairs, aerocloud_busy, &[])
+    let bound = Bound::of(cloud, pairs, names_of(profile), None)?;
+    plan_with_held(
+        dirs,
+        profile,
+        to,
+        (cloud, pairs),
+        &bound,
+        aerocloud_busy,
+        &[],
+    )
 }
 
 /// [`plan_in`] with `held`, the AeroCloud entries an earlier failed switch
 /// to `to` wrote: those still on the folder it wrote stay as they are.
+/// `bound` are the entries that sync with the profile.
 fn plan_with_held(
     dirs: &HistoryDirs,
     profile: &Value,
     to: ProtonMode,
-    cloud: &CloudConfig,
-    pairs: &CloudPairsConfig,
+    (cloud, pairs): (&CloudConfig, &CloudPairsConfig),
+    bound: &Bound,
     aerocloud_busy: Option<String>,
     held: &[HeldFolder],
 ) -> Result<SwitchPlan, String> {
@@ -315,7 +325,6 @@ fn plan_with_held(
         return Err("only a Proton Drive profile switches between native and CLI".to_string());
     }
     let id = field(profile, "id").to_string();
-    let name = field(profile, "name");
     let from = ProtonMode::of_profile(profile);
     let mut plan = SwitchPlan {
         profile_id: id.clone(),
@@ -344,7 +353,7 @@ fn plan_with_held(
             saved.push(initial.to_string());
         }
     }
-    if bound_config(cloud, &id, name) {
+    if bound.settings {
         let to_path = held_or_translated(&cloud.remote_folder, None, from, to, held);
         if to_path.is_none() {
             plan.blockers.push(format!(
@@ -361,11 +370,7 @@ fn plan_with_held(
         });
         saved.push(cloud.remote_folder.clone());
     }
-    for pair in pairs
-        .pairs
-        .iter()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
-    {
+    for pair in bound.pairs_in(pairs) {
         let to_path = held_or_translated(&pair.remote_path, Some(&pair.id), from, to, held);
         if to_path.is_none() {
             plan.blockers.push(format!(
@@ -387,7 +392,7 @@ fn plan_with_held(
         plan.blockers.push(reason);
     }
 
-    let keys = bound_index_keys(cloud, pairs, &id, name);
+    let keys = bound_index_keys(cloud, pairs, bound);
     let histories = read_histories(dirs);
     let moving: Vec<&HistoryFile> = histories
         .iter()
@@ -466,10 +471,74 @@ fn plan_with_held(
     Ok(plan)
 }
 
-fn bound_config(cloud: &CloudConfig, id: &str, name: &str) -> bool {
+/// The vault and the account whose saved profile is switched: the account the
+/// command chose, which need not be the active one.
+type ProfileAccount<'a> = (&'a crate::credential_store::CredentialStore, Option<i64>);
+
+/// Whether an AeroCloud entry names the profile, whichever account it is of.
+fn names_profile(cloud: &CloudConfig, id: &str, name: &str) -> bool {
     match cloud.server_profile_id.as_deref() {
         Some(bound) => bound == id,
         None => !name.is_empty() && cloud.server_profile == name,
+    }
+}
+
+/// Whether an AeroCloud entry syncs with the profile: it names it, and is of
+/// the profile's account. An entry whose account cannot be read or told is an
+/// error: moved, it could be another account's; left, the profile's own would
+/// sync the folder of the other mode. `None`: only the name is asked.
+fn bound_config(
+    cloud: &CloudConfig,
+    (id, name): (&str, &str),
+    account: Option<ProfileAccount<'_>>,
+) -> Result<bool, String> {
+    match account {
+        _ if !names_profile(cloud, id, name) => Ok(false),
+        Some((store, user)) => crate::cloud_account::is_of(store, cloud, user),
+        None => Ok(true),
+    }
+}
+
+/// The id and the name of `profile`.
+fn names_of(profile: &Value) -> (&str, &str) {
+    (field(profile, "id"), field(profile, "name"))
+}
+
+/// The AeroCloud entries that sync with the profile a switch is of, by
+/// [`bound_config`]: found once, so that every step moves the same ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    settings: bool,
+    /// One answer for each pair, in the order of the file.
+    pairs: Vec<bool>,
+}
+
+impl Bound {
+    fn of(
+        cloud: &CloudConfig,
+        pairs: &CloudPairsConfig,
+        profile: (&str, &str),
+        account: Option<ProfileAccount<'_>>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            settings: bound_config(cloud, profile, account)?,
+            pairs: pairs
+                .pairs
+                .iter()
+                .map(|pair| bound_config(&pair.to_cloud_config(), profile, account))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn pairs_in<'a>(
+        &'a self,
+        pairs: &'a CloudPairsConfig,
+    ) -> impl Iterator<Item = &'a crate::cloud_pairs::CloudPathPair> {
+        pairs
+            .pairs
+            .iter()
+            .zip(&self.pairs)
+            .filter_map(|(pair, bound)| bound.then_some(pair))
     }
 }
 
@@ -479,21 +548,16 @@ fn bound_config(cloud: &CloudConfig, id: &str, name: &str) -> bool {
 fn bound_index_keys(
     cloud: &CloudConfig,
     pairs: &CloudPairsConfig,
-    id: &str,
-    name: &str,
+    bound: &Bound,
 ) -> HashSet<(String, String)> {
     let mut keys = HashSet::new();
-    if bound_config(cloud, id, name) {
+    if bound.settings {
         keys.insert((
             cloud.local_folder.to_string_lossy().into_owned(),
             cloud.remote_folder.clone(),
         ));
     }
-    for pair in pairs
-        .pairs
-        .iter()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
-    {
+    for pair in bound.pairs_in(pairs) {
         keys.insert((
             pair.local_path.to_string_lossy().into_owned(),
             pair.remote_path.clone(),
@@ -520,6 +584,14 @@ fn belongs(history: &HistoryFile, id: &str, keys: &HashSet<(String, String)>) ->
 /// Where a switch writes besides the history files. The app and the CLI use
 /// [`DiskTargets`]; tests replace it to fail a write half way.
 pub(crate) trait SwitchTargets {
+    /// The entries of `cloud` and `pairs` that sync with `profile` (its id and
+    /// name).
+    fn bound(
+        &self,
+        profile: (&str, &str),
+        cloud: &CloudConfig,
+        pairs: &CloudPairsConfig,
+    ) -> Result<Bound, String>;
     /// Writes `cloud` and `pairs`, edited from `read_as` (the files as the
     /// switch read them), over the files as they are at the write, for the
     /// switch of `profile` (its id and name).
@@ -564,9 +636,9 @@ pub(crate) trait SwitchTargets {
 /// the switch wrote for the same target: every other field, and a folder or
 /// a target changed since, stay as stored. True when the folder the switch
 /// wrote is kept on settings still bound to the switch's `profile` (its id
-/// and name) by the rules the switch finds them with ([`bound_config`]):
-/// another local folder, protocol or connection set since, or the binding
-/// written by name only. The put back is then incomplete.
+/// and name), in the account the switch found them in: another local folder,
+/// protocol or connection set since, or the binding written by name only. The
+/// put back is then incomplete.
 #[must_use]
 fn put_back_settings_folder(
     stored: &mut CloudConfig,
@@ -592,7 +664,8 @@ fn put_back_settings_folder(
         stored.remote_folder = original.remote_folder.clone();
         return false;
     }
-    bound_config(stored, profile.0, profile.1)
+    names_profile(stored, profile.0, profile.1)
+        && !crate::cloud_account::differ(stored.account.as_deref(), written.account.as_deref())
 }
 
 /// Why a settings put back kept the folder the switch wrote.
@@ -699,7 +772,8 @@ fn earlier_hold(held: &Option<UnrepairedSwitch>, to: ProtonMode) -> Option<Unrep
 
 /// Drops from `held` the switches whose profile is now in their mode
 /// (`mode_of` answers the saved profile's mode), and answers why `config`
-/// may not sync: its folder is one a held switch left behind.
+/// may not sync: its folder is one a held switch left behind. The name is
+/// enough here: only the account of `config` connects it.
 fn unrepaired_refusal(
     held: &mut Vec<UnrepairedSwitch>,
     config: &CloudConfig,
@@ -708,7 +782,7 @@ fn unrepaired_refusal(
     held.retain(|left| mode_of(&left.profile_id) != Some(left.to));
     held.iter()
         .find(|left| {
-            bound_config(config, &left.profile_id, &left.profile_name)
+            names_profile(config, &left.profile_id, &left.profile_name)
                 && left
                     .folders
                     .iter()
@@ -920,12 +994,13 @@ pub(crate) fn apply_in(
         .as_ref()
         .map(|left| left.folders.clone())
         .unwrap_or_default();
+    let bound = targets.bound(names_of(profile), cloud, pairs)?;
     let plan = plan_with_held(
         dirs,
         profile,
         to,
-        cloud,
-        pairs,
+        (cloud, pairs),
+        &bound,
         aerocloud_busy,
         &held_folders,
     )?;
@@ -937,7 +1012,7 @@ pub(crate) fn apply_in(
     }
     let id = plan.profile_id.clone();
     let from = plan.from;
-    let keys = bound_index_keys(cloud, pairs, &id, field(profile, "name"));
+    let keys = bound_index_keys(cloud, pairs, &bound);
 
     // Every history of the profile, with its bytes kept to put back.
     let histories: Vec<HistoryFile> = read_histories(dirs)
@@ -1014,7 +1089,7 @@ pub(crate) fn apply_in(
     let mut new_pairs = pairs.clone();
     let name = field(profile, "name").to_string();
     let mut cloud_changed = false;
-    if bound_config(cloud, &id, &name) {
+    if bound.settings {
         if let Some(target) =
             held_or_translated(&cloud.remote_folder, None, from, to, &held_folders)
         {
@@ -1022,10 +1097,11 @@ pub(crate) fn apply_in(
             new_cloud.remote_folder = target;
         }
     }
-    for pair in new_pairs
+    for (pair, _) in new_pairs
         .pairs
         .iter_mut()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
+        .zip(&bound.pairs)
+        .filter(|(_, bound)| **bound)
     {
         if let Some(target) =
             held_or_translated(&pair.remote_path, Some(&pair.id), from, to, &held_folders)
@@ -1308,6 +1384,15 @@ pub struct DiskTargets<'a> {
 }
 
 impl SwitchTargets for DiskTargets<'_> {
+    fn bound(
+        &self,
+        profile: (&str, &str),
+        cloud: &CloudConfig,
+        pairs: &CloudPairsConfig,
+    ) -> Result<Bound, String> {
+        Bound::of(cloud, pairs, profile, Some((self.store, self.user_id)))
+    }
+
     fn store_cloud(
         &mut self,
         profile: (&str, &str),
@@ -1423,19 +1508,24 @@ pub fn set_mode(profile: &mut Value, to: ProtonMode, initial_path: Option<&str>)
     }
 }
 
-/// The plan for the profile stored under `id`, read from disk.
+/// The plan for the profile stored under `id` in the account of `targets`,
+/// read from disk. Writes nothing.
 pub fn plan(
     profile: &Value,
     to: ProtonMode,
     aerocloud_busy: Option<String>,
+    targets: &DiskTargets<'_>,
 ) -> Result<SwitchPlan, String> {
     let earlier = earlier_hold(&read_held_syncs(field(profile, "id"))?, to);
+    let cloud = crate::cloud_config::load_cloud_config_strict()?;
+    let pairs = crate::cloud_pairs::load_cloud_pairs_config_strict()?;
+    let bound = targets.bound(names_of(profile), &cloud, &pairs)?;
     plan_with_held(
         &HistoryDirs::on_disk()?,
         profile,
         to,
-        &crate::cloud_config::load_cloud_config_strict()?,
-        &crate::cloud_pairs::load_cloud_pairs_config_strict()?,
+        (&cloud, &pairs),
+        &bound,
         aerocloud_busy,
         &earlier.map(|left| left.folders).unwrap_or_default(),
     )
@@ -1461,14 +1551,12 @@ pub fn apply(
 
 /// Why the CLI refuses a switch while AeroCloud uses the profile: the CLI
 /// cannot see whether the app is running AeroCloud with the old folders.
-pub fn cli_aerocloud_refusal(profile: &Value) -> Option<String> {
-    let id = field(profile, "id");
-    let name = field(profile, "name");
+pub fn cli_aerocloud_refusal(profile: &Value, targets: &DiskTargets<'_>) -> Option<String> {
     aerocloud_refusal_from(
         crate::cloud_config::load_cloud_config_strict(),
         crate::cloud_pairs::load_cloud_pairs_config_strict(),
-        id,
-        name,
+        names_of(profile),
+        Some((targets.store, targets.user_id)),
     )
 }
 
@@ -1477,8 +1565,8 @@ pub fn cli_aerocloud_refusal(profile: &Value) -> Option<String> {
 fn aerocloud_refusal_from(
     cloud: Result<crate::cloud_config::CloudConfig, String>,
     pairs: Result<crate::cloud_pairs::CloudPairsConfig, String>,
-    id: &str,
-    name: &str,
+    profile: (&str, &str),
+    account: Option<ProfileAccount<'_>>,
 ) -> Option<String> {
     // Strict loads: an unreadable config cannot prove the profile is NOT
     // bound, so the switch is refused until the file can be read again.
@@ -1490,12 +1578,6 @@ fn aerocloud_refusal_from(
             ));
         }
     };
-    if cloud.enabled && bound_config(&cloud, id, name) {
-        return Some(format!(
-            "AeroCloud syncs {} with this profile: run `aeroftp-cli aerocloud disable`, switch, then enable it again (or switch from the app, which updates AeroCloud itself)",
-            cloud.remote_folder
-        ));
-    }
     let pairs = match pairs {
         Ok(pairs) => pairs,
         Err(e) => {
@@ -1504,26 +1586,30 @@ fn aerocloud_refusal_from(
             ));
         }
     };
-    pairs
-        .pairs
-        .iter()
-        .find(|pair| pair.enabled && !name.is_empty() && pair.server_profile == name)
-        .map(|pair| {
-            format!(
-                "the AeroCloud pair {} syncs {} with this profile: disable it, switch, then enable it again (or switch from the app)",
-                pair.name, pair.remote_path
-            )
-        })
+    let bound = match Bound::of(&cloud, &pairs, profile, account) {
+        Ok(bound) => bound,
+        Err(e) => return Some(e),
+    };
+    if cloud.enabled && bound.settings {
+        return Some(format!(
+            "AeroCloud syncs {} with this profile: run `aeroftp-cli aerocloud disable`, switch, then enable it again (or switch from the app, which updates AeroCloud itself)",
+            cloud.remote_folder
+        ));
+    }
+    let enabled = bound.pairs_in(&pairs).find(|pair| pair.enabled);
+    enabled.map(|pair| {
+        format!(
+            "the AeroCloud pair {} syncs {} with this profile: disable it, switch, then enable it again (or switch from the app)",
+            pair.name, pair.remote_path
+        )
+    })
 }
 
 /// The vault the app has open, and the account whose profiles it shows.
 fn app_store() -> Result<(crate::credential_store::CredentialStore, Option<i64>), String> {
     let store = crate::credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "the vault is locked".to_string())?;
-    let user_id = crate::user_partitions::cli_get_active_user(&store)
-        .ok()
-        .flatten()
-        .map(|user| user.id);
+    let user_id = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
     Ok((store, user_id))
 }
 
@@ -1565,7 +1651,11 @@ pub async fn proton_mode_switch_plan(
         let busy = crate::CloudSyncGuard::acquire()
             .is_none()
             .then(|| AEROCLOUD_SYNCING.to_string());
-        plan(&profile, to, busy)
+        let targets = DiskTargets {
+            store: &store,
+            user_id,
+        };
+        plan(&profile, to, busy, &targets)
     })
     .await
     .map_err(|e| format!("proton_mode_switch_plan task failed: {e}"))?
@@ -1618,28 +1708,110 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Two accounts can each have a server of one name. A switch takes in the
+    /// pairs of the account whose profile it is, which the CLI can choose
+    /// without making it the active one, and leaves the other account's alone.
+    /// A pair of no account that can be told, or an account that cannot be
+    /// read, refuses the switch before anything is changed.
+    #[test]
+    fn a_switch_moves_the_pairs_of_the_account_the_profile_is_of() {
+        use crate::cloud_account::{tests::Bench, UNCONFIRMED};
+        use crate::cloud_pairs::{load_cloud_pairs_config, with_cloud_pairs_mut, CloudPathPair};
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let bench = Bench::new().await;
+            let pair = |id: &str, account: Option<String>, enabled: bool| CloudPathPair {
+                id: id.to_string(),
+                name: id.to_string(),
+                account,
+                enabled,
+                local_path: bench.folder.path().join(id),
+                remote_path: "/my-files/docs".to_string(),
+                ..CloudPathPair::from_legacy(&bench.old_config(None))
+            };
+            let save = |pairs: Vec<CloudPathPair>| {
+                with_cloud_pairs_mut(|stored| {
+                    stored.pairs = pairs;
+                    Ok(())
+                })
+                .unwrap()
+            };
+            let folders = || -> Vec<String> {
+                let pairs = load_cloud_pairs_config().pairs;
+                pairs.into_iter().map(|pair| pair.remote_path).collect()
+            };
+            let of_first = pair("of the first", bench.key(bench.first), true);
+            let of_second = pair("of the second", bench.key(bench.second), true);
+            let of_a_gone_one = pair("of a gone one", Some("gone".to_string()), true);
+            save(vec![of_first.clone(), of_second.clone(), of_a_gone_one]);
+
+            // The profile of the second account, while the first is active.
+            let profile = json!({
+                "id": "srv_b", "name": "nas", "protocol": "proton",
+                "initialPath": "/my-files/docs",
+            });
+            let mut targets = DiskTargets {
+                store: &bench.store,
+                user_id: Some(bench.second),
+            };
+            let busy = cli_aerocloud_refusal(&profile, &targets).expect("its pair is on");
+            assert!(busy.contains("of the second"), "{busy}");
+            let moved = |plan: SwitchPlan| -> Vec<String> {
+                let pairs = plan
+                    .changes
+                    .into_iter()
+                    .filter(|c| c.kind == "aerocloudPair");
+                pairs.map(|change| change.label).collect()
+            };
+            let planned = plan(&profile, ProtonMode::Native, None, &targets).unwrap();
+            assert_eq!(moved(planned), ["of the second"]);
+            let applied = apply(&profile, ProtonMode::Native, None, &mut targets).unwrap();
+            assert_eq!(moved(applied), ["of the second"]);
+            let after = ["/my-files/docs", "/docs", "/my-files/docs"];
+            assert_eq!(folders(), after);
+
+            // Named by a server both accounts have, and turned off.
+            save(vec![pair("old", None, false)]);
+            let refused = plan(&profile, ProtonMode::Native, None, &targets).unwrap_err();
+            assert_eq!(refused, UNCONFIRMED);
+            let refused = apply(&profile, ProtonMode::Native, None, &mut targets).unwrap_err();
+            assert_eq!(refused, UNCONFIRMED);
+            assert_eq!(folders(), ["/my-files/docs"]);
+
+            // An account that cannot be read does not make a pair the profile's.
+            save(vec![of_first, of_second]);
+            bench
+                .conn
+                .execute("UPDATE users SET dek_verifier = x'00'", [])
+                .unwrap();
+            assert!(cli_aerocloud_refusal(&profile, &targets).is_some());
+            assert!(plan(&profile, ProtonMode::Native, None, &targets).is_err());
+            assert!(apply(&profile, ProtonMode::Native, None, &mut targets).is_err());
+            assert_eq!(folders(), ["/my-files/docs", "/my-files/docs"]);
+        });
+    }
+
     /// An unreadable AeroCloud store cannot prove the profile is unbound,
     /// so the CLI switch is refused instead of failing open.
     #[test]
     fn an_unreadable_aerocloud_store_refuses_the_switch() {
         let cloud_err = Err("Failed to parse cloud config".to_string());
         let pairs_ok = Ok(crate::cloud_pairs::CloudPairsConfig::default());
-        let refusal =
-            aerocloud_refusal_from(cloud_err, pairs_ok, "srv_1", "Prod").expect("must refuse");
+        let refusal = aerocloud_refusal_from(cloud_err, pairs_ok, ("srv_1", "Prod"), None)
+            .expect("must refuse");
         assert!(refusal.contains("cannot be read"), "{refusal}");
 
         let cloud_ok = Ok(crate::cloud_config::CloudConfig::default());
         let pairs_err = Err("Failed to parse cloud pairs".to_string());
-        let refusal =
-            aerocloud_refusal_from(cloud_ok, pairs_err, "srv_1", "Prod").expect("must refuse");
+        let refusal = aerocloud_refusal_from(cloud_ok, pairs_err, ("srv_1", "Prod"), None)
+            .expect("must refuse");
         assert!(refusal.contains("cannot be read"), "{refusal}");
 
         // Readable and unbound: no refusal.
         assert!(aerocloud_refusal_from(
             Ok(crate::cloud_config::CloudConfig::default()),
             Ok(crate::cloud_pairs::CloudPairsConfig::default()),
-            "srv_1",
-            "Prod"
+            ("srv_1", "Prod"),
+            None
         )
         .is_none());
     }
@@ -1812,6 +1984,14 @@ mod tests {
     }
 
     impl SwitchTargets for Memory {
+        fn bound(
+            &self,
+            profile: (&str, &str),
+            cloud: &CloudConfig,
+            pairs: &CloudPairsConfig,
+        ) -> Result<Bound, String> {
+            Bound::of(cloud, pairs, profile, None)
+        }
         fn store_cloud(
             &mut self,
             profile: (&str, &str),
@@ -3221,12 +3401,13 @@ mod tests {
         assert_eq!(first[0].folders, [held(None, "/my-files/docs")]);
 
         // The plan of a retry keeps the held folder as it is.
+        let none = CloudPairsConfig::default();
         let plan = plan_with_held(
             &f.dirs,
             &native,
             ProtonMode::Cli,
-            &left,
-            &CloudPairsConfig::default(),
+            (&left, &none),
+            &Bound::of(&left, &none, names_of(&native), None).unwrap(),
             None,
             &first[0].folders,
         )
@@ -3352,8 +3533,8 @@ mod tests {
             &f.dirs,
             &native,
             ProtonMode::Cli,
-            &left,
-            &stored,
+            (&left, &stored),
+            &Bound::of(&left, &stored, names_of(&native), None).unwrap(),
             None,
             &memory.held[0].folders,
         )

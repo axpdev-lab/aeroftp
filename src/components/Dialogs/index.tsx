@@ -827,6 +827,10 @@ export const PropertiesDialog: React.FC<PropertiesDialogProps> = ({
         return new Set(checksumCapability?.algorithms ?? []);
     }, [file.isRemote, checksumCapability]);
 
+    // `t` gives the key back for a caveat no locale words yet: no line, then.
+    const caveatKey = checksumCapability?.caveat ? `properties.checksumCaveats.${checksumCapability.caveat}` : '';
+    const caveatText = caveatKey && t(caveatKey) !== caveatKey ? t(caveatKey) : '';
+
     // Checksum row helper. Hash is rendered with `break-all` so the full digest
     // is readable without truncation; the dialog widens (see modal class) to
     // accommodate SHA-512 (128 hex) and BLAKE3 (64 hex) on a single line where
@@ -1275,9 +1279,7 @@ export const PropertiesDialog: React.FC<PropertiesDialogProps> = ({
                                             {checksumCapability?.negotiated && (
                                                 <> {t('properties.checksumNegotiated')}</>
                                             )}
-                                            {checksumCapability?.caveat && (
-                                                <> {t(`properties.checksumCaveats.${checksumCapability.caveat}`)}</>
-                                            )}
+                                            {caveatText && <> {caveatText}</>}
                                         </div>
                                     )}
 

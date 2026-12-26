@@ -29,9 +29,11 @@ pub mod box_provider;
 pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
+pub(crate) mod commit_message;
 pub mod content_check;
 pub mod copy_stop;
 pub mod directory;
+pub mod dosya;
 pub mod drime_cloud;
 pub mod dropbox;
 pub mod filelu;
@@ -139,6 +141,7 @@ pub use azure::AzureProvider;
 pub use b2::B2Provider;
 pub use box_provider::BoxProvider;
 pub use cloudinary::CloudinaryProvider;
+pub use dosya::DosyaProvider;
 pub use drime_cloud::DrimeCloudProvider;
 pub use dropbox::DropboxProvider;
 pub use filelu::FileLuProvider;
@@ -435,7 +438,9 @@ impl VersionListingBudget {
 /// A version listing answer as text, read up to [`VERSION_LISTING_MAX_BYTES`].
 pub async fn version_listing_text(resp: reqwest::Response) -> Result<String, ProviderError> {
     version_listing_text_with(resp, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -611,7 +616,8 @@ async fn stage_version_body_in(
         .map_err(ProviderError::IoError)?;
     let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
+        let chunk = chunk
+            .map_err(|e| ProviderError::TransferFailed(format!("{what}: {}", e.without_url())))?;
         atomic
             .write_all(&chunk)
             .await
@@ -2017,7 +2023,9 @@ pub async fn response_bytes_with_limit(
     limit: u64,
 ) -> Result<Vec<u8>, ProviderError> {
     body_bytes_with_limit(resp, limit, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -2921,6 +2929,14 @@ pub fn documented_file_limits(provider: ProviderType) -> DocumentedFileLimits {
             max_name_chars: Some(255),
             ..Default::default()
         },
+        // No plan caps a single file, total storage does; "1-255 characters
+        // after trimming" for a file name (folder segments: 100).
+        // https://dosya.dev/developer/api/
+        // https://help.dosya.dev/developers/api-rename-file
+        ProviderType::Dosya => DocumentedFileLimits {
+            max_name_chars: Some(255),
+            ..Default::default()
+        },
         // No limit to warn about, each for a stated reason. The match has no
         // wildcard on purpose: a new provider type does not compile until
         // someone answers for it.
@@ -3329,6 +3345,9 @@ pub fn declared_mtime_precision(provider: ProviderType) -> Option<std::time::Dur
         ProviderType::Backblaze => MILLI,
         // `created_at`, whole seconds.
         ProviderType::Cloudinary => SECOND,
+        // `updated_at`, Unix seconds: the source time an upload sent in
+        // `X-Dosya-Source-Mtime`, which cannot be changed afterwards.
+        ProviderType::Dosya => SECOND,
         // Vault entries carry no date.
         ProviderType::AeroVaultMount => None,
         // The peer's own file mtime, RFC 3339 with nanoseconds.
@@ -3823,9 +3842,17 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
-    /// Whether aborting a multipart session after `complete_multipart_upload`
-    /// has been dispatched can undo a stored file (e.g. kDrive). Default
-    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    /// Forget the finish of the upload before. The caller of an upload that
+    /// reads [`Self::finish_was_in_flight`] calls it first: an overlay reads and
+    /// encrypts the file before its provider begins, and a Stop meanwhile must
+    /// not be told that this upload may be stored.
+    fn forget_finish(&mut self) {}
+
+    /// Whether a multipart session must be left alone once
+    /// `complete_multipart_upload` has been dispatched: the abort could undo a
+    /// stored file (kDrive), or the file may be there already, and a plain
+    /// `Cancelled` would deny it (S3). Default `false`: ordinary `Cancelled` and
+    /// abort.
     fn abort_after_finish_is_unsafe(&self) -> bool {
         false
     }
@@ -3940,7 +3967,7 @@ pub trait StorageProvider: Send + Sync {
     /// their move without the look their rename makes, OneDrive replaces in
     /// the request that moves, Google Drive uploads the new content as a
     /// revision of the file there, and MEGA, Filen, FileLu, Dropbox, Koofr,
-    /// Drime and kDrive, which have neither, set the old item aside first
+    /// Drime, kDrive and Dosya, which have neither, set the old item aside first
     /// (see [`set_aside_name`]), as WebDAV does, whose overwriting MOVE
     /// deletes the destination before it moves (RFC 4918 section 9.9.3). A
     /// backend with none of these keeps the default, whose refusal is the
@@ -3966,7 +3993,7 @@ pub trait StorageProvider: Send + Sync {
     /// backend that has actually measured its own ground says otherwise:
     /// `SftpProvider`, which asks the server whether it offers
     /// `posix-rename@openssh.com`; the backends whose replace sets the old
-    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive,
+    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya,
     /// WebDAV, see [`StorageProvider::replace_sets_aside`]); those whose move over a file is not
     /// documented as one step (MEGAcmd, Jottacloud); those with no replace
     /// at all, whose rename refuses a taken name or who have no rename (each
@@ -4072,7 +4099,7 @@ pub trait StorageProvider: Send + Sync {
     /// would upload a temporary that the replace then refuses to publish.
     ///
     /// `true` on MEGA through the native API, Filen, FileLu, Dropbox, Koofr,
-    /// Drime, kDrive and WebDAV (not on a single-file WebDAV profile). Not on
+    /// Drime, kDrive, Dosya and WebDAV (not on a single-file WebDAV profile). Not on
     /// MEGAcmd or Jottacloud: their replace is a server move over the file
     /// whose atomicity is not documented, not a set-aside. The overlays
     /// (crypt, compress) forward the inner answer. Onto a free name the
@@ -5840,7 +5867,7 @@ pub async fn keep_edit_original(
 /// The name an item displaced by a replace takes until it is deleted, on a
 /// backend that can neither overwrite on a move nor swap two items in one
 /// call (MEGA, Filen, FileLu, Google Drive for folders, and through
-/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime and kDrive), or whose
+/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime, kDrive and Dosya), or whose
 /// overwriting move deletes the destination first (WebDAV, through the same
 /// helper). Their `replace` renames the item at the destination to this,
 /// moves the new one in, and only then deletes it: no step can lose either
@@ -5855,6 +5882,18 @@ pub async fn keep_edit_original(
 pub(crate) fn set_aside_name(name: &str) -> String {
     let unique = uuid::Uuid::new_v4().simple().to_string();
     format!(".aeroftp-replaced-{}.{name}", &unique[..8])
+}
+
+/// [`set_aside_name`] in at most `max` characters, for a server that holds
+/// no longer name: the end of `name` is what gives way, never the marker. A
+/// space the cut leaves at the end goes too: some servers trim it.
+fn set_aside_name_within(name: &str, max: usize) -> String {
+    let aside = set_aside_name(name);
+    if aside.chars().count() <= max {
+        return aside;
+    }
+    let kept: String = aside.chars().take(max).collect();
+    kept.trim_end().to_string()
 }
 
 /// Whether `entry` is a copy of `name` set aside by [`set_aside_name`]:
@@ -6113,6 +6152,18 @@ pub(crate) async fn replace_by_setting_aside(
     from: &str,
     to: &str,
 ) -> Result<(), ProviderError> {
+    replace_by_setting_aside_within(provider, from, to, |_| usize::MAX).await
+}
+
+/// [`replace_by_setting_aside`] on a server that refuses longer names:
+/// `name_max` is the most characters a name holds there, for a folder
+/// (`true`) or a file.
+pub(crate) async fn replace_by_setting_aside_within(
+    provider: &mut dyn StorageProvider,
+    from: &str,
+    to: &str,
+    name_max: fn(bool) -> usize,
+) -> Result<(), ProviderError> {
     let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
     if from == to {
         return Ok(());
@@ -6125,7 +6176,8 @@ pub(crate) async fn replace_by_setting_aside(
     let source = provider.stat(from).await?;
     refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
     let (parent, name) = to.rsplit_once('/').unwrap_or(("", to));
-    let aside = format!("{parent}/{}", set_aside_name(name));
+    let aside = set_aside_name_within(name, name_max(occupant.is_dir));
+    let aside = format!("{parent}/{aside}");
 
     provider.rename(to, &aside).await?;
     if let Err(e) = provider.rename(from, to).await {
@@ -6489,6 +6541,10 @@ impl ProviderFactory {
                 let cloudinary_config = cloudinary::CloudinaryConfig::from_provider_config(config)?;
                 Ok(Box::new(CloudinaryProvider::new(cloudinary_config)))
             }
+            ProviderType::Dosya => {
+                let dosya_config = dosya::DosyaConfig::from_provider_config(config)?;
+                Ok(Box::new(DosyaProvider::new(dosya_config)))
+            }
             // AeroMount's unlocked-vault provider is constructed directly from an
             // in-memory `ReadableVault`, never from a persisted profile config.
             ProviderType::AeroVaultMount => Err(ProviderError::InvalidConfig(
@@ -6551,6 +6607,7 @@ impl ProviderFactory {
             ProviderType::Uploadcare,
             ProviderType::Backblaze,
             ProviderType::Cloudinary,
+            ProviderType::Dosya,
             ProviderType::Peer,
         ]
     }
@@ -6586,7 +6643,8 @@ async fn stream_answer_to_part(
     let mut transferred = part.offset();
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_http_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+        let chunk =
+            chunk.map_http_err(|e| ProviderError::TransferFailed(e.without_url().to_string()))?;
         crate::transfer_dag::throttle::charge(
             crate::transfer_dag::governor::TransferDirection::Download,
             chunk.len() as u64,
@@ -6700,12 +6758,25 @@ impl HttpResume {
         (offset > 0).then(|| format!("bytes={}-", offset - 1))
     }
 
-    /// Judge `response`, the answer to a request with [`Self::range`], and
-    /// write it. `what` names the file in a not-found error.
+    /// [`Self::accept_sized`] of a file whose size is not known.
+    #[cfg(test)]
     async fn accept(
         self,
         response: reqwest::Response,
         what: &str,
+        on_progress: &mut ProgressCallback,
+    ) -> Result<HttpResumeStep, ProviderError> {
+        self.accept_sized(response, what, None, on_progress).await
+    }
+
+    /// Judge `response`, the answer to a request with [`Self::range`], and
+    /// write it. `what` names the file in a not-found error. A whole file sent
+    /// without its length must hold `listed` bytes, when the caller knows them.
+    async fn accept_sized(
+        self,
+        response: reqwest::Response,
+        what: &str,
+        listed: Option<u64>,
         on_progress: &mut ProgressCallback,
     ) -> Result<HttpResumeStep, ProviderError> {
         use reqwest::StatusCode;
@@ -6759,7 +6830,7 @@ impl HttpResume {
                 if let Some(answer) = answer.as_ref() {
                     part.record_source(answer).await;
                 }
-                let total = response.content_length();
+                let total = response.content_length().or(listed);
                 if let Err(error) =
                     stream_answer_to_part(response, &mut part, total, None, on_progress).await
                 {
@@ -6852,6 +6923,24 @@ where
     S: Fn(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
 {
+    resume_http_download_sized(local_path, what, source, None, send, on_progress).await
+}
+
+/// [`resume_http_download`] of a file the server lists with `listed` bytes: an
+/// answer that does not give its length and ends at another size is an error,
+/// not the file.
+pub async fn resume_http_download_sized<S, Fut>(
+    local_path: &str,
+    what: &str,
+    source: &atomic_write::ResumeSource,
+    listed: Option<u64>,
+    send: S,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), ProviderError>
+where
+    S: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
+{
     let mut on_progress = on_progress;
     let mut download = HttpResume::open(local_path, source).await?;
     loop {
@@ -6860,7 +6949,10 @@ where
             Ok(response) => response,
             Err(error) => return keep_failed_download(download.part, error).await,
         };
-        match download.accept(response, what, &mut on_progress).await? {
+        match download
+            .accept_sized(response, what, listed, &mut on_progress)
+            .await?
+        {
             HttpResumeStep::Done => return Ok(()),
             HttpResumeStep::StartOver(next) if resuming => download = *next,
             HttpResumeStep::StartOver(_) => {
@@ -6898,7 +6990,9 @@ where
                 request
                     .send()
                     .await
-                    .map_http_err(|e| ProviderError::NetworkError(e.to_string()))
+                    // reqwest puts the URL in the text, and a presigned one
+                    // carries its signature in the query.
+                    .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
             }
         },
         on_progress,
@@ -7157,6 +7251,24 @@ mod http_resume_tests {
             );
             assert_eq!(std::fs::read(case.local()).unwrap(), b"old destination");
         }
+    }
+
+    /// A presigned URL is a credential: a failed request must not put it in
+    /// the error, which ends in logs and on screen.
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_presigned_url_out_of_the_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        let url = format!("http://{addr}/f.bin?X-Amz-Signature=secret");
+        let said = download(&url, local.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!said.contains("secret"), "{said}");
+        assert!(!said.contains("f.bin?"), "{said}");
     }
 
     #[tokio::test]
@@ -8116,6 +8228,19 @@ mod tests {
             assert!(aside.contains("aeroftp-replaced"), "{aside}");
             assert!(!aside.starts_with(".ht"), "{aside}");
             assert_ne!(aside, set_aside_name(name));
+        }
+    }
+
+    /// The length asked is a limit in characters, and only shortens a name
+    /// past it: a server without one keeps the whole name, as before.
+    #[test]
+    fn a_set_aside_name_is_cut_only_past_the_length_given() {
+        let name = "\u{e9}".repeat(100);
+        for (max, kept) in [(usize::MAX, 100), (127, 100), (126, 99), (30, 3)] {
+            let aside = set_aside_name_within(&name, max);
+            let (_, rest) = aside[1..].split_once('.').expect("the marker");
+            assert_eq!(rest.chars().count(), kept, "{max}");
+            assert_eq!(is_set_aside_copy_of(&aside, &name), kept == 100, "{max}");
         }
     }
 
@@ -9650,12 +9775,11 @@ mod http_timeout_class_tests {
         ("multi_thread.rs", "try_http_concurrent_range_download"),
         // A reason string for "did the object change", not an error.
         ("multi_thread.rs", "http_range_source_moved"),
-        // The answer to a copy that the server already took (a 2xx): a body
-        // that cannot be read, a timeout included, leaves the copy
-        // unconfirmed. Its destination is read, and a copy not seen there is
-        // `applied_unconfirmed`: a plain `Timeout` would be sent again. An
-        // upload completed in parts stands on the 2xx itself, and any other
-        // status is the error.
+        // The answer to a copy, or to the end of an upload in parts, that the
+        // server already took (a 2xx): a body that cannot be read, a timeout
+        // included, leaves it unconfirmed. The destination is read, and an
+        // object not seen there is `applied_unconfirmed`: a plain `Timeout`
+        // would be sent again. Any other status is the error.
         ("s3.rs", "copy_object_single_detailed"),
         ("s3.rs", "complete_multipart_upload_answered"),
     ];

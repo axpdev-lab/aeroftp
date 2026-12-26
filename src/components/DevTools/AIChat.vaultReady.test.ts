@@ -16,7 +16,7 @@ const conversations = vi.hoisted(() => ({
     setMessages: vi.fn(), setConversations: vi.fn(), setShowHistory: vi.fn(), setShowExportMenu: vi.fn(),
     setExpandedMessages: vi.fn(), persistConversation: vi.fn(), startNewChat: vi.fn(), switchConversation: vi.fn(),
     handleDeleteConversation: vi.fn(), loadChatHistory: vi.fn(), exportConversation: vi.fn(), conversationUsageKey: () => 'test',
-    forkConversation: vi.fn(), switchBranch: vi.fn(), deleteBranch: vi.fn(),
+    forkConversation: vi.fn(), switchBranch: vi.fn(), deleteBranch: vi.fn(), historyUnsaved: false,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: { account?: string }) => {
     if (command === 'get_credential' && args?.account === 'config_ai_settings') {
@@ -93,4 +93,13 @@ it('reconciles fallback models through loadModels when the vault becomes ready',
     expect(host.textContent).toContain('Vault Model');
     expect(host.textContent).not.toContain('Fallback Model');
     expect(backend.configReads).toBe(2);
+});
+
+it('says that the chat is not in the history, and only while it is not', async () => {
+    conversations.historyUnsaved = true;
+    await act(async () => root.render(h(AIChat)));
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('ai.chatHistory: toast.saveFailed');
+    conversations.historyUnsaved = false;
+    await act(async () => root.render(h(AIChat, { className: 'again' })));
+    expect(host.textContent).not.toContain('toast.saveFailed');
 });
