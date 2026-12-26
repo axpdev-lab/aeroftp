@@ -2179,6 +2179,7 @@ async fn pieces_without_a_place_find_their_call_by_id() {
     let bare = |arguments: &str| json!({"function":{"arguments":arguments}});
     let (x, y) = ("{\"path\":\"/x\"}", "{\"path\":\"/y\"}");
     let (of_x, of_y, none) = (json!({"path":"/x"}), json!({"path":"/y"}), json!({}));
+    let deep = json!({"path":"/x","deep":true});
     let (one, two) = (piece("one", "inspect", ""), piece("two", "other", ""));
     let twin = piece("two", "inspect", "");
     let two_y = vec![("one", &none), ("two", &of_y)];
@@ -2322,6 +2323,35 @@ async fn pieces_without_a_place_find_their_call_by_id() {
             vec![json!([piece("0", "inspect", x), piece("0", "inspect", x)])],
             vec![("0", &of_x)],
         ),
+        // So it is with other spaces, its fields in another order, or as an object.
+        (
+            vec![json!([
+                piece("0", "inspect", x),
+                piece("0", "inspect", "{ \"path\": \"/x\" }")
+            ])],
+            vec![("0", &of_x)],
+        ),
+        (
+            vec![json!([
+                piece("0", "inspect", "{\"path\":\"/x\",\"deep\":true}"),
+                piece("0", "inspect", "{\"deep\":true,\"path\":\"/x\"}")
+            ])],
+            vec![("0", &deep)],
+        ),
+        (
+            vec![json!([
+                piece("0", "inspect", "{ \"path\": \"/x\" }"),
+                {"id":"0","function":{"name":"inspect","arguments":{"path":"/x"}}}
+            ])],
+            vec![("0", &of_x)],
+        ),
+        // A piece with nothing but the id is not a call of its own.
+        (
+            vec![json!([{"id":"0"}, piece("0", "inspect", x)])],
+            vec![("0", &of_x)],
+        ),
+        // Nor is one without a name.
+        (vec![json!([one, rest("one", x)])], vec![("one", &of_x)]),
         // What was opened empty is filled, though its id comes back at once.
         (
             vec![json!([one, piece("one", "inspect", x)])],
@@ -2357,6 +2387,54 @@ async fn pieces_without_a_place_find_their_call_by_id() {
                 json!([piece("6", "other", "\"/y\"}")]),
             ],
             vec![("5", &of_x), ("6", &of_y)],
+        ),
+        // One after the other, one without arguments stays apart from the next of
+        // the same tool, whatever comes between them.
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", y)]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &of_y)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", "")]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &none)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "inspect", "\"/y\"}")]),
+            ],
+            vec![("1", &none), ("2", &none), ("4", &of_y)],
+        ),
+        (
+            vec![
+                json!([{"id":"1","function":{"name":"inspect","arguments":{}}}]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", y)]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &of_y)],
+        ),
+        // Those opened together and whole are not opened again.
+        (
+            vec![
+                json!([piece("1", "inspect", x), piece("2", "inspect", y)]),
+                json!([piece("3", "other", "{\"path\":")]),
+                json!([piece("4", "other", "\"/x\"}")]),
+                json!([piece("5", "inspect", x)]),
+            ],
+            vec![("1", &of_x), ("2", &of_y), ("4", &of_x), ("5", &of_x)],
         ),
         // One that is whole is not opened again.
         (
@@ -2408,9 +2486,13 @@ async fn pieces_without_a_place_find_their_call_by_id() {
 
     // One id for every call: two whole ones together are two, and the second gets
     // an id of its own to go back with.
-    for (tool, arguments, args) in [("inspect", y, &of_y), ("other", x, &of_x)] {
+    for (first, was, tool, arguments, args) in [
+        (x, &of_x, "inspect", y, &of_y),
+        (x, &of_x, "other", x, &of_x),
+        ("", &none, "other", x, &of_x),
+    ] {
         let twins = deltas(&[json!([
-            piece("0", "inspect", x),
+            piece("0", "inspect", first),
             piece("0", tool, arguments)
         ])]);
         let (calls, _) = chat_turn(true, twins).await.expect(tool);
@@ -2418,9 +2500,25 @@ async fn pieces_without_a_place_find_their_call_by_id() {
             .iter()
             .map(|call| (call.name.as_str(), &call.arguments))
             .collect();
-        assert_eq!(ran, [("inspect", &of_x), (tool, args)]);
+        assert_eq!(ran, [("inspect", was), (tool, args)]);
         assert_ne!(calls[0].id, calls[1].id);
     }
+
+    // The first is contained in the second: said again longer, or another call.
+    for first in ["{}", x] {
+        let longer = piece("0", "inspect", "{\"path\":\"/x\",\"deep\":true}");
+        let reply = deltas(&[json!([piece("0", "inspect", first), longer])]);
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(error.contains("not run"), "{reply}: {error}");
+    }
+
+    // One id again in another piece of the stream goes on with its call.
+    let later = deltas(&[
+        json!([piece("0", "inspect", x)]),
+        json!([piece("0", "inspect", y)]),
+    ]);
+    let error = chat_turn(true, later).await.unwrap_err();
+    assert!(error.contains("not run"), "{error}");
 
     // One call or two: nothing says which, so none runs.
     for sent in [

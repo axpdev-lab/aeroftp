@@ -1006,6 +1006,8 @@ struct FoundCall {
     arguments: String,
     /// Every id its pieces had.
     ids: Vec<String>,
+    /// A delta had pieces of this call and of another.
+    together: bool,
 }
 
 /// Writes in every piece the place of its call, when a server left out any.
@@ -1027,6 +1029,13 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
         Some(text).filter(|text| !text.trim().is_empty())
     };
     let whole = |text: &str| whole_arguments("a tool", text).is_ok();
+    let contained = |first: &str, second: &Option<String>| {
+        let fields = |text: &str| whole_arguments("a tool", text).ok();
+        let second = second.as_deref().and_then(fields).unwrap_or_default();
+        let first = fields(first).unwrap_or_default();
+        let mut first = first.as_object().into_iter().flatten();
+        first.all(|(name, value)| second.get(name) == Some(value))
+    };
 
     let said = || deltas.iter().flatten().filter(|piece| !empty_call(piece));
     let (placed, unplaced): (Vec<_>, Vec<_>) = said().partition(|piece| piece["index"].is_u64());
@@ -1098,13 +1107,14 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 ))
             };
             // Two whole calls in one delta are two, also when a server gives
-            // every call the same id. The same one twice is one said again.
+            // every call the same id. One whose fields are all in the second is
+            // the same said again, however it is written, or is not whole.
             let stands = !name.is_empty() && text.as_deref().is_some_and(&whole);
             let another = |place: usize| {
                 let before = &calls[place];
-                let filled = !before.arguments.is_empty() && whole(&before.arguments);
-                let differs = before.name != name || Some(&before.arguments) != text.as_ref();
-                stands && here.contains(&Some(place)) && filled && differs
+                let renamed = !before.name.is_empty() && before.name != name;
+                let differs = renamed || !contained(&before.arguments, &text);
+                stands && here.contains(&Some(place)) && differs
             };
             let same_id = calls
                 .iter()
@@ -1140,10 +1150,11 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 let filled = |place: &usize| !calls[*place].arguments.is_empty();
                 if same.is_empty() && changes {
                     // With an id on every piece only the name leads back to a
-                    // call left open before those of another tool.
+                    // call left open beside one of another tool.
                     let open = |place: &usize| {
                         let call = &calls[*place];
-                        call.name == name && !(filled(place) && whole(&call.arguments))
+                        let open = !(filled(place) && whole(&call.arguments));
+                        call.together && call.name == name && open
                     };
                     let before = (0..calls.len()).filter(|place| !here.contains(&Some(*place)));
                     same = before.filter(open).collect();
@@ -1174,6 +1185,12 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
             call.arguments += &text.unwrap_or_default();
             piece["index"] = place.into();
             here.push(Some(place));
+        }
+        let touched: BTreeSet<usize> = here.iter().flatten().copied().collect();
+        if touched.len() > 1 {
+            for place in touched {
+                calls[place].together = true;
+            }
         }
         last = here;
     }
