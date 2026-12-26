@@ -75,9 +75,12 @@ export function withQuotaAnswer(server: ServerProfile, answer: QuotaFigure | 'un
             lastQuotaStatus: { state: 'unsupported', checked_at: now },
         };
     }
-    // Single effective-quota rule (item 4a): the manual total wins, then the
-    // API's.
-    const eff = resolveEffectiveQuota(answer.used, answer.total, manual);
+    // A scan measures usage only. Keep the last API limit, including after
+    // a refused read, but never revive a removed manual cap or a withdrawn limit.
+    const total = answer.usedSource === 'scan' && answer.total === 0
+        && prev?.totalSource !== 'manual' && server.lastQuotaStatus?.state !== 'unsupported'
+        ? prev?.total ?? 0 : answer.total;
+    const eff = resolveEffectiveQuota(answer.used, total, manual);
     // Never let an API quota read downgrade a recursive-scan baseline. SFTP
     // statfs reports whole-disk used (not the user's allotment) and many
     // quota WebDAV servers return used=0: reconnecting after an explicit scan

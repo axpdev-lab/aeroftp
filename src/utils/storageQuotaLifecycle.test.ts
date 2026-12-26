@@ -4,6 +4,7 @@
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
+import { quotaView, withQuotaAnswer, type QuotaFigure } from './quotaView';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
 import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, scanCaptureOf, type ScanCapture } from './legacyStartFolder';
@@ -865,6 +866,19 @@ describe('App quota: the answer of the server', () => {
     for (const storageInfoError of failures) {
       expect((await read('usable quota', { storageInfoError, autoScan: true })).scanned, storageInfoError).toBe(false);
     }
+  });
+  it('keeps the saved limit after a refused WebDAV read and an opted-in scan', async () => {
+    const { saved, shown } = await read('usable quota', { storageInfoError: REFUSED, lastQuota: api, autoScan: true });
+    expect(saved).toEqual([['A', expect.objectContaining({ used: 123, usedSource: 'scan' })]]);
+    expect(shown).toMatchObject({ used: 123, total: api.total });
+    const answer = saved[0][1] as QuotaFigure;
+    const profile = { id: 'A', name: 'A', username: 'a', host: 'dav.example', port: 443, protocol: 'webdav',
+      lastQuota: { ...api, usedSource: 'api', totalSource: 'api', fetched_at: 'before' } } as const;
+    expect(quotaView(withQuotaAnswer(profile, answer, 'now'))).toEqual({ kind: 'full', used: 123, total: api.total });
+    const removed = { ...profile, lastQuota: { ...profile.lastQuota, totalSource: 'manual' as const } };
+    expect(quotaView(withQuotaAnswer(removed, answer, 'now'))).toEqual({ kind: 'used', used: 123 });
+    const noLimit = withQuotaAnswer(profile, 'unsupported', 'then');
+    expect(quotaView(withQuotaAnswer(noLimit, answer, 'now'))).toEqual({ kind: 'used', used: 123 });
   });
   it('a failed InfiniCloud read shows what is known and saves nothing', async () => {
     const answer = await read('InfiniCloud', { infinicloudFails: true, lastQuota: api, autoScan: true });
