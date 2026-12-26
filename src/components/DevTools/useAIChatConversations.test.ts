@@ -10,6 +10,7 @@ import { cleanupHistory, clearAllHistory } from '../../utils/chatHistory';
 import type { Message } from './aiChatTypes';
 import { accountHistory, createAccountHistory, reviewedPlans } from './aiChatTurnTarget';
 import { useAIChatConversations } from './useAIChatConversations';
+import { keepLateOutcome, withKeptOutcomes } from './aiChatStoppedTools';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -95,7 +96,8 @@ const ids = (rows?: Row[]) => rows?.map((row) => row.id);
 describe('the open conversation and the history on disk', () => {
     let chat: ReturnType<typeof useAIChatConversations>;
     let root: Root;
-    const Probe = () => { chat = useAIChatConversations(); return null; };
+    const complete = (messages: Message[]) => withKeptOutcomes(messages, (key) => key);
+    const Probe = () => { chat = useAIChatConversations(complete); return null; };
     const persist = (messages: Message[]) => act(async () => { chat.setMessages(messages); await chat.persistConversation(messages); });
     const stored = () => ids(db.sessions.get(chat.activeConversationId!)?.messages);
 
@@ -124,6 +126,36 @@ describe('the open conversation and the history on disk', () => {
         await persist(said(1, 2, 3, 4));
         expect(stored()).toEqual(['m1', 'm2', 'm3', 'm4']);
         expect(chat.historyUnsaved).toBe(false);
+    });
+
+    // The tool of a stopped turn ends while the chat that names it is not on screen, or is being read.
+    it.each([['closed', 'run-1'], ['reopened', 'run-2'], ['forked', 'run-3']])('says how a stopped tool ended while the chat was %s, and saves it', async (how, run) => {
+        const id = chat.activeConversationId!;
+        const conversation = { id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 };
+        const [note] = said(3);
+        await persist([...said(1, 2), { ...note, content: 'ai.stoppedTool.unknown', stoppedTools: [{ id: run, name: 'remote_edit', outcome: 'unknown' }] }]);
+        const ended = () => {
+            keepLateOutcome(run, 'finished');
+            chat.setMessages((messages) => complete(messages));
+        };
+        if (how === 'closed') {
+            await act(async () => chat.startNewChat());
+            await act(async () => ended());
+            await act(async () => chat.switchConversation(conversation));
+        } else {
+            const go = hold(how === 'forked' ? 'chat_history_create_branch' : 'chat_history_get_session', id);
+            let shown = Promise.resolve();
+            await act(async () => { shown = how === 'forked' ? chat.forkConversation('m3') : chat.switchConversation(conversation); });
+            // In one step: what was read is shown before React has drawn the end.
+            await act(async () => { ended(); go(); await shown; });
+        }
+        expect(chat.activeBranchId !== null, 'setup: the fork is open').toBe(how === 'forked');
+        expect(chat.messages.map((message) => message.content)).toEqual(['text 1', 'text 2', 'ai.stoppedTool.finished']);
+        expect(chat.messages[2].stoppedTools?.[0].outcome).toBe('finished');
+        await act(async () => chat.persistConversation(chat.messages));
+        const session = db.sessions.get(id)!;
+        const rows = how === 'forked' ? session.branches.get(chat.activeBranchId!)! : session.messages;
+        expect(rows[2].content).toBe('ai.stoppedTool.finished');
     });
 
     it('keeps what its messages say of tools, in a branch and out of it', async () => {

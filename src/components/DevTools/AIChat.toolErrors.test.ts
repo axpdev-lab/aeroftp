@@ -22,7 +22,7 @@ const backend = vi.hoisted(() => ({
     /** The saved chat the history gives back. */
     session: undefined as unknown,
 }));
-const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
+const mcp = vi.hoisted(() => ({ reset: vi.fn(), offer: (_: unknown[]) => {} }));
 const plugins = [{ id: 'plug', name: 'Plug', version: '1', author: 'a', enabled: true, tools: [{ name: 'slow_plugin', description: 'slow plugin', command: 'x', integrity: 'y', dangerLevel: 'medium', parameters: [] }] }];
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
 const conversations = vi.hoisted(() => ({
@@ -42,7 +42,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
     if (command === 'list_plugins') return plugins;
     if (command === 'prepare_plugin_tool_approval') return { approvalRequired: false };
-    if (command === 'execute_plugin_tool') return backend.tool(args ?? {});
+    if (command === 'execute_plugin_tool' || command === 'mcp_client_tool_call') return backend.tool(args ?? {});
+    if (command === 'mcp_client_tool_prepare') return { approvalRequired: true, requestId: 'mcp' };
     if (command === 'provider_gui_owner') {
         if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
         return { target: backend.epoch, owner: backend.owner, holds: backend.holds, account: backend.account };
@@ -78,9 +79,10 @@ vi.mock('./useAIChatImages', () => ({ useAIChatImages: () => ({
 }) }));
 vi.mock('./useAgentMemory', () => ({ useAgentMemory: () => ({ memory: '', searchMemory: async () => '', refreshMemory: vi.fn() }) }));
 vi.mock('./useKeyboardShortcuts', () => ({ useKeyboardShortcuts: () => {}, getDefaultShortcuts: () => ({}) }));
-vi.mock('./aiChatMcp', () => ({
-    MCP_SERVERS_CHANGED: 'mcp-servers-changed', mcpSnapshotLoader: () => ({ load: vi.fn(), reset: mcp.reset, stop: vi.fn() }),
-    notifyMcpServersChanged: vi.fn(), runMcpTool: vi.fn(),
+vi.mock('./aiChatMcp', async original => ({
+    ...await original<typeof import('./aiChatMcp')>(),
+    mcpSnapshotLoader: (_: unknown, apply: typeof mcp.offer) => { mcp.offer = apply; return { load: vi.fn(), reset: mcp.reset, stop: vi.fn() }; },
+    notifyMcpServersChanged: vi.fn(),
 }));
 // The retry itself, without the seconds it waits between two tries.
 vi.mock('./aiChatUtils', async original => {
@@ -424,26 +426,9 @@ describe.each([
             expect(outcomes()).toEqual([[['remote_edit', 'failed']]]);
         });
 
-        it.each(['activeConversationId', 'activeBranchId'] as const)('Stop says how it ended also when it did so behind another chat (%s)', async key => {
-            const shown = conversations as unknown as Record<typeof key, string | null>;
-            const open = async (id: string | null, said: typeof chat.said) => { shown[key] = id; chat.said = said; await render(); };
-            await ask(edits);
-            await press('ai.toolApproval.approveThis');
-            await stop();
-            const left = chat.said;
-            await open('other', []);
-            await end();
-            expect(chat.said, 'setup: the other chat has none of it').toEqual([]);
-            await open(null, left);
-            expect(outcomes()).toEqual([[['remote_edit', 'finished']]]);
-            expect(stopped()[0].content).toBe('ai.stoppedTool.finished');
-        });
-
         // Stop makes the backend answer at once, while a step under way goes on.
-        it.each([
-            ['the app', 'Tool cancelled: the turn was stopped'],
-            ['an MCP server', new Error('MCP_TOOL_CANCELLED')],
-        ])('Stop does not call it an error when %s only stopped waiting', async (_, answer) => {
+        it('Stop does not call it an error when the app only stopped waiting', async () => {
+            const answer = 'Tool cancelled: the turn was stopped';
             await ask(edits.slice(0, 1));
             let go = () => {};
             backend.tool = async () => { await new Promise<void>(resolve => { go = resolve; }); throw answer; };
@@ -453,6 +438,27 @@ describe.each([
             await settle();
             expect(outcomes()).toEqual([[['remote_edit', 'unknown']]]);
             expect(stopped()[0].content).toBe('ai.stoppedTool.unknown');
+        });
+
+        it.each([
+            ['only the wait ended', 'MCP_TOOL_CANCELLED', 'unknown'],
+            ['the server failed', 'MCP_SERVER_FAILED', 'failed'],
+        ])('Stop says of the tool of an MCP server what is known when %s', async (_, code, outcome) => {
+            const server = { id: 'srv', transport: 'stdio', revision: 'rev-1', enabled: true, tools: [{ name: 'slow_fetch', description: 'slow fetch', enabled: true,
+                schemaRevision: 'a'.repeat(64), inputSchema: { type: 'object', properties: {} } }] };
+            await act(async () => mcp.offer([server]));
+            const { name } = buildToolRegistry([], [], [server] as never).find(entry => entry.source.kind === 'mcp')!.tool;
+            await ask([{ id: 'mcp', name, arguments: {} }] as never, name);
+            backend.grant = async () => ({ approved: true, grantId: 'grant' });
+            let go = () => {};
+            backend.tool = async () => { await new Promise<void>(resolve => { go = resolve; }); throw code; };
+            await press('ai.toolApproval.confirmDangerous');
+            await settle();
+            expect(sent('mcp_client_tool_call'), 'setup: it runs').toHaveLength(1);
+            await stop();
+            await act(async () => go());
+            await settle();
+            expect(outcomes()).toEqual([[[name, outcome]]]);
         });
 
         it('Stop says it of the tool of a plugin too', async () => {

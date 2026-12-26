@@ -26,7 +26,7 @@ import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentM
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, EARLIER_TURNS_GUIDE, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { contextWindowForReply, fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
-import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, stoppedWaiting, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, McpToolError, safeToolError, signInRefused, stepFailed, stoppedWaiting, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { acceptsTextToolCalls, appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
@@ -581,7 +581,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         persistConversation, startNewChat: startNewChatBase, switchConversation: switchConversationBase,
         handleDeleteConversation, loadChatHistory, exportConversation, conversationUsageKey,
         activeBranchId, forkConversation, switchBranch, deleteBranch, historyUnsaved,
-    } = useAIChatConversations();
+    } = useAIChatConversations(useCallback((read: Message[]) => withKeptOutcomes(read, t), [t]));
 
     // Image/vision handling (hook)
     const { attachedImages, handleImagePick, handlePaste, removeImage, clearImages } = useAIChatImages();
@@ -789,10 +789,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         keepLateOutcome(id, outcome);
         setMessages(prev => withLateOutcome(prev, id, outcome, tRef.current));
     });
-    // A chat or a branch put on screen: a tool it names can have ended meanwhile.
-    useEffect(() => {
-        setMessages(prev => withKeptOutcomes(prev, tRef.current));
-    }, [activeConversationId, activeBranchId, setMessages]);
 
     // Cancel the active backend stream and clean up frontend state
     const cancelActiveStream = useCallback(() => {
@@ -1686,7 +1682,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 if (!/^MCP_[A-Z_]+$/.test(code)) throw cause;
                 // A changed binding or schema means the offered snapshot is old.
                 if (['MCP_CONFIG_STALE_REVISION', 'MCP_TOOL_SCHEMA_CHANGED', 'MCP_OAUTH_REQUIRED'].includes(code)) notifyMcpServersChanged();
-                throw new Error(describeMcpError(t, code));
+                throw new McpToolError(describeMcpError(t, code), code);
             } finally {
                 dispatchAIStatus('streaming');
             }
