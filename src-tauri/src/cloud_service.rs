@@ -22958,7 +22958,7 @@ pub(crate) mod baseline_tests {
                 ("synced", ConflictStrategy::AskUser, "note", false),
             ]
             // The Store version puts a download in its place by another way.
-            .map(|case| [(false, case), (true, case)])
+            .map(|case| [(false, case.clone()), (true, case)])
             .concat()
             {
                 let label = format!("{case}, {strategy:?}, packaged {packaged}");

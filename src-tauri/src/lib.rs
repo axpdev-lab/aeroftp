@@ -13677,6 +13677,23 @@ fn native_copy_windows(
     temp: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<(), crate::sync::IpcError> {
+    copy_file_windows(from, temp, cancel).map_err(|error| {
+        if cancel.load(Ordering::Relaxed) {
+            crate::sync::IpcError::Cancelled
+        } else {
+            local_copy_failed(error)
+        }
+    })
+}
+
+/// [`native_copy_windows`] with the error of the system: a `temp` that was
+/// there already reads as `AlreadyExists`.
+#[cfg(windows)]
+fn copy_file_windows(
+    from: &std::path::Path,
+    temp: &std::path::Path,
+    cancel: &AtomicBool,
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     // winbase.h: the copy fails rather than replace an existing file.
     const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
@@ -13688,7 +13705,7 @@ fn native_copy_windows(
     let (from, temp) = (wide(from), wide(temp));
     // SAFETY: both names are NUL-terminated and outlive the call, and the
     // progress data is `cancel`, borrowed for the whole call.
-    let copied = unsafe {
+    unsafe {
         windows::Win32::Storage::FileSystem::CopyFileExW(
             windows::core::PCWSTR(from.as_ptr()),
             windows::core::PCWSTR(temp.as_ptr()),
@@ -13697,12 +13714,8 @@ fn native_copy_windows(
             None,
             COPY_FILE_FAIL_IF_EXISTS,
         )
-    };
-    match copied {
-        Ok(()) => Ok(()),
-        Err(_) if cancel.load(Ordering::Relaxed) => Err(crate::sync::IpcError::Cancelled),
-        Err(error) => Err(local_copy_failed(win32_io_error(error))),
     }
+    .map_err(win32_io_error)
 }
 
 /// `fcopyfile`'s status callback: called as the data moves, it stops the
@@ -29027,15 +29040,21 @@ fn is_a_regular_file(path: &std::path::Path) -> bool {
 fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
     let (mut source, meta) = open_regular_file(from)?;
+    #[cfg(not(windows))]
     let failed = |e: sync::IpcError| {
         std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e))
     };
     #[cfg(windows)]
     let result = {
-        // It refuses a name that is taken, and removes its own partial copy.
-        native_copy_windows(from, to, &AtomicBool::new(false)).map_err(failed)?;
+        let copied = copy_file_windows(from, to, &AtomicBool::new(false));
         drop(source);
-        (|| {
+        // An earlier backup is not ours to remove below.
+        if let Err(e) = &copied {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return copied;
+            }
+        }
+        copied.and_then(|()| {
             // A read-only file cannot be opened to write it to the disk.
             if meta.permissions().readonly() {
                 let mut writable = meta.permissions();
@@ -29052,7 +29071,7 @@ fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Resul
             drop(copy);
             std::fs::set_permissions(to, meta.permissions())?;
             windows_dacl::take_from_file(to, from)
-        })()
+        })
     };
     #[cfg(not(windows))]
     let result = {
