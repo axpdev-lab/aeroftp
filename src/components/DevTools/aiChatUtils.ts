@@ -132,6 +132,13 @@ export function estimateTokens(text: string): number {
     return Math.ceil(text.length / 4);
 }
 
+/**
+ * Said to the model beside the history of `buildMessageWindow`, which keeps the
+ * output of an earlier turn's tools as text of the assistant, without the call.
+ * Claude took that for output it had made up, and told the user so.
+ */
+export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date.';
+
 // Build a context-aware message window within a token budget
 export function buildMessageWindow(
     allMessages: Message[],
@@ -803,6 +810,9 @@ export function formatProviderError(
         friendlyMsg = rawErr.replace(/\s*[\--]\s*\{[\s\S]*\}/, '').trim() || rawErr;
     }
 
+    // String(error) starts with "Error: ", which the reply below writes already.
+    friendlyMsg = friendlyMsg.replace(/^(?:Error: )+/, '');
+
     // Sanitize file paths
     friendlyMsg = friendlyMsg.replace(/\/[\w\/./-]+/g, '[path]').replace(/\\[\w\\.\\-]+/g, '[path]');
 
@@ -837,6 +847,9 @@ export function formatProviderError(
         hint = t('ai.errorAuth');
     } else if (errLower.includes('quota') || errLower.includes('rate limit')) {
         hint = t('ai.errorRateLimit');
+    } else if (errLower.includes('stream timeout after')) {
+        // Our own limit (aiChatStreamTimeout.ts), not the connection.
+        hint = `${t('ai.streamingTimeout.title')}: ${t('ai.streamingTimeout.hint')}`;
     } else if (errLower.includes('network') || errLower.includes('fetch') || errLower.includes('timeout') || errLower.includes('connection') || errLower.includes('stream ended before')) {
         hint = t('ai.errorNetwork');
     } else if (errLower.includes('unavailable') || errLower.includes('503')) {

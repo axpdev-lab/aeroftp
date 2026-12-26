@@ -173,8 +173,29 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
         }
     }
 
+    // A registration that Windows does not show back gives no icon.
+    if !is_our_exact_root(path)? {
+        return Err(format!(
+            "Windows does not show the sync root just registered at {path:?}"
+        ));
+    }
+
     info!("Registered Cloud Filter sync root: {:?}", path);
     Ok(())
+}
+
+/// Whether Windows shows `path` itself as a sync root of this program.
+fn is_our_exact_root(path: &Path) -> Result<bool, String> {
+    let Some(info) = query_sync_root_by_path(path)? else {
+        return Ok(false);
+    };
+    let ownership = classify_root(
+        Some(info.provider_name.as_str()),
+        Some(info.provider_version.as_str()),
+        &info.identity,
+    );
+    Ok(ownership == RootOwnership::Ours
+        && path_is_the_root_itself(info.root_file_id, path_file_id(path)?))
 }
 
 /// Unregister a Cloud Filter sync root (no ownership check: internal use).
@@ -277,13 +298,11 @@ struct SyncRootInfo {
 
 /// Query the sync root containing `path` (may be an ancestor root).
 ///
-/// `Ok(None)` only for the documented no-root error; any other failure,
+/// `Ok(None)` only when Windows says there is no root (see
+/// [`crate::cloud_filter_packaged::says_no_sync_root`]); any other failure,
 /// truncated header or oversized/truncated identity is an `Err`, never an
 /// empty identity.
 fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> {
-    use windows::core::HRESULT;
-    use windows::Win32::Foundation::ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT;
-
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
 
@@ -303,7 +322,7 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> 
             Some(&mut returned),
         ) {
             Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0) => {
+            Err(e) if crate::cloud_filter_packaged::says_no_sync_root(path, e.code()) => {
                 return Ok(None);
             }
             Err(e) => {
@@ -529,6 +548,34 @@ mod tests {
     use crate::cloud_filter_policy::{
         exclusion_verdict, heal_entry_action, ExclusionVerdict, HealAction,
     };
+
+    /// A folder on a disk where no program ever registered a cloud folder, as on
+    /// a new computer, is in no root: read as an error, its icons never started.
+    #[test]
+    fn a_folder_where_no_cloud_program_is_set_up_is_in_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = query_sync_root_by_path(dir.path()).map(|info| info.is_some());
+        assert_eq!(answer, Ok(false));
+    }
+
+    /// The icons of the normal install start on a disk where no cloud program was
+    /// ever set up, and nothing is left when they are turned off. In CI the
+    /// system disk is one, until this test registers its root there.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn first_activation_in_the_normal_install() {
+        std::env::var_os("AEROFTP_CLOUD_FILES_LIVE_DIR").expect("a test account or CI only");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mine.txt"), b"mine").unwrap();
+        crate::cloud_filter_packaged::assert_no_cloud_program_on_the_disk_of(dir.path());
+
+        register_cloud_sync_root(dir.path(), crate::cloud_filter_policy::PROVIDER_NAME).unwrap();
+        assert_eq!(is_our_exact_root(dir.path()), Ok(true));
+
+        assert_eq!(unregister_if_owned(dir.path()), Ok(true));
+        assert_eq!(is_our_exact_root(dir.path()), Ok(false));
+        assert_eq!(std::fs::read(dir.path().join("mine.txt")).unwrap(), b"mine");
+    }
 
     /// The live root must be excluded by resolved directory identity, not by
     /// path spelling: on a case-insensitive volume `C:\...` and `c:\...` are

@@ -2805,9 +2805,9 @@
                 "addModel": "Lisää malli",
                 "editModel": "Muokkaa mallia",
                 "modelName": "Mallin nimi (API)",
-                "modelNamePlaceholder": "esim. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "esim. gpt-..., claude-..., gemini-...",
                 "displayName": "Näyttönimi",
-                "displayNamePlaceholder": "esim. GPT-4 Turbo",
+                "displayNamePlaceholder": "esim. Claude",
                 "maxTokens": "Enimmäistokenit",
                 "capabilities": "Ominaisuudet",
                 "streaming": "Suoratoisto",
@@ -2888,6 +2888,7 @@
                 "customSystemPrompt": "Mukautettu järjestelmäprompt",
                 "downloadModel": "Lataa malli",
                 "fetchModelsFilter": "Suodata malleja...",
+                "fetchModelsShowUnfit": "Näytä myös mallit, jotka eivät sovi AeroAgentille ({count})",
                 "hideKey": "Piilota",
                 "knownModelHint": "Tunnettu malli - tekniset tiedot täytetty automaattisesti",
                 "macroParameters": "Parametrit",
@@ -2944,7 +2945,7 @@
                 "familyHintPhi": "Kompakti malli: pidä ohjeet tiiviinä. Paras rajattuihin tehtäviin, ei pitkiin teksteihin.",
                 "familyHintGemma": "Google-tyylinen ohjemuoto. Hyvä tiivistämisessä ja analyysissä.",
                 "familyHintStarcoder": "Keskittyy koodin täydentämiseen. Anna tiedoston konteksti ja tuonnit parhaiden tulosten saamiseksi.",
-                "maxResponseOrder": "Mallille asettamasi raja on etusijalla, sen jälkeen tämä arvo. Jos et ole asettanut mallille rajaa ja tämä arvo on 4096, Claude ja Gemini käyttävät mallin enimmäisarvoa, enintään 32000 tokenia, mutta vain suorassa yhteydessä Anthropiciin ja Googleen."
+                "maxResponseOrder": "Mallille asettamasi raja on etusijalla, sen jälkeen tämä arvo. Jos et ole asettanut kumpaakaan, Claude ja Gemini käyttävät mallin enimmäisarvoa, enintään 32000 tokenia, mutta vain suorassa yhteydessä Anthropiciin ja Googleen ja vain, jos AeroFTP tietää tämän enimmäisarvon. Muuten käytetään tätä arvoa. Mikään vastaus ei ylitä mallin enimmäisarvoa, kun AeroFTP tietää sen."
             },
             "copy": "Kopioi",
             "attachImage": "Liitä kuva",
@@ -3043,7 +3044,8 @@
                 "title": "Suoratoiston aikakatkaisu",
                 "description": "Enimmäisaika suoratoistovasteen odottamiseen ennen aikakatkaisua.",
                 "seconds": "sekuntia",
-                "hint": "Kasvata arvoa käytettäessä laajoja ajattelubudjetteja (50K+ tokenia). Alue: 30-600 sekuntia."
+                "hint": "Kasvata arvoa käytettäessä laajoja ajattelubudjetteja (50K+ tokenia). Alue: 30-600 sekuntia.",
+                "ollama": "Kunnes muutat tätä arvoa, Ollama saa 600 sekuntia: suorittimella toimivalta mallilta voi kulua minuutteja ennen ensimmäistä sanaa."
             },
             "analyzeThisImage": "Analysoi tämä kuva",
             "error": {

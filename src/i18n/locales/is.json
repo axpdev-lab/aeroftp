@@ -2805,9 +2805,9 @@
                 "addModel": "Bæta við líkani",
                 "editModel": "Breyta líkani",
                 "modelName": "Heiti líkans (API)",
-                "modelNamePlaceholder": "t.d. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "t.d. gpt-..., claude-..., gemini-...",
                 "displayName": "Birtingarnafn",
-                "displayNamePlaceholder": "t.d. GPT-4 Turbo",
+                "displayNamePlaceholder": "t.d. Claude",
                 "maxTokens": "Hámarkstókar",
                 "capabilities": "Eiginleikar",
                 "streaming": "Straumspilun",
@@ -2888,6 +2888,7 @@
                 "customSystemPrompt": "Sérsniðin kerfisleiðbeining",
                 "downloadModel": "Hlaða niður módeli",
                 "fetchModelsFilter": "Sía módel...",
+                "fetchModelsShowUnfit": "Sýna einnig líkön sem henta ekki AeroAgent ({count})",
                 "hideKey": "Fela",
                 "knownModelHint": "Þekkt módel - tæknilýsingar sjálfkrafa útfylltar",
                 "macroParameters": "Breytur",
@@ -2944,7 +2945,7 @@
                 "familyHintPhi": "Nett líkan: hafðu leiðbeiningar hnitmiðaðar. Best í afmörkuð verkefni, ekki langa texta.",
                 "familyHintGemma": "Leiðbeiningasnið í Google-stíl. Gott í samantektum og greiningu.",
                 "familyHintStarcoder": "Miðað að kóðaútfyllingu. Gefðu samhengi skrárinnar og innflutning til að ná bestum árangri.",
-                "maxResponseOrder": "Takmörk sem þú setur á líkanið hafa forgang, síðan þetta gildi. Ef þú hefur ekki sett takmörk á líkanið og þetta gildi er 4096 nota Claude og Gemini hámark líkansins, allt að 32000 tóka, en aðeins þegar tengst er beint við Anthropic og Google."
+                "maxResponseOrder": "Takmörk sem þú setur á líkanið hafa forgang, síðan þetta gildi. Ef þú hefur stillt hvorugt nota Claude og Gemini hámark líkansins, allt að 32000 tóka, en aðeins þegar tengst er beint við Anthropic og Google og aðeins ef AeroFTP veit um þetta hámark. Annars gildir þetta gildi. Ekkert svar fer yfir hámark líkansins þegar AeroFTP veit um það."
             },
             "copy": "Afrita",
             "attachImage": "Hengja mynd við",
@@ -3043,7 +3044,8 @@
                 "title": "Tímamörk straumspilunar",
                 "description": "Hámarkstími til að bíða eftir straumsvarinu áður en tíminn rennur út.",
                 "seconds": "sekúndur",
-                "hint": "Auktu þetta gildi þegar notað er framlengt hugsunarhámark (50K+ tókar). Svið: 30-600 sekúndur."
+                "hint": "Auktu þetta gildi þegar notað er framlengt hugsunarhámark (50K+ tókar). Svið: 30-600 sekúndur.",
+                "ollama": "Þar til þú breytir þessu gildi fær Ollama 600 sekúndur: líkan sem keyrir á örgjörvanum getur þurft nokkrar mínútur fyrir fyrsta orðið."
             },
             "analyzeThisImage": "Greina þessa mynd",
             "error": {

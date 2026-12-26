@@ -2815,9 +2815,9 @@
                 "addModel": "Dodaj model",
                 "editModel": "Uredi model",
                 "modelName": "Naziv modela (API)",
-                "modelNamePlaceholder": "npr. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "npr. gpt-..., claude-..., gemini-...",
                 "displayName": "Prikazni naziv",
-                "displayNamePlaceholder": "npr. GPT-4 Turbo",
+                "displayNamePlaceholder": "npr. Claude",
                 "maxTokens": "Maksimalni tokeni",
                 "capabilities": "Mogućnosti",
                 "streaming": "Prijenos u stvarnom vremenu",
@@ -2898,6 +2898,7 @@
                 "customSystemPrompt": "Prilagođeni prompt sustava",
                 "downloadModel": "Preuzmi model",
                 "fetchModelsFilter": "Filtriraj modele...",
+                "fetchModelsShowUnfit": "Prikaži i modele koji nisu prikladni za AeroAgent ({count})",
                 "hideKey": "Sakrij",
                 "knownModelHint": "Poznati model - specifikacije automatski popunjene",
                 "macroParameters": "Parametri",
@@ -2954,7 +2955,7 @@
                 "familyHintPhi": "Kompaktan model: neka upute budu sažete. Najbolji za usmjerene zadatke, ne za duge tekstove.",
                 "familyHintGemma": "Format uputa u stilu Googlea. Dobar u sažimanju i analizi.",
                 "familyHintStarcoder": "Usmjeren na dovršavanje koda. Za najbolje rezultate navedite kontekst datoteke i uvoze.",
-                "maxResponseOrder": "Ograničenje koje postavite na modelu ima prednost, a zatim ova vrijednost. Ako na modelu niste postavili ograničenje i ova vrijednost je 4096, Claude i Gemini koriste maksimum modela, do 32000 tokena, ali samo pri izravnoj vezi s Anthropicom i Googleom."
+                "maxResponseOrder": "Ograničenje koje postavite na modelu ima prednost, a zatim ova vrijednost. Ako niste postavili ni jedno ni drugo, Claude i Gemini koriste maksimum modela, do 32000 tokena, ali samo pri izravnoj vezi s Anthropicom i Googleom i samo ako AeroFTP zna taj maksimum. Inače se koristi ova vrijednost. Nijedan odgovor ne prelazi maksimum modela kada ga AeroFTP zna."
             },
             "codeBlock": {
                 "copy": "Kopiraj",
@@ -3034,7 +3035,8 @@
                 "title": "Vremensko ograničenje prijenosa",
                 "description": "Maksimalno vrijeme čekanja na odgovor prijenosa prije isteka.",
                 "seconds": "sekundi",
-                "hint": "Povećajte ovu vrijednost kada koristite proširene proračune razmišljanja (50K+ tokena). Raspon: 30-600 sekundi."
+                "hint": "Povećajte ovu vrijednost kada koristite proširene proračune razmišljanja (50K+ tokena). Raspon: 30-600 sekundi.",
+                "ollama": "Dok ne promijenite ovu vrijednost, Ollama ima 600 sekundi: modelu na procesoru mogu trebati minute prije prve riječi."
             },
             "gpuMonitor": {
                 "title": "GPU monitor",

@@ -2805,9 +2805,9 @@
                 "addModel": "Thêm mô hình",
                 "editModel": "Chỉnh sửa mô hình",
                 "modelName": "Tên mô hình (API)",
-                "modelNamePlaceholder": "ví dụ: gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "ví dụ: gpt-..., claude-..., gemini-...",
                 "displayName": "Tên hiển thị",
-                "displayNamePlaceholder": "ví dụ: GPT-4 Turbo",
+                "displayNamePlaceholder": "ví dụ: Claude",
                 "maxTokens": "Số token tối đa",
                 "capabilities": "Khả năng",
                 "streaming": "Phát trực tuyến",
@@ -2888,6 +2888,7 @@
                 "customSystemPrompt": "Prompt hệ thống tùy chỉnh",
                 "downloadModel": "Tải mô hình",
                 "fetchModelsFilter": "Lọc mô hình...",
+                "fetchModelsShowUnfit": "Hiển thị cả các mô hình không phù hợp với AeroAgent ({count})",
                 "hideKey": "Ẩn",
                 "knownModelHint": "Mô hình đã biết - thông số được tự động điền",
                 "macroParameters": "Tham số",
@@ -2944,7 +2945,7 @@
                 "familyHintPhi": "Mô hình gọn nhẹ: giữ hướng dẫn ngắn gọn. Phù hợp nhất cho tác vụ tập trung, không dành cho văn bản dài.",
                 "familyHintGemma": "Định dạng hướng dẫn theo phong cách Google. Giỏi tóm tắt và phân tích.",
                 "familyHintStarcoder": "Tập trung vào hoàn thành mã. Cung cấp ngữ cảnh tệp và các import để có kết quả tốt nhất.",
-                "maxResponseOrder": "Giới hạn bạn đặt cho mô hình được ưu tiên, sau đó đến giá trị này. Nếu bạn không đặt giới hạn cho mô hình và giá trị này là 4096, Claude và Gemini dùng mức tối đa của mô hình, tối đa 32000 token, nhưng chỉ khi kết nối trực tiếp với Anthropic và Google."
+                "maxResponseOrder": "Giới hạn bạn đặt cho mô hình được ưu tiên, sau đó đến giá trị này. Nếu bạn không đặt cả hai, Claude và Gemini dùng mức tối đa của mô hình, tối đa 32000 token, nhưng chỉ khi kết nối trực tiếp với Anthropic và Google và chỉ khi AeroFTP biết mức tối đa đó. Nếu không, giá trị này sẽ được áp dụng. Không phản hồi nào vượt quá mức tối đa của mô hình khi AeroFTP biết mức đó."
             },
             "copy": "Sao chép",
             "attachImage": "Đính kèm hình ảnh",
@@ -3043,7 +3044,8 @@
                 "title": "Thời gian chờ phát trực tuyến",
                 "description": "Thời gian tối đa chờ phản hồi phát trực tuyến trước khi hết thời gian.",
                 "seconds": "giây",
-                "hint": "Tăng giá trị này khi sử dụng ngân sách suy nghĩ mở rộng (50K+ token). Phạm vi: 30-600 giây."
+                "hint": "Tăng giá trị này khi sử dụng ngân sách suy nghĩ mở rộng (50K+ token). Phạm vi: 30-600 giây.",
+                "ollama": "Cho đến khi bạn thay đổi giá trị này, Ollama có 600 giây: một mô hình chạy trên CPU có thể mất vài phút trước từ đầu tiên."
             },
             "analyzeThisImage": "Phân tích hình ảnh này",
             "error": {

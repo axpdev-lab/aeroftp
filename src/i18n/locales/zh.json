@@ -2805,9 +2805,9 @@
                 "addModel": "添加模型",
                 "editModel": "编辑模型",
                 "modelName": "模型名称（API）",
-                "modelNamePlaceholder": "例如 gpt-4-turbo、gemini-2.0-flash",
+                "modelNamePlaceholder": "例如 gpt-...、claude-...、gemini-...",
                 "displayName": "显示名称",
-                "displayNamePlaceholder": "例如 GPT-4 Turbo",
+                "displayNamePlaceholder": "例如 Claude",
                 "maxTokens": "最大令牌数",
                 "capabilities": "功能",
                 "streaming": "流式输出",
@@ -2888,6 +2888,7 @@
                 "customSystemPrompt": "自定义系统提示词",
                 "downloadModel": "下载模型",
                 "fetchModelsFilter": "筛选模型...",
+                "fetchModelsShowUnfit": "同时显示不适合 AeroAgent 的模型 ({count})",
                 "hideKey": "隐藏",
                 "knownModelHint": "已知模型 - 规格已自动填充",
                 "macroParameters": "参数",
@@ -2944,7 +2945,7 @@
                 "familyHintPhi": "紧凑型模型：保持指令简洁。最适合聚焦的任务，而非长篇内容。",
                 "familyHintGemma": "Google 风格的指令格式。擅长摘要与分析。",
                 "familyHintStarcoder": "专注于代码补全。提供文件上下文和导入语句以获得最佳效果。",
-                "maxResponseOrder": "您在模型上设置的限制优先，其次是此值。如果您没有在模型上设置限制且此值为 4096，Claude 和 Gemini 使用模型的最大值，最多 32000 个令牌，但仅限直接连接 Anthropic 和 Google 时。"
+                "maxResponseOrder": "您在模型上设置的限制优先，其次是此值。如果两者您都没有设置，Claude 和 Gemini 使用模型的最大值，最多 32000 个令牌，但仅限直接连接 Anthropic 和 Google 且 AeroFTP 知道该最大值时。否则使用此值。当 AeroFTP 知道模型的最大值时，任何回复都不会超过该值。"
             },
             "copy": "复制",
             "attachImage": "附加图片",
@@ -3043,7 +3044,8 @@
                 "title": "流式传输超时",
                 "description": "等待流式响应的最大时间。",
                 "seconds": "秒",
-                "hint": "使用扩展思考预算（50K+ 令牌）时请增大此值。范围：30-600 秒。"
+                "hint": "使用扩展思考预算（50K+ 令牌）时请增大此值。范围：30-600 秒。",
+                "ollama": "在您更改此值之前，Ollama 的等待时间为 600 秒：在 CPU 上运行的模型可能需要几分钟才会给出第一个字。"
             },
             "analyzeThisImage": "分析此图片",
             "error": {

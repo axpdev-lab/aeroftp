@@ -6,7 +6,9 @@ import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AIChat } from './AIChat';
+import type { Message } from './aiChatTypes';
 import { getDefaultAISettings } from '../../types/ai';
+import { loadSession, saveMessage } from '../../utils/chatHistory';
 
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
@@ -16,6 +18,8 @@ const backend = vi.hoisted(() => ({
     delegate: (async () => undefined) as () => Promise<unknown>,
     /** The chunks of a streamed answer, and the listener they go to. */
     stream: [] as Array<Record<string, unknown>>, streamError: undefined as string | undefined, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
+    /** The saved chat the history gives back. */
+    session: undefined as unknown,
 }));
 const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
@@ -41,8 +45,12 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     }
     if (command === 'prepare_ai_tool_approval') return backend.approval;
     if (command === 'grant_ai_tool_approval') return backend.grant();
+    if (command === 'chat_history_get_session') return backend.session;
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
-    if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
+    if (command === 'ai_chat') {
+        const next = backend.answers.shift() ?? { content: 'done', model: 'm' };
+        return typeof next === 'function' ? next(args?.request) : next;
+    }
     if (command === 'ai_chat_stream') {
         backend.stream.forEach(payload => backend.listener?.({ payload }));
         if (backend.streamError) throw backend.streamError;
@@ -267,6 +275,66 @@ describe('the Max Tokens of a request', () => {
         expect(second).toBeLessThan(first!);
         expect(second).toBeGreaterThanOrEqual(1024);
     });
+
+    it('does not cut a custom provider reply to the catalog context of its model name', async () => {
+        use({ type: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' }, { name: 'qwen-max', maxTokens: 60_000, maxContextTokens: 32_768 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        await send('read');
+        expect(asked()).toEqual([60_000, 60_000]);
+    });
+
+    it('still cuts a custom provider reply to a context different from the catalog', async () => {
+        use({ type: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' }, { name: 'qwen-max', maxTokens: 60_000, maxContextTokens: 4000 });
+        await send('hello');
+        expect(asked()[0]).toBeLessThan(60_000);
+        expect(asked()[0]).toBeGreaterThanOrEqual(1024);
+    });
+});
+
+describe('the calls of a local model', () => {
+    const edits = ['/a', '/b'].map(path => ({ id: `ollama_remote_edit_${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
+    /** An answer as the backend gives it for Ollama, with its turn. */
+    const answer = (calls: typeof edits | ReturnType<typeof asksFor>['tool_calls']) => (request: Record<string, unknown>) => ({
+        content: '', model: 'm', tool_calls: calls,
+        native_turn: { provider: 'ollama', model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
+    });
+    const messages = () => (sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<Record<string, unknown>> }).messages;
+    const press = async (label: string) => {
+        const button = [...host.querySelectorAll('button')].find(item => (item.getAttribute('aria-label') ?? item.textContent)?.includes(label));
+        if (!button) throw new Error(`no button ${label}: ${host.innerHTML}`);
+        await act(async () => button.click());
+        await settle();
+    };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.providers[0].type = 'ollama';
+        backend.settings = JSON.stringify(settings);
+        backend.tool = async args => ({ success: true, original: 'x', modified: 'y', message: `edited ${(args.args as { path?: string }).path}` });
+    });
+
+    it.each([
+        ['together', ['ai.toolApproval.allowAllCalls']],
+        ['one by one', ['ai.toolApproval.approveThis', 'ai.toolApproval.allow']],
+    ])('approved %s go back to it each with its result, and its reasoning', async (_, buttons) => {
+        backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(edits)];
+        await send('edit');
+        for (const button of buttons) await press(button);
+        const results = messages().filter(message => message.role === 'tool').slice(-2);
+        expect(results.map(result => result.tool_call_id)).toEqual(edits.map(call => call.id));
+        expect(results[0].content).toContain('edited /a');
+        expect(results[1].content).toContain('edited /b');
+        expect(JSON.stringify(messages().slice(-3)[0].native_turn)).toContain('both files');
+    });
+
+    it('are the only ones that run once there is one', async () => {
+        const written = 'TOOL: remote_list\nARGS: {"path": "/written"}';
+        backend.answers = [{ content: written, model: 'm' }];
+        await send('list');
+        expect(listed(), 'setup: a call written as text runs').toHaveLength(1);
+        backend.answers = [answer(asksFor('remote_list', { path: '/real' }).tool_calls), { content: written.replace('/written', '/again'), model: 'm' }];
+        await send('list again');
+        expect(listed().map(call => (call.args?.args as { path: string }).path)).toEqual(['/written', '/real']);
+    });
 });
 
 describe('the thinking time of a streamed answer', () => {
@@ -368,14 +436,46 @@ describe('the token count of a reply', () => {
 });
 
 describe('the output of a tool', () => {
-    it('is named as such when it stands in for an answer', async () => {
-        backend.answers = [asksFor('remote_list', { path: '/a' }), asksFor('remote_list', { path: '/a' })];
-        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+    it('is named as such when it stands in for an answer, and is still folded when the chat is opened again', async () => {
+        const repeated = { ...asksFor('remote_list', { path: '/a' }), input_tokens: 100, output_tokens: 10 };
+        backend.answers = [repeated, repeated];
+        backend.tool = async () => ({ success: true, entries: Array.from({ length: 60 }, (_, n) => ({ name: `only-${n}.txt`, is_dir: false })) });
         await send('list');
-        const shown = chat.said.slice(-1)[0] as unknown as { content: string; toolName?: string; modelInfo?: object };
-        expect(shown.content).toContain('only.txt');
-        expect(shown.modelInfo, 'setup: the message of the model').toBeTruthy();
+        const shown = chat.said.slice(-1)[0] as unknown as Message;
+        expect(shown.content).toContain('only-1.txt');
+        expect(shown.content.length, 'setup: long enough to fold').toBeGreaterThan(500);
         expect(shown.toolName).toBe('remote_list');
+        expect(shown.modelInfo).toBeUndefined();
+        expect(shown.tokenInfo?.totalTokens).toBe(220);
+
+        // What the history keeps of it, read back and shown.
+        await saveMessage('s', { ...shown, timestamp: shown.timestamp.toISOString() });
+        backend.session = { session: { id: 's', title: 's', created_at: 0, updated_at: 0 }, branches: [], messages: [sent('chat_history_save_message')[0].args!.message] };
+        const opened = (await loadSession('s'))!.messages.map(message => ({ ...message, timestamp: new Date(message.timestamp) }));
+        expect(opened[0].tokenInfo?.totalTokens).toBe(220);
+        const before = conversations.messages;
+        conversations.messages = opened;
+        await render();
+        conversations.messages = before;
+        expect(host.textContent).toContain('only-1.txt');
+        expect(host.textContent).toContain('ai.showMore');
+    });
+
+    it('is said to be real when the next message sends it again as text', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: [{ name: 'only.txt', is_dir: false }] });
+        const before = conversations.messages;
+        conversations.messages = [];
+        await render();
+        await send('list');
+        expect(seen()).not.toContain('Earlier turns are replayed as plain text');
+        conversations.messages = chat.said.map(message => ({ timestamp: new Date(), ...message })) as typeof before;
+        await render();
+        await send('and now?');
+        conversations.messages = before;
+        const { messages } = sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<{ role: string; content: string }> };
+        expect(messages[0].content).toContain('AeroFTP ran that tool and its output is real');
+        expect(messages.some(message => message.role === 'assistant' && message.content.includes('only.txt'))).toBe(true);
     });
 
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);

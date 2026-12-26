@@ -4,13 +4,15 @@
 
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AISettingsPanel } from './AISettingsPanel';
 import { getDefaultAISettings, type AISettings } from '../../types/ai';
 import { updateAiSettingsBlob } from '../../utils/aiSettingsStore';
 
 const backend = vi.hoisted(() => ({ blob: '', key: 'FIXTURE-OLD', writes: [] as { account: string; password: string }[],
-    delayKey: undefined as Promise<void> | undefined, failKey: false, failPublic: false, configReadErrors: 0 }));
+    delayKey: undefined as Promise<void> | undefined, failKey: false, failPublic: false, configReadErrors: 0, models: [] as unknown[] }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: { account?: string; password?: string }) => {
     if (command === 'get_credential' && args?.account === 'config_ai_settings' && backend.configReadErrors > 0) {
         backend.configReadErrors--;
@@ -23,7 +25,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
         else if (write.account === 'config_ai_settings') { if (backend.failPublic) throw new Error('artificial public write failure'); backend.blob = write.password; }
         return;
     }
-    if (command === 'list_plugins' || command === 'ai_list_models') return [];
+    if (command === 'ai_list_models') return backend.models;
+    if (command === 'list_plugins' || command === 'ollama_list_running') return [];
     return undefined;
 }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
@@ -39,7 +42,7 @@ beforeEach(async () => {
     const settings: AISettings = getDefaultAISettings();
     settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'custom', baseUrl: 'http://127.0.0.1:1',
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
-    backend.blob = JSON.stringify(settings); backend.key = 'FIXTURE-OLD'; backend.writes = []; backend.delayKey = undefined; backend.failKey = false; backend.failPublic = false; backend.configReadErrors = 0;
+    backend.blob = JSON.stringify(settings); backend.key = 'FIXTURE-OLD'; backend.writes = []; backend.delayKey = undefined; backend.failKey = false; backend.failPublic = false; backend.configReadErrors = 0; backend.models = [];
     localStorage.clear();
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
     await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
@@ -195,4 +198,156 @@ it('keeps a dirty model editor draft on Escape until explicitly discarded', asyn
     expect(nameInput.value).toBe('sentinel-model');
     await act(async () => button('ai.settings.cancel').click());
     expect(editor()).toBeFalsy();
+});
+
+it.each([
+    ['ollama', 'ai.settings.fetchModels'], ['ollama', 'ai.settings.detectModels'], ['neon', 'ai.settings.fetchModels'],
+] as const)('%s: %s teaches an untouched model and keeps the choices of an edited one', async (type, press) => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type, baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    const start = { providerId: 'p', maxTokens: 4096, supportsStreaming: true, supportsTools: false, supportsVision: false,
+        supportsThinking: false, supportsParallelTools: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' as const };
+    const choices = { supportsTools: true, supportsStreaming: false, maxContextTokens: 64000 };
+    settings.models = [{ ...start, id: 'new', name: 'new:7b', displayName: 'New' }, { ...start, ...choices, id: 'own', name: 'own:7b', displayName: 'Own' }];
+    backend.blob = JSON.stringify(settings);
+    backend.models = [{ id: 'new:7b', supportsTools: true, supportsVision: true }, { id: 'own:7b', supportsTools: false, supportsVision: true }];
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await expand();
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(press))!.click());
+    await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+    const saved = Object.fromEntries((JSON.parse(backend.blob) as AISettings).models.map(m => [m.id, m]));
+    expect(saved.new).toMatchObject({ supportsTools: true, supportsVision: true });
+    expect(saved.own).toMatchObject({ ...choices, supportsVision: false });
+});
+
+it('Detect leaves off the tools the user switched off, on a model saved before the server was read', async () => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'ollama', baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: 'p', name: 'own:7b', displayName: 'Own', maxTokens: 4096, supportsStreaming: true, supportsTools: true,
+        supportsVision: false, supportsThinking: false, supportsParallelTools: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' }];
+    backend.blob = JSON.stringify(settings);
+    backend.models = [{ id: 'own:7b', supportsTools: true, supportsVision: true }];
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await until(() => host.textContent!.includes('Public Fixture'));
+    const saved = () => (JSON.parse(backend.blob) as AISettings).models[0];
+    const edit = async (change?: string) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[title="ai.settings.editModelTooltip"]')!.click());
+        if (change) await act(async () => [...host.querySelectorAll('span')].find(l => l.children.length === 0 && l.textContent!.includes(change) && l.closest('[role="dialog"]'))!.click());
+        backend.writes = [];
+        await act(async () => button('ai.settings.saveChanges').click());
+        await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+    };
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-models')!.click());
+    await edit('ai.settings.tools');
+    expect(saved().supportsTools).toBe(false);
+    // A later edit of something else must not forget it.
+    await edit();
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-providers')!.click());
+    await expand();
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes('ai.settings.detectModels'))!.click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+    expect(saved().supportsTools).toBe(false);
+});
+
+it('remembers that the user wrote a limit, even at the value the app fills in', async () => {
+    await act(async () => root.unmount());
+    const settings = getDefaultAISettings();
+    settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'openai', baseUrl: 'https://api.openai.com/v1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: 'p', name: 'own-model', displayName: 'Own', maxTokens: 4096, supportsStreaming: true, supportsTools: true,
+        supportsVision: false, isEnabled: true, isDefault: false, capabilitySource: 'unknown' }];
+    backend.blob = JSON.stringify(settings);
+    root = createRoot(host);
+    await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+    await until(() => host.textContent!.includes('Public Fixture'));
+    await act(async () => host.querySelector<HTMLButtonElement>('#ai-settings-tab-models')!.click());
+    const write = async (type: string, value: string) => {
+        const input = host.querySelector<HTMLInputElement>(`[aria-label="ai.settings.modelEditorAria"] input${type === 'window' ? '[placeholder="ai.settings.contextWindowPlaceholder"]' : `[type="${type}"]`}`)!;
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+    const edit = async (...fields: [string, string][]) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[title="ai.settings.editModelTooltip"]')!.click());
+        for (const [type, value] of fields) await write(type, value);
+        backend.writes = [];
+        await act(async () => button('ai.settings.saveChanges').click());
+        await until(() => backend.writes.some(w => w.account === 'config_ai_settings'));
+        const { maxTokens, maxTokensChosen, maxContextTokens, maxContextTokensChosen } = (JSON.parse(backend.blob) as AISettings).models[0];
+        window = [maxContextTokens, maxContextTokensChosen];
+        return [maxTokens, maxTokensChosen];
+    };
+    let window: unknown[] = [];
+    expect(await edit()).toEqual([4096, undefined]);
+    expect(await edit(['number', '8192'], ['number', '4096'])).toEqual([4096, true]);
+    // A later edit of something else must not forget it.
+    expect(await edit()).toEqual([4096, true]);
+    // An emptied field, and a known name that brings its own value, are no choice.
+    expect(await edit(['number', ''])).toEqual([4096, undefined]);
+    await edit(['window', '64000']);
+    expect(window).toEqual([64000, true]);
+    await edit();
+    expect(window).toEqual([64000, true]);
+    await edit(['window', '']);
+    expect(window).toEqual([undefined, undefined]);
+    expect(await edit(['number', '2048'], ['window', '64000'], ['text', 'gpt-4o'])).toEqual([16384, undefined]);
+    expect(window).toEqual([128000, undefined]);
+});
+
+describe('Detect while the provider changes', () => {
+    const saved = () => JSON.parse(backend.blob) as AISettings;
+    const type = async (input: HTMLInputElement, value: string) => {
+        await typeKey(input, value);
+        await act(async () => { input.focus(); input.blur(); });
+    };
+    const address = () => [...host.querySelectorAll('input')].find(input => input.value.startsWith('http://127.0.0.1'))!;
+    const click = async (text: string) => act(async () => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(text))!.click());
+
+    beforeEach(async () => {
+        await act(async () => root.unmount());
+        const settings = getDefaultAISettings();
+        settings.providers = [{ id: 'p', name: 'Public Fixture', type: 'ollama', baseUrl: 'http://127.0.0.1:1',
+            isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+        settings.models = [];
+        backend.blob = JSON.stringify(settings);
+        root = createRoot(host);
+        await act(async () => root.render(h(AISettingsPanel, { isOpen: true, onClose: () => {} })));
+        await expand();
+    });
+
+    it.each([[false, ['own:7b']], [true, []]])('a list that lands after the address was edited is dropped: edited %s', async (edited, names) => {
+        let land = (_: unknown) => {};
+        backend.models = new Promise(resolve => { land = resolve; }) as unknown as unknown[];
+        await click('ai.settings.detectModels');
+        if (edited) await type(address(), 'http://127.0.0.1:2');
+        await act(async () => { land([{ id: 'own:7b', supportsTools: true }]); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+        expect(saved().models.map(model => model.name)).toEqual(names);
+        expect(saved().providers[0].baseUrl).toBe(`http://127.0.0.1:${edited ? 2 : 1}`);
+    });
+
+    it('after a download asks the server the provider has now', async () => {
+        let progress: ((event: { payload: unknown }) => void) | undefined;
+        vi.mocked(listen).mockImplementation((async (name: string, handler: typeof progress) => {
+            if (name.startsWith('ollama-pull-')) progress = handler;
+            return () => {};
+        }) as unknown as typeof listen);
+        backend.models = [{ id: 'own:7b', supportsTools: true }];
+        await typeKey(host.querySelector<HTMLInputElement>('input[placeholder="ai.settings.pullModelPlaceholder"]')!, 'own:7b');
+        await click('ai.settings.pull');
+        await until(() => !!progress);
+        await type(address(), 'http://127.0.0.1:2');
+        vi.mocked(invoke).mockClear();
+        await act(async () => progress!({ payload: { status: 'success', done: true } }));
+        await until(() => saved().models.length > 0);
+        const asked = vi.mocked(invoke).mock.calls.filter(([command]) => command === 'ai_list_models').map(([, args]) => (args as { baseUrl: string }).baseUrl);
+        expect(asked).toEqual(['http://127.0.0.1:2']);
+    });
 });

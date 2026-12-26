@@ -405,6 +405,19 @@ windows = { version = "0.58", features = [
     # GetCurrentPackageFullName: detect an MSIX (Microsoft Store) install
     # so the updater, portable probe and registry integrations stand aside.
     "Win32_Storage_Packaging_Appx",
+    # MSIX lane 1D (AeroCloud native Cloud Files sync root): the WinRT
+    # StorageProvider registration surface (Storage_Provider) plus the
+    # Foundation_Collections, Storage and Storage_Streams types it
+    # references, and the Win32 System IO / CorrelationVector APIs the
+    # Cloud Filter callbacks use. The numeric enum values live in
+    # cloud_filter_packaged_policy.rs so the policy tests run on every OS.
+    "Foundation_Collections",
+    "Storage",
+    "Storage_Provider",
+    "Storage_Streams",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_CorrelationVector",
 ] }
 # Windows Registry access for auto-update install-format detection.
 # Walks HKLM/HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall`

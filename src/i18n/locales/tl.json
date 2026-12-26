@@ -2805,9 +2805,9 @@
                 "addModel": "Magdagdag ng Model",
                 "editModel": "I-edit ang Model",
                 "modelName": "Pangalan ng Model (API)",
-                "modelNamePlaceholder": "hal., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "hal., gpt-..., claude-..., gemini-...",
                 "displayName": "Display Name",
-                "displayNamePlaceholder": "hal., GPT-4 Turbo",
+                "displayNamePlaceholder": "hal., Claude",
                 "maxTokens": "Max Tokens",
                 "capabilities": "Mga Kakayahan",
                 "streaming": "Streaming",
@@ -2888,6 +2888,7 @@
                 "customSystemPrompt": "Custom na system prompt",
                 "downloadModel": "I-download ang modelo",
                 "fetchModelsFilter": "I-filter ang mga modelo...",
+                "fetchModelsShowUnfit": "Ipakita rin ang mga modelong hindi angkop sa AeroAgent ({count})",
                 "hideKey": "Itago",
                 "knownModelHint": "Kilalang modelo - specs awtomatikong napunan",
                 "macroParameters": "Mga parameter",
@@ -2944,7 +2945,7 @@
                 "familyHintPhi": "Siksik na modelo: panatilihing maikli ang mga tagubilin. Pinakamainam para sa nakatuong gawain, hindi sa mahahabang teksto.",
                 "familyHintGemma": "Format ng tagubilin na istilong Google. Mahusay sa pagbubuod at pagsusuri.",
                 "familyHintStarcoder": "Nakatuon sa pagkumpleto ng code. Ibigay ang konteksto ng file at mga import para sa pinakamahusay na resulta.",
-                "maxResponseOrder": "Nauuna ang limitasyong itinakda mo sa modelo, pagkatapos ang halagang ito. Kung wala kang itinakdang limitasyon sa modelo at 4096 ang halagang ito, ginagamit ng Claude at Gemini ang maximum ng modelo, hanggang 32000 token, ngunit kapag direktang nakakonekta lamang sa Anthropic at Google."
+                "maxResponseOrder": "Nauuna ang limitasyong itinakda mo sa modelo, pagkatapos ang halagang ito. Kung wala kang itinakda sa dalawa, ginagamit ng Claude at Gemini ang maximum ng modelo, hanggang 32000 token, ngunit kapag direktang nakakonekta lamang sa Anthropic at Google at kung alam ng AeroFTP ang maksimum na iyon. Kung hindi, ang halagang ito ang gagamitin. Walang tugon na lalampas sa maximum ng modelo, kapag alam ito ng AeroFTP."
             },
             "copy": "Kopyahin",
             "attachImage": "Mag-attach ng larawan",
@@ -3043,7 +3044,8 @@
                 "title": "Streaming Timeout",
                 "description": "Pinakamataas na oras ng paghihintay para sa streaming response bago mag-timeout.",
                 "seconds": "segundo",
-                "hint": "Dagdagan ang halaga na ito kapag gumagamit ng extended thinking budget (50K+ token). Saklaw: 30-600 segundo."
+                "hint": "Dagdagan ang halaga na ito kapag gumagamit ng extended thinking budget (50K+ token). Saklaw: 30-600 segundo.",
+                "ollama": "Hangga't hindi mo binabago ang halagang ito, may 600 segundo ang Ollama: maaaring abutin ng ilang minuto ang isang modelo sa CPU bago ang unang salita nito."
             },
             "analyzeThisImage": "Suriin ang larawang ito",
             "error": {
