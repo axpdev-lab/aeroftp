@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { LeftOutNotice } from './LeftOutNotice';
@@ -23,12 +25,31 @@ const text = (html: string) => {
 
 /** Requested 275: with one path left out no place says the sides are equal. */
 describe('what a sync left out', () => {
-    it('is counted in full and listed up to a limit', () => {
-        const paths = Array.from({ length: 83 }, (_, i) => `link-${i}`);
-        const html = renderToStaticMarkup(<LeftOutNotice paths={paths} />);
-        expect(html).toContain('syncPanel.leftOut 83');
-        expect(html.match(/<li/g)).toHaveLength(81);
-        expect(html).toContain('+3');
+    it.each([
+        ['alone', (paths: string[]) => <LeftOutNotice paths={paths} />],
+        ['in AeroCloud', (paths: string[]) => <CloudReviewNotice entries={paths.map(path => ({ path, reason: '', is_dir: false, left_out: true }))} />],
+    ])('is counted in full, and listed up to a limit until all are asked for (%s)', (_where, notice) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const paths = Array.from({ length: 83 }, (_, i) => `link-${i}.`);
+        const host = document.createElement('div');
+        const root = createRoot(host);
+        act(() => root.render(notice(paths)));
+        expect(host.textContent).toContain('syncPanel.leftOut 83');
+        const named = () => paths.filter(path => host.querySelector('ul')!.textContent!.includes(path)).length;
+        const button = () => host.querySelector('button')!;
+        expect(named()).toBe(80);
+        expect(button().textContent).toBe('ai.showMore (+3)');
+        act(() => button().click());
+        expect(named()).toBe(83);
+        expect(button().textContent).toBe('ai.showLess');
+        act(() => button().click());
+        expect(named()).toBe(80);
+        act(() => root.render(notice(paths.slice(0, 80))));
+        expect(host.querySelector('button')).toBeNull();
+        act(() => root.unmount());
+    });
+
+    it('says nothing when nothing was left out', () => {
         expect(renderToStaticMarkup(<LeftOutNotice paths={[]} />)).toBe('');
         expect(renderToStaticMarkup(<LeftOutNotice />)).toBe('');
     });
