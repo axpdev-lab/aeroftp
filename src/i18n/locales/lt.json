@@ -2799,9 +2799,9 @@
                 "addModel": "Pridėti modelį",
                 "editModel": "Redaguoti modelį",
                 "modelName": "Modelio pavadinimas (API)",
-                "modelNamePlaceholder": "pvz., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "pvz., gpt-..., claude-..., gemini-...",
                 "displayName": "Rodomas pavadinimas",
-                "displayNamePlaceholder": "pvz., GPT-4 Turbo",
+                "displayNamePlaceholder": "pvz., Claude",
                 "maxTokens": "Maks. žetonai",
                 "capabilities": "Galimybės",
                 "streaming": "Srautinis siuntimas",
@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Pasirinktinė sistemos užklausa",
                 "downloadModel": "Atsisiųsti modelį",
                 "fetchModelsFilter": "Filtruoti modelius...",
+                "fetchModelsShowUnfit": "Rodyti ir „AeroAgent“ netinkamus modelius ({count})",
                 "hideKey": "Slėpti",
                 "knownModelHint": "Žinomas modelis - specifikacijos automatiškai užpildytos",
                 "macroParameters": "Parametrai",
@@ -2938,7 +2939,7 @@
                 "familyHintPhi": "Kompaktiškas modelis: nurodymai turi būti glausti. Geriausias konkrečioms užduotims, ne ilgiems tekstams.",
                 "familyHintGemma": "Google stiliaus nurodymų formatas. Geras apibendrinant ir analizuojant.",
                 "familyHintStarcoder": "Skirtas kodo užbaigimui. Geriausiems rezultatams pateikite failo kontekstą ir importus.",
-                "maxResponseOrder": "Modeliui nustatytas apribojimas turi pirmenybę, po jo ši reikšmė. Jei modeliui apribojimo nenustatėte ir ši reikšmė yra 4096, Claude ir Gemini naudoja modelio maksimumą, iki 32000 žetonų, bet tik tiesiogiai prisijungus prie Anthropic ir Google."
+                "maxResponseOrder": "Modeliui nustatytas apribojimas turi pirmenybę, po jo ši reikšmė. Jei nenustatėte nei vieno, nei kito, Claude ir Gemini naudoja modelio maksimumą, iki 32000 žetonų, bet tik tiesiogiai prisijungus prie Anthropic ir Google ir tik jei AeroFTP žino šį maksimumą. Priešingu atveju taikoma ši reikšmė. Joks atsakymas neviršija modelio maksimumo, kai AeroFTP jį žino."
             },
             "copy": "Kopijuoti",
             "attachImage": "Pridėti vaizdą",
@@ -3037,7 +3038,8 @@
                 "title": "Srautinio siuntimo laiko limitas",
                 "description": "Maksimalus srautinio atsakymo laukimo laikas, kuriam praėjus laukimas nutraukiamas.",
                 "seconds": "sekundžių",
-                "hint": "Padidinkite šią reikšmę naudojant išplėstinius mąstymo biudžetus (50K+ žetonų). Diapazonas: 30-600 sekundžių."
+                "hint": "Padidinkite šią reikšmę naudojant išplėstinius mąstymo biudžetus (50K+ žetonų). Diapazonas: 30-600 sekundžių.",
+                "ollama": "Kol nepakeisite šios reikšmės, Ollama turi 600 sekundžių: procesoriuje veikiančiam modeliui iki pirmojo žodžio gali prireikti kelių minučių."
             },
             "analyzeThisImage": "Analizuoti šį vaizdą",
             "error": {

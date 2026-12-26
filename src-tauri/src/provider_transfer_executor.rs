@@ -2142,7 +2142,7 @@ impl ProviderUploadExecutor {
                 });
             }));
         provider.forget_finish();
-        let upload_fut = tokio::time::timeout(Duration::from_secs(eff_timeout), async {
+        let upload = async {
             if self.no_clobber {
                 provider
                     .upload_if_absent(&local_path, &remote_path, progress)
@@ -2150,7 +2150,11 @@ impl ProviderUploadExecutor {
             } else {
                 provider.upload(&local_path, &remote_path, progress).await
             }
-        });
+        };
+        let upload_fut = tokio::time::timeout(
+            Duration::from_secs(eff_timeout),
+            crate::providers::commit_message::with(commit_message.as_deref(), upload),
+        );
         let outcome = tokio::select! {
             biased;
             _ = cancel_race.cancelled() => Err(UploadAttemptFailure::Cancelled),

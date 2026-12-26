@@ -2799,9 +2799,9 @@
                 "addModel": "Tilføj model",
                 "editModel": "Redigér model",
                 "modelName": "Modelnavn (API)",
-                "modelNamePlaceholder": "f.eks. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "f.eks. gpt-..., claude-..., gemini-...",
                 "displayName": "Visningsnavn",
-                "displayNamePlaceholder": "f.eks. GPT-4 Turbo",
+                "displayNamePlaceholder": "f.eks. Claude",
                 "maxTokens": "Maks. tokens",
                 "capabilities": "Funktioner",
                 "streaming": "Streaming",
@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Tilpasset systemprompt",
                 "downloadModel": "Download model",
                 "fetchModelsFilter": "Filtrer modeller...",
+                "fetchModelsShowUnfit": "Vis også modeller, der ikke egner sig til AeroAgent ({count})",
                 "hideKey": "Skjul",
                 "knownModelHint": "Kendt model - specifikationer udfyldt automatisk",
                 "macroParameters": "Parametre",
@@ -2938,7 +2939,7 @@
                 "familyHintPhi": "Kompakt model: hold instruktionerne korte. Bedst til fokuserede opgaver, ikke lange tekster.",
                 "familyHintGemma": "Instruktionsformat i Google-stil. God til opsummering og analyse.",
                 "familyHintStarcoder": "Fokuseret på kodefuldførelse. Angiv filkontekst og imports for de bedste resultater.",
-                "maxResponseOrder": "En grænse, du sætter på modellen, kommer først, derefter denne værdi. Hvis du ikke har sat en grænse på modellen, og denne værdi er 4096, bruger Claude og Gemini modellens maksimum, op til 32000 tokens, men kun ved direkte forbindelse til Anthropic og Google."
+                "maxResponseOrder": "En grænse, du sætter på modellen, kommer først, derefter denne værdi. Hvis du ikke har angivet nogen af dem, bruger Claude og Gemini modellens maksimum, op til 32000 tokens, men kun ved direkte forbindelse til Anthropic og Google og kun, hvis AeroFTP kender det maksimum. Ellers bruges denne værdi. Intet svar overskrider modellens maksimum, når AeroFTP kender det."
             },
             "copy": "Kopiér",
             "attachImage": "Vedhæft billede",
@@ -3037,7 +3038,8 @@
                 "title": "Streaming-timeout",
                 "description": "Maksimal ventetid for et streaming-svar før timeout.",
                 "seconds": "sekunder",
-                "hint": "Forøg denne værdi ved brug af udvidede tænkebudgetter (50K+ tokens). Interval: 30-600 sekunder."
+                "hint": "Forøg denne værdi ved brug af udvidede tænkebudgetter (50K+ tokens). Interval: 30-600 sekunder.",
+                "ollama": "Indtil du ændrer denne værdi, får Ollama 600 sekunder: en model på CPU'en kan bruge flere minutter før det første ord."
             },
             "analyzeThisImage": "Analysér dette billede",
             "error": {

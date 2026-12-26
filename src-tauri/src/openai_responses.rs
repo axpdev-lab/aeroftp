@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::ai::{truncate_safe, AIError, AIRequest, AIResponse, AIToolCall};
+use crate::ai::{provider_error_text, AIError, AIRequest, AIResponse, AIToolCall};
 
 fn append_output_part(text: &mut String, part: &Value) {
     match part.get("type").and_then(Value::as_str) {
@@ -228,7 +228,9 @@ pub(crate) async fn call(client: &Client, request: &AIRequest) -> Result<AIRespo
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| truncate_safe(&response_body, 500).to_string());
+            .unwrap_or_else(|| {
+                provider_error_text(&response_body, request.api_key.as_deref(), 500)
+            });
         return Err(AIError::Api(format!("[{}] {}", status, detail)));
     }
     let mut parsed = parse_response_body(&response_body, &request.model)?;

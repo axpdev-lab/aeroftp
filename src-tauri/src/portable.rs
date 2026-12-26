@@ -272,6 +272,40 @@ pub(crate) fn set_test_data_root(path: Option<PathBuf>) -> Option<PathBuf> {
     std::mem::replace(&mut *guard, path)
 }
 
+/// A data root for the test that holds it, gone when it is dropped (on a
+/// failed assertion too). It is seen by this thread only, so a test beside it
+/// neither moves it nor finds its files; code that asks for the data root on
+/// another thread needs [`set_test_data_root`] under `test_env::lock()`.
+#[cfg(test)]
+pub(crate) struct TestDataRoot {
+    previous: Option<PathBuf>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_TEST_DATA_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl TestDataRoot {
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            previous: THREAD_TEST_DATA_ROOT.with(|root| root.replace(Some(dir.to_path_buf()))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDataRoot {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        THREAD_TEST_DATA_ROOT.with(|root| *root.borrow_mut() = previous);
+    }
+}
+
 /// The legacy tree an installed build would still have to merge into the test
 /// data root: [`cli_app_config_dir`] merges it when it is asked.
 #[cfg(test)]
@@ -286,6 +320,9 @@ pub(crate) fn set_test_pending_legacy(path: Option<PathBuf>) {
 
 #[cfg(test)]
 fn test_data_root_override() -> Option<PathBuf> {
+    if let Some(root) = THREAD_TEST_DATA_ROOT.with(|root| root.borrow().clone()) {
+        return Some(root);
+    }
     TEST_DATA_ROOT
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -383,8 +420,32 @@ pub fn try_aeroftp_data_root() -> Result<PathBuf, DataRootError> {
         if let Some(base) = test_config_base(std::env::var_os("XDG_CONFIG_HOME")) {
             return Some(base);
         }
-        dirs::config_dir().or_else(dirs::home_dir)
+        #[cfg(test)]
+        {
+            Some(shared_test_data_base())
+        }
+        #[cfg(not(test))]
+        {
+            dirs::config_dir().or_else(dirs::home_dir)
+        }
     })
+}
+
+/// The base of the data root for a unit test that has none of its own: one
+/// temporary directory for the whole test process, on every OS, never the
+/// folder of whoever runs the suite. The tests without a root share it, so
+/// one that depends on what is stored there needs a [`TestDataRoot`].
+#[cfg(test)]
+fn shared_test_data_base() -> PathBuf {
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        tempfile::Builder::new()
+            .prefix("aeroftp-unit-tests-")
+            .tempdir()
+            .expect("a temporary data root for the unit tests")
+            .keep()
+    })
+    .clone()
 }
 
 /// Resolve the legacy identifier-scoped config directory used before the
@@ -774,9 +835,7 @@ fn merge_legacy_config_and_log(legacy_dir: &Path, new_dir: &Path) {
 /// GUI code on the GUI entry point while [`cli_app_config_dir`] serves the
 /// binaries that have no handle.
 pub fn app_config_dir(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = aeroftp_data_root().ok_or_else(|| "Cannot resolve AeroFTP data root".to_string())?;
-    migrate_legacy_app_config_dir(legacy_app_config_dir(), &dir);
-    Ok(dir)
+    cli_app_config_dir().ok_or_else(|| "Cannot resolve AeroFTP data root".to_string())
 }
 
 /// Resolve the per-app data directory. In portable mode this is
@@ -811,8 +870,8 @@ pub fn credential_store_dir() -> Option<PathBuf> {
     aeroftp_data_root()
 }
 
-/// CLI-friendly resolution of the per-app config directory, mirroring
-/// [`app_config_dir`] but without an `AppHandle`. Standalone binaries
+/// CLI-friendly resolution of the per-app config directory, the one
+/// [`app_config_dir`] answers with, without an `AppHandle`. Standalone binaries
 /// (`aeroftp-cli`, `aerorsync_serve`) use this so a full keystore
 /// export/import sees the same SQLite databases + plugin trees that
 /// the GUI runtime would.
@@ -831,6 +890,11 @@ pub fn cli_app_config_dir() -> Option<PathBuf> {
         if let Some(legacy_dir) = pending {
             merge_legacy_config_and_log(&legacy_dir, &dir);
         }
+        return Some(dir);
+    }
+    // The legacy folder of whoever runs the suite is not copied there either.
+    #[cfg(test)]
+    if dir.starts_with(shared_test_data_base()) {
         return Some(dir);
     }
     migrate_legacy_app_config_dir(legacy_app_config_dir(), &dir);
@@ -1837,6 +1901,48 @@ mod tests {
         );
     }
 
+    /// The variables that move the data root, removed until this is dropped.
+    /// Held under `test_env::lock()`.
+    struct BaseVariables([(&'static str, Option<std::ffi::OsString>); 2]);
+
+    impl BaseVariables {
+        fn cleared() -> Self {
+            Self(
+                ["XDG_CONFIG_HOME", "AEROFTP_TEST_INSTALLED_BASE"].map(|name| {
+                    let previous = std::env::var_os(name);
+                    std::env::remove_var(name);
+                    (name, previous)
+                }),
+            )
+        }
+    }
+
+    impl Drop for BaseVariables {
+        fn drop(&mut self) {
+            for (name, previous) in &self.0 {
+                match previous {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    /// A unit test with no data root of its own gets the temporary one of the
+    /// test process, the same at every call, and never the folder of whoever
+    /// runs the suite.
+    #[test]
+    fn a_test_without_a_data_root_never_gets_the_real_one() {
+        let _env = crate::test_env::lock();
+        let _restore = BaseVariables::cleared();
+        let root = try_aeroftp_data_root().expect("the data root resolves");
+        assert_eq!(root, shared_test_data_base().join(aeroftp_data_leaf()));
+        assert_eq!(try_aeroftp_data_root(), Ok(root.clone()));
+        for real in [dirs::config_dir(), dirs::home_dir()].into_iter().flatten() {
+            assert_ne!(root, real.join(aeroftp_data_leaf()));
+        }
+    }
+
     /// The isolation the tests that `set_var("XDG_CONFIG_HOME", ...)`
     /// assume must hold on every OS. It pins both the data root from
     /// `try_aeroftp_data_root` and the legacy folder from
@@ -1848,23 +1954,7 @@ mod tests {
     #[test]
     fn xdg_config_home_pins_the_data_root_on_every_os() {
         let _env = crate::test_env::lock();
-        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let previous_installed = std::env::var_os("AEROFTP_TEST_INSTALLED_BASE");
-        struct RestoreEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                    None => std::env::remove_var("XDG_CONFIG_HOME"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("AEROFTP_TEST_INSTALLED_BASE", v),
-                    None => std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE"),
-                }
-            }
-        }
-        let _restore = RestoreEnv(previous_xdg, previous_installed);
-        std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE");
+        let _restore = BaseVariables::cleared();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("XDG_CONFIG_HOME", dir.path());
         let root = try_aeroftp_data_root().expect("the data root resolves");

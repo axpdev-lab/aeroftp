@@ -256,6 +256,7 @@ import { forgetSiteSession } from './components/SiteCommand/siteSessionMemory';
 import { siteCommandAvailable, type SiteCommandReport } from './components/SiteCommand/siteCommand';
 import { ToastContainer, useToast } from './components/Toast';
 import { ContextMenu, useContextMenu, ContextMenuItem } from './components/ContextMenu';
+import { CryptOverlayBadge } from './components/CryptOverlayBadge';
 import { useAeroShareEnabled } from './hooks/useAeroShareEnabled';
 import { openAeroShareDialog, openAeroShareSend } from './utils/aeroShare';
 import { AeroShareHub } from './components/AeroShare/AeroShareHub';
@@ -272,7 +273,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { unlockCount, unlocksSettled } from './utils/unlockCount';
-import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
+import { createFileBatchDispatcher, dispatchGuardForGesture, isInterruptibleTransfer, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
@@ -291,6 +292,7 @@ import { copyText } from './utils/clipboard';
 import { nativeMenuLabels } from './utils/nativeMenuLabels';
 import { openUrl } from './utils/openUrl';
 import { openOnGitLab } from './utils/gitlabWeb';
+import { githubLinks } from './utils/githubWeb';
 import { connectionViaLabel } from './utils/connectionViaLabel';
 import { getCredentialWithRetry } from './utils/profileVaultSecrets';
 import { loadFourSharedCredentials } from './utils/fourSharedCredentials';
@@ -1616,6 +1618,9 @@ const App: React.FC = () => {
   // Holds the connection (`quotaConnectionRef`) the unlock runs on: one left
   // behind does not hold back the unlock of the connection that took over.
   const overlayUnlockInFlightRef = useRef<number | false>(false);
+  // The connection whose pending unlock was asked from the badge: the panel
+  // stays on its folder, where a connect opens the Remote Path.
+  const overlayUnlockInPlaceRef = useRef<number | null>(null);
   // Moved when an unlock was left behind and its tab was not: it is tried again.
   const [overlayUnlockRetry, setOverlayUnlockRetry] = useState(0);
   // Activity-log entry id for the live "Opening encrypted overlay" -> green
@@ -5126,24 +5131,11 @@ const App: React.FC = () => {
     if (!kind || overlayBadgeDecrypting) return;
     // ACTIVE -> lock (drop the live vault, keep the badge, show raw names).
     if (rcloneCryptVaultId || aeroCryptVaultId) {
-      setAeroCryptVaultId(null);
-      setRcloneCryptVaultId(null);
-      setCryptOverlayOwner(null);
-      lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-      // Toggling the overlay OFF is a real state change the user should see in
-      // the Activity Log (it was previously silent: only unlock/failure logged).
-      humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-      void (async () => {
-        try {
-          // View-only lock: unwrap to raw names but KEEP the derived key cached
-          // on this connection, so toggling back ON re-arms instantly (no KDF).
-          // The key is still zeroized on disconnect / tab switch, and the badge
-          // menu's explicit "Lock vault" wipes it now (provider_clear... full).
-          await invoke('provider_lock_crypt_overlay');
-        } finally {
-          await loadRemoteFiles(undefined, true);
-        }
-      })();
+      // View-only lock: unwrap to raw names but KEEP the derived key cached
+      // on this connection, so toggling back ON re-arms instantly (no KDF).
+      // The key is still zeroized on disconnect / tab switch, and the badge
+      // menu's explicit "Lock vault" wipes it now (provider_clear... full).
+      void lockCryptOverlay('provider_lock_crypt_overlay');
       return;
     }
     // LT2b: auto-unlock already failed (or no stored factor). Re-running the
@@ -5218,6 +5210,7 @@ const App: React.FC = () => {
           }
           // Fall back to the full re-derive + decrypt animation, exactly as before.
           overlayReloadedVaultRef.current = null;
+          overlayUnlockInPlaceRef.current = connection;
           setPendingOverlayUnlock(savedId);
         }
       })();
@@ -5227,24 +5220,64 @@ const App: React.FC = () => {
     openAdHocCryptUnlock(kind, sess?.cryptOverlayScope ?? currentRemotePath);
   };
 
-  // Explicit HARD lock (badge menu): unwrap AND wipe the cached key from memory
-  // now, so the next unlock re-derives from the password/keyfile. This is the
-  // real security lock; the plain toggle above is a fast view lock that keeps the
-  // key cached for the connection. Mirrors the toggle-OFF UI effect otherwise.
-  const hardLockActiveCryptOverlay = () => {
+  // While a transfer runs on this connection the overlay is not locked by
+  // hand: the transfer is finished or stopped first. The sync of AeroCloud
+  // and the copies between local folders do not use this connection. A transfer
+  // interrupted in an earlier session does not run until Resume: same rule as
+  // the check at the click, below.
+  const overlayLockBlocked = hasActiveTransfer || transferQueue.items.some(isInterruptibleTransfer) || aeroSyncBusy
+    ? t('transfer.crossProfile.transferInProgress') : undefined;
+  // Closes the overlay of this connection with `command`. The badge, the tab
+  // and the Activity Log say it is locked once the backend has done it: it can
+  // give up after a wait, with the keys still in memory. False then, with the
+  // error shown and the badge as it was.
+  const cryptLockInFlightRef = useRef(false);
+  const lockCryptOverlay = async (command: string, args: Record<string, unknown> = {}): Promise<boolean> => {
+    if (cryptLockInFlightRef.current) return false;
+    // Asked again at the click: one may have started since the page was drawn.
+    if (hasActiveTransfers({
+      activeTransfer: activeTransferRef.current,
+      batchPending: batchOperationPendingRef.current,
+      inFlight: transfersInFlightRef.current,
+      queueActive: transferQueue.hasActiveTransfersNow(),
+      syncRunning: Boolean(syncRunnerPendingRef.current) || aeroSyncBusyRef.current,
+    })) {
+      notify.info(t('transfer.crossProfile.transferInProgress'));
+      return false;
+    }
+    cryptLockInFlightRef.current = true;
+    const sessionId = activeSessionId;
+    const connection = quotaConnectionRef.current;
+    const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === sessionId;
+    try {
+      // The wait can outlast this connection: the next one is not locked.
+      const expectedGuiTarget = await captureGuiTarget(() => {
+        if (!isCurrent()) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+      });
+      await invoke(command, { ...args, expectedGuiTarget });
+    } catch (error) {
+      notify.error(t('common.error'), String(error));
+      return false;
+    } finally {
+      cryptLockInFlightRef.current = false;
+    }
+    lockSessionCryptOverlay({ sessionId: sessionId ?? undefined });
+    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
+    if (!isCurrent()) return true;
     setAeroCryptVaultId(null);
     setRcloneCryptVaultId(null);
     setCryptOverlayOwner(null);
-    lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-    void (async () => {
-      try {
-        await invoke('provider_clear_crypt_overlay', { full: true });
-      } finally {
-        await loadRemoteFiles(undefined, true);
-      }
-    })();
+    // Not waited for: a dialog drops its keys and its recovery kit as soon as
+    // the overlay is locked, however slow the listing is.
+    void loadRemoteFiles(undefined, true);
+    return true;
   };
+
+  // Explicit HARD lock (badge menu, unlock dialogs): wipes the keys of the
+  // overlay on this connection and leaves its folder closed, in one step: the
+  // backend refuses the writes in it, not elsewhere. The next unlock re-derives
+  // from the password/keyfile; the plain toggle above keeps the key cached.
+  const hardLockActiveCryptOverlay = () => lockCryptOverlay('provider_clear_crypt_overlay', { full: true, lockedScope: activeBoundRemoteScope });
 
   // Right-click the crypt overlay badge: a small menu to toggle the overlay
   // on/off and, for native AeroCrypt, view/save its recovery kit any time.
@@ -5264,6 +5297,7 @@ const App: React.FC = () => {
           label: lit ? t('aerocrypt.lock') : t('aerocrypt.unlock'),
           icon: <Lock size={14} />,
           action: () => toggleActiveCryptOverlay(),
+          offDuringTransfer: lit,
         },
       ];
       // Explicit hard lock: wipe the cached key from memory now, so the next
@@ -5272,7 +5306,8 @@ const App: React.FC = () => {
       items.push({
         label: t('aerocrypt.hardLock'),
         icon: <Lock size={14} />,
-        action: () => hardLockActiveCryptOverlay(),
+        action: () => void hardLockActiveCryptOverlay(),
+        offDuringTransfer: true,
         divider: true,
       });
       if (kind === 'aerocrypt') {
@@ -7036,6 +7071,9 @@ const App: React.FC = () => {
   // provider_* now; this only says whether the active session owns an unlocked
   // overlay and the displayed path is inside its bound plaintext scope.
   const isCryptOverlayActive = (): boolean => overlayVaultLit && overlayInScope;
+  // A folder whose files the open overlay encrypts. GitHub's and GitLab's one
+  // commit for many files goes past it, so there they go one at a time.
+  const inOpenCryptFolder = (path: string): boolean => !!rawActiveCryptOverlay() && isWithinCryptScope(activeBoundRemoteScope, path);
 
   // Per-session overlay binding. Each connected tab remembers its own overlay so
   // switching/reconnecting to it restores ITS decrypted view (the single global
@@ -7289,6 +7327,22 @@ const App: React.FC = () => {
       : null
   );
 
+  // A connect that opens outside the encrypted folder of its profile: until the
+  // user enters it, that folder is closed to the writes, not the others. When
+  // it cannot be closed the connection goes, and the connect with it: nothing
+  // else would refuse a write in the clear in that folder.
+  const closeOverlayFolder = async (scope: string | null, isCurrent: () => boolean): Promise<void> => {
+    try {
+      const expectedGeneration = await invoke<number>('provider_connection_generation');
+      if (!isCurrent()) return;
+      await invoke('provider_arm_crypt_capability', { expectedGeneration, lockedScope: knownCryptScope(scope) });
+    } catch (error) {
+      if (!isCurrent()) return;
+      await dropUnguardedConnection(isCurrent);
+      throw error;
+    }
+  };
+
   const getEnabledProfileOverlay = async (
     savedServerId?: string,
   ): Promise<{ kind: 'rclone-crypt' | 'aerocrypt'; anchor: string | null } | null> => {
@@ -7427,7 +7481,10 @@ const App: React.FC = () => {
       savedServerId ? { savedServerId, sessionId: null } : { savedServerId: null, sessionId: activeSessionId },
     );
     try {
-      if (savedServerId) await invoke('provider_arm_crypt_capability');
+      // Until it is open, its folder is closed to the writes, not the others.
+      if (savedServerId) {
+        await invoke('provider_arm_crypt_capability', { lockedScope: knownCryptScope(await placeOverlayScope(params.remoteScope)) });
+      }
       await activateProviderCryptOverlay(
         savedServerId ? { savedServerId } : { sessionId: activeSessionId ?? undefined },
         params,
@@ -7451,6 +7508,7 @@ const App: React.FC = () => {
   // list through it immediately without waiting for async state to settle.
   // `heldGeneration`: the connection the caller checked and works on. Without
   // it an attempt with `isCurrent` holds the one open when it starts.
+  // Null leaves the folder closed. An attempt that could not close it throws.
   // `targetLeft`: told the target an attempt left that did not get to the
   // overlay. It is the same connection, and the caller goes on with it.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
@@ -7464,6 +7522,7 @@ const App: React.FC = () => {
     // Only this attempt's refusal may reach the locked banner.
     overlayRefusalRef.current = null;
     let openingLogId: string | null = null;
+    let folderClosed = false;
     const settleOpeningLog = () => {
       if (openingLogId && overlayLogIdRef.current === openingLogId) {
         humanLog.updateEntry(openingLogId, { status: 'error', message: t('activity.overlay_failed') });
@@ -7477,18 +7536,37 @@ const App: React.FC = () => {
       assertOverlayActivationCurrent(ownership);
       const profile = profiles.find((p) => p.id === savedServerId);
       const binding = profile?.aeroCryptOverlay;
-      if (!binding?.enabled) return null;
+      if (!profile || !binding?.enabled) return null;
+      // Until the overlay is open, and when nothing here can open it, its
+      // folder is closed to the writes, not the others.
+      const closeFolder = async (scope: string) => {
+        const armed = await invoke<number>('provider_arm_crypt_capability', { expectedGeneration: ownership?.generation, lockedScope: scope });
+        folderClosed = true;
+        ownership?.targetLeft?.(armed);
+        assertOverlayActivationCurrent(ownership);
+      };
+      const placedScope = async () => {
+        const scope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
+        assertOverlayActivationCurrent(ownership);
+        return scope;
+      };
       // Tier 1: an aerocrypt vault may be keyfile-only (empty password is legal
       // by design), so a stored keyfile path also arms the auto-unlock.
       const keyfileEligible = binding.kind === 'aerocrypt' && profile?.hasStoredAeroCryptKeyfilePath;
-      if (!profile?.hasStoredAeroCryptPassword && !keyfileEligible) return null;
+      if (!profile.hasStoredAeroCryptPassword && !keyfileEligible) {
+        await closeFolder(await placedScope());
+        return null;
+      }
       const password = await invoke<string>('get_credential', { account: `aerocrypt_overlay_pw_${savedServerId}` }).catch(() => '');
       assertOverlayActivationCurrent(ownership);
       const keyfilePath = keyfileEligible
         ? await invoke<string>('get_credential', { account: `aerocrypt_overlay_keyfile_path_${savedServerId}` }).catch(() => '')
         : '';
       assertOverlayActivationCurrent(ownership);
-      if (!password && !keyfilePath) return null;
+      if (!password && !keyfilePath) {
+        await closeFolder(await placedScope());
+        return null;
+      }
 
       // Only NOW that a real overlay binding is confirmed do we arm the
       // decryption animation and bind the overlay owner. Doing it speculatively
@@ -7496,8 +7574,7 @@ const App: React.FC = () => {
       // connect flash the scramble/reveal on a plain server's real filenames,
       // because pendingOverlayUnlock fires for every saved profile, not just
       // overlay ones.
-      const badgeScope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
-      assertOverlayActivationCurrent(ownership);
+      const badgeScope = await placedScope();
       setCryptOverlayOwner({ savedServerId, sessionId: null });
       // Show the path-bar badge immediately (grey) for the whole decrypt window.
       markSessionOverlayKind({ savedServerId }, binding.kind, badgeScope);
@@ -7515,9 +7592,7 @@ const App: React.FC = () => {
       const overlayScope = profileOverlayScope(profile);
 
       try {
-        const armed = await invoke<number>('provider_arm_crypt_capability', ownership ? { expectedGeneration: ownership.generation } : undefined);
-        ownership?.targetLeft?.(armed);
-        assertOverlayActivationCurrent(ownership);
+        await closeFolder(badgeScope);
         const salt = binding.kind === 'rclone-crypt'
           ? await invoke<string>('get_credential', { account: `aerocrypt_overlay_salt_${savedServerId}` }).catch(() => '')
           : '';
@@ -7560,6 +7635,8 @@ const App: React.FC = () => {
       if (String(e).includes('cannot read AeroCrypt keyfile')) {
         notify.error('AeroCrypt', `${String(e)}. ${t('aerocryptProfile.keyfileRepointHint')}`);
       }
+      // Not an overlay that stayed locked: its folder is not closed either.
+      if (!folderClosed) throw e;
     }
     return null;
   });
@@ -7601,7 +7678,9 @@ const App: React.FC = () => {
   ): Promise<Awaited<ReturnType<typeof maybeAutoUnlockProfileOverlay>>> => {
     const savedServerId = session.savedServerId;
     const ofProfile = isOverlayOfProfile(await getEnabledProfileOverlay(savedServerId), kind, scope);
-    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft) : null;
+    // The folder of a tab that had its overlay is closed already: an attempt
+    // that could not close it again leaves it so, and the navigation is refused.
+    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft).catch(() => null) : null;
     // A newer navigation, or another tab, has the page.
     if (!isCurrent()) return back;
     setOverlayDecrypting(false);
@@ -7629,8 +7708,10 @@ const App: React.FC = () => {
     // The unlock is of the tab that asked for it: another one has an overlay of
     // its own, or none. A connect that only began, and is refused before it puts
     // the tab aside, leaves the tab its connection and its unlock.
-    if (sessions.find((s) => s.id === activeSessionId)?.savedServerId !== savedId) return;
+    const tab = sessions.find((s) => s.id === activeSessionId);
+    if (tab?.savedServerId !== savedId) return;
     const tabId = activeSessionId;
+    const tabHadOverlay = !!tab.cryptOverlayKind;
     const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === tabId;
     overlayUnlockInFlightRef.current = connection;
     // pendingOverlayUnlock fires for EVERY saved-server connect, not just overlay
@@ -7643,14 +7724,20 @@ const App: React.FC = () => {
     let cancelled = false;
     void (async () => {
       let activated = false;
+      let notClosed: { error: unknown } | null = null;
       try {
         activated = !!(await maybeAutoUnlockProfileOverlay(savedId, isCurrent));
+      } catch (error) {
+        notClosed = { error };
       } finally {
         // Once a vault is set the vault guard blocks re-entry, so it is safe to
         // release here; on a no-op/failure we also stop waiting.
         if (overlayUnlockInFlightRef.current === connection) overlayUnlockInFlightRef.current = false;
         // A connect that found the tab already open keeps it, on a new count.
-        if (!isCurrent() && latestActiveSessionId() === tabId) setOverlayUnlockRetry((n) => n + 1);
+        if (!isCurrent() && latestActiveSessionId() === tabId) {
+          if (overlayUnlockInPlaceRef.current === connection) overlayUnlockInPlaceRef.current = quotaConnectionRef.current;
+          setOverlayUnlockRetry((n) => n + 1);
+        }
       }
       if (!cancelled && !activated && isCurrent()) {
         // No overlay (or unlock failed): undo anything maybeAutoUnlock armed AND
@@ -7672,10 +7759,12 @@ const App: React.FC = () => {
         // recovery: keep the path-bar capability badge and surface a locked
         // affordance so the user can re-enter the password in-panel.
         let locked: { savedServerId: string; kind: 'rclone-crypt' | 'aerocrypt'; reason?: string } | null = null;
+        let hasFolder = tabHadOverlay;
         try {
           const profiles = await loadSavedServerProfiles();
           const profile = profiles.find((p) => p.id === savedId);
           const binding = profile?.aeroCryptOverlay;
+          hasFolder = !!binding?.enabled;
           if (profile && binding?.enabled) {
             locked = {
               savedServerId: savedId,
@@ -7686,6 +7775,13 @@ const App: React.FC = () => {
           }
         } catch {
           // best-effort: fall through as plain if the profile re-read fails
+        }
+        // As closeOverlayFolder. Unlocked from the badge, the folder was closed
+        // before, and still is.
+        if (notClosed && hasFolder && overlayUnlockInPlaceRef.current !== connection) {
+          if (!isCurrent()) return;
+          await dropUnguardedConnection(isCurrent, notClosed.error);
+          return;
         }
         if (!cancelled) {
           setLockedOverlayProfile(locked);
@@ -7765,8 +7861,14 @@ const App: React.FC = () => {
     const reloadScope = activeSess?.cryptOverlay?.remoteScope || null;
     const scopeNonEmpty = normCryptScope(reloadScope) !== '';
     const remotePath = activeSess?.serverInitialPath || '';
-    const initialLandingOpts = scopeNonEmpty
-      ? { initialLandingPath: remotePath }
+    // Unlocked from the badge, the panel stays where it is (#390): moved to the
+    // Remote Path, the next upload would land outside the encrypted folder, in
+    // the clear. Inside the folder the re-anchor decides; outside it, that is
+    // the folder on screen.
+    const inPlace = overlayUnlockInPlaceRef.current === quotaConnectionRef.current;
+    const landing = inPlace ? currentRemotePath : remotePath;
+    const initialLandingOpts = scopeNonEmpty && !(inPlace && isWithinCryptScope(reloadScope, currentRemotePath))
+      ? { initialLandingPath: landing }
       : undefined;
     void (async () => {
       try {
@@ -9585,6 +9687,14 @@ const App: React.FC = () => {
         setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
         markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         if (overlayHint.opensOutside) {
+          try {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          } catch (error) {
+            notify.error(t('connection.connectionFailed'), String(error));
+            return;
+          }
+          // Left, or replaced, while the folder was closing.
+          if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
           // The Remote Path is above the island. Show that plaintext folder
           // now. Decrypting starts when the user enters the Overlays Path.
           const listedPath = (oauthResponse as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || oauthResponse?.current_path || oauthInitialPath;
@@ -10078,6 +10188,11 @@ const App: React.FC = () => {
           overlayReloadedVaultRef.current = null;
           setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
+          if (overlayHint.opensOutside) {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+            // Left, or replaced, while the folder was closing.
+            if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
+          }
         }
         // The folder the tab shows: an overlay that does not open outside its
         // island lands on its anchor, any other connect on the folder listed.
@@ -11011,13 +11126,13 @@ const App: React.FC = () => {
           }
           if (!recovered) {
             showTabOverlayLocked(targetSession, targetOverlay.kind, targetOverlay.remoteScope ?? '', ofProfile);
-            await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
             // The folder on screen is the encrypted one: as after a lock, the
             // backend refuses to write in it until the overlay is open.
-            await connectScope.step(() => invoke('provider_arm_crypt_capability'));
+            await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true, lockedScope: targetOverlay.remoteScope ?? '' }));
           }
         } else {
-          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false }).catch(() => undefined));
+          // The folder is closed until it is entered again.
+          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false, lockedScope: targetOverlay.remoteScope ?? '' }));
           response = await connectScope.step(() => listWithSpinner(() => restorePath && restorePath !== '/'
             ? invoke<FileListResponse>('provider_change_dir', { path: restorePath })
             : invoke<FileListResponse>('provider_list_files', { path: null })));
@@ -11027,12 +11142,14 @@ const App: React.FC = () => {
         setAeroCryptVaultId(null);
         setCryptOverlayOwner(null);
         setOverlayDecrypting(false);
-        await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
-        // A tab left with its overlay locked comes back as it was: in its folder
-        // the backend refuses to write.
-        if (targetSession.cryptOverlayKind && isWithinCryptScope(resolveBoundCryptScope(targetSession), targetSession.remotePath || '/')) {
-          await connectScope.step(() => invoke('provider_arm_crypt_capability'));
-        }
+        // A tab left with its overlay locked comes back as it was: in its folder,
+        // wherever the tab is, the backend refuses to write. When it cannot, the
+        // tab does not come back.
+        const lockedScope = targetSession.cryptOverlayKind ? resolveBoundCryptScope(targetSession) : undefined;
+        await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true, lockedScope }).catch((error) => {
+          if (lockedScope !== undefined) throw error;
+          logger.warn('[switchSession] overlay not cleared:', error);
+        }));
       }
 
       // Another invoke replaced the backend after this switch's own connect
@@ -12308,12 +12425,9 @@ const App: React.FC = () => {
     setAeroVaultOverlaySession(null);
   };
 
-  /** Unwinds a cancelled connect: drops its backend, keeps the tabs it found
-   *  (parked) and removes the ones it added, then returns to My Servers. */
-  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
-    if (!owns()) return;
-    remoteConnectPhaseRef.current = false;
-    if (!await boundedTeardown(owns) || !owns()) return;
+  /** The page of a connect that did not come to a session: the tabs it found
+   *  stay (parked), the ones it added go, and My Servers is back. */
+  const leaveConnect = (phaseVersion: number) => {
     clearCryptOverlayState();
     setIsConnected(false);
     setLoading(false);
@@ -12333,6 +12447,26 @@ const App: React.FC = () => {
     setActiveSessionId(null);
     setShowConnectionScreen(true);
     setShowRemotePanel(false);
+  };
+
+  /** Ends a connection whose encrypted folder could not be closed. The page
+   *  leaves it also when the backend does not answer: the teardown then marks
+   *  that backend uncertain. Says `why`, or leaves that to the caller. */
+  const dropUnguardedConnection = useLatestCallback(async (owns: () => boolean, why?: unknown) => {
+    const phaseVersion = remoteConnectPhaseVersionRef.current;
+    if (!owns()) return;
+    if (why !== undefined) notify.error(t('connection.connectionFailed'), String(why));
+    setIsConnected(false);
+    await boundedTeardown(owns);
+    if (owns()) leaveConnect(phaseVersion);
+  });
+
+  /** Unwinds a cancelled connect: drops its backend, then leaves its page. */
+  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
+    if (!owns()) return;
+    remoteConnectPhaseRef.current = false;
+    if (!await boundedTeardown(owns) || !owns()) return;
+    leaveConnect(phaseVersion);
     // Close the story in the Activity Log too. The log had the connect succeed
     // and then went quiet while the user was bounced back to My Servers, which
     // reads as an app that lost the session on its own. Say who ended it and why.
@@ -14010,6 +14144,7 @@ const App: React.FC = () => {
       const resumeOwnedEntries = async () => {
         const loginFolder = await restoredTransferLoginFolder(profile);
         const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
+        let notStarted = false;
         await Promise.all(groupIds.map(async id => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
@@ -14021,11 +14156,22 @@ const App: React.FC = () => {
             ended = true;
             return;
           }
-          if (!live) return;
+          if (!live) {
+            notStarted = true;
+            return;
+          }
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
         }));
+        // Once for the server: its rows stay restored, for a new Resume. On the
+        // server they are for, what was missing is its open encrypted folder.
+        if (notStarted && !ended) {
+          notify.error(
+            t('transfer.restoredQueueTitle'),
+            t(isLiveOnProfile(profileId) ? 'transfer.queuedOverlayChanged' : 'toast.remoteTargetChanged'),
+          );
+        }
       };
       if (isLiveOnProfile(profileId)) {
         await resumeOwnedEntries();
@@ -17003,7 +17149,7 @@ const App: React.FC = () => {
         catch (error) { for (const item of queueItems) transferQueue.failTransfer(item.id, String(error)); return; }
 
         // GitHub atomic batch upload: commit all non-dir files in a single commit
-        if (isGitHubRepoMode && batchCommitMessage && queueItems.filter(i => !i.file.is_dir).length >= 1) {
+        if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(remoteDir) && queueItems.filter(i => !i.file.is_dir).length >= 1) {
           const nonDirItems = queueItems.filter(i => !i.file.is_dir);
           const totalSize = nonDirItems.reduce((sum, i) => sum + (i.file.size || 0), 0);
           const MAX_BATCH_SIZE = 50 * 1024 * 1024; // 50 MB GraphQL limit
@@ -17919,7 +18065,7 @@ const App: React.FC = () => {
         } catch (err) {
           notify.error(t('toast.deleteFail'), String(err));
         }
-      } else if (isGitHubRepoMode && batchCommitMessage) {
+      } else if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(currentRemotePath)) {
         const resolvedFiles = names
           .map(name => remoteFiles.find(f => f.name === name))
           .filter(Boolean) as RemoteFile[];
@@ -19373,7 +19519,8 @@ const App: React.FC = () => {
     // GitHub: View on GitHub, Copy Raw URL, File History
     if (currentProtocol === 'github' && currentServer) {
       const [ghOwner, ghRepo] = (currentServer || '').split('/');
-      if (ghOwner && ghRepo) {
+      const links = githubLinks(`${ghOwner}/${ghRepo}`, file, inOpenCryptFolder(file.path));
+      if (ghOwner && ghRepo && links) {
         // Resolve branch asynchronously in each action via github_get_info
         const getGhBranch = async (): Promise<string> => {
           try {
@@ -19388,19 +19535,16 @@ const App: React.FC = () => {
           label: t('github.viewOnGithub') || 'View on GitHub',
           icon: <ExternalLink size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/blob/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).view);
           },
           divider: true,
         });
-        items.push({
+        // GitHub serves the raw content of a file only.
+        if (!file.is_dir) items.push({
           label: t('github.copyRawUrl') || 'Copy Raw URL',
           icon: <Link2 size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            const url = `https://raw.githubusercontent.com/${ghOwner}/${ghRepo}/${ghBranch}/${filePath}`;
+            const url = links(await getGhBranch()).raw;
             try {
               await copyText(url);
               notify.success(t('github.rawUrlCopied'));
@@ -19413,9 +19557,7 @@ const App: React.FC = () => {
           label: t('github.fileHistory') || 'File History',
           icon: <History size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/commits/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).history);
           },
         });
       }
@@ -19628,6 +19770,7 @@ const App: React.FC = () => {
             userPartitionsUnreadable?: number;
             userPartitionsBackupPath?: string;
             sqliteDbsFailed?: string[];
+            sqliteDbsNotKept?: { name: string; detail: string }[];
             securityReset?: { name: string; keys: string[] }[];
             securityResetFailed?: number;
             securityResetQuarantine?: string;
@@ -22098,7 +22241,7 @@ const App: React.FC = () => {
             }
           }}
         />
-        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} onClose={contextMenu.hide} />}
+        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} transferRunning={overlayLockBlocked} onClose={contextMenu.hide} />}
         {settings.showTransferProgress !== false && (
           <TransferToastContainer
             onToggleQueue={transferQueue.items.length > 0 ? transferQueue.toggle : undefined}
@@ -22285,6 +22428,7 @@ const App: React.FC = () => {
             branch={gitHubCommitDialog.branch}
             writeMode={gitHubCommitDialog.writeMode}
             workingBranch={gitHubCommitDialog.workingBranch}
+            encrypted={gitHubCommitDialog.files.some(file => inOpenCryptFolder(file.remote))}
             onCommit={gitHubCommitDialog.onCommit}
             onCancel={gitHubCommitDialog.onCancel || (() => setGitHubCommitDialog(null))}
           />
@@ -22884,15 +23028,8 @@ const App: React.FC = () => {
               passwordForm: details.passwordForm,
               saltForm: details.saltForm,
             })}
-            onLocked={() => {
-              setRcloneCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined);
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {showAeroCryptUnlock && (
@@ -22912,15 +23049,8 @@ const App: React.FC = () => {
               keyfilePath: details.keyfilePath || null,
               useDefaultSalt: details.useDefaultSalt || null,
             })}
-            onLocked={() => {
-              setAeroCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined);
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {badgeRecoveryKit && (
@@ -23521,6 +23651,13 @@ const App: React.FC = () => {
                     setCryptOverlayOwner({ savedServerId: savedOverlaySavedId, sessionId: null });
                     markSessionOverlayKind({ savedServerId: savedOverlaySavedId }, savedOverlayHint.kind, savedOverlayHint.anchor);
                     if (savedOverlayHint.opensOutside) {
+                      const closedFolder = savedOverlayHint.anchor;
+                      try {
+                        await connectScope.step(() => closeOverlayFolder(closedFolder, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      } catch (error) { connectScope.assert();
+                        notify.error(t('connection.connectionFailed'), String(error));
+                        return 'failed' as const;
+                      }
                       const listedPath = (savedOauthResp as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || savedOauthResp?.current_path || savedOauthInitialPath;
                       overlaySuppressedRef.current = false;
                       setRemoteFiles(savedOauthResp?.files ?? []);
@@ -23794,6 +23931,9 @@ const App: React.FC = () => {
                       overlayReloadedVaultRef.current = null;
                       setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
                       markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
+                      if (overlayHint.opensOutside) {
+                        await connectScope.step(() => closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      }
                     }
                     if (overlayHint && overlaySavedId && !overlayHint.opensOutside) {
                       overlaySuppressedRef.current = true;
@@ -24446,51 +24586,15 @@ const App: React.FC = () => {
                         Overlays Path (where names encrypt/decrypt). When the cwd
                         is outside the scope we swap it for an 'Overlays Path' nav
                         button below that jumps back into the encrypted anchor. */}
-                    {overlayBadgeKind && overlayInScope && (() => {
-                      const isAero = overlayBadgeKind === 'aerocrypt';
-                      const label = isAero ? 'AEROCRYPT' : 'RCLONE CRYPT';
-                      const litCls = isAero
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-500 border-emerald-500/30'
-                        : 'bg-blue-500/20 hover:bg-blue-500/30 text-blue-500 border-blue-500/30';
-                      const greyCls = 'bg-gray-400/15 text-gray-400 border-gray-400/30';
-                      // CWP-20B 'outside': overlay unlocked but the current path is
-                      // outside its bound scope, i.e. this folder is plaintext.
-                      // Amber dim distinguishes it from 'locked' (vault locked).
-                      const outsideCls = 'bg-amber-500/15 text-amber-500 border-amber-500/30';
-                      const stateCls = overlayBadgeState === 'active'
-                        ? `${litCls} cursor-pointer`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${greyCls} animate-pulse cursor-wait`
-                          : overlayBadgeState === 'outside'
-                            ? `${outsideCls} hover:bg-amber-500/25 cursor-pointer`
-                            : `${greyCls} hover:bg-gray-400/25 cursor-pointer`;
-                      const iconCls = overlayBadgeState === 'active'
-                        ? (isAero ? 'text-emerald-400' : 'text-blue-400')
-                        : overlayBadgeState === 'outside'
-                          ? 'text-amber-500'
-                          : 'text-gray-400';
-                      const title = overlayBadgeState === 'active'
-                        ? `${label} · ${t('aerocrypt.lock')}`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${label} · …`
-                          : overlayBadgeState === 'outside'
-                            ? `${label} · ${t('aerocrypt.outsideScope')}`
-                            : `${label} · ${t('aerocrypt.unlock')}`;
-                      return (
-                        <button
-                          type="button"
-                          disabled={overlayBadgeState === 'decrypting'}
-                          onClick={toggleActiveCryptOverlay}
-                          onContextMenu={showCryptBadgeMenu}
-                          className={`flex-shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${stateCls}`}
-                          title={title}
-                          aria-label={title}
-                        >
-                          <Lock size={11} className={iconCls} />
-                          {label}
-                        </button>
-                      );
-                    })()}
+                    {overlayBadgeKind && overlayInScope && (
+                      <CryptOverlayBadge
+                        kind={overlayBadgeKind}
+                        state={overlayBadgeState}
+                        lockBlocked={overlayLockBlocked}
+                        onToggle={toggleActiveCryptOverlay}
+                        onMenu={showCryptBadgeMenu}
+                      />
+                    )}
                     {/* EF-02: overlay armed but the cwd is OUTSIDE the Overlays
                         Path — offer a one-click jump into the encrypted anchor
                         (crypt-aware nav, mirroring the BreadcrumbBar onNavigate

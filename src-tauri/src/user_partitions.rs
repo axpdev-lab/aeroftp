@@ -2381,6 +2381,8 @@ impl ProfileListLock {
                 .map(|dir| dir.join(db_path.file_name().unwrap_or_default()))
         });
         let resolved = resolved.map_err(|e| format!("Resolve user partitions dir: {e}"))?;
+        #[cfg(test)]
+        let wait = wait.max(TEST_LOCK_WAIT);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2611,6 +2613,8 @@ impl CredentialPublishLock {
         wait: std::time::Duration,
         exclusive: bool,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        let wait = wait.max(TEST_LOCK_WAIT);
         let file = open_publish_lock(db_path)?;
         let try_lock = || {
             #[cfg(test)]
@@ -9064,6 +9068,35 @@ pub(crate) fn profile_credential_owner_ids(
         .map_err(|e| format!("Read credential owner row: {e}"))
 }
 
+/// The accounts whose profile list holds the profile `profile_id`, read from
+/// the tag of its id: a locked account answers too.
+pub(crate) fn accounts_with_profile(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    profile_id: &str,
+) -> Result<Vec<i64>, String> {
+    let root_secret = user_crypto::secret_key_from_bytes(root_key);
+    let uid = user_crypto::metadata_tag(&root_secret, b"profile-uid", profile_id)?;
+    let mut statement = conn
+        .prepare("SELECT user_id FROM server_profiles WHERE profile_uid = ?1 ORDER BY user_id")
+        .map_err(|e| format!("Prepare profile accounts: {e}"))?;
+    let rows = statement
+        .query_map(params![uid], |row| row.get(0))
+        .map_err(|e| format!("Read profile accounts: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<i64>>>()
+        .map_err(|e| format!("Read profile account row: {e}"))
+}
+
+/// Whether account `user_id` has any saved profile, locked or not.
+pub(crate) fn has_server_profiles(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM server_profiles WHERE user_id = ?1)",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("Read the profiles of account {user_id}: {e}"))
+}
+
 /// Whether an account other than `user` may hold the native Proton session
 /// `uid`: one of its rows holds that session, or it has a saved session this
 /// process cannot read (an account locked by its passphrase), which may be
@@ -15314,6 +15347,12 @@ pub async fn user_partitions_storage_stats(
     user_storage_stats(&conn)
 }
 
+/// The least a file lock waits in tests. A child another test forks holds
+/// every lock file open until its exec, so a lock nobody took can look busy
+/// for a moment; the app meets the same and tries again at its next pass.
+#[cfg(test)]
+const TEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Serializes the tests that prime, hold or clear the session, or that read
 /// what clearing it cancels, here and in the modules whose transactions go
 /// through a partition. The session is process-wide: a test that changed it
@@ -17365,6 +17404,7 @@ mod tests {
     #[test]
     fn dual_writes_use_the_account_active_before_the_vault_write() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let active = std::cell::Cell::new(1i64);
         let mirrored = std::cell::Cell::new(None);
@@ -17589,6 +17629,7 @@ mod tests {
     fn a_token_relocated_between_other_accounts_leaves_the_owners_vault_keys() {
         let _guard = test_lock();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let mut conn = open_or_init_path(dir.path().join("partitions.db")).expect("open");
         let root = store.derive_user_partition_wrapping_key();
@@ -18560,6 +18601,7 @@ mod tests {
     #[test]
     fn a_failed_mirror_puts_back_the_value_its_write_replaced() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let key = "server_raced";
         let refused = || Err::<(), _>("refused".to_string());

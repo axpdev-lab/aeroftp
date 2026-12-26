@@ -2799,9 +2799,9 @@
                 "addModel": "Model toevoegen",
                 "editModel": "Model bewerken",
                 "modelName": "Modelnaam (API)",
-                "modelNamePlaceholder": "bijv. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "bijv. gpt-..., claude-..., gemini-...",
                 "displayName": "Weergavenaam",
-                "displayNamePlaceholder": "bijv. GPT-4 Turbo",
+                "displayNamePlaceholder": "bijv. Claude",
                 "maxTokens": "Max tokens",
                 "capabilities": "Mogelijkheden",
                 "streaming": "Streaming",
@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Aangepaste systeemprompt",
                 "downloadModel": "Model downloaden",
                 "fetchModelsFilter": "Modellen filteren...",
+                "fetchModelsShowUnfit": "Ook modellen tonen die niet geschikt zijn voor AeroAgent ({count})",
                 "hideKey": "Verbergen",
                 "knownModelHint": "Bekend model - specificaties automatisch ingevuld",
                 "macroParameters": "Parameters",
@@ -2938,7 +2939,7 @@
                 "familyHintPhi": "Compact model: houd instructies beknopt. Het best voor gerichte taken, niet voor lange teksten.",
                 "familyHintGemma": "Instructieformaat in Google-stijl. Goed in samenvatten en analyseren.",
                 "familyHintStarcoder": "Gericht op codeaanvulling. Geef bestandscontext en imports voor de beste resultaten.",
-                "maxResponseOrder": "Een limiet die u op het model instelt, gaat voor, daarna deze waarde. Als u op het model geen limiet hebt ingesteld en deze waarde 4096 is, gebruiken Claude en Gemini het maximum van het model, tot 32000 tokens, maar alleen bij een rechtstreekse verbinding met Anthropic en Google."
+                "maxResponseOrder": "Een limiet die u op het model instelt, gaat voor, daarna deze waarde. Als u geen van beide hebt ingesteld, gebruiken Claude en Gemini het maximum van het model, tot 32000 tokens, maar alleen bij een rechtstreekse verbinding met Anthropic en Google en alleen als AeroFTP dat maximum kent. Anders geldt deze waarde. Geen enkel antwoord gaat verder dan het maximum van het model, als AeroFTP dat kent."
             },
             "copy": "Kopiëren",
             "attachImage": "Afbeelding bijvoegen",
@@ -3037,7 +3038,8 @@
                 "title": "Streaming-time-out",
                 "description": "Maximale wachttijd voor een streaming-antwoord voordat de time-out optreedt.",
                 "seconds": "seconden",
-                "hint": "Verhoog deze waarde bij gebruik van uitgebreide denkbudgetten (50K+ tokens). Bereik: 30-600 seconden."
+                "hint": "Verhoog deze waarde bij gebruik van uitgebreide denkbudgetten (50K+ tokens). Bereik: 30-600 seconden.",
+                "ollama": "Zolang u deze waarde niet wijzigt, krijgt Ollama 600 seconden: een model op de CPU kan minuten nodig hebben voor het eerste woord."
             },
             "analyzeThisImage": "Deze afbeelding analyseren",
             "error": {

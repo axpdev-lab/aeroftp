@@ -196,6 +196,7 @@ pub async fn vault_v2_upload_remote(
     let local_path = path.to_str().ok_or("Temp path contains invalid UTF-8")?;
 
     let mut provider_guard = state.provider.lock().await;
+    state.guard_no_raw_crypt_write_outside("Upload", &[&remote_path])?;
     let provider = provider_guard
         .as_mut()
         .ok_or("No active connection. Connect to a server first.")?;
