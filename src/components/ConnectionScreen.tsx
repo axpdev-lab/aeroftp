@@ -75,7 +75,7 @@ import { warnIfSavedByOtherAccount } from '../utils/crossUserDedupWarning';
 import { useActivityLog } from '../hooks/useActivityLog';
 import { logger } from '../utils/logger';
 import { Checkbox } from './ui/Checkbox';
-import { FILEN_BRIDGE_MAX_LENGTH, FILEN_BRIDGE_REJECTED_CHARACTERS, filenBridgeCredentialError } from '../utils/passwordForge';
+import { FILEN_BRIDGE_MAX_LENGTH, FILEN_BRIDGE_REJECTED_CHARACTERS, FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS, FILEN_S3_REJECTED_CHARACTERS, filenBridgeCredentialError } from '../utils/passwordForge';
 import { isFilenDesktopBridge as isFilenDesktopBridgeProvider } from '../utils/filenDesktopBridge';
 import { isProtonNative, useProtonNativeAvailable } from '../utils/protonNative';
 import { useProtonSignIn } from '../hooks/useProtonSignIn';
@@ -488,8 +488,11 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const isMegaCmdMode = megaMode === 'megacmd';
     const activeProviderId = connectionParams.providerId || selectedProviderId || undefined;
     const isFilenDesktopBridge = isFilenDesktopBridgeProvider(activeProviderId);
+    const isFilenDesktopS3 = activeProviderId === 'filen-desktop-s3';
+    const filenRejectedCharacters = isFilenDesktopS3 ? FILEN_S3_REJECTED_CHARACTERS : FILEN_BRIDGE_REJECTED_CHARACTERS;
     const filenBridgeCredentialIssue = isFilenDesktopBridge
-        ? filenBridgeCredentialError(connectionParams.username) || filenBridgeCredentialError(connectionParams.password)
+        ? filenBridgeCredentialError(connectionParams.username, isFilenDesktopS3 ? FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS : undefined)
+            || filenBridgeCredentialError(connectionParams.password, filenRejectedCharacters)
         : null;
     // Resolve the provider currently targeted by the form so we can warn when
     // it is flagged stable:false. The dev-only protocol grid hides these, but
@@ -6662,7 +6665,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <p className={`mt-1.5 text-xs ${filenBridgeCredentialIssue ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'}`}>
                                                     {filenBridgeCredentialIssue
                                                         ? t('connection.filenBridgeCredentialRejected')
-                                                        : t('connection.filenBridgeCredentialRules', { max: FILEN_BRIDGE_MAX_LENGTH, rejected: FILEN_BRIDGE_REJECTED_CHARACTERS })}
+                                                        : t('connection.filenBridgeCredentialRules', { max: FILEN_BRIDGE_MAX_LENGTH, rejected: filenRejectedCharacters })}
                                                 </p>
                                             )}
                                         </div>
