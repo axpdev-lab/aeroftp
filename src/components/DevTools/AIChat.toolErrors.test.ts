@@ -343,6 +343,62 @@ describe.each([
         expect(messages().some(message => message.tool_calls_echo || message.role === 'tool')).toBe(false);
     });
 
+    describe('while an approved one runs', () => {
+        const labels = () => [...host.querySelectorAll('button')].map(item => item.getAttribute('aria-label') ?? '').filter(label => label.startsWith('ai.toolApproval.'));
+        const besideTheSpinner = () => host.querySelector<HTMLButtonElement>('button.ml-1[title="ai.stopGeneration"]');
+        const cancelled = () => chat.said.filter(message => message.content.includes('cancelled')) as Array<{ content: string; refusedTools?: string[] }>;
+        const edited = () => sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_edit');
+        let finish: () => void;
+        const ask = async (calls: typeof edits) => {
+            backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(calls)];
+            await send('edit');
+            backend.tool = () => new Promise(resolve => { finish = () => resolve({ success: true, message: 'edited' }); });
+        };
+        const end = async () => { await act(async () => finish()); await settle(); };
+
+        it('a call alone can be neither refused nor approved again', async () => {
+            await ask(edits.slice(0, 1));
+            expect(labels(), 'setup: it is asked').toContain('ai.toolApproval.rejectExecution');
+            await press('ai.toolApproval.allow');
+            expect(edited(), 'setup: it runs').toHaveLength(1);
+            expect(labels()).toEqual([]);
+            expect(besideTheSpinner(), 'it can still be stopped').not.toBeNull();
+            await end();
+            expect(cancelled()).toEqual([]);
+            expect(messages().slice(-1)[0].content).toContain('edited');
+        });
+
+        it('the others of its group wait for it, and are then asked', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            expect(edited(), 'setup: one runs').toHaveLength(1);
+            expect(labels().filter(label => /approve|allow|reject/i.test(label))).toEqual([]);
+            expect(host.textContent!.split('ai.batch.running'), 'only that one is shown as running').toHaveLength(2);
+            expect(besideTheSpinner(), 'it can still be stopped').not.toBeNull();
+            await end();
+            await press('ai.toolApproval.rejectExecution');
+            expect(edited()).toHaveLength(1);
+            expect(cancelled().map(message => message.refusedTools)).toEqual([['remote_edit']]);
+        });
+
+        it('a group approved together cannot be refused', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.allowAllCalls');
+            expect(edited().length, 'setup: it runs').toBeGreaterThan(0);
+            expect(labels().filter(label => /approve|allow|reject/i.test(label))).toEqual([]);
+        });
+
+        it('Stop takes its panel away with the turn', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            await act(async () => besideTheSpinner()!.click());
+            await end();
+            expect(host.textContent).not.toContain('ai.batch.pendingApprovalCount');
+            expect(edited()).toHaveLength(1);
+            expect(labels()).toEqual([]);
+        });
+    });
+
     it('are the only ones that run once there is one', async () => {
         const written = 'TOOL: remote_list\nARGS: {"path": "/written"}';
         backend.answers = [{ content: written, model: 'm' }];
