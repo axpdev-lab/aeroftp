@@ -1182,6 +1182,19 @@ impl StorageProvider for DirectoryProvider {
         self.is_local()
     }
 
+    fn local_upload_lock_path(&self, path: &str) -> Option<String> {
+        if !self.is_local() {
+            return None;
+        }
+        let vpath = self.virtual_path(path).ok()?;
+        let real = self
+            .resolve_existing(&vpath)
+            .or_else(|_| self.resolve_for_create(&vpath))
+            .or_else(|_| self.fs_path(&vpath))
+            .ok()?;
+        Some(format!("{real:?}"))
+    }
+
     fn resume_target(&self, remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         // Debug, not `display`: a root that is not UTF-8 keeps its own name.
         let root = self.root.as_ref().filter(|_| self.is_local())?;

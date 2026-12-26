@@ -1400,19 +1400,39 @@ impl FtpProvider {
                 "FTP status 550: no such folder",
             ))
         } else {
-            ProviderError::InvalidPath(Self::doing(
-                operation,
-                target,
-                "FTP status 550: the server refused the folder",
-            ))
+            let reason = if Self::denies_access(target, err) {
+                "FTP status 550: access to the folder is denied"
+            } else {
+                "FTP status 550: the server refused the folder"
+            };
+            ProviderError::InvalidPath(Self::doing(operation, target, reason))
         }
+    }
+
+    /// Whether the reply says that the folder is there and may not be entered.
+    /// Many servers, vsftpd among them, answer a missing folder and a denied
+    /// one with the same words: those say neither.
+    fn denies_access(target: &str, err: &FtpError) -> bool {
+        let FtpError::UnexpectedResponse(response) = err else {
+            return false;
+        };
+        let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)
+            .to_lowercase();
+        ["permission denied", "access denied", "access is denied"]
+            .iter()
+            .any(|words| reason.contains(words))
     }
 
     /// Why a connect did not open its start folder. Only a 550 is about the
     /// folder: a dropped connection and any other status keep their own kind,
-    /// so neither is told as a missing folder.
+    /// so neither is told as a missing folder. Nor is a folder that is there
+    /// and is denied: a tab must not leave it for another one.
     fn start_folder_refusal(target: &str, err: &FtpError) -> ProviderError {
-        super::start_folder_error(target, Self::classify_cwd_failure("opening", target, err))
+        let refusal = Self::classify_cwd_failure("opening", target, err);
+        if Self::denies_access(target, err) {
+            return refusal;
+        }
+        super::start_folder_error(target, refusal)
     }
 
     /// Put the working directory back, and report it if that fails.
@@ -1940,7 +1960,12 @@ impl FtpProvider {
                 outcome = self.stream_mut()?.cwd(path).await;
             }
         }
-        outcome.map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+        outcome.map_err(|e| match &e {
+            FtpError::UnexpectedResponse(reply) if reply.status == Status::FileUnavailable => {
+                Self::classify_cwd_failure("opening", path, &e)
+            }
+            _ => ProviderError::InvalidPath(ftp_error_text(&e)),
+        })?;
         let reported = self
             .stream_mut()?
             .pwd()
@@ -5751,8 +5776,20 @@ impl FtpProvider {
             if let (Some(mfmt_time), Some(stream)) = (mfmt_time, self.stream.as_mut()) {
                 // MFMT <time-val> <pathname>: expects 213 response
                 let cmd = format!("MFMT {} {}", mfmt_time, remote_path);
-                if let Err(e) = stream.custom_command(&cmd, &[suppaftp::Status::File]).await {
-                    tracing::debug!("FTP MFMT failed (non-fatal): {}", e);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.custom_command(&cmd, &[suppaftp::Status::File]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!("FTP MFMT failed (non-fatal): {}", ftp_error_text(&e))
+                    }
+                    Err(_) => {
+                        self.stream = None;
+                        tracing::debug!("FTP MFMT timed out (non-fatal)");
+                    }
                 }
             }
         }
@@ -6989,6 +7026,14 @@ mod tests {
     /// one fails here until it is shown not to.
     #[test]
     fn no_ftp_reply_text_is_formatted_into_an_error() {
+        let mfmt = include_str!("ftp.rs")
+            .split_once("async fn preserve_remote_mtime(")
+            .unwrap()
+            .1
+            .split_once("pub async fn remote_checksum")
+            .unwrap()
+            .0;
+        assert!(mfmt.contains("ftp_error_text(&e)"));
         // The source without its `#[cfg(test)] mod … { … }` blocks (rustfmt
         // closes a top-level module with a `}` alone on its line).
         fn production(source: &str) -> Vec<&str> {
@@ -7433,13 +7478,17 @@ mod tests {
     /// RED WITHOUT THE FIX: both "not about the folder" rows are `InvalidPath`.
     /// ENVIRONMENT: none, no socket.
     #[test]
-    fn only_a_550_tells_the_start_folder_as_missing() {
+    fn a_denied_start_folder_is_not_told_as_missing() {
         let refused = |err: &FtpError| FtpProvider::start_folder_refusal("/gone", err);
-        for body in ["No such file or directory", "Permission denied"] {
+        for body in [
+            "No such file or directory",
+            "Failed to change directory.",
+            "Permission denied",
+        ] {
             let err = refused(&cwd_reply(550, body));
             assert!(
                 matches!(&err, ProviderError::InvalidPath(m)
-                    if m.contains("the start folder '/gone' could not be opened")),
+                    if m.contains("the start folder '/gone' could not be opened") == (body != "Permission denied")),
                 "550 {body}: {err:?}"
             );
         }
@@ -9479,7 +9528,9 @@ mod rename_contract_tests {
                         held.retain(|f| f != &refuse);
                         held.len() != before
                     };
-                    if refused {
+                    if target == "/absent-for-tab" {
+                        "550 No such file or directory\r\n".to_string()
+                    } else if refused {
                         "550 Failed to change directory.\r\n".to_string()
                     } else {
                     let is_dir = target == "/"
@@ -9775,6 +9826,19 @@ mod rename_contract_tests {
         .await;
         assert_eq!(provider.login_folder_hint().as_deref(), Some("/home/u"));
         assert_eq!(provider.pwd().await.unwrap(), "/home/u/docs");
+    }
+
+    #[tokio::test]
+    async fn live_cd_distinguishes_absence_from_refusal() {
+        let (mut provider, _, _) = provider_on_server_holding(&[], Quirks::default(), None).await;
+        assert!(matches!(
+            provider.cd("/absent-for-tab").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(matches!(
+            provider.cd("/refused").await,
+            Err(ProviderError::InvalidPath(_))
+        ));
     }
 
     /// A `~/...` start folder is placed against the recorded login folder

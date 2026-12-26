@@ -376,6 +376,7 @@ pub struct UploadReservation {
 
 /// The locked record, with what identifies the two sides of the upload.
 struct HeldRecord {
+    lock_only: bool,
     record_path: PathBuf,
     lock: File,
     local_path: String,
@@ -464,18 +465,29 @@ pub async fn reserve_upload(
 
     // A target that cannot be told apart from another cannot be proven: two
     // different servers would share one record.
-    let Some(target) = provider.resume_target(remote_path) else {
+    let target = provider.resume_target(remote_path);
+    let lock_only = target.is_none();
+    let destination = if let Some(target) = target {
+        let Some(absolute_remote_path) = session_absolute(provider, remote_path).await else {
+            return Ok(UploadReservation::without_record(false));
+        };
+        CheckpointDestinationIdentity {
+            provider: format!("{:?}", provider.provider_type()),
+            protocol: target.protocol,
+            host: target.host,
+            account: target.account,
+            remote_path: absolute_remote_path,
+        }
+    } else if let Some(path) = provider.local_upload_lock_path(remote_path) {
+        CheckpointDestinationIdentity {
+            provider: format!("{:?}", provider.provider_type()),
+            protocol: "local-lock".into(),
+            host: String::new(),
+            account: String::new(),
+            remote_path: path,
+        }
+    } else {
         return Ok(UploadReservation::without_record(false));
-    };
-    let Some(absolute_remote_path) = session_absolute(provider, remote_path).await else {
-        return Ok(UploadReservation::without_record(false));
-    };
-    let destination = CheckpointDestinationIdentity {
-        provider: format!("{:?}", provider.provider_type()),
-        protocol: target.protocol,
-        host: target.host,
-        account: target.account,
-        remote_path: absolute_remote_path,
     };
 
     let record_path = match store.record_path(&destination) {
@@ -503,6 +515,7 @@ pub async fn reserve_upload(
     };
     Ok(UploadReservation {
         held: Some(HeldRecord {
+            lock_only,
             record_path,
             lock,
             local_path: local_path.to_string(),
@@ -567,6 +580,9 @@ impl UploadReservation {
         let Some(held) = self.held.as_mut() else {
             return ResumeCheck::Whole;
         };
+        if held.lock_only {
+            return ResumeCheck::Whole;
+        }
         let Some(record) = read_record(&mut held.lock) else {
             return ResumeCheck::Whole;
         };
@@ -625,6 +641,9 @@ impl UploadReservation {
         let Some(held) = self.held.as_mut() else {
             return whole_without_ticket();
         };
+        if held.lock_only {
+            return self.whole();
+        }
         let remote_before = remote_before_upload(provider, &held.remote_path).await;
         if remote_before == RemoteBefore::Unknown
             && read_record(&mut held.lock)
@@ -677,12 +696,14 @@ fn whole_without_ticket() -> UploadPlan {
 /// file even if the path is swapped while they are read.
 fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdentity> {
     let meta = file.metadata().ok()?;
+    let changed_unix_nanos = held_change_time(file);
     Some(CheckpointSourceIdentity {
         local_path: local_abs.to_string(),
         size: meta.len(),
         modified_unix_nanos: modified_unix_nanos(&meta),
         file_id: held_file_id(file),
-        changed_unix_nanos: held_change_time(file),
+        change_settled: crate::transfer_dag::FileMark::settled_for_resume(changed_unix_nanos),
+        changed_unix_nanos,
     })
 }
 
@@ -772,7 +793,7 @@ fn refuses_append(error: &ProviderError) -> bool {
         ProviderError::PermissionDenied(_)
         | ProviderError::NotSupported(_)
         | ProviderError::InvalidPath(_) => true,
-        ProviderError::FtpRefused { code, .. } => (500..600).contains(code) && *code != 552,
+        ProviderError::FtpRefused { code, .. } => matches!(*code, 500..=504 | 550 | 553),
         _ => false,
     }
 }
@@ -847,9 +868,15 @@ pub async fn append_and_check(
         let still_ours = provider.size(remote_path).await? == offset
             && (proof.remote_modified.is_none()
                 || provider.stat(remote_path).await?.modified == proof.remote_modified)
-            && windows_match(provider, remote_path, &mut local_file, offset).await?;
+            && windows_match(provider, remote_path, &mut local_file, offset).await?
+            && (proof.remote_modified.is_none()
+                || provider.stat(remote_path).await?.modified == proof.remote_modified)
+            && provider.size(remote_path).await? == offset;
         if !still_ours {
             return Err(remote_changed());
+        }
+        if !File::open(local_path).is_ok_and(|file| is_source(&file, &proof.source)) {
+            return Err(source_changed());
         }
         let on_progress = on_progress.lock().ok().and_then(|mut slot| slot.take());
         return Ok(Appended::Refused { error, on_progress });
@@ -969,11 +996,12 @@ fn same_source(recorded: &CheckpointSourceIdentity, current: &CheckpointSourceId
             .zip(current.file_id)
             .is_some_and(|(then, now)| {
                 then == now
-                    || only_renumbered(
-                        Path::new(&current.local_path),
-                        recorded.changed_unix_nanos,
-                        current.changed_unix_nanos,
-                    )
+                    || recorded.change_settled
+                        && only_renumbered(
+                            Path::new(&current.local_path),
+                            recorded.changed_unix_nanos,
+                            current.changed_unix_nanos,
+                        )
             })
         && recorded.changed_unix_nanos.is_some()
         && recorded.changed_unix_nanos == current.changed_unix_nanos
@@ -1148,6 +1176,7 @@ mod tests {
         during_stat: Option<Box<dyn FnOnce() + Send>>,
         /// Runs once while an append is being stored.
         during_resume: Option<RemoteEdit>,
+        after_refusal: Option<RemoteEdit>,
         /// The answer to every append, given before a byte is stored.
         append_refused: Option<fn() -> ProviderError>,
         /// The next upload stores this many bytes, then loses the session.
@@ -1328,6 +1357,11 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             if st.reads_lose_session {
                 return Err(SizeError::LostSession.to_provider_error());
+            }
+            if !st.resume_offsets.is_empty() {
+                if let Some(edit) = st.after_refusal.take() {
+                    edit(&mut st.files);
+                }
             }
             st.read_ranges.push((offset, len));
             let bytes = st
@@ -2032,8 +2066,15 @@ mod tests {
 
         seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
         let record = &record_files(&store)[0];
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        let data = fs::read(record).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let mut recent: UploadResumeRecord = serde_json::from_slice(&data).unwrap();
+        recent.source.change_settled = false;
+        let mut later = recent.source.clone();
+        later.file_id.as_mut().unwrap().1 ^= 1;
+        later.change_settled = true;
+        assert!(!same_source(&recent.source, &later));
+        json["source"]["change_settled"] = true.into();
         let number = json["source"]["file_id"][1].as_u64();
         json["source"]["file_id"][1] = (number.expect("setup: a number") ^ 1).into();
         fs::write(record, serde_json::to_vec(&json).unwrap()).unwrap();
@@ -2249,7 +2290,17 @@ mod tests {
         let r = 8 * 1024 * 1024;
         type Refusal = fn() -> ProviderError;
         let denied: Refusal = || ProviderError::PermissionDenied("mock: no append".to_string());
-        let cases: [(&str, Refusal, Option<Vec<u8>>); 5] = [
+        let cases: [(&str, Refusal, Option<Vec<u8>>); 8] = [
+            (
+                "login",
+                || ProviderError::FtpRefused {
+                    code: 530,
+                    during: "APPE".into(),
+                },
+                None,
+            ),
+            ("grow during read", denied, None),
+            ("replace source", denied, None),
             ("another length", denied, Some(content(r + 1, 3))),
             ("other bytes", denied, Some(content(r, 77))),
             (
@@ -2277,7 +2328,20 @@ mod tests {
             let (mut provider, state) = MockProvider::new(true);
             seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
             let ours = bytes[..r].to_vec();
-            let expected = replaced.clone().unwrap_or_else(|| ours.clone());
+            let mut expected = replaced.clone().unwrap_or_else(|| ours.clone());
+            if case == "grow during read" {
+                expected.push(42);
+                state.lock().unwrap().after_refusal = Some(Box::new(|files| {
+                    files.get_mut("/big.bin").unwrap().push(42)
+                }));
+            }
+            if case == "replace source" {
+                let name = local.clone();
+                state.lock().unwrap().after_refusal = Some(Box::new(move |_| {
+                    fs::rename(&name, format!("{name}.old")).unwrap();
+                    fs::write(name, b"replacement").unwrap();
+                }));
+            }
             {
                 let mut st = state.lock().unwrap();
                 st.files.insert("/big.bin".to_string(), ours);
@@ -2290,6 +2354,10 @@ mod tests {
             }
             let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
             assert!(outcome.is_err(), "{case}: {outcome:?}");
+            if case == "replace source" {
+                fs::remove_file(&local).unwrap();
+                fs::rename(format!("{local}.old"), &local).unwrap();
+            }
             assert!(remote_bytes(&state, "/big.bin") == expected, "{case}");
             assert_eq!(state.lock().unwrap().upload_calls, 0, "{case}");
         }
@@ -2483,7 +2551,8 @@ mod tests {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
         let store = UploadResumeStore::new(store_dir.path());
-        let mut provider = DirectoryProvider::local(root.clone());
+        let mut provider =
+            DirectoryProvider::local(root.clone()).with_volume_of(|_| Some("fixture".into()));
         provider.connect().await.unwrap();
 
         provider.cd("/one").await.unwrap();
@@ -2666,7 +2735,8 @@ mod tests {
         for name in ["one", "two"] {
             let root = base.path().join(name);
             std::fs::create_dir(&root).expect("create root");
-            let mut provider = crate::providers::directory::DirectoryProvider::local(root.clone());
+            let mut provider = crate::providers::directory::DirectoryProvider::local(root.clone())
+                .with_volume_of(|_| Some("fixture".into()));
             assert!(
                 provider.resume_target("/big.bin").is_none(),
                 "not connected yet"
@@ -2680,6 +2750,30 @@ mod tests {
             targets.push(target);
         }
         assert_ne!(targets[0], targets[1]);
+    }
+
+    #[tokio::test]
+    async fn unknown_volume_serializes_whole_uploads_without_a_resume_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UploadResumeStore::new(dir.path().join("store"));
+        let local = local_file(dir.path(), "source", &content(17 * 1024 * 1024, 1));
+        let mut provider =
+            crate::providers::directory::DirectoryProvider::local(dir.path().to_owned())
+                .with_volume_of(|_| None);
+        provider.connect().await.unwrap();
+        let first = plan_upload(&mut provider, Some(&store), &local, "/dest", true)
+            .await
+            .unwrap();
+        assert!(matches!(first.action, UploadAction::Whole));
+        let ticket = first.ticket.unwrap();
+        assert_eq!(fs::metadata(&ticket.record_path).unwrap().len(), 0);
+        let other = plan_upload(&mut provider, Some(&store), &local, "dest", true);
+        tokio::pin!(other);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut other)
+            .await
+            .is_err());
+        drop(ticket);
+        assert!(matches!(other.await.unwrap().action, UploadAction::Whole));
     }
 
     /// Two drives take turns at one path, and the second one holds the same
@@ -2750,7 +2844,8 @@ mod tests {
         let local = local_file(local_dir.path(), "big.bin", &bytes);
         let store = UploadResumeStore::new(store_dir.path());
         let mut provider =
-            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf());
+            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf())
+                .with_volume_of(|_| Some("fixture".into()));
         provider.connect().await.expect("connect");
         let remote = "/connection reset.bin";
         assert!(is_session_closed_error_message(remote));
@@ -2801,6 +2896,7 @@ mod tests {
         let file = File::open(source).unwrap();
         UploadReservation {
             held: Some(HeldRecord {
+                lock_only: false,
                 record_path: path.to_path_buf(),
                 lock,
                 local_path: source.to_string(),
@@ -3608,7 +3704,8 @@ mod tests {
         let local = local_file(local_dir.path(), "big.bin", &bytes);
         let store = UploadResumeStore::new(store_dir.path());
         let mut provider =
-            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf());
+            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf())
+                .with_volume_of(|_| Some("fixture".into()));
         provider.connect().await.expect("connect");
         std::fs::write(remote_dir.path().join("big.bin"), content(1024 * 1024, 77))
             .expect("seed remote");
@@ -3640,7 +3737,8 @@ mod tests {
         let local = local_file(local_dir.path(), "big.bin", &bytes);
         let store = UploadResumeStore::new(store_dir.path());
         let mut provider =
-            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf());
+            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf())
+                .with_volume_of(|_| Some("fixture".into()));
         provider.connect().await.expect("connect");
 
         // A first upload over an absent remote is interrupted: the record

@@ -384,10 +384,14 @@ struct ListingCompleteness {
     /// The reader ends quietly inside an open element, so they are counted.
     open_elements: usize,
     any_element: bool,
+    has_blobs: bool,
 }
 
 impl ListingCompleteness {
     fn see(&mut self, event: &Result<Event<'_>, quick_xml::Error>) -> Result<(), ProviderError> {
+        if let Ok(Event::Start(e) | Event::Empty(e)) = event {
+            self.has_blobs |= self.open_elements == 1 && e.name().as_ref() == "Blobs";
+        }
         match event {
             Ok(Event::Start(e) | Event::Empty(e))
                 if self.open_elements == 0
@@ -403,7 +407,7 @@ impl ListingCompleteness {
             }
             Ok(Event::Empty(_)) => self.any_element = true,
             Ok(Event::End(_)) => self.open_elements = self.open_elements.saturating_sub(1),
-            Ok(Event::Eof) if !self.any_element || self.open_elements > 0 => {
+            Ok(Event::Eof) if !self.has_blobs || self.open_elements > 0 => {
                 return Err(ProviderError::ParseError(
                     "The server's list of blobs ends before it is complete".to_string(),
                 ));
@@ -6957,6 +6961,10 @@ Time:2026-01-01</Message>
         };
         assert!(!complete("<html><body>Sign in</body></html>"));
         assert!(!complete("<Error/>"));
+        assert!(!complete("<EnumerationResults/>"));
+        assert!(!complete(
+            "<EnumerationResults><Other><Blobs/></Other></EnumerationResults>"
+        ));
         assert!(!complete("<EnumerationResults/><EnumerationResults/>"));
         assert!(complete(
             "<EnumerationResults><Blobs/></EnumerationResults>"

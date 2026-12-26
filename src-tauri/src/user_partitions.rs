@@ -16708,6 +16708,7 @@ mod tests {
                     modified_unix_nanos: None,
                     file_id: None,
                     changed_unix_nanos: None,
+                    change_settled: false,
                 },
                 CheckpointDestinationIdentity {
                     provider: "S3".into(),

@@ -48,6 +48,14 @@ impl FileMark {
         }
     }
 
+    /// Durable records also travel across mounts with one-second clocks.
+    pub(crate) fn settled_for_resume(changed: Option<i128>) -> bool {
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        changed.is_some_and(|ns| ns > 0 && cutoff.is_some_and(|at| ns <= at.as_nanos() as i128))
+    }
+
     pub fn id(&self) -> (u64, u64) {
         self.id
     }
@@ -137,13 +145,12 @@ fn keeps_change_time(_path: &Path) -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
     /// Another number is the same file only with the same change time, one
     /// old enough to tell two files apart, on a disk that keeps it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_new_number_alone_is_the_same_file_only_where_the_change_time_proves_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -153,6 +160,9 @@ mod tests {
         );
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let now = now.as_nanos() as i128;
+        assert!(!FileMark::settled_for_resume(Some(now)));
+        assert!(!FileMark::settled_for_resume(Some(now - 500_000_000)));
+        assert!(FileMark::settled_for_resume(Some(now - 2_000_000_000)));
         let old = Some(now - 1_000_000_000);
         let nowhere = dir.path().join("missing").join("file");
         for (case, before, after, path, same) in [

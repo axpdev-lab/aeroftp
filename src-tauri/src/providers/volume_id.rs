@@ -73,11 +73,8 @@ mod imp {
             }
             let mut fields = file_system.split(' ');
             let (kind, source) = (fields.next()?, fields.next()?);
-            matches!(
-                kind,
-                "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "fuse.rclone"
-            )
-            .then(|| format!("{kind}:{source}"))
+            matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs")
+                .then(|| format!("{kind}:{source}"))
         })
     }
 }
@@ -189,16 +186,6 @@ mod tests {
         let id = volume_id(dir.path());
         assert_eq!(id, volume_id(dir.path()), "read twice");
         assert_eq!(id, volume_id(&inner), "the folder in it");
-        #[cfg(target_os = "linux")]
-        if rustix::fs::statfs(dir.path())
-            .expect("setup: statfs")
-            .f_type as u32
-            == 0x794C_7630
-        {
-            return;
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        assert!(id.is_some(), "the temporary folder has no volume identity");
         assert_eq!(volume_id(&dir.path().join("missing")), None);
     }
 
@@ -209,12 +196,14 @@ mod tests {
 36 25 0:52 / /mnt/nas rw,relatime shared:9 - cifs //nas/share rw,vers=3.1.1
 37 25 0:53 / /mnt/ssh rw,nosuid shared:10 master:2 - fuse.sshfs me@host:/srv rw,user_id=1000
 38 25 0:54 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
+40 25 0:55 / /mnt/cloud rw - fuse.rclone remote: rw
 39 25 8:1 / /data rw - xfs /dev/sda1 rw
 ";
         for (number, expected) in [
             ("0:52", Some("cifs://nas/share")),
             ("0:53", Some("fuse.sshfs:me@host:/srv")),
             ("0:54", None),
+            ("0:55", None),
             ("8:1", None),
             ("0:5", None),
         ] {

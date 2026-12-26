@@ -3943,7 +3943,28 @@ pub trait StorageProvider: Send + Sync {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        self.upload(local_path, remote_path, on_progress).await
+        if self.provider_type() != ProviderType::GooglePhotos {
+            return self.upload(local_path, remote_path, on_progress).await;
+        }
+        // batchCreate can acknowledge an existing photo. Confirm that a
+        // previously absent name actually appeared in the requested album.
+        match self.stat(remote_path).await {
+            Err(ProviderError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(ProviderError::NotSupported(
+                    "Google Photos already has this destination".into(),
+                ))
+            }
+        }
+        self.upload(local_path, remote_path, on_progress).await?;
+        match self.stat(remote_path).await {
+            Ok(entry) if !entry.is_dir => Ok(()),
+            Err(ProviderError::NotFound(_)) | Ok(_) => Err(ProviderError::TransferFailed(
+                "Google Photos did not confirm the requested copy".into(),
+            )),
+            Err(e) => Err(e),
+        }
     }
 
     /// Optional native multi-file operation. Defaults are unsupported: enabling
@@ -4768,6 +4789,11 @@ pub trait StorageProvider: Send + Sync {
     /// its real root and the volume the file is on. `None` (the default) means it cannot be told, and the
     /// upload goes whole. Every provider that can append overrides it.
     fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
+    }
+
+    /// Lock-only destination for local storage without durable volume identity.
+    fn local_upload_lock_path(&self, _path: &str) -> Option<String> {
         None
     }
 
@@ -8514,6 +8540,7 @@ mod non_recursive_delete_tests {
 
     /// Scripted `stat`, `list`, `delete` and `rmdir`; every call is recorded.
     struct Scripted {
+        photos: bool,
         stat: Answer<RemoteEntry>,
         list: Answer<Vec<RemoteEntry>>,
         delete: Answer<()>,
@@ -8525,6 +8552,7 @@ mod non_recursive_delete_tests {
     impl Scripted {
         fn new(stat: Answer<RemoteEntry>, list: Answer<Vec<RemoteEntry>>) -> Self {
             Self {
+                photos: false,
                 stat,
                 list,
                 delete: || Ok(()),
@@ -8559,13 +8587,28 @@ mod non_recursive_delete_tests {
         Err(ProviderError::NotFound("/d".to_string()))
     }
 
+    #[tokio::test]
+    async fn a_photo_copy_must_appear_in_its_album() {
+        let mut p = Scripted::new(not_found, no_child);
+        p.photos = true;
+        assert!(p
+            .upload_copy("local", "/album/photo.jpg", None)
+            .await
+            .is_err());
+        assert_eq!(p.calls, ["stat", "upload", "stat"]);
+    }
+
     #[async_trait]
     impl StorageProvider for Scripted {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
         fn provider_type(&self) -> ProviderType {
-            ProviderType::S3
+            if self.photos {
+                ProviderType::GooglePhotos
+            } else {
+                ProviderType::S3
+            }
         }
         fn display_name(&self) -> String {
             "scripted".to_string()
@@ -8612,6 +8655,10 @@ mod non_recursive_delete_tests {
             _remote_path: &str,
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            if self.photos {
+                self.calls.push("upload");
+                return Ok(());
+            }
             Err(ProviderError::NotSupported("upload".to_string()))
         }
         async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {

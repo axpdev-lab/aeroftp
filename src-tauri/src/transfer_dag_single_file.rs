@@ -174,6 +174,7 @@ impl Drop for WholeUpload<'_> {
 /// runner. It never schedules work or owns provider permits; it merely makes a
 /// durable fact survive before the corresponding node becomes visible as done.
 struct DurableMultipartCheckpoint {
+    _lease: crate::transfer_dag::checkpoint::RunLease,
     store: crate::transfer_dag::TransferCheckpointStore,
     record: crate::transfer_dag::MultipartCheckpoint,
 }
@@ -1612,6 +1613,25 @@ where
     }
 }
 
+async fn cleanup_session(
+    provider: &SharedProvider,
+    handle: MultipartHandle,
+    cancel: &Option<CancellationToken>,
+) -> Result<bool, ProviderError> {
+    race_cancel(cancel, async {
+        let abort = async {
+            let mut guard = provider.lock().await;
+            let p = guard.as_mut().ok_or(ProviderError::NotConnected)?;
+            p.abort_multipart_upload(handle).await
+        };
+        Ok(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), abort).await,
+            Ok(Ok(()))
+        ))
+    })
+    .await
+}
+
 /// Run a plain single-file transfer through the graph engine.
 ///
 /// `built` is the capability-shaped seven-node graph from
@@ -1748,6 +1768,7 @@ pub async fn execute_single_file_dag_with(
             size: source_meta.len(),
             modified_unix_nanos: crate::transfer_dag::modified_unix_nanos(&source_meta),
             file_id: source_id,
+            change_settled: crate::transfer_dag::FileMark::settled_for_resume(changed_unix_nanos),
             changed_unix_nanos,
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
@@ -1784,6 +1805,12 @@ pub async fn execute_single_file_dag_with(
                 && record.destination.host == endpoint.host
                 && record.destination.account == endpoint.account
         }) {
+            let Some(_lease) = store
+                .claim_stale(&stale_record)
+                .map_err(ProviderError::TransferFailed)?
+            else {
+                continue;
+            };
             let Some(upload_id) = stale_record.upload_id.clone() else {
                 store
                     .remove(&stale_record.transfer_key)
@@ -1794,16 +1821,38 @@ pub async fn execute_single_file_dag_with(
                 upload_id,
                 remote_path: stale_record.destination.remote_path.clone(),
             };
-            let aborted = {
-                let mut guard = provider.lock().await;
-                let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.abort_multipart_upload(handle).await.is_ok()
-            };
+            let aborted = cleanup_session(&provider, handle, &cancel_token).await?;
             if aborted {
                 store
                     .remove(&stale_record.transfer_key)
                     .map_err(ProviderError::TransferFailed)?;
             }
+        }
+        let key = crate::transfer_dag::checkpoint::transfer_key(
+            &source,
+            &destination,
+            &checkpoint_layout,
+        );
+        // A run that was just stopped can take a moment to let go.
+        let mut waits = 0;
+        let lease = loop {
+            if let Some(lease) = store.try_run(&key).map_err(ProviderError::TransferFailed)? {
+                break lease;
+            }
+            if waits == 20 {
+                return Err(ProviderError::TransferFailed(
+                    "Another upload of this file to the same place is running".into(),
+                ));
+            }
+            waits += 1;
+            race_cancel(&cancel_token, async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Ok(())
+            })
+            .await?;
+        };
+        if cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(cancelled_transfer_error());
         }
         let opened = store
             .open_or_create(source, destination, checkpoint_layout)
@@ -1816,13 +1865,12 @@ pub async fn execute_single_file_dag_with(
                 upload_id,
                 remote_path: remote_path.clone(),
             };
-            let mut guard = provider.lock().await;
-            let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-            if let Err(e) = provider.abort_multipart_upload(handle).await {
-                tracing::warn!("could not abort the replaced multipart upload: {e}");
+            if !cleanup_session(&provider, handle, &cancel_token).await? {
+                tracing::warn!("could not abort the replaced multipart upload");
             }
         }
         let checkpoint = Arc::new(StdMutex::new(DurableMultipartCheckpoint {
+            _lease: lease,
             store,
             record: opened.checkpoint,
         }));
@@ -5485,8 +5533,11 @@ mod tests {
         }
         async fn abort_multipart_upload(
             &mut self,
-            _handle: MultipartHandle,
+            handle: MultipartHandle,
         ) -> Result<(), ProviderError> {
+            if handle.upload_id == "hang-on-abort" {
+                std::future::pending::<()>().await;
+            }
             *self.multipart_aborted.lock().unwrap() = true;
             Ok(())
         }
@@ -5695,6 +5746,37 @@ mod tests {
             !*multipart_aborted.lock().unwrap(),
             "a durable checkpoint keeps the provider session for missing-part resume"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_cleanup_even_with_a_pending_abort() {
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        );
+        let provider: SharedProvider =
+            Arc::new(Mutex::new(Some(Box::new(mock) as Box<dyn StorageProvider>)));
+        let token = CancellationToken::new();
+        let cancel = Some(token.clone());
+        let handle = MultipartHandle {
+            upload_id: "hang-on-abort".into(),
+            remote_path: "/dest".into(),
+        };
+        let mut cleanup = Box::pin(cleanup_session(&provider, handle, &cancel));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut cleanup)
+                .await
+                .is_err()
+        );
+        assert!(provider.try_lock().is_err());
+        token.cancel();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), cleanup)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(provider.try_lock().is_ok());
     }
 
     /// The mirror of the test above for a transfer that will never be resumed

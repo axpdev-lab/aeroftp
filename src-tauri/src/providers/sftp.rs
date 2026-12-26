@@ -4572,7 +4572,21 @@ impl StorageProvider for SftpProvider {
             sftp.open_with_flags(&full_path, OpenFlags::WRITE),
         )
         .await
-        .map_err(|e| classify_russh_write_err(e, "Failed to open remote for resume"))?;
+        .map_err(|e| {
+            use russh_sftp::protocol::StatusCode;
+            if let russh_sftp::client::error::Error::Status(status) = &e {
+                match status.status_code {
+                    StatusCode::PermissionDenied => {
+                        return ProviderError::PermissionDenied(full_path.clone())
+                    }
+                    StatusCode::OpUnsupported => {
+                        return ProviderError::NotSupported("SFTP resume open".into())
+                    }
+                    _ => {}
+                }
+            }
+            classify_russh_write_err(e, "Failed to open remote for resume")
+        })?;
         let write_timeout = UploadRequestTimeout::raise(&sftp.session);
         let buffer_size = self.buffer_size;
         let upload_limit_bps = self.upload_limit_bps;

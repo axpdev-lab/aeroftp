@@ -10961,7 +10961,13 @@ const App: React.FC = () => {
       leftTabFolder = true;
       return start;
     };
-    const enterStartInsteadOf = async (refusal: unknown) => enterFolder(startFolderToEnter(await startInsteadOf(refusal), protocol));
+    const enterStart = async (start: string | null) => {
+      const login = (protocol === 'ftp' || protocol === 'ftps') && !start?.startsWith('/')
+        ? await connectScope.step(() => invoke<string>('provider_login_folder'))
+        : undefined;
+      return enterFolder(startFolderToEnter(start, protocol, login));
+    };
+    const enterStartInsteadOf = async (refusal: unknown) => enterStart(await startInsteadOf(refusal));
 
     try {
       let response: FileListResponse;
@@ -11014,9 +11020,9 @@ const App: React.FC = () => {
               await enterFolder(targetSession.remotePath);
             } catch (error) { connectScope.assert();
               // A cancel must unwind the switch and a folder that is gone is
-              // left below; any other cd failure just keeps the backend cwd
-              // and lists from wherever we are.
-              if (isListingCancelled(error) || isFolderGone(error)) throw error;
+              // left below. FTP refusals must surface. Other providers keep the cwd
+              // and list from wherever we are.
+              if (protocol === 'ftp' || protocol === 'ftps' || isListingCancelled(error) || isFolderGone(error)) throw error;
             }
           }
           response = await connectScope.step(() => listWithSpinner(() => invoke('provider_list_files', { path: null })));
@@ -11188,7 +11194,7 @@ const App: React.FC = () => {
               try {
                 await enterFolder(targetSession.remotePath);
               } catch (e) { connectScope.assert();
-                if (isListingCancelled(e) || isFolderGone(e)) throw e;
+                if (protocol === 'ftp' || protocol === 'ftps' || isListingCancelled(e) || isFolderGone(e)) throw e;
                 console.warn('Restore path failed', e);
               }
             }
@@ -11199,7 +11205,7 @@ const App: React.FC = () => {
             // A login that stands is kept (a second one can ask for another
             // 2FA code), unless its paths are rooted at the folder that is gone.
             if (loggedIn && providerReconnectRoot === null) {
-              response = await enterFolder(startFolderToEnter(start, protocol));
+              response = await enterStart(start);
               break;
             }
             folder = start;
@@ -12694,7 +12700,8 @@ const App: React.FC = () => {
   const unwindConnect = async (owns: () => boolean, phaseVersion: number): Promise<boolean> => {
     if (!owns()) return false;
     remoteConnectPhaseRef.current = false;
-    if (!await boundedTeardown(owns) || !owns()) return false;
+    await boundedTeardown(owns);
+    if (!owns()) return false;
     leaveConnect(phaseVersion);
     return true;
   };

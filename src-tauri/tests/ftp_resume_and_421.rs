@@ -55,6 +55,7 @@ enum Script {
     /// Take the tail, answer `226` and tell the new length. Lists `MFMT`, and
     /// tells in `MLST` the time it set, or else its own at the append.
     StoreAppe,
+    SilentMfmt,
 }
 
 /// The time the server gives the file it appends to, 1 June 2026.
@@ -107,7 +108,7 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
             "PASS" => reply(&mut write, b"230 Logged in\r\n").await,
             "TYPE" => reply(&mut write, b"200 Type set\r\n").await,
             "FEAT" => match script {
-                Script::StoreAppe => {
+                Script::StoreAppe | Script::SilentMfmt => {
                     reply(
                         &mut write,
                         b"211-Features:\r\n MLST\r\n MFMT\r\n211 End\r\n",
@@ -118,6 +119,7 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
             },
             "PWD" => reply(&mut write, b"257 \"/\"\r\n").await,
             "SIZE" => reply(&mut write, format!("213 {size}\r\n").as_bytes()).await,
+            "MFMT" if matches!(script, Script::SilentMfmt) => continue,
             "MFMT" => {
                 modified = line.split(' ').nth(1).unwrap_or("").to_string();
                 reply(&mut write, b"213 Modified\r\n").await
@@ -146,7 +148,7 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                 reply(&mut write, msg.as_bytes()).await;
             }
             "APPE" => match script {
-                Script::StoreAppe => {
+                Script::StoreAppe | Script::SilentMfmt => {
                     reply(&mut write, b"150 Opening data connection\r\n").await;
                     if let Some(listener) = _pasv.take() {
                         if let Ok((mut data, _)) = listener.accept().await {
@@ -211,9 +213,10 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                     )
                     .await;
                 }
-                Script::SwallowAppe | Script::AcceptAppeThenKillData | Script::StoreAppe => {
-                    reply(&mut write, b"550 Not found\r\n").await
-                }
+                Script::SwallowAppe
+                | Script::AcceptAppeThenKillData
+                | Script::StoreAppe
+                | Script::SilentMfmt => reply(&mut write, b"550 Not found\r\n").await,
             },
             "QUIT" => {
                 reply(&mut write, b"221 Goodbye\r\n").await;
@@ -313,6 +316,28 @@ async fn a_resume_whose_append_is_never_answered_gives_up() {
             .any(|c| c.to_uppercase().starts_with("APPE")),
         "the test drove the path it is about: {:?}",
         commands
+    );
+}
+
+#[tokio::test]
+async fn silent_mfmt_finishes_and_the_next_command_redials() {
+    let server = start_fake_ftp(Script::SilentMfmt).await;
+    let mut provider = connected(server.port).await;
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), [42; 4096]).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.resume_upload(local.path().to_str().unwrap(), "/resume.bin", 1024, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    provider.size("/resume.bin").await.unwrap();
+    let commands = server.commands.lock().unwrap();
+    assert!(commands.iter().any(|c| c.starts_with("MFMT ")));
+    assert_eq!(
+        commands.iter().filter(|c| c.starts_with("USER ")).count(),
+        2
     );
 }
 

@@ -63,7 +63,7 @@ const copied: Clip = { isRemote: true, operation: 'copy' };
 const local: Clip = { isRemote: false, operation: 'copy' };
 
 describe('Copy and Paste in the remote right-click menus', () => {
-    it.each(['s3', 'webdav', 'azure', 'sftp', 'ftp', 'jottacloud', 'mega', 'proton'])('are offered on %s, with or without a native copy', protocol => {
+    it.each(['s3', 'webdav', 'azure', 'sftp', 'ftp', 'jottacloud', 'mega', 'proton', 'immich'])('are offered on %s, with or without a native copy', protocol => {
         const { copy, paste, calls } = menu('file', { protocol, clip: copied });
         expect(copy).toBeDefined();
         copy!.action();
@@ -85,7 +85,7 @@ describe('Copy and Paste in the remote right-click menus', () => {
         expect(menu('file', session).copy).toBeDefined();
     });
 
-    it.each(['immich', 'googlephotos'])('keep a photo library from being asked for a second copy of the same photo: %s', protocol => {
+    it.each(['googlephotos'])('keep a photo library from being asked for a second copy of the same photo: %s', protocol => {
         for (const which of ['file', 'empty'] as const) {
             expect(menu(which, { protocol, clip: copied }).paste!.disabled).toBe(true);
             // A local photo is an upload.

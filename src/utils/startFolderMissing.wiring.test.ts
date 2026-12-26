@@ -62,7 +62,7 @@ interface Rig {
 }
 
 /** Runs one connect whose login works and whose listing answers `list`. */
-async function connect(block: string, protocol: string, list: (rig: Rig, folder: string | null) => unknown, launch = false) {
+async function connect(block: string, protocol: string, list: (rig: Rig, folder: string | null) => unknown, launch = false, hung = false) {
     const rig: Rig = { phase: { current: 3 }, nav: { current: 10 }, replacements: { current: 5 } };
     const story: string[] = [];
     const seen = { connected: null as boolean | null, onMyServers: false, tabs: [{ id: 'a', status: 'cached' }, { id: 'b', status: 'cached' }] as Tab[] };
@@ -77,6 +77,7 @@ async function connect(block: string, protocol: string, list: (rig: Rig, folder:
             }
             if (command === 'provider_gui_target_epoch') return 1;
             if (command === 'provider_login_folder') return '/home/u';
+            if (hung && command === 'provider_disconnect') return new Promise(() => {});
             story.push(command);
             return undefined;
         },
@@ -137,6 +138,12 @@ async function connect(block: string, protocol: string, list: (rig: Rig, folder:
 const refuse = (text: string) => () => { throw new Error(text); };
 
 describe.each(PATHS)('a start folder that is not there, from $name', ({ block }) => {
+    it('leaves a failed connection even when disconnect hangs', async () => {
+        const end = await connect(block, 'sftp', refuse(GONE), false, true);
+        expect(end.connected).toBe(false);
+        expect(end.onMyServers).toBe(true);
+    });
+
     it.each(['sftp', 'webdav'])('drops the %s connection, names the folder and goes back to My Servers', async (protocol) => {
         const end = await connect(block, protocol, refuse(GONE));
         expect(end.story).toEqual([
@@ -166,6 +173,7 @@ describe.each(PATHS)('a start folder that is not there, from $name', ({ block })
     });
 
     it.each([
+        ['webdav', 'Failed to list files: Permission denied: /Path not found: reports'],
         ['sftp', 'Failed to list files: Permission denied: /gone'],
         ['sftp', 'Failed to list files: Network error: connection reset by peer'],
         ['webdav', 'Failed to list files: Server error: 503'],

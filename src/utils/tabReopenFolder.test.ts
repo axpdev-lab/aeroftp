@@ -42,6 +42,8 @@ interface Setup {
     decrypted?: string[];
     /** Every connect fails with this text. */
     connectFails?: string;
+    /** The reason an FTP server gives for refusing the folder of the tab. */
+    denied?: string;
 }
 
 async function reopen(s: Setup) {
@@ -71,8 +73,10 @@ async function reopen(s: Setup) {
         receipt.mark = { replacements: seq.current, confirmations: 0 };
     });
     const invoke = vi.fn(async (command: string, args?: { path?: string | null }) => {
+        if (command === 'provider_login_folder') return '/home/u';
         if (command === 'provider_probe_alive') { if (s.live) server.cwd = s.at; return !!s.live; }
         if (command === 'provider_change_dir') {
+            if (s.denied && args!.path === s.at) throw new Error(`Failed to change directory: Invalid path: FTP status 550: ${s.denied} (while opening ${s.at})`);
             if (!has(args!.path!)) throw new Error(`Failed to change directory: Path not found: ${args!.path}`);
             server.cwd = args!.path!;
             return listing();
@@ -159,6 +163,26 @@ describe('a tab whose folder was deleted meanwhile', () => {
         expect(run).toMatchObject({ switched: true, at: '/start', status: 'connected', connects });
         expect(run.notify.warning.mock.calls).toEqual([[told('/start/gone', '/start')]]);
         expect(run.notify.error).not.toHaveBeenCalled();
+    });
+
+    it.each([['ftp', '', '/home/u'], ['ftps', 'docs', '/home/u/docs'], ['ftp', '~/docs', '/home/u/docs'], ['ftp', '/docs', '/docs']])('restores %s start "%s" after a live cd fails', async (protocol, start, at) => {
+        const run = await reopen({ protocol, start, folders: [at], at: '/gone', live: true });
+        expect(run).toMatchObject({ switched: true, at });
+    });
+
+    it('does not show the current directory when FTP refuses cd', async () => {
+        const run = await reopen({ protocol: 'ftp', start: '/start', folders: ['/start', '/secret'], at: '/secret', live: true, denied: 'access to the folder is denied' });
+        expect(run.switched).toBe(false);
+    });
+
+    it('opens the start folder when an FTP server does not say why it refused the folder', async () => {
+        const run = await reopen({ protocol: 'ftp', start: '/start', folders: ['/start'], at: '/gone', live: true, denied: 'the server refused the folder' });
+        expect(run).toMatchObject({ switched: true, at: '/start' });
+    });
+
+    it('does not interpret FTP access refusals as absence', () => {
+        expect(isFolderGone('Failed to change directory: Invalid path: FTP status 550: access to the folder is denied (while opening /x)')).toBe(false);
+        expect(isFolderGone('FTP status 550')).toBe(false);
     });
 
     it('opens the login folder, and names it, when the profile has no start folder', async () => {

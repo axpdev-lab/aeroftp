@@ -14,9 +14,8 @@ export interface RemotePasteContext {
 /** Services that keep one item per content, so a copy on the same server makes
  *  no second one. */
 const KEEPS_ONE_ITEM_PER_CONTENT = new Set([
-  // Answers "duplicate" to the same bytes: nothing new in the same folder, the
-  // old name in another album (seen on a live server).
-  'immich',
+  // Immich can add the original name to another album. Its upload_copy
+  // checks the actual destination once the paste name has been chosen.
   // Not tried: another photo library, left as it was.
   'googlephotos',
 ]);

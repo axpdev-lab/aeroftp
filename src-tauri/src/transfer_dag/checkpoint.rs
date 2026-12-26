@@ -66,6 +66,9 @@ pub struct CheckpointSourceIdentity {
     /// the file system keeps none.
     #[serde(default)]
     pub changed_unix_nanos: Option<i128>,
+    /// Age at observation, never inferred on reopen. Old records need the same id.
+    #[serde(default)]
+    pub change_settled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,13 +458,69 @@ pub struct CheckpointOpen {
 }
 
 /// Filesystem store with a caller-selectable root for deterministic tests.
+#[derive(Clone)]
 pub struct TransferCheckpointStore {
     dir: PathBuf,
     ttl: Duration,
     max_records: usize,
 }
 
+/// Owned for the entire run, including abort and removal. The short stripe
+/// lock serializes open with unlink, never a network wait.
+pub(crate) struct RunLease {
+    store: TransferCheckpointStore,
+    key: String,
+    _held: fs::File,
+}
+
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        if let Ok(_guard) = self.store.lock_key(&self.key) {
+            let _ = fs::remove_file(self.store.path_for(&self.key).with_extension("active"));
+        }
+    }
+}
+
 impl TransferCheckpointStore {
+    pub(crate) fn try_run(&self, key: &str) -> Result<Option<RunLease>, String> {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid transfer key".into());
+        }
+        let _guard = self.lock_key(key)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.path_for(key).with_extension("active"))
+            .map_err(|e| e.to_string())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(RunLease {
+                store: self.clone(),
+                key: key.to_owned(),
+                _held: file,
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub(crate) fn claim_stale(
+        &self,
+        record: &MultipartCheckpoint,
+    ) -> Result<Option<RunLease>, String> {
+        let lease = self.try_run(&record.transfer_key)?;
+        if lease.is_some()
+            && self
+                .load_path(&self.path_for(&record.transfer_key))?
+                .as_ref()
+                != Some(record)
+        {
+            return Ok(None);
+        }
+        Ok(lease)
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self, String> {
         Self::with_ttl(dir, DEFAULT_CHECKPOINT_TTL)
     }
@@ -1068,11 +1127,12 @@ fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
     let file_id_compatible = match (a.source.file_id, b.source.file_id) {
         (Some(left), Some(right)) => {
             left == right
-                || super::only_renumbered(
-                    Path::new(&b.source.local_path),
-                    a.source.changed_unix_nanos,
-                    b.source.changed_unix_nanos,
-                )
+                || a.source.change_settled
+                    && super::only_renumbered(
+                        Path::new(&b.source.local_path),
+                        a.source.changed_unix_nanos,
+                        b.source.changed_unix_nanos,
+                    )
         }
         _ => true,
     };
@@ -1102,7 +1162,7 @@ struct KeySourceIdentity<'a> {
     modified_unix_nanos: Option<i128>,
 }
 
-fn transfer_key(
+pub(crate) fn transfer_key(
     source: &CheckpointSourceIdentity,
     destination: &CheckpointDestinationIdentity,
     layout: &CheckpointLayout,
@@ -1209,6 +1269,7 @@ mod tests {
             modified_unix_nanos: Some(7),
             file_id: None,
             changed_unix_nanos: Some(9),
+            change_settled: true,
         }
     }
     fn destination() -> CheckpointDestinationIdentity {
@@ -1482,6 +1543,12 @@ mod tests {
             .begin(&mut first.checkpoint, "session-1".to_string())
             .unwrap();
 
+        let mut recent = first.checkpoint.clone();
+        recent.source.change_settled = false;
+        let mut later = first.checkpoint.clone();
+        later.source.file_id = Some((7, 99));
+        assert!(!same_identity(&recent, &later));
+        assert!(same_identity(&first.checkpoint, &later));
         let renumbered = store
             .open_or_create(at((7, 99), Some(9)), destination(), layout())
             .unwrap();
@@ -1491,6 +1558,25 @@ mod tests {
             .open_or_create(at((7, 42), Some(10)), destination(), layout())
             .unwrap();
         assert!(!replaced.resumed, "the parts of another file were kept");
+    }
+
+    #[test]
+    fn only_one_runner_can_replace_or_scavenge_a_session() {
+        let dir = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(dir.path()).unwrap();
+        let other = TransferCheckpointStore::new(dir.path()).unwrap();
+        let mut row = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        let old = row.clone();
+        let lease = store.try_run(&row.transfer_key).unwrap().unwrap();
+        assert!(other.try_run(&row.transfer_key).unwrap().is_none());
+        assert!(other.claim_stale(&row).unwrap().is_none());
+        store.begin(&mut row, "owned".into()).unwrap();
+        drop(lease);
+        assert!(other.claim_stale(&old).unwrap().is_none());
+        assert!(other.try_run(&row.transfer_key).unwrap().is_some());
     }
 
     /// A record written before the change time was kept still parses.

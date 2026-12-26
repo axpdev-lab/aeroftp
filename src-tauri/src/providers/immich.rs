@@ -751,6 +751,20 @@ impl ImmichProvider {
                 let text = add_resp.text().await.unwrap_or_default();
                 return Err(Self::map_api_error(status, &text, "Add asset to album"));
             }
+            if is_copy {
+                let results = add_resp
+                    .json::<Vec<serde_json::Value>>()
+                    .await
+                    .map_err(|_| ProviderError::ParseError("Invalid Immich album result".into()))?;
+                if !results
+                    .iter()
+                    .any(|r| r["id"] == upload_result.id && r["success"] == true)
+                {
+                    return Err(ProviderError::TransferFailed(
+                        "Immich did not confirm the photo in the destination album".into(),
+                    ));
+                }
+            }
         }
 
         if let Some(ref cb) = on_progress {
@@ -1872,7 +1886,9 @@ mod tests {
     /// `Trip`, beside the empty album `Best`. An upload of its bytes answers
     /// `duplicate`, as Immich does. Returns the base URL and the albums that
     /// were given an asset.
-    async fn immich_holding_one_photo() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    async fn immich_holding_one_photo(
+        accepted: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::extract::Path;
         use axum::routing::{get, post, put};
         use axum::Json;
@@ -1917,13 +1933,28 @@ mod tests {
                 "/api/albums/{id}/assets",
                 put(move |Path(album): Path<String>| async move {
                     in_albums.lock().unwrap().push(album);
-                    Json(json!([{"id": "a1", "success": true}]))
+                    Json(json!([{"id": "a1", "success": accepted}]))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         (base, added)
+    }
+
+    #[tokio::test]
+    async fn copy_needs_the_album_to_accept_the_asset() {
+        let (base, _) = immich_holding_one_photo(false).await;
+        let mut provider = ImmichProvider::new(ImmichConfig::new(&base, "KEY"));
+        provider.connected = true;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "photo bytes").unwrap();
+        assert!(matches!(
+            provider
+                .upload_copy(file.path().to_str().unwrap(), "/Best/beach.jpg", None)
+                .await,
+            Err(ProviderError::TransferFailed(_))
+        ));
     }
 
     /// Requested 279: Immich answers the upload that ends a copy with the
@@ -1940,7 +1971,7 @@ mod tests {
             ("/beach.jpg", false),
             ("/Best/beach.jpg", true),
         ] {
-            let (base, added) = immich_holding_one_photo().await;
+            let (base, added) = immich_holding_one_photo(true).await;
             let mut provider = ImmichProvider::new(ImmichConfig::new(&base, "KEY"));
             provider.connected = true;
             let source = provider.stat("/Trip/beach.jpg").await;
@@ -1977,7 +2008,7 @@ mod tests {
     /// there keeps succeeding, or a sync would fail on every run.
     #[tokio::test]
     async fn an_upload_of_a_photo_already_there_still_succeeds() {
-        let (base, added) = immich_holding_one_photo().await;
+        let (base, added) = immich_holding_one_photo(true).await;
         let mut provider = ImmichProvider::new(ImmichConfig::new(&base, "KEY"));
         provider.connected = true;
         let local = tempfile::NamedTempFile::new().unwrap();
