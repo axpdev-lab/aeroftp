@@ -140,6 +140,18 @@ it('knows the server again after the password in its address changed, and nothin
     ]) expect(await other).not.toBe(own);
 });
 
+it.each(['/files:443', '/files?share=team:443'])('does not drop a trailing port number from the WebDAV target %s', async path => {
+    const dav = (root: string) => target({ protocol: 'webdav', server: `https://dav.example${root}`, port: 443 });
+    const queued = dav(path);
+    const wrong = await restarted(queued, dav(path.slice(0, -4)));
+    expect(await wrong.resume()).toEqual(['transfer.resumeOpenServer webdav://dav.example:443']);
+    expect(await wrong.retry()).toEqual(['Error: transfer.resumeOpenServer webdav://dav.example:443']);
+    expect(wrong.uploadFile).not.toHaveBeenCalled();
+    const same = await restarted(queued, dav(path));
+    expect(await same.resume()).toEqual([]);
+    expect(same.uploadFile).toHaveBeenCalledOnce();
+});
+
 it('names no Swift server: the next connect can open another container', async () => {
     expect(await reached({ protocol: 'swift', server: 'https://auth.example/v2.0', port: 443 })).toBeUndefined();
 });

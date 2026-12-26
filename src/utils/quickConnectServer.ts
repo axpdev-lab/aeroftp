@@ -11,7 +11,7 @@ export interface QuickConnectServer {
     /** Shown to say which server to open: protocol, host and port. A path can
      *  hold the token of a share. */
     label: string;
-    /** The SHA-256 of {@link connectionTargetKey}. */
+    /** The SHA-256 of the connection target, including the full URL path and query. */
     target: string;
 }
 
@@ -51,7 +51,12 @@ export async function quickConnectServer(queued: QueuedTarget): Promise<QuickCon
     const { address, host } = withoutPassword(params.server);
     // A link opened from the system gets a new handle for its password each time.
     const { launchSecret: _handle, ...options } = params.options ?? {};
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connectionTargetKey({ ...params, server: address, options })));
+    // connectionTargetKey strips a repeated :port from a bare host. Preserve
+    // a URL verbatim: its path or query may itself end in those characters.
+    const key = /[/?#]/.test(address)
+        ? JSON.stringify([address, connectionTargetKey({ ...params, server: '', options })])
+        : connectionTargetKey({ ...params, server: address, options });
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
     const port = params.port && !host.endsWith(`:${params.port}`) ? `:${params.port}` : '';
     return {
         label: `${protocol}://${host}${port}`,
