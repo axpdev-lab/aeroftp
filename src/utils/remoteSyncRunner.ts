@@ -190,13 +190,15 @@ export function readEmptyDirAnswer(answer: unknown): { outcome: 'removed' } | { 
 export interface SeenFile {
     size: number | null;
     modifiedMs: number | null;
+    /** A two-way sync takes the server's copy only because it is the newer one (`Compared::server_newer`). */
+    serverNewer?: boolean;
     /** The compare found it spelled this way, relative to the root. Whether that is the same place only the disk knows: the native side asks it. */
     foundAs?: string;
 }
 
-/** Starts the native error for a local file saved after the compare. */
+/** Starts the native error for a local file kept from its download: saved after the compare, or whole where the server's newer copy is only its beginning. */
 const LOCAL_CHANGED_MARKER = 'LOCAL_CHANGED:';
-const LOCAL_CHANGED_MESSAGE = 'The local file was saved after the comparison, so it was kept. Compare again to decide.';
+const LOCAL_CHANGED_MESSAGE = 'The local file was kept: it was saved after the comparison, or the server copy is only its beginning. Compare again, and upload the file if the server copy is not whole.';
 const isLocalChanged = (error: unknown): boolean =>
     String((error as { message?: string } | null)?.message ?? error).replace(/^Error: /, '').startsWith(LOCAL_CHANGED_MARKER);
 const localChangedError = (filePath: string): SyncErrorInfo => ({

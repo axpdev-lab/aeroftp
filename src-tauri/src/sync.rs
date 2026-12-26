@@ -1728,7 +1728,7 @@ pub async fn sync_tree_core(
         opts.direction,
         SyncDirection::Download | SyncDirection::Both
     ) {
-        let sink = &mut ScannedLocalsSink::new(sink, local_root, &locals, &remotes);
+        let sink = &mut ScannedLocalsSink::new(sink, local_root, &locals, &remotes, opts.direction);
         for remote_entry in &remotes {
             if !seen_remote.insert(remote_entry.rel_path.clone()) {
                 continue;
@@ -2639,9 +2639,9 @@ pub(crate) async fn perform_upload(
         if let Some(batch) = delta_batch.as_deref_mut() {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             let local_path_buf = std::path::PathBuf::from(&local_path);
-            let result = crate::delta_sync_rsync::try_delta_transfer_with_batch(
+            let result = crate::delta_sync_rsync::try_delta_upload_with_batch(
+                &mut **provider,
                 batch,
-                crate::delta_sync_rsync::SyncDirection::Upload,
                 &local_path_buf,
                 &remote_path,
             )
@@ -2793,7 +2793,9 @@ pub(crate) async fn perform_upload(
 
 /// The sink of a run that also holds what its scan saw at the destination of
 /// every file the server lists: a file saved while the run goes on is not
-/// replaced (see [`crate::providers::seen_local`]). What is held for a file ends
+/// replaced (see [`crate::providers::seen_local`]). In a two-way run only the date
+/// gives a file here the copy of the server when that one is the shorter
+/// ([`decide_download`]), in every conflict mode. What is held for a file ends
 /// when its download is done, repair included, not with the run: another
 /// download of that file may replace what this one left, and nothing saved after.
 pub(crate) struct ScannedLocalsSink<'a> {
@@ -2807,8 +2809,10 @@ impl<'a> ScannedLocalsSink<'a> {
         local_root: &str,
         locals: &[crate::sync_core::LocalEntry],
         remotes: &[crate::sync_core::RemoteEntry],
+        direction: SyncDirection,
     ) -> Self {
         use crate::providers::seen_local::{expect, ScannedLocals};
+        let newer = matches!(direction, SyncDirection::Both);
         let seen = ScannedLocals::new(locals.iter().map(|entry| {
             let file = (entry.size, entry.mtime.as_deref());
             (entry.rel_path.as_str(), file)
@@ -2818,7 +2822,8 @@ impl<'a> ScannedLocalsSink<'a> {
             .filter(|remote| validate_relative_path(&remote.rel_path).is_ok())
             .map(|remote| {
                 let local_path = join_clean(local_root, &remote.rel_path);
-                let expected = expect(Path::new(&local_path), seen.at(&remote.rel_path));
+                let compared = seen.at(&remote.rel_path).taken_as_newer(newer);
+                let expected = expect(Path::new(&local_path), compared);
                 (remote.rel_path.clone(), expected)
             })
             .collect();
@@ -14615,7 +14620,8 @@ mod tests {
             "last_error": null, "verified": null, "bytes_transferred": 0,
         });
         let mut with_file = entry.clone();
-        with_file["seen_destination"] = serde_json::json!({ "size": 3, "modifiedMs": 1500 });
+        with_file["seen_destination"] =
+            serde_json::json!({ "size": 3, "modifiedMs": 1500, "serverNewer": true });
         let mut respelled = with_file.clone();
         respelled["seen_destination"]["foundAs"] = "A.txt".into();
         let mut with_none = entry.clone();
@@ -14636,8 +14642,11 @@ mod tests {
             size: 3,
             modified_ms: Some(1500),
         };
-        let expected: [Option<Compared>; 3] =
-            [Some(file.into()), Some(SeenLocal::Absent.into()), None];
+        let expected: [Option<Compared>; 3] = [
+            Some(Compared::from(file).taken_as_newer(true)),
+            Some(SeenLocal::Absent.into()),
+            None,
+        ];
         assert_eq!(seen[..3], expected, "{text}");
         assert_eq!(serde_json::to_value(&read.entries[0]).unwrap(), with_file);
         assert_eq!(serde_json::to_value(&read.entries[3]).unwrap(), respelled);

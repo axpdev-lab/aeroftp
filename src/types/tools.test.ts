@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { AGENT_TOOLS, isSafeTool, requestsNonAtomicReplace } from './tools';
 import { buildToolRegistry, ToolExposure } from '../components/DevTools/aiChatToolRegistry';
@@ -20,6 +21,31 @@ describe('remote_edit allow_non_atomic', () => {
         expect(requestsNonAtomicReplace({ toolName: 'remote_edit', args: { allow_non_atomic: 1 } })).toBe(false);
         expect(requestsNonAtomicReplace({ toolName: 'remote_edit', args: {} })).toBe(false);
         expect(requestsNonAtomicReplace({ toolName: 'local_edit', args: { allow_non_atomic: true } })).toBe(false);
+    });
+
+    it('names in every description each provider whose replace sets the file aside', () => {
+        const providers = 'src-tauri/src/providers';
+        const setsAside = readdirSync(providers, { recursive: true, encoding: 'utf8' })
+            .map(file => file.replace(/\\/g, '/'))
+            .filter(file => file.endsWith('.rs') && file !== 'mod.rs')
+            .filter(file => readFileSync(`${providers}/${file}`, 'utf8').includes('fn replace_sets_aside(&self)'))
+            .map(file => file.replace(/(\/mod|_native|_cloud)?\.rs$/, ''))
+            .sort();
+        expect(setsAside).toContain('dosya');
+        for (const [file, copies] of [
+            ['src-tauri/src/ai_core/tools.rs', 3],
+            ['src-tauri/src/mcp/tools.rs', 2],
+            ['src/types/tools.ts', 1],
+            ['docs/COMMAND-INVENTORY.json', 1],
+            ['docs/CLI-GUIDE.md', 1],
+        ] as const) {
+            const lists = [...readFileSync(file, 'utf8').matchAll(/sets the previous file aside \(([^)]*)\)/g)];
+            expect(lists.length, file).toBe(copies);
+            for (const [, list] of lists) {
+                const named = list.replace('MEGA through the native API', 'MEGA').toLowerCase().split(', ').sort();
+                expect(named, `${file} names other providers than the code`).toEqual(setsAside);
+            }
+        }
     });
 });
 

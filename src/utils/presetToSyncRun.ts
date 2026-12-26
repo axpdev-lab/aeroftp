@@ -134,6 +134,18 @@ export const buildRemoteSyncInput = (
     const leftIsRemote = !leftIsLocal;
     const seenWhereWritten = destinationFinder(plan.bucketPlans.flatMap(bucket => bucket.entries));
 
+    /**
+     * The server's copy goes over a local file only because it is the newer
+     * one: a cut upload looks like that, so the native side keeps the file when
+     * the copy is only its beginning. Not when the user chose the direction
+     * from the server, nor when the index says that only that side changed.
+     */
+    const serverNewer = (entry: CompareResultEntry, sourceSide: 'left' | 'right'): boolean => {
+        if (entry.bucket === `newer-${sourceSide}`) return plan.preset === 'bisync' && !entry.previouslySynced;
+        if (entry.bucket !== 'conflict' || plan.appliedOptions.conflictPolicy !== 'newer-wins') return false;
+        return plan.preset === 'bisync' || plan.direction !== (sourceSide === 'left' ? 'left-to-right' : 'right-to-left');
+    };
+
     const pushCopy = (
         entry: CompareResultEntry,
         sourceSide: 'left' | 'right',
@@ -150,6 +162,7 @@ export const buildRemoteSyncInput = (
             (destIsRemote ? dirs.remote : dirs.local).push(sidePath(entry, sourceSide === 'left' ? 'right' : 'left'));
             return;
         }
+        const { seenDestination } = seenWhereWritten(entry, destSide);
         files.push({
             ...(entry.baselineKey != null ? { baselineKey: entry.baselineKey } : {}),
             ...(entry.recoveryFenceTokens?.length ? { recoveryFenceTokens: [...entry.recoveryFenceTokens] } : {}),
@@ -160,7 +173,10 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: overwrites,
-            ...seenWhereWritten(entry, destSide),
+            ...(seenDestination ? {
+                seenDestination: !destIsRemote && serverNewer(entry, sourceSide)
+                    ? { ...seenDestination, serverNewer: true } : seenDestination,
+            } : {}),
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });

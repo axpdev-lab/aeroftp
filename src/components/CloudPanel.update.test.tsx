@@ -114,6 +114,203 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(partial.text).not.toContain('cloud.synced');
         expect(host.textContent).toContain('album/link');
     });
+    it('does not say "Synced" while a file waits for a later cycle, until that file is synced or a full scan ends', async () => {
+        await mount([]);
+        const cycle = async (skipped: string[], complete: boolean, moved: string[] = [], deferred = true) => {
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                errors: [], uploaded: moved.length, downloaded: 0, skipped: skipped.length, deleted: 0, conflicts: 0,
+                review_scope: 'pair', review_inventory_complete: complete,
+                file_details: moved.map(path => ({ path, direction: 'upload', size: 1 })),
+                skipped_details: skipped.map(path => ({ path, is_dir: false, reason: 'kept for the next cycle', deferred })),
+            } }));
+            await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'idle' } }));
+            return {
+                synced: host.querySelector('.status-text')!.textContent!.includes('cloud.synced'),
+                green: host.querySelector('.status-indicator')!.className.includes('status-idle'),
+                named: host.textContent!.includes('cut.bin: kept for the next cycle'),
+            };
+        };
+        const waits = { synced: false, green: false, named: true };
+        const settled = { synced: true, green: true, named: false };
+        expect(await cycle(['cut.bin'], true)).toEqual(waits);
+        expect(await cycle([], false, ['other.txt'])).toEqual(waits);
+        expect(await cycle([], false, ['cut.bin'])).toEqual(settled);
+        expect(await cycle(['cut.bin'], true)).toEqual(waits);
+        expect(await cycle([], true)).toEqual(settled);
+        // An ordinary skip, or a delete held back by the user's own stop.
+        expect(await cycle(['cut.bin'], true, [], false)).toEqual(settled);
+        await cycle(['cut.bin'], true, [], false);
+        await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'paused' } }));
+        expect(host.querySelector('.status-text')!.textContent).toContain('cloud.paused');
+    });
+    describe('the green check after a quick pass', () => {
+        // The configuration of `mount`, as `completion_payload` names it.
+        const scopeOf = (local: string, id: string | null = null, profile = 'nas') => JSON.stringify([id, profile, local, '/remote']);
+        const MAIN = scopeOf('/local');
+        const pair = (local: string, enabled = true) => ({ id: local, enabled, server_profile: 'nas', local_path: local, remote_path: '/remote' });
+        const open = async (pairs: unknown[] = [], remote_folder = '/remote') => {
+            await mount(pairs);
+            const base = mocks.invoke.getMockImplementation()!;
+            let listed = pairs;
+            mocks.invoke.mockImplementation(async (command: string) => {
+                if (command === 'get_cloud_config') return { ...await base(command) as object, server_profile: 'nas', remote_folder };
+                if (command === 'get_cloud_status') return { type: 'idle' };
+                if (command === 'get_cloud_pairs_config') return { pairs: listed };
+                return base(command);
+            });
+            await React.act(async () => mocks.closePairsEditor!());
+            return async (next: unknown[]) => { listed = next; await React.act(async () => mocks.closePairsEditor!()); };
+        };
+        // A cycle as the backend reports it: its own status first, then the event.
+        const cycle = async (scope: string, { conflicts = [], moved = [], settled = [], errors = [], complete = false, aborted = false }: {
+            conflicts?: string[]; moved?: string[]; settled?: string[]; errors?: string[]; complete?: boolean; aborted?: boolean;
+        }) => {
+            const result = {
+                uploaded: moved.length, downloaded: 0, skipped: 0, deleted: 0, conflicts: conflicts.length, errors, skipped_details: [],
+                file_details: moved.map(path => ({ path, direction: 'upload', size: 1 })),
+            };
+            await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: conflicts.length > 0
+                ? { type: 'has_conflicts', count: conflicts.length }
+                : errors.length > 0 ? { type: 'error', message: `${errors.length} errors during sync` } : { type: 'idle' } }));
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                ...result, review_scope: scope, review_inventory_complete: complete && errors.length === 0,
+                conflict_paths: conflicts, conflicts_complete: complete && !aborted, settled_paths: settled,
+            } }));
+            // The worker's own event, which names no pair.
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: result }));
+        };
+        const icon = () => host.querySelector('.status-indicator')!.className.replace('status-indicator ', '');
+        const text = () => host.querySelector('.status-text')!.textContent!;
+        const green = () => icon() === 'status-idle' && text().includes('cloud.synced');
+
+        it('stays away while a conflict found before is open, and comes back when a full cycle no longer finds it', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt', 'b.txt'], complete: true });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            expect(text()).toContain('cloud.conflictsCount');
+            // A cycle cut short did not look at every file.
+            await cycle(MAIN, { complete: true, aborted: true });
+            expect(green()).toBe(false);
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('comes back at the quick pass that moves the last conflicted file', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt', 'b.txt'] });
+            await cycle(MAIN, { moved: ['a.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { moved: ['b.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('comes back at the quick pass that finds the file the same on both sides, for a conflict and for an error', async () => {
+            await open();
+            await cycle(MAIN, { conflicts: ['a.txt'] });
+            await cycle(MAIN, { conflicts: [], errors: ['a.txt: refused'] });
+            await cycle(MAIN, { settled: ['b.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            await cycle(MAIN, { settled: ['a.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('is shown after a pass without conflicts, as before', async () => {
+            await open();
+            await cycle(MAIN, { moved: ['a.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('does not mix the pairs, and drops the conflicts of one removed or turned off', async () => {
+            const list = await open([pair('/one'), pair('/two')]);
+            await cycle(scopeOf('/one'), { conflicts: ['same.txt'], complete: true });
+            // The other pair moves a file of the same name, then scans clean.
+            await cycle(scopeOf('/two'), { moved: ['same.txt'] });
+            await cycle(scopeOf('/two'), { complete: true });
+            expect(icon()).toBe('status-has_conflicts');
+            await list([pair('/one', false), pair('/two')]);
+            expect(green()).toBe(true);
+            await list([pair('/one'), pair('/two')]);
+            expect(icon()).toBe('status-has_conflicts');
+            await list([pair('/two')]);
+            expect(green()).toBe(true);
+        });
+
+        it('lets a background cycle settle what Sync Now found on the same folders', async () => {
+            await open([pair('/local')]);
+            await cycle(scopeOf('/local', 'srv_"1"'), { conflicts: ['a.txt'], complete: true });
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('knows the pair whose saved folder is still under the login folder', async () => {
+            await open([], '~/docs');
+            await cycle(JSON.stringify([null, 'nas', '/local', '/home/me/docs']), { conflicts: ['a.txt'], complete: true });
+            await cycle(JSON.stringify([null, 'nas', '/local', '/home/me/docs']), { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+        });
+
+        it('stays away while an error of an earlier cycle is open, until its file is sent or a full cycle ends', async () => {
+            await open();
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(green()).toBe(false);
+            expect(host.textContent).toContain('bad.txt: refused');
+            await cycle(MAIN, { moved: ['bad.txt'] });
+            expect(green()).toBe(true);
+            expect(host.textContent).not.toContain('bad.txt: refused');
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        // The app starts again: no event yet, only what the file of each pair holds.
+        const restart = async (items: [string, { conflicts: string[]; errors: Record<string, string> }][] | Error, pairs: unknown[] = []) => {
+            let stored = items;
+            await open(pairs);
+            const base = mocks.invoke.getMockImplementation()!;
+            mocks.invoke.mockImplementation(async (command: string) => {
+                if (command !== 'get_cloud_open_items') return base(command);
+                if (stored instanceof Error) throw stored;
+                return stored;
+            });
+            await React.act(async () => mocks.closePairsEditor!());
+            return (next: typeof items) => { stored = next; };
+        };
+
+        it('stays away after a restart while a conflict is open, until a full cycle no longer finds it', async () => {
+            const store = await restart([[MAIN, { conflicts: ['a.txt'], errors: {} }]]);
+            expect(icon()).toBe('status-has_conflicts');
+            expect(text()).toContain('cloud.conflictsCount');
+            await cycle(MAIN, { moved: ['other.txt'] });
+            expect(icon()).toBe('status-has_conflicts');
+            store([]);
+            await cycle(MAIN, { complete: true });
+            expect(green()).toBe(true);
+        });
+
+        it('stays away after a restart while a file is in error, named once with the words of the latest cycle', async () => {
+            const store = await restart([[MAIN, { conflicts: [], errors: { 'bad.txt': 'timeout' } }]]);
+            expect(green()).toBe(false);
+            expect(host.textContent).toContain('bad.txt: syncPanel.errorKind.timeout');
+            await cycle(MAIN, { errors: ['bad.txt: refused'] });
+            expect(host.textContent).toContain('bad.txt: refused');
+            expect(host.textContent).not.toContain('bad.txt: syncPanel.errorKind.timeout');
+            store([]);
+            await cycle(MAIN, { moved: ['bad.txt'] });
+            expect(green()).toBe(true);
+        });
+
+        it('is shown after a restart with nothing open, or when that cannot be read', async () => {
+            await restart([]);
+            expect(green()).toBe(true);
+            await React.act(async () => root!.unmount());
+            host.remove();
+            await restart(new Error('unreadable'));
+            expect(green()).toBe(true);
+        });
+    });
     it('keeps per-pair warnings across partial watcher events and retires only a complete inventory', async () => {
         await mount([]);
         const complete = async (scope: string | undefined, entries: string[], inventory: boolean) => {
@@ -965,16 +1162,20 @@ describe('AeroCloud Update settings and cycle reporting', () => {
     });
 
     it.each([
-        ['the same id', 'p1', 'p1', true],
-        ['a cycle without one', null, 'p1', true],
-        ['a pair without one', 'p1', null, true],
-        ['another id', 'p1', 'p2', false],
-    ])('tells the pair of a warning by its profile id only where both have one: %s', async (_case, reported, saved, kept) => {
+        ['the same id', 'p1', 'p1'],
+        ['a cycle without one', null, 'p1'],
+        ['a pair without one', 'p1', null],
+        ['another id', 'p1', 'p2'],
+    ])('keeps a warning of the same profile name and folders until the next cycle there: %s', async (_case, reported, saved) => {
         await mountSynced([{ id: 'a', server_profile: 'nas', server_profile_id: saved, local_path: '/same', remote_path: '/a' }]);
         await cycleOf([reported, 'nas', '/same', '/a'], { ...leftOut('of-a'), errors: ['refused in a'] });
         await React.act(async () => mocks.closePairsEditor!());
-        expect(host.textContent!.includes('of-a')).toBe(kept);
-        expect(host.textContent!.includes('refused in a')).toBe(kept);
+        expect(host.textContent).toContain('of-a');
+        expect(host.textContent).toContain('refused in a');
+        // Whichever id the next cycle names, it is about the same folders.
+        await cycleOf([saved, 'nas', '/same', '/a']);
+        expect(host.textContent).not.toContain('of-a');
+        expect(host.textContent).not.toContain('refused in a');
     });
 
     it('keeps what Sync Now left out of the main folder while other folders sync as pairs', async () => {
@@ -1163,6 +1364,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             if (command === 'get_cloud_config') return ENABLED;
             if (command === 'get_cloud_status') return { type: 'idle' };
             if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            if (command === 'get_cloud_open_items') return [];
             if (command === 'disable_aerocloud') return null;
             return 'done';
         });
@@ -1189,7 +1391,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
             if (command === 'get_cloud_pairs_config') return { pairs: [] };
             if (command === 'save_cloud_config_cmd') return null;
             if (command === 'get_sync_schedule_cmd') return new Promise(resolve => { releaseSchedule = resolve; });
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await render();
@@ -1531,6 +1733,38 @@ describe('the AeroCloud identity is set by one function per source', () => {
     const status = (value: string) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { status: value, message: '' } }));
     const at = (folder: string, more: Record<string, unknown> = {}) => ({ enabled: true, server_profile_id: 'srv_a', local_folder: '/l', remote_folder: folder, ...more });
 
+    it('reads the remote list again after a cycle only while a server is open, and the local folder always', async () => {
+        const refreshRemote = vi.fn();
+        const refreshLocal = vi.fn();
+        const Panels = ({ isConnected }: { isConnected: boolean }) => {
+            useCloudSync({
+                activityLog: { log: vi.fn(), updateEntry: vi.fn() } as never,
+                humanLog: { logRaw: vi.fn() } as never,
+                t: (key: string) => key,
+                checkForUpdate: vi.fn(),
+                isAppLocked: true,
+                filePanels: { isConnected, refreshRemote, refreshLocal },
+            });
+            return null;
+        };
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockResolvedValue(null);
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        const server = (isConnected: boolean) => React.act(async () => root!.render(<Panels isConnected={isConnected} />));
+        await server(false);
+        // The listener of the mount: it must not keep the connection of that moment.
+        const ended = mocks.listeners.get('cloud_sync_complete')!;
+        const cycle = async () => {
+            await React.act(async () => ended({ payload: { errors: [], uploaded: 0, downloaded: 1, skipped: 0, deleted: 0, conflicts: 0 } }));
+            return [refreshRemote.mock.calls.length, refreshLocal.mock.calls.length];
+        };
+        expect(await cycle()).toEqual([0, 1]);
+        await server(true);
+        expect(await cycle()).toEqual([1, 2]);
+        await server(false);
+        expect(await cycle()).toEqual([1, 3]);
+    });
+
     it('says in the activity history how much a cycle left out', async () => {
         const log = vi.fn();
         const History = () => {
@@ -1554,6 +1788,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
         };
         expect(await cycle([{ left_out: false }])).toBe('cloud.syncComplete 1 0');
         expect(await cycle([{ left_out: true }, { left_out: true }])).toBe('cloud.syncComplete 1 0. syncPanel.leftOut 2');
+        expect(await cycle([{ deferred: true }])).toBe('cloud.syncComplete 1 0. syncPanel.reportSkipped : 1');
     });
 
     it('writes the settings baseline and its ref in one call, at every write', () => {
@@ -1772,6 +2007,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["cfg = await invoke<CloudConfig>('get_cloud_config');", 'if (superseded()) return;'],
         ["const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
         ["const sts = await invoke<CloudSyncStatus>('get_cloud_status');", 'if (disowned()) return;'],
+        ["const stored = await invoke<[string, OpenItems][]>('get_cloud_open_items')", 'if (disowned()) return;'],
         ['await startBackgroundSync();', ASKED],
         ["const result = await invoke<string>('trigger_cloud_sync');", ASKED],
         // The runner's `finally` releases the latch and the pending count,
@@ -1792,6 +2028,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["const cfg = await invoke<CloudPairsConfig>('get_cloud_pairs_config')", 'active()'],
         ['const servers = await loadSavedServerProfiles()', 'if (!active()) return;'],
         ["const leg = await invoke<any>('get_cloud_config')", 'if (!active()) return;'],
+        ["const stored = await invoke<CloudPairsConfig>('get_cloud_pairs_config').catch(", OPENING],
         ["const updated = await invoke<CloudPairsConfig>('add_cloud_pair', { pair: newPair });", OPENING],
         ["const updated = await invoke<CloudPairsConfig>('remove_cloud_pair', { pairId });", OPENING],
         ["const saved = await invoke<CloudPairsConfig>('save_cloud_pairs_config_cmd', {", OPENING],
@@ -1902,7 +2139,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 return { ...disk };
             }
             if (command === 'get_cloud_status') return { type: 'idle' };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
@@ -1933,7 +2170,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
             };
             if (command === 'get_cloud_status') return { type };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -1953,7 +2190,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_status') return { type: 'paused' };
             if (command === 'resume_aerocloud') return { ...cfg, paused: false };
             if (command === 'pause_aerocloud') return cfg;
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2014,7 +2251,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_status') return hold ? new Promise(resolve => { late = resolve; }) : { type: 'idle' };
             if (command === 'pause_aerocloud') return { ...cfg, paused: true };
             if (command === 'resume_aerocloud') return cfg;
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2046,7 +2283,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
             if (command === 'get_cloud_config') return cfg;
             if (command === 'get_cloud_status') return { type: 'idle' };
             if (command === 'pause_aerocloud') return { ...cfg, paused: true };
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2085,7 +2322,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 // folder not edited since the read is the one on disk.
                 return { ...asked.config, remote_folder: asked.config.remote_folder === asked.readAs.remote_folder ? disk.remote_folder : asked.config.remote_folder };
             }
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         host = document.createElement('div'); document.body.append(host); root = createRoot(host);
         await React.act(async () => root!.render(<SettingsAeroCloudTab stopping={false} onClose={vi.fn()} />));
@@ -2139,7 +2376,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 state.disk = { ...config, ...(moved ? { setup_id: `new-${++next}` } : {}) };
                 return { ...state.disk };
             }
-            return null;
+            return command === 'get_cloud_open_items' ? [] : null;
         });
         return state;
     };

@@ -73,6 +73,11 @@ impl Destination {
         }
     }
 
+    /// Whether `path` still holds this. One that cannot be looked at does not.
+    pub(super) fn is_still_at(&self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|now| self.is_kept_by(&now))
+    }
+
     /// Whether the destination is the same in `now`, a later look at it.
     fn is_kept_by(&self, now: &Self) -> bool {
         match (self, now) {
@@ -344,7 +349,26 @@ fn computer_id_in(dir: &Path) -> std::io::Result<String> {
 
 /// [`computer_id_in`], which calls `wait` each time it finds another one
 /// making the file.
+///
+/// On Windows a file that is removed while another process still has it open
+/// refuses every access to its name until that one closes it: this starts over.
 fn computer_id_waiting(dir: &Path, wait: impl Fn()) -> std::io::Result<String> {
+    let asked = Instant::now();
+    loop {
+        match computer_id_once(dir, asked, &wait) {
+            Err(e)
+                if cfg!(any(windows, test))
+                    && e.kind() == ErrorKind::PermissionDenied
+                    && asked.elapsed() <= ID_WAIT =>
+            {
+                wait()
+            }
+            answer => return answer,
+        }
+    }
+}
+
+fn computer_id_once(dir: &Path, asked: Instant, wait: &impl Fn()) -> std::io::Result<String> {
     let path = dir.join("computer-id");
     let saved = || match std::fs::read_to_string(&path) {
         Ok(id) => Ok(uuid::Uuid::try_parse(&id).is_ok().then_some(id)),
@@ -355,7 +379,6 @@ fn computer_id_waiting(dir: &Path, wait: impl Fn()) -> std::io::Result<String> {
         return Ok(id);
     }
     std::fs::create_dir_all(dir)?;
-    let asked = Instant::now();
     let _reserved = loop {
         if let Some(reserved) = temp_reservation::reserve(&path)? {
             break reserved;

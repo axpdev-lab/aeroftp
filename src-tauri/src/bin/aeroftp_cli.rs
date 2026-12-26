@@ -1984,7 +1984,8 @@ enum Commands {
         /// Server URL or local folder (omit when using --profile)
         #[arg(default_value = "_", hide_default_value = true)]
         url: String,
-        /// Remote file path (supports glob patterns like "*.csv")
+        /// Remote file path (supports glob patterns like "*.csv"; a file with
+        /// exactly this name comes first)
         #[arg(default_value = "")]
         remote: String,
         /// Local destination (default: current filename)
@@ -2024,7 +2025,8 @@ enum Commands {
         /// Server URL or local folder (omit when using --profile)
         #[arg(default_value = "_", hide_default_value = true)]
         url: String,
-        /// Local file path (supports glob patterns like "*.csv")
+        /// Local file path (supports glob patterns like "*.csv"; a file with
+        /// exactly this name comes first)
         #[arg(default_value = "")]
         local: String,
         /// Remote destination path
@@ -6588,7 +6590,7 @@ struct CliSyncResult {
     /// `sync --checksum`: the same-size pairs compared by checksum, and those
     /// that had no checksum both sides could compute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    checksum: Option<CliSyncChecksumSummary>,
+    checksum: Option<CliChecksumSummary>,
 }
 
 /// A directory `sync --delete` emptied and could not remove.
@@ -6598,10 +6600,21 @@ struct CliSyncKeptDir {
     reason: String,
 }
 
-#[derive(Serialize)]
-struct CliSyncChecksumSummary {
+/// What a `--checksum` run of `sync` or `check` could verify.
+#[derive(Debug, Serialize)]
+struct CliChecksumSummary {
     compared: u32,
     unverifiable: u32,
+}
+
+/// Say, once per run, how many files `--checksum` could not verify and what
+/// they were compared by instead.
+fn print_checksum_fallback_note(unverifiable: usize, compared_by: &str, quiet: bool) {
+    if unverifiable > 0 && !quiet {
+        eprintln!(
+            "Note: --checksum: {unverifiable} file(s) of the same size have no checksum both sides can compute; compared by {compared_by}"
+        );
+    }
 }
 
 /// Single plan entry surfaced in `sync --dry-run --json`.
@@ -6727,6 +6740,8 @@ struct CliCheckReport {
     missing_local: u32,
     missing_remote: u32,
     details: Vec<CliCheckEntry>,
+    /// Set when `check --checksum` asked for it, as `sync --checksum` does.
+    checksum: Option<CliChecksumSummary>,
     local_scan: ftp_client_gui_lib::sync_core::ScanCompleteness,
     remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness,
     /// What each walk did not see, by name: a directory that did not open, one
@@ -8210,7 +8225,8 @@ fn immutable_size_mismatch(
 /// `sync --immutable` for an upload whose destination the remote listing
 /// holds: [`immutable_size_mismatch`] on the sizes of the two listings. A
 /// listing carries no mark for a size FTP could not read (it reads 0), so a 0
-/// there is not compared, which leans toward the skip as the rule does.
+/// there is not compared, which leans toward the skip as the rule does. A file
+/// an earlier attempt of this command failed on is refused at any size.
 fn sync_immutable_refusal(
     cli: &Cli,
     provider: &dyn StorageProvider,
@@ -8218,6 +8234,9 @@ fn sync_immutable_refusal(
     remote_size: u64,
     local_size: Option<u64>,
 ) -> Option<String> {
+    if put_run_left_incomplete(target) {
+        return Some(left_incomplete_refusal(target));
+    }
     let name = target.rsplit('/').next().unwrap_or(target).to_string();
     let entry = RemoteEntry::file(name, target.to_string(), remote_size);
     let ftp_zero = remote_size == 0
@@ -8408,8 +8427,13 @@ async fn no_traverse_stat_sweep<'a>(
         match provider.stat(&remote_full).await {
             Ok(entry) if entry.size == local_size => sweep.skipped_by_stat += 1,
             Ok(entry) if cli.immutable => {
-                let exact = remote_size_is_exact(&*provider, &entry);
-                match immutable_size_mismatch(cli, &remote_full, &entry, Some(local_size), exact) {
+                let refusal = if put_run_left_incomplete(&remote_full) {
+                    Some(left_incomplete_refusal(&remote_full))
+                } else {
+                    let exact = remote_size_is_exact(&*provider, &entry);
+                    immutable_size_mismatch(cli, &remote_full, &entry, Some(local_size), exact)
+                };
+                match refusal {
                     Some(refusal) => sweep.refusals.push(refusal),
                     None => sweep.skipped_immutable += 1,
                 }
@@ -13115,6 +13139,8 @@ struct SharedDownloadOutcome {
 /// batch-lifecycle events inherit the trait's no-op defaults.
 struct CliBatchSink {
     errors: Mutex<Vec<String>>,
+    /// Remote paths of the files that failed.
+    failed_paths: Mutex<Vec<String>>,
     /// Download targets, remote path to local path: each completed download
     /// is read back from disk the moment its `file_complete` arrives.
     targets: Mutex<HashMap<String, String>>,
@@ -13126,6 +13152,7 @@ impl CliBatchSink {
     fn new() -> Self {
         Self {
             errors: Mutex::new(Vec::new()),
+            failed_paths: Mutex::new(Vec::new()),
             targets: Mutex::new(HashMap::new()),
             landed: Mutex::new(HashMap::new()),
         }
@@ -13148,6 +13175,13 @@ impl CliBatchSink {
 
     fn take_errors(&self) -> Vec<String> {
         self.errors
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn take_failed_paths(&self) -> Vec<String> {
+        self.failed_paths
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
@@ -13179,6 +13213,9 @@ impl ftp_client_gui_lib::transfer_event_sink::TransferEventSink for CliBatchSink
                 .unwrap_or_else(|| "transfer failed".to_string());
             if let Ok(mut g) = self.errors.lock() {
                 g.push(format!("{}: {}", event.filename, msg));
+            }
+            if let (Some(path), Ok(mut g)) = (event.path, self.failed_paths.lock()) {
+                g.push(path);
             }
         }
     }
@@ -13914,6 +13951,13 @@ async fn run_shared_provider_upload_batch(
     .await;
 
     watcher.abort();
+
+    // A later attempt of this command must not take what these uploads left
+    // for a finished file. Noted here and not in the sink: the engine runs
+    // each file on a task of its own, where `PUT_RUN` is not set.
+    for remote in sink.take_failed_paths() {
+        put_run_note_incomplete(&remote);
+    }
 
     // The base provider was only the clone-pool spec source; clone workers
     // each ran on their own independent connection. Disconnect it.
@@ -39725,27 +39769,50 @@ async fn cmd_get(
         }
         return cmd_get_recursive(url, remote, local, cli, format, cancelled).await;
     }
-    if (remote.contains('*') || remote.contains('?')) && delta && !cli.quiet {
-        eprintln!(
-            "Note: --delta is a no-op for glob downloads in this release; use `aeroftp sync --delta` for glob delta sync"
-        );
-    }
-
-    // Check for glob patterns
-    if remote.contains('*') || remote.contains('?') {
-        return cmd_get_glob(url, remote, local, cli, format, cancelled).await;
-    }
 
     const NOT_STARTED: &str = "the download did not start";
     const NOT_FINISHED: &str = "the download did not finish";
-    let (mut provider, initial_path) =
-        match run_until_interrupted(&cancelled, create_and_connect(url, cli, format)).await {
-            Some(Ok(v)) => v,
+    // A name with `*` or `?` is a pattern, unless a file has exactly that
+    // name: then it is that file, on the connection that listed the folder.
+    let last_part = remote.rsplit('/').next().unwrap_or(remote);
+    let (mut provider, initial_path, remote) = if is_name_pattern(last_part) {
+        let opened =
+            run_until_interrupted(&cancelled, open_remote_pattern(url, remote, cli, format)).await;
+        let found = match opened {
+            Some(Ok(found)) => found,
             Some(Err(code)) => return code,
             None => return interrupted_exit(None, format, NOT_STARTED).await,
         };
+        let Some(exact) = found.exact_file() else {
+            if delta && !cli.quiet {
+                eprintln!(
+                    "Note: --delta is a no-op for glob downloads in this release; use `aeroftp sync --delta` for glob delta sync"
+                );
+            }
+            return cmd_get_glob(url, found, local, cli, format, cancelled).await;
+        };
+        note_exact_name_wins(
+            &found.pattern,
+            found
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.name.as_str()),
+            cli,
+        );
+        (found.provider, found.initial_path, exact)
+    } else {
+        let (provider, initial_path) =
+            match run_until_interrupted(&cancelled, create_and_connect(url, cli, format)).await {
+                Some(Ok(v)) => v,
+                Some(Err(code)) => return code,
+                None => return interrupted_exit(None, format, NOT_STARTED).await,
+            };
+        let remote = resolve_cli_remote_path(&initial_path, remote);
+        (provider, initial_path, remote)
+    };
 
-    let remote = &resolve_cli_remote_path(&initial_path, remote);
+    let remote = &remote;
     let filename = remote.rsplit('/').next().unwrap_or("download");
     // A nonempty S3 object key may end in '/'. It has no usable basename,
     // but an explicit local FILE target is sufficient if stat proves a file.
@@ -41888,52 +41955,140 @@ async fn cmd_get_recursive(
     }
 }
 
+/// Whether the last part of a path is a pattern. Only that part is matched, so
+/// a `?` in a folder name does not count.
+fn is_name_pattern(name: &str) -> bool {
+    name.contains(['*', '?'])
+}
+
+/// Say that `name` was taken as the file with exactly that name when it would
+/// also have matched others: the user may have meant the pattern.
+fn note_exact_name_wins<'a>(name: &str, siblings: impl Iterator<Item = &'a str>, cli: &Cli) {
+    if cli.quiet {
+        return;
+    }
+    let Ok(glob) = globset::Glob::new(name) else {
+        return;
+    };
+    let matcher = glob.compile_matcher();
+    let others = siblings
+        .filter(|sibling| *sibling != name && matcher.is_match(sibling))
+        .count();
+    if others > 0 {
+        eprintln!(
+            "Note: a file is named exactly '{}', so only it is transferred; {} other file(s) match it as a pattern",
+            sanitize_filename(name),
+            others
+        );
+    }
+}
+
+/// Whether the local path of a `put` is a pattern: its last part holds `*` or
+/// `?`, and no file has exactly that name.
+fn local_names_a_pattern(local: &str, cli: &Cli) -> bool {
+    let path = Path::new(local);
+    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+        return false;
+    };
+    if !is_name_pattern(&name) {
+        return false;
+    }
+    if !path.is_file() {
+        return true;
+    }
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let files: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    note_exact_name_wins(&name, files.iter().map(String::as_str), cli);
+    false
+}
+
+/// The folder a remote pattern looks in, listed on an open connection.
+struct RemotePattern {
+    provider: Box<dyn StorageProvider>,
+    initial_path: CliBase,
+    dir: String,
+    pattern: String,
+    entries: Vec<RemoteEntry>,
+}
+
+impl RemotePattern {
+    /// The path of the file whose name is the pattern itself, character by
+    /// character. The listing answers: when it cannot be read there is no
+    /// `RemotePattern`, so an error is never taken for "no such file".
+    fn exact_file(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|e| !e.is_dir && e.name == self.pattern)
+            .map(|e| e.path.clone())
+    }
+}
+
+/// Connect and list the folder of `remote`, whose last part is a pattern.
+async fn open_remote_pattern(
+    url: &str,
+    remote: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<RemotePattern, i32> {
+    // Split pattern into directory + glob
+    let (dir, pattern) = remote.rsplit_once('/').unwrap_or(("/", remote));
+    let dir = if dir.is_empty() { "/" } else { dir };
+
+    let (mut provider, initial_path) = create_and_connect(url, cli, format).await?;
+    let dir = resolve_cli_remote_path(&initial_path, dir);
+    match provider.list(&dir).await {
+        Ok(entries) => Ok(RemotePattern {
+            provider,
+            initial_path,
+            dir,
+            pattern: pattern.to_string(),
+            entries,
+        }),
+        Err(e) => {
+            let code = provider_error_to_exit_code(&e);
+            print_error(format, &format!("ls failed: {}", e), code);
+            let _ = provider.disconnect().await;
+            Err(code)
+        }
+    }
+}
+
 /// `get` of a glob pattern: download every match, with the ending of
 /// `get -r`: interrupted is 130, an --immutable skip counts toward success
 /// like a download, a --max-transfer stop is 8, anything else incomplete
 /// is 4.
 async fn cmd_get_glob(
     url: &str,
-    pattern: &str,
+    found: RemotePattern,
     local_base: Option<&str>,
     cli: &Cli,
     format: OutputFormat,
     cancelled: Arc<AtomicBool>,
 ) -> i32 {
     let local_base = local_base.unwrap_or(".");
+    let RemotePattern {
+        mut provider,
+        initial_path,
+        dir,
+        pattern: glob_pattern,
+        entries,
+    } = found;
 
-    // Split pattern into directory + glob
-    let (dir, glob_pattern) = if let Some(pos) = pattern.rfind('/') {
-        (&pattern[..pos], &pattern[pos + 1..])
-    } else {
-        ("/", pattern)
-    };
-    let dir = if dir.is_empty() { "/" } else { dir };
-
-    let matcher = match globset::Glob::new(glob_pattern) {
+    let matcher = match globset::Glob::new(&glob_pattern) {
         Ok(g) => g.compile_matcher(),
         Err(e) => {
             print_error(format, &format!("Invalid glob pattern: {}", e), 5);
-            return 5;
-        }
-    };
-
-    let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-
-    let dir = &resolve_cli_remote_path(&initial_path, dir);
-    let entries = match provider.list(dir).await {
-        Ok(e) => e,
-        Err(e) => {
-            print_error(
-                format,
-                &format!("ls failed: {}", e),
-                provider_error_to_exit_code(&e),
-            );
             let _ = provider.disconnect().await;
-            return provider_error_to_exit_code(&e);
+            return 5;
         }
     };
 
@@ -42289,12 +42444,13 @@ async fn get_with_retries(
         .await
 }
 
-/// What one `put` command learns across its attempts (the text mode's
-/// `--retries` reruns it): the remote paths an upload reached and then failed
-/// on, which may hold its partial, and whether an upload was refused for a
-/// reason another attempt cannot change. `put_with_retries` scopes it to the
-/// command; outside that scope (`sync`, the tests of the pieces) nothing is
-/// kept.
+/// What one `put` or `sync` command learns across its attempts (the text
+/// mode's `--retries` reruns it): the remote paths an upload reached and then
+/// failed on, which may hold its partial, and whether an upload was refused
+/// for a reason another attempt cannot change. `put_with_retries` and
+/// `sync_with_retries` scope it to the command; outside that scope (`sync
+/// --watch`, whose cycles are separate runs, and the tests of the pieces)
+/// nothing is kept.
 #[derive(Default)]
 struct PutRun {
     left_incomplete: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -42434,8 +42590,7 @@ async fn cmd_put(
         return cmd_put_recursive(url, local, remote, no_clobber, cli, format, cancelled).await;
     }
 
-    // Check for glob patterns in local path
-    if local.contains('*') || local.contains('?') {
+    if local_names_a_pattern(local, cli) {
         if delta && !cli.quiet {
             eprintln!(
                 "Note: --delta is a no-op for glob uploads in this release; use `aeroftp sync --delta` for glob delta sync"
@@ -63954,16 +64109,15 @@ async fn cmd_sync(
     } else {
         SyncChecksumVerdicts::default()
     };
-    let checksum_summary = pair_rule.checksum.then_some(CliSyncChecksumSummary {
+    let checksum_summary = pair_rule.checksum.then_some(CliChecksumSummary {
         compared: checksum_verdicts.same.len() as u32,
         unverifiable: checksum_verdicts.unverifiable,
     });
-    if checksum_verdicts.unverifiable > 0 && !quiet {
-        eprintln!(
-            "Note: --checksum: {} file(s) of the same size have no checksum both sides can compute; compared by size and time",
-            checksum_verdicts.unverifiable
-        );
-    }
+    print_checksum_fallback_note(
+        checksum_verdicts.unverifiable as usize,
+        "size and time",
+        quiet,
+    );
 
     // Load previous snapshot for bisync delta detection (--direction both only)
     let prev_snapshot = if direction == "both" && !resync {
@@ -64073,6 +64227,9 @@ async fn cmd_sync(
     // Conflict renames: (original_relative_path, conflict_suffixed_remote_path)
     let mut to_conflict_upload: Vec<(String, String)> = Vec::new();
     let mut conflicts_resolved: u32 = 0;
+    // `--direction both`: the downloads the newer copy won. One that turns out
+    // to be only the beginning of the local file does not replace it.
+    let mut server_newer: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Changed pairs the run left alone because nothing said which copy is
     // newer: reported by path, since neither side is current.
     let mut conflicts_open: Vec<String> = Vec::new();
@@ -64137,21 +64294,41 @@ async fn cmd_sync(
                     skipped += 1;
                     in_sync.push(path);
                 } else {
-                    // Conflict: file exists on both sides with different content
-                    let action = bisync_conflict_action(
-                        conflict_mode,
-                        prev_snapshot.as_ref(),
-                        path,
-                        (*size, lm),
-                        (*rsize, rm),
-                        modify_window,
-                    );
+                    // Conflict: file exists on both sides with different content.
+                    // One an earlier attempt of this command failed to upload is
+                    // none: the server holds its partial, dated now, and the
+                    // newer copy would be that partial over the local file.
+                    let target = format!("{}/{}", remote.trim_end_matches('/'), path);
+                    let action = if put_run_left_incomplete(&target) {
+                        "upload"
+                    } else {
+                        bisync_conflict_action(
+                            conflict_mode,
+                            prev_snapshot.as_ref(),
+                            path,
+                            (*size, lm),
+                            (*rsize, rm),
+                            modify_window,
+                        )
+                    };
                     match action {
                         "upload" => {
                             to_upload.push(path);
                             conflicts_resolved += 1;
                         }
                         "download" => {
+                            // A snapshot that says only the server's copy
+                            // changed names a change made there.
+                            let changed_there = bisync_changed_side(
+                                prev_snapshot.as_ref(),
+                                path,
+                                *size,
+                                lm,
+                                *rsize,
+                            ) == Some(ChangedSide::Remote);
+                            if matches!(conflict_mode, "newer" | "newest") && !changed_there {
+                                server_newer.insert(path);
+                            }
                             to_download.push(path);
                             conflicts_resolved += 1;
                         }
@@ -64967,9 +65144,7 @@ async fn cmd_sync(
     let mut leftover_upload_jobs: Vec<(String, String, String, u64)> = upload_jobs.clone();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_upload_jobs.is_empty() {
-        use ftp_client_gui_lib::delta_sync_rsync::{
-            open_delta_batch, try_delta_transfer_with_batch, SyncDirection as DeltaDir,
-        };
+        use ftp_client_gui_lib::delta_sync_rsync::{open_delta_batch, try_delta_upload_with_batch};
         let opened = match preflight_batch.take() {
             Some(batch) => Ok(batch),
             None => open_delta_batch(provider.as_mut()).await,
@@ -64993,9 +65168,9 @@ async fn cmd_sync(
                         continue;
                     }
                     let local_path = Path::new(&local_path_s);
-                    let res = try_delta_transfer_with_batch(
+                    let res = try_delta_upload_with_batch(
+                        provider.as_mut(),
                         batch.as_mut(),
-                        DeltaDir::Upload,
                         local_path,
                         &remote_path,
                     )
@@ -65351,7 +65526,9 @@ async fn cmd_sync(
         download_jobs
             .iter()
             .map(|(relative, local_path, _, _)| {
-                seen_local::expect(Path::new(local_path), scanned.at(relative))
+                let newer = server_newer.contains(relative.as_str());
+                let compared = scanned.at(relative).taken_as_newer(newer);
+                seen_local::expect(Path::new(local_path), compared)
             })
             .collect()
     };
@@ -79170,6 +79347,10 @@ async fn check_report(
         missing_local,
         missing_remote,
         details,
+        checksum: checksum.then(|| CliChecksumSummary {
+            compared: diff.checksum_compared_count() as u32,
+            unverifiable: diff.checksum_unverifiable_count() as u32,
+        }),
         local_scan,
         remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness {
             list_errors: remote_health.errors,
@@ -79201,6 +79382,9 @@ fn print_check_report(report: &CliCheckReport, local_path: &str, cli: &Cli, form
                 shell_arg(&report.remote_path)
             ),
         });
+        if let Some(checksum) = &report.checksum {
+            doc["checksum"] = serde_json::json!(checksum);
+        }
         report.add_scan_fields(&mut doc);
         print_json(&doc);
     } else {
@@ -79212,6 +79396,9 @@ fn print_check_report(report: &CliCheckReport, local_path: &str, cli: &Cli, form
             report.missing_remote,
             report.elapsed_secs
         );
+        if let Some(checksum) = &report.checksum {
+            print_checksum_fallback_note(checksum.unverifiable as usize, "size", cli.quiet);
+        }
         report.warn_incomplete_scans();
         eprintln!(
             "Next: aeroftp-cli sync --profile {} {} {} --dry-run --json",
@@ -79720,6 +79907,7 @@ async fn cryptcheck_report(
         missing_local,
         missing_remote,
         details,
+        checksum: None,
         local_scan,
         remote_scan: ftp_client_gui_lib::sync_core::ScanCompleteness {
             list_errors: remote_health.errors,
@@ -79893,6 +80081,9 @@ async fn cmd_reconcile(
     let unseen_paths = bound.unseen();
     print_scan_bound_summary(reported_links.len(), unseen_paths.len(), cli.quiet);
     let diff = compare_trees(&locals, &remotes, one_way);
+    if checksum {
+        print_checksum_fallback_note(diff.checksum_unverifiable_count(), "size", cli.quiet);
+    }
 
     let matches_group: Vec<serde_json::Value> = diff
         .matches
@@ -85281,6 +85472,62 @@ struct CollectingSinkState {
     cache_read_input_tokens: Option<u32>,
     error_seen: bool,
     tools_refused: bool,
+    live_line: LiveLine,
+}
+
+/// What the unfinished line of a live answer holds, in the terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum LiveLine {
+    #[default]
+    Nothing,
+    Thinking,
+    Answer,
+}
+
+/// A piece of a live answer, and where it is printed.
+#[derive(Debug, PartialEq)]
+enum LivePiece {
+    Stdout(String),
+    Stderr(String),
+}
+
+impl LiveLine {
+    /// What to print of a chunk: the answer on stdout, the thinking dimmed on
+    /// stderr. A terminal shows the two one after the other, so the line of one
+    /// is ended before the other starts, and that of the thinking also at the
+    /// end, before what the tools print. The added line ends go to stderr:
+    /// stdout has the answer and no more.
+    fn pieces(&mut self, chunk: &ftp_client_gui_lib::ai_stream::StreamChunk) -> Vec<LivePiece> {
+        let mut pieces = Vec::new();
+        if !chunk.content.is_empty() {
+            if *self == Self::Thinking {
+                pieces.push(LivePiece::Stderr("\n".into()));
+            }
+            pieces.push(LivePiece::Stdout(chunk.content.clone()));
+            *self = Self::after(&chunk.content, Self::Answer);
+        }
+        if let Some(thinking) = chunk.thinking.as_deref().filter(|text| !text.is_empty()) {
+            if *self == Self::Answer {
+                pieces.push(LivePiece::Stderr("\n".into()));
+            }
+            pieces.push(LivePiece::Stderr(format!("\x1b[2m{thinking}\x1b[0m")));
+            *self = Self::after(thinking, Self::Thinking);
+        }
+        if chunk.done && *self == Self::Thinking {
+            pieces.push(LivePiece::Stderr("\n".into()));
+            *self = Self::Nothing;
+        }
+        pieces
+    }
+
+    /// The line left by a text of `kind`.
+    fn after(text: &str, kind: Self) -> Self {
+        if text.ends_with('\n') {
+            Self::Nothing
+        } else {
+            kind
+        }
+    }
 }
 
 impl CollectingCliSink {
@@ -85332,15 +85579,22 @@ impl ftp_client_gui_lib::ai_core::EventSink for CollectingCliSink {
         // Live output to stdout when enabled. We only print content deltas here;
         // thinking text (Anthropic extended thinking) goes to stderr dimmed.
         if self.print_live {
-            if !chunk.content.is_empty() {
-                use std::io::Write;
-                print!("{}", chunk.content);
-                io::stdout().flush().ok();
-            }
-            if let Some(ref thinking) = chunk.thinking {
-                if !thinking.is_empty() {
-                    eprint!("\x1b[2m{}\x1b[0m", thinking);
-                    io::stderr().flush().ok();
+            let pieces = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .live_line
+                .pieces(chunk);
+            for piece in pieces {
+                match piece {
+                    LivePiece::Stdout(text) => {
+                        print!("{text}");
+                        io::stdout().flush().ok();
+                    }
+                    LivePiece::Stderr(text) => {
+                        eprint!("{text}");
+                        io::stderr().flush().ok();
+                    }
                 }
             }
         }
@@ -90791,24 +91045,25 @@ where
     Run: std::future::Future<Output = SyncCycleStats>,
 {
     let run = Arc::new(SyncRun::default());
-    SYNC_RUN
-        .scope(
-            run.clone(),
-            retry_transfer_command(
-                cli,
-                max_attempts,
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(cli),
-                cancelled,
-                || {
-                    run.only_kept.store(false, Ordering::Relaxed);
-                    let attempt = attempt_once();
-                    async move { attempt.await.exit_code }
-                },
-                || run.only_kept.load(Ordering::Relaxed),
-            ),
-        )
-        .await
+    let attempts = SYNC_RUN.scope(
+        run.clone(),
+        retry_transfer_command(
+            cli,
+            max_attempts,
+            parse_retry_sleep(&cli.retries_sleep),
+            resolve_max_transfer(cli),
+            cancelled,
+            || {
+                run.only_kept.store(false, Ordering::Relaxed);
+                let attempt = attempt_once();
+                async move { attempt.await.exit_code }
+            },
+            || run.only_kept.load(Ordering::Relaxed),
+        ),
+    );
+    // The attempts share what each upload learned: a file one of them failed on
+    // may be its partial, not a finished file.
+    PUT_RUN.scope(Arc::new(PutRun::default()), attempts).await
 }
 
 /// Attempt budget for the dispatch-level retry loops (get/put/pget/sync).
@@ -103330,6 +103585,86 @@ mod tests {
         );
     }
 
+    /// The app and the CLI export one profile list to rclone with the same
+    /// start folders: the two writers prepare the options apart.
+    #[test]
+    fn the_app_and_the_cli_export_the_same_rclone_start_folders() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_RCLONE_START_FOLDERS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                const PROTOCOLS: [&str; 6] = ["sftp", "ftp", "ftps", "webdav", "kdrive", "dosya"];
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let owner = up::cli_get_active_user(&store).unwrap().unwrap().id;
+                let profiles: Vec<serde_json::Value> = PROTOCOLS
+                    .iter()
+                    .map(|proto| {
+                        serde_json::json!({
+                            "id": proto, "name": proto, "protocol": proto,
+                            "host": "nas.example.test", "port": 443, "username": "u",
+                            "initialPath": "/docs", "options": { "drive_id": "12345" }
+                        })
+                    })
+                    .collect();
+                let listed = profiles.clone();
+                up::cli_update_server_profiles_for_user(&store, owner, move |list| {
+                    list.extend(listed);
+                    true
+                })
+                .unwrap();
+                for proto in PROTOCOLS {
+                    let key = format!("server_{proto}");
+                    up::store_credential_for_user_dual(&store, owner, &key, "secret").unwrap();
+                }
+
+                let dir = tempfile::TempDir::new().unwrap();
+                let written = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let code = rt.block_on(cmd_export_rclone(
+                    Some(written("cli.conf")),
+                    None,
+                    false,
+                    &cli,
+                    OutputFormat::Text,
+                ));
+                assert_eq!(code, 0);
+                rt.block_on(ftp_client_gui_lib::bridge_commands::export_bridge_config(
+                    "rclone".to_string(),
+                    serde_json::Value::Array(profiles).to_string(),
+                    true,
+                    written("app.conf"),
+                    Some(owner),
+                ))
+                .unwrap();
+
+                let aliases = |name: &str| -> Vec<String> {
+                    let mut found: Vec<String> = std::fs::read_to_string(written(name))
+                        .unwrap()
+                        .split("\n[")
+                        .filter(|section| section.contains("]\ntype = alias\n"))
+                        .map(|section| section.lines().take(3).collect::<Vec<_>>().join(" "))
+                        .collect();
+                    found.sort();
+                    found
+                };
+                let from_cli = aliases("cli.conf");
+                assert_eq!(from_cli.len(), PROTOCOLS.len(), "{from_cli:?}");
+                assert_eq!(
+                    aliases("app.conf"),
+                    from_cli,
+                    "the app and the CLI export different start folders"
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::the_app_and_the_cli_export_the_same_rclone_start_folders",
+            &[(CHILD, "1")],
+        );
+    }
+
     /// How long a child may run before it counts as blocked on its open stdin.
     /// It detects a hang, not a slow run: a child waiting on a pipe that is
     /// never closed never finishes, so any bound catches it, and the bound only
@@ -113783,10 +114118,15 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// An upload that takes the session down leaves half the file at the
         /// remote path, as SFTP does (it opens the file there, then writes).
         partial_on_kill: bool,
+        /// A download takes its name as the real ones do, asking first
+        /// (`seen_local::publish`).
+        publishes: bool,
         /// Offer a transfer pool, so that batches take the pooled executor.
         pooled: bool,
         /// Paths whose `stat` fails with something other than "not found".
         stat_errors: std::collections::HashSet<String>,
+        /// `list` answers "permission denied".
+        refuse_list: bool,
         /// The provider type the fake reports (SFTP when unset).
         kind: Option<ProviderType>,
         /// A backend such as ImageKit cannot prove absence from its list.
@@ -113981,6 +114321,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
         async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
             let st = self.state.lock().unwrap();
+            if st.refuse_list {
+                return Err(ProviderError::PermissionDenied(path.to_string()));
+            }
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let mut entries: Vec<RemoteEntry> = st
                 .files
@@ -114048,6 +114391,16 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 std::fs::write(local_path, &bytes[..bytes.len() / 2]).expect("setup: the part");
                 seen_local::written_in_place(Path::new(local_path));
                 return Err(ProviderError::NotFound(remote_path.to_string()));
+            }
+            if self.state.lock().unwrap().publishes {
+                let written = format!("{local_path}.fake");
+                std::fs::write(&written, bytes).expect("setup: the finished download");
+                return seen_local::publish(Path::new(&written), Path::new(local_path)).map_err(
+                    |kept| {
+                        std::fs::remove_file(&written).expect("setup: the download goes");
+                        ProviderError::IoError(kept)
+                    },
+                );
             }
             std::fs::write(local_path, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
@@ -116763,6 +117116,281 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// `sync --direction upload` through its real entry, retries included,
+    /// against an FTP server. `f1.txt` holds one byte, so an upload of it cut
+    /// by a lost connection leaves 0 bytes, the size FTP is not trusted on.
+    fn sync_with_retries_on_ftp(
+        state: &Arc<Mutex<WorkerFakeState>>,
+        pooled: bool,
+        immutable: bool,
+    ) -> i32 {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, mut cli) = local_batch(&dir, 2);
+        std::fs::write(Path::new(&local_dir).join("f1.txt"), b"1").unwrap();
+        cli.immutable = immutable;
+        cli.retries = 3;
+        cli.retries_sleep = "0".to_string();
+        {
+            let mut st = state.lock().unwrap();
+            st.kind = Some(ProviderType::Ftp);
+            st.pooled = pooled;
+            st.partial_on_kill = true;
+        }
+        run_on_fake(state, || async {
+            let parsed = Cli::try_parse_from([
+                "aeroftp-cli",
+                "sync",
+                "memory://",
+                local_dir.as_str(),
+                "/root",
+                "--direction",
+                "upload",
+            ])
+            .expect("parses");
+            dispatch_sync(
+                &parsed.command,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    /// `sync --immutable` whose first attempt lost the connection right after
+    /// it created a file: the second attempt found 0 bytes there, a size FTP
+    /// is not trusted on, skipped the file as already there and exited 0. On
+    /// the connections of the workers and in the shared batch.
+    #[test]
+    fn sync_retries_report_the_partial_an_earlier_attempt_left() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let code = sync_with_retries_on_ftp(&state, pooled, true);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 4, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"", "pooled {pooled}");
+            assert_eq!(st.files["/root/f2.txt"], b"file 2", "pooled {pooled}");
+            let tries = st.served.iter().filter(|(_, p)| p == "/root/f1.txt");
+            assert_eq!(tries.count(), 1, "pooled {pooled}: only refused after");
+        }
+    }
+
+    /// The same lost connection without `--immutable`: the file is uploaded
+    /// again, whole.
+    #[test]
+    fn sync_retries_upload_a_cut_file_again_without_immutable() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let code = sync_with_retries_on_ftp(&state, pooled, false);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"1", "pooled {pooled}");
+        }
+    }
+
+    /// `sync` in `direction` through its real entry, retries included, with
+    /// `f1.txt` older here than anything on the server and the rest dated as
+    /// the server dates it. Returns the exit code and what `f1.txt` holds here.
+    fn sync_older_f1_with_retries(
+        state: &Arc<Mutex<WorkerFakeState>>,
+        direction: &str,
+        pooled: bool,
+        immutable: bool,
+    ) -> (i32, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, mut cli) = local_batch(&dir, 2);
+        let fixture = FIXTURE_MTIME_EPOCH_SECS as i64;
+        for i in 1..=5 {
+            let date = if i == 1 { fixture - 3600 } else { fixture };
+            filetime::set_file_mtime(
+                Path::new(&local_dir).join(format!("f{i}.txt")),
+                filetime::FileTime::from_unix_time(date, 0),
+            )
+            .expect("setup: the date");
+        }
+        cli.immutable = immutable;
+        cli.retries = 3;
+        cli.retries_sleep = "0".to_string();
+        {
+            let mut st = state.lock().unwrap();
+            st.pooled = pooled;
+            st.partial_on_kill = true;
+            st.publishes = true;
+        }
+        let code = run_on_fake(state, || async {
+            let parsed = Cli::try_parse_from([
+                "aeroftp-cli",
+                "sync",
+                "memory://",
+                local_dir.as_str(),
+                "/root",
+                "--direction",
+                direction,
+            ])
+            .expect("parses");
+            dispatch_sync(
+                &parsed.command,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let here = std::fs::read(Path::new(&local_dir).join("f1.txt")).expect("f1.txt");
+        (code, here)
+    }
+
+    /// An upload cut on the first attempt left half of the file on the server,
+    /// dated now. The second attempt read it as the newer copy, downloaded it
+    /// over the local file and exited 0: the original was gone on both sides.
+    /// It uploads the file again instead, and with `--immutable` it names it.
+    #[test]
+    fn a_two_way_sync_does_not_download_the_partial_it_left() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, immutable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("pooled {pooled}, immutable {immutable}");
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .session_kills
+                .insert("/root/f1.txt".to_string(), 1);
+            let (code, here) = sync_older_f1_with_retries(&state, "both", pooled, immutable);
+            let st = state.lock().unwrap();
+            assert_eq!(here, b"file 1", "{case}: the local file: {:?}", st.served);
+            let (expected_code, there): (i32, &[u8]) = if immutable {
+                (4, b"fil")
+            } else {
+                (0, b"file 1")
+            };
+            assert_eq!(code, expected_code, "{case}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], there, "{case}");
+        }
+    }
+
+    /// The partial of an earlier command, which this one knows nothing about:
+    /// it comes down as the newer copy, once, and the local file is kept and
+    /// named. Asked for by hand, with `--direction download`, it replaces it.
+    #[test]
+    fn a_two_way_sync_keeps_the_file_an_earlier_command_cut() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            for (direction, expected) in [("both", "file 1"), ("download", "fil")] {
+                let case = format!("{direction}, pooled {pooled}");
+                let state = WorkerFake::state();
+                let partial = b"fil".to_vec();
+                state
+                    .lock()
+                    .unwrap()
+                    .files
+                    .insert("/root/f1.txt".to_string(), partial);
+                let (code, here) = sync_older_f1_with_retries(&state, direction, pooled, false);
+                let st = state.lock().unwrap();
+                assert_eq!(here, expected.as_bytes(), "{case}: {:?}", st.served);
+                assert_eq!(code == 0, direction == "download", "{case}: code {code}");
+                assert_eq!(st.files["/root/f1.txt"], b"fil", "{case}");
+                let tries = st.served.iter().filter(|(_, p)| p == "/root/f1.txt");
+                assert_eq!(tries.count(), 1, "{case}: a retry gives the same answer");
+            }
+        }
+    }
+
+    /// Only what this command left is taken so: a file that someone really
+    /// shortened on the server still comes down, whatever else is retried.
+    #[test]
+    fn a_two_way_sync_still_downloads_a_file_shortened_on_the_server() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/root/f1.txt".to_string(), b"new".to_vec());
+                st.session_kills.insert("/root/f2.txt".to_string(), 1);
+            }
+            let (code, here) = sync_older_f1_with_retries(&state, "both", pooled, false);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(here, b"new", "pooled {pooled}");
+            assert_eq!(st.files["/root/f1.txt"], b"new", "pooled {pooled}");
+            assert_eq!(st.files["/root/f2.txt"], b"file 2", "pooled {pooled}");
+        }
+    }
+
+    /// Only what this command left is refused: an empty file that was on the
+    /// server before it is still skipped, as its size cannot be read on FTP.
+    #[test]
+    fn sync_immutable_still_skips_an_empty_file_that_was_there_before() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for pooled in [false, true] {
+            let state = WorkerFake::state();
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/root/f1.txt".to_string(), Vec::new());
+            let code = sync_with_retries_on_ftp(&state, pooled, true);
+            let st = state.lock().unwrap();
+            assert_eq!(code, 0, "pooled {pooled}: {:?}", st.served);
+            assert_eq!(st.files["/root/f1.txt"], b"", "pooled {pooled}");
+            assert_eq!(st.files.len(), 5, "pooled {pooled}: the rest went up");
+        }
+    }
+
+    /// The refusal names the file, from the listing and from the stat of
+    /// `--no-traverse`, and touches no other file.
+    #[tokio::test]
+    async fn sync_immutable_names_the_file_an_earlier_attempt_failed_on() {
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.kind = Some(ProviderType::Ftp);
+            st.unreadable_sizes = true;
+            for name in ["cut.txt", "old.txt"] {
+                st.files.insert(format!("/root/{name}"), Vec::new());
+            }
+        }
+        let mut provider = WorkerFake::held(&state);
+        let mut cli = test_cli();
+        cli.immutable = true;
+        PUT_RUN
+            .scope(Arc::new(PutRun::default()), async {
+                put_run_note_incomplete("/root/cut.txt");
+                let cut =
+                    sync_immutable_refusal(&cli, provider.as_ref(), "/root/cut.txt", 0, Some(9))
+                        .expect("refused");
+                assert_eq!(cut, left_incomplete_refusal("/root/cut.txt"));
+                assert!(cut.contains("/root/cut.txt"), "{cut}");
+                assert_eq!(
+                    sync_immutable_refusal(&cli, provider.as_ref(), "/root/old.txt", 0, Some(9)),
+                    None
+                );
+                let sweep = no_traverse_stat_sweep(
+                    provider.as_mut(),
+                    &cli,
+                    "/root",
+                    vec!["cut.txt", "old.txt"],
+                    |_| 9,
+                )
+                .await;
+                assert_eq!(sweep.refusals, vec![cut]);
+                assert_eq!(sweep.skipped_immutable, 1);
+                assert!(sweep.survivors.is_empty(), "{:?}", sweep.survivors);
+            })
+            .await;
+    }
+
     #[test]
     fn probe_contract_cli_imagekit_plain_put_and_put_r_keep_uploading() {
         let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
@@ -117087,10 +117715,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         remote_batch(&state);
         let local_base = dir.path().join("globbed").to_string_lossy().into_owned();
         let code = run_on_fake(&state, || async {
-            cmd_get_glob(
+            cmd_get(
                 "memory://",
                 "/root/*.txt",
                 Some(&local_base),
+                false,
+                1,
+                false,
                 &cli,
                 OutputFormat::Text,
                 Arc::new(AtomicBool::new(false)),
@@ -117102,6 +117733,225 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(st.served.len(), 5);
         assert!(st.dials <= 2, "get glob dials: {}", st.dials);
         assert_eq!(local_files(&dir.path().join("globbed")), 5);
+    }
+
+    /// Runs a single `get` on the fake and gives its exit code.
+    fn get_on_fake(state: &Arc<Mutex<WorkerFakeState>>, remote: &str, local: &str) -> i32 {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        run_on_fake(state, || async {
+            cmd_get(
+                "memory://",
+                remote,
+                Some(local),
+                false,
+                1,
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    /// Runs a single `put` on the fake and gives its exit code.
+    #[cfg(unix)]
+    fn put_on_fake(state: &Arc<Mutex<WorkerFakeState>>, local: &Path, remote: &str) -> i32 {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let local = local.to_string_lossy().into_owned();
+        run_on_fake(state, || async {
+            cmd_put(
+                "memory://",
+                &local,
+                Some(remote),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    #[cfg(unix)]
+    fn remote_names(state: &Arc<Mutex<WorkerFakeState>>) -> Vec<String> {
+        let mut names: Vec<String> = state.lock().unwrap().files.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// `get` of a file whose name holds `?`, `*` or `[`: read as a pattern it
+    /// was not found, or it brought other files along, and the destination
+    /// became a folder.
+    #[test]
+    fn get_takes_the_file_named_exactly_like_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for name in ["a?.txt", "a?[b].txt", "a*.txt", "a?[.txt"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let state = WorkerFake::state();
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert(format!("/root/{name}"), b"exact".to_vec());
+                st.files.insert("/root/ab.txt".into(), b"other".to_vec());
+            }
+            let target = dir.path().join("saved.txt");
+            let code = get_on_fake(&state, &format!("/root/{name}"), &target.to_string_lossy());
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(
+                std::fs::read(&target).ok(),
+                Some(b"exact".to_vec()),
+                "{name}"
+            );
+            assert_eq!(local_files(dir.path()), 1, "{name}: only that file");
+            assert_eq!(state.lock().unwrap().dials, 0, "{name}: one connection");
+        }
+    }
+
+    /// The same when it is the only file: `[a]` read as a pattern did not match
+    /// the name it stands in, and the command said "no files matching".
+    #[test]
+    fn get_finds_a_lone_file_whose_name_reads_as_another_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/a?[a].txt".into(), b"exact".to_vec());
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/root/a?[a].txt", &target.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&target).ok(), Some(b"exact".to_vec()));
+    }
+
+    /// A folder that cannot be listed ends the `get` with that error: it does
+    /// not count as "no file has this name", and nothing is downloaded.
+    #[test]
+    fn get_of_a_pattern_stops_when_the_folder_cannot_be_listed() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/root/a?.txt".into(), b"exact".to_vec());
+            st.files.insert("/root/ab.txt".into(), b"other".to_vec());
+            st.refuse_list = true;
+        }
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/root/a?.txt", &target.to_string_lossy());
+        assert_eq!(
+            code,
+            provider_error_to_exit_code(&ProviderError::PermissionDenied(String::new()))
+        );
+        assert_eq!(local_files(dir.path()), 0);
+        assert!(
+            state.lock().unwrap().served.is_empty(),
+            "nothing downloaded"
+        );
+    }
+
+    /// Without a file of that name it is still a pattern.
+    #[test]
+    fn get_without_an_exact_name_still_matches_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        remote_batch(&state);
+        let into = dir.path().join("into");
+        let code = get_on_fake(&state, "/root/f?.txt", &into.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(local_files(&into), 5);
+    }
+
+    /// Only the last part of the path is a pattern: a `?` in a folder name
+    /// turned the local file name into a folder.
+    #[test]
+    fn get_reads_a_folder_name_literally() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/what?/f.txt".into(), b"exact".to_vec());
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/what?/f.txt", &target.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&target).ok(), Some(b"exact".to_vec()));
+    }
+
+    /// The same for `put`. Windows allows neither `?` nor `*` in a name.
+    #[cfg(unix)]
+    #[test]
+    fn put_takes_the_file_named_exactly_like_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for name in ["a?.txt", "a?[b].txt", "a*.txt", "a?[.txt"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join(name), b"exact").unwrap();
+            std::fs::write(dir.path().join("ab.txt"), b"other").unwrap();
+            let state = WorkerFake::state();
+            let code = put_on_fake(&state, &dir.path().join(name), "/root/saved.txt");
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(remote_names(&state), ["/root/saved.txt"], "{name}");
+            assert_eq!(
+                state.lock().unwrap().files["/root/saved.txt"],
+                b"exact",
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_finds_a_lone_file_whose_name_reads_as_another_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("a?[a].txt"), b"exact").unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &dir.path().join("a?[a].txt"), "/root/saved.txt");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/saved.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_without_an_exact_name_still_matches_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["ab.txt", "ac.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        // A folder with the name of the pattern is not a file to upload.
+        std::fs::create_dir(dir.path().join("a?.txt")).unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &dir.path().join("a?.txt"), "/root");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/ab.txt", "/root/ac.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_reads_a_folder_name_literally() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("what?");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("f.txt"), b"exact").unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &folder.join("f.txt"), "/root/saved.txt");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/saved.txt"]);
     }
 
     /// H4 (4.2.1 review): Ctrl-C during `get -r`, `put -r` or a glob `get` /
@@ -117141,10 +117991,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let (state, cancelled) = interrupted(true);
         let into = dir.path().join("got-glob").to_string_lossy().into_owned();
         let code = run_on_fake(&state, || {
-            cmd_get_glob(
+            cmd_get(
                 "memory://",
                 "/root/*.txt",
                 Some(&into),
+                false,
+                1,
+                false,
                 &cli,
                 OutputFormat::Json,
                 cancelled,
@@ -126453,6 +127306,138 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .expect("checksum test thread")
             .join()
             .expect("checksum test completed");
+    }
+
+    /// `--checksum` against a backend that gives no checksum compares by size,
+    /// and has to say so: "Differ: 0" alone reads as verified content. As in
+    /// `sync`, the text output says it in one line per run and the JSON
+    /// document in its `checksum` object. The line is absent when every pair
+    /// had its checksum, when there is nothing to compare and when no checksum
+    /// was asked for. Counts and exit code do not change.
+    #[test]
+    fn a_checksum_check_says_when_it_could_only_compare_sizes() {
+        const CHILD: &str = "AEROFTP_TEST_CHECKSUM_FALLBACK_NOTE";
+        if let Ok(run) = std::env::var(CHILD) {
+            let (mode, json) = run.split_once('/').expect("mode/format");
+            let format = if json == "json" {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            };
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            let files: &[(&str, u64)] = if mode == "empty" {
+                &[]
+            } else {
+                &[("a.txt", 4), ("b.txt", 4)]
+            };
+            let mut remote = MemTreeProvider::root_files(files);
+            for (name, size) in files {
+                fixture.local_file(name, *size as usize);
+                if mode == "verified" {
+                    let digest = hash_file_streaming_algo(
+                        HashAlgorithm::Sha256,
+                        &Path::new(&local).join(name),
+                    )
+                    .expect("local digest");
+                    remote.checksums.insert(
+                        format!("/root/{name}"),
+                        HashMap::from([("sha256".to_string(), digest)]),
+                    );
+                }
+            }
+            let cli = Cli {
+                quiet: mode == "quiet",
+                ..test_cli()
+            };
+            let code = if mode == "reconcile" {
+                run_against_remote(remote, || {
+                    cmd_reconcile(
+                        "memory://",
+                        &local,
+                        "/root",
+                        true,
+                        false,
+                        &[],
+                        ReconcileFormat::Summary,
+                        &cli,
+                        format,
+                    )
+                })
+            } else {
+                let checksum = mode != "not-asked";
+                run_against_remote(remote, || {
+                    cmd_check("memory://", &local, "/root", checksum, false, &cli, format)
+                })
+            };
+            assert_eq!(code, 0, "{run}: matching trees still exit 0");
+            return;
+        }
+        let stderr_and_stdout = |run: &str| {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::a_checksum_check_says_when_it_could_only_compare_sizes",
+                    "--nocapture",
+                ])
+                .env(CHILD, run)
+                .output()
+                .expect("run the check fixture");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{run} fixture failed: {stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            (stderr, stdout)
+        };
+        let note = "Note: --checksum: 2 file(s) of the same size have no checksum both sides can compute; compared by size";
+        let notes = |stderr: &str| {
+            let lines: Vec<String> = stderr
+                .lines()
+                .filter(|line| line.contains("Note: --checksum"))
+                .map(str::to_string)
+                .collect();
+            lines
+        };
+
+        // The mode, the files on each side, whether the text output owes the
+        // note, and the JSON `checksum` object as (compared, unverifiable).
+        for (mode, files, noted, summary) in [
+            ("no-checksums", 2, true, Some((0, 2))),
+            ("quiet", 2, false, Some((0, 2))),
+            ("verified", 2, false, Some((2, 0))),
+            ("empty", 0, false, Some((0, 0))),
+            ("not-asked", 2, false, None),
+        ] {
+            let (stderr, _) = stderr_and_stdout(&format!("{mode}/text"));
+            assert!(
+                stderr.contains(&format!("Match: {files}  Differ: 0")),
+                "{mode} stderr: {stderr}"
+            );
+            let expected = if noted {
+                vec![note.to_string()]
+            } else {
+                vec![]
+            };
+            assert_eq!(notes(&stderr), expected, "{mode} stderr: {stderr}");
+
+            let (stderr, stdout) = stderr_and_stdout(&format!("{mode}/json"));
+            assert!(notes(&stderr).is_empty(), "{mode} JSON stderr: {stderr}");
+            let (Some(start), Some(end)) = (stdout.find('{'), stdout.rfind('}')) else {
+                panic!("{mode} printed no JSON document: {stdout}");
+            };
+            let doc: serde_json::Value =
+                serde_json::from_str(&stdout[start..=end]).expect("the check document");
+            assert_eq!(doc["status"], "ok", "{mode}: {doc}");
+            assert_eq!(doc["match_count"], files, "{mode}: {doc}");
+            assert_eq!(doc["differ_count"], 0, "{mode}: {doc}");
+            let expected = summary.map(|(compared, unverifiable)| {
+                serde_json::json!({ "compared": compared, "unverifiable": unverifiable })
+            });
+            assert_eq!(doc.get("checksum"), expected.as_ref(), "{mode}: {doc}");
+        }
+
+        // `reconcile --checksum` decides the same way and says the same line.
+        let (stderr, _) = stderr_and_stdout("reconcile/text");
+        assert_eq!(notes(&stderr), vec![note.to_string()], "stderr: {stderr}");
     }
 
     /// Complete scans of matching trees still report `ok` and exit 0.

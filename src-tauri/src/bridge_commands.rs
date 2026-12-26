@@ -2714,10 +2714,11 @@ async fn export_bridge_profiles_for_owner(
                         continue;
                     }
                 };
-                // rclone opens it through an alias written from this option. A
-                // folder is no secret: it goes out without credentials and
-                // with the vault locked too.
-                if source == "rclone" && matches!(proto.as_str(), "kdrive" | "dosya") {
+                // rclone opens it through an alias written from this option,
+                // for the protocols the shared function names (the CLI export
+                // calls the same one). A folder is no secret: it goes out
+                // without credentials and with the vault locked too.
+                if source == "rclone" {
                     let mut opts = filled_entry.get("options").cloned();
                     let start = filled_entry.get("initialPath").and_then(|v| v.as_str());
                     inject_rclone_path_export_options(&mut opts, &proto, start);
@@ -3828,6 +3829,45 @@ mod tests {
                 "the start folder is missing: {case}: {conf}"
             );
             assert_eq!(conf.contains("fixture-token"), credentials, "{case}");
+        }
+    }
+
+    /// Every path-rooted protocol carries its start folder, not only the
+    /// native drives: an SFTP, FTP, FTPS or WebDAV profile used to be exported
+    /// as a remote that opens at its root.
+    #[tokio::test]
+    async fn a_server_start_folder_is_exported_for_every_path_rooted_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        for (proto, remote) in [
+            ("sftp", "sftp:/docs"),
+            ("ftp", "ftp:docs"),
+            ("ftps", "ftps:docs"),
+            ("webdav", "webdav:docs"),
+        ] {
+            let servers = json!([{
+                "id": proto, "name": proto, "host": "nas.example.test", "port": 443,
+                "username": "u", "protocol": proto, "initialPath": "/docs"
+            }])
+            .to_string();
+            for credentials in [false, true] {
+                let path = dir.path().join(format!("{proto}-{credentials}.conf"));
+                let out = export_bridge_profiles(
+                    "rclone",
+                    &servers,
+                    credentials,
+                    &path.to_string_lossy(),
+                    None,
+                    |_, _| Some("fixture-password".to_string()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out["exported"], 1, "{proto}: {out}");
+                let conf = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    conf.contains(&format!("type = alias\nremote = {remote}\n")),
+                    "the start folder is missing: {proto}, credentials {credentials}: {conf}"
+                );
+            }
         }
     }
 

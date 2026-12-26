@@ -7,6 +7,7 @@ import { CloudPairsEditor } from './CloudPairsEditor';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), profiles: vi.fn(async () => [] as unknown[]) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 // The values a message carries are rendered after its key, so a test sees them.
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string, values?: Record<string, unknown>) => values ? `${key} ${Object.values(values).join(' ')}` : key }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: () => mocks.profiles() }));

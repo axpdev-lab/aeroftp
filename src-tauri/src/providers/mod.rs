@@ -867,7 +867,7 @@ mod version_class_guards {
             ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
             ("proton_native/client.rs", "client_uid_in", "a setting"),
             ("proton_native/provider.rs", "download", "its partial"),
-            ("seen_local.rs", "create", "the compress overlay, as before"),
+            ("seen_local.rs", "create", "the file, with `--inplace`"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
         let mut folders = vec![root.clone()];

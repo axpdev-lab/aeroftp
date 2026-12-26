@@ -152,6 +152,22 @@ fn set_aside_as_conflict(local_path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// Archive to `.aeroversions/` the file a finished download is about to replace,
+/// and return the copy. Best-effort: a failed archive is logged, not fatal.
+fn archive_before_replacing(config: &CloudConfig, local_path: &Path) -> Option<PathBuf> {
+    let versioning = crate::sync_versioning::SyncVersioning::new(
+        &config.local_folder,
+        config.versioning_strategy.clone(),
+    );
+    if !versioning.is_enabled() || !local_path.exists() {
+        return None;
+    }
+    versioning
+        .archive(local_path)
+        .inspect_err(|e| tracing::warn!("Versioning archive failed: {}", e))
+        .ok()
+}
+
 /// Archive a local file to `.aeroversions/` before a sync deletes it, mirroring
 /// the archive-before-overwrite path. Without this, a delete propagated from a
 /// remote-side disappearance (`SyncAction::DeleteLocal`) was permanent, while an
@@ -202,6 +218,10 @@ pub struct SkippedEntry {
     /// than once: no copy was compared, so the pair cannot be called identical.
     #[serde(default)]
     pub left_out: bool,
+    /// Something to sync that this cycle left for a later one: the two sides
+    /// still differ. Not set for what a stop of the user held back.
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 impl SkippedEntry {
@@ -213,6 +233,7 @@ impl SkippedEntry {
             is_dir: is_dir.unwrap_or(false),
             needs_review: false,
             left_out: true,
+            deferred: false,
         }
     }
 
@@ -589,10 +610,13 @@ pub struct CloudService {
     keepboth_restored: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Runs between the archiving of a local file and its deletion or the
-    /// download that replaces it.
+    /// Runs between the archiving of a local file and its deletion or its
+    /// replacement by a finished download.
     #[cfg(test)]
     after_local_archive: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs before the last look at a destination ahead of its download.
+    #[cfg(test)]
+    before_download_check: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs between the read of the index and the save of its takeover.
     #[cfg(test)]
     before_takeover: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -860,6 +884,8 @@ impl CloudService {
             before_keepboth_rename: None,
             #[cfg(test)]
             after_local_archive: None,
+            #[cfg(test)]
+            before_download_check: None,
             #[cfg(test)]
             before_takeover: None,
             #[cfg(test)]
@@ -1842,11 +1868,15 @@ impl CloudService {
         self.reconcile_fallback_preserved_backups(config, true)
     }
 
-    pub(super) fn emit_completion_events(
+    /// `all_compared`: see [`Self::cycle_payload`]; `settled`: see
+    /// [`Self::report_cycle`].
+    pub(super) async fn emit_completion_events(
         &self,
         config: &CloudConfig,
         result: &SyncOperationResult,
         complete: bool,
+        all_compared: bool,
+        settled: Vec<String>,
     ) {
         let Some(app) = &self.app_handle else {
             return;
@@ -1867,10 +1897,11 @@ impl CloudService {
                 serde_json::json!({ "preservedBackups": items }),
             );
         }
-        let _ = app.emit(
-            "cloud_sync_complete",
-            Self::completion_payload(config, result, complete, &preserved),
-        );
+        let mut payload = self
+            .cycle_payload(config, result, complete, all_compared, &preserved)
+            .await;
+        payload["settled_paths"] = settled.into();
+        let _ = app.emit("cloud_sync_complete", payload);
     }
 
     pub(crate) fn take_preserved_backups(&self) -> Vec<(String, String)> {
@@ -2082,12 +2113,31 @@ impl CloudService {
             .map_err(|e| format!("Download failed: cannot prepare the download: {e}"))
     }
 
+    /// Whether a two-way cycle downloads `row` only because the copy of the
+    /// server is the newer one. With a baseline that says the local file did not
+    /// change since, that copy is a change made there, never a cut upload.
+    fn server_won_as_newer(config: &CloudConfig, row: &FileComparison) -> bool {
+        config.sync_direction == CompareDirection::Bidirectional
+            && match row.status {
+                SyncStatus::RemoteNewer => !row.previously_synced,
+                SyncStatus::Conflict | SyncStatus::SizeMismatch => {
+                    matches!(config.conflict_strategy, ConflictStrategy::PreferNewer)
+                }
+                _ => false,
+            }
+    }
+
     /// Put the finished download `staged` at `local_path`, with the remote
     /// time, so the next cycle reads the two sides as the same. The time goes
     /// on before the move: after it, a file saved here since would get it. A
-    /// destination that is no longer `before` is kept, and the row withheld:
+    /// destination that is no longer `before`, or that `staged` is only the
+    /// beginning of ([`Self::server_won_as_newer`]), is kept, and the row withheld:
     /// the next cycle decides with a new scan. One-way Update asks for a
     /// review, as for any destination changed after the scan.
+    ///
+    /// The file replaced is archived here, once the download has succeeded: one
+    /// that fails in every cycle would leave a whole copy each time. Archiving a
+    /// large file takes time, so the move looks at the destination after it.
     fn place_download(
         &self,
         config: &CloudConfig,
@@ -2100,9 +2150,28 @@ impl CloudService {
             staged,
             row.remote_info.as_ref().and_then(|remote| remote.modified),
         );
-        let placed = download_stage::publish(staged, local_path, before);
+        let only_its_beginning = Self::server_won_as_newer(config, row)
+            && crate::providers::seen_local::is_only_its_beginning(staged, local_path);
+        let archived = if !only_its_beginning && before.is_still_at(local_path) {
+            archive_before_replacing(config, local_path)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.after_local_archive {
+            hook();
+        }
+        let placed = if only_its_beginning {
+            Ok(false)
+        } else {
+            download_stage::publish(staged, local_path, before)
+        };
         if !matches!(placed, Ok(true)) {
             let _ = std::fs::remove_file(staged);
+            // The same file is still there: its copy would only pile up.
+            if let Some(copy) = archived.filter(|_| before.is_still_at(local_path)) {
+                let _ = std::fs::remove_file(copy);
+            }
         }
         if placed.map_err(|e| format!("Download failed: {e}"))? {
             self.note_local_mutation();
@@ -2115,7 +2184,14 @@ impl CloudService {
                 "Destination changed during the download; kept for review in AeroSync",
             ));
         }
-        Ok(self.withhold_update(row, "Changed during the download; kept for the next cycle"))
+        Ok(self.withhold_update(
+            row,
+            if only_its_beginning {
+                "The server copy is only the beginning of this file; kept for the next cycle"
+            } else {
+                "Changed during the download; kept for the next cycle"
+            },
+        ))
     }
 
     /// Note that the file at `path` was kept from the download of `row`
@@ -4514,9 +4590,22 @@ impl CloudService {
         // A failed `cd` is not proof the folder is absent (a timeout, a denial),
         // and the preview below reads "absent" as a complete, empty remote. So a
         // `cd` error is settled by `exists`, which answers false only for a
-        // NotFound; one that cannot answer either stops the plan.
+        // NotFound; one that cannot answer either stops the plan. On S3 `exists`
+        // asks for an object of that name, which a folder with files does not
+        // have, so there the error of `cd` decides by itself.
         let remote_present = match provider.cd(&config.remote_folder).await {
             Ok(()) => true,
+            Err(ProviderError::NotFound(_))
+                if provider.provider_type() == crate::providers::ProviderType::S3 =>
+            {
+                false
+            }
+            Err(cd_error) if provider.provider_type() == crate::providers::ProviderType::S3 => {
+                return Err(format!(
+                    "Cannot open remote folder {}: {cd_error}",
+                    config.remote_folder
+                ))
+            }
             Err(cd_error) => match provider.exists(&config.remote_folder).await {
                 Ok(present) => present,
                 Err(e) => {
@@ -5099,6 +5188,7 @@ impl CloudService {
         let mut last_status_update = std::time::Instant::now();
         let status_interval = std::time::Duration::from_millis(500);
         let mut ahead = bulk::BulkAhead::new(plan.update_policy);
+        let mut all_compared = true;
         for (index, comparison) in comparisons.iter().enumerate() {
             // Update progress (throttled)
             let is_last = index == comparisons.len() - 1;
@@ -5149,6 +5239,7 @@ impl CloudService {
                         result
                             .errors
                             .push("Sync aborted: re-authorization required".to_string());
+                        all_compared = false;
                         break;
                     }
                 }
@@ -5170,6 +5261,9 @@ impl CloudService {
             Ok(())
         }) {
             tracing::warn!("Failed to persist cloud last_sync: {e}");
+        }
+        if let Err(e) = crate::cloud_pairs::record_last_sync(&config, now) {
+            tracing::warn!("Failed to persist the last sync of a folder pair: {e}");
         }
 
         // Persist the post-sync baseline (index) for delete propagation on next cycles.
@@ -5220,12 +5314,15 @@ impl CloudService {
             .await;
         }
 
-        // Emit sync complete + preserved backup recovery events (including Sync Now).
-        self.emit_completion_events(
+        self.report_cycle(
             &config,
             &result,
+            comparisons.iter().map(|c| &*c.relative_path).collect(),
+            Vec::new(),
             plan.inventory_complete && result.errors.is_empty(),
-        );
+            all_compared && plan.inventory_complete,
+        )
+        .await;
 
         Ok(result)
     }
@@ -5246,6 +5343,49 @@ impl CloudService {
         }
     }
 
+    /// Keep what the cycle left open for the next start of the app, then tell
+    /// the window how it ended. `settled`: the files a quick pass read and found
+    /// the same on both sides, or gone from both.
+    async fn report_cycle(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        paths: std::collections::HashSet<&str>,
+        settled: Vec<String>,
+        complete: bool,
+        all_compared: bool,
+    ) {
+        let conflicts = self
+            .conflicts
+            .read()
+            .await
+            .iter()
+            .map(|c| c.relative_path.clone())
+            .collect();
+        crate::cloud_open_items::record(
+            config,
+            result,
+            &paths,
+            &settled,
+            conflicts,
+            complete,
+            all_compared,
+        );
+        self.emit_completion_events(config, result, complete, all_compared, settled)
+            .await;
+    }
+
+    /// The pair of `config`, as the event that ends its cycles names it.
+    pub(crate) fn review_scope(config: &CloudConfig) -> String {
+        serde_json::json!([
+            config.server_profile_id,
+            config.server_profile,
+            config.local_folder,
+            config.remote_folder
+        ])
+        .to_string()
+    }
+
     /// Scope review inventory to one pair; partial watcher events cannot clear other warnings.
     pub(crate) fn completion_payload(
         config: &CloudConfig,
@@ -5254,14 +5394,7 @@ impl CloudService {
         preserved_backups: &[(String, String)],
     ) -> serde_json::Value {
         let mut value = serde_json::json!(result);
-        value["review_scope"] = serde_json::json!([
-            config.server_profile_id,
-            config.server_profile,
-            config.local_folder,
-            config.remote_folder
-        ])
-        .to_string()
-        .into();
+        value["review_scope"] = Self::review_scope(config).into();
         value["review_inventory_complete"] = serde_json::json!(complete);
         if !preserved_backups.is_empty() {
             let items: Vec<serde_json::Value> = preserved_backups
@@ -5275,6 +5408,28 @@ impl CloudService {
                 .collect();
             value["preserved_backups"] = serde_json::Value::Array(items);
         }
+        value
+    }
+
+    /// [`Self::completion_payload`] with the files the cycle left as conflicts,
+    /// by name: the panel keeps those of each pair until they are settled.
+    /// `all_compared`: the cycle went through the whole pair, on listings with
+    /// nothing missing, so a file it does not name is no conflict any more.
+    async fn cycle_payload(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        complete: bool,
+        all_compared: bool,
+        preserved_backups: &[(String, String)],
+    ) -> serde_json::Value {
+        let mut value = Self::completion_payload(config, result, complete, preserved_backups);
+        let conflicts = self.conflicts.read().await;
+        value["conflict_paths"] = conflicts
+            .iter()
+            .map(|conflict| conflict.relative_path.as_str())
+            .collect();
+        value["conflicts_complete"] = all_compared.into();
         value
     }
 
@@ -5329,6 +5484,10 @@ impl CloudService {
                 let needs_review = UpdatePolicy::untracked_destination(config, comparison)
                     || changed_reason.is_some()
                     || runtime_reason.as_ref().is_some_and(|(_, review)| *review);
+                let deferred = !needs_review
+                    && runtime_reason
+                        .as_ref()
+                        .is_some_and(|(reason, _)| reason != Self::STOPPED_BEFORE_DELETE);
                 let reason = if let Some((reason, _)) = runtime_reason {
                     reason
                 } else if let Some(reason) = changed_reason {
@@ -5347,6 +5506,7 @@ impl CloudService {
                     is_dir: comparison.is_dir,
                     needs_review,
                     left_out: false,
+                    deferred,
                 });
             }
             SyncAction::AskUser => {}
@@ -6322,6 +6482,9 @@ impl CloudService {
         false
     }
 
+    const STOPPED_BEFORE_DELETE: &'static str =
+        "AeroCloud was stopped before this delete; kept for the next cycle";
+
     /// True, and the delete withheld, when AeroCloud was stopped after this
     /// cycle began ([`StopSignal`]): a file deleted once AeroCloud reads as
     /// stopped is the user's own, on that side alone. Its baseline entry stays, so the next
@@ -6329,10 +6492,7 @@ impl CloudService {
     fn withhold_delete_after_stop(&self, comparison: &FileComparison) -> bool {
         let stopped = self.stop.as_ref().is_some_and(|stopped| stopped());
         if stopped {
-            self.withhold_update(
-                comparison,
-                "AeroCloud was stopped before this delete; kept for the next cycle",
-            );
+            self.withhold_update(comparison, Self::STOPPED_BEFORE_DELETE);
         }
         stopped
     }
@@ -6708,19 +6868,6 @@ impl CloudService {
                     {
                         return Ok(SyncAction::Skip);
                     }
-                    // Archive existing file before overwrite (versioning)
-                    if local_path.exists() {
-                        let versioning = crate::sync_versioning::SyncVersioning::new(
-                            &config.local_folder,
-                            config.versioning_strategy.clone(),
-                        );
-                        if versioning.is_enabled() {
-                            if let Err(e) = versioning.archive(&local_path) {
-                                tracing::warn!("Versioning archive failed: {}", e);
-                            }
-                        }
-                    }
-
                     // Ensure parent directory exists
                     if let Some(parent) = local_path.parent() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -6733,10 +6880,10 @@ impl CloudService {
                     }
 
                     #[cfg(test)]
-                    if let Some(hook) = &self.after_local_archive {
+                    if let Some(hook) = &self.before_download_check {
                         hook();
                     }
-                    // Read last: archiving a large file takes time.
+                    // Read last, right before the download.
                     if !self.download_may_replace(config, comparison, &local_path)? {
                         return Ok(SyncAction::Skip);
                     }
@@ -7468,9 +7615,23 @@ pub struct ManualSyncOutcome {
     pub result: SyncOperationResult,
     pub preserved_backups: Vec<(String, String)>,
     pub wrote_local_files: bool,
+    /// See [`PairCycleReport::has_pending_reconciliation`].
+    pub has_pending_reconciliation: bool,
     /// See [`PairCycleReport::needs_retry_full_scan`].
     pub needs_retry_full_scan: bool,
     pub scheduler_key: String,
+}
+
+impl ManualSyncOutcome {
+    /// Whether the Explorer states changed, for a background cycle to publish:
+    /// files were synced, or something was left out or in conflict, and the
+    /// main folder is not synced any more.
+    fn leaves_badges_to_confirm(&self) -> bool {
+        self.wrote_local_files
+            || self.result.uploaded > 0
+            || self.result.conflicts > 0
+            || self.has_pending_reconciliation
+    }
 }
 
 pub async fn sync_one_config(
@@ -7509,7 +7670,7 @@ pub async fn sync_one_config_detailed(
     );
     let outcome = sync_opened_config_detailed(config, opened, app, false, stop).await?;
     if outcome.result.errors.is_empty() && !outcome.needs_retry_full_scan {
-        scan.complete(outcome.wrote_local_files || outcome.result.uploaded > 0);
+        scan.complete(outcome.leaves_badges_to_confirm());
     }
     Ok(outcome)
 }
@@ -7572,6 +7733,7 @@ async fn sync_opened_config_detailed(
             svc.take_merged_preserved_backups(&config)
         },
         wrote_local_files: !dry_run && svc.take_wrote_local_files(),
+        has_pending_reconciliation: !dry_run && svc.take_pending_reconciliation(),
         needs_retry_full_scan: svc.take_needs_retry_full_scan(),
         scheduler_key,
     })
@@ -14948,6 +15110,8 @@ pub(crate) mod baseline_tests {
         fail_upload: bool,
         fail_upload_path: Option<String>,
         fail_stat_path: Option<String>,
+        /// What opening any folder answers instead.
+        fail_cd: Option<fn() -> ProviderError>,
         stat_calls: Vec<String>,
         scan_floor: Option<Duration>,
         /// The login folder the provider recorded at connect, as FTP keeps
@@ -15052,6 +15216,9 @@ pub(crate) mod baseline_tests {
             Ok(self.cwd.clone())
         }
         async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+            if let Some(error) = self.fail_cd {
+                return Err(error());
+            }
             self.cwd = path.trim_end_matches('/').to_string();
             Ok(())
         }
@@ -15243,6 +15410,80 @@ pub(crate) mod baseline_tests {
                     five_minutes,
                 )
             );
+        });
+    }
+
+    /// On the Store build a "Sync now" that syncs nothing, but leaves an item
+    /// out or a conflict open, asks the background cycle for one scan. That scan
+    /// finds the same and answers the request: no other one follows.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_sync_now_that_leaves_something_open_asks_for_one_scan() {
+        use crate::cloud_scan_schedule::{ledger, ManualFullScan};
+        with_scratch_index(async {
+            for (case, asks) in [("quiet", false), ("left out", true), ("conflict", true)] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = setup_config(local.path(), Some("one"));
+                synced_in_setup(&mut provider, local.path(), Some("one"), &["both.txt"]).await;
+                if case == "left out" {
+                    std::fs::create_dir(local.path().join("linked")).unwrap();
+                    provider.links = vec![GONE_REMOTE.into(), format!("{GONE_REMOTE}/linked")];
+                    provider.put(&format!("{GONE_REMOTE}/linked/f"), b"behind the link");
+                }
+                if case == "conflict" {
+                    let here = local.path().join("both.txt");
+                    std::fs::write(&here, b"edited here").unwrap();
+                    stamp(&here, 1_900_000_000);
+                    let later = chrono::DateTime::from_timestamp(1_924_992_000, 0).unwrap();
+                    let there = format!("{GONE_REMOTE}/both.txt");
+                    provider.put_at(&there, b"edited there too", later);
+                }
+                let opened = ConnectedCloudProvider {
+                    provider: Box::new(provider),
+                    identity: None,
+                    endpoint: None,
+                    account: None,
+                    saved_folder: None,
+                    dav_folder: None,
+                };
+                let key = opened.scheduler_key(&config);
+                let scan = ManualFullScan::start(&key, true);
+                let outcome = sync_opened_config_detailed(config, opened, None, false, None)
+                    .await
+                    .unwrap();
+                let result = &outcome.result;
+                assert!(result.errors.is_empty(), "{case}: {:?}", result.errors);
+                assert_eq!((result.uploaded, result.downloaded), (0, 0), "{case}");
+                assert_eq!(result.conflicts, u32::from(case == "conflict"), "{case}");
+                assert!(!outcome.needs_retry_full_scan, "{case}");
+                scan.complete(outcome.leaves_badges_to_confirm());
+                let now = std::time::Instant::now();
+                assert_eq!(ledger().pending_full_scan_due(&key, now), asks, "{case}");
+
+                let report = PairCycleReport {
+                    result: outcome.result,
+                    ran_full_scan: true,
+                    traits: None,
+                    failed_paths: Vec::new(),
+                    placed_key: key.clone(),
+                    aeroignore_snapshots: Vec::new(),
+                    verified_entries: Vec::new(),
+                    has_pending_reconciliation: outcome.has_pending_reconciliation,
+                    needs_retry_full_scan: outcome.needs_retry_full_scan,
+                    preserved_backups: Vec::new(),
+                    wrote_local_files: outcome.wrote_local_files,
+                };
+                crate::record_full_scan_report_in_ledger(
+                    &mut ledger(),
+                    &report,
+                    now,
+                    now,
+                    true,
+                    false,
+                );
+                assert!(!ledger().has_pending_full_scan(&key), "{case}: answered");
+            }
         });
     }
 
@@ -18882,6 +19123,52 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// An S3 folder that did not open and has files in it was read as absent,
+    /// as `exists` finds no object of its name: the preview showed an empty
+    /// server and every local file as new.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_s3_folder_that_does_not_open_stops_the_plan() {
+        with_scratch_index(async {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("photo"), b"same").unwrap();
+            let config = CloudConfig {
+                enabled: true,
+                local_folder: root.path().into(),
+                remote_folder: "/cloud".into(),
+                ..Default::default()
+            };
+            let mut provider = MemoryProvider {
+                kind: Some(crate::providers::ProviderType::S3),
+                ..Default::default()
+            };
+            provider.put("/cloud/photo", b"same");
+            assert!(
+                !provider.exists("/cloud").await.unwrap(),
+                "setup, no object has the folder's name"
+            );
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+
+            provider.fail_cd = Some(|| ProviderError::ServerError("503 Slow Down".into()));
+            let stopped = svc
+                .preview_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap_err();
+            assert!(
+                stopped.starts_with("Cannot open remote folder /cloud: "),
+                "{stopped}"
+            );
+
+            provider.fail_cd = Some(|| ProviderError::NotFound("/cloud".into()));
+            let preview = svc
+                .preview_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert_eq!(preview.uploaded, 1, "an absent folder starts empty");
+        });
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn update_inspects_changed_rows_not_the_unchanged_tree() {
@@ -20968,6 +21255,48 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A name this disk cannot hold (too long here; `?` or `*` on Windows) stays
+    /// on the server with what is under it, is named every cycle, and does not
+    /// stop the rest: before, only the log said that it never came down.
+    #[test]
+    fn a_name_the_disk_refuses_is_named_and_left_on_the_server() {
+        with_isolated_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let (file, folder) = ("f".repeat(300), "g".repeat(300));
+            for name in [&file, &folder] {
+                assert!(
+                    std::fs::create_dir(local.path().join(name)).is_err(),
+                    "setup: this disk refuses the name"
+                );
+            }
+            let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+            let kept = [there(&file), there(&format!("{folder}/inside.txt"))];
+            let mut provider = MemoryProvider::default();
+            for path in &kept {
+                provider.put(path, b"on the server");
+            }
+            provider.put(&there("note.txt"), b"note");
+            for cycle in 1..=2 {
+                let result =
+                    full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(result.errors.is_empty(), "{cycle}: {:?}", result.errors);
+                assert_eq!(result.deleted, 0, "{cycle}");
+                let named: Vec<&str> = result
+                    .skipped_details
+                    .iter()
+                    .filter(|entry| entry.left_out)
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                assert_eq!(named, [file.as_str(), folder.as_str()], "{cycle}");
+                let note = std::fs::read(local.path().join("note.txt"));
+                assert_eq!(note.unwrap(), b"note", "{cycle}: the rest is synced");
+                for path in &kept {
+                    assert!(provider.stored.contains_key(path), "{cycle}: {path}");
+                }
+            }
+        });
+    }
+
     /// A link to a folder on the server is not followed: what it leads to is
     /// not downloaded, and what an earlier version synced through it is not
     /// read as deleted: nothing under it is replaced, deleted or sent on either
@@ -21220,6 +21549,13 @@ pub(crate) mod baseline_tests {
                 assert!(stopped.load(Ordering::SeqCst), "{case}");
                 assert!(cycle.errors.is_empty(), "{case}: {:?}", cycle.errors);
                 assert_eq!((cycle.uploaded, cycle.deleted), (1, 0), "{case}");
+                let kept: Vec<_> = cycle
+                    .skipped_details
+                    .iter()
+                    .filter(|row| row.path == "off.txt")
+                    .map(|row| row.deferred)
+                    .collect();
+                assert_eq!(kept, [false], "{case}: the user stopped it, no warning");
                 assert_eq!(here.exists(), !deleted_locally, "{case}");
                 assert_eq!(
                     provider.stored.contains_key(&there),
@@ -21542,6 +21878,63 @@ pub(crate) mod baseline_tests {
             assert_eq!(again.conflicts, 1, "{:?}", again.errors);
             assert_eq!(std::fs::read(&here).unwrap(), b"edited here");
             assert_eq!(provider.stored[&there].0, b"edited there too");
+        });
+    }
+
+    /// The first cycle after the update that lists a link to a file with the
+    /// date of the file: the index still has the link's own, later date. A
+    /// file untouched here is downloaded once more, and the cycle after finds
+    /// nothing to do. One edited here meanwhile is a conflict, and both copies
+    /// stay as they are.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_listed_with_its_old_date_is_settled_once() {
+        with_scratch_index(async {
+            let file_date = DateTime::<Utc>::from_timestamp(1_759_400_000, 0).unwrap();
+            let link_date = DateTime::<Utc>::from_timestamp(1_759_900_000, 0).unwrap();
+            for edited in [false, true] {
+                let local = tempfile::tempdir().unwrap();
+                let here = local.path().join("cert.pem");
+                let there = format!("{GONE_REMOTE}/cert.pem");
+                let config = || CloudConfig {
+                    conflict_strategy: ConflictStrategy::AskUser,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                let local_date =
+                    || DateTime::<Utc>::from(std::fs::metadata(&here).unwrap().modified().unwrap());
+                let mut provider = MemoryProvider::default();
+                provider.put_at(&there, b"certificate", file_date);
+                provider
+                    .list_time_overrides
+                    .insert(there.clone(), link_date.to_rfc3339());
+                let before = full_cycle(&mut provider, config()).await;
+                assert!(before.errors.is_empty(), "{:?}", before.errors);
+                assert_eq!(before.downloaded, 1);
+                assert_eq!(local_date(), link_date);
+
+                // The update.
+                provider.list_time_overrides.clear();
+                if edited {
+                    std::fs::write(&here, b"edited here").unwrap();
+                }
+                let first = full_cycle(&mut provider, config()).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+                assert_eq!((first.uploaded, first.deleted), (0, 0));
+                assert_eq!(provider.stored[&there].0, b"certificate");
+                if edited {
+                    assert_eq!((first.downloaded, first.conflicts), (0, 1));
+                    assert_eq!(std::fs::read(&here).unwrap(), b"edited here");
+                    continue;
+                }
+                assert_eq!((first.downloaded, first.conflicts), (1, 0));
+                assert_eq!(local_date(), file_date);
+                let second = full_cycle(&mut provider, config()).await;
+                assert!(second.errors.is_empty(), "{:?}", second.errors);
+                assert_eq!(
+                    (second.uploaded, second.downloaded, second.conflicts),
+                    (0, 0, 0)
+                );
+            }
         });
     }
 
@@ -22213,7 +22606,7 @@ pub(crate) mod baseline_tests {
                 let mut svc = CloudService::new();
                 if written {
                     let file = here.clone();
-                    svc.after_local_archive = Some(Arc::new(move || {
+                    svc.before_download_check = Some(Arc::new(move || {
                         std::fs::write(&file, "written after the scan").unwrap();
                     }));
                 }
@@ -22451,10 +22844,9 @@ pub(crate) mod baseline_tests {
                 assert!(first.errors.is_empty(), "{case}: {:?}", first.errors);
                 assert_eq!(first.downloaded, 0, "{case}");
                 assert!(
-                    first
-                        .skipped_details
-                        .iter()
-                        .any(|row| row.path == name && row.reason.starts_with("Changed during")),
+                    first.skipped_details.iter().any(|row| row.path == name
+                        && row.reason.starts_with("Changed during")
+                        && row.deferred),
                     "{case}: {:?}",
                     first.skipped_details
                 );
@@ -22499,6 +22891,137 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A cut upload left the beginning of a file on the server, dated now, and
+    /// no baseline: with the settings a new AeroCloud starts with, the next
+    /// cycle took it as the newer copy and the whole file was lost. It is kept,
+    /// and the cycles after ask. A shorter copy that is a change made on the
+    /// server, by its content or by the baseline, still comes down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_the_server_has_only_the_beginning_of_is_kept() {
+        const WHOLE: &str = "the whole file, as it is here";
+        with_scratch_index(async {
+            for (case, strategy, server, kept) in [
+                ("new", ConflictStrategy::AskUser, "the whole", true),
+                ("empty", ConflictStrategy::AskUser, "", true),
+                ("new", ConflictStrategy::PreferNewer, "the whole", true),
+                ("edited", ConflictStrategy::PreferNewer, "the whole", true),
+                ("other", ConflictStrategy::AskUser, "another", false),
+                ("synced", ConflictStrategy::AskUser, "note", false),
+            ] {
+                let label = format!("{case}, {strategy:?}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let with_baseline = matches!(case, "edited" | "synced");
+                let name = if with_baseline { "note.txt" } else { "new.txt" };
+                let here = local.path().join(name);
+                if case != "synced" {
+                    std::fs::write(&here, WHOLE).unwrap();
+                }
+                if case == "edited" {
+                    let edited = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+                    let time = filetime::FileTime::from_system_time(edited);
+                    filetime::set_file_mtime(&here, time).unwrap();
+                }
+                let there = format!("{GONE_REMOTE}/{name}");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, server.as_bytes(), later);
+                let config = CloudConfig {
+                    conflict_strategy: strategy,
+                    ..setup_config(local.path(), Some("one"))
+                };
+
+                let first = full_cycle(&mut provider, config.clone()).await;
+                assert!(first.errors.is_empty(), "{label}: {:?}", first.errors);
+                if !kept {
+                    assert_eq!(std::fs::read_to_string(&here).unwrap(), server, "{label}");
+                    assert_eq!(first.downloaded, 1, "{label}");
+                    continue;
+                }
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), WHOLE, "{label}");
+                assert_eq!(first.downloaded, 0, "{label}");
+                assert!(
+                    first.skipped_details.iter().any(|row| row.path == name
+                        && row
+                            .reason
+                            .starts_with("The server copy is only the beginning")),
+                    "{label}: {:?}",
+                    first.skipped_details
+                );
+                let next = full_cycle(&mut provider, config.clone()).await;
+                assert_eq!(next.conflicts, 1, "{label}: {:?}", next.errors);
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), WHOLE, "{label}");
+                // The way out: the user says that the local file wins.
+                let local_wins = CloudConfig {
+                    conflict_strategy: ConflictStrategy::PreferLocal,
+                    ..config
+                };
+                let last = full_cycle(&mut provider, local_wins).await;
+                assert!(last.errors.is_empty(), "{label}: {:?}", last.errors);
+                assert_eq!(provider.stored[&there].0, WHOLE.as_bytes(), "{label}");
+            }
+        });
+    }
+
+    /// The same in a compressed folder, for a file sent as it is behind a header:
+    /// the piece began with the header, so it did not read as the beginning of the
+    /// local file and replaced it. It is an error, and saving the file sends it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cut_object_of_a_compressed_folder_does_not_replace_the_file() {
+        const PHOTO: &[u8] = b"a photo, which does not compress";
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let here = local.path().join("photo.jpg");
+            std::fs::write(&here, PHOTO).unwrap();
+            let there = format!("{GONE_REMOTE}/photo.jpg");
+            let mut whole = b"AECP\x01".to_vec();
+            whole.extend_from_slice(&(PHOTO.len() as u64).to_le_bytes());
+            whole.extend_from_slice(PHOTO);
+            let later = Utc::now() + chrono::Duration::hours(1);
+            let mut memory = MemoryProvider::default();
+            memory.put_at(&there, &whole[..20], later);
+            let mut provider = CompressOverlayProvider::new(Box::new(memory), 3);
+            let svc = CloudService::new();
+            svc.init(CloudConfig {
+                compress_enabled: true,
+                ..setup_config(local.path(), Some("one"))
+            })
+            .await;
+
+            for cycle in ["first", "next"] {
+                let result = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&here).unwrap(), PHOTO, "{cycle}");
+                assert_eq!(result.downloaded, 0, "{cycle}");
+                assert!(
+                    result
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("its upload was cut")),
+                    "{cycle}: {:?}",
+                    result.errors
+                );
+            }
+
+            let saved = std::time::SystemTime::from(later + chrono::Duration::hours(1));
+            let saved = filetime::FileTime::from_system_time(saved);
+            filetime::set_file_mtime(&here, saved).unwrap();
+            let result = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.uploaded, 1);
+            let sent = provider.download_to_bytes(&there).await.unwrap();
+            assert_eq!(sent, PHOTO);
+        });
+    }
+
     /// A file saved here with the size its baseline has, and a time the
     /// comparison cannot tell from it, looks as if it never changed: kept from
     /// its download, it is not replaced by the next cycle either, whatever
@@ -22534,7 +23057,7 @@ pub(crate) mod baseline_tests {
                 if during {
                     provider.on_before_download = Some(save);
                 } else {
-                    svc.after_local_archive = Some(save);
+                    svc.before_download_check = Some(save);
                 }
                 svc.init(config.clone()).await;
                 let first = svc
@@ -22912,8 +23435,10 @@ pub(crate) mod baseline_tests {
                     };
                     if closed_before_the_archive {
                         close();
-                    } else {
+                    } else if deletes {
                         svc.after_local_archive = Some(Arc::new(close));
+                    } else {
+                        svc.before_download_check = Some(Arc::new(close));
                     }
                     let done = svc
                         .process_comparison_with_provider(

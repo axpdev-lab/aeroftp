@@ -890,3 +890,63 @@ async fn cli_runner_refuses_a_tool_name_with_control_characters() {
         .any(|(_, args)| args["path"] == "/escape-probe");
     assert!(!dispatched, "the refused call was dispatched");
 }
+
+/// The live answer as a terminal shows it, and what stdout alone holds.
+fn shown_live(chunks: &[(&str, &str, bool)]) -> (String, String) {
+    let (mut line, mut terminal, mut stdout) = (LiveLine::default(), String::new(), String::new());
+    for (thinking, content, done) in chunks {
+        let chunk = ftp_client_gui_lib::ai_stream::StreamChunk {
+            content: content.to_string(),
+            thinking: Some(thinking.to_string()),
+            done: *done,
+            ..Default::default()
+        };
+        for piece in line.pieces(&chunk) {
+            match piece {
+                LivePiece::Stdout(text) => {
+                    terminal.push_str(&text);
+                    stdout.push_str(&text);
+                }
+                LivePiece::Stderr(text) => terminal.push_str(&text),
+            }
+        }
+    }
+    let terminal = terminal.replace("\x1b[2m", "").replace("\x1b[0m", "");
+    (terminal, stdout)
+}
+
+#[test]
+fn the_answer_starts_on_a_line_after_the_thinking() {
+    let shown = shown_live(&[
+        ("I read ", "", false),
+        ("both.", "", false),
+        ("", "The ", false),
+        ("", "words", false),
+        ("", "", true),
+    ]);
+    assert_eq!(shown.0, "I read both.\nThe words");
+    assert_eq!(shown.1, "The words", "stdout has the answer alone");
+}
+
+#[test]
+fn a_line_already_ended_is_not_ended_again() {
+    let shown = shown_live(&[("I read both.\n", "", false), ("", "Done\n", false)]);
+    assert_eq!(shown.0, "I read both.\nDone\n");
+}
+
+#[test]
+fn thinking_after_an_answer_starts_on_a_line_of_its_own() {
+    let shown = shown_live(&[
+        ("", "First", false),
+        ("wait", "", false),
+        ("", "Second", true),
+    ]);
+    assert_eq!(shown.0, "First\nwait\nSecond");
+    assert_eq!(shown.1, "FirstSecond");
+}
+
+#[test]
+fn thinking_with_no_answer_ends_its_line_before_the_tools() {
+    let shown = shown_live(&[("I need a file", "", false), ("", "", true)]);
+    assert_eq!(shown, ("I need a file\n".into(), String::new()));
+}
