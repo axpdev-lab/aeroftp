@@ -870,18 +870,23 @@ impl SwiftProvider {
 
     /// The bytes used and the quota, when set, in the headers of a HEAD on the
     /// account or a container (`level` names which). A refused HEAD is an
-    /// error, never "0 used".
+    /// error, never "0 used". Swift sends the account quota as
+    /// `X-Account-Quota-Bytes`, which wins over the obsolete
+    /// `X-Account-Meta-Quota-Bytes`; a container has only the `Meta` one.
     async fn head_usage(
         &mut self,
         url: &str,
         level: &str,
     ) -> Result<(u64, Option<u64>), ProviderError> {
         let resp = self.swift_request(Method::HEAD, url, None, &[]).await?;
-        if !resp.status().is_success() {
-            return Err(ProviderError::ServerError(format!(
-                "Quota request on the {level} failed: HTTP {}",
-                resp.status()
-            )));
+        let status = resp.status();
+        if !status.is_success() {
+            let message = format!("Quota request on the {level} failed: HTTP {status}");
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
+                StatusCode::FORBIDDEN => ProviderError::PermissionDenied(message),
+                _ => ProviderError::ServerError(message),
+            });
         }
         let read = |name: String| {
             resp.headers()
@@ -891,7 +896,9 @@ impl SwiftProvider {
         };
         Ok((
             read(format!("x-{level}-bytes-used")).unwrap_or(0),
-            read(format!("x-{level}-meta-quota-bytes")).filter(|quota| *quota > 0),
+            read(format!("x-{level}-quota-bytes"))
+                .or_else(|| read(format!("x-{level}-meta-quota-bytes")))
+                .filter(|quota| *quota > 0),
         ))
     }
 
@@ -2456,20 +2463,29 @@ impl StorageProvider for SwiftProvider {
     }
 
     /// The quota of the open container when it has one, else the account's.
-    /// Without either the total stays 0: a server that sends no quota has no
-    /// figure here. The container comes first because the profile works in it,
-    /// and because Blomp sends its quota there.
+    /// When both answer without one the total stays 0: a server that sends no
+    /// quota has no figure here. A request that fails is an error, because the
+    /// limit it hides may be the one saved on the profile. The container comes
+    /// first because the profile works in it, and because Blomp sends its
+    /// quota there.
     async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
         let container_url = self.object_url("")?;
-        let container = self.head_usage(&container_url, "container").await;
-        let (used, total) = match container {
-            Ok((used, Some(total))) => (used, total),
-            container => {
+        let (container_used, container_quota) =
+            self.head_usage(&container_url, "container").await?;
+        let (used, total) = match container_quota {
+            Some(quota) => (container_used, quota),
+            None => {
                 let account_url = self.storage_url()?.to_string();
-                match (self.head_usage(&account_url, "account").await, container) {
-                    (Ok((used, Some(total))), _) => (used, total),
-                    (_, Ok((used, None))) | (Ok((used, None)), _) => {
-                        (used, self.published_quota().unwrap_or(0))
+                match (
+                    self.head_usage(&account_url, "account").await,
+                    self.published_quota(),
+                ) {
+                    (Ok((used, Some(quota))), _) => (used, quota),
+                    (Ok((_, None)), published) => (container_used, published.unwrap_or(0)),
+                    // Blomp refuses the account to its users: its published
+                    // plan does not depend on that answer.
+                    (Err(ProviderError::PermissionDenied(_)), Some(quota)) => {
+                        (container_used, quota)
                     }
                     (Err(e), _) => return Err(e),
                 }
@@ -2519,12 +2535,15 @@ mod tests {
         })
     }
 
-    /// The quota read against a double that answers the HEAD of the container
-    /// and of the account with the given status, used bytes and quota header.
+    /// Status, used bytes and quota headers of one HEAD answer.
+    type HeadAnswer = (u16, &'static str, &'static [(&'static str, &'static str)]);
+
+    /// The quota read against a double that gives these answers to the HEAD of
+    /// the container and of the account.
     async fn quota_against(
         auth_url: &str,
-        container: (u16, &'static str, Option<&'static str>),
-        account: (u16, &'static str, Option<&'static str>),
+        container: HeadAnswer,
+        account: HeadAnswer,
     ) -> Result<(u64, u64, u64), ProviderError> {
         let app = axum::Router::new().fallback(axum::routing::any(
             move |uri: axum::http::Uri| async move {
@@ -2536,8 +2555,8 @@ mod tests {
                 let mut answer = axum::response::Response::builder()
                     .status(status)
                     .header(format!("x-{level}-bytes-used"), used);
-                if let Some(quota) = quota {
-                    answer = answer.header(format!("x-{level}-meta-quota-bytes"), quota);
+                for (name, value) in quota {
+                    answer = answer.header(*name, *value);
                 }
                 answer.body(axum::body::Body::empty()).unwrap()
             },
@@ -2558,25 +2577,47 @@ mod tests {
         Ok((info.used, info.total, info.free))
     }
 
-    /// Every server without the account quota header was given Blomp's 40 GB.
+    const OWN: &str = "https://keystone.example.com:5000/v3";
+    const BLOMP: &str = "https://authenticate.blomp.com";
+
+    /// Every server without the account quota header was given Blomp's 40 GB,
+    /// and the header of a current Swift was not read at all.
     #[tokio::test]
     async fn the_quota_is_the_one_the_server_sends() {
-        const OWN: &str = "https://keystone.example.com:5000/v3";
-        const BLOMP: &str = "https://authenticate.blomp.com";
         const GIB40: u64 = 42_949_672_960;
-        // The container's quota, then the account's, then none.
-        for (container, account, expected) in [
+        const CONTAINER: &str = "x-container-meta-quota-bytes";
+        const OLD: &str = "x-account-meta-quota-bytes";
+        const NEW: &str = "x-account-quota-bytes";
+        let cases: [(HeadAnswer, HeadAnswer, (u64, u64, u64)); 6] = [
             (
-                (204, "23", Some("100")),
-                (204, "50", Some("900")),
+                (204, "23", &[(CONTAINER, "100")]),
+                (204, "50", &[(NEW, "900")]),
                 (23, 100, 77),
             ),
-            ((204, "23", None), (204, "50", Some("900")), (50, 900, 850)),
-            ((204, "23", None), (204, "0", None), (23, 0, 0)),
-            ((204, "23", None), (403, "0", None), (23, 0, 0)),
-            ((403, "0", None), (204, "50", None), (50, 0, 0)),
-            ((204, "23", Some("0")), (204, "0", Some("none")), (23, 0, 0)),
-        ] {
+            (
+                (204, "23", &[]),
+                (204, "50", &[(NEW, "900")]),
+                (50, 900, 850),
+            ),
+            (
+                (204, "23", &[]),
+                (204, "50", &[(OLD, "900")]),
+                (50, 900, 850),
+            ),
+            // Swift enforces the current one when both are set.
+            (
+                (204, "23", &[]),
+                (204, "50", &[(OLD, "70"), (NEW, "900")]),
+                (50, 900, 850),
+            ),
+            ((204, "23", &[]), (204, "0", &[]), (23, 0, 0)),
+            (
+                (204, "23", &[(CONTAINER, "0")]),
+                (204, "0", &[(NEW, "none")]),
+                (23, 0, 0),
+            ),
+        ];
+        for (container, account, expected) in cases {
             assert_eq!(
                 quota_against(OWN, container, account).await.unwrap(),
                 expected,
@@ -2584,16 +2625,35 @@ mod tests {
             );
         }
         // Blomp sends it on the container; its published plan is the fallback.
-        let sent = quota_against(BLOMP, (204, "23", Some("42949672960")), (403, "0", None)).await;
-        assert_eq!(sent.unwrap(), (23, GIB40, GIB40 - 23));
-        let left_out = quota_against(BLOMP, (204, "23", None), (403, "0", None)).await;
-        assert_eq!(left_out.unwrap(), (23, GIB40, GIB40 - 23));
-        // Two refused questions are a failure, not an empty account.
-        for host in [OWN, BLOMP] {
-            let refused = quota_against(host, (503, "0", None), (503, "0", None)).await;
+        let sent: HeadAnswer = (204, "23", &[(CONTAINER, "42949672960")]);
+        for container in [sent, (204, "23", &[])] {
+            let read = quota_against(BLOMP, container, (403, "0", &[])).await;
+            assert_eq!(read.unwrap(), (23, GIB40, GIB40 - 23), "{container:?}");
+        }
+    }
+
+    /// A failed question hides a limit the profile may have saved. Answered as
+    /// "no limit", it replaced that figure.
+    #[tokio::test]
+    async fn a_quota_question_that_fails_is_an_error() {
+        let open: HeadAnswer = (204, "23", &[]);
+        for (host, container, account) in [
+            (OWN, open, 503),
+            (OWN, open, 403),
+            (BLOMP, open, 503),
+            (OWN, (503, "0", &[]), 204),
+            (OWN, (403, "0", &[]), 204),
+            (OWN, (503, "0", &[]), 503),
+        ] {
+            let read = quota_against(host, container, (account, "50", &[])).await;
+            let refused = container.0 == 403 || account == 403;
             assert!(
-                matches!(refused, Err(ProviderError::ServerError(_))),
-                "{refused:?}"
+                match &read {
+                    Err(ProviderError::PermissionDenied(_)) => refused,
+                    Err(ProviderError::ServerError(_)) => !refused,
+                    _ => false,
+                },
+                "{host} {container:?} {account}: {read:?}"
             );
         }
     }
