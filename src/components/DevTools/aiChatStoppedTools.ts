@@ -71,3 +71,14 @@ export function withLateOutcome(messages: Message[], id: string, outcome: Outcom
         return { ...message, stoppedTools, content: describe(stoppedTools, t) };
     });
 }
+
+/** What came of calls after their turn, for the time the app runs: the chat that
+ *  names one can be closed when it ends, or a branch of it, or the whole panel. */
+const lateOutcomes = new Map<string, Outcome>();
+export const keepLateOutcome = (id: string, outcome: Outcome): void => { lateOutcomes.set(id, outcome); };
+
+/** `messages` with every end that came while they were not on screen. */
+export const withKeptOutcomes = (messages: Message[], t: Translate): Message[] =>
+    [...lateOutcomes].reduce((list, [id, outcome]) => (
+        list.some(message => message.stoppedTools?.some(tool => tool.id === id && tool.outcome !== outcome))
+            ? withLateOutcome(list, id, outcome, t) : list), messages);

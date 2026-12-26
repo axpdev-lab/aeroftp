@@ -424,6 +424,21 @@ describe.each([
             expect(outcomes()).toEqual([[['remote_edit', 'failed']]]);
         });
 
+        it.each(['activeConversationId', 'activeBranchId'] as const)('Stop says how it ended also when it did so behind another chat (%s)', async key => {
+            const shown = conversations as unknown as Record<typeof key, string | null>;
+            const open = async (id: string | null, said: typeof chat.said) => { shown[key] = id; chat.said = said; await render(); };
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            await stop();
+            const left = chat.said;
+            await open('other', []);
+            await end();
+            expect(chat.said, 'setup: the other chat has none of it').toEqual([]);
+            await open(null, left);
+            expect(outcomes()).toEqual([[['remote_edit', 'finished']]]);
+            expect(stopped()[0].content).toBe('ai.stoppedTool.finished');
+        });
+
         // Stop makes the backend answer at once, while a step under way goes on.
         it.each([
             ['the app', 'Tool cancelled: the turn was stopped'],

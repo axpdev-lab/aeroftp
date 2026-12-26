@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
-import { createToolRuns, stoppedToolsMessage, withLateOutcome } from './aiChatStoppedTools';
+import { createToolRuns, keepLateOutcome, stoppedToolsMessage, withKeptOutcomes, withLateOutcome } from './aiChatStoppedTools';
 
 const t = (key: string, params?: Record<string, string | number>) => (params ? `${key}(${params.tool})` : key);
 const named = (tools: Array<{ name: string; outcome: string }>) => tools.map(({ name, outcome }) => [name, outcome]);
@@ -65,6 +65,16 @@ describe('what the chat says of them', () => {
             expect(named(one.stoppedTools!)).toEqual([['one', 'unknown'], ['two', 'failed']]);
         }
         expect(after.map(one => one.id)).toEqual(['other', message.id, 'copy']);
+    });
+
+    it('has the ends that came while it was closed, once it is open again', () => {
+        keepLateOutcome('1', 'finished');
+        keepLateOutcome('of another chat', 'failed');
+        const after = withKeptOutcomes([other, message], t);
+        expect(after[0]).toBe(other);
+        expect(named(after[1].stoppedTools!)).toEqual([['one', 'finished'], ['two', 'unknown']]);
+        expect(after[1].content).toBe('ai.stoppedTool.finished(one)\n\nai.stoppedTool.unknown(two)');
+        expect(withKeptOutcomes(after, t), 'nothing new to say').toBe(after);
     });
 
     it('leaves another chat as it is', () => {

@@ -33,7 +33,7 @@ import { createChatRequests } from './aiChatCancellableChat';
 import { accountHistory, createTurnTargets, reviewedPlans } from './aiChatTurnTarget';
 import { analyzeToolError } from './aiChatToolRetry';
 import { buildExecutionLevels, executePipeline } from './aiChatToolPipeline';
-import { createToolRuns, stoppedToolsMessage, withLateOutcome } from './aiChatStoppedTools';
+import { createToolRuns, keepLateOutcome, stoppedToolsMessage, withKeptOutcomes, withLateOutcome } from './aiChatStoppedTools';
 import { toolOutputBelongsToActiveTurn } from './aiChatToolOutput';
 import { ToolMacro, resolveMacroSteps, DEFAULT_MACROS, MAX_TOTAL_MACRO_STEPS, createMacroStepCounter, MacroStepCounter } from './aiChatToolMacros';
 import { buildToolRegistry, resolveRegisteredTool, resolveMacroStep, ToolExposure, TOOL_EXPOSURE_GUIDE, assertToolExecutionCurrent, recordToolDispatch, type McpServerSnapshot } from './aiChatToolRegistry';
@@ -785,7 +785,14 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const tRef = useRef(t);
     useLayoutEffect(() => { tRef.current = t; }, [t]);
     const toolRunsRef = useRef<ReturnType<typeof createToolRuns> | null>(null);
-    toolRunsRef.current ??= createToolRuns((id, outcome) => setMessages(prev => withLateOutcome(prev, id, outcome, tRef.current)));
+    toolRunsRef.current ??= createToolRuns((id, outcome) => {
+        keepLateOutcome(id, outcome);
+        setMessages(prev => withLateOutcome(prev, id, outcome, tRef.current));
+    });
+    // A chat or a branch put on screen: a tool it names can have ended meanwhile.
+    useEffect(() => {
+        setMessages(prev => withKeptOutcomes(prev, tRef.current));
+    }, [activeConversationId, activeBranchId, setMessages]);
 
     // Cancel the active backend stream and clean up frontend state
     const cancelActiveStream = useCallback(() => {
