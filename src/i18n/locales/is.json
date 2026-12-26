@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP getur endurheimt endurheimtanlegar útgáfur skráa. Endurheimtu möppur úr Eyddum skrám á dropbox.com. Spurningarmerki þýðir að Dropbox hefur ekki greint gerð atriðisins.",
             "openWithDefaultApp": "Opna með sjálfgefnu forriti",
             "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt.",
-            "dosyaTrashTitle": "Dosya rusl"
+            "dosyaTrashTitle": "Dosya rusl",
+            "trashFolderTakesEarlier": "Þegar möppu er eytt er einnig eytt þeim atriðum sem áður voru færð úr henni í ruslið, jafnvel þótt þau séu ekki valin."
         },
         "transfer": {
             "transferring": "Flytur...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
             "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
             "serverCopyObjectsProgress": "Hlutir: {done}/{total}",
-            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur.",
+            "resumeOpenServer": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu við {server}. Tengstu þar með sömu innskráningu og haltu honum síðan áfram.",
+            "resumeServerUnknown": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu og netþjónn hans var ekki vistaður. Ræstu hann aftur úr skráaspjöldunum.",
+            "restoredRowsRefused": "Flutningar sem ekki voru endurheimtir: {count}. Ekki er vitað hvaða netþjóni eða notandareikningi þeir tilheyra. Endurheimtin sjálf breytti engri skrá, en flutningur sem var rofinn gæti hafa skilið eftir ófullgerða skrá: athugaðu það áður en þú ræsir þá aftur úr skráaspjöldunum."
         },
         "settings": {
             "title": "Stillingar",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI aðstoðarmaður",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Þessi þjónusta flytur skrár ódulkóðaðar. Til að halda þeim leyndum skaltu kveikja á AeroCrypt- eða Rclone Crypt-yfirlagi: innihaldið er dulkóðað í tölvunni þinni áður en því er hlaðið upp. Yfirlagið verndar ekki aðgangstókann.",
             "insecureConnectionTitle": "Vottorðssannprófun er óvirk",
             "update": "Uppfærsla",
             "insecureConnectionUnencrypted": "Þessi tenging er ekki dulkóðuð. Innskráningarupplýsingar eru sendar sem ódulkóðaður texti.",
             "secureConnectionTitle": "Dulkóðuð tenging í gegnum {protocol}",
-            "usedNoCap": "notað (engin kvótatakmörkun)",
             "usedScanAction": "Reikna notaða geymslu",
             "usedScanHint": "Skanna tréð endurkvæmt til að reikna notað pláss. Sameinað handvirkri heildartölu sýnir það notað/heild/%. Keyrir eftir þörfum eða þegar sjálfvirk skönnun er virk á vistaða sniðinu.",
             "usedScanRunning": "Skanna notaða geymslu...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} klukkustund",
             "intervalHoursMany": "{count} klukkustundir",
             "resumeNeedsCompare": "Ekki er hægt að halda þessari rofnu samstillingu áfram á öruggan hátt. Berðu saman aftur áður en þú samstillir.",
-            "planStaleAfterBatch": "Önnur skráaaðgerð lauk eftir að þessi áætlun var reiknuð. Berðu saman aftur áður en þú samstillir."
+            "planStaleAfterBatch": "Önnur skráaaðgerð lauk eftir að þessi áætlun var reiknuð. Berðu saman aftur áður en þú samstillir.",
+            "leftOut": "Ekki samstillt, látið óbreytt báðum megin: {count}. Hvert atriði er tákntengill, slóð sem ekki tókst að lesa eða nafn sem kemur oftar en einu sinni fyrir á þjóninum."
         },
         "ui": {
             "syncing": "Samstillir...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Eigið tætigildi Koofr. Það er aðeins hægt að bera það saman við annað Koofr-tætigildi.",
                 "github-blob-sha": "SHA-1 git-blobsins, reiknað yfir git-haus og innihaldið, svo það passar ekki við venjulegt SHA-1 sömu skráar.",
                 "immich-asset-checksum": "Tékksumma efnisins sem Immich skráir við upphleðslu.",
+                "dosya-multipart": "Dosya geymir SHA-256 aðeins fyrir skrár sem hlaðið er upp í einni beiðni (allt að 50 MiB). Skrá sem hlaðið er upp í hlutum hefur enga tætisummu.",
                 "crypt-overlay-ciphertext": "Tætigildið nær yfir dulkóðuðu bætin sem geymd eru á þjóninum.",
                 "scp-shell-digests": "Reiknað af fjarvélinni með sha256sum eða md5sum um SSH-rás: bætin eru lesin á þjóninum og eru aldrei send til þín. Hvert tætigildi er aðeins í boði þegar vélin hefur samsvarandi verkfæri."
             },

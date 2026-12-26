@@ -112,6 +112,7 @@ export const CONNECTION_SECURITY_CASES: Array<{ name: string; source: Destinatio
     { name: 'drime', source: { protocol: 'drime' }, says: 'HTTPS', icon: 'shield-check' },
     { name: 'filelu', source: { protocol: 'filelu' }, says: 'HTTPS', icon: 'shield-check' },
     { name: 'koofr', source: { protocol: 'koofr' }, says: 'HTTPS', icon: 'shield-check' },
+    { name: 'dosya', source: { protocol: 'dosya' }, says: 'HTTPS', icon: 'shield-check' },
     { name: 'yandexdisk', source: { protocol: 'yandexdisk' }, says: 'HTTPS', icon: 'shield-check' },
     { name: 'github', source: { protocol: 'github' }, says: 'HTTPS', icon: 'shield-check' },
     { name: 'googlephotos', source: { protocol: 'googlephotos' }, says: 'HTTPS', icon: 'shield-check' },

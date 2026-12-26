@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP saab taastada taastatavaid failiversioone. Taasta kaustad lehel dropbox.com jaotises Kustutatud failid. Küsimärk tähendab, et Dropbox ei tuvastanud üksuse tüüpi.",
             "openWithDefaultApp": "Ava vaikerakendusega",
             "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle.",
-            "dosyaTrashTitle": "Dosya prügikast"
+            "dosyaTrashTitle": "Dosya prügikast",
+            "trashFolderTakesEarlier": "Kausta kustutamisel kustutatakse ka üksused, mis on sellest varem prügikasti teisaldatud, isegi kui need pole valitud."
         },
         "transfer": {
             "transferring": "Ülekanne...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
             "badgeServerCopy": "SERVERIKOOPIA",
             "serverCopyObjectsProgress": "Objektid: {done}/{total}",
-            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti."
+            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti.",
+            "resumeOpenServer": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest serveriga {server}. Ühenduge sinna sama sisselogimisega ja seejärel jätkake seda.",
+            "resumeServerUnknown": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest ja selle serverit ei salvestatud. Alustage seda uuesti failipaneelidelt.",
+            "restoredRowsRefused": "Taastamata edastused: {count}. Pole teada, millisele serverile või kontole need kuuluvad. Taastamine ise ei muutnud ühtegi faili, kuid katkenud edastus võis jätta maha pooliku faili: kontrollige seda, enne kui alustate neid uuesti failipaneelidelt."
         },
         "settings": {
             "title": "Seaded",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "See teenus edastab faile krüptimata. Nende privaatsena hoidmiseks lülitage sisse AeroCrypti või Rclone Crypti overlay: sisu krüptitakse teie arvutis enne üleslaadimist. Overlay ei kaitse juurdepääsuluba.",
             "insecureConnectionTitle": "Sertifikaatide kontroll on keelatud",
             "update": "Uuendus",
             "insecureConnectionUnencrypted": "See ühendus ei ole krüpteeritud. Sisselogimisandmed saadetakse lihttekstina.",
             "secureConnectionTitle": "Krüpteeritud ühendus {protocol} kaudu",
-            "usedNoCap": "kasutatud (kvoodipiiranguta)",
             "usedScanAction": "Arvuta kasutatud salvestusruum",
             "usedScanHint": "Skanni puud rekursiivselt kasutatud ruumi arvutamiseks. Koos käsitsi sisestatud kogusummaga kuvab see kasutatud/kokku/%. Käivitub nõudmisel või siis, kui salvestatud profiilil on automaatne skannimine lubatud.",
             "usedScanRunning": "Kasutatud salvestusruumi skannimine...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} tund",
             "intervalHoursMany": "{count} tundi",
             "resumeNeedsCompare": "Seda katkestatud sünkroonimist ei saa turvaliselt jätkata. Enne sünkroonimist võrdle uuesti.",
-            "planStaleAfterBatch": "Pärast selle plaani arvutamist lõppes mõni muu failitoiming. Enne sünkroonimist võrdle uuesti."
+            "planStaleAfterBatch": "Pärast selle plaani arvutamist lõppes mõni muu failitoiming. Enne sünkroonimist võrdle uuesti.",
+            "leftOut": "Sünkroonimata, mõlemal poolel muutmata jäetud: {count}. Iga kirje on sümbolviit, tee, mida ei õnnestunud lugeda, või nimi, mis esineb serveris rohkem kui üks kord."
         },
         "ui": {
             "syncing": "Sünkroniseerimine...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofri enda räsi. Seda saab võrrelda ainult teise Koofri räsiga.",
                 "github-blob-sha": "git-blobi SHA-1, arvutatud git-päise ja sisu põhjal, seega ei klapi see sama faili tavalise SHA-1-ga.",
                 "immich-asset-checksum": "Üksuse kontrollsumma, mille Immich üleslaadimisel kirja paneb.",
+                "dosya-multipart": "Dosya salvestab SHA-256 ainult ühe päringuga üles laaditud failidele (kuni 50 MiB). Osadena üles laaditud failil räsi ei ole.",
                 "crypt-overlay-ciphertext": "Räsi katab serveris hoitavaid krüpteeritud baite.",
                 "scp-shell-digests": "Arvutab kaugmasin käsuga sha256sum või md5sum üle SSH-kanali: baite loetakse serveris ja neid ei saadeta kunagi teile. Iga räsi pakutakse ainult siis, kui masinal on vastav tööriist."
             },

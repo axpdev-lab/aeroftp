@@ -30,6 +30,7 @@ import {
 } from '../../utils/compareExport';
 import { formatBytes } from '../../utils/formatters';
 import { CompareScanState } from './CompareScanState';
+import { LeftOutNotice } from '../LeftOutNotice';
 import { useTranslation } from '../../i18n';
 import {
     bucketDescriptionLabel,
@@ -340,8 +341,13 @@ export const CompareTabContent: React.FC<CompareTabContentProps> = ({
         );
     }
 
+    // "0% out of sync" would call the sides equal while something was left out.
+    const outOfSyncPct = (differing: number, total: number): string =>
+        formatOutOfSyncPct(differing, differing === 0 && result.leftOut?.length ? 0 : total);
+
     return (
         <div className="flex flex-col">
+            <LeftOutNotice paths={result.leftOut} className="mx-4 mt-3" />
             {narrowed && (
                 <p className="border-b border-gray-200 px-4 py-2 text-[11px] text-gray-500 dark:border-gray-700 dark:text-gray-400">
                     {t('aerosync.narrowedNote') || 'Filtered with new exclusions without a rescan. The identical count is still the one from the scan.'}
@@ -373,7 +379,7 @@ export const CompareTabContent: React.FC<CompareTabContentProps> = ({
                         {t('aerosync.outOfSyncItemsPct') || 'Items out of sync'}
                     </div>
                     <div className="font-semibold text-gray-900 dark:text-white">
-                        {formatOutOfSyncPct(result.totals.count - result.stats.same.count, result.totals.count)}
+                        {outOfSyncPct(result.totals.count - result.stats.same.count, result.totals.count)}
                     </div>
                 </div>
                 <div className="rounded-md bg-gray-50 p-3 dark:bg-gray-900/40">
@@ -381,7 +387,7 @@ export const CompareTabContent: React.FC<CompareTabContentProps> = ({
                         {t('aerosync.outOfSyncBytesPct') || 'Bytes out of sync'}
                     </div>
                     <div className="font-semibold text-gray-900 dark:text-white">
-                        {formatOutOfSyncPct(result.totals.bytes - result.stats.same.bytes, result.totals.bytes)}
+                        {outOfSyncPct(result.totals.bytes - result.stats.same.bytes, result.totals.bytes)}
                     </div>
                 </div>
             </div>

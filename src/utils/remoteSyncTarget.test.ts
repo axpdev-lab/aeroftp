@@ -585,7 +585,7 @@ it('does not rearm Retry after native Stop acknowledgement until the actual sync
         syncRunnerPendingRef: { current: null as Promise<void> | null }, syncCancelPendingRef: { current: null as Promise<void> | null },
         syncRefreshAbortRef: { current: null }, remoteSyncRunningRef: { current: true }, activeTransferRef: { current: null },
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null }, loadLocalWaitersRef: { current: new Set<() => void>() }, batchResumeResolverRef: { current: null },
-        transferQueue: { getItemNow: () => ({ id: 'retry', status: 'error', restored: false }), items: [{ id: 'retry', status: 'error', restored: false }], retryItem: vi.fn(), stopAll: vi.fn(), hasActiveTransfersNow: () => true },
+        transferQueue: { getItemNow: () => ({ id: 'retry', status: 'error', restored: false }), items: [{ id: 'retry', status: 'error', restored: false }], retryItem: vi.fn(), stopAll: vi.fn(), hasActiveTransfersNow: () => true, onlyOthersTransferNow: () => false },
         retryCallbacksRef: { current: new Map([['retry', rearmedOnUserAction({ batchCancelled: batchCancelledRef, cancelLevel: cancelLevelRef }, retried)]]) },
         resumeRestoredTransfers: vi.fn(), setSyncCancelling: vi.fn(), dispatchTransferToast: vi.fn(), setIsBatchPaused: vi.fn(), setBatchPauseReason: vi.fn(),
         window: { removeEventListener: vi.fn() }, TRANSFER_EVENT_BRIDGE: 'transfer', onTransferEvent: vi.fn(),
@@ -740,7 +740,7 @@ it.each(['stop-pending', 'stop-retry', 'timeout-pending', 'timeout-read'] as con
             batchCancelledRef: { current: false }, deltaStats: new Map(), invoke: vi.fn(() => scenario === 'stop-retry' ? nativeCancellation : Promise.resolve()),
             syncRunQueueBridge: () => ({}), transferQueue: {
                 getItemNow: () => ({ id: 'retry', status: 'error', restored: false }), items: [{ id: 'retry', status: 'error', restored: false }], retryItem: vi.fn(),
-                stopPending: vi.fn(), stopAll: vi.fn(() => { queueActive = false; }), hasActiveTransfersNow: () => queueActive,
+                stopPending: vi.fn(), stopAll: vi.fn(() => { queueActive = false; }), hasActiveTransfersNow: () => queueActive, onlyOthersTransferNow: () => false,
             }, epoch: 1, ownerBinding: 'owner',
             retryCallbacksRef: { current: new Map([['retry', retryExecution]]) }, resumeRestoredTransfers: vi.fn(),
             runRemoteSync: vi.fn(async () => ({ cancelled: false, uploaded: 0, downloaded: 1, deleted: 0 })),
@@ -826,7 +826,7 @@ it.each(['provider_gui_target_epoch', 'provider_gui_target_binding'] as const)('
         invoke, remoteSyncRunningRef: { current: false }, cancelLevelRef: { current: 0 },
         runRemoteSync: runner, runTrackedSync, runDeltaGate, syncRunnerPendingRef: { current: null }, syncCancelPendingRef: { current: null },
         window: { addEventListener: vi.fn(), removeEventListener: vi.fn() }, TRANSFER_EVENT_BRIDGE: 'test',
-        syncRunQueueBridge: () => ({}), transferQueue: { hasActiveTransfersNow: () => false }, syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() }, batchResumeResolverRef: { current: null }, activeTransferRef: { current: null }, setDeltaEligibilityPrompt: vi.fn(), setRemoteSyncResult: vi.fn(), setSyncCancelling: vi.fn(),
+        syncRunQueueBridge: () => ({}), transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false }, syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() }, batchResumeResolverRef: { current: null }, activeTransferRef: { current: null }, setDeltaEligibilityPrompt: vi.fn(), setRemoteSyncResult: vi.fn(), setSyncCancelling: vi.fn(),
         notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false,
     };
     const launch = new Function(...Object.keys(context), `${code};return runComparedRemoteSync;`)(...Object.values(context));
@@ -894,7 +894,7 @@ it.each(['unrelated-scan', 'stop-all', 'stop-restart', 'parked-stop', 'parked-ca
         invoke, loadSavedServerProfiles: async () => [{ id: 'A' }],
         setDeltaEligibilityPrompt: (value: typeof prompt) => { prompt = value; }, activeUnifiedRemoteProfile: { name: 'A' },
         remoteSyncRunningRef: { current: false }, runRemoteSync: runner, runTrackedSync, runDeltaGate, syncRunnerPendingRef: { current: null }, syncCancelPendingRef: { current: null },
-        window: { addEventListener: vi.fn(), removeEventListener: vi.fn() }, TRANSFER_EVENT_BRIDGE: 'test', syncRunQueueBridge: () => ({}), transferQueue: { hasActiveTransfersNow: () => false }, syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() }, batchResumeResolverRef: { current: null }, activeTransferRef: { current: null },
+        window: { addEventListener: vi.fn(), removeEventListener: vi.fn() }, TRANSFER_EVENT_BRIDGE: 'test', syncRunQueueBridge: () => ({}), transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false }, syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() }, batchResumeResolverRef: { current: null }, activeTransferRef: { current: null },
         setRemoteSyncResult: vi.fn(), setSyncCancelling: vi.fn(), notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false };
     let finishFolder!: () => void;
     let laterFolderWrites = 0;
@@ -989,7 +989,7 @@ it('enables toolbar Stop and GUI-controller Stop during sync preflight with an e
     const { default: app } = await import('../App.tsx?raw');
     const buttonStart = app.indexOf('onClick={cancelTransfer}');
     const expression = app.slice(buttonStart).match(/disabled=\{([^}]+)\}/)![1];
-    const disabled = new Function('syncPreflightPending', 'syncCancelling', 'isForceStopMode', 'hasActiveTransfer', 'hasQueueActivity', `const remoteSyncRunningRef = { current: false };return ${expression};`);
+    const disabled = new Function('syncPreflightPending', 'syncCancelling', 'isForceStopMode', 'hasActiveTransfer', 'hasOwnQueueActivity', `const remoteSyncRunningRef = { current: false };return ${expression};`);
     expect(disabled(true, false, false, false, false)).toBe(false);
     expect(disabled(false, false, false, false, false)).toBe(true);
     expect(app).toContain('if (syncPreflightPendingRef.current || remoteSyncRunningRef.current || batchOperationPendingRef.current || hasActiveTransfer || hasQueueActivity) await cancelTransfer();');
@@ -1187,7 +1187,7 @@ it.each(['staged-start', 'retry'] as const)('refuses a saved Mirror delete after
         notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false,
     };
     const retryCallbacksRef = { current: new Map<string, () => unknown>() };
-    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef };
+    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef , transferQueue: { isMineNow: () => true } };
     const registerTransferCallback = new Function(...Object.keys(generationContext), `${generationCode};return registerTransferCallback;`)(...Object.values(generationContext));
     // The row is queued (staged, or failed once) before the comparison.
     registerTransferCallback('row-1', async () => { remoteFiles.set('/remote/orphan.txt', 'new'); });
@@ -1242,7 +1242,7 @@ async function mirrorLaunchHarness() {
         notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false,
     };
     const retryCallbacksRef = { current: new Map<string, () => unknown>() };
-    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef };
+    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef , transferQueue: { isMineNow: () => true } };
     const { withTransferGeneration, registerTransferCallback } = new Function(...Object.keys(generationContext),
         `${generationCode};return { withTransferGeneration, registerTransferCallback };`)(...Object.values(generationContext));
     const launchPlan = (planBatchGeneration: number) => {
@@ -1333,7 +1333,8 @@ it('routes every stored transfer callback and every single transfer through the 
     const { default: app } = await import('../App.tsx?raw');
     // The one write to the map is inside registerTransferCallback.
     expect(app.match(/retryCallbacksRef\.current\.set\(/g)).toHaveLength(1);
-    expect(app).toContain('retryCallbacksRef.current.set(id, withTransferGeneration(callback));');
+    expect(app).toContain('retryCallbacksRef.current.set(id, withTransferGeneration(async () => {');
+    expect(app).toContain('      await callback();\n    }));');
     expect(app).toContain('const downloadFile = useLatestCallback(withTransferGeneration(async (');
     expect(app).toContain('const uploadFile = useLatestCallback(withTransferGeneration(async (');
     // The batch dispatcher's real work: its stored callbacks return earlier.
@@ -1358,7 +1359,7 @@ it('runs a local-local plan on its comparison roots after a panel changed folder
         notify: { error: vi.fn(), info: vi.fn(), warning: vi.fn() }, t: (key: string) => key,
         remoteSyncRunningRef: { current: false }, batchCancelledRef: { current: false }, cancelLevelRef: { current: 0 },
         runRemoteSync, runTrackedSync, runDeltaGate, syncRunnerPendingRef: { current: null as Promise<void> | null }, syncCancelPendingRef: { current: null as Promise<void> | null },
-        syncRunQueueBridge: () => () => undefined, transferQueue: { hasActiveTransfersNow: () => false, stopAll: vi.fn() }, invoke,
+        syncRunQueueBridge: () => () => undefined, transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false, stopAll: vi.fn() }, invoke,
         setRemoteSyncResult: vi.fn(), loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(), setSyncCancelling: vi.fn(),
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null }, setSyncPreflightPending: vi.fn(),
         setDeltaEligibilityPrompt: vi.fn(), syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() },
@@ -1416,7 +1417,7 @@ it('keeps the local-local latch until a delayed cancel_transfer acknowledgement 
         notify: { error: vi.fn(), info: vi.fn(), warning: vi.fn() }, t: (key: string) => key,
         remoteSyncRunningRef: { current: false }, batchCancelledRef: { current: false }, cancelLevelRef: { current: 0 },
         runRemoteSync, runTrackedSync, runDeltaGate, syncRunnerPendingRef: { current: null as Promise<void> | null }, syncCancelPendingRef: { current: null as Promise<void> | null },
-        syncRunQueueBridge: () => () => undefined, transferQueue: { hasActiveTransfersNow: () => false, stopAll: vi.fn() }, invoke,
+        syncRunQueueBridge: () => () => undefined, transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false, stopAll: vi.fn() }, invoke,
         setRemoteSyncResult: vi.fn(), loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(), setSyncCancelling: vi.fn(),
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null }, setSyncPreflightPending: vi.fn(),
         setDeltaEligibilityPrompt: vi.fn(), syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() },
@@ -1482,7 +1483,7 @@ it('stops a multi-file remote delete between entries from the GUI controller', a
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null }, setSyncPreflightPending: vi.fn(),
         setDeltaEligibilityPrompt: vi.fn(), syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() },
         remoteSyncRunningRef: { current: false }, activeTransferRef: { current: null }, batchResumeResolverRef: { current: null },
-        transferQueue: { hasActiveTransfersNow: () => false, stopPending: vi.fn(), stopAll: vi.fn() }, dispatchTransferToast: vi.fn(),
+        transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false, stopPending: vi.fn(), stopAll: vi.fn() }, dispatchTransferToast: vi.fn(),
         setActiveTransfer: vi.fn(), setIsBatchPaused: vi.fn(), setBatchPauseReason: vi.fn(), setSyncCancelling: vi.fn(),
         syncCancelPendingRef: { current: null }, cancelActiveConnect: async () => undefined, hasActiveTransfer: false, hasQueueActivity: false,
     };
@@ -1527,7 +1528,7 @@ it('deletes nothing when Stop comes while the commit message is asked (K5)', asy
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null }, setSyncPreflightPending: vi.fn(),
         setDeltaEligibilityPrompt: vi.fn(), syncRefreshAbortRef: { current: null }, loadLocalWaitersRef: { current: new Set() },
         remoteSyncRunningRef: { current: false }, activeTransferRef: { current: null }, batchResumeResolverRef: { current: null },
-        transferQueue: { hasActiveTransfersNow: () => false, stopPending: vi.fn(), stopAll: vi.fn() }, dispatchTransferToast: vi.fn(),
+        transferQueue: { hasActiveTransfersNow: () => false, onlyOthersTransferNow: () => false, stopPending: vi.fn(), stopAll: vi.fn() }, dispatchTransferToast: vi.fn(),
         setActiveTransfer: vi.fn(), setIsBatchPaused: vi.fn(), setBatchPauseReason: vi.fn(), setSyncCancelling: vi.fn(),
         syncCancelPendingRef: { current: null }, cancelActiveConnect: async () => undefined, hasActiveTransfer: false, hasQueueActivity: false,
     };

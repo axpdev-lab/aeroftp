@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP는 복구 가능한 파일 버전을 복원할 수 있습니다. 폴더는 dropbox.com의 삭제된 파일에서 복원하세요. 물음표는 Dropbox가 항목 유형을 식별하지 못했음을 의미합니다.",
             "openWithDefaultApp": "기본 앱으로 열기",
             "extractHereUncheckedConfirm": "{name} 안의 이름은 압축을 풀기 전에는 읽을 수 없으므로, AeroFTP는 “여기에 압축 해제”가 이 폴더에서 무엇을 덮어쓸지 확인할 수 없습니다. “폴더에 압축 해제”는 아무것도 덮어쓰지 않습니다.",
-            "dosyaTrashTitle": "Dosya 휴지통"
+            "dosyaTrashTitle": "Dosya 휴지통",
+            "trashFolderTakesEarlier": "폴더를 삭제하면 이전에 그 폴더 안에서 휴지통으로 이동한 항목도 선택 여부와 관계없이 함께 삭제됩니다."
         },
         "transfer": {
             "transferring": "전송 중...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
             "badgeServerCopy": "서버 복사",
             "serverCopyObjectsProgress": "개체: {done}/{total}",
-            "resumeEndedByUnlock": "전송을 재개하는 동안 앱이 잠금 해제되었거나 계정이 전환되었습니다. 나머지 전송은 시작되지 않았습니다. 다시 재개하세요."
+            "resumeEndedByUnlock": "전송을 재개하는 동안 앱이 잠금 해제되었거나 계정이 전환되었습니다. 나머지 전송은 시작되지 않았습니다. 다시 재개하세요.",
+            "resumeOpenServer": "시작되지 않음: 이 전송은 {server}에 대한 빠른 연결에서 대기열에 추가되었습니다. 같은 로그인으로 해당 서버에 연결한 다음 재개하세요.",
+            "resumeServerUnknown": "시작되지 않음: 이 전송은 빠른 연결에서 대기열에 추가되었으며 해당 서버가 저장되지 않았습니다. 파일 패널에서 다시 시작하세요.",
+            "restoredRowsRefused": "복원되지 않은 전송: {count}. 어느 서버 또는 계정의 전송인지 알 수 없습니다. 복원 자체로 변경된 파일은 없지만, 중단된 전송 때문에 불완전한 파일이 남아 있을 수 있습니다. 파일 패널에서 다시 시작하기 전에 확인하세요."
         },
         "settings": {
             "title": "설정",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI 어시스턴트",
             "aeroagent": "AeroAgent",
+            "filesInClear": "이 서비스는 파일을 암호화하지 않고 전송합니다. 파일을 비공개로 유지하려면 AeroCrypt 또는 Rclone Crypt 오버레이를 켜세요. 콘텐츠는 업로드 전에 사용자의 컴퓨터에서 암호화됩니다. 오버레이는 액세스 토큰을 보호하지 않습니다.",
             "insecureConnectionTitle": "인증서 검증이 비활성화됨",
             "update": "업데이트",
             "insecureConnectionUnencrypted": "이 연결은 암호화되지 않았습니다. 자격 증명이 일반 텍스트로 전송됩니다.",
             "secureConnectionTitle": "{protocol}을 통한 암호화 연결",
-            "usedNoCap": "사용됨 (할당량 제한 없음)",
             "usedScanAction": "사용 용량 계산",
             "usedScanHint": "트리를 재귀적으로 스캔하여 사용 용량을 계산합니다. 수동 전체 용량과 결합하면 사용/전체/%를 표시합니다. 요청 시 실행되거나 저장된 프로필에서 자동 스캔이 켜져 있으면 실행됩니다.",
             "usedScanRunning": "사용 용량 스캔 중...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count}시간",
             "intervalHoursMany": "{count}시간",
             "resumeNeedsCompare": "중단된 동기화를 안전하게 재개할 수 없습니다. 동기화하기 전에 다시 비교하세요.",
-            "planStaleAfterBatch": "이 계획을 계산한 후 다른 파일 작업이 완료되었습니다. 동기화하기 전에 다시 비교하세요."
+            "planStaleAfterBatch": "이 계획을 계산한 후 다른 파일 작업이 완료되었습니다. 동기화하기 전에 다시 비교하세요.",
+            "leftOut": "동기화되지 않고 양쪽에 그대로 남겨진 항목: {count}. 각 항목은 심볼릭 링크이거나, 읽을 수 없는 경로이거나, 서버에 두 개 이상 있는 이름입니다."
         },
         "ui": {
             "syncing": "동기화 중...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofr 자체 해시입니다. 다른 Koofr 해시와만 비교할 수 있습니다.",
                 "github-blob-sha": "git blob의 SHA-1로, git 헤더와 내용을 대상으로 계산되므로 같은 파일의 단순 SHA-1과는 일치하지 않습니다.",
                 "immich-asset-checksum": "Immich가 업로드 시점에 기록하는 자산 체크섬입니다.",
+                "dosya-multipart": "Dosya는 한 번의 요청으로 업로드한 파일(최대 50 MiB)에 대해서만 SHA-256을 저장합니다. 여러 부분으로 나누어 업로드한 파일에는 다이제스트가 없습니다.",
                 "crypt-overlay-ciphertext": "다이제스트는 서버에 저장된 암호화된 바이트를 대상으로 합니다.",
                 "scp-shell-digests": "원격 호스트가 SSH 채널을 통해 sha256sum 또는 md5sum으로 계산합니다. 바이트는 서버에서 읽히며 사용자에게 전송되지 않습니다. 각 다이제스트는 호스트에 해당 도구가 있을 때만 제공됩니다."
             },

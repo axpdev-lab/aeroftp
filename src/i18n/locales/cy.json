@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "Gall AeroFTP adfer fersiynau o ffeiliau y gellir eu hadfer. Adferwch ffolderi o Ffeiliau wedi'u dileu ar dropbox.com. Mae marc cwestiwn yn golygu nad yw Dropbox wedi adnabod math yr eitem.",
             "openWithDefaultApp": "Agor gyda'r ap rhagosodedig",
             "extractHereUncheckedConfirm": "Ni ellir darllen yr enwau y tu mewn i {name} cyn echdynnu, felly ni all AeroFTP wirio beth fyddai “Echdynnu Yma” yn ei drosysgrifennu yn y ffolder hon. Nid yw “Echdynnu i Ffolder” byth yn trosysgrifennu.",
-            "dosyaTrashTitle": "Sbwriel Dosya"
+            "dosyaTrashTitle": "Sbwriel Dosya",
+            "trashFolderTakesEarlier": "Mae dileu ffolder hefyd yn dileu'r eitemau a symudwyd o'r ffolder honno i'r sbwriel yn gynharach, hyd yn oed os nad ydynt wedi'u dewis."
         },
         "transfer": {
             "transferring": "Yn trosglwyddo...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
             "badgeServerCopy": "COPI GWEINYDD",
             "serverCopyObjectsProgress": "Gwrthrychau: {done}/{total}",
-            "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto."
+            "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto.",
+            "resumeOpenServer": "Heb ddechrau: rhoddwyd y trosglwyddiad hwn mewn ciw o gysylltiad cyflym â {server}. Cysylltwch yno gyda'r un manylion mewngofnodi, yna ailddechreuwch ef.",
+            "resumeServerUnknown": "Heb ddechrau: rhoddwyd y trosglwyddiad hwn mewn ciw o gysylltiad cyflym ac ni chadwyd ei weinydd. Dechreuwch ef eto o'r paneli ffeiliau.",
+            "restoredRowsRefused": "Trosglwyddiadau nad ydynt wedi'u hadfer: {count}. Nid yw'n hysbys i ba weinydd neu gyfrif y maent yn perthyn. Ni newidiodd yr adferiad ei hun unrhyw ffeil, ond gallai trosglwyddiad y torrwyd ar ei draws fod wedi gadael un anghyflawn: gwiriwch cyn eu dechrau eto o'r paneli ffeiliau."
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Cynorthwyydd AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Mae'r gwasanaeth hwn yn anfon ffeiliau heb eu hamgryptio. I'w cadw'n breifat, trowch droshaen AeroCrypt neu Rclone Crypt ymlaen: caiff y cynnwys ei amgryptio ar eich cyfrifiadur cyn ei uwchlwytho. Nid yw'r droshaen yn diogelu'r tocyn mynediad.",
             "insecureConnectionTitle": "Mae dilysu tystysgrifau wedi'i analluogi",
             "update": "Diweddariad",
             "insecureConnectionUnencrypted": "Nid yw'r cysylltiad hwn wedi'i amgryptio. Mae manylion mewngofnodi yn cael eu hanfon fel testun plaen.",
             "secureConnectionTitle": "Cysylltiad wedi'i amgryptio trwy {protocol}",
-            "usedNoCap": "wedi'i ddefnyddio (dim terfyn cwota)",
             "usedScanAction": "Cyfrifo'r storfa a ddefnyddiwyd",
             "usedScanHint": "Sganio'r goeden yn ailadroddus i gyfrifo'r gofod a ddefnyddiwyd. Wedi'i gyfuno â chyfanswm â llaw mae'n dangos a ddefnyddiwyd/cyfanswm/%. Yn rhedeg ar alw neu pan fydd sganio awtomatig wedi'i alluogi ar y proffil a gadwyd.",
             "usedScanRunning": "Sganio'r storfa a ddefnyddiwyd...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} awr",
             "intervalHoursMany": "{count} awr",
             "resumeNeedsCompare": "Ni ellir ailddechrau’r cysoniad a amharwyd hwn yn ddiogel. Gwnewch gymhariaeth newydd cyn cysoni.",
-            "planStaleAfterBatch": "Gorffennodd gweithrediad ffeil arall ar ôl cyfrifo'r cynllun hwn. Gwnewch gymhariaeth newydd cyn cysoni."
+            "planStaleAfterBatch": "Gorffennodd gweithrediad ffeil arall ar ôl cyfrifo'r cynllun hwn. Gwnewch gymhariaeth newydd cyn cysoni.",
+            "leftOut": "Heb eu cysoni, wedi'u gadael fel y maent ar y ddwy ochr: {count}. Mae pob un yn ddolen symbolaidd, yn llwybr nad oedd modd ei ddarllen, neu'n enw sy'n ymddangos fwy nag unwaith ar y gweinydd."
         },
         "ui": {
             "syncing": "Yn cysoni...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Hash Koofr ei hun. Dim ond â hash Koofr arall y mae'n cymharu.",
                 "github-blob-sha": "SHA-1 blob git, wedi'i gyfrifo ar sail pennawd git ynghyd â'r cynnwys, felly nid yw'n cyfateb i SHA-1 syml yr un ffeil.",
                 "immich-asset-checksum": "Y swm gwirio ar gyfer yr eitem y mae Immich yn ei gofnodi adeg ei lwytho.",
+                "dosya-multipart": "Dim ond ar gyfer ffeiliau a lwythwyd i fyny mewn un cais (hyd at 50 MiB) y mae Dosya yn cadw'r SHA-256. Nid oes crynodeb gan ffeil a lwythwyd i fyny mewn rhannau.",
                 "crypt-overlay-ciphertext": "Mae'r crynodeb yn cwmpasu'r beitiau wedi'u hamgryptio sydd wedi'u cadw ar y gweinydd.",
                 "scp-shell-digests": "Caiff ei gyfrifo gan y gwesteiwr pell â sha256sum neu md5sum dros sianel SSH: darllenir y beitiau ar y gweinydd, ac ni chânt byth eu hanfon atoch. Cynigir pob crynodeb dim ond pan fydd gan y gwesteiwr yr offeryn cyfatebol."
             },

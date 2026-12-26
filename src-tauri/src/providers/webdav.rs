@@ -1068,44 +1068,6 @@ mod webdav_methods {
     }
 }
 
-/// The used and total space a PROPFIND answered. A server that knows neither
-/// property (RFC 4331 is optional) reports no quota at all: reading that as
-/// 0 bytes used without a cap showed an empty, unlimited account.
-fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
-    let used = props
-        .get("quota-used-bytes")
-        .and_then(|s| s.parse::<u64>().ok());
-    // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
-    //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
-    // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
-    // returning total=0 / free=0, which the frontend StatusBar already renders
-    // as "used (no cap)". Without this, u64::parse rejects negative values,
-    // free falls back to 0, total collapses to `used`, and the UI shows
-    // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
-    let free_raw = props
-        .get("quota-available-bytes")
-        .and_then(|s| s.parse::<i64>().ok());
-    if used.is_none() && free_raw.is_none() {
-        return Err(ProviderError::NotSupported("storage_info".to_string()));
-    }
-    let used = used.unwrap_or(0);
-    let (free, total) = match free_raw {
-        Some(v) if v < 0 => (0u64, 0u64),
-        Some(v) => {
-            let f = v as u64;
-            (f, used.saturating_add(f))
-        }
-        None => (0u64, 0u64),
-    };
-
-    Ok(super::StorageInfo {
-        used,
-        total,
-        free,
-        versioning_bytes: None,
-    })
-}
-
 /// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
@@ -3813,9 +3775,9 @@ impl WebDavProvider {
     /// WebDAV (email + app password) and returns spaceTotal / spaceUsed in MiB
     /// per mount. This is more reliable than PROPFIND for Koofr (their WebDAV
     /// server returns 0 for RFC 4331 quota properties).
-    async fn koofr_storage_via_api(&self) -> Result<super::StorageInfo, ProviderError> {
+    async fn koofr_storage_via_api(&self, api: &str) -> Result<super::StorageInfo, ProviderError> {
         const MIB: u64 = 1024 * 1024;
-        let url = "https://app.koofr.net/api/v2/mounts";
+        let url = format!("{api}/mounts");
         let resp = self
             .client
             .get(url)
@@ -3828,10 +3790,7 @@ impl WebDavProvider {
             .await
             .map_err(send_error)?;
         if !resp.status().is_success() {
-            return Err(ProviderError::NotSupported(format!(
-                "koofr quota api returned {}",
-                resp.status()
-            )));
+            return Err(quota_refusal(resp.status()));
         }
         let body: serde_json::Value = resp.json().await.map_http_err(body_read_error)?;
         let mounts = body
@@ -3872,10 +3831,13 @@ impl WebDavProvider {
     /// via PROPFIND. The OpenDrive REST API uses session auth (not basic
     /// auth like Koofr), so do a minimal login -> users/info -> logout with
     /// the same account credentials the WebDAV profile already stores.
-    /// Mirrors the native provider's storage_info (opendrive.rs).
-    async fn opendrive_storage_via_api(&self) -> Result<super::StorageInfo, ProviderError> {
-        const API: &str = "https://dev.opendrive.com/api/v1";
-
+    /// Mirrors the native provider's storage_info (opendrive.rs). Only an
+    /// account read without a `MaxStorage` has no quota: a refused login or a
+    /// failed request says nothing of it.
+    async fn opendrive_storage_via_api(
+        &self,
+        api: &str,
+    ) -> Result<super::StorageInfo, ProviderError> {
         // reqwest's `.form()` helper is not enabled in this build; urlencode
         // the body manually like opendrive.rs/post_form does.
         let login_body = {
@@ -3886,9 +3848,9 @@ impl WebDavProvider {
             s.append_pair("partner_id", "");
             s.finish()
         };
-        let login: serde_json::Value = self
+        let response = self
             .client
-            .post(format!("{}/session/login.json", API))
+            .post(format!("{}/session/login.json", api))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -3896,21 +3858,24 @@ impl WebDavProvider {
             .body(login_body)
             .send()
             .await
-            .map_err(send_error)?
-            .json()
-            .await
-            .map_http_err(body_read_error)?;
+            .map_err(send_error)?;
+        if !response.status().is_success() {
+            return Err(quota_refusal(response.status()));
+        }
+        let login: serde_json::Value = response.json().await.map_http_err(body_read_error)?;
 
         let session_id = login
             .get("SessionID")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ProviderError::NotSupported("opendrive quota: no SessionID".into()))?
+            .ok_or_else(|| {
+                ProviderError::AuthenticationFailed("opendrive quota: no SessionID".into())
+            })?
             .to_string();
 
         let info_res = self
             .client
-            .get(format!("{}/users/info.json/{}", API, session_id))
+            .get(format!("{}/users/info.json/{}", api, session_id))
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -3928,7 +3893,7 @@ impl WebDavProvider {
         };
         let _ = self
             .client
-            .post(format!("{}/session/logout.json", API))
+            .post(format!("{}/session/logout.json", api))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -8103,24 +8068,18 @@ impl StorageProvider for WebDavProvider {
             });
         }
 
-        // Koofr WebDAV does not expose RFC 4331 quota properties via PROPFIND
-        // (returns 0 / 0). Use the native Koofr REST API instead: it accepts
-        // basic auth with the same email + app password used for WebDAV.
+        // Koofr and OpenDrive answer 0 for the RFC 4331 properties, so their
+        // REST APIs, with the same account, are the only place that knows. A
+        // PROPFIND after a failed call would turn the failure into "no quota".
         if served_by(&self.config.url, "app.koofr.net") {
-            if let Ok(info) = self.koofr_storage_via_api().await {
-                return Ok(info);
-            }
-            // Fall through to PROPFIND on failure (best-effort).
+            return self
+                .koofr_storage_via_api("https://app.koofr.net/api/v2")
+                .await;
         }
-
-        // OpenDrive WebDAV behaves the same way: no RFC 4331 quota over
-        // PROPFIND. Read the real quota from the OpenDrive REST API using
-        // the same account credentials (session auth).
         if served_by(&self.config.url, "webdav.opendrive.com") {
-            if let Ok(info) = self.opendrive_storage_via_api().await {
-                return Ok(info);
-            }
-            // Fall through to PROPFIND on failure (best-effort).
+            return self
+                .opendrive_storage_via_api("https://dev.opendrive.com/api/v1")
+                .await;
         }
 
         // RFC 4331: WebDAV quota properties, asked of the current directory
@@ -8143,14 +8102,30 @@ impl StorageProvider for WebDavProvider {
             .await
             .map_err(send_error)?;
 
-        if !response.status().is_success() && response.status() != StatusCode::MULTI_STATUS {
-            return Err(ProviderError::NotSupported("storage_info".to_string()));
+        if !response.status().is_success() {
+            return Err(quota_refusal(response.status()));
         }
 
         let xml = response.text().await.map_http_err(body_read_error)?;
-
-        let props = self.extract_xml_properties(&xml, &self.current_path)?;
-        quota_from_props(&props)
+        let [used_failed, limit_failed] = failed_quota_props(&xml);
+        if let Some(status) = used_failed.or(limit_failed.filter(|s| !refused_for_good(*s))) {
+            return Err(quota_refusal(status));
+        }
+        let read = quota_from_props(&self.extract_xml_properties(&xml, &self.current_path)?);
+        match limit_failed {
+            None => read,
+            // The limit alone is refused: the used bytes stand without one.
+            // Nothing used is then no figure, and as an answer of zeros it
+            // would read as a server without a quota.
+            Some(status) => match read {
+                Ok(info) if info.used > 0 => Ok(super::StorageInfo {
+                    total: 0,
+                    free: 0,
+                    ..info
+                }),
+                _ => Err(quota_refusal(status)),
+            },
+        }
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9241,9 +9216,111 @@ fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
     (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
 }
 
+/// Whether asking the same quota question again gets the same refusal. A 401
+/// may be an expired session and a 404 a folder that is gone.
+fn refused_for_good(status: StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        400 | 403 | 405 | 406 | 409 | 415 | 422 | 501
+    )
+}
+
+/// What a quota question without an answer means. A lasting refusal is
+/// `NotSupported`, so `df` offers `--scan` and an agent reads "unsupported",
+/// but it is not a server that answered without a quota: the app knows it by
+/// "Quota request refused" and keeps the figure saved on the profile.
+/// Anything else is a failure, which says nothing of the quota.
+fn quota_refusal(status: StatusCode) -> ProviderError {
+    if refused_for_good(status) {
+        return ProviderError::NotSupported(format!("Quota request refused: HTTP {status}"));
+    }
+    let message = format!("Quota request failed: HTTP {status}");
+    match status {
+        StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
+        StatusCode::NOT_FOUND => ProviderError::NotFound(message),
+        _ => ProviderError::ServerError(message),
+    }
+}
+
+/// The failures a 207 gives for `quota-used-bytes` and `quota-available-bytes`
+/// in the `status` of their `propstat`. A 404 there is the answer of a server
+/// without that property (RFC 4918 section 9.1), so it is no failure.
+fn failed_quota_props(xml: &str) -> [Option<StatusCode>; 2] {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut failed = [None; 2];
+    let mut named = [false; 2];
+    let mut in_status = false;
+    let mut status = String::new();
+    let name = |named: &mut [bool; 2], property: &str| match property {
+        "quota-used-bytes" => named[0] = true,
+        "quota-available-bytes" => named[1] = true,
+        _ => {}
+    };
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(_) | Ok(Event::Eof) => return failed,
+            Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()).as_str() {
+                "propstat" => {
+                    named = [false; 2];
+                    status.clear();
+                }
+                "status" => in_status = true,
+                property => name(&mut named, property),
+            },
+            Ok(Event::Empty(ref e)) => name(&mut named, &local_name(e.name().as_ref())),
+            Ok(Event::Text(ref e)) if in_status => status.push_str(e.as_ref()),
+            Ok(Event::GeneralRef(ref e)) if in_status => {
+                if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                    status.push_str(&ch);
+                }
+            }
+            Ok(Event::End(ref e)) => match local_name(e.name().as_ref()).as_str() {
+                "status" => in_status = false,
+                "propstat" => {
+                    let code = status
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok())
+                        .filter(|c| !c.is_success() && *c != StatusCode::NOT_FOUND);
+                    for (failed, named) in failed.iter_mut().zip(named) {
+                        if named && code.is_some() {
+                            *failed = code;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// The RFC 4331 quota among the properties of a `PROPFIND` answer. Without a
+/// readable `quota-used-bytes` the server reports no quota, even beside an
+/// available figure: used bytes of 0 would be ours, not the server's.
+fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
+    let used = props
+        .get("quota-used-bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| ProviderError::NotSupported("storage_info".to_string()))?;
+    // Nextcloud and ownCloud answer a negative number for a space without a
+    // figure: -1 not computed, -2 unknown, -3 unlimited. That is no free space
+    // and no limit to add up, so the total stays 0, as when it is not sent.
+    let free = props
+        .get("quota-available-bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    Ok(super::StorageInfo {
+        used,
+        total: free.map_or(0, |free| used.saturating_add(free)),
+        free: free.unwrap_or(0),
+        versioning_bytes: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-
     #[test]
     fn a_server_without_quota_properties_reports_no_quota() {
         let read = |props: &[(&str, &str)]| {
@@ -9256,15 +9333,221 @@ mod tests {
             .map(|info| (info.used, info.total, info.free))
         };
         let (used, free) = ("quota-used-bytes", "quota-available-bytes");
-        assert!(matches!(read(&[]), Err(ProviderError::NotSupported(_))));
-        // Listed under a 404 propstat, the properties come back empty.
-        assert!(matches!(
-            read(&[(used, ""), (free, "")]),
-            Err(ProviderError::NotSupported(_))
-        ));
+        for none in [
+            &[][..],
+            // Listed under a 404 propstat, the properties come back empty.
+            &[(used, ""), (free, "")],
+            // The free space alone, as a figure or as "no figure".
+            &[(free, "7")],
+            &[(free, "-3")],
+        ] {
+            assert!(
+                matches!(read(none), Err(ProviderError::NotSupported(_))),
+                "{none:?}"
+            );
+        }
         assert_eq!(read(&[(used, "5"), (free, "7")]).unwrap(), (5, 12, 7));
-        assert_eq!(read(&[(used, "5"), (free, "-3")]).unwrap(), (5, 0, 0));
+        assert_eq!(read(&[(used, "5"), (free, "0")]).unwrap(), (5, 5, 0));
+        for no_figure in ["-1", "-2", "-3"] {
+            assert_eq!(read(&[(used, "5"), (free, no_figure)]).unwrap(), (5, 0, 0));
+        }
         assert_eq!(read(&[(used, "0")]).unwrap(), (0, 0, 0));
+    }
+
+    /// The quota read from a server that answers `status` and `body`.
+    async fn quota_against(status: u16, body: String) -> Result<(u64, u64, u64), ProviderError> {
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            let body = body.clone();
+            async move { (status, body) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        let info = provider.storage_info().await?;
+        Ok((info.used, info.total, info.free))
+    }
+
+    /// "No quota" is remembered on the profile and replaces the figure saved
+    /// there. A lasting refusal carries the words the app tells it by, and any
+    /// other failure is not `NotSupported` at all.
+    #[tokio::test]
+    async fn a_refused_quota_question_is_a_failure() {
+        const LASTING: [u16; 8] = [400, 403, 405, 406, 409, 415, 422, 501];
+        for code in LASTING.into_iter().chain([401, 404, 408, 429, 500, 503]) {
+            let read = quota_against(code, String::new()).await;
+            assert!(
+                match &read {
+                    Err(ProviderError::AuthenticationFailed(_)) => code == 401,
+                    Err(e @ ProviderError::NotSupported(_)) =>
+                        LASTING.contains(&code)
+                            && e.to_string()
+                                .starts_with("Operation not supported: Quota request refused"),
+                    Err(ProviderError::NotFound(_)) => code == 404,
+                    Err(ProviderError::ServerError(_)) => [408, 429, 500, 503].contains(&code),
+                    _ => false,
+                },
+                "{code}: {read:?}"
+            );
+        }
+    }
+
+    /// A provider and the address of a quota API that answers a path ending
+    /// with the first of `answers` with its status and body.
+    async fn quota_api(
+        answers: Vec<(&'static str, u16, &'static str)>,
+    ) -> (WebDavProvider, String) {
+        let app = axum::Router::new().fallback(axum::routing::any(move |uri: axum::http::Uri| {
+            let (status, body) = answers
+                .iter()
+                .find(|(path, ..)| uri.path().ends_with(path))
+                .map_or((404, ""), |(_, status, body)| (*status, *body));
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            async move { (status, body) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        (WebDavProvider::new(test_config(&api)).unwrap(), api)
+    }
+
+    /// The figures of a refused answer are not read, and the status says what
+    /// the refusal means, as for a PROPFIND.
+    #[tokio::test]
+    async fn the_koofr_quota_api_is_read_by_its_status() {
+        const MOUNTS: &str = r#"{"mounts":[{"isPrimary":true,"spaceUsed":2,"spaceTotal":10}]}"#;
+        for code in [200, 401, 403, 404, 429, 503] {
+            let (provider, api) = quota_api(vec![("/mounts", code, MOUNTS)]).await;
+            let read = provider.koofr_storage_via_api(&api).await;
+            assert!(
+                match &read {
+                    Ok(info) => code == 200 && (info.used, info.total) == (2 << 20, 10 << 20),
+                    Err(ProviderError::AuthenticationFailed(_)) => code == 401,
+                    Err(ProviderError::NotSupported(_)) => code == 403,
+                    Err(ProviderError::NotFound(_)) => code == 404,
+                    Err(ProviderError::ServerError(_)) => [429, 503].contains(&code),
+                    _ => false,
+                },
+                "{code}: {read:?}"
+            );
+        }
+    }
+
+    /// A login that failed is told by its status, whatever its body says, and
+    /// one without a session is a failure: neither says that the account has
+    /// no quota.
+    #[tokio::test]
+    async fn an_opendrive_login_that_fails_is_not_an_account_without_a_quota() {
+        const SESSION: &str = r#"{"SessionID":"S"}"#;
+        for (code, login) in [
+            (200, SESSION),
+            (401, SESSION),
+            (503, SESSION),
+            (200, "{}"),
+            (200, r#"{"SessionID":""}"#),
+        ] {
+            let (provider, api) = quota_api(vec![
+                ("/session/login.json", code, login),
+                (
+                    "/users/info.json/S",
+                    200,
+                    r#"{"MaxStorage":"10","StorageUsed":"5"}"#,
+                ),
+                ("/session/logout.json", 200, "{}"),
+            ])
+            .await;
+            let read = provider.opendrive_storage_via_api(&api).await;
+            assert!(
+                match &read {
+                    Ok(info) =>
+                        (code, login) == (200, SESSION) && (info.used, info.total) == (5, 10 << 20),
+                    Err(ProviderError::AuthenticationFailed(_)) =>
+                        code == 401 || (code == 200 && login != SESSION),
+                    Err(ProviderError::ServerError(_)) => code == 503,
+                    _ => false,
+                },
+                "{code} {login}: {read:?}"
+            );
+        }
+    }
+
+    /// A 207 carries the status of each property inside: a quota property the
+    /// server failed to read is not one it does not have.
+    #[tokio::test]
+    async fn a_quota_property_that_failed_is_not_a_missing_one() {
+        let propstat = |props: &str, status: &str| {
+            format!("<d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat>")
+        };
+        let answer = |propstats: String| {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href>{propstats}</d:response></d:multistatus>"
+            );
+            quota_against(207, xml)
+        };
+        const EMPTY: &str = "<d:quota-used-bytes/><d:quota-available-bytes/>";
+        const USED: &str = "<d:quota-used-bytes>5</d:quota-used-bytes>";
+        const FREE: &str = "<d:quota-available-bytes>7</d:quota-available-bytes>";
+        for (props, status) in [
+            (EMPTY, "500 Internal Server Error"),
+            (EMPTY, "503 Service Unavailable"),
+            // The same status with a digit written as a character reference.
+            (EMPTY, "50&#51; Service Unavailable"),
+            // The figure of a failed property is not read either.
+            (USED, "500 Internal Server Error"),
+        ] {
+            let read = answer(propstat(props, status)).await;
+            assert!(
+                matches!(read, Err(ProviderError::ServerError(_))),
+                "{status}: {read:?}"
+            );
+        }
+        for status in ["403 Forbidden", "501 Not Implemented"] {
+            let refused = answer(propstat(EMPTY, status)).await;
+            assert!(
+                matches!(&refused, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
+                "{status}: {refused:?}"
+            );
+        }
+        // The limit alone is refused: the used bytes are the server's own.
+        let limit_refused = propstat("<d:quota-available-bytes/>", "403 Forbidden");
+        let read = answer(propstat(USED, "200 OK") + &limit_refused).await;
+        assert_eq!(read.unwrap(), (5, 0, 0));
+        let nothing_used = propstat("<d:quota-used-bytes>0</d:quota-used-bytes>", "200 OK");
+        for xml in [limit_refused.clone(), nothing_used + &limit_refused] {
+            let read = answer(xml).await;
+            assert!(
+                matches!(&read, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
+                "{read:?}"
+            );
+        }
+        // The limit alone failed: "5 used, no limit" would replace a saved one.
+        let half = propstat(USED, "200 OK")
+            + &propstat("<d:quota-available-bytes/>", "500 Internal Server Error");
+        let half = answer(half).await;
+        assert!(
+            matches!(half, Err(ProviderError::ServerError(_))),
+            "{half:?}"
+        );
+
+        for none in [
+            propstat("", "200 OK"),
+            propstat(EMPTY, "404 Not Found"),
+            // Another property failed, and the server has no quota ones.
+            propstat("<d:getetag/>", "500 Internal Server Error") + &propstat("", "200 OK"),
+        ] {
+            let read = answer(none.clone()).await;
+            assert!(
+                matches!(&read, Err(ProviderError::NotSupported(m)) if !m.contains("refused")),
+                "{none}: {read:?}"
+            );
+        }
+        let whole = answer(propstat(&format!("{USED}{FREE}"), "200 OK")).await;
+        assert_eq!(whole.unwrap(), (5, 12, 7));
+        let no_limit =
+            propstat(USED, "200 OK") + &propstat("<d:quota-available-bytes/>", "404 Not Found");
+        assert_eq!(answer(no_limit).await.unwrap(), (5, 0, 0));
     }
 
     #[test]
@@ -18424,10 +18707,11 @@ mod filen_bridge_certificate_tests {
 
     /// `storage_info` asks the Koofr quota API only of a Koofr profile: a
     /// local URL whose path names app.koofr.net sends one PROPFIND to its own
-    /// server and nothing to Koofr, while a profile on app.koofr.net tries the
-    /// API and then the PROPFIND (two tunnels to app.koofr.net, both refused
-    /// by the recording proxy). In a child process, because the proxy
-    /// variables are process-wide.
+    /// server and nothing to Koofr, while a profile on app.koofr.net asks the
+    /// API alone (one tunnel, refused by the recording proxy) and says that it
+    /// failed, and one on OpenDrive does the same with its own API: their
+    /// PROPFIND answers 0, which read as "no quota". In a child process,
+    /// because the proxy variables are process-wide.
     #[tokio::test]
     async fn the_koofr_quota_api_is_asked_only_of_a_koofr_profile() {
         if !crate::local_bridge::proxied::in_child(
@@ -18454,22 +18738,25 @@ mod filen_bridge_certificate_tests {
             "{lines:?}"
         );
 
-        let mut koofr =
-            WebDavProvider::new(config("https://app.koofr.net/dav/Koofr".to_string(), None))
-                .unwrap();
-        koofr.connected = true;
-        let _ = koofr.storage_info().await;
-        let tunnels = proxy
-            .lines()
-            .iter()
-            .filter(|line| line.starts_with("CONNECT app.koofr.net:443"))
-            .count();
-        assert_eq!(
-            tunnels,
-            2,
-            "the quota API, then the PROPFIND: {:?}",
-            proxy.lines()
-        );
+        for (url, api) in [
+            ("https://app.koofr.net/dav/Koofr", "app.koofr.net"),
+            ("https://webdav.opendrive.com/", "dev.opendrive.com"),
+        ] {
+            let before = proxy.lines().len();
+            let mut provider = WebDavProvider::new(config(url.to_string(), None)).unwrap();
+            provider.connected = true;
+            let read = provider.storage_info().await;
+            assert!(
+                matches!(read, Err(ref e) if !matches!(e, ProviderError::NotSupported(_))),
+                "{url}: {read:?}"
+            );
+            let asked = proxy.lines().split_off(before);
+            assert_eq!(asked.len(), 1, "the quota API alone: {asked:?}");
+            assert!(
+                asked[0].starts_with(&format!("CONNECT {api}:443")),
+                "{asked:?}"
+            );
+        }
     }
 
     /// The trust needs a loopback IP written as such: a name is resolved by

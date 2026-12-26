@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP voi palauttaa palautettavissa olevia tiedostoversioita. Palauta kansiot dropbox.com-sivuston Poistetut tiedostot -osiosta. Kysymysmerkki tarkoittaa, ettei Dropbox tunnistanut kohteen tyyppiä.",
             "openWithDefaultApp": "Avaa oletussovelluksella",
             "extractHereUncheckedConfirm": "Tiedoston {name} sisällä olevia nimiä ei voi lukea ennen purkamista, joten AeroFTP ei voi tarkistaa, mitä ”Pura tähän” ylikirjoittaisi tässä kansiossa. ”Pura kansioon” ei koskaan ylikirjoita mitään.",
-            "dosyaTrashTitle": "Dosya roskakori"
+            "dosyaTrashTitle": "Dosya roskakori",
+            "trashFolderTakesEarlier": "Kansion poistaminen poistaa myös kohteet, jotka on aiemmin siirretty sen sisältä roskakoriin, vaikka niitä ei olisi valittu."
         },
         "transfer": {
             "transferring": "Siirretään...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "badgeServerCopy": "PALVELINKOPIO",
             "serverCopyObjectsProgress": "Objektit: {done}/{total}",
-            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
+            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen.",
+            "resumeOpenServer": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä palvelimeen {server}. Yhdistä sinne samalla kirjautumisella ja jatka sitten siirtoa.",
+            "resumeServerUnknown": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä, eikä sen palvelinta tallennettu. Aloita se uudelleen tiedostopaneeleista.",
+            "restoredRowsRefused": "Palauttamattomat siirrot: {count}. Ei tiedetä, mille palvelimelle tai tilille ne kuuluvat. Itse palautus ei muuttanut yhtään tiedostoa, mutta keskeytynyt siirto on voinut jättää jälkeensä vajaan tiedoston: tarkista tilanne, ennen kuin aloitat ne uudelleen tiedostopaneeleista."
         },
         "settings": {
             "title": "Asetukset",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Tekoälyavustaja",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Tämä palvelu siirtää tiedostot salaamattomina. Pidä ne yksityisinä ottamalla käyttöön AeroCrypt- tai Rclone Crypt -overlay: sisältö salataan tietokoneellasi ennen lähetystä. Overlay ei suojaa käyttöoikeustunnusta.",
             "insecureConnectionTitle": "Varmennetarkistus on poistettu käytöstä",
             "update": "Päivitys",
             "insecureConnectionUnencrypted": "Tämä yhteys ei ole salattu. Tunnistetiedot lähetetään selkokielisenä tekstinä.",
             "secureConnectionTitle": "Salattu yhteys {protocol} kautta",
-            "usedNoCap": "käytetty (ei kiintiörajaa)",
             "usedScanAction": "Laske käytetty tallennustila",
             "usedScanHint": "Skannaa puu rekursiivisesti käytetyn tilan laskemiseksi. Manuaalisen kokonaisarvon kanssa se näyttää käytetty/yhteensä/%. Suoritetaan pyydettäessä tai kun tallennetussa profiilissa on automaattinen skannaus käytössä.",
             "usedScanRunning": "Skannataan käytettyä tallennustilaa...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} tunti",
             "intervalHoursMany": "{count} tuntia",
             "resumeNeedsCompare": "Keskeytynyttä synkronointia ei voi jatkaa turvallisesti. Tee uusi vertailu ennen synkronointia.",
-            "planStaleAfterBatch": "Toinen tiedostotoiminto päättyi sen jälkeen, kun tämä suunnitelma laskettiin. Tee uusi vertailu ennen synkronointia."
+            "planStaleAfterBatch": "Toinen tiedostotoiminto päättyi sen jälkeen, kun tämä suunnitelma laskettiin. Tee uusi vertailu ennen synkronointia.",
+            "leftOut": "Ei synkronoitu, jätetty ennalleen molemmilla puolilla: {count}. Jokainen kohde on symbolinen linkki, polku, jota ei voitu lukea, tai nimi, joka esiintyy palvelimella useammin kuin kerran."
         },
         "ui": {
             "syncing": "Synkronoidaan...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofrin oma tiiviste. Sitä voi verrata vain toiseen Koofr-tiivisteeseen.",
                 "github-blob-sha": "git-blobin SHA-1, joka lasketaan git-otsakkeesta ja sisällöstä, joten se ei täsmää saman tiedoston tavallisen SHA-1:n kanssa.",
                 "immich-asset-checksum": "Kohteen tarkistussumma, jonka Immich kirjaa lähetyshetkellä.",
+                "dosya-multipart": "Dosya tallentaa SHA-256-tiivisteen vain tiedostoille, jotka on lähetetty yhdellä pyynnöllä (enintään 50 MiB). Osissa lähetetyllä tiedostolla ei ole tiivistettä.",
                 "crypt-overlay-ciphertext": "Tiiviste kattaa palvelimelle tallennetut salatut tavut.",
                 "scp-shell-digests": "Etäkone laskee sen sha256sum- tai md5sum-komennolla SSH-kanavan yli: tavut luetaan palvelimella eikä niitä koskaan lähetetä sinulle. Kukin tiiviste tarjotaan vain, jos koneessa on vastaava komento."
             },

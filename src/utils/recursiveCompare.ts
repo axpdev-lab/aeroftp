@@ -119,6 +119,7 @@ export const adaptFileComparisons = (
     leftIsLocal: boolean,
     summary?: CompareSummary | null,
     modifyWindow?: ModifyWindow | null,
+    leftOut?: string[] | null,
 ): CompareResult => {
     const buckets: Record<CompareBucket, CompareResultEntry[]> = {
         'only-left': [],
@@ -230,6 +231,7 @@ export const adaptFileComparisons = (
         buckets,
         stats,
         totals,
+        ...(leftOut?.length ? { leftOut } : {}),
         // Preserve the backend's effective rule for Plan and CLI export.
         // Missing/invalid runtime metadata cannot authorize timestamp writes.
         appliedOptions: {

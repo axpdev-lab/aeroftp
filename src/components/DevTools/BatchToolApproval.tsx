@@ -48,12 +48,14 @@ const BatchToolItem: React.FC<{
     tc: AgentToolCall;
     allTools?: AITool[];
     onApproveSingle: (id: string) => void;
+    /** Another call of the group runs: this one is asked again when it ends. */
+    waits: boolean;
     expandedId: string | null;
     setExpandedId: (id: string | null) => void;
     t: (key: string, params?: Record<string, string | number>) => string;
     /** Asks for the preview of an edit as a call of the turn, which Stop ends. */
     previewEdit?: PreviewEdit;
-}> = ({ tc, allTools, onApproveSingle, expandedId, setExpandedId, t, previewEdit }) => {
+}> = ({ tc, allTools, onApproveSingle, waits, expandedId, setExpandedId, t, previewEdit }) => {
     const [diffData, setDiffData] = useState<{ original: string; modified: string } | null>(null);
     const [diffLoading, setDiffLoading] = useState(false);
     const [diffError, setDiffError] = useState<string | null>(null);
@@ -164,7 +166,7 @@ const BatchToolItem: React.FC<{
                 )}
 
                 {/* Per-item approve button */}
-                {tc.status === 'pending' && (
+                {tc.status === 'pending' && !waits && (
                     <button
                         onClick={() => onApproveSingle(tc.id)}
                         disabled={tc.validation && !tc.validation.valid}
@@ -336,6 +338,8 @@ export const BatchToolApproval: React.FC<BatchToolApprovalProps> = ({
         return tool?.dangerLevel === 'high';
     });
 
+    // "Reject all" would say that the call that runs was refused too.
+    const running = toolCalls.some(tc => tc.status === 'executing');
     const hasInvalidPending = toolCalls.some(tc => tc.status === 'pending' && tc.validation && !tc.validation.valid);
 
     return (
@@ -356,6 +360,7 @@ export const BatchToolApproval: React.FC<BatchToolApprovalProps> = ({
                         tc={tc}
                         allTools={allTools}
                         onApproveSingle={onApproveSingle}
+                        waits={running}
                         expandedId={expandedId}
                         setExpandedId={setExpandedId}
                         t={t}
@@ -365,7 +370,7 @@ export const BatchToolApproval: React.FC<BatchToolApprovalProps> = ({
             </div>
 
             {/* Footer actions */}
-            {toolCalls.some(tc => tc.status === 'pending') && (
+            {!running && toolCalls.some(tc => tc.status === 'pending') && (
                 <div className="flex items-center gap-2 px-3 py-2 border-t border-gray-700/50 bg-gray-200 dark:bg-gray-800/40">
                     <button
                         onClick={handleApproveAll}

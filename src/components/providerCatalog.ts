@@ -293,6 +293,7 @@ export const PROVIDER_CATALOG: CatalogCompany[] = [
       healthCheckUrl: 'https://api.dosya.dev',
       searchAliases: ['dosya', 'dosya.dev'],
       protocols: [
+          { label: 'API', protocol: 'dosya', category: 'cloud-storage' },
           { label: 'S3', protocol: 's3', providerId: 'dosya-s3', category: 'object-storage' },
           { label: 'WebDAV', protocol: 'webdav', providerId: 'dosya-webdav', category: 'webdav' },
           { label: 'SFTP', protocol: 'sftp', providerId: 'dosya-sftp', category: 'protocols' },

@@ -221,6 +221,47 @@ describe('a transfer plan', () => {
     });
 });
 
+describe('a branch', () => {
+    const plan = { operations: [{ id: 'op', toolName: 'remote_list', args: { path: '/planned' }, dependsOn: [] }], direction: 'download', destination: '/d', summary: 'plan', warnings: [] };
+    const buttons = (title: string) => [...host.querySelectorAll<HTMLButtonElement>(`button[title="${title}"]`)];
+    /** Clicks it even when it is off, as a click already on its way would. */
+    const fork = () => act(async () => {
+        const [button] = buttons('ai.branch.fork');
+        const { onClick } = Object.entries(button).find(([key]) => key.startsWith('__reactProps'))![1] as { onClick: () => void };
+        onClick();
+    });
+    beforeEach(async () => {
+        conversations.forkConversation.mockClear();
+        conversations.messages = [{ id: 'said', role: 'assistant', content: 'plan', timestamp: new Date(0), toolResultData: { kind: 'transfer_plan', plan } } as never];
+        await render(false);
+    });
+    afterEach(() => { conversations.messages = [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }]; });
+
+    it.each([
+        ['an answer is on its way', async (wait: Promise<unknown>) => { backend.answers = [wait]; await send('go'); }],
+        ['a transfer plan runs', async (wait: Promise<unknown>) => {
+            backend.tool = () => wait;
+            await act(async () => [...host.querySelectorAll('button')].find(item => item.textContent === 'ai.executeOperations')!.click());
+            await settle();
+        }],
+    ])('cannot be made while %s', async (_, start) => {
+        expect(buttons('ai.branch.fork')[0].disabled).toBe(false);
+        let finish = (_value: unknown) => {};
+        await start(new Promise(resolve => { finish = resolve; }));
+        expect(buttons('ai.branch.fork')[0].disabled).toBe(true);
+        backend.calls = [];
+        await fork();
+        expect(conversations.forkConversation).not.toHaveBeenCalled();
+        // Nor does it stop what runs.
+        expect(sent('ai_cancel_tool_turn')).toHaveLength(0);
+        finish({ success: true, content: 'done', model: 'm' });
+        await settle();
+        expect(buttons('ai.branch.fork')[0].disabled).toBe(false);
+        await fork();
+        expect(conversations.forkConversation).toHaveBeenCalledWith('said');
+    });
+});
+
 it('does not send the next account what the chat said under the one before', async () => {
     const said = (id: string, content: string) => ({ id, role: 'user', content, timestamp: new Date(0) });
     conversations.messages = [said('h1', 'SAID-UNDER-A')];
@@ -481,7 +522,9 @@ const OF_A = { isConnected: true, connectionOwner: '1:1', providerType: 'webdav'
     remotePath: '/FOLDER-OF-A', selectedFiles: ['SELECTED-OF-A'], activeFilePanel: 'remote' as const,
     editorFileName: 'EDITOR-OF-A', editorFilePath: '/EDITOR-OF-A', editorFileIsRemote: true, editorFileOwner: '1:1' };
 const shows = (props: Record<string, unknown>) => act(async () => root.render(h(AIChat, { appLocked: false, ...props })));
-const told = async () => { await send('fix the build and refactor the code'); return JSON.stringify(sent('ai_chat')); };
+// The ids of a turn and of a request are random: four of their digits can be the port.
+const UUID = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+const told = async () => { await send('fix the build and refactor the code'); return JSON.stringify(sent('ai_chat')).replace(UUID, ''); };
 const SECRETS = ['HOST-OF-A', '8443', 'USER-OF-A', 'FOLDER-OF-A', 'SELECTED-OF-A', 'EDITOR-OF-A'];
 
 it('tells the model of the connection of the account that writes', async () => {

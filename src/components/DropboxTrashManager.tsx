@@ -10,6 +10,7 @@ import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
+import { forEachOnConnection } from '../utils/forEachOnConnection';
 
 interface TrashEntry {
   name: string;
@@ -120,9 +121,8 @@ export function DropboxTrashManager({ onClose, onRefreshFiles, currentPath }: Dr
     setActionLoading('delete');
     setError(null);
     try {
-      for (const path of paths) {
-        await invoke('dropbox_permanent_delete', { path });
-      }
+      await forEachOnConnection(paths, t('toast.remoteTargetChanged'), path =>
+        invoke('dropbox_permanent_delete', { path }));
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'Dropbox', count: paths.length }) });
       await loadTrash();
       onRefreshFiles?.();
@@ -144,9 +144,8 @@ export function DropboxTrashManager({ onClose, onRefreshFiles, currentPath }: Dr
     setActionLoading('empty');
     setError(null);
     try {
-      for (const path of paths) {
-        await invoke('dropbox_permanent_delete', { path });
-      }
+      await forEachOnConnection(paths, t('toast.remoteTargetChanged'), path =>
+        invoke('dropbox_permanent_delete', { path }));
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_empty_success', { provider: 'Dropbox' }) });
       await loadTrash();
       onRefreshFiles?.();

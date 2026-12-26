@@ -19,6 +19,8 @@ export interface KeystoreImportOutcome {
     profilePartitionSkipped?: boolean;
     profileDecisionsError?: string;
     sqliteDbsFailed?: string[];
+    /** Those of `sqliteDbsFailed` that do not hold what they held before, each with the backend's account of it. */
+    sqliteDbsNotKept?: { name: string; detail: string }[];
     /** Restored profiles whose security-relaxing options were put back to safe. */
     securityReset?: { name: string; keys: string[] }[];
     securityResetFailed?: number;
@@ -45,6 +47,12 @@ const asSentence = (error: string): string => {
     const trimmed = error.trim();
     return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 };
+
+/** The databases that were not restored and still hold what they held before the import. */
+export const databasesLeftAsTheyWere = (
+    result: Pick<KeystoreImportOutcome, 'sqliteDbsFailed' | 'sqliteDbsNotKept'>,
+): string[] => (result.sqliteDbsFailed ?? [])
+    .filter(name => !result.sqliteDbsNotKept?.some(db => db.name === name));
 
 export function keystoreImportModalResult(result: KeystoreImportOutcome): KeystoreImportOutcome | null {
     const needed = !!result.requiresRestart
@@ -110,9 +118,11 @@ export function keystoreImportSummary(
     if (result.securityResetQuarantine) {
         extraNotes.push(t('settings.keystoreSecurityResetQuarantine', { path: result.securityResetQuarantine }));
     }
-    if (result.sqliteDbsFailed?.length) {
-        extraNotes.push(t('settings.keystoreDatabasesFailed', { names: result.sqliteDbsFailed.join(', ') }));
+    const leftAsTheyWere = databasesLeftAsTheyWere(result);
+    if (leftAsTheyWere.length) {
+        extraNotes.push(t('settings.keystoreDatabasesFailed', { names: leftAsTheyWere.join(', ') }));
     }
+    extraNotes.push(...(result.sqliteDbsNotKept ?? []).map(db => asSentence(db.detail)));
     if (preferencesError) {
         extraNotes.push(t('settings.keystorePreferencesFailed', { error: asSentence(preferencesError) }));
     }

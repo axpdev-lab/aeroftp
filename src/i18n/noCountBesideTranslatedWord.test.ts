@@ -137,7 +137,7 @@ describe('a number is not rendered in front of a word translated on its own', ()
             "const l = <span>{'v' + plugin.version} {t('ai.settings.pluginBy')}</span>;",
             "const m = `${update.latest_version} ${t('statusbar.updateAvailable')}`;",
             "const n = <span>{count}{t('common.items')}</span>;",
-            "const o = `${label} ${t('statusBar.usedNoCap')}`;",
+            "const o = `${label} ${t('introHub.storageNoCapReported')}`;",
             "const p = <p>{/* a comment */} {t('duplicates.deleteConfirm', { count })}</p>;",
         ].join('\n');
         expect(scan({ 'sample.tsx': sample })).toEqual([

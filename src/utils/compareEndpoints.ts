@@ -90,6 +90,9 @@ export interface CompareResult {
     buckets: Record<CompareBucket, CompareResultEntry[]>;
     stats: Record<CompareBucket, CompareBucketStats>;
     totals: { count: number; bytes: number };
+    /** Paths the scan left out on both sides (links, unreadable ones): no
+     *  bucket holds them, and with one here the sides are not known to match. */
+    leftOut?: string[];
     /** Echo of the options actually applied (after defaults). */
     appliedOptions: Required<CompareOptions>;
 }

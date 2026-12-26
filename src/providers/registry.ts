@@ -2606,6 +2606,47 @@ export const PROVIDERS: ProviderConfig[] = [
     },
 
     // =========================================================================
+    // DOSYA: Native REST API (the S3, WebDAV and SFTP presets are above)
+    // =========================================================================
+    {
+        id: 'dosya',
+        name: 'Dosya',
+        description: 'Cloud storage over its native REST API, with trash, versions and share links (5 GB free, no card)',
+        protocol: 'dosya',
+        category: 'oauth',
+        icon: 'Cloud',
+        color: '#16A34A',
+        // Native API, SFTP, S3 and WebDAV verified live on 2026-12-21/22.
+        stable: false,
+        fields: [
+            {
+                key: 'password',
+                label: 'API Key',
+                type: 'password',
+                required: true,
+                placeholder: 'dos_...',
+                helpText: 'Dosya → Profile → API keys → Create (a key anchored at a folder works only over WebDAV or S3)',
+                group: 'credentials',
+            },
+            {
+                key: 'workspace_id',
+                label: 'Workspace ID',
+                type: 'text',
+                required: false,
+                placeholder: 'ws_... (optional)',
+                helpText: 'Needed only when the key reaches more than one workspace',
+                group: 'advanced',
+            },
+        ],
+        // The trash is the Dosya trash manager's (Tools > Trash): the
+        // registry `trash` flag stands for the Nextcloud one (featureClaims.test.ts).
+        features: { shareLink: true, sync: true, versioning: true },
+        healthCheckUrl: 'https://api.dosya.dev',
+        helpUrl: 'https://dosya.dev/developer/api/',
+        signupUrl: 'https://dosya.dev',
+    },
+
+    // =========================================================================
     // FILELU: Native REST API + FTP/FTPS/WebDAV/S3/Rsync presets
     // =========================================================================
     {

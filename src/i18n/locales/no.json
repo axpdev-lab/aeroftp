@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan gjenopprette filversjoner som kan gjenopprettes. Gjenopprett mapper fra Slettede filer på dropbox.com. Et spørsmålstegn betyr at Dropbox ikke har identifisert elementtypen.",
             "openWithDefaultApp": "Åpne med standardapp",
             "extractHereUncheckedConfirm": "Navnene inni {name} kan ikke leses før utpakking, så AeroFTP kan ikke sjekke hva «Pakk ut her» ville overskrive i denne mappen. «Pakk ut til mappe» overskriver aldri noe.",
-            "dosyaTrashTitle": "Dosya papirkurv"
+            "dosyaTrashTitle": "Dosya papirkurv",
+            "trashFolderTakesEarlier": "Når du sletter en mappe, slettes også elementene som tidligere er flyttet fra den til papirkurven, selv om de ikke er valgt."
         },
         "transfer": {
             "transferring": "Overfører...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Koble til \"{name}\" og gjenoppta {count} overføringer?",
             "badgeServerCopy": "SERVERKOPI",
             "serverCopyObjectsProgress": "Objekter: {done}/{total}",
-            "resumeEndedByUnlock": "Appen ble låst opp, eller kontoen ble byttet, mens overføringer ble gjenopptatt. De gjenværende ble ikke startet. Gjenoppta dem på nytt."
+            "resumeEndedByUnlock": "Appen ble låst opp, eller kontoen ble byttet, mens overføringer ble gjenopptatt. De gjenværende ble ikke startet. Gjenoppta dem på nytt.",
+            "resumeOpenServer": "Ikke startet: denne overføringen ble satt i kø fra en hurtigtilkobling til {server}. Koble til der med samme innlogging, og fortsett den deretter.",
+            "resumeServerUnknown": "Ikke startet: denne overføringen ble satt i kø fra en hurtigtilkobling, og serveren ble ikke lagret. Start den på nytt fra filpanelene.",
+            "restoredRowsRefused": "Overføringer som ikke er gjenopprettet: {count}. Det er ukjent hvilken server eller konto de tilhører. Selve gjenopprettingen endret ingen filer, men en avbrutt overføring kan ha etterlatt en ufullstendig fil: kontroller dette før du starter dem på nytt fra filpanelene."
         },
         "settings": {
             "title": "Innstillinger",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Denne tjenesten overfører filer ukryptert. Slå på et AeroCrypt- eller Rclone Crypt-overlay for å holde dem private: innholdet krypteres på datamaskinen din før opplasting. Overlayet beskytter ikke tilgangstokenet.",
             "insecureConnectionTitle": "Sertifikatverifisering er deaktivert",
             "update": "Oppdatering",
             "insecureConnectionUnencrypted": "Denne tilkoblingen er ikke kryptert. Påloggingsopplysninger sendes som ren tekst.",
             "secureConnectionTitle": "Kryptert tilkobling via {protocol}",
-            "usedNoCap": "brukt (ingen kvotegrense)",
             "usedScanAction": "Beregn brukt lagring",
             "usedScanHint": "Skann treet rekursivt for å beregne brukt plass. Kombinert med et manuelt totaltall viser det brukt/total/%. Kjøres ved behov eller når den lagrede profilen har automatisk skanning aktivert.",
             "usedScanRunning": "Skanner brukt lagring...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} time",
             "intervalHoursMany": "{count} timer",
             "resumeNeedsCompare": "Denne avbrutte synkroniseringen kan ikke gjenopptas trygt. Utfør en ny sammenligning før synkronisering.",
-            "planStaleAfterBatch": "En annen filoperasjon ble fullført etter at denne planen ble beregnet. Utfør en ny sammenligning før synkronisering."
+            "planStaleAfterBatch": "En annen filoperasjon ble fullført etter at denne planen ble beregnet. Utfør en ny sammenligning før synkronisering.",
+            "leftOut": "Ikke synkronisert, latt være uendret på begge sider: {count}. Hvert element er en symbolsk lenke, en sti som ikke kunne leses, eller et navn som finnes mer enn én gang på serveren."
         },
         "ui": {
             "syncing": "Synkroniserer...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofrs egen hash. Den kan bare sammenlignes med en annen Koofr-hash.",
                 "github-blob-sha": "SHA-1 for git-bloben, beregnet over et git-hode pluss innholdet, så den stemmer ikke med en vanlig SHA-1 av samme fil.",
                 "immich-asset-checksum": "Kontrollsummen for elementet som Immich registrerer ved opplasting.",
+                "dosya-multipart": "Dosya lagrer SHA-256 bare for filer som er lastet opp i én forespørsel (opptil 50 MiB). En fil som er lastet opp i deler, har ingen kontrollsum.",
                 "crypt-overlay-ciphertext": "Kontrollsummen dekker de krypterte bytene som ligger på serveren.",
                 "scp-shell-digests": "Beregnes av fjernverten med sha256sum eller md5sum over en SSH-kanal: bytene leses på serveren og sendes aldri til deg. Hver kontrollsum tilbys bare hvis verten har det tilhørende verktøyet."
             },

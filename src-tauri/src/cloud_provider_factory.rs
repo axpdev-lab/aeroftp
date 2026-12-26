@@ -346,7 +346,7 @@ pub(crate) fn legacy_ftp_target_identity(server: &str, username: &str) -> String
 /// can change the addressed namespace.
 fn target_selectors(
     config: &ProviderConfig,
-) -> (Option<&str>, std::collections::BTreeMap<&String, &String>) {
+) -> (Option<&str>, std::collections::BTreeMap<&str, &str>) {
     let username = config
         .username
         .as_deref()
@@ -373,7 +373,7 @@ fn target_selectors(
         _ => None,
     }
     .filter(|value| !value.trim().is_empty());
-    let options: std::collections::BTreeMap<_, _> = config
+    let mut options: std::collections::BTreeMap<_, _> = config
         .extra
         .iter()
         // Only selectors that can change the addressed namespace belong here.
@@ -411,7 +411,16 @@ fn target_selectors(
                     | "app_key"
             )
         })
+        .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    // Dosya: the workspace is the tree read, under one name whichever option
+    // carries it, so one workspace is one target.
+    if config.provider_type == ProviderType::Dosya {
+        options.remove("bucket");
+        if let Some(workspace) = crate::providers::dosya::workspace_option(&config.extra) {
+            options.insert("workspace_id", workspace);
+        }
+    }
     (principal, options)
 }
 
@@ -512,6 +521,11 @@ pub(crate) async fn create_cloud_connection(
             .unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
     );
     let store = credential_store::CredentialStore::from_cache();
+    // The profile is one of the account the config belongs to: under another
+    // one the same name may be another server.
+    crate::credential_store::off_async_worker(|| {
+        crate::cloud_account::refuse_another_account(store.as_ref(), config, account.user)
+    })?;
     let config = connecting_config(store.as_ref(), config, reads);
     let mut opened = CONNECTING_ACCOUNT
         .scope(account.clone(), open_cloud_connection(&config, reads))
@@ -660,6 +674,7 @@ fn direct_provider_type(protocol: &str) -> Option<ProviderType> {
         "imagekit" => ProviderType::ImageKit,
         "uploadcare" => ProviderType::Uploadcare,
         "cloudinary" => ProviderType::Cloudinary,
+        "dosya" => ProviderType::Dosya,
         "backblaze" | "b2" | "backblazeb2" => ProviderType::Backblaze,
         _ => return None,
     })
@@ -694,6 +709,9 @@ fn saved_profile(
         .is_some_and(|id| !id.trim().is_empty());
     if !has_id && config.server_profile.is_empty() {
         return Ok(None);
+    }
+    if !crate::cloud_account::reads_for(config.account.as_deref(), account)? {
+        return Err(crate::cloud_account::ANOTHER_ACCOUNT.to_string());
     }
     let profiles = crate::user_partitions::mcp_list_server_profiles(store, account)?;
     Ok(crate::crypt_overlay_provider::select_aerocloud_profile(
@@ -1750,6 +1768,17 @@ fn get_param<'a>(config: &'a CloudConfig, key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("Missing '{}' in connection_params", key))
 }
 
+/// Whether `config` carries its own OAuth app, as the old setup wizard wrote
+/// it: it connects with that one, and reads no saved profile ([`oauth_app`]).
+pub(crate) fn carries_its_own_app(config: &CloudConfig) -> bool {
+    [
+        ("client_id", "client_secret"),
+        ("consumer_key", "consumer_secret"),
+    ]
+    .iter()
+    .any(|(id, secret)| get_param(config, id).is_ok() && get_param(config, secret).is_ok())
+}
+
 /// The OAuth app an AeroCloud config connects with and the profile whose
 /// tokens it uses.
 struct OAuthApp {
@@ -2544,6 +2573,32 @@ mod tests {
         }
         assert_ne!(id(&original, Some("other-acct"), false), expected);
         assert_ne!(id(&original, Some("acct"), true), expected);
+        // A Dosya workspace is one target under any of its option names, for
+        // the GUI and for AeroCloud; another workspace, or none, is another.
+        let dosya = |options: &[(&str, &str)]| {
+            let config = ProviderConfig {
+                provider_type: ProviderType::Dosya,
+                extra: options
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..original.clone()
+            };
+            let cloud = resolved_target_identity(&config, &serde_json::Value::Null, Some("acct"));
+            (id(&config, Some("acct"), false), cloud)
+        };
+        let team = dosya(&[("workspace_id", "ws_team")]);
+        assert_eq!(dosya(&[("workspace", " ws_team ")]), team);
+        assert_eq!(dosya(&[("bucket", "ws_team")]), team);
+        // The order the provider reads them in decides.
+        assert_eq!(
+            dosya(&[("workspace_id", "ws_team"), ("bucket", "ws_old")]),
+            team
+        );
+        for other in [dosya(&[("bucket", "ws_other")]), dosya(&[])] {
+            assert_ne!(other.0, team.0);
+            assert_ne!(other.1, team.1);
+        }
         // A provider installed without a config: its type and account; with
         // no account (a 4shared sign-in without an email) no reusable one.
         let none = serde_json::Value::Null;

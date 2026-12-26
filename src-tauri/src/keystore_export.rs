@@ -596,9 +596,13 @@ pub struct KeystoreImportResult {
     /// applied afterwards; the profile list is then what the import left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_decisions_error: Option<String>,
-    /// Databases of the backup that could not be written: each keeps what it held.
+    /// Databases of the backup that were not restored. Each keeps what it
+    /// held, unless `sqlite_dbs_not_kept` names it too.
     #[serde(default)]
     pub sqlite_dbs_failed: Vec<String>,
+    /// Those of `sqlite_dbs_failed` that could not go back to what they held.
+    #[serde(default)]
+    pub sqlite_dbs_not_kept: Vec<DatabaseNotKept>,
     /// The restored profiles whose options that turn a security check off
     /// were put back to their safe state, with the options reset, so the
     /// result can say so (CodeRabbit on #1524).
@@ -610,6 +614,36 @@ pub struct KeystoreImportResult {
     /// The preserved account database set aside when no reset marker persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_reset_quarantine: Option<PathBuf>,
+}
+
+/// A database that was not restored and does not hold what it held before.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseNotKept {
+    pub name: String,
+    /// For the user: what the database holds now, and where what it held is.
+    pub detail: String,
+}
+
+impl KeystoreImportResult {
+    /// What to tell the user about the databases that were not restored.
+    pub fn database_warnings(&self) -> Vec<String> {
+        let kept: Vec<&str> = self
+            .sqlite_dbs_failed
+            .iter()
+            .map(String::as_str)
+            .filter(|name| self.sqlite_dbs_not_kept.iter().all(|db| db.name != *name))
+            .collect();
+        let mut warnings = Vec::new();
+        if !kept.is_empty() {
+            warnings.push(format!(
+                "these databases could not be restored and keep what they held: {}",
+                kept.join(", ")
+            ));
+        }
+        warnings.extend(self.sqlite_dbs_not_kept.iter().map(|db| db.detail.clone()));
+        warnings
+    }
 }
 
 /// User-facing selectivity for import. All flags default to `true` so
@@ -3311,10 +3345,13 @@ fn import_keystore_with_store(
     let mut partition_in_restore = false;
     let mut sqlite_dbs_restored = 0u32;
     let mut sqlite_dbs_failed: Vec<String> = Vec::new();
+    let mut sqlite_dbs_not_kept: Vec<DatabaseNotKept> = Vec::new();
     let mut files_restored = 0u32;
     // F-012 W3: path of the pre-import snapshot of user_partitions.db, set
     // when an existing local partition DB is preserved before the overwrite.
     let mut user_partitions_backup_path: Option<String> = None;
+    // What user_partitions.db held before this import published another one.
+    let mut partition_before: Option<crate::sqlite_publish::Before> = None;
 
     if sections.sqlite_dbs && !payload.sqlite_dumps.is_empty() {
         // The databases this restore should have written: a known name, and not the
@@ -3324,12 +3361,19 @@ fn import_keystore_with_store(
                 && !(name.as_str() == "user_partitions.db" && profile_partition_skipped)
         };
         if let Some(cfg) = config_dir {
-            if let Err(e) = std::fs::create_dir_all(cfg) {
-                tracing::warn!("Cannot create config_dir for SQLite restore: {}", e);
+            // Beside the databases: on their disk, and private.
+            let staging = std::fs::create_dir_all(cfg).and_then(|()| {
+                tempfile::Builder::new()
+                    .prefix(".aeroftp-sqlite-restore-")
+                    .tempdir_in(cfg)
+            });
+            if let Err(e) = &staging {
+                tracing::warn!("Cannot stage the SQLite restore: {e}");
                 // Reachable only if the folder goes after the list lock created it.
                 sqlite_dbs_failed.extend(payload.sqlite_dumps.keys().filter(wanted).cloned());
                 sqlite_dbs_failed.sort();
-            } else {
+            } else if let Ok(staging) = staging {
+                let mut keep_staging = false;
                 let total_dbs = payload.sqlite_dumps.len() as u32;
                 if let Some(cb) = &on_progress {
                     cb("sqlite", 0, total_dbs);
@@ -3363,55 +3407,6 @@ fn import_keystore_with_store(
                         continue;
                     }
                     let target = cfg.join(name);
-                    // F-012 W3: the import is a blind whole-file overwrite. For
-                    // user_partitions.db this can replace a healthy local
-                    // multi-user partition with the backup's copy (whose
-                    // passphrase-less DEKs are machine-bound and may be inert
-                    // here). Snapshot the existing file first so the import is
-                    // reversible -- a bad cross-machine import can be undone by
-                    // restoring this .bak. Best-effort: a copy failure must not
-                    // abort the restore.
-                    if name.as_str() == "user_partitions.db" && target.is_file() {
-                        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-                        let backup = cfg.join(format!("{name}.pre-import-{stamp}.bak"));
-                        #[cfg(test)]
-                        let copied = if tests::partition_snapshot_fails() {
-                            Err(std::io::Error::other("refused (test)"))
-                        } else {
-                            std::fs::copy(&target, &backup)
-                        };
-                        #[cfg(not(test))]
-                        let copied = std::fs::copy(&target, &backup);
-                        match copied {
-                            Ok(_) => {
-                                user_partitions_backup_path =
-                                    Some(backup.to_string_lossy().into_owned());
-                                tracing::info!(
-                                    "F-012 W3: snapshotted {name} before overwrite -> {}",
-                                    backup.display()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "F-012 W3: could not snapshot {name} before overwrite: {e}"
-                                );
-                                // Without the pre-import bytes the partition
-                                // cannot be put back: never publish over it.
-                                if wanted(&name) {
-                                    sqlite_dbs_failed.push(name.clone());
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    // AUDIT 2026-05-11 M3: use the shared
-                    // atomic_write_synced helper so the new file is
-                    // fsync'd and visible after a crash. Sidecar
-                    // -wal / -shm files from the previous DB are
-                    // stale relative to the new DB content -- we
-                    // explicitly remove them so SQLite does not try
-                    // to replay a journal that refers to a different
-                    // page layout.
                     // Never publish the backup's partition before its security
                     // reset succeeds. A marker or quarantine failure must leave
                     // only a recovery copy, even after all process memory is lost.
@@ -3444,10 +3439,41 @@ fn import_keystore_with_store(
                         // in use is not approved while they are replaced.
                         crate::ai_approval_window::refuse_all_waiting();
                     }
-                    match atomic_write_synced(&target, &bytes) {
-                        Ok(_) => {
-                            let _ = std::fs::remove_file(cfg.join(format!("{name}-wal")));
-                            let _ = std::fs::remove_file(cfg.join(format!("{name}-shm")));
+                    // F-012 W3: a restored user_partitions.db can replace a healthy
+                    // local partition with one that is inert here (its keys are
+                    // machine-bound), so what it held stays beside it as a .bak
+                    // and the import can be undone. The other databases are
+                    // kept only until this one is known to be good.
+                    let is_partition = name.as_str() == "user_partitions.db";
+                    let kept = if is_partition {
+                        free_backup_path(cfg, name, chrono::Utc::now())
+                    } else {
+                        staging.path().join(format!("{name}.before"))
+                    };
+                    let staged = staging.path().join(name);
+                    #[cfg(test)]
+                    let refused = is_partition && tests::partition_snapshot_fails();
+                    #[cfg(not(test))]
+                    let refused = false;
+                    let published = if refused {
+                        Err("refused (test)".to_string().into())
+                    } else {
+                        atomic_write_synced(&staged, &bytes)
+                            .map_err(|e| format!("Stage {name}: {e}").into())
+                            .and_then(|()| crate::sqlite_publish::publish(&staged, &target, &kept))
+                    };
+                    if is_partition && kept.is_file() {
+                        user_partitions_backup_path = Some(kept.to_string_lossy().into_owned());
+                    }
+                    match published {
+                        Ok(before) => {
+                            if is_partition {
+                                partition_before = Some(before);
+                            } else {
+                                // The only copy of what was there.
+                                keep_staging |=
+                                    matches!(before, crate::sqlite_publish::Before::Damaged(_));
+                            }
                             sqlite_dbs_restored += 1;
                             if let Some((rekey, reset)) = prepared_partition {
                                 // The accounts are the backup's from here on.
@@ -3462,10 +3488,30 @@ fn import_keystore_with_store(
                             }
                         }
                         Err(e) => {
-                            tracing::warn!("SQLite restore failed for {}: {}", name, e);
+                            tracing::warn!("SQLite restore failed for {name}: {}", e.text);
+                            keep_staging |= e.only_in_copy && !is_partition;
+                            if e.only_in_copy {
+                                sqlite_dbs_not_kept.push(DatabaseNotKept {
+                                    name: name.clone(),
+                                    detail: format!(
+                                        "{name} could not be restored: {}. {}",
+                                        e.text,
+                                        where_it_was(kept.is_file().then_some(kept.as_path()))
+                                    ),
+                                });
+                            }
                             sqlite_dbs_failed.push(name.clone());
                         }
                     }
+                }
+                if keep_staging {
+                    // Outside the log line, whose values are not read when it
+                    // is not written.
+                    let folder = staging.keep();
+                    tracing::error!(
+                        "SQLite restore: the previous contents stay in {}",
+                        folder.display()
+                    );
                 }
             }
         } else {
@@ -3493,6 +3539,7 @@ fn import_keystore_with_store(
     // and, for a compare-and-write, the token it was swapped for.
     let mut swept: Vec<(String, Zeroizing<String>, Option<Zeroizing<String>>)> = Vec::new();
     let mut partition_rolled_back = false;
+    let mut backup_partition_stays = false;
     if partition_in_restore {
         if let Some((inputs, _)) = &profile_plan {
             if inputs.legacy_owner_reads_vault {
@@ -3587,17 +3634,22 @@ fn import_keystore_with_store(
                     // Neither the delete nor a durable block kept the
                     // foreign token away from the published partition's
                     // owner: the restore is not exposed. The pre-import
-                    // partition goes back byte for byte and the import
-                    // reports the database as not restored.
-                    let bytes_restored = rollback_partition_restore(
-                        config_dir,
-                        user_partitions_backup_path.as_deref(),
-                    );
+                    // partition goes back row for row. The import reports the
+                    // database as not restored, and what it holds now when
+                    // that is not what it held.
+                    let undone = rollback_partition_restore(config_dir, partition_before.as_ref());
                     tracing::warn!(
                         "Keystore import: a foreign vault token could be neither removed nor \
-                         blocked; the restored partition was rolled back"
+                         blocked; the restored partition was rolled back: {}",
+                        undone.is_ok()
                     );
-                    if bytes_restored {
+                    backup_partition_stays = undone.is_err();
+                    sqlite_dbs_restored -= 1;
+                    sqlite_dbs_failed.push("user_partitions.db".to_string());
+                    if undone.is_ok() {
+                        // The accounts these counted are gone with the partition.
+                        user_partitions_rekeyed = 0;
+                        user_partitions_unreadable = 0;
                         // Only what this sweep changed goes back, and only
                         // into a slot no other writer filled since: a value
                         // another writer stored is never overwritten. When
@@ -3618,9 +3670,12 @@ fn import_keystore_with_store(
                                 );
                             }
                         }
-                        if !sqlite_dbs_failed.iter().any(|n| n == "user_partitions.db") {
-                            sqlite_dbs_failed.push("user_partitions.db".to_string());
-                        }
+                    }
+                    if let Some(detail) = undone.unwrap_or_else(Some) {
+                        sqlite_dbs_not_kept.push(DatabaseNotKept {
+                            name: "user_partitions.db".to_string(),
+                            detail,
+                        });
                     }
                     // Whether the bytes went back or not, nothing below
                     // writes into the partition this import published.
@@ -3716,11 +3771,16 @@ fn import_keystore_with_store(
     let mut profiles_after_decisions = None;
     let mut profile_decisions_error = None;
     if partition_rolled_back {
-        // The published partition went back to the pre-import one: no
-        // decision may write into it.
-        profile_decisions_error = Some(
-            "the restored partition was rolled back; profile decisions not applied".to_string(),
-        );
+        // The published partition went back to the pre-import one, or should
+        // have: no decision may write into it.
+        let outcome = if backup_partition_stays {
+            "could not be rolled back"
+        } else {
+            "was rolled back"
+        };
+        profile_decisions_error = Some(format!(
+            "the restored partition {outcome}; profile decisions not applied"
+        ));
     } else if let Some((inputs, choices)) = &profile_plan {
         match apply_profile_decisions(
             store,
@@ -3806,13 +3866,16 @@ fn import_keystore_with_store(
         HashMap::new()
     };
 
-    // AUDIT 2026-05-11 C2: the live app process holds SQLite DBs and
-    // plugin script files via long-lived state (`app.manage(...)`). A
-    // rename underneath an open handle silently strands the imported
-    // state on Linux/macOS and outright fails on Windows. Signal the
-    // frontend that the user must restart before exercising the
+    // AUDIT 2026-05-11 C2: the live app process keeps what it read from the
+    // databases and the plugin files in long-lived state (`app.manage(...)`).
+    // Its connections read the imported rows at once, that state does not.
+    // Signal the frontend that the user must restart before exercising the
     // affected subsystems.
-    let requires_restart = sqlite_dbs_restored > 0 || files_restored > 0;
+    // A database that was written and then undone can have been read meanwhile.
+    let requires_restart = sqlite_dbs_restored > 0
+        || files_restored > 0
+        || partition_rolled_back
+        || !sqlite_dbs_not_kept.is_empty();
 
     tracing::info!(
         "Keystore imported: vault={}({} skipped) sqlite_dbs={} files={} local_storage_keys={} requires_restart={} from {:?}",
@@ -3840,36 +3903,73 @@ fn import_keystore_with_store(
         profiles_after_decisions,
         profile_decisions_error,
         sqlite_dbs_failed,
+        sqlite_dbs_not_kept,
         security_reset: dedup_resets(security_reset),
         security_reset_failed,
         security_reset_quarantine,
     })
 }
 
+/// A name beside `name` for what it held before an import, not in use: two
+/// imports can fall in the same second, and the first copy is not to be lost.
+fn free_backup_path(cfg: &Path, name: &str, now: chrono::DateTime<chrono::Utc>) -> PathBuf {
+    let stem = format!("{name}.pre-import-{}", now.format("%Y%m%dT%H%M%SZ"));
+    let mut path = cfg.join(format!("{stem}.bak"));
+    let mut n = 2;
+    while path.symlink_metadata().is_ok() {
+        path = cfg.join(format!("{stem}-{n}.bak"));
+        n += 1;
+    }
+    path
+}
+
 /// Put the partition the import replaced back the way it was, after a
 /// foreign vault token could be neither removed nor blocked: the published
-/// partition is never exposed. `backup` is the pre-import snapshot kept by
-/// the restore; `None` means there was no partition before, so the
-/// published file goes. The database file ends byte-identical to the
-/// pre-restore state; stale `-wal`/`-shm` sidecars are dropped either way.
-fn rollback_partition_restore(config_dir: Option<&Path>, backup: Option<&str>) -> bool {
-    let Some(cfg) = config_dir else {
-        return false;
+/// partition is never exposed. `Ok` when the backup's partition is gone, `Err`
+/// when it stays. The text, for the user, says what the database holds now
+/// when that is not what it held before, and where that is.
+fn rollback_partition_restore(
+    config_dir: Option<&Path>,
+    before: Option<&crate::sqlite_publish::Before>,
+) -> Result<Option<String>, String> {
+    use crate::sqlite_publish::Before;
+    let (Some(cfg), Some(before)) = (config_dir, before) else {
+        return Err("user_partitions.db holds the accounts of the backup".to_string());
     };
     let db = cfg.join("user_partitions.db");
-    let restored = match backup {
-        Some(path) => std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| atomic_write_synced(&db, &bytes).map_err(|e| e.to_string())),
-        None => match std::fs::remove_file(&db) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        },
+    let copy = match before {
+        Before::Missing => None,
+        Before::Copy(copy) | Before::Damaged(copy) => Some(copy.as_path()),
     };
-    let _ = std::fs::remove_file(cfg.join("user_partitions.db-wal"));
-    let _ = std::fs::remove_file(cfg.join("user_partitions.db-shm"));
-    restored.is_ok()
+    match crate::sqlite_publish::put_back(before, &db) {
+        Ok(()) if matches!(before, Before::Damaged(_)) => Ok(Some(format!(
+            "user_partitions.db was damaged before the import and has no account now. {}",
+            where_it_was(copy)
+        ))),
+        Ok(()) => Ok(None),
+        Err(e) => {
+            tracing::warn!("Keystore import: previous partition not put back: {e}");
+            let now = match crate::sqlite_publish::check(&db) {
+                Ok(()) => "still holds the accounts of the backup".to_string(),
+                Err(e) => format!("cannot be read now ({e})"),
+            };
+            Err(format!(
+                "user_partitions.db {now}: its import had to be undone, and that failed ({e}). {}",
+                where_it_was(copy)
+            ))
+        }
+    }
+}
+
+/// Where what a database held before the import is, `None` when it held nothing.
+fn where_it_was(copy: Option<&Path>) -> String {
+    match copy {
+        Some(copy) if copy.is_file() => {
+            format!("What it held before the import is in {}", copy.display())
+        }
+        Some(copy) => format!("The copy of what it held, {}, is gone", copy.display()),
+        None => "There is no copy of what it held: it was new".to_string(),
+    }
 }
 
 /// Mirror the active partition's profile list into the vault blob
@@ -4122,6 +4222,7 @@ pub fn read_keystore_metadata(file_path: &Path) -> Result<KeystoreMetadata, Keys
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable::TestDataRoot;
 
     thread_local! {
         /// Runs once, at the start of the next profile step: another writer
@@ -4795,12 +4896,9 @@ mod tests {
     /// Tauri identifier-scoped config directory.
     #[test]
     fn cli_app_config_dir_matches_canonical_data_leaf() {
-        let Some(p) = crate::portable::cli_app_config_dir() else {
-            // No HOME / no APPDATA in the test environment: this is
-            // a soft skip rather than a failure (CI containers can
-            // run without a real config_dir).
-            return;
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
+        let p = crate::portable::cli_app_config_dir().unwrap();
         let last = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         let expected = crate::portable::aeroftp_data_leaf_for_debug(cfg!(debug_assertions));
         assert_eq!(
@@ -4827,6 +4925,7 @@ mod tests {
         // Exercise the encrypted file and real vault writes on two disposable
         // machines, including the legacy shapes older installs can contain.
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let source = throwaway_store(dir.path(), "source-vault.db");
         let entries = [
             ("oauth_fourshared_client_id", "fixture-consumer-key"),
@@ -5813,6 +5912,7 @@ mod tests {
     #[test]
     fn a_merged_restore_resets_only_the_backup_profiles() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let mine = serde_json::json!({
@@ -6003,6 +6103,341 @@ mod tests {
         (store, cfg, backup)
     }
 
+    /// A backup of the partition and of the databases the app keeps open, each
+    /// of these with one "backup" row over one "here" row.
+    fn machine_with_open_databases(
+        dir: &Path,
+    ) -> (crate::credential_store::CredentialStore, PathBuf, PathBuf) {
+        let (store, cfg, _) = machine_and_backup_347(dir);
+        let source = dir.join("source");
+        let mut payload = ExportPayload::default();
+        for name in SQLITE_DBS {
+            if *name != "user_partitions.db" {
+                for (folder, value) in [(&cfg, "here"), (&source, "backup")] {
+                    let conn = rusqlite::Connection::open(folder.join(name)).unwrap();
+                    conn.execute_batch(&format!(
+                        "PRAGMA journal_mode = WAL; CREATE TABLE live_rows(value TEXT);
+                         INSERT INTO live_rows VALUES ('{value}');"
+                    ))
+                    .unwrap();
+                }
+            }
+            let dump = snapshot_sqlite_db(&source.join(name)).unwrap().unwrap();
+            payload.sqlite_dumps.insert(name.to_string(), dump);
+        }
+        let backup = dir.join("open.aeroftp-keystore");
+        seal_backup(&backup, PASSWORD_736, &payload);
+        (store, cfg, backup)
+    }
+
+    fn import_open(
+        store: &crate::credential_store::CredentialStore,
+        cfg: &Path,
+        backup: &Path,
+    ) -> KeystoreImportResult {
+        import_keystore_with_store(
+            store,
+            PASSWORD_736,
+            backup,
+            "overwrite",
+            ImportSections::default(),
+            Some(cfg),
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// The app holds a connection to its databases for as long as it runs. It
+    /// reads the imported rows through it, and what it saves before the
+    /// restart is there after it.
+    #[test]
+    fn an_import_reaches_the_databases_the_app_has_open() {
+        let _guard = crate::user_partitions::test_lock();
+        crate::user_partitions::clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
+        let (store, cfg, backup) = machine_with_open_databases(dir.path());
+        let count = |conn: &rusqlite::Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let open: Vec<_> = SQLITE_DBS
+            .iter()
+            .map(|name| (*name, rusqlite::Connection::open(cfg.join(name)).unwrap()))
+            .collect();
+        for (name, conn) in &open {
+            let table = if *name == "user_partitions.db" {
+                "server_profiles"
+            } else {
+                "live_rows"
+            };
+            assert_eq!(count(conn, table), 1, "setup: one row of its own, {name}");
+        }
+
+        let result = import_open(&store, &cfg, &backup);
+        assert_eq!(result.sqlite_dbs_failed, Vec::<String>::new());
+        assert_eq!(result.sqlite_dbs_restored, SQLITE_DBS.len() as u32);
+        assert_eq!(result.profile_decisions_error, None);
+        for (name, conn) in open {
+            if name == "user_partitions.db" {
+                assert_eq!(count(&conn, "server_profiles"), 2, "the backup's profiles");
+                conn.execute(
+                    "INSERT INTO global_state(key, value, updated_at) VALUES ('later', '', 1)",
+                    [],
+                )
+                .unwrap();
+                drop(conn);
+                let again = rusqlite::Connection::open(cfg.join(name)).unwrap();
+                assert_eq!(count(&again, "global_state WHERE key = 'later'"), 1);
+                continue;
+            }
+            assert_eq!(
+                count(&conn, "live_rows WHERE value = 'backup'"),
+                1,
+                "{name}"
+            );
+            conn.execute("INSERT INTO live_rows VALUES ('later')", [])
+                .unwrap();
+            drop(conn);
+            let again = rusqlite::Connection::open(cfg.join(name)).unwrap();
+            assert_eq!(count(&again, "live_rows"), 2, "{name}");
+        }
+    }
+
+    /// Another process has rows it has just saved in the log, and a third one
+    /// opens the partition as soon as the import wrote it. That used to damage
+    /// the database for good, with an import that answered well.
+    #[test]
+    fn a_partition_opened_while_it_is_published_stays_whole() {
+        let _guard = crate::user_partitions::test_lock();
+        crate::user_partitions::clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
+        let (store, cfg, backup) = machine_and_backup_347(dir.path());
+        let db = cfg.join("user_partitions.db");
+        let cli = rusqlite::Connection::open(&db).unwrap();
+        cli.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        for n in 0..400 {
+            cli.execute(
+                "INSERT INTO global_state(key, value, updated_at) VALUES (?1, ?2, 1)",
+                rusqlite::params![format!("saved-{n}"), "x".repeat(300)],
+            )
+            .unwrap();
+        }
+        let app = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let opened = app.clone();
+        crate::sqlite_publish::tests::after_next_publish(move |live| {
+            let conn = rusqlite::Connection::open(live).unwrap();
+            let profiles = conn.query_row("SELECT count(*) FROM server_profiles", [], |r| {
+                r.get::<_, i64>(0)
+            });
+            *opened.borrow_mut() = Some((conn, profiles));
+        });
+
+        let result = import_open(&store, &cfg, &backup);
+        let (conn, profiles) = app.take().expect("the hook ran");
+        assert_eq!(profiles.unwrap(), 2);
+        drop(conn);
+        drop(cli);
+        assert_eq!(result.sqlite_dbs_failed, Vec::<String>::new());
+        assert_eq!(result.profile_decisions_error, None);
+        crate::sqlite_publish::check(&db).unwrap();
+        let kept = rusqlite::Connection::open(result.user_partitions_backup_path.unwrap()).unwrap();
+        let saved: i64 = kept
+            .query_row(
+                "SELECT count(*) FROM global_state WHERE key LIKE 'saved-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, 400, "the copy holds the rows still in the log");
+    }
+
+    /// Red if an import that could not write a database, or that wrote one it
+    /// cannot read back, still counts it as restored.
+    #[test]
+    fn a_database_the_import_cannot_leave_whole_is_reported_and_kept() {
+        for busy in [true, false] {
+            let _guard = crate::user_partitions::test_lock();
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
+            let (store, cfg, _) = machine_and_backup_347(dir.path());
+            let db = cfg.join("user_partitions.db");
+            let mut payload = ExportPayload::default();
+            let source = dir.path().join("source").join("ai_chat.db");
+            for (path, value) in [(&source, "backup"), (&cfg.join("ai_chat.db"), "here")] {
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "PRAGMA journal_mode = WAL; CREATE TABLE live_rows(value TEXT);
+                         INSERT INTO live_rows VALUES ('{value}');"
+                    ))
+                    .unwrap();
+            }
+            payload.sqlite_dumps.insert(
+                "ai_chat.db".to_string(),
+                snapshot_sqlite_db(&source).unwrap().unwrap(),
+            );
+            let backup = dir.path().join("chat.aeroftp-keystore");
+            seal_backup(&backup, PASSWORD_736, &payload);
+            let partition = rows_of(&db);
+            let writer = rusqlite::Connection::open(cfg.join("ai_chat.db")).unwrap();
+            if busy {
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            } else {
+                crate::sqlite_publish::tests::after_next_publish(|live| {
+                    std::fs::write(live, [0x5a; 9000]).unwrap()
+                });
+            }
+            let result = import_open(&store, &cfg, &backup);
+            drop(writer);
+            assert_eq!(result.sqlite_dbs_failed, ["ai_chat.db"], "busy {busy}");
+            assert_eq!(result.sqlite_dbs_restored, 0, "busy {busy}");
+            let conn = rusqlite::Connection::open(cfg.join("ai_chat.db")).unwrap();
+            let kept: String = conn
+                .query_row("SELECT group_concat(value) FROM live_rows", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(kept, "here", "busy {busy}");
+            assert_eq!(rows_of(&db), partition);
+            let left: Vec<_> = std::fs::read_dir(&cfg)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".aeroftp"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    /// A damaged database is replaced, and its bytes stay in the user's folder:
+    /// nothing else holds them. Nothing stays beside one that was whole.
+    #[test]
+    fn a_damaged_database_an_import_replaces_is_kept() {
+        for damaged in [true, false] {
+            let _guard = crate::user_partitions::test_lock();
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
+            let (store, cfg, backup) = machine_with_open_databases(dir.path());
+            let live = cfg.join("ai_chat.db");
+            if damaged {
+                std::fs::write(&live, [0x5a; 9000]).unwrap();
+            }
+            let result = import_open(&store, &cfg, &backup);
+            assert_eq!(result.sqlite_dbs_failed, Vec::<String>::new());
+            assert_eq!(result.sqlite_dbs_restored, SQLITE_DBS.len() as u32);
+            let kept: Vec<_> = std::fs::read_dir(&cfg)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with(".aeroftp-sqlite-restore-")
+                })
+                .map(|folder| std::fs::read(folder.join("ai_chat.db.before")).unwrap())
+                .collect();
+            let expected = if damaged {
+                vec![vec![0x5a; 9000]]
+            } else {
+                Vec::new()
+            };
+            assert!(kept == expected, "damaged {damaged}: {} kept", kept.len());
+        }
+    }
+
+    #[test]
+    fn two_imports_in_one_second_keep_both_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let path = free_backup_path(dir.path(), "user_partitions.db", now);
+            assert!(!path.exists(), "{} is in use", path.display());
+            std::fs::write(&path, b"copy").unwrap();
+            names.insert(path);
+        }
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|path| path.extension().unwrap() == "bak"));
+    }
+
+    /// The chat search joins a full-text index to its messages by row id: an
+    /// import that renumbers them finds the wrong message, or none.
+    #[test]
+    fn the_chat_search_finds_its_messages_after_an_import() {
+        let _guard = crate::user_partitions::test_lock();
+        crate::user_partitions::clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
+        let (store, cfg, _) = machine_and_backup_347(dir.path());
+        let source = dir.path().join("source").join("ai_chat.db");
+        let conn = rusqlite::Connection::open(&source).unwrap();
+        conn.execute_batch("PRAGMA page_size = 8192;").unwrap();
+        crate::chat_history::init_db_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id, title, created_at, updated_at) VALUES ('s', 'S', 1, 1);
+             INSERT INTO messages(id, session_id, role, content, created_at) VALUES
+                 ('a', 's', 'user', 'apples', 1), ('b', 's', 'user', 'bread', 2),
+                 ('c', 's', 'user', 'cherries', 3);
+             DELETE FROM messages WHERE id = 'a';",
+        )
+        .unwrap();
+        drop(conn);
+        let app = rusqlite::Connection::open(cfg.join("ai_chat.db")).unwrap();
+        app.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        crate::chat_history::init_db_schema(&app).unwrap();
+        let mut payload = ExportPayload::default();
+        payload.sqlite_dumps.insert(
+            "ai_chat.db".to_string(),
+            snapshot_sqlite_db(&source).unwrap().unwrap(),
+        );
+        let backup = dir.path().join("chat.aeroftp-keystore");
+        seal_backup(&backup, PASSWORD_736, &payload);
+
+        let result = import_open(&store, &cfg, &backup);
+        assert_eq!(result.sqlite_dbs_failed, Vec::<String>::new());
+        let found: String = app
+            .query_row(
+                "SELECT m.id FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+                 WHERE messages_fts MATCH 'cherries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, "c");
+    }
+
+    /// Every row of every table, to compare two states of a database whose
+    /// pages may be laid out differently.
+    fn rows_of(db: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut rows = Vec::new();
+        for table in tables {
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                .or_else(|_| conn.prepare(&format!("SELECT * FROM \"{table}\"")))
+                .unwrap();
+            let columns = statement.column_count();
+            let mut found = statement.query([]).unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let values: Vec<_> = (0..columns)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column).unwrap())
+                    .collect();
+                rows.push(format!("{table}: {values:?}"));
+            }
+        }
+        rows
+    }
+
     fn previewed(
         store: &crate::credential_store::CredentialStore,
         cfg: &Path,
@@ -6062,6 +6497,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -6137,6 +6573,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let source_path = dir.path().join("source-vault.db");
         crate::credential_store::CredentialStore::write_test_vault(&source_path, &[0x29; 32]);
         let source =
@@ -6289,6 +6726,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -6368,6 +6806,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[dropbox("srv_drive", "Drive")]);
@@ -6592,6 +7031,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -6682,6 +7122,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6740,6 +7181,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6792,6 +7234,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6876,6 +7319,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_box";
@@ -6960,6 +7404,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7086,6 +7531,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7191,6 +7637,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7257,6 +7704,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7334,6 +7782,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7416,6 +7865,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7449,7 +7899,7 @@ mod tests {
         let backup = dir.path().join("nonowner.aeroftp-keystore");
         seal_backup(&backup, PASSWORD_736, &payload);
         let db = cfg.join("user_partitions.db");
-        let before_bytes = std::fs::read(&db).unwrap();
+        let before_rows = rows_of(&db);
         let before_active =
             crate::user_partitions::active_user_id(&rusqlite::Connection::open(&db).unwrap())
                 .unwrap();
@@ -7481,10 +7931,15 @@ mod tests {
             result.profile_decisions_error.is_some(),
             "the rolled-back partition reports its decisions as not applied"
         );
+        assert_eq!(result.sqlite_dbs_restored, 0, "an undone import is counted");
         assert_eq!(
-            std::fs::read(&db).unwrap(),
-            before_bytes,
-            "the partition is byte-identical to the pre-restore state"
+            result.database_warnings(),
+            ["these databases could not be restored and keep what they held: user_partitions.db"]
+        );
+        assert_eq!(
+            rows_of(&db),
+            before_rows,
+            "the partition holds the rows it held before the restore"
         );
         let conn = rusqlite::Connection::open(&db).unwrap();
         assert_eq!(
@@ -7512,6 +7967,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7596,6 +8052,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7678,6 +8135,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7757,13 +8215,14 @@ mod tests {
     /// The rollback puts back every token the sweep deleted, not only the
     /// one whose delete and block both failed: two foreign keys, the first
     /// refused once, the second deleted before the partition goes back.
-    /// Both values stay in the vault and the database is byte-identical.
+    /// Both values stay in the vault and the database holds the rows it held.
     /// Red if the second key stays deleted.
     #[test]
     fn a_rolled_back_partition_gets_every_swept_token_back() {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key_a = "oauth_dropbox_srv_a";
@@ -7799,7 +8258,7 @@ mod tests {
         let backup = dir.path().join("nonowner.aeroftp-keystore");
         seal_backup(&backup, PASSWORD_736, &payload);
         let db = cfg.join("user_partitions.db");
-        let before_bytes = std::fs::read(&db).unwrap();
+        let before_rows = rows_of(&db);
         before_foreign_token_sweep(|_| {
             fail_next_foreign_token_delete();
             fail_next_foreign_token_block();
@@ -7825,9 +8284,9 @@ mod tests {
             result.sqlite_dbs_failed
         );
         assert_eq!(
-            std::fs::read(&db).unwrap(),
-            before_bytes,
-            "the partition is byte-identical to the pre-restore state"
+            rows_of(&db),
+            before_rows,
+            "the partition holds the rows it held before the restore"
         );
         assert_eq!(
             store.get(key_a).unwrap(),
@@ -7841,90 +8300,147 @@ mod tests {
         );
     }
 
-    /// When the pre-import snapshot is gone by the time the rollback runs,
-    /// the foreign partition stays published and nothing below writes into
-    /// it: the profile decisions report they were not applied. Red if the
-    /// failed copy still lets the decisions run.
+    /// When the rollback cannot go through, because another process is writing
+    /// or the pre-import snapshot is gone, the foreign partition stays published
+    /// and nothing below writes into it. The import says so, and where the
+    /// accounts of before are. Red if it says it was undone, or counts it as
+    /// restored.
     #[test]
     fn a_rollback_that_cannot_restore_the_bytes_still_blocks_the_writes() {
+        for busy in [true, false] {
+            let _guard = crate::user_partitions::test_lock();
+            crate::user_partitions::clear_user_session();
+            let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
+            let store = throwaway_store(dir.path(), "vault.db");
+            let cfg = dir.path().join("config");
+            let key = "oauth_dropbox_srv_drive";
+            let list = [dropbox("srv_drive", "Drive")];
+            partition_with(&store, &cfg, &list);
+            store.store(key, "local-token").unwrap();
+            let source_cfg = dir.path().join("source");
+            partition_with(&store, &source_cfg, &list);
+            let source_db = source_cfg.join("user_partitions.db");
+            let root = store.derive_user_partition_wrapping_key();
+            let mut source = rusqlite::Connection::open(&source_db).unwrap();
+            let second = crate::user_partitions::create_passphrase_less_user(
+                &mut source,
+                &root,
+                "Second",
+                None,
+                None,
+            )
+            .unwrap();
+            crate::user_partitions::set_active_user(&source, second.id).unwrap();
+            drop(source);
+            let mut payload = ExportPayload::default();
+            payload.vault_entries.insert(
+                "config_server_profiles".to_string(),
+                serde_json::to_string(&list).unwrap(),
+            );
+            payload.sqlite_dumps.insert(
+                "user_partitions.db".to_string(),
+                snapshot_sqlite_db(&source_db).unwrap().unwrap(),
+            );
+            let backup = dir.path().join("nonowner.aeroftp-keystore");
+            seal_backup(&backup, PASSWORD_736, &payload);
+            let db = cfg.join("user_partitions.db");
+            let before_rows = rows_of(&db);
+            let (cfg_for_hook, db_for_hook) = (cfg.clone(), db.clone());
+            let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let writing = writer.clone();
+            before_foreign_token_sweep(move |_| {
+                fail_next_foreign_token_delete();
+                fail_next_foreign_token_block();
+                if busy {
+                    let conn = rusqlite::Connection::open(&db_for_hook).unwrap();
+                    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    *writing.borrow_mut() = Some(conn);
+                    return;
+                }
+                for entry in std::fs::read_dir(&cfg_for_hook).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.file_name().is_some_and(|n| {
+                        n.to_string_lossy()
+                            .starts_with("user_partitions.db.pre-import-")
+                    }) {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+            });
+
+            let result = import_keystore_with_store(
+                &store,
+                PASSWORD_736,
+                &backup,
+                "skip_existing",
+                ImportSections::default(),
+                Some(&cfg),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(writer.take().is_some(), busy, "setup: the hook ran");
+            let error = result.profile_decisions_error.as_deref().unwrap();
+            assert!(error.contains("could not be rolled back"), "{error}");
+            assert_ne!(rows_of(&db), before_rows, "setup: the rollback failed");
+            assert_eq!(result.sqlite_dbs_failed, ["user_partitions.db"]);
+            assert_eq!(result.sqlite_dbs_restored, 0, "busy {busy}");
+            assert!(result.requires_restart, "busy {busy}");
+            let warnings = result.database_warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("user_partitions.db still holds the accounts of the backup"),
+                "{warnings:?}"
+            );
+            let copy = result.user_partitions_backup_path.unwrap();
+            assert!(warnings[0].contains(&copy), "{warnings:?}");
+            if busy {
+                assert_eq!(rows_of(Path::new(&copy)), before_rows);
+            } else {
+                assert!(warnings[0].ends_with("is gone"), "{warnings:?}");
+            }
+        }
+    }
+
+    /// Red if the import says that a database it could not put back keeps what
+    /// it held, or does not say where that is.
+    #[test]
+    fn a_database_that_cannot_go_back_is_reported_with_its_copy() {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
-        let store = throwaway_store(dir.path(), "vault.db");
-        let cfg = dir.path().join("config");
-        let key = "oauth_dropbox_srv_drive";
-        let list = [dropbox("srv_drive", "Drive")];
-        partition_with(&store, &cfg, &list);
-        store.store(key, "local-token").unwrap();
-        let source_cfg = dir.path().join("source");
-        partition_with(&store, &source_cfg, &list);
-        let source_db = source_cfg.join("user_partitions.db");
-        let root = store.derive_user_partition_wrapping_key();
-        let mut source = rusqlite::Connection::open(&source_db).unwrap();
-        let second = crate::user_partitions::create_passphrase_less_user(
-            &mut source,
-            &root,
-            "Second",
-            None,
-            None,
-        )
-        .unwrap();
-        crate::user_partitions::set_active_user(&source, second.id).unwrap();
-        drop(source);
+        let _data_root = TestDataRoot::new(dir.path());
+        let (store, cfg, _) = machine_with_open_databases(dir.path());
+        let source = dir.path().join("source").join("ai_chat.db");
         let mut payload = ExportPayload::default();
-        payload.vault_entries.insert(
-            "config_server_profiles".to_string(),
-            serde_json::to_string(&list).unwrap(),
-        );
         payload.sqlite_dumps.insert(
-            "user_partitions.db".to_string(),
-            snapshot_sqlite_db(&source_db).unwrap().unwrap(),
+            "ai_chat.db".to_string(),
+            snapshot_sqlite_db(&source).unwrap().unwrap(),
         );
-        let backup = dir.path().join("nonowner.aeroftp-keystore");
+        let backup = dir.path().join("chat.aeroftp-keystore");
         seal_backup(&backup, PASSWORD_736, &payload);
-        let db = cfg.join("user_partitions.db");
-        let cfg_for_hook = cfg.clone();
-        before_foreign_token_sweep(move |_| {
-            for entry in std::fs::read_dir(&cfg_for_hook).unwrap() {
-                let path = entry.unwrap().path();
-                if path.file_name().is_some_and(|n| {
-                    n.to_string_lossy()
-                        .starts_with("user_partitions.db.pre-import-")
-                }) {
-                    std::fs::remove_file(path).unwrap();
-                }
-            }
-            fail_next_foreign_token_delete();
-            fail_next_foreign_token_block();
+        crate::sqlite_publish::tests::after_next_publish(|live| {
+            std::fs::remove_file(live).unwrap();
+            std::fs::create_dir(live).unwrap();
         });
-
-        let result = import_keystore_with_store(
-            &store,
-            PASSWORD_736,
-            &backup,
-            "skip_existing",
-            ImportSections::default(),
-            Some(&cfg),
-            None,
-            None,
-        )
-        .unwrap();
+        let result = import_open(&store, &cfg, &backup);
+        assert_eq!(result.sqlite_dbs_failed, ["ai_chat.db"]);
+        assert_eq!(result.sqlite_dbs_restored, 0);
+        let warnings = result.database_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            result.profile_decisions_error.is_some(),
-            "the foreign partition is still published: decisions not applied"
+            warnings[0].starts_with("ai_chat.db could not be restored"),
+            "{warnings:?}"
         );
-        assert!(
-            db.is_file(),
-            "the published partition stays on disk when its bytes cannot come back"
-        );
-        assert!(
-            !result
-                .sqlite_dbs_failed
-                .iter()
-                .any(|name| name == "user_partitions.db"),
-            "the name is reported failed only when the bytes went back: {:?}",
-            result.sqlite_dbs_failed
-        );
+        let (_, copy) = warnings[0]
+            .split_once("What it held before the import is in ")
+            .unwrap_or_else(|| panic!("no copy named: {warnings:?}"));
+        let value: String = rusqlite::Connection::open(copy)
+            .unwrap()
+            .query_row("SELECT value FROM live_rows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, "here");
     }
 
     /// A pre-import snapshot that cannot be taken stops the publish of
@@ -7936,6 +8452,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7996,27 +8513,6 @@ mod tests {
             before_bytes,
             "the partition is never overwritten without its snapshot"
         );
-    }
-
-    /// `cli_db_path` isolation for the block-record pins: the readers under
-    /// test resolve the partition database through the portable data root,
-    /// so the throwaway root is restored on drop.
-    struct TestDataRoot {
-        previous: Option<PathBuf>,
-    }
-
-    impl TestDataRoot {
-        fn new(dir: &Path) -> Self {
-            Self {
-                previous: crate::portable::set_test_data_root(Some(dir.to_path_buf())),
-            }
-        }
-    }
-
-    impl Drop for TestDataRoot {
-        fn drop(&mut self) {
-            crate::portable::set_test_data_root(self.previous.take());
-        }
     }
 
     /// A partition database at the resolved CLI path, seeded with the legacy
@@ -8370,6 +8866,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8419,6 +8916,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8463,6 +8961,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8532,6 +9031,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8610,6 +9110,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -8687,6 +9188,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "jottacloud_refresh_srv_jotta";
@@ -8798,6 +9300,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8864,6 +9367,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8921,6 +9425,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9070,6 +9575,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9167,6 +9673,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let (absent, carried) = ("oauth_dropbox_srv_drive", "oauth_dropbox_srv_yard");
@@ -9249,6 +9756,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -9329,6 +9837,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -9375,6 +9884,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9675,6 +10185,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9724,6 +10235,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9791,6 +10303,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let drive_key = "oauth_dropbox_srv_drive";
@@ -9864,6 +10377,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9946,6 +10460,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9999,6 +10514,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10105,6 +10621,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10178,6 +10695,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10260,6 +10778,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10333,6 +10852,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -10395,6 +10915,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[dropbox("srv_drive", "Drive")]);
@@ -10496,6 +11017,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10601,6 +11123,7 @@ mod tests {
     #[test]
     fn the_preview_reads_the_backup_partition_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let db = cfg.join("user_partitions.db");
         let db_before = std::fs::read(&db).unwrap();
@@ -10667,6 +11190,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -10833,6 +11357,7 @@ mod tests {
     #[test]
     fn decisions_keep_this_machine_add_a_copy_and_drop_a_rejected_profile() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let decisions = [
             ProfileDecisionInput {
@@ -10903,6 +11428,7 @@ mod tests {
     #[test]
     fn a_stale_decision_stops_the_import_before_it_writes() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let vault_file = dir.path().join("vault.db");
         let vault_before = std::fs::read(&vault_file).unwrap();
@@ -10942,6 +11468,7 @@ mod tests {
     #[test]
     fn decisions_for_another_preview_stop_the_import() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let vault_file = dir.path().join("vault.db");
         let vault_before = std::fs::read(&vault_file).unwrap();
@@ -10978,6 +11505,7 @@ mod tests {
     fn a_failed_profile_step_puts_the_secrets_back() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let payload = open_backup(PASSWORD_736, &backup, None).unwrap();
         let inputs = profile_plan_inputs(
@@ -11034,6 +11562,7 @@ mod tests {
     #[test]
     fn a_partition_row_that_cannot_be_written_is_kept_and_reported() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         set_partition_secret(&store, &cfg, "server_srv_drive", "partition-password");
         let other_path = dir.path().join("other-vault.db");
@@ -11069,6 +11598,7 @@ mod tests {
     #[test]
     fn a_failed_profile_step_puts_back_the_state_before_the_import() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let mut payload = open_backup(PASSWORD_736, &backup, None).unwrap();
         let refusing = dir.path().join("refusing.db");
@@ -11195,6 +11725,7 @@ mod tests {
     #[test]
     fn skip_existing_without_decisions_keeps_a_local_only_profile() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         // A profile added on this device after the backup was taken.
         let mut root = store.derive_user_partition_wrapping_key();
@@ -11579,6 +12110,7 @@ mod tests {
     #[test]
     fn skip_existing_without_review_keeps_the_partition_it_cannot_replace_with_a_readable_one() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         store.store("server_srv_drive", "local-password").unwrap();
         let (backup, _other_vault) = backup_of_another_machine(dir.path());
@@ -11624,6 +12156,7 @@ mod tests {
     #[test]
     fn a_reviewed_skip_existing_import_leaves_out_the_partition_it_cannot_read() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         store.store("server_srv_drive", "local-password").unwrap();
         let (backup, _other_vault) = backup_of_another_machine(dir.path());
@@ -11716,6 +12249,7 @@ mod tests {
     #[test]
     fn a_backup_partition_unreadable_here_still_previews_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
 
         // The backup's partition, made on another machine (another vault key)

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP 可以还原可恢复的文件版本。请在 dropbox.com 的“已删除文件”中还原文件夹。问号表示 Dropbox 未能识别项目类型。",
             "openWithDefaultApp": "使用默认应用打开",
             "extractHereUncheckedConfirm": "在解压之前无法读取 {name} 中的文件名，所以 AeroFTP 无法检查“解压到此处”会覆盖此文件夹中的哪些文件。“解压到文件夹”从不会覆盖任何文件。",
-            "dosyaTrashTitle": "Dosya 回收站"
+            "dosyaTrashTitle": "Dosya 回收站",
+            "trashFolderTakesEarlier": "删除文件夹时，之前从该文件夹中移至回收站的项目也会一并删除，即使这些项目未被选中。"
         },
         "transfer": {
             "transferring": "传输中...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
             "badgeServerCopy": "服务器复制",
             "serverCopyObjectsProgress": "对象：{done}/{total}",
-            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。"
+            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。",
+            "resumeOpenServer": "未开始：此传输是从与 {server} 的快速连接加入队列的。请使用相同的登录信息连接到该服务器，然后继续传输。",
+            "resumeServerUnknown": "未开始：此传输是从快速连接加入队列的，其服务器未保存。请从文件面板重新开始传输。",
+            "restoredRowsRefused": "未恢复的传输：{count}。不清楚它们属于哪个服务器或账户。恢复操作本身没有更改任何文件，但中断的传输可能留下了不完整的文件：请先检查，再从文件面板重新开始这些传输。"
         },
         "settings": {
             "title": "设置",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI 助手",
             "aeroagent": "AeroAgent",
+            "filesInClear": "此服务以未加密方式传输文件。若要保护隐私，请启用 AeroCrypt 或 Rclone Crypt 叠加层：内容会在上传前于您的计算机上加密。叠加层不保护访问令牌。",
             "insecureConnectionTitle": "证书验证已禁用",
             "update": "更新",
             "insecureConnectionUnencrypted": "此连接未加密。凭据以纯文本形式发送。",
             "secureConnectionTitle": "通过 {protocol} 加密连接",
-            "usedNoCap": "已使用（无配额上限）",
             "usedScanAction": "计算已用存储",
             "usedScanHint": "递归扫描目录树以计算已用空间。与手动设置的总量结合后会显示已用/总量/%。按需运行，或当已保存的配置文件启用自动扫描时运行。",
             "usedScanRunning": "正在扫描已用存储...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} 小时",
             "intervalHoursMany": "{count} 小时",
             "resumeNeedsCompare": "无法安全地恢复此中断的同步。请在同步前重新比较。",
-            "planStaleAfterBatch": "计算此方案后，另一项文件操作已完成。请在同步前重新比较。"
+            "planStaleAfterBatch": "计算此方案后，另一项文件操作已完成。请在同步前重新比较。",
+            "leftOut": "未同步，两侧均保持原样：{count}。每一项都是符号链接、无法读取的路径，或在服务器上出现多次的名称。"
         },
         "ui": {
             "syncing": "正在同步...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofr 自有的哈希。只能与另一个 Koofr 哈希比对。",
                 "github-blob-sha": "git blob 的 SHA-1，基于 git 头部加内容计算，因此与同一文件的普通 SHA-1 并不相同。",
                 "immich-asset-checksum": "Immich 在上传时记录的资源校验和。",
+                "dosya-multipart": "Dosya 仅为通过单个请求上传的文件（最大 50 MiB）存储 SHA-256。分段上传的文件没有摘要。",
                 "crypt-overlay-ciphertext": "摘要覆盖的是存储在服务器上的加密字节。",
                 "scp-shell-digests": "由远程主机通过 SSH 通道用 sha256sum 或 md5sum 计算：字节在服务器上读取，绝不会发送给您。仅当主机具有相应工具时，才会提供对应的摘要。"
             },

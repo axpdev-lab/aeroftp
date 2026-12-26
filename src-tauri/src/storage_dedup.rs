@@ -379,7 +379,20 @@ const NATIVE_API_PROTOCOLS: &[&str] = &[
     "jottacloud",
     "github",
     "gitlab",
+    "dosya",
 ];
+
+/// The workspace a native Dosya profile reads: `workspace_id` or `workspace`
+/// (CLI options, launch URLs), or `bucket` (the connection form and the rclone
+/// import). Workspace ids are global (`ws_...`).
+fn dosya_workspace(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(|w| w.trim().to_ascii_lowercase())
+        .find(|w| !w.is_empty())
+}
 
 /// True when `proto` is a provider's native REST API protocol (Koofr, kDrive,
 /// MEGA, Filen, …) rather than a generic transport (webdav / s3 / ftp / sftp) or
@@ -916,6 +929,20 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         return format!("aerocloud:{}", profile.id);
     }
 
+    // Native Dosya signs in with a dos_ API key alone: the profile holds no
+    // user, and the key is in the vault, out of a profile's reach. The
+    // workspace is what the quota belongs to, so two profiles on one
+    // workspace (two keys of it) are one drive; with none saved the key
+    // picks the only workspace it reaches, which a profile cannot tell, so
+    // it stays its own. Not the email family of WebDAV and SFTP: a native
+    // profile has no email to join it on.
+    if proto == "dosya" {
+        return match dosya_workspace(profile.options) {
+            Some(workspace) => format!("api:dosya:{workspace}"),
+            None => format!("id:{}", profile.id),
+        };
+    }
+
     if NATIVE_API_PROTOCOLS.contains(&proto) {
         let pid = profile.provider_id.unwrap_or(proto);
         return format!("api:{}:{}", pid, user_or_id());
@@ -972,6 +999,54 @@ pub struct AggregateSummary {
     pub by_protocol_class: Vec<ProtocolBreakdownRow>,
 }
 
+/// Whether the provider reads its own quota, so that a manual total saved on the
+/// profile is one its form no longer shows. Mirrors the TS `providerServesQuota`.
+pub fn serves_own_quota(
+    protocol: &str,
+    provider_id: Option<&str>,
+    address: &str,
+    options: Option<&serde_json::Value>,
+) -> bool {
+    // The host an address reaches. A path or a query can name any other one.
+    let host = || {
+        let address = address.trim();
+        let parsed = if address.contains("://") {
+            url::Url::parse(address)
+        } else {
+            url::Url::parse(&format!("https://{address}"))
+        };
+        parsed
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default()
+    };
+    match protocol {
+        "proton" => {
+            options.and_then(|options| options.get("proton_mode")?.as_str()) == Some("native")
+        }
+        "swift" if address.is_empty() => provider_id == Some("blomp"),
+        "swift" => host() == "authenticate.blomp.com",
+        "webdav" => {
+            let host = host();
+            matches!(
+                provider_id,
+                Some(
+                    "megacmd"
+                        | "megacmd-webdav"
+                        | "koofr"
+                        | "opendrive-webdav"
+                        | "yandexdisk-webdav"
+                )
+            ) || matches!(host.as_str(), "app.koofr.net" | "webdav.opendrive.com")
+                || host.starts_with("webdav.yandex.")
+        }
+        "peer" | "mtp" | "mega" | "box" | "pcloud" | "filen" | "internxt" | "kdrive" | "drime"
+        | "filelu" | "koofr" | "opendrive" | "yandexdisk" | "googledrive" | "dropbox"
+        | "onedrive" | "fourshared" | "zohoworkdrive" | "jottacloud" | "twake" | "dosya" => true,
+        _ => false,
+    }
+}
+
 /// Aggregate a list of profiles. Quotes are summed once per `dedup_key`; when
 /// two profiles in the same group disagree on `used` or `total`, the maximum
 /// is taken (conservative: never undercounts).
@@ -980,8 +1055,8 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
 
     #[derive(Default)]
     struct Bucket {
-        used: Option<u64>,
-        total: Option<u64>,
+        used: u64,
+        total: u64,
         protocol_classes: BTreeMap<ProtocolClass, ()>,
     }
 
@@ -1000,24 +1075,20 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
 
         let entry = buckets.entry(key).or_default();
         entry.protocol_classes.insert(class, ());
-        if let (Some(u), Some(t)) = (p.used, p.total) {
-            if t > 0 {
-                entry.used = Some(entry.used.unwrap_or(0).max(u));
-                entry.total = Some(entry.total.unwrap_or(0).max(t));
-            }
-        }
+        // One profile may know the used space and another the total of the
+        // same storage.
+        entry.used = entry.used.max(p.used.unwrap_or(0));
+        entry.total = entry.total.max(p.total.unwrap_or(0));
     }
 
     let mut total_used: u128 = 0;
     let mut total_total: u128 = 0;
     let mut deduped_quota_count: usize = 0;
     for bucket in buckets.values() {
-        if let (Some(u), Some(t)) = (bucket.used, bucket.total) {
-            if t > 0 {
-                total_used += u as u128;
-                total_total += t as u128;
-                deduped_quota_count += 1;
-            }
+        if bucket.total > 0 {
+            total_used += bucket.used as u128;
+            total_total += bucket.total as u128;
+            deduped_quota_count += 1;
         }
     }
 
@@ -1041,12 +1112,10 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
             let Some(bucket) = buckets.get(key) else {
                 continue;
             };
-            if let (Some(u), Some(t)) = (bucket.used, bucket.total) {
-                if t > 0 {
-                    class_used += u as u128;
-                    class_total += t as u128;
-                    class_quota_count += 1;
-                }
+            if bucket.total > 0 {
+                class_used += bucket.used as u128;
+                class_total += bucket.total as u128;
+                class_quota_count += 1;
             }
         }
         breakdown.push(ProtocolBreakdownRow {
@@ -1442,6 +1511,85 @@ mod tests {
         let summary = aggregate(&profiles);
         assert_eq!(summary.profiles, 2);
         assert_eq!(summary.unique_count, 2);
+    }
+
+    /// A scan gives the used space without a total, a manual total comes
+    /// without a reading, and both can be of one storage.
+    #[test]
+    fn the_used_space_and_the_total_of_one_storage_are_joined() {
+        let sftp = |id, used, total| p(id, "sftp", None, "nas.local", 22, "axp", used, total);
+        let read = |profiles: &[ProfileView<'_>]| {
+            let summary = aggregate(profiles);
+            assert_eq!(summary.unique_count, 1);
+            let class = &summary.by_protocol_class[0];
+            let figures = (
+                summary.total_used,
+                summary.total_total,
+                summary.deduped_quota_count,
+            );
+            assert_eq!((class.used, class.total, class.quota_count), figures);
+            figures
+        };
+        let capped = sftp("b", None, Some(1000));
+        for no_total in [None, Some(0)] {
+            let scanned = sftp("a", Some(700), no_total);
+            for profiles in [
+                [scanned.clone(), capped.clone()],
+                [capped.clone(), scanned.clone()],
+            ] {
+                assert_eq!(read(&profiles), (700, 1000, 1), "{profiles:?}");
+            }
+            assert_eq!(read(&[scanned]), (0, 0, 0), "no total, no sum");
+        }
+        assert_eq!(read(&[capped]), (0, 1000, 1), "a manual total alone");
+    }
+
+    /// The same answers as the TS `providerServesQuota`.
+    #[test]
+    fn the_providers_that_read_their_own_quota() {
+        let native = serde_json::json!({ "proton_mode": "native" });
+        let cli = serde_json::json!({ "proton_mode": "cli" });
+        for (protocol, provider, address, options, serves) in [
+            ("googledrive", None, "", None, true),
+            ("dosya", None, "", None, true),
+            ("proton", None, "", Some(&native), true),
+            ("proton", None, "", Some(&cli), false),
+            ("webdav", Some("koofr"), "", None, true),
+            ("webdav", None, "https://app.koofr.net:443/dav", None, true),
+            ("webdav", None, "WEBDAV.Yandex.ru", None, true),
+            (
+                "webdav",
+                None,
+                "https://dav.example.com/app.koofr.net",
+                None,
+                false,
+            ),
+            ("webdav", None, "https://app.koofr.net:bad", None, false),
+            ("swift", Some("blomp"), "", None, true),
+            ("swift", Some("blomp"), " ", None, false),
+            (
+                "swift",
+                None,
+                "https://authenticate.blomp.com/v3",
+                None,
+                true,
+            ),
+            (
+                "swift",
+                Some("blomp"),
+                "https://keystone.example.com",
+                None,
+                false,
+            ),
+            ("azure", None, "", None, false),
+            ("s3", None, "s3.example.com", None, false),
+        ] {
+            assert_eq!(
+                serves_own_quota(protocol, provider, address, options),
+                serves,
+                "{protocol} {address} {options:?}"
+            );
+        }
     }
 
     #[test]
@@ -3042,6 +3190,40 @@ mod tests {
                 options: None,
             };
             assert_eq!(dedup_key(&view), case["key"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The same cases as `storageDedup.test.ts`: two keys of one workspace are
+    /// one drive, wherever the profile keeps the workspace, and a profile that
+    /// names none joins no other.
+    #[test]
+    fn native_dosya_profiles_key_by_their_workspace() {
+        for (options, key) in [
+            (
+                serde_json::json!({ "workspace_id": "WS_1", "bucket": "ws_old" }),
+                "api:dosya:ws_1",
+            ),
+            (
+                serde_json::json!({ "workspace": " ws_1 " }),
+                "api:dosya:ws_1",
+            ),
+            (serde_json::json!({ "bucket": "ws_1" }), "api:dosya:ws_1"),
+            (serde_json::json!({ "bucket": "ws_2" }), "api:dosya:ws_2"),
+            (serde_json::json!({ "bucket": "  " }), "id:p1"),
+            (serde_json::Value::Null, "id:p1"),
+        ] {
+            let mut view = p(
+                "p1",
+                "dosya",
+                Some("dosya"),
+                "api.dosya.dev",
+                443,
+                "api-key",
+                None,
+                None,
+            );
+            view.options = Some(&options);
+            assert_eq!(dedup_key(&view), key, "{options}");
         }
     }
 }

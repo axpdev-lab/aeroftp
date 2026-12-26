@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP poate restaura versiunile recuperabile ale fișierelor. Restaurați dosarele din Fișiere șterse pe dropbox.com. Un semn de întrebare înseamnă că Dropbox nu a identificat tipul elementului.",
             "openWithDefaultApp": "Deschideți cu aplicația implicită",
             "extractHereUncheckedConfirm": "Numele din {name} nu pot fi citite înainte de extragere, deci AeroFTP nu poate verifica ce ar suprascrie opțiunea „Extrage aici” în acest dosar. Opțiunea „Extrage în dosar” nu suprascrie niciodată nimic.",
-            "dosyaTrashTitle": "Coș de gunoi Dosya"
+            "dosyaTrashTitle": "Coș de gunoi Dosya",
+            "trashFolderTakesEarlier": "Ștergerea unui dosar șterge și elementele mutate anterior din interiorul lui în coș, chiar dacă acestea nu sunt selectate."
         },
         "transfer": {
             "transferring": "Se transferă...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
             "badgeServerCopy": "COPIERE PE SERVER",
             "serverCopyObjectsProgress": "Obiecte: {done}/{total}",
-            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou."
+            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou.",
+            "resumeOpenServer": "Nu a început: acest transfer a fost pus în coadă dintr-o conectare rapidă la {server}. Conectați-vă acolo cu aceleași date de autentificare, apoi reluați-l.",
+            "resumeServerUnknown": "Nu a început: acest transfer a fost pus în coadă dintr-o conectare rapidă, iar serverul său nu a fost salvat. Porniți-l din nou din panourile de fișiere.",
+            "restoredRowsRefused": "Transferuri nerestaurate: {count}. Nu se știe cărui server sau cont îi aparțin. Restaurarea în sine nu a modificat niciun fișier, dar un transfer întrerupt poate să fi lăsat unul incomplet: verificați înainte de a le porni din nou din panourile de fișiere."
         },
         "settings": {
             "title": "Setări",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asistent AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Acest serviciu transferă fișierele necriptate. Pentru a le păstra private, activați un overlay AeroCrypt sau Rclone Crypt: conținutul este criptat pe computerul dvs. înainte de încărcare. Overlay-ul nu protejează tokenul de acces.",
             "insecureConnectionTitle": "Verificarea certificatului este dezactivată",
             "update": "Actualizare",
             "insecureConnectionUnencrypted": "Această conexiune nu este criptată. Datele de autentificare sunt trimise ca text simplu.",
             "secureConnectionTitle": "Conexiune criptată prin {protocol}",
-            "usedNoCap": "utilizat (fără limită de cotă)",
             "usedScanAction": "Calculați spațiul folosit",
             "usedScanHint": "Scanează recursiv arborele pentru a calcula spațiul folosit. Combinat cu un total manual, afișează folosit/total/%. Rulează la cerere sau când profilul salvat are scanarea automată activată.",
             "usedScanRunning": "Se scanează spațiul folosit...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} oră",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Această sincronizare întreruptă nu poate fi reluată în siguranță. Efectuați o nouă comparație înainte de sincronizare.",
-            "planStaleAfterBatch": "O altă operațiune cu fișiere s-a încheiat după calcularea acestui plan. Efectuați o nouă comparație înainte de sincronizare."
+            "planStaleAfterBatch": "O altă operațiune cu fișiere s-a încheiat după calcularea acestui plan. Efectuați o nouă comparație înainte de sincronizare.",
+            "leftOut": "Nesincronizate, lăsate așa cum sunt pe ambele părți: {count}. Fiecare element este o legătură simbolică, o cale care nu a putut fi citită sau un nume care apare de mai multe ori pe server."
         },
         "ui": {
             "syncing": "Se sincronizează...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Hashul propriu al Koofr. Se compară doar cu un alt hash Koofr.",
                 "github-blob-sha": "SHA-1-ul blobului git, calculat asupra unui antet git împreună cu conținutul, deci nu se potrivește cu un SHA-1 simplu al aceluiași fișier.",
                 "immich-asset-checksum": "Suma de control a elementului pe care Immich o înregistrează la încărcare.",
+                "dosya-multipart": "Dosya păstrează SHA-256 doar pentru fișierele încărcate într-o singură cerere (până la 50 MiB). Un fișier încărcat pe părți nu are sumă de control.",
                 "crypt-overlay-ciphertext": "Hash-ul acoperă octeții criptați stocați pe server.",
                 "scp-shell-digests": "Calculat de gazda la distanță cu sha256sum sau md5sum printr-un canal SSH: octeții sunt citiți pe server și nu îți sunt trimiși niciodată. Fiecare rezumat este oferit doar dacă gazda are instrumentul corespunzător."
             },

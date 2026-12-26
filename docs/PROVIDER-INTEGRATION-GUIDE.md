@@ -45,7 +45,7 @@
 
 ## 1. Architecture Overview
 
-AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the eight transport protocols (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) and 26 native integrations; inspect `providers/types.rs` for the full enum.
+AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the eight transport protocols (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) and 27 native integrations; inspect `providers/types.rs` for the full enum.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -98,6 +98,7 @@ src-tauri/src/providers/
 ├── filelu.rs               # FileLu API
 ├── koofr.rs                # Koofr REST API
 ├── drime_cloud.rs          # Drime API
+├── dosya.rs                # Dosya REST API
 ├── opendrive.rs            # OpenDrive REST API
 ├── yandex_disk.rs          # Yandex Disk REST API
 ├── b2.rs                   # Backblaze B2 native API
@@ -142,6 +143,7 @@ is opt-in through the trait; see [PROVIDER-BULK-TRANSFERS.md](PROVIDER-BULK-TRAN
 | FileLu | `filelu.rs` | ~1,500 | API Key | REST |
 | Koofr | `koofr.rs` | ~1,750 | App Password (HTTP Basic) or OAuth2 Bearer | REST |
 | Drime | `drime_cloud.rs` | ~1,600 | Bearer Token | REST |
+| Dosya | `dosya.rs` | ~2,800 | API key (Bearer) | REST |
 | OpenDrive | `opendrive.rs` | ~2,600 | Session login (user/pass) | REST |
 | Yandex Disk | `yandex_disk.rs` | ~2,100 | OAuth2 token (`Authorization: OAuth`) | REST |
 | Backblaze B2 | `b2.rs` | - | B2 native (account auth) | REST |

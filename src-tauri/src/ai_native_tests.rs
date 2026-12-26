@@ -972,19 +972,101 @@ async fn openrouter_native_requests_carry_attribution_headers() {
     assert!(head.contains("x-title: aeroftp"), "{head}");
 }
 
-/// The app sends `ollama` as the key of a local server, and a server of one's
-/// own takes anything: cutting that out would break words and the HTTP status.
+/// The app sends `ollama` where no key is needed: it is not a secret, and cutting
+/// it out would break the error. A short key of the user's is one, and its
+/// letters can be in ordinary words: the error that has it is not shown, but for
+/// its status.
 #[test]
-fn a_made_up_key_does_not_spoil_the_error() {
+fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
     let clean = |text: &str, key| crate::ai::provider_error_text(text, Some(key), 500);
     let pull = "HTTP 401: pull from registry.ollama.ai refused";
-    for key in ["ollama", "1", "x", " 401 ", "1234567"] {
+    // Not in the text: nothing to hide.
+    for key in ["ollama", " ollama ", "k3y-one", "", " "] {
         assert_eq!(clean(pull, key), pull, "{key}");
+    }
+    let status = "HTTP 401 Unauthorized: ";
+    for (text, key) in [
+        ("HTTP 401 Unauthorized: bad key k3y-one here", "k3y-one"),
+        ("[401 Unauthorized] bad key k3y-one here", " k3y-one "),
+        ("API error: HTTP 401 Unauthorized: k3y-one", "k3y-one"),
+        ("HTTP 401 k3y-one: no", "k3y-one"),
+        (r"HTTP 401: k3y\/one", "k3y/one"),
+        ("HTTP 401: k3y%2Fone", "k3y/one"),
+        ("HTTP 401: k3y%2fone", "k3y/one"),
+        ("HTTP 401: k3y%2fon+", "k3y/on+"),
+        ("HTTP 401: bad", "401"),
+    ] {
+        let shown = clean(text, key);
+        assert!(shown.starts_with(status), "{text}: {shown}");
+        assert!(!shown.contains("k3y") && !shown.contains("bad"), "{shown}");
+        // A second pass, as over the error of a stream, changes nothing.
+        assert_eq!(clean(&shown, key), shown, "{text}");
+        assert_eq!(clean(&shown, "1"), shown, "{text}");
+    }
+    // Words with no status in front, and a number that is none.
+    for text in [
+        "bad key k3y-one",
+        "HTTP 999 k3y-one",
+        "see HTTP 401: k3y-one",
+    ] {
+        let shown = clean(text, "k3y-one");
+        assert!(!shown.contains("k3y") && !shown.contains("HTTP"), "{shown}");
     }
     assert_eq!(
         clean("HTTP 401: bad key 12345678", "12345678"),
         "HTTP 401: bad key [REDACTED]"
     );
+    // One long enough to be cut out, in the spellings a URL can have.
+    for key in [
+        "12345/678+",
+        "12345%2F678%2B",
+        "12345%2f678+",
+        r"12345\/678+",
+    ] {
+        assert_eq!(
+            clean(&format!("HTTP 401: bad key {key}"), "12345/678+"),
+            "HTTP 401: bad key [REDACTED]",
+            "{key}"
+        );
+    }
+}
+
+/// CodeRabbit on #1794: each key found was compared with each place of the key, so
+/// a long answer that repeats it held the app for minutes.
+#[test]
+fn a_key_repeated_many_times_is_cut_out_at_once() {
+    let line = "x-api-key: plainFake0fake refused\n";
+    let start = std::time::Instant::now();
+    let clean =
+        crate::ai::provider_error_text(&line.repeat(40_000), Some("plainFake0fake"), usize::MAX);
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+    assert_eq!(clean, "[REDACTED] refused\n".repeat(40_000));
+    // Places that overlap, and one that reaches over two of the matches.
+    let clean = crate::ai::sanitize_around("x-api-key: ab cd x-api-key: ef gh", |text| {
+        let at = |word: &str| text.find(word);
+        match (at("ab"), at("gh")) {
+            (Some(from), Some(to)) => vec![from + 3..to, from..from + 4, to..to + 2],
+            _ => Vec::new(),
+        }
+    });
+    assert_eq!(clean, "[REDACTED]gh");
+}
+
+/// The key goes after the credentials that a label names: it can be in the label.
+#[test]
+fn a_key_that_is_in_a_label_does_not_keep_what_the_label_names() {
+    let clean = crate::ai::provider_error_text(
+        "401 x-fixture-api-key: FIXTURE-TOKEN and authorization: Basic FIXTURE-OTHER",
+        Some("authorization"),
+        500,
+    );
+    assert!(!clean.contains("FIXTURE-OTHER"), "{clean}");
+    let clean = crate::ai::provider_error_text(
+        "401 x-api-key: first-word second-word refused",
+        Some("first-word second-word"),
+        500,
+    );
+    assert!(!clean.contains("word"), "{clean}");
 }
 
 #[test]
@@ -1027,6 +1109,7 @@ async fn a_provider_that_repeats_the_key_does_not_put_it_in_the_error() {
             "Fake%2F0fake%2B1fake%3D".to_string(),
         ),
         ("google", google, google.to_string()),
+        ("custom", "Fake0f", "Fake0f".to_string()),
         ("custom", neon, format!("{}{neon}", "x".repeat(185))),
         (
             "custom",
@@ -1415,4 +1498,1564 @@ fn sampling_values_go_out_as_the_user_wrote_them() {
     let body = chat_body(&request("nvidia", "m"), true).unwrap();
     assert_eq!(body["temperature"].to_string(), "0.3");
     assert_eq!(body["top_p"].to_string(), "0.4");
+}
+
+/// The same for an older Claude model: with thinking on, Anthropic refuses a
+/// call that comes back without the signed thinking before it.
+#[tokio::test]
+async fn the_calls_of_an_older_claude_go_back_as_they_came() {
+    let thinking = json!({"type":"thinking","thinking":"both files","signature":"signed"});
+    let call = |id: &str, path: &str| json!({"type":"tool_use","id":id,"name":"inspect","input":{"path":path}});
+    let blocks = json!([thinking, {"type":"text","text":""}, {"type":"text","text":"\n\n"}, call("one", "a"), call("two", "b")]);
+    let mut events = Vec::new();
+    for (index, block) in blocks.as_array().unwrap().iter().enumerate() {
+        let (mut start, deltas) = (
+            block.clone(),
+            match block["type"].as_str().unwrap() {
+                "thinking" => vec![
+                    json!({"type":"thinking_delta","thinking":"both files"}),
+                    json!({"type":"signature_delta","signature":"signed"}),
+                ],
+                "tool_use" => vec![
+                    json!({"type":"input_json_delta","partial_json":block["input"].to_string()}),
+                ],
+                _ => vec![],
+            },
+        );
+        for (field, empty) in [
+            ("thinking", json!("")),
+            ("signature", json!("")),
+            ("input", json!({})),
+        ] {
+            if start.get(field).is_some() {
+                start[field] = empty;
+            }
+        }
+        events.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+        events.extend(
+            deltas
+                .into_iter()
+                .map(|delta| json!({"type":"content_block_delta","index":index,"delta":delta})),
+        );
+        events.push(json!({"type":"content_block_stop","index":index}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}));
+    events.push(json!({"type":"message_stop"}));
+    let stream = |events: &[Value]| {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+    };
+    let mut odd = events.clone();
+    odd.insert(
+        1,
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"new_delta"}}),
+    );
+    let whole = json!({"content":blocks,"stop_reason":"tool_use"}).to_string();
+    for (streamed, holds, reply) in [
+        (false, true, whole),
+        (true, true, stream(&events)),
+        // A piece this version does not know: no turn rather than a wrong one.
+        (true, false, stream(&odd)),
+    ] {
+        let mut req = request("anthropic", "claude-haiku-4-5");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base;
+        let (calls, turn) = if streamed {
+            let sink = Sink::default();
+            crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "claude-turn")
+                .await
+                .unwrap();
+            let last = sink.0.lock().unwrap().last().unwrap().clone();
+            (last.tool_calls.unwrap(), last.native_turn)
+        } else {
+            let answer = crate::ai::call_ai(req.clone()).await.unwrap();
+            (answer.tool_calls.unwrap(), answer.native_turn)
+        };
+        server.await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(turn.is_some(), holds);
+        let Some(turn) = turn else { continue };
+        let mut message: crate::ai::ChatMessage =
+            serde_json::from_value(json!({"role":"assistant","content":""})).unwrap();
+        message.native_turn = Some(turn);
+        req.messages
+            .extend([message, result("one", "A"), result("two", "B")]);
+        validate_history(&req).unwrap();
+        // A later answer can come without its turn: its calls still pair.
+        let mut later = req.clone();
+        later.messages.push(
+            serde_json::from_value(json!({"role":"assistant","content":"","tool_calls_echo":[
+                {"id":"three","name":"inspect","arguments":"{}"}]}))
+            .unwrap(),
+        );
+        assert!(validate_history(&later).is_err());
+        later.messages.push(result("three", "C"));
+        validate_history(&later).unwrap();
+        let sent = anthropic_messages(&req).unwrap();
+        assert_eq!(
+            sent[1]["content"],
+            json!([thinking, call("one", "a"), call("two", "b")])
+        );
+        assert_eq!(sent[2]["content"].as_array().unwrap().len(), 2);
+    }
+}
+
+/// The providers behind the plain Chat Completions readers got their results
+/// back as text, without the calls: a model then repeated one, and read only
+/// the last of the results approved one by one.
+#[tokio::test]
+async fn the_calls_of_a_chat_answer_go_back_as_they_came() {
+    let signature = json!({"google":{"thought_signature":"opaque"}});
+    let calls = json!([
+        {"index":0,"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"a\"}"}},
+        {"index":1,"type":"function","function":{"name":"inspect","arguments":"{}"},"extra_content":signature},
+        {"index":2,"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"c\"}"}},
+    ]);
+    let pieces = [
+        json!({"choices":[{"delta":{"role":"assistant","reasoning_content":"both ","reasoning":"both "}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":"files","reasoning":"files","content":"Look"}}]}),
+        json!({"choices":[{"delta":{"content":"ing","tool_calls":calls}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]
+    .map(|piece| format!("data: {piece}\n\n"))
+    .concat();
+    let whole = json!({"choices":[{"message":{"role":"assistant","content":"Looking",
+        "reasoning_content":"both files","tool_calls":calls},"finish_reason":"tool_calls"}]});
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("{pieces}data: [DONE]\n\n")),
+        (true, pieces),
+    ] {
+        // A Neon host is saved bare, and its requests are built on its `/v1`.
+        let mut req = request("neon", "m");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base.replace("/v1", "");
+        let (calls, turn) = if streamed {
+            let sink = Sink::default();
+            crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "chat-turn")
+                .await
+                .unwrap();
+            let last = sink.0.lock().unwrap().last().unwrap().clone();
+            (last.tool_calls.unwrap(), last.native_turn)
+        } else {
+            let answer = crate::ai::call_ai(req.clone()).await.unwrap();
+            (answer.tool_calls.unwrap(), answer.native_turn)
+        };
+        server.await.unwrap();
+        let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids[0], "own");
+        assert_ne!(ids[1], ids[2]);
+        for made in &ids[1..] {
+            assert!(made.len() == 9 && made.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+
+        let (base, server) = one_shot_server("200 OK", "application/json", whole.to_string()).await;
+        req.base_url = base.replace("/v1", "");
+        let mut turn = turn.expect("the turn of the calls");
+        turn.endpoint = base;
+        let mut message: crate::ai::ChatMessage =
+            serde_json::from_value(json!({"role":"assistant","content":"Looking"})).unwrap();
+        message.native_turn = Some(turn);
+        req.messages.push(message);
+        req.messages
+            .extend(ids.iter().map(|id| result(id, "contents")));
+        if streamed {
+            // The answer is no stream, so it ends in an error, but not in ours.
+            let sink = Sink::default();
+            let error = crate::ai_stream::ai_chat_stream_with_sink(&sink, req.clone(), "back")
+                .await
+                .unwrap_err();
+            assert!(!error.contains("Native turn"), "{error}");
+        } else {
+            crate::ai::call_ai(req.clone()).await.unwrap();
+        }
+        let sent = server.await.unwrap().1;
+        assert_eq!(
+            sent["messages"][1],
+            json!({"role":"assistant","content":"Looking","reasoning_content":"both files","tool_calls":[
+                {"id":"own","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"a\"}"}},
+                {"id":ids[1],"type":"function","function":{"name":"inspect","arguments":"{}"},"extra_content":signature},
+                {"id":ids[2],"type":"function","function":{"name":"inspect","arguments":"{\"path\":\"c\"}"}},
+            ]})
+        );
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(sent["messages"][index + 2]["tool_call_id"], *id);
+        }
+    }
+}
+
+/// The calls of a Chat Completions reply, and the message that goes back with
+/// their results.
+async fn chat_turn(streamed: bool, reply: String) -> Result<(Vec<AIToolCall>, Value), String> {
+    let mut req = request("custom", "m");
+    req.api_key = Some("fixture-key".into());
+    let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+    req.base_url = base;
+    let (calls, turn) = if streamed {
+        let sink = Sink::default();
+        crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "one-turn").await?;
+        let last = sink.0.lock().unwrap().last().unwrap().clone();
+        (last.tool_calls, last.native_turn)
+    } else {
+        let answer = crate::ai::call_ai(req).await.map_err(|e| e.to_string())?;
+        (answer.tool_calls, answer.native_turn)
+    };
+    server.await.unwrap();
+    Ok((
+        calls.unwrap_or_default(),
+        turn.map(|turn| turn.payload).unwrap_or_default(),
+    ))
+}
+
+/// What an older Claude called goes back with the arguments its tool ran with,
+/// however the server wrote them: Anthropic refuses an input that is no object.
+#[tokio::test]
+async fn the_input_of_an_older_claude_goes_back_as_the_tool_ran_with_it() {
+    let path = json!({"path":"/x"});
+    let twice = json!(path.to_string());
+    for (sent, want) in [
+        (json!(null), json!({})),
+        (json!([]), json!({})),
+        (twice, path.clone()),
+        (path.clone(), path),
+    ] {
+        let block =
+            |input: &Value| json!({"type":"tool_use","id":"one","name":"inspect","input":input});
+        let whole = json!({"content":[block(&sent)],"stop_reason":"tool_use"}).to_string();
+        let stream = |input: &Value, pieces: &[String]| {
+            let mut events =
+                vec![json!({"type":"content_block_start","index":0,"content_block":block(input)})];
+            events.extend(pieces.iter().map(|piece| json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":piece}})));
+            events.push(json!({"type":"content_block_stop","index":0}));
+            events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+            events.push(json!({"type":"message_stop"}));
+            let events = events.iter().map(|event| format!("data: {event}\n\n"));
+            events.collect::<String>()
+        };
+        let last_line_open = stream(&sent, &[]).trim_end().to_string();
+        for (streamed, reply) in [
+            (false, whole),
+            (true, stream(&json!({}), &[sent.to_string()])),
+            // The connection closes with no line break after `message_stop`.
+            (true, last_line_open),
+            // Whole where the call opens, with nothing after.
+            (true, stream(&sent, &[])),
+            (true, stream(&sent, &[String::new()])),
+        ] {
+            let mut req = request("anthropic", "claude-haiku-4-5");
+            req.api_key = Some("fixture-key".into());
+            let (base, server) = one_shot_server("200 OK", "application/json", reply.clone()).await;
+            req.base_url = base;
+            let (calls, turn) = if streamed {
+                let sink = Sink::default();
+                let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "input").await;
+                ended.expect(&reply);
+                let last = sink.0.lock().unwrap().last().unwrap().clone();
+                (last.tool_calls, last.native_turn)
+            } else {
+                let answer = crate::ai::call_ai(req).await.expect(&reply);
+                (answer.tool_calls, answer.native_turn)
+            };
+            server.await.unwrap();
+            assert_eq!(calls.unwrap()[0].arguments, want, "{reply}");
+            assert_eq!(turn.unwrap().payload[0]["input"], want, "{reply}");
+        }
+    }
+}
+
+/// CodeRabbit on #1794: a call without a name or an id was left out of the calls that
+/// run and kept in the turn that goes back, which then waited for its result.
+#[tokio::test]
+async fn a_nameless_call_of_an_older_claude_runs_nothing() {
+    let block = |field: &str| {
+        let mut block = json!({"type":"tool_use","id":"two","name":"inspect","input":{}});
+        block.as_object_mut().unwrap().remove(field);
+        block
+    };
+    let good = json!({"type":"tool_use","id":"one","name":"inspect","input":{}});
+    for missing in ["name", "id"] {
+        let blocks = [good.clone(), block(missing)];
+        let whole = json!({"content":blocks,"stop_reason":"tool_use"}).to_string();
+        let mut events = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            events.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+            events.push(json!({"type":"content_block_stop","index":index}));
+        }
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        events.push(json!({"type":"message_stop"}));
+        let events = events.iter().map(|event| format!("data: {event}\n\n"));
+        for (streamed, reply) in [(false, whole), (true, events.collect::<String>())] {
+            let mut req = request("anthropic", "claude-haiku-4-5");
+            req.api_key = Some("fixture-key".into());
+            let (base, server) = one_shot_server("200 OK", "application/json", reply.clone()).await;
+            req.base_url = base;
+            let refused = if streamed {
+                let sink = Sink::default();
+                let ended =
+                    crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "nameless").await;
+                let told = sink.0.lock().unwrap();
+                ended.is_err() && told.iter().all(|chunk| chunk.tool_calls.is_none())
+            } else {
+                crate::ai::call_ai(req).await.is_err()
+            };
+            server.await.unwrap();
+            assert!(refused, "without {missing}: {reply}");
+        }
+    }
+}
+
+/// Every gateway has its own place for the signature of Gemini, and refuses the
+/// next request without it: Databricks, behind Neon, writes `thoughtSignature`
+/// beside the call, and Kilo `reasoning_details` beside the message.
+#[tokio::test]
+async fn what_a_server_adds_to_a_call_goes_back_with_it() {
+    let call = |index: u64, id: &str| {
+        json!({"index":index,"id":id,"type":"function","unset":null,"thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}","provider_specific_fields":{"of":id}}})
+    };
+    let echo = |id: &str| {
+        json!({"id":id,"type":"function","thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}","provider_specific_fields":{"of":id}}})
+    };
+    let details = json!([
+        {"type":"reasoning.text","text":"both ","index":0},
+        {"type":"reasoning.encrypted","data":"opaque","id":"one"},
+    ]);
+    // Indexes that do not start from zero leave no empty call before the first.
+    let whole = json!({"choices":[{"message":{"content":null,"reasoning_details":details,
+        "tool_calls":[call(1, "one"), call(2, "two")]},"finish_reason":"tool_calls"}]});
+    let pieces = [
+        json!({"reasoning_details":[details[0]]}),
+        json!({"reasoning_details":[details[1]],"tool_calls":[call(1, "one")]}),
+        // The rest of a call can say again, empty, what came before.
+        json!({"tool_calls":[{"index":1,"id":"","thoughtSignature":"","function":{"name":"","arguments":" "}}, call(2, "two")]}),
+    ]
+    .map(|delta| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]})))
+    .concat();
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("{pieces}data: [DONE]\n\n")),
+    ] {
+        let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+        let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids, ["one", "two"], "{streamed}");
+        assert_eq!(
+            message,
+            json!({"role":"assistant","content":"","reasoning_details":details,"tool_calls":[echo("one"), echo("two")]}),
+            "{streamed}"
+        );
+    }
+}
+
+/// Kilo drops the thinking of Claude that has no signature, and a stream signs
+/// only its last piece: sent back in pieces, it kept a signature for nothing.
+#[tokio::test]
+async fn streamed_reasoning_details_go_back_as_whole_blocks() {
+    let text = |text: Value, signature: Value| json!({"type":"reasoning.text","text":text,"signature":signature,"format":"anthropic-claude-v1","index":0});
+    let summary = |text: &str| json!({"type":"reasoning.summary","summary":text});
+    let encrypted = |data: &str| json!({"type":"reasoning.encrypted","data":data});
+    let unknown = |text: &str| json!({"type":"reasoning.new","text":text});
+    let sent = [
+        json!({"type":"reasoning.text","text":"both "}),
+        text(json!("files"), Value::Null),
+        text(Value::Null, json!("signed")),
+        text(json!("then "), Value::Null),
+        encrypted("one"),
+        encrypted("two"),
+        text(json!("again"), json!("signed too")),
+        summary("in "),
+        summary("short"),
+        unknown("a"),
+        unknown("b"),
+    ];
+    let whole = [
+        text(json!("both files"), json!("signed")),
+        text(json!("then "), Value::Null),
+        encrypted("one"),
+        encrypted("two"),
+        text(json!("again"), json!("signed too")),
+        summary("in short"),
+        unknown("a"),
+        unknown("b"),
+    ];
+    let calls = json!([{"index":0,"id":"one","type":"function","function":{"name":"inspect","arguments":"{}"}}]);
+    let piece = |delta: Value| format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}));
+    let pieces: String = sent
+        .iter()
+        .map(|detail| piece(json!({"reasoning_details":[detail]})))
+        .collect();
+    let stream = format!(
+        "{pieces}{}data: [DONE]\n\n",
+        piece(json!({"tool_calls":calls}))
+    );
+    let (_, message) = chat_turn(true, stream).await.unwrap();
+    assert_eq!(message["reasoning_details"], json!(whole));
+
+    // Two blocks in a row stay two, each with its own signature.
+    for field in ["id", "index"] {
+        let block = |of: u64, text: &str, signature: Value| {
+            let mut block = json!({"type":"reasoning.text","text":text,"signature":signature});
+            block[field] = if field == "id" {
+                json!(format!("block-{of}"))
+            } else {
+                json!(of)
+            };
+            block
+        };
+        let sent = [
+            block(1, "one ", Value::Null),
+            block(1, "block", Value::Null),
+            block(2, "another", Value::Null),
+            block(2, "", json!("signed")),
+        ];
+        let pieces: String = sent
+            .iter()
+            .map(|detail| piece(json!({"reasoning_details":[detail]})))
+            .collect();
+        let stream = format!(
+            "{pieces}{}data: [DONE]\n\n",
+            piece(json!({"tool_calls":calls}))
+        );
+        let (_, message) = chat_turn(true, stream).await.unwrap();
+        let whole = [
+            block(1, "one block", Value::Null),
+            block(2, "another", json!("signed")),
+        ];
+        assert_eq!(message["reasoning_details"], json!(whole), "{field}");
+    }
+
+    // A whole reply is already as the server wants it back.
+    let reply = json!({"choices":[{"message":{"reasoning_details":sent,"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let (_, message) = chat_turn(false, reply.to_string()).await.unwrap();
+    assert_eq!(message["reasoning_details"], json!(sent));
+}
+
+/// No tool answers to no name, and a provider can refuse the call when it comes back.
+#[tokio::test]
+async fn a_call_without_a_name_ends_the_reply() {
+    for (id, arguments) in [("one", "{}"), ("one", "null"), ("one", ""), ("", "{}")] {
+        let calls = json!([{"index":0,"id":id,"type":"function","function":{"name":"","arguments":arguments}}]);
+        let whole =
+            json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let piece =
+            json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        for (streamed, reply) in [
+            (false, whole.to_string()),
+            (true, format!("data: {piece}\n\n")),
+        ] {
+            let error = chat_turn(streamed, reply).await.expect_err("no name");
+            assert!(error.contains("did not arrive whole"), "{error}");
+        }
+    }
+}
+
+/// A call that says nothing at all is left out, and the fields of the others
+/// stay with their own call.
+#[tokio::test]
+async fn an_empty_call_does_not_stop_the_others() {
+    let call = |index: u64, id: &str| {
+        json!({"index":index,"id":id,"type":"function","thoughtSignature":format!("sign-{id}"),
+            "function":{"name":"inspect","arguments":"{}"}})
+    };
+    let empty = |index: u64| json!({"index":index,"id":"","type":"function","function":{"name":"","arguments":""}});
+    let calls = json!([call(0, "one"), empty(1), call(2, "two"), empty(3)]);
+    let whole = json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let piece = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    for (streamed, reply) in [
+        (false, whole.to_string()),
+        (true, format!("data: {piece}\n\n")),
+    ] {
+        let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+        assert_eq!(calls.len(), 2);
+        let echoes = message["tool_calls"].as_array().unwrap();
+        assert_eq!(echoes.len(), 2);
+        for (echo, id) in echoes.iter().zip(["one", "two"]) {
+            assert_eq!(echo["id"], id);
+            assert_eq!(echo["thoughtSignature"], format!("sign-{id}"));
+        }
+    }
+}
+
+/// The same for an entry without the fields a call must have, beside a good one.
+#[tokio::test]
+async fn an_entry_without_fields_does_not_stop_the_others() {
+    let good = json!({"index":0,"id":"one","type":"function","function":{"name":"inspect","arguments":"{}"}});
+    for bare in [
+        json!({}),
+        json!({"index":1,"function":{}}),
+        json!({"index":1,"function":null}),
+    ] {
+        for calls in [json!([good, bare]), json!([bare, good])] {
+            let whole =
+                json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+            let (calls, message) = chat_turn(false, whole.to_string())
+                .await
+                .unwrap_or_else(|error| panic!("{bare}: {error}"));
+            assert_eq!((calls.len(), calls[0].id.as_str()), (1, "one"), "{bare}");
+            assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1, "{bare}");
+        }
+    }
+}
+
+/// A server can close without the last newline: the call in that line was lost.
+#[tokio::test]
+async fn a_call_in_the_last_line_of_a_stream_is_read() {
+    let piece = json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
+        {"index":0,"id":"one","type":"function","function":{"name":"inspect","arguments":"{}"}}]}}]});
+    let (calls, message) = chat_turn(true, format!("data: {piece}")).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(message["tool_calls"][0]["id"], "one");
+}
+
+/// Some servers write the arguments as an object and not as its text. A stream
+/// lost them and ran the tool without any; a whole reply was refused.
+#[tokio::test]
+async fn arguments_written_as_an_object_reach_the_tool() {
+    let of = |arguments: Option<&Value>| {
+        let mut call =
+            json!({"index":0,"id":"one","type":"function","function":{"name":"inspect"}});
+        if let Some(arguments) = arguments {
+            call["function"]["arguments"] = arguments.clone();
+        }
+        call
+    };
+    let whole = |call: &Value| {
+        json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+            .to_string()
+    };
+    let stream = |calls: &[Value]| {
+        let pieces = calls.iter().map(|call| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let (path, text) = (json!({"path":"/x"}), json!("{\"path\":\"/x\"}"));
+    for (sent, want) in [
+        (Some(&path), &path),
+        (Some(&text), &path),
+        (Some(&Value::Null), &json!({})),
+        // The empty object of PHP.
+        (Some(&json!([])), &json!({})),
+        (Some(&json!("[]")), &json!({})),
+        (None, &json!({})),
+    ] {
+        let call = of(sent);
+        // Some servers repeat the call in a last piece that has nothing more to say.
+        let nothing = [
+            of(Some(&json!(""))),
+            of(None),
+            of(Some(&Value::Null)),
+            of(Some(&json!([]))),
+        ];
+        let repeated = [std::slice::from_ref(&call), nothing.as_slice()].concat();
+        let opened = [of(Some(&json!({}))), call.clone(), of(Some(&json!({})))];
+        for (streamed, reply) in [
+            (false, whole(&call)),
+            (true, stream(std::slice::from_ref(&call))),
+            (true, stream(&repeated)),
+            (true, stream(&opened)),
+        ] {
+            let (calls, message) = chat_turn(streamed, reply).await.unwrap();
+            assert_eq!(calls[0].arguments, *want, "{sent:?}");
+            // They go back as text, the only form every server takes.
+            let back = message["tool_calls"][0]["function"]["arguments"].as_str();
+            assert_eq!(back, Some(want.to_string().as_str()), "{sent:?}");
+        }
+    }
+
+    // All of them said again adds nothing, however each time is written.
+    let two = json!({"path":"/x","depth":2});
+    let written = json!("{ \"depth\": 2, \"path\": \"/x\" }");
+    for pieces in [
+        [&written, &two],
+        [&two, &written],
+        [&two, &two],
+        [&written, &written],
+    ] {
+        let mut said = pieces.map(|piece| of(Some(piece)));
+        for id in [json!("one"), json!(""), Value::Null] {
+            said[1]["id"] = id;
+            let reply = stream(&said);
+            let (calls, _) = chat_turn(true, reply.clone()).await.expect(&reply);
+            assert_eq!((calls.len(), &calls[0].arguments), (1, &two), "{reply}");
+        }
+    }
+
+    // Any other type is no call, and two halves are never made one.
+    let mut refused = Vec::new();
+    for odd in [json!(["/x"]), json!("[\"/x\"]"), json!(7), json!(true)] {
+        refused.push((false, whole(&of(Some(&odd)))));
+        refused.push((true, stream(&[of(Some(&odd))])));
+    }
+    let (open, close) = (json!("{\"path\":"), json!("}"));
+    for pieces in [
+        vec![&path, &two],
+        vec![&path, &written],
+        vec![&text, &two],
+        vec![&open, &path, &close],
+    ] {
+        let pieces: Vec<Value> = pieces.into_iter().map(|piece| of(Some(piece))).collect();
+        refused.push((true, stream(&pieces)));
+    }
+    // Another id is another call, which a repeat would hide.
+    for (first, second) in [(&path, &path), (&path, &text), (&text, &path)] {
+        let mut other = of(Some(second));
+        other["id"] = json!("two");
+        refused.push((true, stream(&[of(Some(first)), other])));
+    }
+    for (streamed, reply) in refused {
+        let error = chat_turn(streamed, reply.clone()).await.expect_err(&reply);
+        assert!(
+            error.contains("inspect") && error.contains("not run"),
+            "{reply}: {error}"
+        );
+    }
+}
+
+/// Two calls in pieces of their own, neither with its place, were one: the
+/// second tool ran with the arguments of the first.
+#[tokio::test]
+async fn a_call_without_a_place_does_not_take_the_arguments_of_another() {
+    let call = |id: &str, name: &str, arguments: Value| json!({"id":id,"signed":id,"function":{"name":name,"arguments":arguments}});
+    let stream = |deltas: &[Value]| {
+        let pieces = deltas.iter().map(|calls| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let (x, y) = (json!("{\"path\":\"/x\"}"), json!("{\"path\":\"/y\"}"));
+    let one = call("one", "inspect", x.clone());
+    let unsaid = json!({"id":"two","signed":"two","function":{"name":"other"}});
+    let two = |arguments: &Value| call("two", "other", arguments.clone());
+    let half = json!({"function":{"arguments":"{\"path\":"}});
+    let rest = json!({"function":{"arguments":"\"/y\"}"}});
+
+    let (none, of_y) = (json!({}), json!({"path":"/y"}));
+    let both = |second: &Value| {
+        vec![
+            ("one", "inspect", json!({"path":"/x"})),
+            ("two", "other", second.clone()),
+        ]
+    };
+    let mut three = both(&of_y);
+    three.push(("three", "last", json!({})));
+    let third = call("three", "last", json!(""));
+    let cases = [
+        // The second call, whole or in pieces, with arguments or without.
+        (vec![json!([one]), json!([two(&y)])], both(&of_y)),
+        (
+            vec![
+                json!([one]),
+                json!([two(&json!(""))]),
+                json!([half]),
+                json!([rest]),
+            ],
+            both(&of_y),
+        ),
+        (vec![json!([one]), json!([two(&json!(""))])], both(&none)),
+        (vec![json!([one]), json!([two(&Value::Null)])], both(&none)),
+        (vec![json!([one]), json!([two(&json!({}))])], both(&none)),
+        (vec![json!([one]), json!([unsaid])], both(&none)),
+        // The same tool twice.
+        (
+            vec![json!([one]), json!([call("two", "inspect", y.clone())])],
+            vec![
+                ("one", "inspect", json!({"path":"/x"})),
+                ("two", "inspect", of_y.clone()),
+            ],
+        ),
+        // They stay in the order they came.
+        (vec![json!([one]), json!([two(&y), third])], three.clone()),
+        (vec![json!([one]), json!([two(&y)]), json!([third])], three),
+        // Said again at the end, none of them runs twice.
+        (
+            vec![
+                json!([one]),
+                json!([two(&y)]),
+                json!([one]),
+                json!([two(&y)]),
+            ],
+            both(&of_y),
+        ),
+        (vec![json!([one, two(&y)]), json!([two(&y)])], both(&of_y)),
+        // A server can give every piece of one call another id.
+        (
+            vec![
+                json!([call("a", "inspect", json!(""))]),
+                json!([call("b", "inspect", json!("{\"path\":"))]),
+                json!([call("c", "inspect", json!("\"/x\"}"))]),
+                json!([call("d", "inspect", json!(""))]),
+                json!([{"id":"e","signed":"e","function":{"arguments":""}}]),
+            ],
+            vec![("e", "inspect", json!({"path":"/x"}))],
+        ),
+    ];
+    for (deltas, want) in cases {
+        let reply = stream(&deltas);
+        let (calls, message) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.id.as_str(), call.name.as_str(), call.arguments.clone()))
+            .collect();
+        assert_eq!(ran, want, "{reply}");
+        // What goes back is what ran, each call with its own fields.
+        let back: Vec<_> = want
+            .iter()
+            .map(|(id, name, arguments)| {
+                json!({"id":id,"type":"function","signed":id,
+                    "function":{"name":name,"arguments":arguments.to_string()}})
+            })
+            .collect();
+        assert_eq!(message["tool_calls"], json!(back), "{reply}");
+    }
+
+    // Another tool is another call, also after an empty object or without an id.
+    let nameless = json!({"function":{"name":"inspect","arguments":x}});
+    let opened = call("one", "inspect", json!("{}"));
+    for (first, path) in [(nameless, Some("/x")), (opened, None)] {
+        let reply = stream(&[json!([first]), json!([two(&y)])]);
+        let (calls, _) = chat_turn(true, reply.clone()).await.expect(&reply);
+        assert_eq!(calls.len(), 2, "{reply}");
+        assert_eq!(calls[0].arguments["path"].as_str(), path, "{reply}");
+        assert_eq!(calls[1].arguments, of_y, "{reply}");
+    }
+
+    // A place the server says is the place of the call, whatever its id.
+    let placed = [&one, &two(&y)].map(|call| {
+        let mut call = call.clone();
+        call["index"] = json!(0);
+        json!([call])
+    });
+    let reply = stream(&placed);
+    chat_turn(true, reply.clone()).await.expect_err(&reply);
+}
+
+/// The calls of a stream, each delta a list of pieces, that ends well.
+fn deltas(deltas: &[Value]) -> String {
+    let piece = |calls| json!({"choices":[{"delta":{"tool_calls":calls}}]});
+    let pieces = deltas
+        .iter()
+        .map(|calls| format!("data: {}\n\n", piece(calls)));
+    pieces.collect::<String>() + "data: [DONE]\n\n"
+}
+
+/// Pieces without a place: an id says which call a piece is of, whenever it
+/// comes. Two calls opened empty gave the arguments of the second to the first,
+/// a second call replaced the first, and one said again at the end ran twice.
+#[tokio::test]
+async fn pieces_without_a_place_find_their_call_by_id() {
+    let piece = |id: &str, name: &str, arguments: &str| json!({"id":id,"function":{"name":name,"arguments":arguments}});
+    let placed = |index: u64, mut piece: Value| {
+        piece["index"] = json!(index);
+        piece
+    };
+    let rest = |id: &str, arguments: &str| json!({"id":id,"function":{"arguments":arguments}});
+    let bare = |arguments: &str| json!({"function":{"arguments":arguments}});
+    let (x, y) = ("{\"path\":\"/x\"}", "{\"path\":\"/y\"}");
+    let (of_x, of_y, none) = (json!({"path":"/x"}), json!({"path":"/y"}), json!({}));
+    let deep = json!({"path":"/x","deep":true});
+    let (one, two) = (piece("one", "inspect", ""), piece("two", "other", ""));
+    let twin = piece("two", "inspect", "");
+    let two_y = vec![("one", &none), ("two", &of_y)];
+    let both = vec![("one", &of_x), ("two", &of_y)];
+    let changing = [
+        json!([piece("a", "inspect", "")]),
+        json!([piece("b", "inspect", "{\"path\":")]),
+        json!([piece("c", "inspect", "\"/x\"}")]),
+    ];
+    let cases = [
+        // Opened empty, one by one or together, then filled by id.
+        (
+            vec![json!([one]), json!([two]), json!([rest("two", y)])],
+            two_y.clone(),
+        ),
+        (
+            vec![json!([one]), json!([twin]), json!([rest("two", y)])],
+            two_y.clone(),
+        ),
+        (
+            vec![json!([one, two]), json!([rest("two", y)])],
+            two_y.clone(),
+        ),
+        (
+            vec![
+                json!([one, two]),
+                json!([rest("two", y)]),
+                json!([rest("one", x)]),
+            ],
+            both.clone(),
+        ),
+        // Without an id a piece is of the call before it, or of the one it is under.
+        (
+            vec![
+                json!([one]),
+                json!([twin]),
+                json!([bare("{\"path\":")]),
+                json!([bare("\"/y\"}")]),
+            ],
+            two_y.clone(),
+        ),
+        (
+            vec![json!([one, two]), json!([bare(x), bare(y)])],
+            both.clone(),
+        ),
+        (vec![json!([one, two]), json!([{}, bare(y)])], two_y.clone()),
+        // Neither has arguments.
+        (
+            vec![json!([one]), json!([two])],
+            vec![("one", &none), ("two", &none)],
+        ),
+        // The last payload says all of them again, with their places.
+        (
+            vec![
+                json!([piece("one", "inspect", x)]),
+                json!([piece("two", "inspect", y)]),
+                json!([
+                    placed(0, piece("one", "inspect", x)),
+                    placed(1, piece("two", "inspect", y))
+                ]),
+            ],
+            both.clone(),
+        ),
+        (
+            vec![
+                json!([piece("one", "inspect", x)]),
+                json!([placed(1, piece("one", "inspect", x))]),
+            ],
+            vec![("one", &of_x)],
+        ),
+        // A place without an id is of the call that said it before.
+        (
+            vec![
+                json!([placed(0, one.clone())]),
+                json!([placed(1, two.clone())]),
+                json!([placed(1, bare(y))]),
+                json!([rest("one", x)]),
+            ],
+            both.clone(),
+        ),
+        // Nor does a name without an id go to the call of another tool.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([{"function":{"name":"inspect","arguments":""}}]),
+                json!([rest("two", y)]),
+            ],
+            two_y.clone(),
+        ),
+        // The id comes before a place not said yet.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([placed(0, piece("two", "other", y))]),
+            ],
+            two_y.clone(),
+        ),
+        // With an id each, they stay in the order they came.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([placed(0, rest("two", y))]),
+                json!([placed(1, rest("one", x))]),
+            ],
+            both.clone(),
+        ),
+        // A server can leave out the place that is zero.
+        (
+            vec![
+                json!([one]),
+                json!([placed(1, two.clone())]),
+                json!([placed(1, bare(y))]),
+                json!([bare(x)]),
+            ],
+            both.clone(),
+        ),
+        // Every piece with an id of its own: one call, and the next one after it.
+        (changing.to_vec(), vec![("c", &of_x)]),
+        (
+            [
+                &changing[..],
+                &[json!([piece("d", "inspect", "")]), json!([rest("e", "")])],
+            ]
+            .concat(),
+            vec![("e", &of_x)],
+        ),
+        (
+            [
+                &changing[..],
+                &[
+                    json!([piece("d", "other", "")]),
+                    json!([piece("e", "other", y)]),
+                ],
+            ]
+            .concat(),
+            vec![("c", &of_x), ("e", &of_y)],
+        ),
+        (
+            vec![json!([piece("a", "inspect", "")]), json!([rest("b", x)])],
+            vec![("b", &of_x)],
+        ),
+        (
+            vec![
+                json!([piece("a", "inspect", x)]),
+                json!([piece("b", "inspect", "")]),
+                json!([rest("c", "")]),
+            ],
+            vec![("c", &of_x)],
+        ),
+        // The id comes after the name.
+        (
+            vec![
+                json!([{"function":{"name":"inspect","arguments":""}}]),
+                json!([piece("one", "inspect", x)]),
+            ],
+            vec![("one", &of_x)],
+        ),
+        // As many pieces as calls, after a delta with fewer.
+        (
+            vec![
+                json!([one, two]),
+                json!([rest("two", "{\"path\":")]),
+                json!([bare(x), bare("\"/y\"}")]),
+            ],
+            both.clone(),
+        ),
+        (
+            vec![
+                json!([one, two]),
+                json!([{}, bare(y)]),
+                json!([bare(x), {}]),
+            ],
+            both.clone(),
+        ),
+        // The same call twice is one.
+        (
+            vec![json!([piece("0", "inspect", x), piece("0", "inspect", x)])],
+            vec![("0", &of_x)],
+        ),
+        // So it is with other spaces, its fields in another order, or as an object.
+        (
+            vec![json!([
+                piece("0", "inspect", x),
+                piece("0", "inspect", "{ \"path\": \"/x\" }")
+            ])],
+            vec![("0", &of_x)],
+        ),
+        (
+            vec![json!([
+                piece("0", "inspect", "{\"path\":\"/x\",\"deep\":true}"),
+                piece("0", "inspect", "{\"deep\":true,\"path\":\"/x\"}")
+            ])],
+            vec![("0", &deep)],
+        ),
+        (
+            vec![json!([
+                piece("0", "inspect", "{ \"path\": \"/x\" }"),
+                {"id":"0","function":{"name":"inspect","arguments":{"path":"/x"}}}
+            ])],
+            vec![("0", &of_x)],
+        ),
+        // A piece with nothing but the id is not a call of its own.
+        (
+            vec![json!([{"id":"0"}, piece("0", "inspect", x)])],
+            vec![("0", &of_x)],
+        ),
+        (
+            vec![json!([piece("0", "inspect", x), {"id":"0"}])],
+            vec![("0", &of_x)],
+        ),
+        // Nor is one without a name.
+        (vec![json!([one, rest("one", x)])], vec![("one", &of_x)]),
+        // What was opened empty is filled, though its id comes back at once.
+        (
+            vec![json!([one, piece("one", "inspect", x)])],
+            vec![("one", &of_x)],
+        ),
+        // A delta whose list of calls is empty is no delta of calls.
+        (
+            vec![
+                json!([piece("one", "inspect", x)]),
+                json!([two]),
+                json!([]),
+                json!([bare(y)]),
+            ],
+            both.clone(),
+        ),
+        // Another id on every piece, with two calls open at once.
+        (
+            vec![
+                json!([piece("1", "inspect", ""), piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "inspect", "\"/x\"}")]),
+                json!([piece("5", "other", "{\"path\":")]),
+                json!([piece("6", "other", "\"/y\"}")]),
+            ],
+            vec![("4", &of_x), ("6", &of_y)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", ""), piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "other", "{\"path\":")]),
+                json!([piece("5", "inspect", "\"/x\"}")]),
+                json!([piece("6", "other", "\"/y\"}")]),
+            ],
+            vec![("5", &of_x), ("6", &of_y)],
+        ),
+        // One after the other, one without arguments stays apart from the next of
+        // the same tool, whatever comes between them.
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", y)]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &of_y)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", "")]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &none)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", "")]),
+                json!([piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "inspect", "\"/y\"}")]),
+            ],
+            vec![("1", &none), ("2", &none), ("4", &of_y)],
+        ),
+        (
+            vec![
+                json!([{"id":"1","function":{"name":"inspect","arguments":{}}}]),
+                json!([piece("2", "other", "{\"path\":")]),
+                json!([piece("3", "other", "\"/x\"}")]),
+                json!([piece("4", "inspect", y)]),
+            ],
+            vec![("1", &none), ("3", &of_x), ("4", &of_y)],
+        ),
+        // Those opened together and whole are not opened again.
+        (
+            vec![
+                json!([piece("1", "inspect", x), piece("2", "inspect", y)]),
+                json!([piece("3", "other", "{\"path\":")]),
+                json!([piece("4", "other", "\"/x\"}")]),
+                json!([piece("5", "inspect", x)]),
+            ],
+            vec![("1", &of_x), ("2", &of_y), ("4", &of_x), ("5", &of_x)],
+        ),
+        // One that is whole is not opened again.
+        (
+            vec![
+                json!([piece("1", "inspect", "{\"path\":")]),
+                json!([piece("2", "inspect", "\"/x\"}")]),
+                json!([piece("3", "other", "{}")]),
+                json!([piece("4", "inspect", y)]),
+                json!([piece("5", "other", "{}")]),
+                json!([piece("6", "inspect", x)]),
+            ],
+            vec![
+                ("2", &of_x),
+                ("3", &none),
+                ("4", &of_y),
+                ("5", &none),
+                ("6", &of_x),
+            ],
+        ),
+        // Two calls without a place, and a third with one.
+        (
+            vec![
+                json!([piece("one", "inspect", x)]),
+                json!([piece("two", "inspect", y)]),
+                json!([placed(2, piece("three", "inspect", y))]),
+            ],
+            vec![("one", &of_x), ("two", &of_y), ("three", &of_y)],
+        ),
+    ];
+    for (sent, want) in cases {
+        let reply = deltas(&sent);
+        let (calls, message) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.id.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, want, "{reply}");
+        let back = message["tool_calls"].as_array().unwrap();
+        let back: Vec<_> = back
+            .iter()
+            .map(|call| call["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            back,
+            want.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "{reply}"
+        );
+    }
+
+    // One id for every call: two whole ones together are two, and the second gets
+    // an id of its own to go back with.
+    for (first, was, tool, arguments, args) in [
+        (x, &of_x, "inspect", y, &of_y),
+        (x, &of_x, "other", x, &of_x),
+        ("", &none, "other", x, &of_x),
+    ] {
+        let twins = deltas(&[json!([
+            piece("0", "inspect", first),
+            piece("0", tool, arguments)
+        ])]);
+        let (calls, _) = chat_turn(true, twins).await.expect(tool);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, [("inspect", was), (tool, args)]);
+        assert_ne!(calls[0].id, calls[1].id);
+    }
+
+    // What comes later under that one id goes to the call of its tool.
+    let (more, more_y) = (piece("0", "inspect", ""), piece("0", "other", ""));
+    for (first, was, later) in [
+        ("", &none, json!([more_y])),
+        ("", &none, json!([more, more_y])),
+        (x, &of_x, json!([more, more_y])),
+        (x, &of_x, json!([more_y, more])),
+    ] {
+        let opened = json!([piece("0", "inspect", first), piece("0", "other", y)]);
+        let reply = deltas(&[opened, later]);
+        let (calls, _) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, [("inspect", was), ("other", &of_y)], "{reply}");
+    }
+
+    // The first is contained in the second: said again longer, or another call.
+    for first in ["{}", x] {
+        let longer = piece("0", "inspect", "{\"path\":\"/x\",\"deep\":true}");
+        let reply = deltas(&[json!([piece("0", "inspect", first), longer])]);
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(error.contains("not run"), "{reply}: {error}");
+    }
+
+    // One id for every call, and only some of them say their place. Two places are
+    // two calls and two tools are two calls, whatever comes later under that id.
+    let (list, other) = (
+        |arguments: &str| piece("0", "inspect", arguments),
+        |arguments: &str| piece("0", "other", arguments),
+    );
+    let empty_and_x = [json!([placed(0, list(""))]), json!([placed(1, list(x))])];
+    let x_and_y = [json!([placed(0, list(x))]), json!([placed(1, list(y))])];
+    let opened = [json!([placed(0, list(""))]), json!([placed(1, list(""))])];
+    for (first, later, want) in [
+        (
+            &empty_and_x[..],
+            vec![json!([list("")])],
+            [("inspect", &none), ("inspect", &of_x)],
+        ),
+        (
+            &x_and_y[..],
+            vec![json!([list("")])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        // Said again, one by one or together.
+        (
+            &x_and_y[..],
+            vec![json!([list(y)]), json!([list(x)])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([list(x), list(y)])],
+            vec![json!([list(x), list(y)])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([list(x), list(y)])],
+            vec![json!([placed(1, list(y))]), json!([placed(0, list(x))])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        // The place goes on with its call, before the first call with that id.
+        (
+            &opened[..],
+            vec![json!([list("")]), json!([placed(1, list(y))])],
+            [("inspect", &none), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([placed(0, list(""))]), json!([other("")])],
+            vec![
+                json!([placed(0, rest("0", x))]),
+                json!([placed(1, other(y))]),
+            ],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list("")]), json!([other("")])],
+            vec![
+                json!([placed(0, rest("0", x))]),
+                json!([placed(1, rest("0", y))]),
+            ],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        // Another tool, with a place on one of the two or on neither.
+        (
+            &[json!([list(x)])],
+            vec![json!([placed(1, other(y))])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list("")])],
+            vec![json!([placed(1, other(y))])],
+            [("inspect", &none), ("other", &of_y)],
+        ),
+        (
+            &[json!([placed(1, list(x))])],
+            vec![json!([other(y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list(x)])],
+            vec![json!([other(y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        // Without a name, a piece is of the call it comes after or under.
+        (
+            &[json!([list("")])],
+            vec![json!([placed(1, other(""))]), json!([rest("0", y)])],
+            [("inspect", &none), ("other", &of_y)],
+        ),
+        (
+            &[json!([list(""), other("")])],
+            vec![json!([rest("0", x), rest("0", y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+    ] {
+        let reply = deltas(&[first, &later[..]].concat());
+        let (calls, message) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, want, "{reply}");
+        // Each goes back with an id of its own.
+        assert_ne!(calls[0].id, calls[1].id, "{reply}");
+        for (call, back) in calls.iter().zip(message["tool_calls"].as_array().unwrap()) {
+            assert_eq!(back["id"], json!(call.id), "{reply}");
+        }
+    }
+    // A piece that could be of either, or a call of its own: none runs.
+    let half = "{\"path\":";
+    let tool =
+        |name: &str, arguments: &str| json!({"function":{"name":name,"arguments":arguments}});
+    let two_open = [json!([placed(0, one.clone())]), json!([two])];
+    for (first, later) in [
+        (&empty_and_x[..], list(x)),
+        // Without an id the same arguments can also be a repeat of another call.
+        (&[json!([list(x)]), json!([other("")])], bare(x)),
+        (&[json!([list("")]), json!([other(y)])], bare(y)),
+        (
+            &[
+                json!([placed(0, one.clone())]),
+                json!([piece("two", "other", y)]),
+            ],
+            bare(y),
+        ),
+        // The repeat can be the first piece to give the call a place.
+        (
+            &[
+                json!([placed(0, list(""))]),
+                json!([other("")]),
+                json!([rest("0", x)]),
+            ],
+            placed(1, bare(x)),
+        ),
+        // An id cannot move a place already bound to another call.
+        (&two_open[..], placed(0, rest("two", y))),
+        (&empty_and_x[..], list(y)),
+        (&x_and_y[..], list("{\"path\":\"/z\"}")),
+        (&x_and_y[..], list(half)),
+        (&[json!([list(""), other("")])], rest("0", y)),
+        (&[json!([list("")])], placed(0, other(y))),
+        // The arguments of a call that is over, after another opened empty.
+        (
+            &[json!([placed(1, other(y))]), json!([list("")])],
+            rest("0", y),
+        ),
+        // Or again those of the call it comes after, with another still empty.
+        (
+            &[
+                json!([placed(0, list(""))]),
+                json!([other("")]),
+                json!([placed(1, bare(y))]),
+            ],
+            rest("0", y),
+        ),
+        // The first was taken for the second, which would run before it.
+        (
+            &[json!([list("")]), json!([placed(1, list(y))])],
+            placed(0, list(x)),
+        ),
+        // The place of a call without an id, with the id and the name of another.
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, piece("two", "other", "")),
+        ),
+        // The same without the name, and with an id that no call has.
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, rest("two", "")),
+        ),
+        (
+            &[
+                json!([placed(0, tool("last", ""))]),
+                json!([piece("two", "other", y)]),
+            ],
+            placed(0, piece("three", "other", y)),
+        ),
+        // A tool of another call, or of none, for one that has an id.
+        (&two_open[..], tool("inspect", x)),
+        (&two_open[..], tool("last", "")),
+    ] {
+        let reply = deltas(&[first, &[json!([later])]].concat());
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(error.contains("none was run"), "{reply}: {error}");
+    }
+
+    // One id again in another piece of the stream goes on with its call.
+    let later = deltas(&[
+        json!([piece("0", "inspect", x)]),
+        json!([piece("0", "inspect", y)]),
+    ]);
+    let error = chat_turn(true, later).await.unwrap_err();
+    assert!(error.contains("not run"), "{error}");
+
+    // One call or two: nothing says which, so none runs.
+    for sent in [
+        vec![json!([piece("one", "inspect", x)]), json!([twin])],
+        vec![json!([one]), json!([twin])],
+        vec![json!([one]), json!([piece("two", "inspect", x)])],
+        vec![json!([one, two]), json!([bare(y)])],
+    ] {
+        let reply = deltas(&sent);
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(error.contains("none was run"), "{reply}: {error}");
+    }
+}
+
+/// What a tool did is lost when the next request is refused for its weight.
+#[tokio::test]
+async fn an_answer_too_heavy_to_go_back_runs_nothing() {
+    // A line of a stream can hold no more than a mebibyte here.
+    let call = |at: usize| json!({"index":at,"id":format!("call-{at}"),"type":"function","signature":"s".repeat(500_000),"function":{"name":"inspect","arguments":"{}"}});
+    let reply = |streamed: bool, count: usize| {
+        let calls: Vec<Value> = (0..count).map(call).collect();
+        if streamed {
+            return deltas(&calls.iter().map(|call| json!([call])).collect::<Vec<_>>());
+        }
+        json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]})
+            .to_string()
+    };
+    for streamed in [false, true] {
+        // Alone, and with the answer before it.
+        let (calls, first) = chat_turn(streamed, reply(streamed, 18)).await.unwrap();
+        assert_eq!(calls.len(), 18);
+        let error = chat_turn(streamed, reply(streamed, 34)).await;
+        assert!(error.expect_err("alone").contains("were not run"));
+
+        let mut req = request("custom", "m");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) =
+            one_shot_server("200 OK", "application/json", reply(streamed, 18)).await;
+        req.base_url = base;
+        let message = |role: &str| -> crate::ai::ChatMessage {
+            serde_json::from_value(json!({"role":role,"content":"done"})).unwrap()
+        };
+        let mut before = message("assistant");
+        before.native_turn = capture(&req, first);
+        req.messages.push(before);
+        req.messages.extend(calls.into_iter().map(|call| {
+            let mut result = message("tool");
+            result.tool_call_id = Some(call.id);
+            result
+        }));
+        let error = if streamed {
+            let sink = Sink::default();
+            let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "heavy").await;
+            let sent = sink.0.lock().unwrap();
+            assert!(sent.iter().all(|chunk| chunk.tool_calls.is_none()));
+            ended.unwrap_err()
+        } else {
+            crate::ai::call_ai(req).await.unwrap_err().to_string()
+        };
+        server.await.unwrap();
+        assert!(error.contains("were not run"), "{error}");
+    }
+}
+
+/// An older Claude keeps its turn beside its calls. Over the limit the turn was
+/// dropped and the calls ran, though their results could not follow it.
+#[tokio::test]
+async fn an_older_claude_too_heavy_to_go_back_runs_nothing() {
+    // A line of a stream can hold no more than a mebibyte here.
+    let event = |event: Value| format!("data: {event}\n\n");
+    let start = |index: u64, block: Value| {
+        event(json!({"type":"content_block_start","index":index,"content_block":block}))
+    };
+    let stop = |index: u64| event(json!({"type":"content_block_stop","index":index}));
+    let piece = event(json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"thinking_delta","thinking":"s".repeat(500_000)}}));
+    let call = json!({"type":"tool_use","id":"one","name":"inspect","input":{"path":"/x"}});
+    let answer = json!({"type":"text","text":"done"});
+    // The last event can be missing: the calls are then read at the end.
+    for (pieces, block, reason, stopped, runs) in [
+        (34, &call, "tool_use", true, false),
+        (34, &call, "tool_use", false, false),
+        (30, &call, "tool_use", true, true),
+        (30, &call, "tool_use", false, true),
+        (34, &answer, "end_turn", true, true),
+        (34, &answer, "end_turn", false, true),
+    ] {
+        let reply = start(
+            0,
+            json!({"type":"thinking","thinking":"","signature":"signed"}),
+        ) + &piece.repeat(pieces)
+            + &stop(0)
+            + &start(1, block.clone())
+            + &stop(1)
+            + &event(json!({"type":"message_delta","delta":{"stop_reason":reason}}))
+            + &event(json!({"type":"message_stop"})).repeat(usize::from(stopped));
+        let mut req = request("anthropic", "claude-haiku-4-5");
+        assert!(!modern_anthropic(&req), "setup: read by the older reader");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "text/event-stream", reply).await;
+        req.base_url = base;
+        let sink = Sink::default();
+        let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "heavy-claude").await;
+        server.await.unwrap();
+        let sent = sink.0.lock().unwrap();
+        let last = sent.last().unwrap();
+        let calls = sent.iter().filter(|chunk| chunk.tool_calls.is_some());
+        let what = format!("{pieces} pieces, {reason}, stopped: {stopped}");
+        assert_eq!(
+            calls.count(),
+            usize::from(runs && reason == "tool_use"),
+            "{what}"
+        );
+        if runs {
+            assert_eq!(ended, Ok(()), "{what}");
+            assert_eq!(
+                last.native_turn.is_some(),
+                stopped && reason == "tool_use",
+                "{what}"
+            );
+        } else {
+            let error = ended.expect_err(&what);
+            assert!(error.contains("were not run"), "{what}: {error}");
+            assert!(last.done && last.content.contains("were not run"), "{what}");
+        }
+    }
+}
+
+/// The last answer of a turn calls nothing, so it does not go back: it was
+/// refused for calls it did not have.
+#[tokio::test]
+async fn a_heavy_answer_without_calls_is_still_given() {
+    let long = "s".repeat(500_000);
+    let message = json!({"role":"assistant","content":"ok","reasoning_content":long.repeat(18)});
+    let whole = json!({"choices":[{"message":message,"finish_reason":"stop"}]}).to_string();
+    // A line of a stream can hold no more than a mebibyte here.
+    let piece = |delta: Value, reason: Value| {
+        let event = json!({"choices":[{"delta":delta,"finish_reason":reason}]});
+        format!("data: {event}\n\n")
+    };
+    let mut stream = piece(json!({"role":"assistant","content":"ok"}), Value::Null);
+    stream += &piece(json!({"reasoning_content":long}), Value::Null).repeat(18);
+    stream += &(piece(json!({}), json!("stop")) + "data: [DONE]\n\n");
+    for (streamed, reply) in [(false, whole), (true, stream)] {
+        let mut req = request("kimi", "kimi-k3");
+        assert!(modern_chat(&req), "setup: its answers carry a turn");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base;
+        // The turn before it called a tool, and fits with it only alone.
+        let said = |role: &str| -> crate::ai::ChatMessage {
+            serde_json::from_value(json!({"role":role,"content":"done"})).unwrap()
+        };
+        let (mut before, mut result) = (said("assistant"), said("tool"));
+        let turn = json!({"role":"assistant","content":"","reasoning_content":long.repeat(18),
+            "tool_calls":[{"id":"c","type":"function","function":{"name":"inspect","arguments":"{}"}}]});
+        before.native_turn = capture(&req, turn);
+        result.tool_call_id = Some("c".into());
+        req.messages.extend([before, result]);
+        let said = if streamed {
+            let sink = Sink::default();
+            let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "heavy-text").await;
+            assert_eq!(ended, Ok(()));
+            let sent = sink.0.lock().unwrap();
+            assert!(sent.last().unwrap().native_turn.is_some(), "setup: heavy");
+            sent.iter().map(|chunk| chunk.content.clone()).collect()
+        } else {
+            let answer = crate::ai::call_ai(req).await.unwrap();
+            assert!(answer.native_turn.is_some(), "setup: heavy");
+            answer.content
+        };
+        server.await.unwrap();
+        assert_eq!(said, "ok", "streamed: {streamed}");
+    }
+}
+
+/// Without an id, or in the same place by its index, a second call cannot have a
+/// place of its own: it is not run with the arguments of the first.
+#[tokio::test]
+async fn a_call_that_changes_its_tool_is_not_run() {
+    let stream = |calls: &[Value]| {
+        let pieces = calls.iter().map(|call| {
+            let piece = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            format!("data: {piece}\n\n")
+        });
+        pieces.collect::<String>() + "data: [DONE]\n\n"
+    };
+    let first = json!({"function":{"name":"inspect","arguments":"{\"path\":\"/x\"}"}});
+    for second in [
+        json!({"function":{"name":"other","arguments":""}}),
+        json!({"function":{"name":"other"}}),
+        json!({"index":0,"id":"two","function":{"name":"other","arguments":"{}"}}),
+    ] {
+        let reply = stream(&[first.clone(), second]);
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(
+            error.contains("inspect") && error.contains("other"),
+            "{error}"
+        );
+    }
+    // The name can change before the arguments, come late, or again.
+    let early = json!({"function":{"name":"insp","arguments":""}});
+    let late = json!({"function":{"arguments":"{\"path\":"}});
+    let named = json!({"function":{"name":"inspect","arguments":"\"/x\"}"}});
+    let again = json!({"function":{"name":"inspect","arguments":""}});
+    for pieces in [vec![early, first], vec![late, named, again]] {
+        let (calls, _) = chat_turn(true, stream(&pieces)).await.unwrap();
+        assert_eq!((calls.len(), calls[0].name.as_str()), (1, "inspect"));
+        assert_eq!(calls[0].arguments, json!({"path":"/x"}));
+    }
 }

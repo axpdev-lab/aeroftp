@@ -114,6 +114,8 @@ interface ConnectedRemoteRunOptions {
    * value when the launch is asked for.
    */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /**
    * E1, E3, P1, and #1561's target binding: the connection the plan's
    * comparison was taken on, captured by `openAeroSync`
@@ -177,6 +179,8 @@ interface LocalLocalRunOptions {
   maniac?: boolean;
   /** As in `ConnectedRemoteRunOptions`. */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /** The folders the plan was compared on: the left one (source) and the
    *  right one (destination). The run acts on these, never on the panels'
    *  folders at launch, which may have moved since. */
@@ -243,6 +247,9 @@ type MountManagerOpenOptions = {
 // the target (the caller's check, or the backend's for a stale epoch) is
 // thrown, as QueuedTargetChangedError, so the loop stops at that entry.
 type TransferErrorMode = 'notify' | 'throw' | 'notify-stop-on-target';
+/** How a paused batch ends its wait: the user's Resume or Cancel, or `leave`
+ *  when another account came into the window. */
+type BatchPauseAnswer = 'resume' | 'cancel' | 'leave';
 const throwsTransferError = (mode: TransferErrorMode, error: unknown): boolean =>
   mode === 'throw' || (mode === 'notify-stop-on-target' && (error instanceof QueuedTargetChangedError || isTargetChangedRefusal(error)));
 
@@ -256,6 +263,7 @@ import { forgetSiteSession } from './components/SiteCommand/siteSessionMemory';
 import { siteCommandAvailable, type SiteCommandReport } from './components/SiteCommand/siteCommand';
 import { ToastContainer, useToast } from './components/Toast';
 import { ContextMenu, useContextMenu, ContextMenuItem } from './components/ContextMenu';
+import { CryptOverlayBadge } from './components/CryptOverlayBadge';
 import { useAeroShareEnabled } from './hooks/useAeroShareEnabled';
 import { openAeroShareDialog, openAeroShareSend } from './utils/aeroShare';
 import { AeroShareHub } from './components/AeroShare/AeroShareHub';
@@ -272,25 +280,27 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { unlockCount, unlocksSettled } from './utils/unlockCount';
-import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
+import { createFileBatchDispatcher, dispatchGuardForGesture, isInterruptibleTransfer, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
   buildJournalEntries,
   displayPathForRestore,
+  entriesNotShown,
   groupIdsByProfileId,
   isCancelledTransferError,
   isRestorableJournalEntry,
   joinRemotePath,
   parentDir,
   type JournalDescriptorFields,
-  type TransferQueueJournalDto,
+  type RestoredQueueDto,
   type TransferQueueJournalEntryDto,
 } from './utils/transferQueueJournal';
 import { copyText } from './utils/clipboard';
 import { nativeMenuLabels } from './utils/nativeMenuLabels';
 import { openUrl } from './utils/openUrl';
 import { openOnGitLab } from './utils/gitlabWeb';
+import { githubLinks } from './utils/githubWeb';
 import { connectionViaLabel } from './utils/connectionViaLabel';
 import { getCredentialWithRetry } from './utils/profileVaultSecrets';
 import { loadFourSharedCredentials } from './utils/fourSharedCredentials';
@@ -391,8 +401,10 @@ import { NextcloudTrashManager } from './components/NextcloudTrashManager';
 import { OpenDriveTrashManager } from './components/OpenDriveTrashManager';
 import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
+import { dosyaWorkspace, withDosyaWorkspace } from './utils/storageDedup';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
+import { DosyaTrashManager } from './components/DosyaTrashManager';
 import { AzureTrashManager } from './components/AzureTrashManager';
 import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
@@ -407,6 +419,9 @@ import { BatchRenameDialog, BatchRenameFile, type BatchRenameSibling } from './c
 import { CyberToolsModal } from './components/CyberToolsModal';
 import { nativeDropOwnerAt } from './utils/nativeDropOwner';
 import { useLockNow } from './hooks/useLockNow';
+import type { LockScope } from './utils/lockNow';
+import { LEAVE_ACCOUNT_EVENT, type LeaveAccountDetail } from './components/UserDropdown';
+import { GuardedCloseConfirm } from './components/GuardedCloseConfirm';
 import { LockNowError } from './components/LockNowError';
 import { LockScreen } from './components/LockScreen';
 import { AccountLockScreen } from './components/AccountLockScreen';
@@ -529,6 +544,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
+import { withQuotaAnswer, type QuotaFigure } from './utils/quotaView';
 import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
@@ -595,6 +611,7 @@ import { useUnifiedPanelController } from './hooks/useUnifiedPanelController';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from './utils/filenDesktopBridge';
 import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, reusedForAeroCloud, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
 import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarget';
+import { quickConnectServer, type QuickConnectServer } from './utils/quickConnectServer';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
 import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
@@ -783,6 +800,13 @@ type LaunchConnectOpts = {
  *  backend reports one, else the path it listed. */
 const listedFolder = (response: FileListResponse): string =>
   (response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path;
+
+/** An open tab and the account that opened it. */
+type OwnedSession = FtpSession & {
+  account: number | null | undefined;
+  /** The backend replacements ended when its connect returned. */
+  connectedAt?: number;
+};
 
 const App: React.FC = () => {
   // Mouse Back button (button code 3) → synthetic Escape, so any open
@@ -1055,8 +1079,29 @@ const App: React.FC = () => {
   // open. Code that runs in a session reads `liveConnectionParams` below.
   const [connectionParams, setConnectionParams] = useState<ConnectionParams>({ server: '', username: '', password: '' });
   // Multi-Session Tabs (Hybrid Cache Architecture)
-  const [sessions, setSessions] = useState<FtpSession[]>([]);
+  // The account the window shows, `undefined` until it is known, and the tabs
+  // with the account that opened each. A tab holds its sign-in, so only its
+  // account sees it and can reopen it: `sessions` are those of the account in
+  // the window, also if another one's were not closed when it changed.
+  const [tabsAccount, setTabsAccount] = useState<number | null | undefined>(undefined);
+  const tabsAccountRef = useRef<number | null | undefined>(undefined);
+  const [allSessions, setAllSessions] = useState<OwnedSession[]>([]);
+  const sessions = useMemo(() => allSessions.filter(tab => tab.account === tabsAccount), [allSessions, tabsAccount]);
+  // `backendReplacementSeqRef` when the account in the window came in: a tab
+  // whose connect ended before is of the previous one, and is not added.
+  const accountSinceRef = useRef(0);
+  const setSessions = useCallback((update: SetStateAction<FtpSession[]>) => {
+    const account = tabsAccountRef.current;
+    const since = accountSinceRef.current;
+    setAllSessions(prev => (typeof update === 'function' ? update(prev) : update)
+      .filter(tab => 'account' in tab || ((tab as Partial<OwnedSession>).connectedAt ?? since) >= since)
+      .map(tab => 'account' in tab ? tab as OwnedSession : { ...tab, account }));
+  }, []);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // Moves on when another account comes in: DevTools is mounted anew, which
+  // ends its terminals with their sessions, and so is the servers screen,
+  // which drops its connection drafts with the passwords typed in them.
+  const [windowMount, setWindowMount] = useState(0);
   // The params of the connection on screen: the active session's, else the
   // form (before a connect, during one from the servers screen, and on the
   // AeroCloud tab, which has no session). See resolveLiveConnectionParams.
@@ -1249,7 +1294,15 @@ const App: React.FC = () => {
   // too, where it really runs: `launchBatch`, `runSingles`, `uploadFile` and
   // `downloadFile`.
   const registerTransferCallback = (id: string, callback: () => unknown) => {
-    retryCallbacksRef.current.set(id, withTransferGeneration(callback));
+    retryCallbacksRef.current.set(id, withTransferGeneration(async () => {
+      // The one place every Start and Retry goes through: a row starts only
+      // for the account that queued it.
+      if (!transferQueue.isMineNow(id)) {
+        transferQueue.failTransfer(id, t('transfer.queuedForAnotherServer'));
+        return;
+      }
+      await callback();
+    }));
   };
   useEffect(() => {
     batchOpInFlightRef.current = scanningState.active;
@@ -1468,6 +1521,7 @@ const App: React.FC = () => {
   const [remoteSyncResult, setRemoteSyncResult] = useState<{
     report: SyncRunReport;
     localLocal: boolean;
+    leftOut?: string[];
   } | null>(null);
   const remoteSyncRunningRef = useRef(false);
   const syncPreflightPendingRef = useRef<symbol | null>(null);
@@ -1616,6 +1670,9 @@ const App: React.FC = () => {
   // Holds the connection (`quotaConnectionRef`) the unlock runs on: one left
   // behind does not hold back the unlock of the connection that took over.
   const overlayUnlockInFlightRef = useRef<number | false>(false);
+  // The connection whose pending unlock was asked from the badge: the panel
+  // stays on its folder, where a connect opens the Remote Path.
+  const overlayUnlockInPlaceRef = useRef<number | null>(null);
   // Moved when an unlock was left behind and its tab was not: it is tried again.
   const [overlayUnlockRetry, setOverlayUnlockRetry] = useState(0);
   // Activity-log entry id for the live "Opening encrypted overlay" -> green
@@ -1698,6 +1755,7 @@ const App: React.FC = () => {
   const [showPCloudTrash, setShowPCloudTrash] = useState(false);
   const [showS3Trash, setShowS3Trash] = useState(false);
   const [showKDriveTrash, setShowKDriveTrash] = useState(false);
+  const [showDosyaTrash, setShowDosyaTrash] = useState(false);
   const [showAzureTrash, setShowAzureTrash] = useState(false);
   const [showNextcloudTrash, setShowNextcloudTrash] = useState(false);
   // The session and the backend connection generation the Nextcloud trash was
@@ -1707,6 +1765,26 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
+  // Same session and backend connection generation binding for the Dosya trash.
+  const [dosyaTrashOwner, setDosyaTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
+  const dosyaTrashOpenSeqRef = useRef(0);
+  // A trash window lists and empties the connection it was opened on. It goes
+  // when that one is no longer on screen: its Empty button would act on the
+  // trash of the account that took over. Ctrl+L, a link, a dropped connection
+  // or a lock change it without a click outside the window.
+  const trashWindowOpen = showZohoTrash || showJottaTrash || showMegaTrash || showGDriveTrash || showBoxTrash
+    || showDropboxTrash || showOneDriveTrash || showFileLuTrash || showKoofrTrash || showInternxtTrash
+    || showB2Hidden || showOpenDriveTrash || showYandexTrash || showPCloudTrash || showS3Trash
+    || showKDriveTrash || showDosyaTrash || showAzureTrash || showNextcloudTrash;
+  useEffect(() => {
+    [setShowZohoTrash, setShowJottaTrash, setShowMegaTrash, setShowGDriveTrash, setShowBoxTrash,
+      setShowDropboxTrash, setShowOneDriveTrash, setShowFileLuTrash, setShowKoofrTrash, setShowInternxtTrash,
+      setShowB2Hidden, setShowOpenDriveTrash, setShowYandexTrash, setShowPCloudTrash, setShowS3Trash,
+      setShowKDriveTrash, setShowDosyaTrash, setShowAzureTrash, setShowNextcloudTrash].forEach(show => show(false));
+    // An open still waiting for its generation was asked for the window just closed.
+    nextcloudTrashOpenSeqRef.current += 1;
+    dosyaTrashOpenSeqRef.current += 1;
+  }, [activeSessionId, cloudConnectionOwner, isConnected, isAppLocked, accountLockState]);
   const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
@@ -2061,12 +2139,18 @@ const App: React.FC = () => {
   // TQ-7b: side map of re-executable descriptors (local/remote/profile).
   // TransferItem has a single `path` and cannot reconstruct a journal entry alone.
   const journalDescriptorsRef = React.useRef<Map<string, JournalDescriptorFields>>(new Map());
-  // Do not persist until the startup restore pass finishes (avoids wiping the journal on first paint).
-  const journalHydratedRef = React.useRef(false);
+  // The accounts whose journal was read, each with its creation time: only
+  // theirs is written, or a queue not restored yet would be wiped.
+  const journalHydratedRef = React.useRef(new Map<number | null, number | null>());
   const journalPersistTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const recordQueueDescriptor = React.useCallback((id: string, fields: JournalDescriptorFields) => {
+  // A quick connect row also keeps the server of `queuedFor`: after a restart
+  // no profile says where it goes.
+  const recordQueueDescriptor = React.useCallback((id: string, fields: JournalDescriptorFields, queuedFor?: QueuedTarget) => {
     journalDescriptorsRef.current.set(id, fields);
+    if (fields.profile_id !== null || !queuedFor) return;
+    void quickConnectServer(queuedFor).then(server => { if (server) fields.server = server; })
+      .catch(error => logger.warn('[TQ-7b] the server of a queued transfer was not recorded', error));
   }, []);
 
   // TQ-4-routing: dispatcher for staged -> pending transitions.
@@ -2102,24 +2186,29 @@ const App: React.FC = () => {
     prevQueueStatusRef.current = next;
 
     // TQ-7b: debounced journal persist (~450ms)
-    if (!journalHydratedRef.current) return;
+    if (journalHydratedRef.current.size === 0) return;
     if (journalPersistTimerRef.current) {
       clearTimeout(journalPersistTimerRef.current);
     }
     journalPersistTimerRef.current = setTimeout(() => {
       journalPersistTimerRef.current = null;
       const items = queueItemsRef.current;
-      if (items.length === 0) {
-        journalDescriptorsRef.current.clear();
-        void invoke('clear_transfer_queue_journal_cmd').catch(() => undefined);
-        return;
-      }
       const entries = buildJournalEntries(items, journalDescriptorsRef.current, {
         pruneMissing: true,
       });
-      // If nothing is journalable yet (descriptors lagging), skip rather than clear.
-      if (entries.length === 0) return;
-      void invoke('save_transfer_queue_journal_cmd', { entries }).catch(() => undefined);
+      // Each account's rows go to its own journal, also while another one is
+      // in the window: a transfer it left running ends in there.
+      for (const [account, created] of journalHydratedRef.current) {
+        const rows = new Set(items.filter(item => item.account === account).map(item => item.id));
+        if (rows.size === 0) {
+          void invoke('clear_transfer_queue_journal_cmd', { account, created }).catch(() => undefined);
+          continue;
+        }
+        const own = entries.filter(entry => rows.has(entry.id));
+        // If nothing is journalable yet (descriptors lagging), skip rather than clear.
+        if (own.length === 0) continue;
+        void invoke('save_transfer_queue_journal_cmd', { account, created, entries: own }).catch(() => undefined);
+      }
     }, 450);
 
     return () => {
@@ -2134,7 +2223,7 @@ const App: React.FC = () => {
   const circuitBreaker = useCircuitBreaker();
   const [isBatchPaused, setIsBatchPaused] = React.useState(false);
   const [batchPauseReason, setBatchPauseReason] = React.useState<string | null>(null);
-  const batchResumeResolverRef = React.useRef<((action: 'resume' | 'cancel') => void) | null>(null);
+  const batchResumeResolverRef = React.useRef<((action: BatchPauseAnswer) => void) | null>(null);
 
   // Race condition guard for loadLocalFiles: increments on each call,
   // stale responses are discarded when callId !== current counter value.
@@ -2164,7 +2253,9 @@ const App: React.FC = () => {
   // Track if any transfer is active (for Logo animation)
   const hasQueueActivity = transferQueue.hasActiveTransfers;
   // Force stop mode: soft cancel was pressed, current file still transferring
-  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.items.some(i => i.status === 'transferring');
+  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.canStop('transferring');
+  // Stop acts on the queue of the account in the window alone.
+  const hasOwnQueueActivity = transferQueue.canStop('transferring', 'pending');
 
   // T-FLATTEN-DESCENDANTS: typing `*` or `**` (alone, or followed by a name
   // filter) flattens the entire subtree under currentLocalPath. We keep the
@@ -2603,8 +2694,33 @@ const App: React.FC = () => {
     };
   }, [masterPasswordSet, isAppLocked]);
 
+  /** A switch or a lock from the menu lets another account in, and that closes
+   *  the editors of this one: unsaved edits are asked about first. The lock
+   *  shortcut and the automatic lock lock at once and ask nothing: who comes
+   *  back to the same account finds the edits still there. */
+  const [leaveQuestion, setLeaveQuestion] = useState<{ answer: (leave: boolean) => void } | null>(null);
+  const mayLeaveAccount = useLatestCallback((): Promise<boolean> => {
+    if (!previewDirtyRef.current && !devToolsDirtyRef.current) return Promise.resolve(true);
+    leaveQuestion?.answer(false);
+    return new Promise(resolve => {
+      setLeaveQuestion({ answer: leave => { setLeaveQuestion(null); resolve(leave); } });
+    });
+  });
+  const lockFromWindow = useLatestCallback(async (scope: LockScope) => await mayLeaveAccount() && lockNow.lock(scope));
+  const windowLocked = isAppLocked || !vaultBootComplete || accountLockState !== 'ready';
+  useEffect(() => {
+    const onLeave = (event: Event) => {
+      (event as CustomEvent<LeaveAccountDetail>).detail.answer = mayLeaveAccount();
+    };
+    window.addEventListener(LEAVE_ACCOUNT_EVENT, onLeave);
+    return () => window.removeEventListener(LEAVE_ACCOUNT_EVENT, onLeave);
+  }, [mayLeaveAccount]);
+  // Locked while the question was open: it is not asked again after the unlock.
+  const dropLeaveQuestion = useLatestCallback(() => leaveQuestion?.answer(false));
+  useEffect(() => { if (windowLocked) dropLeaveQuestion(); }, [windowLocked, dropLeaveQuestion]);
+
   const lockControllerInterrupt = useRef<() => void>(() => {});
-  const lockNow = useLockNow({ interruptController: () => lockControllerInterrupt.current(), vaultConfigured: masterPasswordSet, locked: isAppLocked || !vaultBootComplete || accountLockState !== 'ready', onVaultLocked: () => setIsAppLocked(true) });
+  const lockNow = useLockNow({ interruptController: () => lockControllerInterrupt.current(), vaultConfigured: masterPasswordSet, locked: windowLocked, onVaultLocked: () => setIsAppLocked(true) });
 
   // === Core hooks (must be before keyboard shortcuts) ===
   const { theme, setTheme, isDark } = useTheme();
@@ -3569,8 +3685,9 @@ const App: React.FC = () => {
     return applyPanelSelection(target, names, mode);
   };
 
-  // Keyboard Shortcuts
-  useKeyboardShortcuts({
+  // Keyboard Shortcuts. Off under a trash window, which can leave the focus on
+  // the panel behind it: Delete or F2 would act on the files it covers.
+  useKeyboardShortcuts(trashWindowOpen ? {} : {
     'F1': () => setShowShortcutsDialog(v => !v),
     'Ctrl+,': () => setShowSettingsPanel(true),
     'Ctrl+Shift+P': () => setShowCommandPalette(v => !v),
@@ -4022,14 +4139,7 @@ const App: React.FC = () => {
   // round-trip on every render.
   const persistQuotaToProfile = async (
     profileId: string | undefined,
-    quota: {
-      used: number;
-      total: number;
-      usedSource?: 'api' | 'scan';
-      used_at?: string;
-      fileCount?: number;
-      versioningBytes?: number;
-    },
+    answer: QuotaFigure | 'unsupported',
     /** Whether the figure still describes the profile as stored now: an edit
      *  of its endpoint, account or start folder while the read or scan ran
      *  leaves the stored figure as it was (review on #1712). */
@@ -4039,46 +4149,7 @@ const App: React.FC = () => {
     try {
       await mergeSavedServerProfile(profileId, server => {
         if (stillOwns && !stillOwns(server)) return server;
-        // Single effective-quota rule (item 4a): the API total wins; when
-        // it is 0 (B2, no-quota S3/WebDAV/FTP) fall back to the profile's
-        // manual override so the cached My Servers bar still renders.
-        const eff = resolveEffectiveQuota(
-          quota.used,
-          quota.total,
-          server.options?.manualTotalBytes,
-        );
-        const prev = server.lastQuota;
-        // Never let an API quota read downgrade a recursive-scan baseline.
-        // SFTP statfs reports whole-disk used (not the user's allotment)
-        // and many quota WebDAV servers return used=0; both pass the
-        // apiHasData guard. Without this, reconnecting after an explicit
-        // "Calculate used storage" scan + manual cap would clobber the
-        // accurate scanned `used` with the whole-disk figure or 0,
-        // regressing the headline item 4a/4b promise. Keep the scan
-        // figures for `used`; still refresh `total` (cap can legitimately
-        // come from API/manual).
-        const keepScanUsed =
-          quota.usedSource === 'api' &&
-          prev?.usedSource === 'scan' &&
-          typeof prev.used === 'number' &&
-          prev.used > 0 &&
-          eff.used < prev.used;
-        return {
-          ...server,
-          lastQuota: {
-            used: keepScanUsed ? prev.used : eff.used,
-            total: eff.total,
-            fetched_at: new Date().toISOString(),
-            totalSource: eff.totalSource === 'none' ? undefined : eff.totalSource,
-            usedSource: keepScanUsed ? 'scan' : (quota.usedSource ?? prev?.usedSource),
-            used_at: keepScanUsed ? prev.used_at : (quota.used_at ?? prev?.used_at),
-            fileCount: keepScanUsed ? prev.fileCount : (quota.fileCount ?? prev?.fileCount),
-            // Versioning bytes only ever come from the API quota read; a
-            // recursive scan does not measure them, so preserve the prior
-            // value rather than clobbering it with undefined on a scan merge.
-            versioningBytes: quota.versioningBytes ?? prev?.versioningBytes,
-          },
-        };
+        return withQuotaAnswer(server, answer, new Date().toISOString());
       });
       // Refresh the My Servers panel so the card reflects the new quota
       // without requiring a full app reload.
@@ -4219,6 +4290,19 @@ const App: React.FC = () => {
     // update: an automatic scan would increment this ref and become current
     // again, reading the new provider and persisting its data under the old ID.
 
+    // The read gave no figure, for whatever reason: the connection then behaves
+    // as a backend without a quota, with the cached figure and the manual cap
+    // below, instead of an empty bar.
+    let usageUnavailable = false;
+    // The server's own answer that it has no quota (WebDAV without the
+    // properties), which is saved in place of an earlier API figure.
+    let notReported = false;
+    // The server refuses the question, and will the next time too. A figure
+    // saved earlier stays; without one the answer is saved, so the card stops
+    // asking to connect. Any other failure (offline, timeout, expired session)
+    // saves nothing.
+    let refused = false;
+
     // InfiniCloud: use REST API for quota (more accurate than WebDAV PROPFIND)
     // The tab's params carry the enriched options (infinicloudNode) right
     // after connect, before the session state is updated by React.
@@ -4246,21 +4330,15 @@ const App: React.FC = () => {
         void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
           { used: quota.used, total: quota.total, usedSource: 'api' },
           server => profileHoldsAccount(server, liveCp));
+        return;
       } catch (e) {
         console.warn('[StorageQuota] InfiniCloud quota failed:', e);
-        if (version === quotaVersionRef.current) setStorageQuota(null);
+        usageUnavailable = true;
       }
-      return;
     }
 
-    const asksBackendForUsage = !!protocol
+    const asksBackendForUsage = !usageUnavailable && !!protocol
       && (connectionSupportsStorageQuota(protocol as ProviderType, opts) || s3PresetReportsUsage(protocol, pid));
-    // A server may not report usage although its protocol can (WebDAV without
-    // the quota properties), and an S3 preset may refuse it (a key that cannot
-    // read the stats, a gateway without the extension): that connection then
-    // behaves as a backend without a quota, with the cached scan, the manual
-    // cap and the opt-in first scan below, instead of an empty bar.
-    let usageUnavailable = false;
     if (asksBackendForUsage) {
       try {
         const info = await invoke<{ used: number; total: number; free: number; versioningBytes?: number }>('provider_storage_info');
@@ -4302,16 +4380,17 @@ const App: React.FC = () => {
         // all answer 0/0; SFTP statfs can too). Persisting that 0 wiped
         // the cached scan on every reconnect (card "zeroed", StatusBar
         // flashed to 0 B). When the API has no usable figure, treat it
-        // like a no-quota backend: seed from the cached scan / manual
-        // cap and DON'T persist (never downgrade a 'scan' used to 0).
+        // like a no-quota backend: seed from the cached scan / manual cap,
+        // and save the answer in place of a figure an earlier read left.
         const apiHasData = info.used > 0 || info.total > 0;
         if (!apiHasData) {
-          const q = prof?.lastQuota;
+          void persistQuotaToProfile(profileId, 'unsupported', server => profileHoldsAccount(server, liveCp));
+          const q = prof?.lastQuota?.usedSource === 'scan' ? prof.lastQuota : undefined;
           const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
-          const hasScanBaseline = !!q && (q.usedSource === 'scan' || q.used > 0);
+          const hasScanBaseline = !!q;
           if (version === quotaVersionRef.current) {
-            if (q && (q.used > 0 || q.total > 0)) {
-              const cached = resolveEffectiveQuota(q.used, q.total, manualTotal);
+            if (q && q.used > 0) {
+              const cached = resolveEffectiveQuota(q.used, 0, manualTotal);
               setStorageQuota({
                 used: cached.used,
                 total: cached.total,
@@ -4347,12 +4426,10 @@ const App: React.FC = () => {
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
-        const notReported = String(e).includes('Operation not supported');
-        if (notReported || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
-          usageUnavailable = true;
-        } else if (version === quotaVersionRef.current) {
-          setStorageQuota(null);
-        }
+        const reason = String(e);
+        refused = reason.includes('Quota request refused') || reason.includes('Permission denied');
+        notReported = !refused && reason.includes('Operation not supported');
+        usageUnavailable = true;
       }
     }
     if (!asksBackendForUsage || usageUnavailable) {
@@ -4372,9 +4449,14 @@ const App: React.FC = () => {
         // opt-in (review on #1712).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.owns ? owner.profile : undefined;
+        if (notReported || refused) {
+          void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
+            'unsupported', server => profileHoldsAccount(server, liveCp) && (notReported || !server.lastQuota));
+        }
         // An unsaved connection has no cache; its cap and opt-in are the form's.
         {
-          const q = prof?.lastQuota;
+          // A figure the server no longer stands behind is not shown again.
+          const q = notReported && prof?.lastQuota?.usedSource !== 'scan' ? undefined : prof?.lastQuota;
           // The saved profile is the source of truth for the manual cap
           // and the opt-in (the form persists them there), not the live
           // session options which may be stale after edit+reconnect.
@@ -4396,7 +4478,7 @@ const App: React.FC = () => {
             ? q.usedSource === 'scan'
             : (q.usedSource === 'scan' || q.used > 0));
           if (q && hasFigure) {
-            const eff = resolveEffectiveQuota(q.used, q.total, manualTotal);
+            const eff = resolveEffectiveQuota(q.used, notReported ? 0 : q.total, manualTotal);
             if (version === quotaVersionRef.current) {
               setStorageQuota({
                 used: eff.used,
@@ -4407,7 +4489,9 @@ const App: React.FC = () => {
             }
             seeded = true;
           }
-          if (autoScan && !hasScanBaseline) {
+          // After a read that failed for a moment the next one may give the
+          // figure: no long walk starts for it.
+          if (autoScan && !hasScanBaseline && (!usageUnavailable || notReported || refused)) {
             // The user explicitly opted in. Seed the manual cap first (when
             // present), then start the recursive walk so FTP/S3/WebDAV cards
             // get their first real `used` value on this connection.
@@ -5106,24 +5190,11 @@ const App: React.FC = () => {
     if (!kind || overlayBadgeDecrypting) return;
     // ACTIVE -> lock (drop the live vault, keep the badge, show raw names).
     if (rcloneCryptVaultId || aeroCryptVaultId) {
-      setAeroCryptVaultId(null);
-      setRcloneCryptVaultId(null);
-      setCryptOverlayOwner(null);
-      lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-      // Toggling the overlay OFF is a real state change the user should see in
-      // the Activity Log (it was previously silent: only unlock/failure logged).
-      humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-      void (async () => {
-        try {
-          // View-only lock: unwrap to raw names but KEEP the derived key cached
-          // on this connection, so toggling back ON re-arms instantly (no KDF).
-          // The key is still zeroized on disconnect / tab switch, and the badge
-          // menu's explicit "Lock vault" wipes it now (provider_clear... full).
-          await invoke('provider_lock_crypt_overlay');
-        } finally {
-          await loadRemoteFiles(undefined, true);
-        }
-      })();
+      // View-only lock: unwrap to raw names but KEEP the derived key cached
+      // on this connection, so toggling back ON re-arms instantly (no KDF).
+      // The key is still zeroized on disconnect / tab switch, and the badge
+      // menu's explicit "Lock vault" wipes it now (provider_clear... full).
+      void lockCryptOverlay('provider_lock_crypt_overlay');
       return;
     }
     // LT2b: auto-unlock already failed (or no stored factor). Re-running the
@@ -5198,6 +5269,7 @@ const App: React.FC = () => {
           }
           // Fall back to the full re-derive + decrypt animation, exactly as before.
           overlayReloadedVaultRef.current = null;
+          overlayUnlockInPlaceRef.current = connection;
           setPendingOverlayUnlock(savedId);
         }
       })();
@@ -5207,24 +5279,64 @@ const App: React.FC = () => {
     openAdHocCryptUnlock(kind, sess?.cryptOverlayScope ?? currentRemotePath);
   };
 
-  // Explicit HARD lock (badge menu): unwrap AND wipe the cached key from memory
-  // now, so the next unlock re-derives from the password/keyfile. This is the
-  // real security lock; the plain toggle above is a fast view lock that keeps the
-  // key cached for the connection. Mirrors the toggle-OFF UI effect otherwise.
-  const hardLockActiveCryptOverlay = () => {
+  // While a transfer runs on this connection the overlay is not locked by
+  // hand: the transfer is finished or stopped first. The sync of AeroCloud
+  // and the copies between local folders do not use this connection. A transfer
+  // interrupted in an earlier session does not run until Resume: same rule as
+  // the check at the click, below.
+  const overlayLockBlocked = hasActiveTransfer || transferQueue.items.some(isInterruptibleTransfer) || aeroSyncBusy
+    ? t('transfer.crossProfile.transferInProgress') : undefined;
+  // Closes the overlay of this connection with `command`. The badge, the tab
+  // and the Activity Log say it is locked once the backend has done it: it can
+  // give up after a wait, with the keys still in memory. False then, with the
+  // error shown and the badge as it was.
+  const cryptLockInFlightRef = useRef(false);
+  const lockCryptOverlay = async (command: string, args: Record<string, unknown> = {}): Promise<boolean> => {
+    if (cryptLockInFlightRef.current) return false;
+    // Asked again at the click: one may have started since the page was drawn.
+    if (hasActiveTransfers({
+      activeTransfer: activeTransferRef.current,
+      batchPending: batchOperationPendingRef.current,
+      inFlight: transfersInFlightRef.current,
+      queueActive: transferQueue.hasActiveTransfersNow(),
+      syncRunning: Boolean(syncRunnerPendingRef.current) || aeroSyncBusyRef.current,
+    })) {
+      notify.info(t('transfer.crossProfile.transferInProgress'));
+      return false;
+    }
+    cryptLockInFlightRef.current = true;
+    const sessionId = activeSessionId;
+    const connection = quotaConnectionRef.current;
+    const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === sessionId;
+    try {
+      // The wait can outlast this connection: the next one is not locked.
+      const expectedGuiTarget = await captureGuiTarget(() => {
+        if (!isCurrent()) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+      });
+      await invoke(command, { ...args, expectedGuiTarget });
+    } catch (error) {
+      notify.error(t('common.error'), String(error));
+      return false;
+    } finally {
+      cryptLockInFlightRef.current = false;
+    }
+    lockSessionCryptOverlay({ sessionId: sessionId ?? undefined });
+    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
+    if (!isCurrent()) return true;
     setAeroCryptVaultId(null);
     setRcloneCryptVaultId(null);
     setCryptOverlayOwner(null);
-    lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-    void (async () => {
-      try {
-        await invoke('provider_clear_crypt_overlay', { full: true });
-      } finally {
-        await loadRemoteFiles(undefined, true);
-      }
-    })();
+    // Not waited for: a dialog drops its keys and its recovery kit as soon as
+    // the overlay is locked, however slow the listing is.
+    void loadRemoteFiles(undefined, true);
+    return true;
   };
+
+  // Explicit HARD lock (badge menu, unlock dialogs): wipes the keys of the
+  // overlay on this connection and leaves its folder closed, in one step: the
+  // backend refuses the writes in it, not elsewhere. The next unlock re-derives
+  // from the password/keyfile; the plain toggle above keeps the key cached.
+  const hardLockActiveCryptOverlay = () => lockCryptOverlay('provider_clear_crypt_overlay', { full: true, lockedScope: activeBoundRemoteScope });
 
   // Right-click the crypt overlay badge: a small menu to toggle the overlay
   // on/off and, for native AeroCrypt, view/save its recovery kit any time.
@@ -5244,6 +5356,7 @@ const App: React.FC = () => {
           label: lit ? t('aerocrypt.lock') : t('aerocrypt.unlock'),
           icon: <Lock size={14} />,
           action: () => toggleActiveCryptOverlay(),
+          offDuringTransfer: lit,
         },
       ];
       // Explicit hard lock: wipe the cached key from memory now, so the next
@@ -5252,7 +5365,8 @@ const App: React.FC = () => {
       items.push({
         label: t('aerocrypt.hardLock'),
         icon: <Lock size={14} />,
-        action: () => hardLockActiveCryptOverlay(),
+        action: () => void hardLockActiveCryptOverlay(),
+        offDuringTransfer: true,
         divider: true,
       });
       if (kind === 'aerocrypt') {
@@ -7019,6 +7133,9 @@ const App: React.FC = () => {
   // provider_* now; this only says whether the active session owns an unlocked
   // overlay and the displayed path is inside its bound plaintext scope.
   const isCryptOverlayActive = (): boolean => overlayVaultLit && overlayInScope;
+  // A folder whose files the open overlay encrypts. GitHub's and GitLab's one
+  // commit for many files goes past it, so there they go one at a time.
+  const inOpenCryptFolder = (path: string): boolean => !!rawActiveCryptOverlay() && isWithinCryptScope(activeBoundRemoteScope, path);
 
   // Per-session overlay binding. Each connected tab remembers its own overlay so
   // switching/reconnecting to it restores ITS decrypted view (the single global
@@ -7272,6 +7389,22 @@ const App: React.FC = () => {
       : null
   );
 
+  // A connect that opens outside the encrypted folder of its profile: until the
+  // user enters it, that folder is closed to the writes, not the others. When
+  // it cannot be closed the connection goes, and the connect with it: nothing
+  // else would refuse a write in the clear in that folder.
+  const closeOverlayFolder = async (scope: string | null, isCurrent: () => boolean): Promise<void> => {
+    try {
+      const expectedGeneration = await invoke<number>('provider_connection_generation');
+      if (!isCurrent()) return;
+      await invoke('provider_arm_crypt_capability', { expectedGeneration, lockedScope: knownCryptScope(scope) });
+    } catch (error) {
+      if (!isCurrent()) return;
+      await dropUnguardedConnection(isCurrent);
+      throw error;
+    }
+  };
+
   const getEnabledProfileOverlay = async (
     savedServerId?: string,
   ): Promise<{ kind: 'rclone-crypt' | 'aerocrypt'; anchor: string | null } | null> => {
@@ -7410,7 +7543,10 @@ const App: React.FC = () => {
       savedServerId ? { savedServerId, sessionId: null } : { savedServerId: null, sessionId: activeSessionId },
     );
     try {
-      if (savedServerId) await invoke('provider_arm_crypt_capability');
+      // Until it is open, its folder is closed to the writes, not the others.
+      if (savedServerId) {
+        await invoke('provider_arm_crypt_capability', { lockedScope: knownCryptScope(await placeOverlayScope(params.remoteScope)) });
+      }
       await activateProviderCryptOverlay(
         savedServerId ? { savedServerId } : { sessionId: activeSessionId ?? undefined },
         params,
@@ -7434,6 +7570,7 @@ const App: React.FC = () => {
   // list through it immediately without waiting for async state to settle.
   // `heldGeneration`: the connection the caller checked and works on. Without
   // it an attempt with `isCurrent` holds the one open when it starts.
+  // Null leaves the folder closed. An attempt that could not close it throws.
   // `targetLeft`: told the target an attempt left that did not get to the
   // overlay. It is the same connection, and the caller goes on with it.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
@@ -7447,6 +7584,7 @@ const App: React.FC = () => {
     // Only this attempt's refusal may reach the locked banner.
     overlayRefusalRef.current = null;
     let openingLogId: string | null = null;
+    let folderClosed = false;
     const settleOpeningLog = () => {
       if (openingLogId && overlayLogIdRef.current === openingLogId) {
         humanLog.updateEntry(openingLogId, { status: 'error', message: t('activity.overlay_failed') });
@@ -7460,18 +7598,37 @@ const App: React.FC = () => {
       assertOverlayActivationCurrent(ownership);
       const profile = profiles.find((p) => p.id === savedServerId);
       const binding = profile?.aeroCryptOverlay;
-      if (!binding?.enabled) return null;
+      if (!profile || !binding?.enabled) return null;
+      // Until the overlay is open, and when nothing here can open it, its
+      // folder is closed to the writes, not the others.
+      const closeFolder = async (scope: string) => {
+        const armed = await invoke<number>('provider_arm_crypt_capability', { expectedGeneration: ownership?.generation, lockedScope: scope });
+        folderClosed = true;
+        ownership?.targetLeft?.(armed);
+        assertOverlayActivationCurrent(ownership);
+      };
+      const placedScope = async () => {
+        const scope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
+        assertOverlayActivationCurrent(ownership);
+        return scope;
+      };
       // Tier 1: an aerocrypt vault may be keyfile-only (empty password is legal
       // by design), so a stored keyfile path also arms the auto-unlock.
       const keyfileEligible = binding.kind === 'aerocrypt' && profile?.hasStoredAeroCryptKeyfilePath;
-      if (!profile?.hasStoredAeroCryptPassword && !keyfileEligible) return null;
+      if (!profile.hasStoredAeroCryptPassword && !keyfileEligible) {
+        await closeFolder(await placedScope());
+        return null;
+      }
       const password = await invoke<string>('get_credential', { account: `aerocrypt_overlay_pw_${savedServerId}` }).catch(() => '');
       assertOverlayActivationCurrent(ownership);
       const keyfilePath = keyfileEligible
         ? await invoke<string>('get_credential', { account: `aerocrypt_overlay_keyfile_path_${savedServerId}` }).catch(() => '')
         : '';
       assertOverlayActivationCurrent(ownership);
-      if (!password && !keyfilePath) return null;
+      if (!password && !keyfilePath) {
+        await closeFolder(await placedScope());
+        return null;
+      }
 
       // Only NOW that a real overlay binding is confirmed do we arm the
       // decryption animation and bind the overlay owner. Doing it speculatively
@@ -7479,8 +7636,7 @@ const App: React.FC = () => {
       // connect flash the scramble/reveal on a plain server's real filenames,
       // because pendingOverlayUnlock fires for every saved profile, not just
       // overlay ones.
-      const badgeScope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
-      assertOverlayActivationCurrent(ownership);
+      const badgeScope = await placedScope();
       setCryptOverlayOwner({ savedServerId, sessionId: null });
       // Show the path-bar badge immediately (grey) for the whole decrypt window.
       markSessionOverlayKind({ savedServerId }, binding.kind, badgeScope);
@@ -7498,9 +7654,7 @@ const App: React.FC = () => {
       const overlayScope = profileOverlayScope(profile);
 
       try {
-        const armed = await invoke<number>('provider_arm_crypt_capability', ownership ? { expectedGeneration: ownership.generation } : undefined);
-        ownership?.targetLeft?.(armed);
-        assertOverlayActivationCurrent(ownership);
+        await closeFolder(badgeScope);
         const salt = binding.kind === 'rclone-crypt'
           ? await invoke<string>('get_credential', { account: `aerocrypt_overlay_salt_${savedServerId}` }).catch(() => '')
           : '';
@@ -7543,6 +7697,8 @@ const App: React.FC = () => {
       if (String(e).includes('cannot read AeroCrypt keyfile')) {
         notify.error('AeroCrypt', `${String(e)}. ${t('aerocryptProfile.keyfileRepointHint')}`);
       }
+      // Not an overlay that stayed locked: its folder is not closed either.
+      if (!folderClosed) throw e;
     }
     return null;
   });
@@ -7584,7 +7740,9 @@ const App: React.FC = () => {
   ): Promise<Awaited<ReturnType<typeof maybeAutoUnlockProfileOverlay>>> => {
     const savedServerId = session.savedServerId;
     const ofProfile = isOverlayOfProfile(await getEnabledProfileOverlay(savedServerId), kind, scope);
-    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft) : null;
+    // The folder of a tab that had its overlay is closed already: an attempt
+    // that could not close it again leaves it so, and the navigation is refused.
+    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft).catch(() => null) : null;
     // A newer navigation, or another tab, has the page.
     if (!isCurrent()) return back;
     setOverlayDecrypting(false);
@@ -7612,8 +7770,10 @@ const App: React.FC = () => {
     // The unlock is of the tab that asked for it: another one has an overlay of
     // its own, or none. A connect that only began, and is refused before it puts
     // the tab aside, leaves the tab its connection and its unlock.
-    if (sessions.find((s) => s.id === activeSessionId)?.savedServerId !== savedId) return;
+    const tab = sessions.find((s) => s.id === activeSessionId);
+    if (tab?.savedServerId !== savedId) return;
     const tabId = activeSessionId;
+    const tabHadOverlay = !!tab.cryptOverlayKind;
     const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === tabId;
     overlayUnlockInFlightRef.current = connection;
     // pendingOverlayUnlock fires for EVERY saved-server connect, not just overlay
@@ -7626,14 +7786,20 @@ const App: React.FC = () => {
     let cancelled = false;
     void (async () => {
       let activated = false;
+      let notClosed: { error: unknown } | null = null;
       try {
         activated = !!(await maybeAutoUnlockProfileOverlay(savedId, isCurrent));
+      } catch (error) {
+        notClosed = { error };
       } finally {
         // Once a vault is set the vault guard blocks re-entry, so it is safe to
         // release here; on a no-op/failure we also stop waiting.
         if (overlayUnlockInFlightRef.current === connection) overlayUnlockInFlightRef.current = false;
         // A connect that found the tab already open keeps it, on a new count.
-        if (!isCurrent() && latestActiveSessionId() === tabId) setOverlayUnlockRetry((n) => n + 1);
+        if (!isCurrent() && latestActiveSessionId() === tabId) {
+          if (overlayUnlockInPlaceRef.current === connection) overlayUnlockInPlaceRef.current = quotaConnectionRef.current;
+          setOverlayUnlockRetry((n) => n + 1);
+        }
       }
       if (!cancelled && !activated && isCurrent()) {
         // No overlay (or unlock failed): undo anything maybeAutoUnlock armed AND
@@ -7655,10 +7821,12 @@ const App: React.FC = () => {
         // recovery: keep the path-bar capability badge and surface a locked
         // affordance so the user can re-enter the password in-panel.
         let locked: { savedServerId: string; kind: 'rclone-crypt' | 'aerocrypt'; reason?: string } | null = null;
+        let hasFolder = tabHadOverlay;
         try {
           const profiles = await loadSavedServerProfiles();
           const profile = profiles.find((p) => p.id === savedId);
           const binding = profile?.aeroCryptOverlay;
+          hasFolder = !!binding?.enabled;
           if (profile && binding?.enabled) {
             locked = {
               savedServerId: savedId,
@@ -7669,6 +7837,13 @@ const App: React.FC = () => {
           }
         } catch {
           // best-effort: fall through as plain if the profile re-read fails
+        }
+        // As closeOverlayFolder. Unlocked from the badge, the folder was closed
+        // before, and still is.
+        if (notClosed && hasFolder && overlayUnlockInPlaceRef.current !== connection) {
+          if (!isCurrent()) return;
+          await dropUnguardedConnection(isCurrent, notClosed.error);
+          return;
         }
         if (!cancelled) {
           setLockedOverlayProfile(locked);
@@ -7748,8 +7923,14 @@ const App: React.FC = () => {
     const reloadScope = activeSess?.cryptOverlay?.remoteScope || null;
     const scopeNonEmpty = normCryptScope(reloadScope) !== '';
     const remotePath = activeSess?.serverInitialPath || '';
-    const initialLandingOpts = scopeNonEmpty
-      ? { initialLandingPath: remotePath }
+    // Unlocked from the badge, the panel stays where it is (#390): moved to the
+    // Remote Path, the next upload would land outside the encrypted folder, in
+    // the clear. Inside the folder the re-anchor decides; outside it, that is
+    // the folder on screen.
+    const inPlace = overlayUnlockInPlaceRef.current === quotaConnectionRef.current;
+    const landing = inPlace ? currentRemotePath : remotePath;
+    const initialLandingOpts = scopeNonEmpty && !(inPlace && isWithinCryptScope(reloadScope, currentRemotePath))
+      ? { initialLandingPath: landing }
       : undefined;
     void (async () => {
       try {
@@ -8004,7 +8185,7 @@ const App: React.FC = () => {
   // Transfer Queue footer bar climbs on real bytes (folder queue items enqueue
   // lazily on file_start, so an item-count wave pegs the bar near 100%). #364.
   const [activeBatchSnapshot, setActiveBatchSnapshot] = useState<BatchProgressSnapshot | null>(null);
-  const { pendingFileLogIds, pendingFileTargetPaths, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
+  const { retireTransfers, pendingFileLogIds, pendingFileTargetPaths, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
     t, activityLog, humanLog, transferQueue, notify,
     toastErrorOnly: (title, message) => notify.errorToastOnly(title, message),
     setActiveTransfer, loadRemoteFiles, loadLocalFiles, currentLocalPath,
@@ -8016,6 +8197,7 @@ const App: React.FC = () => {
     onBatchProgress: setActiveBatchSnapshot,
     onScanningUpdate: setScanningState,
     onTransferComplete: handleQuotaAfterTransfer,
+    storageConnection: () => quotaConnectionRef.current,
     maxChannels: (liveConnectionParams.protocol && isFtpProtocol(liveConnectionParams.protocol as ProviderType))
       ? TRANSFER_SPEED_PRESETS[sessionTransferSpeedPreset].channels
       : maxConcurrentTransfers,
@@ -8238,9 +8420,9 @@ const App: React.FC = () => {
   });
 
   // --- Connection step logging helpers ---
-  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab'];
+  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab', 'dosya'];
   // Providers that support server-side copy (for context menu)
-  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk'];
+  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk', 'dosya'];
 
   const getProviderHostFallback = (protocol?: string, username?: string): string => {
     switch (protocol) {
@@ -8272,6 +8454,8 @@ const App: React.FC = () => {
         return 'api.imagekit.io';
       case 'uploadcare':
         return 'api.uploadcare.com';
+      case 'dosya':
+        return 'api.dosya.dev';
       case 'github':
         return 'api.github.com';
       default:
@@ -8314,6 +8498,20 @@ const App: React.FC = () => {
         server: params.server || 'api.uploadcare.com',
         port: params.port || 443,
         providerId: params.providerId || 'uploadcare',
+      };
+    }
+    if (protocol === 'dosya') {
+      // The API host is fixed: the key is the password, the user a placeholder.
+      // The connect sends `bucket`, so a workspace saved under another key
+      // (by the CLI or a launch URL) goes there.
+      const workspace = dosyaWorkspace(params.options);
+      return {
+        ...params,
+        ...(workspace && { options: withDosyaWorkspace(params.options, workspace) }),
+        server: 'api.dosya.dev',
+        port: 443,
+        username: params.username || 'api-key',
+        providerId: params.providerId || 'dosya',
       };
     }
     if (protocol === 'koofr') {
@@ -9579,6 +9777,14 @@ const App: React.FC = () => {
         setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
         markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         if (overlayHint.opensOutside) {
+          try {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          } catch (error) {
+            notify.error(t('connection.connectionFailed'), String(error));
+            return;
+          }
+          // Left, or replaced, while the folder was closing.
+          if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
           // The Remote Path is above the island. Show that plaintext folder
           // now. Decrypting starts when the user enters the Overlays Path.
           const listedPath = (oauthResponse as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || oauthResponse?.current_path || oauthInitialPath;
@@ -9789,6 +9995,8 @@ const App: React.FC = () => {
             ? 'ImageKit'
           : protocol === 'uploadcare'
             ? 'Uploadcare'
+          : protocol === 'dosya'
+            ? `Dosya ${effectiveParams.options?.bucket || ''}`.trim()
           : protocol === 'koofr'
             ? `Koofr ${effectiveParams.username}`
           : protocol === 'opendrive'
@@ -10070,6 +10278,11 @@ const App: React.FC = () => {
           overlayReloadedVaultRef.current = null;
           setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
+          if (overlayHint.opensOutside) {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+            // Left, or replaced, while the folder was closing.
+            if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
+          }
         }
         // The folder the tab shows: an overlay that does not open outside its
         // island lands on its anchor, any other connect on the folder listed.
@@ -10520,6 +10733,7 @@ const App: React.FC = () => {
       // never re-read from the live map, which a concurrent connect of the
       // same profile may have written meanwhile (review on #1712, M12).
       scanCapture,
+      ...(replacedAt && { connectedAt: replacedAt.replacements }),
     };
     // Reset global sync state for the new session, when it becomes the live
     // one: a stale tab leaves the live connection's settings alone.
@@ -11005,13 +11219,13 @@ const App: React.FC = () => {
           }
           if (!recovered) {
             showTabOverlayLocked(targetSession, targetOverlay.kind, targetOverlay.remoteScope ?? '', ofProfile);
-            await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
             // The folder on screen is the encrypted one: as after a lock, the
             // backend refuses to write in it until the overlay is open.
-            await connectScope.step(() => invoke('provider_arm_crypt_capability'));
+            await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true, lockedScope: targetOverlay.remoteScope ?? '' }));
           }
         } else {
-          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false }).catch(() => undefined));
+          // The folder is closed until it is entered again.
+          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false, lockedScope: targetOverlay.remoteScope ?? '' }));
           response = await connectScope.step(() => listWithSpinner(() => restorePath && restorePath !== '/'
             ? invoke<FileListResponse>('provider_change_dir', { path: restorePath })
             : invoke<FileListResponse>('provider_list_files', { path: null })));
@@ -11021,12 +11235,14 @@ const App: React.FC = () => {
         setAeroCryptVaultId(null);
         setCryptOverlayOwner(null);
         setOverlayDecrypting(false);
-        await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
-        // A tab left with its overlay locked comes back as it was: in its folder
-        // the backend refuses to write.
-        if (targetSession.cryptOverlayKind && isWithinCryptScope(resolveBoundCryptScope(targetSession), targetSession.remotePath || '/')) {
-          await connectScope.step(() => invoke('provider_arm_crypt_capability'));
-        }
+        // A tab left with its overlay locked comes back as it was: in its folder,
+        // wherever the tab is, the backend refuses to write. When it cannot, the
+        // tab does not come back.
+        const lockedScope = targetSession.cryptOverlayKind ? resolveBoundCryptScope(targetSession) : undefined;
+        await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true, lockedScope }).catch((error) => {
+          if (lockedScope !== undefined) throw error;
+          logger.warn('[switchSession] overlay not cleared:', error);
+        }));
       }
 
       // Another invoke replaced the backend after this switch's own connect
@@ -11505,7 +11721,7 @@ const App: React.FC = () => {
             password: cloudPasswordStaysInRust ? '' : cloudPassword,
             use_saved_credential: cloudPasswordStaysInRust,
             initial_path: cloudConfig.remote_folder || null,
-            bucket: cloudServer.options?.bucket,
+            bucket: protocol === 'dosya' ? dosyaWorkspace(cloudServer.options) : cloudServer.options?.bucket,
             region: cloudS3Location.signingRegion,
             endpoint: cloudS3Location.endpoint,
             path_style: cloudServer.options?.pathStyle,
@@ -12322,12 +12538,9 @@ const App: React.FC = () => {
     setAeroVaultOverlaySession(null);
   };
 
-  /** Unwinds a cancelled connect: drops its backend, keeps the tabs it found
-   *  (parked) and removes the ones it added, then returns to My Servers. */
-  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
-    if (!owns()) return;
-    remoteConnectPhaseRef.current = false;
-    if (!await boundedTeardown(owns) || !owns()) return;
+  /** The page of a connect that did not come to a session: the tabs it found
+   *  stay (parked), the ones it added go, and My Servers is back. */
+  const leaveConnect = (phaseVersion: number) => {
     clearCryptOverlayState();
     setIsConnected(false);
     setLoading(false);
@@ -12347,6 +12560,26 @@ const App: React.FC = () => {
     setActiveSessionId(null);
     setShowConnectionScreen(true);
     setShowRemotePanel(false);
+  };
+
+  /** Ends a connection whose encrypted folder could not be closed. The page
+   *  leaves it also when the backend does not answer: the teardown then marks
+   *  that backend uncertain. Says `why`, or leaves that to the caller. */
+  const dropUnguardedConnection = useLatestCallback(async (owns: () => boolean, why?: unknown) => {
+    const phaseVersion = remoteConnectPhaseVersionRef.current;
+    if (!owns()) return;
+    if (why !== undefined) notify.error(t('connection.connectionFailed'), String(why));
+    setIsConnected(false);
+    await boundedTeardown(owns);
+    if (owns()) leaveConnect(phaseVersion);
+  });
+
+  /** Unwinds a cancelled connect: drops its backend, then leaves its page. */
+  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
+    if (!owns()) return;
+    remoteConnectPhaseRef.current = false;
+    if (!await boundedTeardown(owns) || !owns()) return;
+    leaveConnect(phaseVersion);
     // Close the story in the Activity Log too. The log had the connect succeed
     // and then went quiet while the user was bounced back to My Servers, which
     // reads as an app that lost the session on its own. Say who ended it and why.
@@ -13365,6 +13598,12 @@ const App: React.FC = () => {
     return completed;
   }));
 
+  const isQuickConnectServer = async (target: QueuedTarget, server: QuickConnectServer | undefined) =>
+    !!server && (await quickConnectServer(target))?.target === server.target;
+  const quickConnectRefusal = (server: QuickConnectServer | undefined) => server
+    ? t('transfer.resumeOpenServer', { server: server.label })
+    : t('transfer.resumeServerUnknown');
+
   // The retry of an item restored from the journal, which the user starts long
   // after the restore: it runs with the queue and the transfers of now.
   const retryRestoredEntry = useLatestCallback(async (id: string, entry: TransferQueueJournalEntryDto) => {
@@ -13412,8 +13651,14 @@ const App: React.FC = () => {
         }
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
+      const target = snapshotQueuedTarget();
+      // No profile says where a quick connect row goes: only its own server
+      // does. The guard below holds the transfer to the one compared here.
+      if (!entry.profile_id && !(await isQuickConnectServer(target, entry.server))) {
+        throw new QueuedTargetChangedError(quickConnectRefusal(entry.server));
+      }
       checkUnlock();
-      const checkTarget = queuedTargetGuard(snapshotQueuedTarget());
+      const checkTarget = queuedTargetGuard(target);
       const onDispatch = () => { checkTarget(); checkUnlock(); };
       if (direction === 'download') {
         enteredTransfer = true;
@@ -13469,8 +13714,8 @@ const App: React.FC = () => {
     }
   });
 
-  // Queues the restorable entries of the journal read at startup.
-  const restoreJournalEntries = useLatestCallback((entries: TransferQueueJournalEntryDto[]) => {
+  // Queues the restorable entries of an account's journal.
+  const restoreJournalEntries = useLatestCallback((entries: TransferQueueJournalEntryDto[], account: number | null) => {
     // A journal from before the cancel marker saved a row stopped in another
     // language as failed, with the translated label: read it as a cancel.
     const legacyCancelLabels = new Set(translationsInEveryLanguage('transfer.cancelledByUser'));
@@ -13490,6 +13735,7 @@ const App: React.FC = () => {
         {
           restored: true,
           isFolder: !!entry.is_folder,
+          account,
         },
       );
       recordQueueDescriptor(id, {
@@ -13500,34 +13746,289 @@ const App: React.FC = () => {
         filename: entry.filename,
         size: Number(entry.size) || 0,
         is_folder: !!entry.is_folder,
+        server: entry.server,
       });
       registerTransferCallback(id, () => retryRestoredEntry(id, entry));
     }
   });
 
-  // TQ-7b: restore interrupted queue items from the journal on startup.
-  // Does NOT auto-start or auto-reconnect; items land pending + restored.
-  React.useEffect(() => {
-    let cancelled = false;
-    (async () => {
+  // TQ-7b: show the queue of the account in the window, and restore what its
+  // journal holds from an earlier session. Does NOT auto-start or
+  // auto-reconnect; items land pending + restored. No earlier row shows until
+  // the backend says which account this is; new transfers go on meanwhile, and
+  // also when the journal cannot be read, which is then never written. That is
+  // told once, and the journal read again for a minute: a busy database would
+  // else hide the earlier rows until the next unlock.
+  const queueLoadRef = React.useRef(0);
+  // Even a failed journal read names the account that can queue new work.
+  // Only successful reads go into journalHydratedRef, which authorises saves.
+  const queueOwnersRef = React.useRef(new Map<number, number | null>());
+  const showAccountQueue = useLatestCallback(async () => {
+    const load = ++queueLoadRef.current;
+    const tabsBefore = tabsAccountRef.current;
+    transferQueue.setAccount(undefined);
+    const failed = (problem: string, wait: number) => {
+      logger.warn('[TQ-7b] failed to load transfer queue journal', problem);
+      // Behind a lock screen its unlock asks again.
+      if (load !== queueLoadRef.current || windowLocked || problem.includes('USER_LOCKED')) return;
+      if (wait === 1000) notify.error(t('transfer.restoredQueueTitle'), problem);
+      if (wait <= 32_000) setTimeout(() => { if (load === queueLoadRef.current) void read(wait * 2); }, wait);
+    };
+    const read = async (wait: number) => {
       try {
-        const journal = await invoke<TransferQueueJournalDto | null>(
-          'load_transfer_queue_journal_cmd',
-        );
-        if (cancelled) return;
-        restoreJournalEntries(journal?.entries ?? []);
+        const queue = await invoke<RestoredQueueDto>('load_transfer_queue_journal_cmd');
+        // Also of an answer another load overtook: the backend counts the refused
+        // ones, and hands over the rows of nobody, only once.
+        if (queue.refused > 0) {
+          notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
+        }
+        const hydrated = journalHydratedRef.current;
+        // An import gave this id to another account: it comes in as after a
+        // switch, with nothing of the one that is gone, whose creation time is
+        // not saved with any more.
+        const owners = queueOwnersRef.current;
+        if (queue.account !== null && owners.has(queue.account) && owners.get(queue.account) !== queue.created) {
+          // A late answer from the previous account cannot restore its rows.
+          if (load !== queueLoadRef.current) return;
+          hydrated.delete(queue.account);
+          transferQueue.retireRows(queue.account);
+          retireTransfers(queue.account);
+          // The tabs of another id were closed by its switch already: one that
+          // is open by now, after reads that failed, is of the new account.
+          if (tabsBefore === queue.account) void closeForAccountChange();
+        }
+        if (queue.account !== null) owners.set(queue.account, queue.created);
+        // Back on an account seen in this session: its rows are still here. An
+        // answer from before the first account comes too late after one of it.
+        const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);
+        if (queue.problem === null && !known) {
+          // Queued in this window before the first account: they become its own.
+          const adopted = queue.account !== null ? transferQueue.adoptLocalRows(queue.account) : [];
+          const entries = queue.account !== null && hydrated.delete(null)
+            ? entriesNotShown(queue.entries, queue.local, adopted.flatMap(id => journalDescriptorsRef.current.get(id) ?? []))
+            : queue.entries;
+          hydrated.set(queue.account, queue.created);
+          restoreJournalEntries(entries, queue.account);
+        }
+        if (load === queueLoadRef.current) transferQueue.setAccount(queue.account);
+        if (queue.problem !== null) failed(queue.problem, wait);
       } catch (e) {
-        logger.warn('[TQ-7b] failed to load transfer queue journal', e);
-      } finally {
-        if (!cancelled) {
-          journalHydratedRef.current = true;
+        failed(String(e), wait);
+      }
+    };
+    await read(1000);
+  });
+  React.useEffect(() => {
+    if (vaultBootComplete && !isAppLocked && accountLockState === 'ready') void showAccountQueue();
+  }, [vaultBootComplete, isAppLocked, accountLockState, showAccountQueue]);
+  React.useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void showAccountQueue();
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [showAccountQueue]);
+
+  /** Another account came in: the window starts as new for it. The page goes
+   *  first, the tabs with their sign-ins included, then the connection: a
+   *  transfer still running can hold the connection for a while, and nothing
+   *  of the previous account may show meanwhile. Transfers already running go
+   *  on, in the queue of their account. */
+  const closeForAccountChange = useLatestCallback(async () => {
+    // Asked before anything is awaited: the connection to end is the one of
+    // now, never one the new account opens meanwhile.
+    const providerGeneration = invoke<number>('provider_connection_generation');
+    const ftpGeneration = invoke<number>('ftp_connection_generation');
+    const vaults = new Set([aeroVaultOverlaySession, ...allSessions.map(session => session.aeroVaultOverlaySession)]
+      .map(vault => vault?.sessionId).filter((id): id is string => !!id));
+
+    // A connect still in flight is of the previous account: it installs nothing.
+    void supersedeOlderConnects(++remoteConnectPhaseVersionRef.current);
+    remoteConnectPhaseRef.current = false;
+    // Nor does one that ended just now make its tab the live one.
+    accountSinceRef.current = ++backendReplacementSeqRef.current;
+    takeOverActiveSession();
+    providerCapsVersionRef.current++;
+
+    // Who waits on an open question gets the answer of its Cancel.
+    confirmDialog?.onCancel?.();
+    deltaEligibilityPrompt?.onCancel();
+    gitHubSyncWarning?.resolve('cancel');
+    hostKeyDialog.resolve?.(false);
+    folderOverwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
+    overwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
+    leaveQuestion?.answer(false);
+    gitHubCommitDialog?.onCancel?.();
+    batchResumeResolverRef.current?.('leave');
+    setHostKeyDialog({ visible: false, info: null, host: '', port: 22, resolve: null });
+    setFolderOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
+    setOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
+
+    allSessions.forEach(session => forgetSiteSession(session.id));
+    fileClipboardRef.current = null;
+    overlayReloadedVaultRef.current = null;
+    overlayUnlockInFlightRef.current = false;
+    devToolsDirtyRef.current = false;
+    closeAeroSyncForTornDownSession();
+    closeUniversalPreview();
+    contextMenu.hide();
+    dispatchTransferToast(null);
+    setAllSessions([]);
+    setConnectionParams({ server: '', username: '', password: '' });
+    setQuickConnectDirs({ remoteDir: '', localDir: '' });
+    setCurrentRemotePath('/');
+    setLockedFiles(new Map());
+    setExportImportServers([]);
+    setGitHubBranches([]);
+    setScanningState(INITIAL_SCANNING_STATE);
+    setActivePanel('local');
+    setShowZohoTrash(false);
+    setShowJottaTrash(false);
+    setShowMegaTrash(false);
+    setShowGDriveTrash(false);
+    setShowBoxTrash(false);
+    setShowDropboxTrash(false);
+    setShowOneDriveTrash(false);
+    setShowFileLuTrash(false);
+    setShowKoofrTrash(false);
+    setShowInternxtTrash(false);
+    setShowOpenDriveTrash(false);
+    setShowYandexTrash(false);
+    setShowPCloudTrash(false);
+    setShowKDriveTrash(false);
+    setShowAzureTrash(false);
+    setShowNextcloudTrash(false);
+    setShowSiteCommand(false);
+    setShowMcpDialog(false);
+    setShowExportImport(false);
+    setShowConnectUrlModal(false);
+    setShowMountManager(false);
+    setShowVaultPanel(false);
+    setShowCryptomatorBrowser(false);
+    setShowCrossProfilePanel(false);
+    setShowGitHubReleaseBrowser(false);
+    setShowGitLabReleaseBrowser(false);
+    setShowGitHubPages(false);
+    setShowGitHubActions(false);
+    setHasGitHubPages(false);
+    setHasActiveGitHubActions(false);
+    setShowFilenNotes(false);
+    setShowCommandPalette(false);
+    setQuickLookOpen(false);
+    setStillConnecting(false);
+    setHasClipboard(false);
+    setShowRemotePanel(false);
+    setDevToolsOpen(false);
+    setPermissionsDialog(null);
+    setConfirmDialog(null);
+    setPendingUnifiedTransferPlan(null);
+    setDeltaEligibilityPrompt(null);
+    setInputDialog(null);
+    setArchivePasswordDialog(null);
+    setKeystoreImportResult(null);
+    setZohoShareLinksDialog(null);
+    setGitHubCommitDialog(null);
+    setBatchRenameDialog(null);
+    setInlineRename(null);
+    setPropertiesDialog(null);
+    setMultiPropertiesDialog(null);
+    setRemoteSyncResult(null);
+    setCanaryResult(null);
+    setShowRcloneCryptUnlock(null);
+    setShowAeroCryptUnlock(null);
+    setRcloneCryptVaultId(null);
+    setAeroCryptVaultId(null);
+    setRcloneCryptImportBanner(null);
+    setBadgeRecoveryKit(null);
+    setBadgeKeyslots(null);
+    setPendingOverlayUnlock(null);
+    setLockedOverlayProfile(null);
+    setCryptOverlayOwner(null);
+    setArchiveBrowserState(null);
+    setCommentsTarget(null);
+    setBoxCollabTarget(null);
+    setObjectTierTarget(null);
+    setBoxTagsTarget(null);
+    setNextcloudTrashOwner(null);
+    setShareLinkDialog(null);
+    setFileLuFolderSettingsDialog(null);
+    setFileLuRemoteUploadDialog(null);
+    setGitHubRepoInfo(null);
+    setGitHubSyncWarning(null);
+    setCompressDialogState(null);
+    setCryptomatorCreateDialog(null);
+    setSyncNavDialog(null);
+    setTwoFactorPrompt(null);
+    setTotpAutoRetry(null);
+    setConnectingProfileId(null);
+    setLastSelectedRemoteIndex(null);
+    setDevToolsPreviewFile(null);
+    setActiveTransfer(null);
+    setActiveBatchSnapshot(null);
+    setExportImportBridgeFile(null);
+    setExportImportAccountId(null);
+    setWindowMount(mount => mount + 1);
+    setShowConnectionScreen(true);
+    activityLog.clear();
+
+    // Each on its own: one that waits for a running transfer, or fails, leaves
+    // none of the others open.
+    const end = async (what: string, close: () => Promise<unknown>) => {
+      for (;;) {
+        try {
+          await close();
+          return;
+        } catch (error) {
+          // The backend waited for a running transfer in vain: ask again. Once
+          // another connection is in its place it answers at once.
+          if (String(error).includes('Transfer still in progress')) continue;
+          logger.warn(`[closeForAccountChange] ${what} was not closed`, error);
+          return;
         }
       }
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, [restoreJournalEntries]);
+    await Promise.all([
+      ...[...vaults].map(sessionId => end('a vault', () => invoke('aerovault_overlay_lock', { sessionId }))),
+      end('the provider connection', async () => invoke('provider_disconnect', { expectedGeneration: await providerGeneration })),
+      end('the FTP connection', async () => invoke('disconnect_ftp', { expectedGeneration: await ftpGeneration })),
+    ]);
+  });
+
+  // Asks which account is in the window, and closes what another one left
+  // open. A lock and an unlock of the same account change nothing. Nor does a
+  // question that failed: it says nothing about the account, so it is asked
+  // again until it is answered.
+  const accountAskRef = React.useRef(0);
+  const followAccount = useLatestCallback(async () => {
+    const ask = ++accountAskRef.current;
+    let account: number | null | undefined;
+    for (let wait = 1000; account === undefined; wait = Math.min(wait * 2, 30_000)) {
+      try {
+        account = (await getUnlockStatus()).activeUserId ?? null;
+      } catch (error) {
+        logger.warn('[followAccount] the account could not be read', error);
+        await new Promise(resolve => setTimeout(resolve, wait));
+      }
+      if (ask !== accountAskRef.current) return;
+    }
+    if (account === tabsAccountRef.current) return;
+    const first = tabsAccountRef.current === undefined;
+    tabsAccountRef.current = account;
+    setTabsAccount(account);
+    // Opened before the first account was known: they are its own.
+    if (first) setAllSessions(prev => prev.map(tab => tab.account === undefined ? { ...tab, account } : tab));
+    else await closeForAccountChange();
+  });
+  React.useEffect(() => {
+    if (vaultBootComplete && !isAppLocked && accountLockState === 'ready') void followAccount();
+  }, [vaultBootComplete, isAppLocked, accountLockState, followAccount]);
+  React.useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void followAccount();
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [followAccount]);
 
   // TQ-7c smart resume: ensure the journal profile is live (auto-connect with
   // confirm when needed), then fire the stored retry callbacks. Never starts a
@@ -13574,6 +14075,7 @@ const App: React.FC = () => {
     accountStamp: savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true),
     overlay: liveOverlay(),
     aeroVault: aeroVaultSessionRef.current?.sessionId ?? null,
+    account: transferQueue.rowAccount,
   }));
 
   /** A queued transfer's Start or Retry, bound to the server it was queued
@@ -14022,17 +14524,24 @@ const App: React.FC = () => {
       let unlocks = clicked;
 
       if (!profileId) {
-        // Ad-hoc / quick-connect journal entries: only resume if already live.
-        if (!isConnected) {
-          notify.error(
-            t('transfer.restoredQueueTitle'),
-            t('transfer.resumeNoProfile'),
-          );
-          continue;
+        // Quick connect entries: only those of the server that is open now.
+        const target = snapshotQueuedTarget();
+        const here: string[] = [];
+        const refusals = new Set<string>();
+        for (const id of groupIds) {
+          const server = journalDescriptorsRef.current.get(id)?.server;
+          if (isConnected && await isQuickConnectServer(target, server)) here.push(id);
+          else refusals.add(quickConnectRefusal(server));
         }
-        transferQueue.clearRestoredFlags(groupIds);
-        logResume(groupIds.length);
-        fireRetryCallbacks(groupIds, profileId ?? undefined);
+        if (unlockCount() !== clicked) {
+          ended = true;
+          break;
+        }
+        for (const refusal of refusals) notify.error(t('transfer.restoredQueueTitle'), refusal);
+        if (here.length === 0) continue;
+        transferQueue.clearRestoredFlags(here);
+        logResume(here.length);
+        fireRetryCallbacks(here);
         continue;
       }
 
@@ -14059,6 +14568,7 @@ const App: React.FC = () => {
       const resumeOwnedEntries = async () => {
         const loginFolder = await restoredTransferLoginFolder(profile);
         const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
+        let notStarted = false;
         await Promise.all(groupIds.map(async id => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
@@ -14070,11 +14580,22 @@ const App: React.FC = () => {
             ended = true;
             return;
           }
-          if (!live) return;
+          if (!live) {
+            notStarted = true;
+            return;
+          }
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
         }));
+        // Once for the server: its rows stay restored, for a new Resume. On the
+        // server they are for, what was missing is its open encrypted folder.
+        if (notStarted && !ended) {
+          notify.error(
+            t('transfer.restoredQueueTitle'),
+            t(isLiveOnProfile(profileId) ? 'transfer.queuedOverlayChanged' : 'toast.remoteTargetChanged'),
+          );
+        }
       };
       if (isLiveOnProfile(profileId)) {
         await resumeOwnedEntries();
@@ -14117,7 +14638,10 @@ const App: React.FC = () => {
   const cancelTransfer = async () => {
     stopCountRef.current += 1;
     stopAllCountRef.current += 1;
-    batchCancelledRef.current = true;
+    // The backend's Stop ends whatever runs. While that is a transfer another
+    // account left running, only what this one has waiting is stopped here.
+    const leaveRunning = !activeTransferRef.current && transferQueue.onlyOthersTransferNow();
+    if (!leaveRunning) batchCancelledRef.current = true;
     const cancelledPreflight = syncPreflightPendingRef.current;
     if (cancelledPreflight) {
       syncPreflightPendingRef.current = null;
@@ -14137,6 +14661,10 @@ const App: React.FC = () => {
     // If batch is paused by circuit breaker, resolve the pause promise
     if (batchResumeResolverRef.current) {
       batchResumeResolverRef.current('cancel');
+    }
+    if (leaveRunning) {
+      transferQueue.stopPending();
+      return;
     }
     // The runner has already returned during completion refresh. A native
     // cancellation could arrive after cleanup releases the latch and cancel
@@ -14217,7 +14745,11 @@ const App: React.FC = () => {
   // Tracks consecutive resume attempts per file index to prevent infinite i-- loops
   const batchResumeAttemptsRef = React.useRef({ fileIndex: -1, count: 0 });
 
-  const waitForBatchResume = (currentFileIndex: number): Promise<'resume' | 'cancel'> => {
+  const waitForBatchResume = (currentFileIndex: number, queuedFor: QueuedTarget): Promise<BatchPauseAnswer> => {
+    // Its account left the window meanwhile: the next one is shown no pause.
+    if (queuedFor.account !== undefined && tabsAccountRef.current !== undefined
+      && queuedFor.account !== tabsAccountRef.current) return Promise.resolve('leave');
+
     // Track resume attempts for same file index
     if (batchResumeAttemptsRef.current.fileIndex === currentFileIndex) {
       batchResumeAttemptsRef.current.count++;
@@ -14235,7 +14767,7 @@ const App: React.FC = () => {
 
     setIsBatchPaused(true);
     setBatchPauseReason(t('transfer.circuitBreaker.connectionLost'));
-    return new Promise<'resume' | 'cancel'>((resolve) => {
+    return new Promise<BatchPauseAnswer>((resolve) => {
       batchResumeResolverRef.current = (action) => {
         setIsBatchPaused(false);
         setBatchPauseReason(null);
@@ -14245,8 +14777,21 @@ const App: React.FC = () => {
     });
   };
 
+  /** Settles the rows from `from` on after a pause that does not resume; true
+   *  when it did. Cancelled rows are the user's Stop. Those of an account that
+   *  left the window stay failed in its queue, where it can retry them. */
+  const endPausedBatch = (answer: BatchPauseAnswer, items: { id: string }[], from: number): boolean => {
+    if (answer === 'resume') return false;
+    for (let j = from; j < items.length; j++) {
+      if (answer === 'cancel') transferQueue.cancelTransfer(items[j].id, t('transfer.cancelledByUser'));
+      else transferQueue.failTransfer(items[j].id, t('transfer.queuedForAnotherServer'));
+    }
+    return true;
+  };
+
   // Resume batch after pause: attempt connection verify first
   const resumeBatch = async () => {
+    const paused = batchResumeResolverRef.current;
     const protocol = liveConnectionParams.protocol;
     const isProvider = usesProviderApi(protocol);
 
@@ -14262,10 +14807,10 @@ const App: React.FC = () => {
         notify.error(t('toast.connectionLostTitle'), t('transfer.circuitBreaker.reconnectFailed'));
     }
 
+    // Stopped, or left by its account, while the connection was checked.
+    if (!paused || batchResumeResolverRef.current !== paused) return;
     circuitBreaker.reset();
-    if (batchResumeResolverRef.current) {
-      batchResumeResolverRef.current('resume');
-    }
+    paused('resume');
   };
 
   // Retry all failed items in queue
@@ -14278,7 +14823,7 @@ const App: React.FC = () => {
       notify.error(t('toast.remoteTargetChanged'));
       return;
     }
-    const failedIds = transferQueue.retryAllFailed();
+    const failedIds = transferQueue.retryAllFailed(id => retryCallbacksRef.current.has(id));
     // A Stop during these retries ends them. The flag of a batch stopped
     // before stays set, and would end them before the first.
     for (const id of failedIds) {
@@ -14924,7 +15469,7 @@ const App: React.FC = () => {
               progressId: scanProgressId,
             });
             // Both sides are local: local_info = left, remote_info = right.
-            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window);
+            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window, report.left_out);
           } catch (err) {
             // Stopped from the dialog, which already shows it as stopped.
             if (isCompareCancelled(err)) return;
@@ -15073,7 +15618,7 @@ const App: React.FC = () => {
             isProviderConn ? 'provider_compare_directories' : 'compare_directories',
             compareArgs,
           );
-          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window);
+          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window, report.left_out);
         } catch (err) {
           // Stopped from the dialog, which already shows it as stopped.
           if (isCompareCancelled(err)) return;
@@ -15224,6 +15769,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15289,6 +15838,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       uploadLimitKbps: readLimit('aerosync.bandwidth.upload'),
       downloadLimitKbps: readLimit('aerosync.bandwidth.download'),
       // GAP-9a: Maniac drops the journal and runs a post-sync verify sweep.
@@ -15375,7 +15925,7 @@ const App: React.FC = () => {
             { invoke, deltaStats, resumeJournal: opts.resumeJournal, writeIndex: true,
               remoteTarget: { epoch, assertCurrent: checkTarget, ownerBinding } },
           ));
-          setRemoteSyncResult({ report, localLocal: false });
+          setRemoteSyncResult({ report, localLocal: false, leftOut: opts.leftOut });
           if (!report.cancelled && (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0)) {
             const refreshController = new AbortController();
             syncRefreshAbortRef.current = refreshController;
@@ -15555,6 +16105,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15592,6 +16146,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       // Maniac drops the journal and runs a post-sync verify sweep.
       journalEnabled: !opts.maniac,
       postSyncVerification: opts.maniac === true,
@@ -15614,7 +16169,7 @@ const App: React.FC = () => {
           },
           { invoke, resumeJournal: opts.resumeJournal, writeIndex: true },
         ));
-        setRemoteSyncResult({ report, localLocal: true });
+        setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
           await loadLocalFiles(currentLocalPathRef.current);
           await loadLocalFiles2(currentLocalPath2Ref.current);
@@ -15645,11 +16200,12 @@ const App: React.FC = () => {
     // case (via the `isLocalLocal` mode) instead of the flat name-staging
     // dance, which could not address files inside subdirectories.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'local_to_remote',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15660,7 +16216,7 @@ const App: React.FC = () => {
     // runner so nested files land in the right subdirs.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the left side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'local_to_remote' : 'remote_to_local',
@@ -15668,6 +16224,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15688,11 +16245,12 @@ const App: React.FC = () => {
     // GAP-10 — local-local mirror flowing the other way: source = the right
     // panel, destination = the left.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'remote_to_local',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15702,7 +16260,7 @@ const App: React.FC = () => {
     // visual right side, destination = the left side.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the right side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'remote_to_local' : 'local_to_remote',
@@ -15710,6 +16268,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15747,6 +16306,7 @@ const App: React.FC = () => {
         retryPolicy: journal.retry_policy,
         versionedBackup: journal.backup_dir ? { dir: journal.backup_dir } : null,
         resumeJournal: journal,
+        leftOut: journal.left_out,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15760,6 +16320,7 @@ const App: React.FC = () => {
       errorCorrection: journal.ec_enabled ? { enabled: true, pct: journal.ec_pct ?? 0,
         ...(journal.ec_max_file_size != null ? { maxFileSize: journal.ec_max_file_size } : {}) } : null,
       resumeJournal: journal,
+      leftOut: journal.left_out,
       profileId: context.activeProfileId,
       requestedConnection,
     });
@@ -15843,6 +16404,7 @@ const App: React.FC = () => {
         versionedBackup: runtime.versionedBackup,
         maniac: runtime.speedMode === 'maniac',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15880,6 +16442,7 @@ const App: React.FC = () => {
           // P3: thread EC (only populated for backup preset from Plan tab)
           errorCorrection: runtime.errorCorrection,
           planBatchGeneration: context.batchGeneration,
+          leftOut: context.compareResult?.leftOut,
           requestedConnection,
         });
       };
@@ -16541,7 +17104,7 @@ const App: React.FC = () => {
       filename: entry.display_name,
       size: entry.size,
       is_folder: false,
-    });
+    }, queuedTarget);
 
     // OpenDrive and 4shared make a new upload public unless told otherwise;
     // the single-file path sets it private, and so does the batch.
@@ -16762,7 +17325,7 @@ const App: React.FC = () => {
     });
 
     const enqueue = (list: Entry[], staged: boolean) => list.map(entry => {
-      const id = transferQueue.addItem(entry.display_name, entry.remote_path, entry.size, direction, staged ? { staged: true } : undefined);
+      const id = transferQueue.addItem(entry.display_name, entry.remote_path, entry.size, direction, { staged, account: queuedTarget.account });
       describe(id, entry);
       return id;
     });
@@ -16992,7 +17555,7 @@ const App: React.FC = () => {
         const queueItems = filesToUpload.map(({ path: filePath, file }) => {
           const fileName = filePath.split(/[/\\]/).pop() || filePath;
           const size = file?.size || 0;
-          const id = transferQueue.addItem(fileName, filePath, size, 'upload', stagedUploadMode ? { staged: true } : undefined);
+          const id = transferQueue.addItem(fileName, filePath, size, 'upload', { staged: stagedUploadMode, account: queuedTarget.account });
           const remoteFull = joinRemotePath(frozenUploadRemoteDir, fileName);
           recordQueueDescriptor(id, {
             direction: 'upload',
@@ -17002,7 +17565,7 @@ const App: React.FC = () => {
             filename: fileName,
             size,
             is_folder: !!file?.is_dir,
-          });
+          }, queuedTarget);
           registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
             // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
             const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -17052,7 +17615,7 @@ const App: React.FC = () => {
         catch (error) { for (const item of queueItems) transferQueue.failTransfer(item.id, String(error)); return; }
 
         // GitHub atomic batch upload: commit all non-dir files in a single commit
-        if (isGitHubRepoMode && batchCommitMessage && queueItems.filter(i => !i.file.is_dir).length >= 1) {
+        if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(remoteDir) && queueItems.filter(i => !i.file.is_dir).length >= 1) {
           const nonDirItems = queueItems.filter(i => !i.file.is_dir);
           const totalSize = nonDirItems.reduce((sum, i) => sum + (i.file.size || 0), 0);
           const MAX_BATCH_SIZE = 50 * 1024 * 1024; // 50 MB GraphQL limit
@@ -17231,25 +17794,13 @@ const App: React.FC = () => {
             if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
               const reconnected = await attemptBatchReconnect();
               if (!reconnected) {
-                const decision = await waitForBatchResume(i);
-                if (decision === 'cancel') {
-                  for (let j = i; j < queueItems.length; j++) {
-                    transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                  }
-                  break;
-                }
+                if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
                 i--;
                 continue;
               }
             } else {
               // Non-network consecutive errors (rate_limit, unknown): pause and wait
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               circuitBreaker.reset();
               i--;
               continue;
@@ -17365,7 +17916,7 @@ const App: React.FC = () => {
       const frozenDialogRemoteDir = remoteDir;
       const queueItems = files.map(filePath => {
         const fileName = filePath.replace(/^.*[\\\/]/, '');
-        const id = transferQueue.addItem(fileName, filePath, 0, 'upload', stagedDialogMode ? { staged: true } : undefined);
+        const id = transferQueue.addItem(fileName, filePath, 0, 'upload', { staged: stagedDialogMode, account: queuedTarget.account });
         recordQueueDescriptor(id, {
           direction: 'upload',
           local_path: filePath,
@@ -17374,7 +17925,7 @@ const App: React.FC = () => {
           filename: fileName,
           size: 0,
           is_folder: false,
-        });
+        }, queuedTarget);
         registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -17470,25 +18021,13 @@ const App: React.FC = () => {
           if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
             const reconnected = await attemptBatchReconnect();
             if (!reconnected) {
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               i--;
               continue;
             }
           } else {
             // Non-network consecutive errors (rate_limit, unknown): pause and wait
-            const decision = await waitForBatchResume(i);
-            if (decision === 'cancel') {
-              for (let j = i; j < queueItems.length; j++) {
-                transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-              }
-              break;
-            }
+            if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
             circuitBreaker.reset();
             i--;
             continue;
@@ -17622,7 +18161,7 @@ const App: React.FC = () => {
         sessions.find(s => s.id === activeSessionId)?.savedServerId ?? null;
       if (stopCountRef.current !== stops) return;
       const queueItems = filesToDownload.map(file => {
-        const id = transferQueue.addItem(file.name, file.path, file.size || 0, 'download', stagedDownloadMode ? { staged: true } : undefined);
+        const id = transferQueue.addItem(file.name, file.path, file.size || 0, 'download', { staged: stagedDownloadMode, account: queuedTarget.account });
         recordQueueDescriptor(id, {
           direction: 'download',
           local_path: remoteDownloadTarget(frozenLocalPath, file.name),
@@ -17631,7 +18170,7 @@ const App: React.FC = () => {
           filename: file.name,
           size: file.size || 0,
           is_folder: !!file.is_dir,
-        });
+        }, queuedTarget);
         registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -17764,25 +18303,13 @@ const App: React.FC = () => {
           if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
             const reconnected = await attemptBatchReconnect();
             if (!reconnected) {
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               i--;
               continue;
             }
           } else {
             // Non-network consecutive errors (rate_limit, unknown): pause and wait
-            const decision = await waitForBatchResume(i);
-            if (decision === 'cancel') {
-              for (let j = i; j < queueItems.length; j++) {
-                transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-              }
-              break;
-            }
+            if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
             circuitBreaker.reset();
             i--;
             continue;
@@ -17968,7 +18495,7 @@ const App: React.FC = () => {
         } catch (err) {
           notify.error(t('toast.deleteFail'), String(err));
         }
-      } else if (isGitHubRepoMode && batchCommitMessage) {
+      } else if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(currentRemotePath)) {
         const resolvedFiles = names
           .map(name => remoteFiles.find(f => f.name === name))
           .filter(Boolean) as RemoteFile[];
@@ -18739,7 +19266,7 @@ const App: React.FC = () => {
       {
         label: t('contextMenu.properties'), icon: <Info size={14} />, action: () => openRemoteProperties('general')
       },
-      { actionId: 'delete', label: ['zohoworkdrive', 'opendrive', 'jottacloud'].includes(currentProtocol || '') ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive'].includes(currentProtocol || '') },
+      { actionId: 'delete', label: ['zohoworkdrive', 'opendrive', 'jottacloud', 'dosya'].includes(currentProtocol || '') ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive', 'dosya'].includes(currentProtocol || '') },
       // Jottacloud: Delete now does soft-delete (Trash mountpoint) via the trait,
       // so the separate "Move to Trash" item was a second button doing exactly
       // the same call; the entry above carries the honest label instead (#397).
@@ -19189,6 +19716,7 @@ const App: React.FC = () => {
               case 'webdav': return 'Nextcloud';
               case 'kdrive': return 'kDrive';
               case 'drime': return 'Drime';
+              case 'dosya': return 'Dosya';
               case 'azure': return 'Azure Blob';
               case 's3': return 'S3';
               default: return currentProtocol?.toUpperCase() || 'Provider';
@@ -19421,7 +19949,8 @@ const App: React.FC = () => {
     // GitHub: View on GitHub, Copy Raw URL, File History
     if (currentProtocol === 'github' && currentServer) {
       const [ghOwner, ghRepo] = (currentServer || '').split('/');
-      if (ghOwner && ghRepo) {
+      const links = githubLinks(`${ghOwner}/${ghRepo}`, file, inOpenCryptFolder(file.path));
+      if (ghOwner && ghRepo && links) {
         // Resolve branch asynchronously in each action via github_get_info
         const getGhBranch = async (): Promise<string> => {
           try {
@@ -19436,19 +19965,16 @@ const App: React.FC = () => {
           label: t('github.viewOnGithub') || 'View on GitHub',
           icon: <ExternalLink size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/blob/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).view);
           },
           divider: true,
         });
-        items.push({
+        // GitHub serves the raw content of a file only.
+        if (!file.is_dir) items.push({
           label: t('github.copyRawUrl') || 'Copy Raw URL',
           icon: <Link2 size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            const url = `https://raw.githubusercontent.com/${ghOwner}/${ghRepo}/${ghBranch}/${filePath}`;
+            const url = links(await getGhBranch()).raw;
             try {
               await copyText(url);
               notify.success(t('github.rawUrlCopied'));
@@ -19461,9 +19987,7 @@ const App: React.FC = () => {
           label: t('github.fileHistory') || 'File History',
           icon: <History size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/commits/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).history);
           },
         });
       }
@@ -19676,6 +20200,7 @@ const App: React.FC = () => {
             userPartitionsUnreadable?: number;
             userPartitionsBackupPath?: string;
             sqliteDbsFailed?: string[];
+            sqliteDbsNotKept?: { name: string; detail: string }[];
             securityReset?: { name: string; keys: string[] }[];
             securityResetFailed?: number;
             securityResetQuarantine?: string;
@@ -21567,7 +22092,7 @@ const App: React.FC = () => {
     // drives them. Everything else (confirm/input/host-key/2FA/overwrite/
     // vault/locked overlay) still blocks agent control.
     blocked: !!confirmDialog || !!inputDialog || hostKeyDialog.visible || !!twoFactorPrompt?.open ||
-      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools,
+      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools || trashWindowOpen,
     view: showSettingsPanel || showVaultPanel ? 'other' : showConnectionScreen ? 'servers' : 'files',
     connected: isConnected,
     activeSessionId,
@@ -21582,9 +22107,9 @@ const App: React.FC = () => {
         selection: selectedLocalFiles2, entriesCount: localFiles2.length } } : {}),
     },
     queue: {
-      active: transferQueue.items.filter(item => item.status === 'transferring').length,
-      pending: transferQueue.items.filter(item => item.status === 'pending').length,
-      failed: transferQueue.items.filter(item => item.status === 'error').length,
+      active: transferQueue.visibleItems.filter(item => item.status === 'transferring').length,
+      pending: transferQueue.visibleItems.filter(item => item.status === 'pending').length,
+      failed: transferQueue.visibleItems.filter(item => item.status === 'error').length,
     },
     // Safe Settings projection: live general preferences from useSettings
     // (allowlisted keys only) and the public AI blob projection. The locked
@@ -21683,6 +22208,9 @@ const App: React.FC = () => {
 
   return (
     <>
+      {leaveQuestion && !windowLocked && (
+        <GuardedCloseConfirm kind="dirty" onKeep={() => leaveQuestion.answer(false)} onConfirm={() => leaveQuestion.answer(true)} />
+      )}
       {lockNow.error && !isAppLocked && accountLockState !== 'needed' && <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />}
       {/* Lock Screen - shown when app is locked with master password */}
       {isAppLocked && (masterPasswordSet || autoKeyringTotpRequired) && (
@@ -21789,8 +22317,8 @@ const App: React.FC = () => {
           onShowMountManager={() => setShowMountManager({})}
           onUsersChanged={() => setServersRefreshKey(k => k + 1)}
           masterPasswordSet={masterPasswordSet}
-          onLockApp={() => { void lockNow.lock('vault'); }}
-          onLockAccount={() => lockNow.lock('account')}
+          onLockApp={() => { void lockFromWindow('vault'); }}
+          onLockAccount={() => lockFromWindow('account')}
           lockBusy={lockNow.busy}
           onSetupMasterPassword={() => setShowMasterPasswordSetup(true)}
           onRefresh={() => { if (isConnected) loadRemoteFiles(); loadLocalFiles(currentLocalPath); }}
@@ -22088,7 +22616,7 @@ const App: React.FC = () => {
         )}
 
         <TransferQueue
-          items={transferQueue.items}
+          items={transferQueue.visibleItems}
           isVisible={transferQueue.isVisible}
           onToggle={transferQueue.toggle}
           onClear={transferQueue.clear}
@@ -22096,6 +22624,7 @@ const App: React.FC = () => {
           onStopAll={cancelTransfer}
           forceStopMode={isForceStopMode}
           onRemoveItem={transferQueue.removeItem}
+          canRetryItem={(id: string) => retryCallbacksRef.current.has(id)}
           onRetryItem={async (id: string) => {
             const stops = stopCountRef.current;
             const unlocks = unlockCount();
@@ -22112,9 +22641,10 @@ const App: React.FC = () => {
               void resumeRestoredTransfers([id]);
               return;
             }
-            transferQueue.retryItem(id);
             const cb = retryCallbacksRef.current.get(id);
-            if (cb) cb();
+            if (!cb) return;
+            transferQueue.retryItem(id);
+            cb();
           }}
           onStartItem={transferQueue.startStaged}
           onStartAll={transferQueue.startAll}
@@ -22132,22 +22662,23 @@ const App: React.FC = () => {
             // TQ-7c: drop restored pending items + descriptors + callbacks.
             // Journal rewrite follows via the existing persist effect (or
             // clear eagerly when the queue will be empty).
-            const beforeCount = transferQueue.items.length;
+            const beforeCount = transferQueue.visibleItems.length;
             const removed = transferQueue.discardRestored();
             for (const id of removed) {
               journalDescriptorsRef.current.delete(id);
               retryCallbacksRef.current.delete(id);
             }
-            if (removed.length > 0 && removed.length === beforeCount) {
-              void invoke('clear_transfer_queue_journal_cmd').catch(() => undefined);
+            const { account } = transferQueue;
+            if (removed.length > 0 && removed.length === beforeCount && account !== undefined && journalHydratedRef.current.has(account)) {
+              void invoke('clear_transfer_queue_journal_cmd', { account, created: journalHydratedRef.current.get(account) }).catch(() => undefined);
             }
           }}
         />
-        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} onClose={contextMenu.hide} />}
+        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} transferRunning={overlayLockBlocked} onClose={contextMenu.hide} />}
         {settings.showTransferProgress !== false && (
           <TransferToastContainer
-            onToggleQueue={transferQueue.items.length > 0 ? transferQueue.toggle : undefined}
-            queueOpen={transferQueue.isVisible && transferQueue.items.length > 0}
+            onToggleQueue={transferQueue.visibleItems.length > 0 ? transferQueue.toggle : undefined}
+            queueOpen={transferQueue.isVisible && transferQueue.visibleItems.length > 0}
           />
         )}
         <GlobalTooltip />
@@ -22241,6 +22772,7 @@ const App: React.FC = () => {
         <RemoteSyncResultDialog
           report={remoteSyncResult?.report ?? null}
           localLocal={remoteSyncResult?.localLocal ?? false}
+          leftOut={remoteSyncResult?.leftOut}
           onClose={() => setRemoteSyncResult(null)}
         />
 
@@ -22330,6 +22862,7 @@ const App: React.FC = () => {
             branch={gitHubCommitDialog.branch}
             writeMode={gitHubCommitDialog.writeMode}
             workingBranch={gitHubCommitDialog.workingBranch}
+            encrypted={gitHubCommitDialog.files.some(file => inOpenCryptFolder(file.remote))}
             onCommit={gitHubCommitDialog.onCommit}
             onCancel={gitHubCommitDialog.onCancel || (() => setGitHubCommitDialog(null))}
           />
@@ -22929,15 +23462,8 @@ const App: React.FC = () => {
               passwordForm: details.passwordForm,
               saltForm: details.saltForm,
             })}
-            onLocked={() => {
-              setRcloneCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined);
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {showAeroCryptUnlock && (
@@ -22957,15 +23483,8 @@ const App: React.FC = () => {
               keyfilePath: details.keyfilePath || null,
               useDefaultSalt: details.useDefaultSalt || null,
             })}
-            onLocked={() => {
-              setAeroCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined);
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {badgeRecoveryKit && (
@@ -23265,6 +23784,14 @@ const App: React.FC = () => {
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
         )}
+        {showDosyaTrash && dosyaTrashOwner && dosyaTrashOwner.sessionId === activeSessionId && (
+          <DosyaTrashManager
+            key={dosyaTrashOwner.generation}
+            generation={dosyaTrashOwner.generation}
+            onClose={() => setShowDosyaTrash(false)}
+            onRefreshFiles={() => loadRemoteFiles(undefined, true)}
+          />
+        )}
         {showAzureTrash && (
           <AzureTrashManager
             onClose={() => setShowAzureTrash(false)}
@@ -23427,10 +23954,12 @@ const App: React.FC = () => {
           {/* IntroHub stays mounted across connect/disconnect so the saved
               servers list is already rendered when the user comes back via
               the Home button or '+' tab. Hidden via CSS when a session is in
-              the foreground: zero remount = zero flash of the empty state. */}
+              the foreground: zero remount = zero flash of the empty state.
+              Only another account mounts it anew (see `windowMount`). */}
           <div className={showConnectionScreen ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
             <IntroHub
               visible={showConnectionScreen}
+              key={windowMount}
               vaultReady={vaultBootComplete && !isAppLocked && !showMasterPasswordSetup}
               registerProfileConnector={registerProfileConnector}
               connectionParams={connectionParams}
@@ -23558,6 +24087,13 @@ const App: React.FC = () => {
                     setCryptOverlayOwner({ savedServerId: savedOverlaySavedId, sessionId: null });
                     markSessionOverlayKind({ savedServerId: savedOverlaySavedId }, savedOverlayHint.kind, savedOverlayHint.anchor);
                     if (savedOverlayHint.opensOutside) {
+                      const closedFolder = savedOverlayHint.anchor;
+                      try {
+                        await connectScope.step(() => closeOverlayFolder(closedFolder, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      } catch (error) { connectScope.assert();
+                        notify.error(t('connection.connectionFailed'), String(error));
+                        return 'failed' as const;
+                      }
                       const listedPath = (savedOauthResp as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || savedOauthResp?.current_path || savedOauthInitialPath;
                       overlaySuppressedRef.current = false;
                       setRemoteFiles(savedOauthResp?.files ?? []);
@@ -23641,6 +24177,8 @@ const App: React.FC = () => {
                         ? 'ImageKit'
                       : normalizedParams.protocol === 'uploadcare'
                         ? 'Uploadcare'
+                      : normalizedParams.protocol === 'dosya'
+                        ? `Dosya ${normalizedParams.options?.bucket || ''}`.trim()
                         : normalizedParams.protocol === 'koofr'
                           ? `Koofr ${normalizedParams.username}`
                         : normalizedParams.protocol === 'opendrive'
@@ -23829,6 +24367,9 @@ const App: React.FC = () => {
                       overlayReloadedVaultRef.current = null;
                       setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
                       markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
+                      if (overlayHint.opensOutside) {
+                        await connectScope.step(() => closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      }
                     }
                     if (overlayHint && overlaySavedId && !overlayHint.opensOutside) {
                       overlaySuppressedRef.current = true;
@@ -24247,12 +24788,12 @@ const App: React.FC = () => {
                       <button
                         data-testid={TID.toolbarCancelAll}
                         onClick={cancelTransfer}
-                        disabled={!syncPreflightPending && !remoteSyncRunningRef.current && !syncCancelling && !isForceStopMode && !hasActiveTransfer && !hasQueueActivity}
+                        disabled={!syncPreflightPending && !remoteSyncRunningRef.current && !syncCancelling && !isForceStopMode && !hasActiveTransfer && !hasOwnQueueActivity}
                         className={`px-3 py-1.5 rounded-lg text-sm flex items-center gap-1.5 transition-all ${syncCancelling
                           ? 'bg-red-500 text-white shadow-sm cursor-wait'
                           : isForceStopMode
                             ? 'bg-orange-500 hover:bg-orange-600 text-white shadow-sm hover:shadow-md animate-pulse'
-                            : (syncPreflightPending || remoteSyncRunningRef.current || hasActiveTransfer || hasQueueActivity)
+                            : (syncPreflightPending || remoteSyncRunningRef.current || hasActiveTransfer || hasOwnQueueActivity)
                               ? 'bg-red-500 hover:bg-red-600 text-white shadow-sm hover:shadow-md animate-pulse'
                               : 'bg-gray-200 dark:bg-gray-600 text-gray-400 dark:text-gray-500 cursor-not-allowed'
                           }`}
@@ -24481,51 +25022,15 @@ const App: React.FC = () => {
                         Overlays Path (where names encrypt/decrypt). When the cwd
                         is outside the scope we swap it for an 'Overlays Path' nav
                         button below that jumps back into the encrypted anchor. */}
-                    {overlayBadgeKind && overlayInScope && (() => {
-                      const isAero = overlayBadgeKind === 'aerocrypt';
-                      const label = isAero ? 'AEROCRYPT' : 'RCLONE CRYPT';
-                      const litCls = isAero
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-500 border-emerald-500/30'
-                        : 'bg-blue-500/20 hover:bg-blue-500/30 text-blue-500 border-blue-500/30';
-                      const greyCls = 'bg-gray-400/15 text-gray-400 border-gray-400/30';
-                      // CWP-20B 'outside': overlay unlocked but the current path is
-                      // outside its bound scope, i.e. this folder is plaintext.
-                      // Amber dim distinguishes it from 'locked' (vault locked).
-                      const outsideCls = 'bg-amber-500/15 text-amber-500 border-amber-500/30';
-                      const stateCls = overlayBadgeState === 'active'
-                        ? `${litCls} cursor-pointer`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${greyCls} animate-pulse cursor-wait`
-                          : overlayBadgeState === 'outside'
-                            ? `${outsideCls} hover:bg-amber-500/25 cursor-pointer`
-                            : `${greyCls} hover:bg-gray-400/25 cursor-pointer`;
-                      const iconCls = overlayBadgeState === 'active'
-                        ? (isAero ? 'text-emerald-400' : 'text-blue-400')
-                        : overlayBadgeState === 'outside'
-                          ? 'text-amber-500'
-                          : 'text-gray-400';
-                      const title = overlayBadgeState === 'active'
-                        ? `${label} · ${t('aerocrypt.lock')}`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${label} · …`
-                          : overlayBadgeState === 'outside'
-                            ? `${label} · ${t('aerocrypt.outsideScope')}`
-                            : `${label} · ${t('aerocrypt.unlock')}`;
-                      return (
-                        <button
-                          type="button"
-                          disabled={overlayBadgeState === 'decrypting'}
-                          onClick={toggleActiveCryptOverlay}
-                          onContextMenu={showCryptBadgeMenu}
-                          className={`flex-shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${stateCls}`}
-                          title={title}
-                          aria-label={title}
-                        >
-                          <Lock size={11} className={iconCls} />
-                          {label}
-                        </button>
-                      );
-                    })()}
+                    {overlayBadgeKind && overlayInScope && (
+                      <CryptOverlayBadge
+                        kind={overlayBadgeKind}
+                        state={overlayBadgeState}
+                        lockBlocked={overlayLockBlocked}
+                        onToggle={toggleActiveCryptOverlay}
+                        onMenu={showCryptBadgeMenu}
+                      />
+                    )}
                     {/* EF-02: overlay armed but the cwd is OUTSIDE the Overlays
                         Path — offer a one-click jump into the encrypted anchor
                         (crypt-aware nav, mirroring the BreadcrumbBar onNavigate
@@ -24623,6 +25128,28 @@ const App: React.FC = () => {
                         opendrive: () => setShowOpenDriveTrash(true),
                         yandexdisk: () => setShowYandexTrash(true),
                         kdrive: () => setShowKDriveTrash(true),
+                        dosya: async () => {
+                          // The backend connection this panel lists from; the
+                          // trash commands refuse once another one holds the slot.
+                          // Read only while the backend serves this tab: during a
+                          // switch back it still holds the other connection.
+                          const notServing = () => notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          if (!backendServesLiveTab()) { notServing(); return; }
+                          const target = snapshotQueuedTarget();
+                          const sessionId = activeSessionId;
+                          const seq = ++dosyaTrashOpenSeqRef.current;
+                          let generation: number;
+                          try {
+                            generation = await invoke<number>('provider_connection_generation');
+                          } catch (e) {
+                            if (seq === dosyaTrashOpenSeqRef.current) notify.error(t('common.failed'), String(e));
+                            return;
+                          }
+                          if (seq !== dosyaTrashOpenSeqRef.current) return;
+                          if (queuedTargetProblem(target)) { notServing(); return; }
+                          setDosyaTrashOwner({ sessionId, generation });
+                          setShowDosyaTrash(true);
+                        },
                         // pcloud: disabled: pCloud refuses its trash endpoints to OAuth
                         // access tokens. Verified live against a real account: listfolder
                         // returns result 0 while trash_list returns result 1000 "Log in
@@ -24681,7 +25208,11 @@ const App: React.FC = () => {
                       }
                       return handler ? (
                         <button
-                          onClick={handler}
+                          onClick={() => {
+                            // During a switch the backend still holds the other connection.
+                            if (backendServesLiveTab()) handler();
+                            else notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          }}
                           className="flex-shrink-0 p-1.5 rounded text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
                           title={t('contextMenu.viewTrash')}
                         >
@@ -25699,6 +26230,7 @@ const App: React.FC = () => {
 
         {/* DevTools V2 - Responsive Column Layout (at bottom, below ActivityLog) */}
         <DevToolsV2
+          key={windowMount}
           isOpen={devToolsOpen}
           registerGuiTools={registerGuiTools}
           onGuiToolsState={setGuiToolsState}
@@ -25766,7 +26298,7 @@ const App: React.FC = () => {
                 protocol={getActiveProviderProtocol()}
               />
             ) : undefined}
-            security={isConnected ? connectionSecurity(liveConnectionParams) : undefined}
+            security={isConnected ? connectionSecurity(liveConnectionParams, overlayVaultLit && overlayInScope) : undefined}
             serverInfo={isConnected ? (() => {
               // Protocol of the live connection
               const activeSession = sessions.find(s => s.id === activeSessionId);
@@ -25825,7 +26357,7 @@ const App: React.FC = () => {
             cloudSyncing={cloudSyncing}
             cloudStopping={cloudStopping}
             transferQueueActive={transferQueue.hasActiveTransfers}
-            transferQueueCount={transferQueue.items.length}
+            transferQueueCount={transferQueue.visibleItems.length}
             onToggleTransferQueue={transferQueue.toggle}
             transferToastActive={hasActiveTransfer || transferQueue.hasActiveTransfers}
             onReopenTransferToast={toggleTransferToast}

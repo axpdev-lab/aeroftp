@@ -17,7 +17,7 @@ import {
 } from '../utils/transferQueueJournal';
 import { translationsInEveryLanguage } from '../i18n/I18nContext';
 
-const LOCALES = import.meta.glob<{ translations: { transfer: { cancelledByUser: string } } }>(
+const LOCALES = import.meta.glob<{ translations: { transfer: { cancelledByUser: string; restoredRowsRefused: string } } }>(
     '../i18n/locales/*.json',
     { eager: true, import: 'default' },
 );
@@ -58,7 +58,7 @@ describe('a stopped row, in every language', () => {
         let items = [row('stopped'), row('failed')];
         items = cancelTransfer(items, 'stopped', label);
         items = updateTransferStatus(items, 'failed', 'error', undefined, 'Connection reset');
-        const { next, ids } = retryAllFailed(items);
+        const { next, ids } = retryAllFailed(items, () => true);
         expect(ids).toEqual(['failed']);
         expect(next.find(item => item.id === 'stopped')).toMatchObject({ status: 'error', error: label, cancelled: true });
     });
@@ -78,13 +78,41 @@ describe('a stopped row, in every language', () => {
     });
 });
 
+// The notice said that no file was changed, which only the restore can promise:
+// a transfer the older build left half way may have left half a file.
+describe('the notice about rows that were not restored', () => {
+    const notice = (language: string) => LOCALES[`../i18n/locales/${language}.json`].translations.transfer.restoredRowsRefused;
+
+    it('warns of a file left incomplete', () => {
+        expect(notice('en')).toContain('incomplete');
+        expect(notice('en')).not.toContain('No file was changed');
+        expect(notice('it')).toContain('incompleto');
+    });
+
+    // A profile saved in two accounts leaves the server known and the owner not.
+    it('names the account beside the server', () => {
+        expect(notice('en')).toContain('server or account');
+        expect(notice('it')).toContain('server o account');
+    });
+
+    // CodeRabbit on #1796: the rows can be of this version too, queued without an account.
+    it('does not say that an earlier version left them', () => {
+        expect(notice('en')).not.toContain('version');
+        expect(notice('it')).not.toContain('version');
+    });
+
+    it('keeps the count in every language', () => {
+        for (const { language } of LABELS) expect(notice(language).split('{count}'), language).toHaveLength(2);
+    });
+});
+
 describe('Stop and Stop all', () => {
     it('mark the rows they stop, and Retry all failed skips them', () => {
         const pending = { ...row('p'), status: 'pending' as const };
         const done = { ...row('d'), status: 'completed' as const };
         const stopped = stopItems([pending, row('t'), done], ['pending', 'transferring'], 'Stopped by user');
         expect(stopped.map(item => item.cancelled)).toEqual([true, true, undefined]);
-        expect(retryAllFailed(stopped).ids).toEqual([]);
+        expect(retryAllFailed(stopped, () => true).ids).toEqual([]);
     });
 
     it('a row that already settled keeps its outcome', () => {

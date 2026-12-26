@@ -1366,6 +1366,11 @@ impl ProviderDownloadExecutor {
         let file_transfer_id = entry.id.clone();
         self.emit_download_start(&entry, &file_transfer_id);
 
+        let destination = std::path::PathBuf::from(&entry.local_path);
+        if crate::providers::seen_local::check(&destination).is_err() {
+            return self.failed_download(entry, DownloadAttemptFailure::LocalChanged);
+        }
+
         let retry_policy = self.runtime_settings.retry_policy();
         let mut last_error = DownloadAttemptFailure::Text(String::new());
 
@@ -1409,6 +1414,12 @@ impl ProviderDownloadExecutor {
                 }
                 Err(error) => {
                     last_error = error;
+                    if crate::providers::seen_local::was_refused(&destination)
+                        && !last_error.is_cancellation()
+                    {
+                        last_error = DownloadAttemptFailure::LocalChanged;
+                        break;
+                    }
                     // The next attempt forgets a refusal inside the provider.
                     source_refused |= provider.download_was_refused();
                     if attempt_is_over(self.cancel_token.is_cancelled(), &last_error) {
@@ -1430,6 +1441,7 @@ impl ProviderDownloadExecutor {
             }
         }
 
+        crate::providers::seen_local::left_in_part(&destination).await;
         self.failed_download(entry, last_error)
     }
 
@@ -1748,6 +1760,9 @@ enum DownloadAttemptFailure {
     Provider(crate::providers::ProviderError),
     TimedOut(u64),
     Cancelled,
+    /// The file at the destination was saved after the comparison
+    /// ([`crate::providers::seen_local`]): it stays, and no attempt helps.
+    LocalChanged,
     /// Text with no typed error behind it (no worker, no provider, a
     /// segmented reading): its class only, never an owner change.
     Text(String),
@@ -1760,6 +1775,7 @@ impl DownloadAttemptFailure {
             Self::Provider(error) => error.to_string(),
             Self::TimedOut(seconds) => format!("Download timed out after {seconds} seconds"),
             Self::Cancelled => "Transfer cancelled by user".into(),
+            Self::LocalChanged => crate::providers::seen_local::CHANGED.into(),
             Self::Text(text) => text.clone(),
         }
     }
@@ -1775,7 +1791,7 @@ impl DownloadAttemptFailure {
                     != crate::transfer_dag::error::RetryDirective::Never
             }
             Self::TimedOut(_) => true,
-            Self::Cancelled => false,
+            Self::Cancelled | Self::LocalChanged => false,
             Self::Text(text) => crate::sync::classify_sync_error(text, Some(path)).retryable,
         }
     }
@@ -1805,6 +1821,11 @@ impl DownloadAttemptFailure {
                 format!("Download timed out after {seconds} seconds"),
                 true,
             ),
+            Self::LocalChanged => TransferFailure::new(
+                crate::transfer_domain::TransferFailureKind::LocalIo,
+                crate::providers::seen_local::CHANGED,
+                false,
+            ),
             Self::Text(text) => TransferFailure::from_transfer_error(
                 &crate::transfer_dag::TransferError::from_untrusted_text(text),
             ),
@@ -1819,9 +1840,22 @@ enum UploadAttemptFailure {
     Provider(crate::providers::ProviderError),
     TimedOut(u64),
     Cancelled,
+    /// Stopped or timed out once the provider had asked the server to end the
+    /// upload: the file may be there.
+    Unconfirmed,
 }
 
 impl UploadAttemptFailure {
+    /// Whether the file may be stored whatever stopped the upload, so a Stop
+    /// does not make it a plain cancellation.
+    fn is_unconfirmed(&self) -> bool {
+        match self {
+            Self::Unconfirmed => true,
+            Self::Provider(error) => crate::providers::was_applied(error),
+            Self::TimedOut(_) | Self::Cancelled => false,
+        }
+    }
+
     fn into_failure(self) -> TransferFailure {
         use crate::providers::ProviderError;
         let (mut failure, uncertain) = match self {
@@ -1831,6 +1865,11 @@ impl UploadAttemptFailure {
                     "Transfer cancelled by user",
                     false,
                 );
+            }
+            Self::Unconfirmed => {
+                let kind = crate::transfer_domain::TransferFailureKind::SessionUnconfirmed;
+                let message = crate::transfer_domain::user_facing_transfer_failure_message(&kind);
+                return TransferFailure::new(kind, message, false);
             }
             Self::Provider(error) => {
                 // Preserve typed redaction for permanent refusals. Classification
@@ -2011,7 +2050,7 @@ impl ProviderUploadExecutor {
                 TransferOutcome::Success
             }
             Err(error) => {
-                if self.cancel_token.is_cancelled() {
+                if self.cancel_token.is_cancelled() && !error.is_unconfirmed() {
                     return self.failed_upload(entry, "Transfer cancelled by user".into());
                 }
                 self.emit_upload_failure(entry, error.into_failure())
@@ -2123,7 +2162,8 @@ impl ProviderUploadExecutor {
                     fallback_reason: None,
                 });
             }));
-        let upload_fut = tokio::time::timeout(Duration::from_secs(eff_timeout), async {
+        provider.forget_finish();
+        let upload = async {
             if self.no_clobber {
                 provider
                     .upload_if_absent(&local_path, &remote_path, progress)
@@ -2131,8 +2171,12 @@ impl ProviderUploadExecutor {
             } else {
                 provider.upload(&local_path, &remote_path, progress).await
             }
-        });
-        tokio::select! {
+        };
+        let upload_fut = tokio::time::timeout(
+            Duration::from_secs(eff_timeout),
+            crate::providers::commit_message::with(commit_message.as_deref(), upload),
+        );
+        let outcome = tokio::select! {
             biased;
             _ = cancel_race.cancelled() => Err(UploadAttemptFailure::Cancelled),
             res = upload_fut => match res {
@@ -2141,6 +2185,14 @@ impl ProviderUploadExecutor {
                 Ok(Err(error))=>Err(UploadAttemptFailure::Provider(error)),
                 Err(_) => Err(UploadAttemptFailure::TimedOut(eff_timeout)),
             },
+        };
+        match outcome {
+            Err(UploadAttemptFailure::Cancelled | UploadAttemptFailure::TimedOut(_))
+                if provider.finish_was_in_flight() =>
+            {
+                Err(UploadAttemptFailure::Unconfirmed)
+            }
+            outcome => outcome,
         }
     }
 
@@ -3790,6 +3842,10 @@ mod tests {
         cancel_during_prepare: Option<CancellationToken>,
         cancel_after_commit: Option<CancellationToken>,
         managed: bool,
+        /// The finish mark of the provider, left up by the upload before.
+        finish_in_flight: bool,
+        /// Whether what this upload commits is its finish, which raises it.
+        ends_with_a_finish: bool,
     }
 
     /// What the fake's `stat` does when it has no scripted ranges.
@@ -4009,6 +4065,7 @@ mod tests {
                     script.disconnected = false;
                 }
                 script.committed += 1;
+                script.finish_in_flight |= script.ends_with_a_finish;
                 if let Some(cancel) = &script.cancel_after_commit {
                     cancel.cancel();
                     std::future::pending::<()>().await;
@@ -4021,6 +4078,16 @@ mod tests {
                 }
             }
             Ok(())
+        }
+        fn finish_was_in_flight(&self) -> bool {
+            self.upload_script
+                .as_ref()
+                .is_some_and(|script| script.finish_in_flight)
+        }
+        fn forget_finish(&mut self) {
+            if let Some(script) = &mut self.upload_script {
+                script.finish_in_flight = false;
+            }
         }
         fn supports_upload_if_absent(&self) -> bool {
             true
@@ -5034,6 +5101,35 @@ mod tests {
         }
     }
 
+    /// A download that follows a comparison fails at once on a file saved since,
+    /// with nothing read; one the user asked for replaces the file as always.
+    #[tokio::test]
+    async fn a_file_saved_after_the_comparison_is_kept_by_the_executor() {
+        use crate::providers::seen_local::{expect, SeenLocal, CHANGED};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.bin");
+        std::fs::write(&local, b"compared").unwrap();
+        let held = expect(&local, SeenLocal::now(&local));
+        std::fs::write(&local, b"saved by the user").unwrap();
+        let run = || {
+            let provider = FlakyDownloadProvider::fail_first(0);
+            retry_download_executor(provider, 2, CancellationToken::new())
+        };
+        let executor = run();
+        match executor.execute(retry_entry(dir.path())).await {
+            TransferOutcome::Failed(failure) => {
+                assert_eq!(failure.message, CHANGED);
+                assert!(!failure.retryable, "the same download is refused again");
+            }
+            other => panic!("the saved file was replaced: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&local).unwrap(), b"saved by the user");
+        drop(held);
+        let outcome = run().execute(retry_entry(dir.path())).await;
+        assert!(matches!(outcome, TransferOutcome::Success), "{outcome:?}");
+        assert_eq!(std::fs::read(&local).unwrap(), b"ok", "asked by the user");
+    }
+
     /// One injected failure then success: exactly one retry is metered, and
     /// the count is consumed on read so it cannot be double counted.
     #[tokio::test]
@@ -5314,6 +5410,109 @@ mod tests {
                 executor.take_transfer_attempts("flaky"),
                 (when != "before").then_some(1)
             );
+        }
+    }
+
+    /// A Stop or a timeout after the provider asked the server to end the
+    /// upload: the file may be there, so it is neither cancelled nor a plain
+    /// timeout. A Stop before the upload starts, or while its provider prepares
+    /// the file as an overlay does, is a cancellation, whatever the upload
+    /// before it left behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_upload_stopped_while_it_ends_is_unconfirmed() {
+        use crate::transfer_domain::TransferFailureKind;
+        for when in ["stop", "timeout", "before", "prepare"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = CancellationToken::new();
+            let mut provider = FlakyDownloadProvider::fail_first(0);
+            provider.upload_script = Some(UploadScript {
+                cancel_after_commit: (when == "stop").then(|| cancel.clone()),
+                stall_after_commit: when == "timeout",
+                disconnected: when == "prepare",
+                cancel_during_prepare: (when == "prepare").then(|| cancel.clone()),
+                finish_in_flight: true,
+                ends_with_a_finish: true,
+                ..UploadScript::default()
+            });
+            let executor = retry_upload_executor(cancel.clone());
+            let entry = retry_entry(dir.path());
+            if when == "before" {
+                // Straight to the attempt: the check at the start would see it.
+                cancel.cancel();
+                let attempt = executor
+                    .upload_attempt(&mut provider, &entry, "flaky", 2)
+                    .await;
+                assert!(matches!(attempt, Err(UploadAttemptFailure::Cancelled)));
+                assert_eq!(provider.upload_calls, 0);
+                continue;
+            }
+            let outcome = executor.execute_with_provider(entry, &mut provider).await;
+            let TransferOutcome::Failed(failure) = outcome else {
+                panic!("{when}: {outcome:?}");
+            };
+            let expected = match when {
+                "prepare" => TransferFailureKind::Cancelled,
+                _ => TransferFailureKind::SessionUnconfirmed,
+            };
+            assert_eq!(failure.kind, expected, "{when}: {failure:?}");
+            assert!(!failure.retryable, "{when}");
+            assert_eq!(provider.upload_calls, 1, "{when}");
+        }
+    }
+
+    /// The same through each overlay, which prepares the file and hands it to
+    /// the provider inside: the mark is read there, and one an earlier upload
+    /// left is taken away there before the next starts.
+    #[tokio::test]
+    async fn an_upload_through_an_overlay_reads_the_mark_of_its_provider() {
+        use crate::transfer_domain::TransferFailureKind;
+        for overlay in ["crypt", "compress"] {
+            for ends_with_a_finish in [true, false] {
+                let case = format!("{overlay}, asked to end: {ends_with_a_finish}");
+                let dir = tempfile::tempdir().unwrap();
+                let entry = retry_entry(dir.path());
+                std::fs::write(&entry.local_path, b"ok").unwrap();
+                let cancel = CancellationToken::new();
+                let mut inner = FlakyDownloadProvider::fail_first(0);
+                inner.upload_script = Some(UploadScript {
+                    cancel_after_commit: Some(cancel.clone()),
+                    finish_in_flight: true,
+                    ends_with_a_finish,
+                    ..UploadScript::default()
+                });
+                let inner = Box::new(inner);
+                let mut provider: Box<dyn StorageProvider> = match overlay {
+                    "crypt" => Box::new(crate::crypt_overlay_provider::CryptOverlayProvider::new(
+                        inner,
+                        crate::crypt_overlay_provider::OverlayKeys::AeroCrypt {
+                            master_key: [7; 32],
+                            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([7; 32]),
+                        },
+                        "/",
+                    )),
+                    _ => Box::new(
+                        crate::compress_overlay_provider::CompressOverlayProvider::new(inner, 3),
+                    ),
+                };
+                assert!(provider.finish_was_in_flight(), "{case}: an earlier one");
+                let outcome = retry_upload_executor(cancel)
+                    .execute_with_provider(entry, provider.as_mut())
+                    .await;
+                let TransferOutcome::Failed(failure) = outcome else {
+                    panic!("{case}: {outcome:?}");
+                };
+                let expected = match ends_with_a_finish {
+                    true => TransferFailureKind::SessionUnconfirmed,
+                    false => TransferFailureKind::Cancelled,
+                };
+                assert_eq!(failure.kind, expected, "{case}: {failure:?}");
+                assert!(!failure.retryable, "{case}");
+                assert_eq!(
+                    provider.finish_was_in_flight(),
+                    ends_with_a_finish,
+                    "{case}"
+                );
+            }
         }
     }
 

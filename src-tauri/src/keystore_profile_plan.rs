@@ -18,7 +18,13 @@ use zeroize::Zeroizing;
 /// Fields that change on every connection. A profile that differs only here
 /// is not a change worth a decision, and the local copy (the more recent one
 /// on this machine) is kept.
-const VOLATILE_FIELDS: &[&str] = &["lastConnected", "lastQuota"];
+const VOLATILE_FIELDS: &[&str] = &[
+    "lastConnected",
+    "lastQuota",
+    "lastQuotaStatus",
+    "lastBucketEncryption",
+    "lastConnectionError",
+];
 
 /// Fields whose values are shown in the preview. Everything else is listed by
 /// name only: icons are large data URLs, and `options` can carry anything a
@@ -854,6 +860,53 @@ mod tests {
         let out = apply(&connected, &keep, &reviewed, &mut || unreachable!()).unwrap();
         assert_eq!(out.profiles[0]["lastConnected"], "2026-09-29T10:00:00Z");
         assert_eq!(out.profiles[1]["lastQuota"]["used"], 10);
+    }
+
+    /// A connection in the background writes `field` between the preview and
+    /// the import: the reviewed decisions still apply, the newer value stays,
+    /// and the field alone is no change to review.
+    fn a_background_write_keeps_the_decisions_valid(field: &str, value: Value) {
+        let reviewed = fp(&inputs(true));
+        let keep = [ProfileDecisionInput {
+            id: "srv_b".into(),
+            decision: ProfileDecision::Reject,
+            copy_name: None,
+        }];
+        let mut connected = inputs(true);
+        connected.local[1][field] = value.clone();
+        assert!(
+            validate(&connected, &keep, &reviewed).is_ok(),
+            "{field}: a background connect invalidated the reviewed decisions"
+        );
+        let out = apply(&connected, &keep, &reviewed, &mut || unreachable!()).unwrap();
+        assert_eq!(out.profiles[1][field], value);
+        let before = json!({"id": "srv_x"});
+        let after = json!({"id": "srv_x", field: value});
+        assert!(field_changes(&after, &before).is_empty(), "{field}");
+    }
+
+    #[test]
+    fn a_quota_answer_after_the_preview_keeps_the_decisions_valid() {
+        a_background_write_keeps_the_decisions_valid(
+            "lastQuotaStatus",
+            json!({"state": "unsupported"}),
+        );
+    }
+
+    #[test]
+    fn a_bucket_encryption_read_after_the_preview_keeps_the_decisions_valid() {
+        a_background_write_keeps_the_decisions_valid(
+            "lastBucketEncryption",
+            json!({"state": "on"}),
+        );
+    }
+
+    #[test]
+    fn a_failed_connect_after_the_preview_keeps_the_decisions_valid() {
+        a_background_write_keeps_the_decisions_valid(
+            "lastConnectionError",
+            json!({"message": "timeout"}),
+        );
     }
 
     fn ids(list: &[Value]) -> Vec<&str> {

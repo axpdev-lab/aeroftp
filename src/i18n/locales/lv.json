@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP var atjaunot atjaunojamās failu versijas. Mapes atjaunojiet vietnes dropbox.com sadaļā Dzēstie faili. Jautājuma zīme nozīmē, ka Dropbox nav noteicis vienuma veidu.",
             "openWithDefaultApp": "Atvērt ar noklusējuma lietotni",
             "extractHereUncheckedConfirm": "Nosaukumus arhīvā {name} nevar nolasīt pirms izvilkšanas, tāpēc AeroFTP nevar pārbaudīt, ko „Izvilkt šeit“ pārrakstītu šajā mapē. „Izvilkt mapē“ nekad neko nepārraksta.",
-            "dosyaTrashTitle": "Dosya atkritne"
+            "dosyaTrashTitle": "Dosya atkritne",
+            "trashFolderTakesEarlier": "Dzēšot mapi, tiek dzēsti arī vienumi, kas iepriekš no tās pārvietoti uz miskasti, pat ja tie nav atlasīti."
         },
         "transfer": {
             "transferring": "Pārsūta...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?",
             "badgeServerCopy": "KOPIJA SERVERĪ",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
+            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz.",
+            "resumeOpenServer": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma ar {server}. Izveidojiet savienojumu ar to, izmantojot to pašu pieteikšanos, un pēc tam turpiniet.",
+            "resumeServerUnknown": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma, un tās serveris netika saglabāts. Sāciet to vēlreiz no failu paneļiem.",
+            "restoredRowsRefused": "Neatjaunotās pārsūtīšanas: {count}. Nav zināms, kuram serverim vai kontam tās pieder. Pati atjaunošana nemainīja nevienu failu, taču pārtraukta pārsūtīšana, iespējams, ir atstājusi nepilnīgu failu: pārbaudiet to, pirms sākat tās vēlreiz no failu paneļiem."
         },
         "settings": {
             "title": "Iestatījumi",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistents",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Šis pakalpojums pārsūta failus nešifrētus. Lai tie paliktu privāti, ieslēdziet AeroCrypt vai Rclone Crypt pārklājumu: saturs tiek šifrēts jūsu datorā pirms augšupielādes. Pārklājums neaizsargā piekļuves marķieri.",
             "insecureConnectionTitle": "Sertifikātu pārbaude ir atspējota",
             "update": "Atjauninājums",
             "insecureConnectionUnencrypted": "Šis savienojums nav šifrēts. Akreditācijas dati tiek sūtīti vienkāršā tekstā.",
             "secureConnectionTitle": "Šifrēts savienojums caur {protocol}",
-            "usedNoCap": "izmantots (bez kvotas ierobežojuma)",
             "usedScanAction": "Aprēķināt izmantoto krātuvi",
             "usedScanHint": "Rekursīvi skenēt koku, lai aprēķinātu izmantoto vietu. Kopā ar manuālo kopapjomu rāda izmantots/kopā/%. Tiek izpildīts pēc pieprasījuma vai kad saglabātajam profilam ir ieslēgta automātiskā skenēšana.",
             "usedScanRunning": "Notiek izmantotās krātuves skenēšana...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} stunda",
             "intervalHoursMany": "{count} stundas",
             "resumeNeedsCompare": "Šo pārtraukto sinhronizāciju nevar droši atsākt. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
-            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu."
+            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
+            "leftOut": "Nav sinhronizēts, atstāts nemainīts abās pusēs: {count}. Katrs vienums ir simboliskā saite, ceļš, ko neizdevās nolasīt, vai nosaukums, kas serverī sastopams vairāk nekā vienu reizi."
         },
         "ui": {
             "syncing": "Sinhronizē...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofr paša jaucējsumma. To var salīdzināt tikai ar citu Koofr jaucējsummu.",
                 "github-blob-sha": "git bloba SHA-1, kas aprēķināta no git galvenes un satura, tāpēc tā nesakrīt ar tā paša faila parasto SHA-1.",
                 "immich-asset-checksum": "Vienuma kontrolsumma, ko Immich reģistrē augšupielādes brīdī.",
+                "dosya-multipart": "Dosya glabā SHA-256 tikai failiem, kas augšupielādēti vienā pieprasījumā (līdz 50 MiB). Pa daļām augšupielādētam failam jaucējvērtības nav.",
                 "crypt-overlay-ciphertext": "Jaucējsumma aptver serverī glabātos šifrētos baitus.",
                 "scp-shell-digests": "To aprēķina attālinātais resursdators ar sha256sum vai md5sum pa SSH kanālu: baiti tiek lasīti serverī un nekad netiek sūtīti jums. Katra kontrolsumma tiek piedāvāta tikai tad, ja resursdatoram ir attiecīgais rīks."
             },

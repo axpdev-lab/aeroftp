@@ -47,6 +47,19 @@ const rightMeta = (e: CompareResultEntry): SideMeta => ({
 });
 
 /**
+ * What the compare saw where a file is about to be written or deleted. A side with no size
+ * holds no file. A folder says nothing: a file never replaces one.
+ */
+const seenAt = (e: CompareResultEntry, side: 'left' | 'right'): Pick<SyncRunFile, 'seenDestination'> => {
+    const [size, modifiedMs, isDir] = side === 'left'
+        ? [e.leftSize, e.leftMtimeMs, e.leftIsDir]
+        : [e.rightSize, e.rightMtimeMs, e.rightIsDir];
+    if (isDir === true) return {};
+    if (typeof size !== 'number') return { seenDestination: { size: null, modifiedMs: null } };
+    return { seenDestination: { size, modifiedMs: typeof modifiedMs === 'number' && Number.isFinite(modifiedMs) ? Math.trunc(modifiedMs) : null } };
+};
+
+/**
  * The path the runner resolves against both roots. GAP-5: recursive
  * connected-remote compares carry a `/`-separated `relativePath`; the flat
  * classifier sets it equal to `name`, so the fallback keeps both cases sound.
@@ -62,6 +75,41 @@ const sourceSha256 = (
     const checksum = sourceSide === 'left' ? entry.leftChecksum : entry.rightChecksum;
     const alg = sourceSide === 'left' ? entry.leftChecksumAlg : entry.rightChecksumAlg;
     return checksum && alg?.toLowerCase() === 'sha256' ? checksum : null;
+};
+
+/** Two paths with the same answer are one file on a disk that ignores case, or the Unicode form of a name. */
+const samePlace = (path: string): string => path.normalize('NFC').toLowerCase().normalize('NFC');
+
+/**
+ * Says what the compare saw on `side` where `e` is about to be written. With no file of that
+ * name there it is the one spelled in another way (`Foo.txt` here, `foo.txt` on the server): on
+ * Windows and on a Mac they are one place, and "no file" refused the download in every run. On a
+ * disk that tells them apart nothing was there, and only the disk knows: `foundAs` lets the
+ * native side ask it. `compared` is every row of the compare, not only those to copy.
+ */
+const destinationFinder = (compared: CompareResultEntry[]) => {
+    const rows: Partial<Record<'left' | 'right', Map<string, CompareResultEntry | null>>> = {};
+    const fileOn = (e: CompareResultEntry, side: 'left' | 'right'): boolean => side === 'left'
+        ? typeof e.leftSize === 'number' && e.leftIsDir !== true
+        : typeof e.rightSize === 'number' && e.rightIsDir !== true;
+    return (e: CompareResultEntry, side: 'left' | 'right'): Pick<SyncRunFile, 'seenDestination'> => {
+        const own = seenAt(e, side);
+        if (own.seenDestination?.size !== null) return own;
+        let there = rows[side];
+        if (!there) {
+            there = new Map();
+            for (const row of compared) {
+                if (!fileOn(row, side)) continue;
+                const place = samePlace(sidePath(row, side));
+                // Two files here: the disk tells them apart.
+                there.set(place, there.has(place) ? null : row);
+            }
+            rows[side] = there;
+        }
+        const other = there.get(samePlace(sidePath(e, side)));
+        const seen = other && seenAt(other, side).seenDestination;
+        return seen ? { seenDestination: { ...seen, foundAs: sidePath(other, side) } } : own;
+    };
 };
 
 /**
@@ -84,6 +132,7 @@ export const buildRemoteSyncInput = (
     // Right is remote iff left is local; left is remote otherwise.
     const rightIsRemote = leftIsLocal;
     const leftIsRemote = !leftIsLocal;
+    const seenWhereWritten = destinationFinder(plan.bucketPlans.flatMap(bucket => bucket.entries));
 
     const pushCopy = (
         entry: CompareResultEntry,
@@ -93,6 +142,7 @@ export const buildRemoteSyncInput = (
     ): void => {
         if (entry.nameMatchBlocked) return;
         const meta = sourceSide === 'left' ? leftMeta(entry) : rightMeta(entry);
+        const destSide = sourceSide === 'left' ? 'right' : 'left';
         if (meta.isDir) {
             // A directory entry is created (recursively, via the runner's
             // parent-dir pre-pass) on the destination; nested files surface
@@ -110,6 +160,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: overwrites,
+            ...seenWhereWritten(entry, destSide),
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });
@@ -131,6 +182,7 @@ export const buildRemoteSyncInput = (
             action: targetIsRemote ? 'delete-remote' : 'delete-local',
             size: meta.size,
             mtime: null,
+            ...seenAt(entry, targetSide),
             isDir: meta.isDir,
         });
     };
@@ -156,6 +208,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: false,
+            seenDestination: { size: null, modifiedMs: null },
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });
@@ -230,11 +283,14 @@ export const buildRemoteSyncInput = (
  * @param entries     The `only-<side>` + `newer-<side>` rows to copy.
  * @param sourceSide  Which compare side is the copy source.
  * @param leftIsLocal true for the `local-remote` pair kind.
+ * @param compared    Every row of the compare. A copied row and the file spelled in another
+ *                    way at its destination are two rows, and the other one is not in `entries`.
  */
 export const buildMirrorSyncInput = (
     entries: CompareResultEntry[],
     sourceSide: 'left' | 'right',
     leftIsLocal: boolean,
+    compared: CompareResultEntry[] = entries,
 ): RemoteSyncInput => {
     const files: SyncRunFile[] = [];
     const dirs: SyncRunDirs = { remote: [], local: [] };
@@ -242,11 +298,13 @@ export const buildMirrorSyncInput = (
     // Right is remote iff left is local. The destination is the side
     // opposite the source.
     const destIsRemote = sourceSide === 'left' ? leftIsLocal : !leftIsLocal;
+    const destSide = sourceSide === 'left' ? 'right' : 'left';
+    const seenWhereWritten = destinationFinder(compared);
 
     for (const entry of entries) {
         if (entry.nameMatchBlocked) continue;
         const meta = sourceSide === 'left' ? leftMeta(entry) : rightMeta(entry);
-        const path = sidePath(entry, sourceSide === 'left' ? 'right' : 'left');
+        const path = sidePath(entry, destSide);
         if (meta.isDir) {
             (destIsRemote ? dirs.remote : dirs.local).push(path);
             continue;
@@ -261,6 +319,7 @@ export const buildMirrorSyncInput = (
             mtime: meta.mtime,
             // `newer-*` rows overwrite an existing destination copy.
             overwritesExisting: entry.bucket === 'newer-left' || entry.bucket === 'newer-right',
+            ...seenWhereWritten(entry, destSide),
             isDir: false,
         });
     }

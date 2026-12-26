@@ -186,6 +186,8 @@ struct PlannedDelete {
     rel: String,
     /// `"delete_remote"` or `"delete_local"`.
     op: &'static str,
+    /// What the scan recorded, for a local file: one saved since is kept.
+    seen: crate::providers::seen_local::SeenLocal,
 }
 
 /// The fully resolved plan of a sync session, computed before any transfer.
@@ -319,6 +321,7 @@ fn plan_sync_dag(
                         deletes.push(PlannedDelete {
                             rel: remote_entry.rel_path.clone(),
                             op: "delete_remote",
+                            seen: crate::providers::seen_local::SeenLocal::Absent,
                         });
                     }
                 }
@@ -329,6 +332,7 @@ fn plan_sync_dag(
                         deletes.push(PlannedDelete {
                             rel: local_entry.rel_path.clone(),
                             op: "delete_local",
+                            seen: local_entry.seen(),
                         });
                     }
                 }
@@ -670,6 +674,15 @@ fn refused_bulk_members(
         .iter()
         .map(|t| {
             crate::sync_core::access::authorize(t.local_access.as_deref(), local_root, &t.rel)
+                .and_then(|()| {
+                    if t.op != "download" {
+                        return Ok(());
+                    }
+                    // A file saved after the scan is kept.
+                    let local_path = crate::sync::join_clean(local_root, &t.rel);
+                    crate::providers::seen_local::check(std::path::Path::new(&local_path))
+                        .map_err(|kept| kept.to_string())
+                })
                 .err()
                 .map(|error| FileOutcome::Failed { error })
         })
@@ -1752,6 +1765,13 @@ pub async fn execute_sync_dag(
     // Raised by a transfer whose delta login was refused (the batch's
     // reconnect, or a per-file login with no batch): the run stops there.
     let mut refused: Option<String> = None;
+    // A file saved after the scan is not replaced.
+    let downloads = matches!(
+        opts.direction,
+        SyncDirection::Download | SyncDirection::Both
+    );
+    let listed = if downloads { remotes.as_slice() } else { &[] };
+    let sink = &mut crate::sync::ScannedLocalsSink::new(sink, local_root, &locals, listed);
     if !plan.transfers.is_empty() {
         let endpoint = provider.endpoint_identity();
         // Acquire the entire plan's devices before entering any worker. A
@@ -1936,6 +1956,7 @@ pub async fn execute_sync_dag(
                 local_root,
                 opts.scan.local_access.as_deref(),
                 &delete.rel,
+                delete.seen,
                 opts.delta_policy,
                 false,
                 sink,
@@ -2530,6 +2551,180 @@ mod tests {
         assert_eq!(bulks.lock().unwrap().len(), 1);
     }
 
+    /// A sync replaces the file its scan saw and no other. While the first file
+    /// comes down, the user saves that one, one that waits its turn, one the scan
+    /// did not find and one the server does not hold, to be deleted last: all four
+    /// stay, and each is reported.
+    #[tokio::test]
+    async fn a_file_saved_while_the_sync_runs_is_kept() {
+        use crate::providers::seen_local::CHANGED;
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        let names = [
+            "a-during.txt",
+            "b-queued.txt",
+            "c-created.txt",
+            "d-untouched.txt",
+        ];
+        let remote = names
+            .iter()
+            .map(|name| ProviderRemoteEntry::file(name.to_string(), format!("/root/{name}"), 4))
+            .collect();
+        for name in [
+            "a-during.txt",
+            "b-queued.txt",
+            "d-untouched.txt",
+            "e-orphan.txt",
+            "f-orphan-untouched.txt",
+        ] {
+            std::fs::write(at(name), b"old").unwrap();
+        }
+        let saved = [
+            "a-during.txt",
+            "b-queued.txt",
+            "c-created.txt",
+            "e-orphan.txt",
+        ];
+        let mut tree = WalkTreeProvider::new(HashMap::from([("/root".into(), remote)]), false);
+        tree.publishes = true;
+        tree.saved_meanwhile = saved
+            .iter()
+            .map(|name| (at(name), b"saved by the user".to_vec()))
+            .collect();
+        let events = tree.events.clone();
+        let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+        let mut options = opts(SyncDirection::Download);
+        options.conflict_mode = crate::sync::ConflictMode::Larger;
+        options.delete_orphans = true;
+        let report = crate::sync::sync_tree_core(
+            &mut provider,
+            home.path().to_str().unwrap(),
+            "/root",
+            &options,
+            &mut TestSyncSink::default(),
+        )
+        .await;
+        let downloads: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op == "download")
+            .map(|(_, path)| path.clone())
+            .collect();
+        assert_eq!(
+            downloads.first().map(String::as_str),
+            Some("/root/a-during.txt"),
+            "setup: the save happens during the download of a-during.txt"
+        );
+        for name in saved {
+            assert_eq!(
+                std::fs::read(at(name)).unwrap(),
+                b"saved by the user",
+                "{name}: the saved file was replaced"
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.rel_path == name && e.message.contains(CHANGED)),
+                "{name}: not reported: {:?}",
+                report.errors
+            );
+        }
+        assert_eq!(std::fs::read(at("d-untouched.txt")).unwrap(), b"data");
+        assert!(!at("f-orphan-untouched.txt").exists(), "not deleted");
+        assert_eq!(
+            downloads,
+            ["/root/a-during.txt", "/root/d-untouched.txt"],
+            "nothing is downloaded over a file saved in the queue, nor twice"
+        );
+        assert_eq!(report.errors.len(), saved.len(), "{:?}", report.errors);
+    }
+
+    /// `Foo.txt` here, `foo.txt` on the server. On Windows and on a Mac the
+    /// download opens `Foo.txt`: it was taken for a file created after the scan
+    /// and refused in every run. Elsewhere they are two files.
+    #[tokio::test]
+    async fn a_file_spelled_in_another_case_here_is_downloaded() {
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("Foo.txt"), b"old").unwrap();
+        let remote = vec![ProviderRemoteEntry::file(
+            "foo.txt".to_string(),
+            "/root/foo.txt".to_string(),
+            4,
+        )];
+        let mut tree = WalkTreeProvider::new(HashMap::from([("/root".into(), remote)]), false);
+        tree.publishes = true;
+        let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+        let report = crate::sync::sync_tree_core(
+            &mut provider,
+            home.path().to_str().unwrap(),
+            "/root",
+            &opts(SyncDirection::Download),
+            &mut TestSyncSink::default(),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(home.path().join("foo.txt")).unwrap(), b"data");
+    }
+
+    /// Two downloads of one file, stated before either ran. The run downloads
+    /// `a.txt` first and goes on; the user saves it meanwhile. The other download
+    /// may replace what the run left there, not what the user saved.
+    #[tokio::test]
+    async fn a_file_is_over_when_its_download_is_done_not_with_the_run() {
+        use crate::providers::seen_local::{check, expect, SeenLocal};
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+
+        /// Saves `path` as soon as the run reports `a.txt` done.
+        struct SavesDuringTheRun(Option<std::path::PathBuf>, Vec<String>);
+        impl SyncProgressSink for SavesDuringTheRun {
+            fn on_phase(&mut self, _: SyncPhase) {}
+            fn on_file_start(&mut self, _: &str, _: u64, _: &'static str, _: DeltaPolicy) {}
+            fn on_file_progress(&mut self, _: &str, _: u64, _: u64) {}
+            fn on_file_done(&mut self, rel: &str, outcome: &FileOutcome) {
+                assert!(
+                    matches!(outcome, FileOutcome::Downloaded { .. }),
+                    "setup: {rel}: {outcome:?}"
+                );
+                self.1.push(rel.to_string());
+                if let Some(path) = self.0.as_ref().filter(|_| rel == "a.txt") {
+                    std::fs::write(path, b"saved by the user").unwrap();
+                }
+            }
+        }
+
+        for saved in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let a = home.path().join("a.txt");
+            std::fs::write(&a, b"old").unwrap();
+            let remote = ["a.txt", "b.txt"]
+                .iter()
+                .map(|name| ProviderRemoteEntry::file(name.to_string(), format!("/root/{name}"), 4))
+                .collect();
+            let mut tree = WalkTreeProvider::new(HashMap::from([("/root".into(), remote)]), false);
+            tree.publishes = true;
+            let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+            let mut options = opts(SyncDirection::Download);
+            options.conflict_mode = crate::sync::ConflictMode::Larger;
+
+            let _other = expect(&a, SeenLocal::now(&a));
+            let mut sink = SavesDuringTheRun(saved.then(|| a.clone()), Vec::new());
+            crate::sync::sync_tree_core(
+                &mut provider,
+                home.path().to_str().unwrap(),
+                "/root",
+                &options,
+                &mut sink,
+            )
+            .await;
+            assert_eq!(sink.1, ["a.txt", "b.txt"], "setup: the run goes on after a");
+            assert_eq!(check(&a).is_err(), saved, "saved during the run: {saved}");
+        }
+    }
+
     #[tokio::test]
     async fn requested103_sync_upload_download_both_and_symmetric_orphans() {
         use crate::sync_core::scan::tests::{requested103_scope, requested103_tree};
@@ -2651,6 +2846,7 @@ mod tests {
             home.path().to_str().unwrap(),
             Some(&scope),
             ".ssh/key",
+            crate::providers::seen_local::SeenLocal::Absent,
             DeltaPolicy::SizeOnly,
             false,
             &mut TestSyncSink::default(),
@@ -3357,6 +3553,7 @@ mod tests {
                 local_size: None,
                 local_modified: None,
                 uploaded_at: None,
+                seen_destination: None,
             });
         }
         journal

@@ -144,6 +144,69 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(openSessionMatchesLaunch(ftp('explicit'), ftpes)).toBe(true);
   });
 
+  it('knows the Dosya workspace of a link under any name a profile saves it', () => {
+    const link = (bucket: string) => req({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: 'api-key', options: { bucket } });
+    for (const options of [{ bucket: 'ws_team' }, { workspace_id: 'ws_team' }, { workspace: 'ws_team' }]) {
+      const saved = { id: 'd', name: 'D', protocol: 'dosya', host: 'api.dosya.dev', port: 443, username: 'api-key', options } as ServerProfile;
+      const open = session({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: 'api-key', options });
+      const matches = (bucket: string) => [savedProfileMatchesLaunch(saved, link(bucket)), openSessionMatchesLaunch(open, link(bucket))];
+      expect(matches('ws_team'), JSON.stringify(options)).toEqual([true, true]);
+      expect(matches('ws_other'), JSON.stringify(options)).toEqual([false, false]);
+    }
+  });
+
+  it('saves the workspace of a Dosya link with the profile and finds it again', async () => {
+    // The request as the desktop reads it from the link: the Rust test of
+    // `parse_remote_url` pins this line.
+    const rust = readFileSync(resolve(__dirname, '../../src-tauri/src/open_request.rs'), 'utf8');
+    const read = /const DOSYA_LINK_REQUEST: &str = r#"(.+)"#;/.exec(rust);
+    const link = JSON.parse(read![1]) as OpenRequest;
+
+    let profiles: ServerProfile[] = [];
+    vi.doMock('@tauri-apps/api/core', () => ({
+      invoke: async (_command: string, args: { profiles: ServerProfile[] }) => (profiles = args.profiles),
+    }));
+    vi.doMock('./serverProfileStore', () => ({
+      readSavedServerProfilesForWrite: async () => ({ profiles, userId: 1, revision: 'r1' }),
+    }));
+    try {
+      const { saveLaunchUrlProfile } = await import('./connectUrlSave');
+      const team = await saveLaunchUrlProfile(link, 'Team', 'dos_key');
+      expect(team).toMatchObject({ protocol: 'dosya', host: 'api.dosya.dev', port: 443, options: { bucket: 'ws_team' } });
+      expect(savedProfileMatchesLaunch(team, link)).toBe(true);
+
+      // The same link is the same profile. One of another workspace is not.
+      const otherLink = { ...link, options: { ...link.options, bucket: 'ws_other' } };
+      expect(savedProfileMatchesLaunch(team, otherLink)).toBe(false);
+      const again = await saveLaunchUrlProfile(link, '', undefined);
+      const other = await saveLaunchUrlProfile(otherLink, 'Other', 'dos_key');
+      expect(again.id).toBe(team.id);
+      expect(profiles.map((p) => [p.id, p.options?.bucket])).toEqual([[team.id, 'ws_team'], [other.id, 'ws_other']]);
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.doUnmock('./serverProfileStore');
+    }
+  });
+
+  it('treats an empty Dosya user in a link as api-key for profiles and open tabs', () => {
+    const link = (over: Partial<OpenRequest> = {}) =>
+      req({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: '', options: { bucket: 'ws_team' }, ...over });
+    const saved = { id: 'd', name: 'D', protocol: 'dosya', host: 'api.dosya.dev', port: 443, username: 'api-key', options: { workspace_id: 'ws_team' } } as ServerProfile;
+    const open = (username: string) => session({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username, options: { bucket: 'ws_team' } });
+
+    expect(savedProfileMatchesLaunch(saved, link())).toBe(true);
+    expect(openSessionMatchesLaunch(open('api-key'), link())).toBe(true);
+    expect(openSessionMatchesLaunch(open(''), link())).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, username: '' }, link())).toBe(true);
+
+    // A link that names another user is still another identity.
+    expect(savedProfileMatchesLaunch(saved, link({ username: 'other' }))).toBe(false);
+    expect(openSessionMatchesLaunch(open('other'), link())).toBe(false);
+    // The workspace still decides on both sides.
+    expect(savedProfileMatchesLaunch(saved, link({ options: { bucket: 'ws_other' } }))).toBe(false);
+    expect(openSessionMatchesLaunch(open('api-key'), link({ options: { bucket: 'ws_other' } }))).toBe(false);
+  });
+
   it('takes the secret only from a profile of the same endpoint and user', () => {
     const saved = { id: 's', name: 'S3', protocol: 's3', host: 's3.example.com', port: 443, username: 'AK', options: { bucket: 'b1' } } as ServerProfile;
     expect(savedProfileMatchesLaunch(saved, req({}))).toBe(true);

@@ -34,6 +34,7 @@ on:
       - '.github/workflows/delta-sync-integration.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
   pull_request:
     branches: [main]
     paths:
@@ -57,6 +58,7 @@ on:
       - '.github/workflows/delta-sync-integration.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
   workflow_dispatch:
 
 permissions:
@@ -92,10 +94,10 @@ jobs:
     # Docker and test steps can legitimately run longer in combination, so a
     # 40-minute backstop could still cancel an individually healthy step and
     # recreate the unattributed signal this layout is meant to prevent. The
-    # declared sequential step limits total 109 minutes before checkout and
-    # teardown, so 110 remains a finite backstop while leaving those named
+    # declared sequential step limits total 134 minutes before checkout and
+    # teardown, so 135 remains a finite backstop while leaving those named
     # budgets in charge.
-    timeout-minutes: 110
+    timeout-minutes: 135
 
     steps:
       - name: Checkout
@@ -124,8 +126,12 @@ jobs:
           echo "After:"; df -h /
 
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G, as coverage: the build below is capped, and
+      # what does not fit under the cap goes to swap.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -205,10 +211,23 @@ jobs:
           docker logs aeroftp-delta-sync-fixture >&2 || true
           exit 1
 
-      # Measured at 9m42s and 9m49s on a warm rust-cache; the budget covers a
-      # cold one, where this step also compiles the lib from scratch.
-      - name: "Unit tests: delta-sync modules"
+      # The whole lib in test profile needs more than the runner's 16 GB (see
+      # `check` in aerorsync-protocol.yml). From 2026-12-19 to 26 ten of these
+      # jobs went silent in the unit tests, which did this build, and GitHub
+      # reported "The hosted runner lost communication with the server": memory
+      # is the likely cause, not a proven one. Under the cap only the build
+      # swaps, and one that outgrows cap and swap fails here with its cause.
+      # Measured at 9m42s to 10m53s on a warm rust-cache without the cap; the
+      # budget covers a cold one. It is this step's deadline: far below the job
+      # cap, so a build that hangs fails here with its log.
+      - name: Compile the unit tests
         timeout-minutes: 25
+        working-directory: src-tauri
+        run: ../.github/scripts/with-memory-cap.sh cargo test --lib --no-run
+
+      # Measured at 1 minute once the step above has built the lib.
+      - name: "Unit tests: delta-sync modules"
+        timeout-minutes: 10
         working-directory: src-tauri
         # Five module filters, so a module renamed on one side and not here
         # silently narrows what this lane covers, down to nothing in the limit.

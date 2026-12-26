@@ -51,6 +51,9 @@ export interface AddItemOptions {
     restored?: boolean;
     /** Folder transfer flag (set at enqueue when known). */
     isFolder?: boolean;
+    /** The account the row belongs to. Without it, the one in the window:
+     *  what a batch adds after its start must carry the one it started for. */
+    account?: number | null;
 }
 
 /** Apply a queue status transition. Kept pure so event-order races can be
@@ -128,12 +131,20 @@ export function stopItems(
     );
 }
 
-/** "Retry all failed": every failed row goes back to pending, except the
- *  rows the user stopped. Returns the new list and the ids requeued. */
-export function retryAllFailed(items: TransferItem[]): { next: TransferItem[]; ids: string[] } {
+/** Whether "Retry all failed" sends this row again: a failed one, not stopped
+ *  by the user, that has an action to repeat. An AeroSync row and one a folder
+ *  transfer added file by file have none: put back to pending, nothing would
+ *  ever start them. */
+export function retriedByRetryAll(item: TransferItem, canRetry: (id: string) => boolean): boolean {
+    return item.status === 'error' && !!item.error && !item.cancelled && canRetry(item.id);
+}
+
+/** "Retry all failed": every row `retriedByRetryAll` names goes back to
+ *  pending. Returns the new list and the ids requeued. */
+export function retryAllFailed(items: TransferItem[], canRetry: (id: string) => boolean): { next: TransferItem[]; ids: string[] } {
     const ids: string[] = [];
     const next = items.map(item => {
-        if (item.status === 'error' && item.error && !item.cancelled) {
+        if (retriedByRetryAll(item, canRetry)) {
             ids.push(item.id);
             return {
                 ...item,
@@ -175,6 +186,7 @@ export function applyItemProgress(
  *  the new rows or after the row settled. Without a registration (folder
  *  batches enqueue their rows lazily, on this very event) it is the pending row
  *  with the same name, path and direction, or `null` to create one.
+ *  A restored row waits for Resume and may refer to a different server.
  *
  *  A registered row is returned without checking it still exists: if the user
  *  removed it between registration and this event, the queue updates are
@@ -182,12 +194,12 @@ export function applyItemProgress(
  *  is deliberate; the transfer itself still runs and is logged. */
 export function rowForFileStart(
     registered: string | undefined,
-    items: ReadonlyArray<Pick<TransferItem, 'id' | 'filename' | 'path' | 'status' | 'type'>>,
+    items: ReadonlyArray<Pick<TransferItem, 'id' | 'filename' | 'path' | 'status' | 'type' | 'restored'>>,
     file: { filename: string; path: string; type: TransferType },
 ): string | null {
     if (registered) return registered;
     const pending = items.find(item =>
-        item.status === 'pending'
+        item.status === 'pending' && !item.restored
         && item.type === file.type
         && item.filename === file.filename
         && item.path === file.path);
@@ -206,6 +218,7 @@ function newQueueRow(entry: AddItemsEntry): TransferItem {
         restored: entry.options?.restored || undefined,
         isFolder: entry.options?.isFolder || undefined,
         isPlannedSync: entry.options?.plannedSync || undefined,
+        account: entry.options?.account,
     };
 }
 

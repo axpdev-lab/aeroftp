@@ -247,6 +247,7 @@ pub(crate) async fn get_installation_token_at(
 
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        let body = crate::ai::sanitize_error_message(&body);
         return Err(match status.as_u16() {
             401 => format!("Authentication failed (401): invalid PEM key or App ID. {}", body),
             404 => format!("Installation ID '{}' not found. Verify the ID at: github.com/organizations/YOUR-ORG/settings/installations (the number at the end of the URL)", installation_id),

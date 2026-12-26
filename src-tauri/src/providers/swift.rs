@@ -868,6 +868,52 @@ impl SwiftProvider {
         }
     }
 
+    /// The bytes used and the quota, when set, in the headers of a HEAD on the
+    /// account or a container (`level` names which). A refused HEAD is an
+    /// error, never "0 used". Swift sends the account quota as
+    /// `X-Account-Quota-Bytes`, which wins over the obsolete
+    /// `X-Account-Meta-Quota-Bytes`; a container has only the `Meta` one.
+    async fn head_usage(
+        &mut self,
+        url: &str,
+        level: &str,
+    ) -> Result<(u64, Option<u64>), ProviderError> {
+        let resp = self.swift_request(Method::HEAD, url, None, &[]).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let message = format!("Quota request on the {level} failed: HTTP {status}");
+            return Err(match status {
+                // The container has just accepted the login that the account
+                // refuses, also after a new one: a refusal like the 403.
+                StatusCode::UNAUTHORIZED if level != "account" => {
+                    ProviderError::AuthenticationFailed(message)
+                }
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    ProviderError::PermissionDenied(message)
+                }
+                _ => ProviderError::ServerError(message),
+            });
+        }
+        let read = |name: String| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        Ok((
+            read(format!("x-{level}-bytes-used")).unwrap_or(0),
+            read(format!("x-{level}-quota-bytes"))
+                .or_else(|| read(format!("x-{level}-meta-quota-bytes")))
+                .filter(|quota| *quota > 0),
+        ))
+    }
+
+    /// The free plan Blomp publishes, for an account whose headers leave the
+    /// quota out. No other server has a figure we could know.
+    fn published_quota(&self) -> Option<u64> {
+        preset_owns_auth_host("blomp", &self.config.auth_url).then_some(40 * 1024 * 1024 * 1024)
+    }
+
     // ─── URL helpers ───────────────────────────────────────────
 
     fn object_url(&self, path: &str) -> Result<String, ProviderError> {
@@ -2422,34 +2468,25 @@ impl StorageProvider for SwiftProvider {
             .map_err(|e| self.withhold_session_in(e))
     }
 
-    /// HEAD {storage_url} -> X-Account-Bytes-Used + X-Account-Meta-Quota-Bytes.
-    /// Default 40GB for Blomp free tier if quota header absent on a successful
-    /// response. Non-success statuses (403 on account-level ops, 5xx, …) must
-    /// not fabricate "0 used / 40 GB" as if they were real readings.
+    /// The quota of the open container when it has one, else the account's.
+    /// When both answer without one, or the account is refused, the total stays
+    /// 0: not determined, beside the used bytes of the container. A request
+    /// that fails is an error, because the next one may give the limit saved
+    /// on the profile. The container comes
+    /// first because the profile works in it, and because Blomp sends its
+    /// quota there.
     async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
-        let url = self.storage_url()?.to_string();
-        let resp = self.swift_request(Method::HEAD, &url, None, &[]).await?;
-
-        if !resp.status().is_success() {
-            return Err(ProviderError::ServerError(format!(
-                "Account HEAD failed: HTTP {}",
-                resp.status()
-            )));
-        }
-
-        let used: u64 = resp
-            .headers()
-            .get("x-account-bytes-used")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-
-        let total: u64 = resp
-            .headers()
-            .get("x-account-meta-quota-bytes")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(42_949_672_960); // 40 GB default
+        let container_url = self.object_url("")?;
+        let (container_used, container_quota) =
+            self.head_usage(&container_url, "container").await?;
+        let (used, total) = match container_quota {
+            Some(quota) => (container_used, quota),
+            None => {
+                let account_url = self.storage_url()?.to_string();
+                let account = self.head_usage(&account_url, "account").await;
+                quota_from_account(container_used, account, self.published_quota())?
+            }
+        };
 
         Ok(StorageInfo {
             used,
@@ -2464,6 +2501,29 @@ impl StorageProvider for SwiftProvider {
             supports_resume_download: true,
             ..Default::default()
         }
+    }
+}
+
+/// Used bytes and limit for a container that answered without a quota, from
+/// the answer of its account.
+fn quota_from_account(
+    container_used: u64,
+    account: Result<(u64, Option<u64>), ProviderError>,
+    published: Option<u64>,
+) -> Result<(u64, u64), ProviderError> {
+    match (account, published) {
+        (Ok((used, Some(quota))), _) => Ok((used, quota)),
+        // Nothing used and the limit refused is no figure: as an answer of
+        // zeros it would read as a server without a quota.
+        (Err(refused @ ProviderError::PermissionDenied(_)), None) if container_used == 0 => {
+            Err(refused)
+        }
+        // Blomp refuses the account to its users, as any server may do to a
+        // user of one container: what the container said still holds.
+        (Ok((_, None)) | Err(ProviderError::PermissionDenied(_)), published) => {
+            Ok((container_used, published.unwrap_or(0)))
+        }
+        (Err(e), _) => Err(e),
     }
 }
 
@@ -2492,6 +2552,181 @@ mod tests {
             verify_cert: true,
             allow_cleartext_storage_endpoint: true,
         })
+    }
+
+    /// Status, used bytes and quota headers of one HEAD answer.
+    type HeadAnswer = (u16, &'static str, &'static [(&'static str, &'static str)]);
+
+    /// The quota read against a double that gives these answers to the HEAD of
+    /// the container and of the account.
+    async fn quota_against(
+        auth_url: &str,
+        container: HeadAnswer,
+        account: HeadAnswer,
+    ) -> Result<(u64, u64, u64), ProviderError> {
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri| async move {
+                let (level, (status, used, quota)) = match uri.path() {
+                    "/v1/AUTH_a/c" => ("container", container),
+                    "/v1/AUTH_a" => ("account", account),
+                    other => panic!("unexpected request: {other}"),
+                };
+                let mut answer = axum::response::Response::builder()
+                    .status(status)
+                    .header(format!("x-{level}-bytes-used"), used);
+                for (name, value) in quota {
+                    answer = answer.header(*name, *value);
+                }
+                answer.body(axum::body::Body::empty()).unwrap()
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = cleartext_opted_in_provider();
+        provider.config.auth_url = auth_url.to_string();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok".to_string()),
+            storage_url: format!("http://{addr}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        provider.connected = true;
+        let info = provider.storage_info().await?;
+        Ok((info.used, info.total, info.free))
+    }
+
+    const OWN: &str = "https://keystone.example.com:5000/v3";
+    const BLOMP: &str = "https://authenticate.blomp.com";
+
+    /// Every server without the account quota header was given Blomp's 40 GB,
+    /// and the header of a current Swift was not read at all.
+    #[tokio::test]
+    async fn the_quota_is_the_one_the_server_sends() {
+        const GIB40: u64 = 42_949_672_960;
+        const CONTAINER: &str = "x-container-meta-quota-bytes";
+        const OLD: &str = "x-account-meta-quota-bytes";
+        const NEW: &str = "x-account-quota-bytes";
+        let cases: [(HeadAnswer, HeadAnswer, (u64, u64, u64)); 6] = [
+            (
+                (204, "23", &[(CONTAINER, "100")]),
+                (204, "50", &[(NEW, "900")]),
+                (23, 100, 77),
+            ),
+            (
+                (204, "23", &[]),
+                (204, "50", &[(NEW, "900")]),
+                (50, 900, 850),
+            ),
+            (
+                (204, "23", &[]),
+                (204, "50", &[(OLD, "900")]),
+                (50, 900, 850),
+            ),
+            // Swift enforces the current one when both are set.
+            (
+                (204, "23", &[]),
+                (204, "50", &[(OLD, "70"), (NEW, "900")]),
+                (50, 900, 850),
+            ),
+            ((204, "23", &[]), (204, "0", &[]), (23, 0, 0)),
+            (
+                (204, "23", &[(CONTAINER, "0")]),
+                (204, "0", &[(NEW, "none")]),
+                (23, 0, 0),
+            ),
+        ];
+        for (container, account, expected) in cases {
+            assert_eq!(
+                quota_against(OWN, container, account).await.unwrap(),
+                expected,
+                "{container:?} {account:?}"
+            );
+        }
+        // Blomp sends it on the container; its published plan is the fallback.
+        let sent: HeadAnswer = (204, "23", &[(CONTAINER, "42949672960")]);
+        for container in [sent, (204, "23", &[])] {
+            let read = quota_against(BLOMP, container, (403, "0", &[])).await;
+            assert_eq!(read.unwrap(), (23, GIB40, GIB40 - 23), "{container:?}");
+        }
+    }
+
+    /// A user of one container may be refused the account for ever: the bytes
+    /// the container gave stay, with the plan its host publishes or no limit.
+    /// A 401 is such a refusal after a new login, and an error when that login
+    /// itself fails.
+    #[tokio::test]
+    async fn a_refused_account_leaves_the_bytes_of_the_container() {
+        let open: HeadAnswer = (204, "23", &[]);
+        let refused = quota_against(OWN, open, (403, "0", &[])).await;
+        assert_eq!(refused.unwrap(), (23, 0, 0));
+        let empty = quota_against(OWN, (204, "0", &[]), (403, "0", &[])).await;
+        assert!(
+            matches!(empty, Err(ProviderError::PermissionDenied(_))),
+            "{empty:?}"
+        );
+
+        for (login, expected) in [(200, Some((23, 0))), (403, None)] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap();
+                    let answer = axum::response::Response::builder();
+                    let answer = match uri.path() {
+                        "/auth/v1.0" => answer
+                            .status(login)
+                            .header("x-storage-url", format!("http://{host}/v1/AUTH_a"))
+                            .header("x-auth-token", "new"),
+                        "/v1/AUTH_a/c" => answer.status(204).header("x-container-bytes-used", "23"),
+                        "/v1/AUTH_a" => answer.status(401),
+                        _ => answer.status(404),
+                    };
+                    answer.body(axum::body::Body::empty()).unwrap()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut provider = cleartext_opted_in_provider();
+            provider.config.auth_url = origin.clone();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("old".to_string()),
+                storage_url: format!("{origin}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            provider.connected = true;
+            let read = provider.storage_info().await;
+            assert_eq!(
+                read.as_ref().ok().map(|info| (info.used, info.total)),
+                expected,
+                "login {login}: {read:?}"
+            );
+        }
+    }
+
+    /// A failed question hides a limit the profile may have saved. Answered as
+    /// "no limit", it replaced that figure.
+    #[tokio::test]
+    async fn a_quota_question_that_fails_is_an_error() {
+        let open: HeadAnswer = (204, "23", &[]);
+        for (host, container, account) in [
+            (OWN, open, 503),
+            (BLOMP, open, 503),
+            (OWN, (503, "0", &[]), 204),
+            (OWN, (403, "0", &[]), 204),
+            (OWN, (503, "0", &[]), 503),
+        ] {
+            let read = quota_against(host, container, (account, "50", &[])).await;
+            let refused = container.0 == 403;
+            assert!(
+                match &read {
+                    Err(ProviderError::PermissionDenied(_)) => refused,
+                    Err(ProviderError::ServerError(_)) => !refused,
+                    _ => false,
+                },
+                "{host} {container:?} {account}: {read:?}"
+            );
+        }
     }
 
     /// Upload a 300 KB file through the object PUT to a local storage double

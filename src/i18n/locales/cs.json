@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP může obnovit obnovitelné verze souborů. Složky obnovte v části Smazané soubory na dropbox.com. Otazník znamená, že Dropbox nerozpoznal typ položky.",
             "openWithDefaultApp": "Otevřít ve výchozí aplikaci",
             "extractHereUncheckedConfirm": "Názvy souborů uvnitř {name} nelze před rozbalením přečíst, takže AeroFTP nemůže zkontrolovat, co by „Rozbalit zde“ v této složce přepsalo. „Rozbalit do složky“ nikdy nic nepřepisuje.",
-            "dosyaTrashTitle": "Koš Dosya"
+            "dosyaTrashTitle": "Koš Dosya",
+            "trashFolderTakesEarlier": "Smazáním složky se smažou i položky, které z ní byly dříve přesunuty do koše, i když nejsou vybrané."
         },
         "transfer": {
             "transferring": "Přenášení...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
             "badgeServerCopy": "KOPIE NA SERVERU",
             "serverCopyObjectsProgress": "Objekty: {done}/{total}",
-            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu."
+            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu.",
+            "resumeOpenServer": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení k {server}. Připojte se tam se stejným přihlášením a poté jej obnovte.",
+            "resumeServerUnknown": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení a jeho server nebyl uložen. Spusťte jej znovu z panelů souborů.",
+            "restoredRowsRefused": "Přenosy, které nebyly obnoveny: {count}. Není známo, ke kterému serveru nebo účtu patří. Samotné obnovení nezměnilo žádný soubor, ale přerušený přenos po sobě mohl zanechat neúplný soubor: zkontrolujte to, než je znovu spustíte z panelů souborů."
         },
         "settings": {
             "title": "Nastavení",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Tato služba přenáší soubory nezašifrované. Chcete-li je uchovat v soukromí, zapněte overlay AeroCrypt nebo Rclone Crypt: obsah se zašifruje ve vašem počítači ještě před nahráním. Overlay nechrání přístupový token.",
             "insecureConnectionTitle": "Ověřování certifikátů je vypnuto",
             "update": "Aktualizace",
             "insecureConnectionUnencrypted": "Toto připojení není šifrované. Přihlašovací údaje jsou odesílány jako prostý text.",
             "secureConnectionTitle": "Šifrované připojení přes {protocol}",
-            "usedNoCap": "využito (bez limitu kvóty)",
             "usedScanAction": "Vypočítat využité úložiště",
             "usedScanHint": "Rekurzivně prohledat strom pro výpočet využitého místa. V kombinaci s ručně zadaným celkem zobrazuje využité/celkem/%. Spustí se na vyžádání nebo když má uložený profil zapnuté automatické prohledávání.",
             "usedScanRunning": "Prohledávání využitého úložiště...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} hodina",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Tuto přerušenou synchronizaci nelze bezpečně obnovit. Před synchronizací proveďte nové porovnání.",
-            "planStaleAfterBatch": "Po výpočtu tohoto plánu skončila další souborová operace. Před synchronizací proveďte nové porovnání."
+            "planStaleAfterBatch": "Po výpočtu tohoto plánu skončila další souborová operace. Před synchronizací proveďte nové porovnání.",
+            "leftOut": "Nesynchronizováno, ponecháno beze změny na obou stranách: {count}. Každá položka je symbolický odkaz, cesta, kterou se nepodařilo přečíst, nebo název, který se na serveru vyskytuje více než jednou."
         },
         "ui": {
             "syncing": "Synchronizace...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Vlastní hash služby Koofr. Srovnává se jen s jiným hashem služby Koofr.",
                 "github-blob-sha": "SHA-1 objektu git blob, vypočítaná z hlavičky objektu a z jeho obsahu, takže se neshoduje s prostou SHA-1 téhož souboru.",
                 "immich-asset-checksum": "Kontrolní součet položky, který si Immich zaznamená při nahrání.",
+                "dosya-multipart": "Dosya ukládá SHA-256 jen u souborů nahraných jedním požadavkem (do 50 MiB). Soubor nahraný po částech žádný otisk nemá.",
                 "crypt-overlay-ciphertext": "Otisk pokrývá zašifrované bajty uložené na serveru.",
                 "scp-shell-digests": "Vypočítá vzdálený hostitel pomocí sha256sum nebo md5sum přes SSH kanál: bajty se čtou na serveru a nikdy se vám neposílají. Každý otisk se nabízí jen tehdy, když hostitel má příslušný nástroj."
             },

@@ -3,6 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { unlockCount, unlocksSettled } from '../utils/unlockCount';
+import { isWithinCryptScope } from '../utils/cryptScope';
 import app from '../App.tsx?raw';
 import overwriteHook from '../hooks/useOverwriteCheck.ts?raw';
 import { vi } from 'vitest';
@@ -74,6 +75,7 @@ const { code } = await transformWithOxc(
   + closure('liveOverlay', '\n  const connectSavedProfileForResume')
   + closure('downloadFile', '\n  const uploadFile =')
   + closure('uploadFile', '\n  const retryRestoredEntry =')
+  + closure('inOpenCryptFolder', '\n\n')
   + closure('withBatchLatch', '\n  const uploadMultipleFiles =')
   + closure('uploadMultipleFiles', '\n  // === Bulk Operations ===')
   + closure('downloadMultipleFiles', '\n  // Wire cross-panel drag & drop callback')
@@ -128,7 +130,7 @@ export type Options = {
   /** Toast notifications on/off (App's showToastNotifications). */
   toastNotifications?: boolean;
   /** '' is a session without a protocol: the legacy folder commands. */
-  protocol?: 'webdav' | 'github' | 'opendrive' | 'fourshared' | '';
+  protocol?: 'webdav' | 'github' | 'gitlab' | 'opendrive' | 'fourshared' | '';
   /** The error a single-file or folder write answers with, by command and
    *  call number (1 for the first); none means it lands. */
   fail?: (command: string, call: number) => string | undefined;
@@ -139,6 +141,8 @@ export type Options = {
   breaker?: Breaker;
   /** An AeroVault overlay session open on the remote panel. */
   vaultOverlay?: boolean;
+  /** The folder of an encrypted overlay that is open on the session. */
+  openCryptFolder?: string;
   /** The Auto-start setting; off stages the rows for an explicit Start. */
   autoStart?: boolean;
   githubSync?: Record<string, unknown>;
@@ -196,7 +200,7 @@ export function fixture(options: Options = {}) {
       return undefined;
     }
     if (command === 'save_local_file') return undefined;
-    if (command === 'github_batch_upload') return { commit_sha: 'abcdef1234', files_count: args!.files.length };
+    if (command === 'github_batch_upload' || command === 'gitlab_batch_upload') return { commit_sha: 'abcdef1234', files_count: args!.files.length };
     if (command === 'opendrive_set_path_privacy' || command === 'fourshared_set_path_privacy') return undefined;
     // A cut's moves and source deletes.
     if (['provider_delete_file', 'delete_remote_file', 'delete_local_file', 'provider_rename', 'rename_remote_file', 'provider_server_copy'].includes(command)) return undefined;
@@ -250,9 +254,9 @@ export function fixture(options: Options = {}) {
     }),
     retryItem: vi.fn(reopen),
     getItemNow: (id: string) => queueItemsRef.current.find(item => item.id === id),
-    // The queue's own filter: a failed row, not a stopped one.
-    retryAllFailed: vi.fn(() => {
-      const { ids } = retryAllFailedRows(queueItemsRef.current);
+    // The queue's own filter: a failed row with an action to repeat, not a stopped one.
+    retryAllFailed: vi.fn((canRetry: (id: string) => boolean) => {
+      const { ids } = retryAllFailedRows(queueItemsRef.current, canRetry);
       ids.forEach(reopen);
       return ids;
     }),
@@ -333,6 +337,7 @@ export function fixture(options: Options = {}) {
     // Outside a render a latest-value callback is the function itself.
     useLatestCallback: <T,>(fn: T) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null },
     isLiveOnProfile: () => true,
+    rawActiveCryptOverlay: () => (options.openCryptFolder === undefined ? null : { vaultId: 'v', prefix: 'aerocrypt_provider' }), activeBoundRemoteScope: options.openCryptFolder ?? null, isWithinCryptScope,
     invoke, checkOverwrite, loadOverwriteDestination, usesProviderApi,
     resetOverwriteSettings: vi.fn(), checkFolderOverwrite,
     isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget, splitForFileBatch, selectedLocalTrees, asLocalFileEntry,
@@ -391,7 +396,7 @@ export function fixture(options: Options = {}) {
   /** Where each write lands: the backend path of every single and batch write. */
   const written = () => invoke.mock.calls.flatMap(([command, args]) => {
     if (command === 'provider_upload_files_batch') return args!.params.entries.map((e: any) => e.remote_path);
-    if (command === 'github_batch_upload') return args!.files.map((f: any) => f.remotePath);
+    if (command === 'github_batch_upload' || command === 'gitlab_batch_upload') return args!.files.map((f: any) => f.remotePath);
     if (command === 'provider_download_files_batch') return args!.params.entries.map((e: any) => e.local_path);
     if (command === 'provider_upload_file' || command === 'provider_upload_folder') return [args!.remotePath];
     if (command === 'provider_download_file' || command === 'provider_download_folder') return [args!.localPath];

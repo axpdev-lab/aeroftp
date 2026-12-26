@@ -2214,6 +2214,11 @@ async fn remote_trash(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
 const MAX_QUOTA_SCAN_DEPTH: usize = 100;
 const MAX_QUOTA_SCAN_ENTRIES: usize = 500_000;
 
+/// `total_bytes` is null when the limit was not determined, and with it
+/// `free_bytes` in the default answer or `used_percent` in a scan (each answer
+/// has only its own). A backend spells "unlimited", "unknown" and "not sent"
+/// alike as a total of 0, and an agent read that 0 as a full disk; a scan goes
+/// on after a quota read that failed. So null does not prove unlimited space.
 async fn storage_quota(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     let server = normalize_server(args)?;
     let scan = args.get("scan").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2221,12 +2226,13 @@ async fn storage_quota(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
 
     if !scan {
         let info = backend.storage_info().await.map_err(ToolError::Exec)?;
+        let total = Some(info.total).filter(|t| *t > 0);
         return Ok(json!({
             "server": server,
             "scanned": false,
             "used_bytes": info.used,
-            "total_bytes": info.total,
-            "free_bytes": info.available,
+            "total_bytes": total,
+            "free_bytes": total.map(|_| info.available),
         }));
     }
 
@@ -2251,8 +2257,7 @@ async fn storage_quota(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
         .await
         .ok()
         .map(|i| i.total)
-        .filter(|t| *t > 0)
-        .unwrap_or(0);
+        .filter(|t| *t > 0);
 
     let mut used_bytes: u64 = 0;
     let mut file_count: u64 = 0;
@@ -2329,16 +2334,8 @@ async fn storage_quota(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
     }
     truncated |= refused > 0;
 
-    let used_percent = if api_total > 0 {
-        (used_bytes as f64 / api_total as f64) * 100.0
-    } else {
-        0.0
-    };
-    let total_source = if api_total > 0 {
-        Value::String("api".to_string())
-    } else {
-        Value::Null
-    };
+    let used_percent = api_total.map(|total| (used_bytes as f64 / total as f64) * 100.0);
+    let total_source = api_total.map(|_| "api");
 
     Ok(json!({
         "server": server,
@@ -4273,6 +4270,9 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     }
 
     let mut hash_errors: u32 = 0;
+    // Left out for their size, not for an error: too large, or empty where
+    // similarity needs content.
+    let mut skipped: u32 = 0;
     let mut duplicate_groups: Vec<Vec<(String, u64, Option<String>)>> = Vec::new();
     let mut total_duplicates: u32 = 0;
     let mut wasted_bytes: u64 = 0;
@@ -4301,7 +4301,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
 
         for (orig_path, sz, mtime) in &files {
             if *sz == 0 || *sz > MAX_DEDUPE_FILE_BYTES {
-                hash_errors += 1;
+                skipped += 1;
                 continue;
             }
             let p = std::path::Path::new(orig_path);
@@ -4385,7 +4385,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         for (size, candidates) in candidate_groups {
             if size > MAX_DEDUPE_FILE_BYTES {
                 // Skip oversize files: would blow the agent memory budget.
-                hash_errors += candidates.len() as u32;
+                skipped += candidates.len() as u32;
                 continue;
             }
             let mut hash_map: std::collections::HashMap<
@@ -4485,6 +4485,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         "scanned": files.len(),
         "scan_errors": scan_errors,
         "hash_errors": hash_errors,
+        "skipped": skipped,
         "groups": groups_json,
         "duplicates_found": total_duplicates,
         "wasted_bytes": wasted_bytes,
@@ -5137,6 +5138,8 @@ mod tests {
         chmod_supported: bool,
         /// `search` answers with this many hits, and unused when none.
         search_hits: usize,
+        /// What the server answers about its quota; `None` refuses the read.
+        quota: Option<StorageQuota>,
         /// When set, `chmod` fails with this message.
         chmod_fails_with: Option<String>,
         /// Runs at every `upload`, before it fails as unused: a test flips a
@@ -5226,6 +5229,7 @@ mod tests {
                 chmod_supported: false,
                 chmod_fails_with: None,
                 search_hits: 0,
+                quota: None,
                 on_upload: None,
                 list_calls: Mutex::new(Vec::new()),
                 stat_calls: Mutex::new(Vec::new()),
@@ -5480,7 +5484,7 @@ mod tests {
                 .collect())
         }
         async fn storage_info(&self) -> Result<StorageQuota, String> {
-            Err("unused".into())
+            self.quota.clone().ok_or_else(|| "unused".into())
         }
         async fn empty_object_versions(
             &self,
@@ -8354,6 +8358,40 @@ mod tests {
         assert_eq!(backend.deleted.lock().unwrap().len(), 1, "{report}");
     }
 
+    /// A file left out for its size is not a failure: AeroAgent stops a plan
+    /// on `hash_errors`, and one empty file was enough to count as one.
+    #[tokio::test]
+    async fn dedupe_counts_a_file_left_out_for_its_size_apart_from_an_error() {
+        let big = MAX_DEDUPE_FILE_BYTES + 1;
+        for (similarity, size, errors) in [
+            ("exact", big, 0),
+            ("non-identical", big, 0),
+            ("non-identical", 0, 0),
+            // Files that should be read and cannot: the download is missing.
+            ("exact", 4, 2),
+            ("non-identical", 4, 2),
+        ] {
+            let tree = std::collections::HashMap::from([(
+                "/root".to_string(),
+                vec![
+                    entry("/root/a.txt", false, size),
+                    entry("/root/b.txt", false, size),
+                ],
+            )]);
+            let backend = Arc::new(FakeBackend {
+                tree,
+                downloads: std::collections::HashMap::new(),
+                ..FakeBackend::sample()
+            });
+            let ctx = test_ctx(Arc::clone(&backend));
+            let args = json!({"server": "srv", "path": "/root", "similarity": similarity});
+            let report = dedupe(&ctx, &args).await.expect("dedupe runs");
+            let case = format!("{similarity}, {size} bytes: {report}");
+            assert_eq!(report["hash_errors"], errors, "{case}");
+            assert_eq!(report["skipped"], 2 - errors, "{case}");
+        }
+    }
+
     /// The same two listings sent cleanup through the same orphan once per
     /// level: it deleted it, then failed or deleted it again for every repeat.
     /// It is deleted once, and the looping folder is a scan error. An orphan
@@ -8840,6 +8878,75 @@ mod tests {
             assert_eq!(report["scan_dirs"], dirs, "{case}: {report}");
             assert_eq!(report["scan_truncated"], refused > 0, "{case}: {report}");
         }
+    }
+
+    /// A service that reports no limit answers a total of 0. The tool says
+    /// null, under both names, in the scan and in `server_exec df`: 0 free
+    /// bytes reads as a full disk.
+    #[tokio::test]
+    async fn a_quota_without_a_limit_is_null_and_not_zero() {
+        let ctx = |total, available| {
+            test_ctx(Arc::new(FakeBackend {
+                quota: Some(StorageQuota {
+                    used: 26,
+                    total,
+                    available,
+                }),
+                ..FakeBackend::sample()
+            }))
+        };
+        let plain = json!({"server": "srv"});
+        let scan = json!({"server": "srv", "scan": true, "path": "/root"});
+        for tool in ["aeroftp_storage_quota", "remote_storage_quota"] {
+            let quota = dispatch_remote_tool(&ctx(0, 0), tool, &plain)
+                .await
+                .unwrap();
+            assert_eq!(
+                quota,
+                json!({"server": "srv", "scanned": false, "used_bytes": 26,
+                       "total_bytes": null, "free_bytes": null}),
+                "{tool}"
+            );
+            let scanned = dispatch_remote_tool(&ctx(0, 0), tool, &scan).await.unwrap();
+            assert_eq!(scanned["used_bytes"], 600, "{tool}: {scanned}");
+            for field in ["total_bytes", "used_percent", "total_source"] {
+                assert_eq!(scanned.get(field), Some(&Value::Null), "{tool}: {field}");
+            }
+        }
+        let df = json!({"server": "srv", "operation": "df"});
+        let df = dispatch_remote_tool(&ctx(0, 0), "server_exec", &df)
+            .await
+            .unwrap();
+        assert_eq!(df.get("free_bytes"), Some(&Value::Null), "{df}");
+
+        // A quota read that fails is an error, and a scan goes on without the
+        // limit: null, as when there is none, and never 0.
+        let refused = test_ctx(Arc::new(FakeBackend::sample()));
+        dispatch_remote_tool(&refused, "aeroftp_storage_quota", &plain)
+            .await
+            .expect_err("a refused read is no answer");
+        let scanned = dispatch_remote_tool(&refused, "aeroftp_storage_quota", &scan)
+            .await
+            .unwrap();
+        assert_eq!(scanned["used_bytes"], 600, "{scanned}");
+        for field in ["total_bytes", "used_percent", "total_source"] {
+            assert_eq!(scanned.get(field), Some(&Value::Null), "{field}");
+        }
+        assert_eq!(scanned.get("free_bytes"), None, "{scanned}");
+
+        // A real limit keeps its figures, a full account included.
+        let full = dispatch_remote_tool(&ctx(26, 0), "aeroftp_storage_quota", &plain)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&full["total_bytes"], &full["free_bytes"]),
+            (&json!(26), &json!(0))
+        );
+        let scanned = dispatch_remote_tool(&ctx(1200, 600), "aeroftp_storage_quota", &scan)
+            .await
+            .unwrap();
+        assert_eq!(scanned["used_percent"], 50.0, "{scanned}");
+        assert_eq!(scanned["total_source"], "api", "{scanned}");
     }
 
     #[tokio::test]

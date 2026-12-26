@@ -114,8 +114,10 @@ export function assertToolResultsComplete(history: History): void {
 }
 
 export function nativeTurnMatches(turn: NativeTurn, request: Record<string, unknown>): boolean {
+    // Requests to a bare Neon host are built on its `/v1`.
+    const server = (url: string) => url.trim().replace(/\/+$/, '').replace(turn.provider === 'neon' ? /\/v1$/ : '', '');
     return turn.scope === request.turn_scope && turn.model === request.model
         && turn.provider === request.provider_type
-        && turn.endpoint === String(request.base_url).replace(/\/+$/, '')
+        && server(turn.endpoint) === server(String(request.base_url))
         && turn.transport === (request.use_responses_api ? 'responses' : request.provider_type === 'anthropic' ? 'anthropic' : 'chat');
 }

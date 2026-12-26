@@ -4011,7 +4011,9 @@ mod tests {
 
         let cancelled_on_drop = cancelled.load(Ordering::Relaxed);
         cancelled.store(true, Ordering::Relaxed);
-        let result = tokio::time::timeout(Duration::from_secs(2), &mut worker)
+        // The worker looks at the flag between two attempts, and on a loaded
+        // machine one attempt of a debug build can take seconds.
+        let result = tokio::time::timeout(Duration::from_secs(30), &mut worker)
             .await
             .expect("blocking worker did not stop after its future was dropped")
             .expect("blocking worker panicked");

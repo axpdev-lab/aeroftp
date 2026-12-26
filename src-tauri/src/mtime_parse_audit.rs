@@ -43,6 +43,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the `unshared_at` expiry Box reports for a shared link, checked against the one asked for: not a file time",
     ),
     (
+        "providers/dosya.rs",
+        1,
+        "whether Dosya's `deleted_at` is a date at all, which marks an item as in the trash: the time itself is not used",
+    ),
+    (
         "providers/dropbox.rs",
         1,
         "the `expires` of a Dropbox shared link, checked against the deadline sent: not a file time",
@@ -66,6 +71,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "providers/s3.rs",
         3,
         "the clock of the server, not a file time: the `Date` of an answer, to tell a new copy from an old one, and the `Date` or `<ServerTime>` of a clock-skew refusal, to correct the signing time",
+    ),
+    (
+        "providers/seen_local.rs",
+        1,
+        "the date our own scan wrote for a file on this computer, compared with that file: not a date of a server",
     ),
     ("providers/sts.rs", 2, "STS credential expiry"),
     (

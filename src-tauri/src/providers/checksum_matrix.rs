@@ -69,6 +69,7 @@ pub fn caveat_text(token: &str) -> &str {
         }
         GITHUB_BLOB => "The git blob SHA-1, computed over `blob <len>\\0` + content, so it does not match a plain SHA-1 of the same file.",
         IMMICH_ASSET => "The asset checksum Immich records at upload time.",
+        DOSYA_MULTIPART => "Dosya stores the SHA-256 only for files uploaded in one request (up to 50 MiB). A file uploaded in parts has no digest, and none is offered for it.",
         CIPHERTEXT => "Inside the Overlays Path the digest describes the encrypted bytes stored on the server, not the plaintext you see. It will not match a local hash of the same file, by design.",
         other => other,
     }
@@ -86,6 +87,7 @@ pub const DROPBOX_CONTENT_HASH: &str = "dropbox-content-hash";
 pub const KOOFR_PROPRIETARY: &str = "koofr-proprietary";
 pub const GITHUB_BLOB: &str = "github-blob-sha";
 pub const IMMICH_ASSET: &str = "immich-asset-checksum";
+pub const DOSYA_MULTIPART: &str = "dosya-multipart";
 pub const CIPHERTEXT: &str = "crypt-overlay-ciphertext";
 
 fn cap(algorithms: &[&str], caveat: Option<&str>) -> ChecksumCapability {
@@ -136,6 +138,7 @@ pub fn capability(kind: ProviderType) -> ChecksumCapability {
         ProviderType::Immich => cap(&["sha1"], Some(IMMICH_ASSET)),
         ProviderType::Twake => cap(&["md5"], None),
         ProviderType::FileLu => cap(&["md5"], None),
+        ProviderType::Dosya => cap(&["sha256"], Some(DOSYA_MULTIPART)),
 
         // ── Backends with no server-side digest ──────────────────────────
         // Not "not implemented yet" in every case: Azure publishes
@@ -204,6 +207,7 @@ const DOC_ORDER: &[ProviderType] = &[
     ProviderType::Jottacloud,
     ProviderType::DrimeCloud,
     ProviderType::FileLu,
+    ProviderType::Dosya,
     ProviderType::FourShared,
     ProviderType::OpenDrive,
     ProviderType::GooglePhotos,
@@ -269,8 +273,16 @@ mod tests {
     /// means the token has no prose and the docs table would print the slug.
     #[test]
     fn every_declared_caveat_has_prose() {
+        // The sentence the Properties dialog shows, by token.
+        let english: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/i18n/locales/en.json")).unwrap();
+        let shown = &english["translations"]["properties"]["checksumCaveats"];
         for kind in DOC_ORDER {
             if let Some(token) = capability(*kind).caveat {
+                assert!(
+                    shown[&*token].is_string(),
+                    "{kind} declares caveat {token:?} with no text for the Properties dialog"
+                );
                 assert_ne!(
                     caveat_text(&token),
                     token,
@@ -279,6 +291,7 @@ mod tests {
             }
         }
         assert_ne!(caveat_text(CIPHERTEXT), CIPHERTEXT);
+        assert!(shown[CIPHERTEXT].is_string());
     }
 
     /// A backend that declares no algorithm has nothing to caveat, and one

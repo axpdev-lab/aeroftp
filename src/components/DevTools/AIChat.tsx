@@ -577,7 +577,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         messagesRef,
         persistConversation, startNewChat: startNewChatBase, switchConversation: switchConversationBase,
         handleDeleteConversation, loadChatHistory, exportConversation, conversationUsageKey,
-        activeBranchId, forkConversation, switchBranch, deleteBranch,
+        activeBranchId, forkConversation, switchBranch, deleteBranch, historyUnsaved,
     } = useAIChatConversations();
 
     // Image/vision handling (hook)
@@ -812,6 +812,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         const requestId = activeDelegationIdRef.current;
         if (!requestId) {
             cancelActiveStream();
+            // The calls still on screen are of the turn that ends here.
+            setPendingToolCalls([]);
             return;
         }
         if (cancelRequestedDelegationIdRef.current === requestId) return;
@@ -1764,11 +1766,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             return true;
         };
         // Shows a failure in the chat and hands the model the same reason.
-        const failTool = (reason: string, shown = reason): ToolOutcome => publishToolMessage({
+        const failTool = (reason: string, shown = reason, refusedTools?: string[]): ToolOutcome => publishToolMessage({
             id: crypto.randomUUID(),
             role: 'assistant',
             content: shown,
             toolName: toolCall.toolName,
+            refusedTools,
             timestamp: new Date(),
         }) ? toolFailed(reason) : TOOL_CANCELLED;
         if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
@@ -1971,7 +1974,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             }
             if (error instanceof ToolDeniedError) {
                 if (options.macroState) options.macroState.failed = true;
-                return failTool(errorStr, `Tool failed: ${errorStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
+                return failTool(errorStr, `Tool failed: ${errorStr}`, [toolCall.toolName]) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
             }
             const strategy = analyzeToolError(toolCall.toolName, toolCall.args, errorStr);
 
@@ -2025,7 +2028,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     }
                     // The new try asked for its own approval, and the user said no.
                     if (retryError instanceof ToolDeniedError) {
-                        return failTool(exhaustedStr, `Tool failed: ${exhaustedStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
+                        return failTool(exhaustedStr, `Tool failed: ${exhaustedStr}`, [toolCall.toolName]) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
                     }
                     return failTool(exhaustedStr, `Tool failed after retries: ${exhaustedStr}\n\n**Suggestion**: ${strategy.suggestion}`);
                 }
@@ -2047,6 +2050,11 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             return outcome;
         }
     };
+
+    // An approved call can no longer be refused: its buttons go while it runs.
+    const showRunning = (approved: AgentToolCall[]) => setPendingToolCalls(calls => calls.map(call =>
+        approved.some(({ id }) => id === call.id) ? { ...call, status: 'executing' } : call));
+    const toolRunning = pendingToolCalls.some(call => call.status === 'executing');
 
     // What starts a turn of its own ends the one whose approval is still on
     // screen, as a new message does: approved later, it would have no turn, and
@@ -2138,8 +2146,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     // PERF-02: stable callbacks for the memoized ChatMessageRow. The row's
     // comparator deliberately ignores callback identity, so these read the latest
     // hook closures via a ref to stay current without changing identity.
-    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan });
-    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan }; }, [forkConversation, executeTransferPlan]);
+    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan, isLoading });
+    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan, isLoading }; }, [forkConversation, executeTransferPlan, isLoading]);
     const handleToggleExpand = useCallback((id: string, expand: boolean) => {
         setExpandedMessages(prev => {
             const s = new Set(prev);
@@ -2154,6 +2162,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         }, () => undefined);
     }, []);
     const handleForkMessage = useCallback((id: string) => {
+        // The answer or the plan under way looks for its message by the id it has
+        // here, and a branch gives its copies new ones.
+        if (rowHandlersRef.current.isLoading) return;
         cancelActiveStream();
         setPendingToolCalls([]);
         rowHandlersRef.current.forkConversation(id);
@@ -3274,7 +3285,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             branches={branches.map(b => ({
                                 id: b.id,
                                 name: b.name,
-                                messageCount: b.messages.length,
                                 createdAt: b.createdAt,
                             }))}
                             activeBranchId={activeBranchId}
@@ -3486,6 +3496,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                 isExpanded={expandedMessages.has(message.id)}
                                 isCopied={copiedId === message.id}
                                 isExecutingPlan={executingTransferPlanId === message.id}
+                                forkDisabled={isLoading}
                                 editorFilePath={editorFilePath}
                                 editorFileName={editorFileName}
                                 editorFileIsRemote={editorFileIsRemote}
@@ -3528,7 +3539,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                 })}
                             </div>
                         )}
-                        {isLoading && !pendingToolCalls.some(tc => tc.status === 'pending') && (
+                        {isLoading && (toolRunning || !pendingToolCalls.some(tc => tc.status === 'pending')) && (
                             <div className="flex gap-3">
                                 <div className={`${ct.bgHalf} rounded-lg px-4 py-2 ${ct.textSecondary} text-sm flex items-center gap-3`}>
                                     <GridSpinner size={14} className="text-purple-400 shrink-0" />
@@ -3580,6 +3591,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                     const tc0 = pendingToolCalls[0];
                                     const context = multiStepContextRef.current;
                                     if (!context || activeTurnRef.current !== context.aiRequest.turn_scope) { setIsLoading(false); return; }
+                                    showRunning([tc0]);
                                     const toolResult = await executeToolWithHistory(tc0, context.messageHistory, context.aiRequest.turn_scope, { rememberForSession, panelApproved: true });
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
                                     setPendingToolCalls([]);
@@ -3598,6 +3610,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                         id: crypto.randomUUID(),
                                         role: 'assistant',
                                         content: 'Operation cancelled.',
+                                        refusedTools: pendingToolCalls.map(call => call.toolName),
                                         timestamp: new Date(),
                                     };
                                     setMessages(prev => [...prev, rejectedMsg]);
@@ -3617,6 +3630,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                     // is the confirmation, so no second one per tool.
                                     const context = multiStepContextRef.current;
                                     if (!context || activeTurnRef.current !== context.aiRequest.turn_scope) { setIsLoading(false); return; }
+                                    showRunning(pendingToolCalls);
                                     const results = await executePipeline(levels, tc =>
                                         executeToolWithHistory(tc, context.messageHistory, context.aiRequest.turn_scope, { panelApproved: true }));
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
@@ -3636,6 +3650,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                     if (!tc) { setIsLoading(false); return; }
                                     const context = multiStepContextRef.current;
                                     if (!context || activeTurnRef.current !== context.aiRequest.turn_scope) { setIsLoading(false); return; }
+                                    showRunning([tc]);
                                     const result = await executeToolWithHistory(tc, context.messageHistory, context.aiRequest.turn_scope, { panelApproved: true });
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
                                     const remaining = pendingToolCalls.filter(t => t.id !== id);
@@ -3655,6 +3670,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                         id: crypto.randomUUID(),
                                         role: 'assistant',
                                         content: 'All operations cancelled.',
+                                        refusedTools: pendingToolCalls.map(call => call.toolName),
                                         timestamp: new Date(),
                                     };
                                     setMessages(prev => [...prev, rejectedMsg]);
@@ -3670,6 +3686,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
             {/* Input Area - Antigravity Style - All inside one box */}
             <div className="p-3">
+                {historyUnsaved && (
+                    <div role="status" className="flex items-center gap-1.5 mb-2 text-xs text-amber-500">
+                        <AlertTriangle size={12} className="shrink-0" />
+                        {t('ai.chatHistory')}: {t('toast.saveFailed')}
+                    </div>
+                )}
                 <div className={`relative ${ct.inputBg} border rounded-lg focus-within:border-purple-500 transition-colors`} data-aichat-input>
                     {/* Phase 4: Prompt template selector (#75) */}
                     <PromptTemplateSelector

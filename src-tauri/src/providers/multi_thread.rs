@@ -780,11 +780,16 @@ impl SegmentedTemp {
                 "segmented temporary already handed over",
             ));
         };
-        let final_path = final_path.to_path_buf();
+        let publication = super::seen_local::Publication::of(final_path);
         tokio::task::spawn_blocking(move || {
-            let renamed = crate::providers::atomic_write::may_publish(&held.path, held.file())
-                .and_then(|()| std::fs::rename(&held.path, &final_path));
-            if renamed.is_err() {
+            #[cfg(test)]
+            super::atomic_write::hold_in_tests(publication.path());
+            let path = held.path.clone();
+            let may = crate::providers::atomic_write::may_publish(&path, held.file());
+            let mut held = Some(held);
+            let renamed =
+                may.and_then(|()| publication.publish_and_close(&path, || drop(held.take())));
+            if let Some(held) = held {
                 held.remove();
             }
             renamed
@@ -840,6 +845,15 @@ pub async fn file_differs_from_md5(path: PathBuf, expected: &str) -> Option<Stri
         Ok(Err(e)) => Some(format!("the assembled content could not be hashed: {e}")),
         Err(e) => Some(format!("the assembled content could not be hashed: {e}")),
     }
+}
+
+/// A completed run that wrote `content` for `final_path`.
+#[cfg(test)]
+pub(super) fn temp_for_tests(final_path: &Path, content: &[u8]) -> SegmentedTemp {
+    let path = segmented_temp_path_for(final_path);
+    let made = create_segmented_temp(path.clone(), content.len() as u64).unwrap();
+    std::fs::write(&path, content).unwrap();
+    made
 }
 
 impl Drop for SegmentedTemp {
@@ -2191,6 +2205,8 @@ where
 /// [`try_http_concurrent_range_download`].
 pub(crate) fn range_read_error(e: reqwest::Error) -> ProviderError {
     super::http_send_error(e, |e| {
+        // The URL can be a presigned one, which is a credential.
+        let e = e.without_url();
         if e.is_body() || e.is_request() || e.is_connect() {
             ProviderError::NetworkError(e.to_string())
         } else if connection_ended_under(&e) {

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan herstelbare bestandsversies terugzetten. Zet mappen terug via Verwijderde bestanden op dropbox.com. Een vraagteken betekent dat Dropbox het itemtype niet heeft herkend.",
             "openWithDefaultApp": "Openen met standaardapp",
             "extractHereUncheckedConfirm": "De namen in {name} kunnen niet worden gelezen vóór het uitpakken, dus AeroFTP kan niet controleren wat “Hier uitpakken” in deze map zou overschrijven. “Uitpakken naar map” overschrijft nooit iets.",
-            "dosyaTrashTitle": "Dosya prullenbak"
+            "dosyaTrashTitle": "Dosya prullenbak",
+            "trashFolderTakesEarlier": "Als u een map verwijdert, worden ook de items verwijderd die eerder vanuit die map naar de prullenbak zijn verplaatst, zelfs als ze niet zijn geselecteerd."
         },
         "transfer": {
             "transferring": "Overdragen...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
             "badgeServerCopy": "SERVERKOPIE",
             "serverCopyObjectsProgress": "Objecten: {done}/{total}",
-            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw."
+            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw.",
+            "resumeOpenServer": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding met {server}. Maak daar verbinding met dezelfde aanmelding en hervat de overdracht daarna.",
+            "resumeServerUnknown": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding en de server ervan is niet opgeslagen. Start de overdracht opnieuw vanuit de bestandspanelen.",
+            "restoredRowsRefused": "Overdrachten die niet zijn hersteld: {count}. Het is niet bekend bij welke server of welk account ze horen. Het herstel zelf heeft geen bestand gewijzigd, maar een onderbroken overdracht kan een onvolledig bestand hebben achtergelaten: controleer dit voordat u ze opnieuw start vanuit de bestandspanelen."
         },
         "settings": {
             "title": "Instellingen",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Deze dienst verstuurt bestanden onversleuteld. Zet een AeroCrypt- of Rclone Crypt-overlay aan om ze privé te houden: de inhoud wordt vóór het uploaden op uw computer versleuteld. De overlay beschermt het toegangstoken niet.",
             "insecureConnectionTitle": "Certificaatverificatie is uitgeschakeld",
             "update": "Update",
             "insecureConnectionUnencrypted": "Deze verbinding is niet versleuteld. Inloggegevens worden als platte tekst verzonden.",
             "secureConnectionTitle": "Versleutelde verbinding via {protocol}",
-            "usedNoCap": "gebruikt (geen quotalimiet)",
             "usedScanAction": "Gebruikte opslag berekenen",
             "usedScanHint": "Scan de boom recursief om de gebruikte ruimte te berekenen. Gecombineerd met een handmatig totaal toont het gebruikt/totaal/%. Wordt op verzoek uitgevoerd of wanneer automatisch scannen voor het opgeslagen profiel is ingeschakeld.",
             "usedScanRunning": "Gebruikte opslag scannen...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} uur",
             "intervalHoursMany": "{count} uur",
             "resumeNeedsCompare": "Deze onderbroken synchronisatie kan niet veilig worden hervat. Voer vóór het synchroniseren een nieuwe vergelijking uit.",
-            "planStaleAfterBatch": "Er is een andere bestandsbewerking voltooid nadat dit plan was berekend. Voer vóór het synchroniseren een nieuwe vergelijking uit."
+            "planStaleAfterBatch": "Er is een andere bestandsbewerking voltooid nadat dit plan was berekend. Voer vóór het synchroniseren een nieuwe vergelijking uit.",
+            "leftOut": "Niet gesynchroniseerd, aan beide kanten ongewijzigd gelaten: {count}. Elk item is een symbolische koppeling, een pad dat niet kon worden gelezen of een naam die meer dan eens op de server voorkomt."
         },
         "ui": {
             "syncing": "Synchroniseren...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofrs eigen hash. Hij is alleen te vergelijken met een andere Koofr-hash.",
                 "github-blob-sha": "De SHA-1 van de git-blob, berekend over een git-header plus de inhoud, en dus niet gelijk aan een gewone SHA-1 van hetzelfde bestand.",
                 "immich-asset-checksum": "De controlesom van het item die Immich bij het uploaden vastlegt.",
+                "dosya-multipart": "Dosya bewaart de SHA-256 alleen voor bestanden die in één verzoek zijn geüpload (tot 50 MiB). Een bestand dat in delen is geüpload, heeft geen controlesom.",
                 "crypt-overlay-ciphertext": "De hash dekt de versleutelde bytes die op de server staan.",
                 "scp-shell-digests": "Berekend door de externe host met sha256sum of md5sum via een SSH-kanaal: de bytes worden op de server gelezen en nooit naar u gestuurd. Elke controlesom wordt alleen aangeboden als de host het bijbehorende hulpprogramma heeft."
             },

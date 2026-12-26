@@ -345,7 +345,7 @@ impl CrossProfileExecutor {
                     self.emit_file_complete(&entry);
                     return TransferOutcome::Success;
                 }
-                Err(err) if attempt == CROSS_PROFILE_MAX_RETRY => {
+                Err(err) if copy_is_over(attempt, &err) => {
                     self.emit_file_error(&entry, &err);
                     return transfer_failed(err.to_string());
                 }
@@ -538,6 +538,12 @@ impl CrossProfileExecutor {
             path: Some(entry.remote_path.clone()),
         }
     }
+}
+
+/// Whether a failed attempt is the last one: none is left, or the destination
+/// may already have the file, and another copy would be written over it.
+fn copy_is_over(attempt: u32, err: &crate::providers::ProviderError) -> bool {
+    attempt >= CROSS_PROFILE_MAX_RETRY || crate::providers::was_applied(err)
 }
 
 fn entry_to_cross_profile(entry: &TransferEntry) -> CrossProfileTransferEntry {
@@ -859,4 +865,22 @@ pub async fn cross_profile_cancel(
         .ok_or_else(|| format!("Transfer '{}' is not active", transfer_id))?;
     token.cancel();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{applied_unconfirmed, ProviderError};
+
+    /// A copy the destination may already have made was sent again, up to
+    /// three times. Any other failure keeps its attempts.
+    #[test]
+    fn a_copy_that_may_be_there_is_not_sent_again() {
+        let unconfirmed = applied_unconfirmed("the end got no answer".to_string());
+        assert!(copy_is_over(1, &unconfirmed));
+        let lost = ProviderError::ConnectionLost("reset".to_string());
+        assert!(!copy_is_over(1, &lost));
+        assert!(!copy_is_over(CROSS_PROFILE_MAX_RETRY - 1, &lost));
+        assert!(copy_is_over(CROSS_PROFILE_MAX_RETRY, &lost));
+    }
 }

@@ -9,7 +9,8 @@
 //! the remote about a path (one `stat`) only when the local side changed
 //! since the baseline. The answer goes through the classifier, conflict
 //! strategy and executor the full sync uses, so a path ends where a full sync
-//! would have put it. It never lists a remote folder.
+//! would have put it. It lists a remote folder only where the server may
+//! hold several files of one name (Google Drive, MEGA), which no `stat` tells.
 //!
 //! What it cannot see is a change made on the remote by another device: that
 //! arrives with the next full scan. For the same reason it never deletes a
@@ -25,12 +26,13 @@ use super::{
 };
 use crate::cloud_config::{CloudConfig, CloudSyncStatus};
 use crate::credential_store;
-use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
+use crate::providers::{ProviderError, ProviderType, RemoteEntry, StorageProvider};
 use crate::sync::{
     classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
-    CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction, SyncIndex,
-    SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    timestamps_equal, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
+    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
+use crate::sync_core::mtime::ModifyWindow;
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -784,6 +786,92 @@ pub(super) async fn remote_state<P: StorageProvider + ?Sized>(
     }
 }
 
+/// The names each remote folder a pass looked into holds more than once.
+type DoubledNames = HashMap<String, HashMap<String, Option<bool>>>;
+
+/// The first part of `key`, a path under `remote_root`, whose name the server
+/// holds more than once, and whether it is a folder (see
+/// [`crate::sync_core::scan::doubled_names`]). A request by path reaches one
+/// of the copies, so the pass leaves such a path to the user, as the full scan
+/// does. Asked only of the servers that allow it, one listing per folder.
+async fn doubled_part<P: StorageProvider + ?Sized>(
+    provider: &mut P,
+    remote_root: &str,
+    key: &str,
+    listed: &mut DoubledNames,
+) -> Result<Option<(String, Option<bool>)>, String> {
+    if !matches!(
+        provider.provider_type(),
+        ProviderType::GoogleDrive | ProviderType::Mega
+    ) {
+        return Ok(None);
+    }
+    let mut folder = remote_root.to_string();
+    let mut start = 0;
+    for name in key.split('/') {
+        let end = start + name.len();
+        if !listed.contains_key(&folder) {
+            let path = if folder.is_empty() { "/" } else { &folder };
+            let names = match provider.list(path).await {
+                Ok(entries) => crate::sync_core::scan::doubled_names(&entries),
+                // Not there yet, so nothing under it is there twice.
+                Err(ProviderError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            listed.insert(folder.clone(), names);
+        }
+        if let Some(is_dir) = listed[&folder].get(name) {
+            return Ok(Some((key[..end].to_string(), *is_dir)));
+        }
+        folder = format!("{folder}/{name}");
+        start = end + 1;
+    }
+    Ok(None)
+}
+
+/// The first folder above `key`, a path under `remote_root`, that is a link on
+/// the server. A request by path goes through it, to files that can lie outside
+/// the sync folder, so the pass leaves what is under it alone, as the full scan
+/// does. Asked only of the servers that have links, one `stat` per folder. The
+/// path itself is not asked about: the caller reads it anyway.
+async fn link_above<P: StorageProvider + ?Sized>(
+    provider: &mut P,
+    remote_root: &str,
+    key: &str,
+    asked: &mut HashMap<String, bool>,
+) -> Result<Option<String>, String> {
+    if !matches!(
+        provider.provider_type(),
+        ProviderType::Sftp
+            | ProviderType::Scp
+            | ProviderType::Ftp
+            | ProviderType::Ftps
+            | ProviderType::Local
+    ) {
+        return Ok(None);
+    }
+    for (end, _) in key.match_indices('/') {
+        let folder = &key[..end];
+        let is_link = match asked.get(folder) {
+            Some(is_link) => *is_link,
+            None => {
+                // Not there yet, so neither is anything under it.
+                let Some(entry) =
+                    remote_state(provider, &format!("{remote_root}/{folder}")).await?
+                else {
+                    return Ok(None);
+                };
+                asked.insert(folder.to_string(), entry.is_symlink);
+                entry.is_symlink
+            }
+        };
+        if is_link {
+            return Ok(Some(folder.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// The remote copy as the full scan's listing would describe it.
 fn remote_info(key: &str, path: &str, entry: &RemoteEntry) -> FileInfo {
     FileInfo {
@@ -797,6 +885,28 @@ fn remote_info(key: &str, path: &str, entry: &RemoteEntry) -> FileInfo {
         is_dir: entry.is_dir,
         checksum_alg: None,
         checksum: entry.metadata.get("content_hash").cloned(),
+    }
+}
+
+/// Give `info` the time the full scan's listing would, where a `stat` tells
+/// another one: an S3 object sent with its source time has that in `stat` and
+/// the time of its upload in the listing. The source time stays when it is the
+/// baseline's: our own upload recorded it there, and the listed time is then
+/// the server's stamp on that upload, not a change.
+fn date_as_listed(
+    info: &mut FileInfo,
+    entry: &RemoteEntry,
+    baseline: Option<&SyncIndexEntry>,
+    window: ModifyWindow,
+) {
+    let listed = entry
+        .metadata
+        .get(crate::providers::s3::LISTED_TIME_KEY)
+        .and_then(|time| crate::parse_remote_datetime(time));
+    if listed.is_some()
+        && baseline.is_none_or(|known| !timestamps_equal(info.modified, known.modified, window))
+    {
+        info.modified = listed;
     }
 }
 
@@ -1148,6 +1258,14 @@ impl CloudService {
         // One pass over the baseline. Each watcher path below only looks up.
         let remote_keys = crate::sync::RemoteKeyIndex::build(&index);
         let mut alias_listings = HashMap::new();
+        let mut listed = DoubledNames::new();
+        let mut folders = HashMap::new();
+        // What the pass leaves alone on both sides, and whether it is a folder.
+        let mut left_alone: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        let modify_window = ModifyWindow::against_provider(None, &*provider);
+        // A one-way Update compares the times of `stat`, in the full scan too.
+        let compares_listed_times =
+            !config.update_only || config.sync_direction == CompareDirection::Bidirectional;
         for (key, local) in &work {
             // The watcher key is the local spelling. A file the baseline
             // already names is read at that object's spelling. A new child
@@ -1168,6 +1286,7 @@ impl CloudService {
                     reason: "this path has an ambiguous or occupied remote spelling; it waits for the next full scan".to_string(),
                     is_dir: local.as_ref().is_some_and(|info| info.is_dir),
                     needs_review: false,
+                    left_out: false,
                 });
                 continue;
             };
@@ -1175,8 +1294,38 @@ impl CloudService {
                 projected.insert(key.clone(), remote_key.clone());
             }
             let remote_path = format!("{remote_root}/{remote_key}");
-            let remote_lookup = match remote_state(provider, &remote_path).await {
-                Ok(entry) => entry,
+            let state = match doubled_part(provider, &remote_root, &remote_key, &mut listed).await {
+                Ok(Some((path, is_dir))) => {
+                    left_alone.insert(path, is_dir);
+                    continue;
+                }
+                Ok(None) => {
+                    match link_above(provider, &remote_root, &remote_key, &mut folders).await {
+                        Ok(Some(link)) => {
+                            left_alone.insert(link, Some(true));
+                            continue;
+                        }
+                        Ok(None) => remote_state(provider, &remote_path).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let remote_copy = match state {
+                Ok(Some(entry)) if entry.is_dir && !entry.is_walkable_dir() => {
+                    left_alone.insert(remote_key.to_string(), Some(true));
+                    continue;
+                }
+                Ok(Some(entry)) => {
+                    let mut info = remote_info(&remote_key, &remote_path, &entry);
+                    if compares_listed_times {
+                        let baseline = index.files.get(key);
+                        let baseline = baseline.or_else(|| index.files.get(&remote_key));
+                        date_as_listed(&mut info, &entry, baseline, modify_window);
+                    }
+                    Some(info)
+                }
+                Ok(None) => None,
                 Err(e) => {
                     self.notify_reauth_if_token_revoked(&config.protocol_type, &e);
                     result
@@ -1217,16 +1366,14 @@ impl CloudService {
                                 reason: "Local path changed after incremental planning; deferred to full scan".to_string(),
                                 is_dir: info.is_dir,
                                 needs_review: false,
+                                left_out: false,
                             });
                             continue;
                         }
                     }
                 }
-                if let Some(entry) = remote_lookup {
-                    remotes.insert(
-                        remote_key.to_string(),
-                        remote_info(&remote_key, &remote_path, &entry),
-                    );
+                if let Some(remote) = remote_copy {
+                    remotes.insert(remote_key.to_string(), remote);
                 }
                 locals.insert(key.clone(), info.clone());
             } else {
@@ -1248,16 +1395,14 @@ impl CloudService {
                             reason: "Local path appeared after incremental planning; deferred to full scan".to_string(),
                             is_dir: false,
                             needs_review: false,
+                            left_out: false,
                         });
                         continue;
                     }
                 }
-                match remote_lookup {
-                    Some(entry) => {
-                        remotes.insert(
-                            remote_key.to_string(),
-                            remote_info(&remote_key, &remote_path, &entry),
-                        );
+                match remote_copy {
+                    Some(remote) => {
+                        remotes.insert(remote_key.to_string(), remote);
                     }
                     None => {
                         // The checked projection has no other local owner.
@@ -1272,7 +1417,21 @@ impl CloudService {
                 }
             }
         }
-        Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
+        let bound = Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
+        let mut left_out = SkippedEntry::left_out_of(&bound, &Default::default());
+        left_out.extend(
+            left_alone
+                .into_iter()
+                .map(|(path, is_dir)| SkippedEntry::left_out(path, is_dir)),
+        );
+        self.note_left_out(&config.local_folder, &left_out);
+        crate::sync_badge::add_left_out(
+            config.pair_id.as_deref(),
+            &config.local_folder,
+            left_out.iter().map(|entry| entry.path.as_str()),
+        );
+        result.skipped += left_out.len() as u32;
+        result.skipped_details.extend(left_out);
 
         // The options the full plan compares with (`build_sync_plan_with_provider`).
         let (exec_aeroignore, exec_aeroignore_raw) =
@@ -1289,9 +1448,7 @@ impl CloudService {
             ),
             direction: config.sync_direction,
             aeroignore: exec_aeroignore.map(std::sync::Arc::new),
-            modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
-                None, &*provider,
-            ),
+            modify_window,
             reserve_packaged_root_desktop_ini: packaged,
             collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
@@ -1371,6 +1528,7 @@ impl CloudService {
                 reason: "the remote copy is gone; deletes from the remote side wait for the next full scan".to_string(),
                 is_dir: c.is_dir,
                 needs_review: false,
+                left_out: false,
             });
         }
 
@@ -1570,6 +1728,16 @@ impl CloudService {
     ) -> Result<(), String> {
         let from = format!("{remote_root}/{}", rename.from);
         let to = format!("{remote_root}/{}", rename.to);
+        let mut listed = DoubledNames::new();
+        let mut folders = HashMap::new();
+        for key in [&rename.from, &rename.to] {
+            if let Some(link) = link_above(provider, remote_root, key, &mut folders).await? {
+                return Err(format!("'{link}' is a link on the server"));
+            }
+            if let Some((path, _)) = doubled_part(provider, remote_root, key, &mut listed).await? {
+                return Err(format!("the server holds '{path}' more than once"));
+            }
+        }
         if remote_state(provider, &to).await?.is_some() {
             return Err("the new name is taken on the remote".to_string());
         }
@@ -1583,6 +1751,9 @@ impl CloudService {
                 .map_err(|e| e.to_string())?;
         }
         match remote_state(provider, &from).await? {
+            Some(entry) if entry.is_dir && !entry.is_walkable_dir() => {
+                return Err("the remote copy is a link".to_string())
+            }
             Some(entry) if entry.is_dir == rename.is_dir => {}
             Some(_) => return Err("the remote copy is of another kind".to_string()),
             None => return Err("the remote copy is gone".to_string()),

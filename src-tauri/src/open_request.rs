@@ -178,8 +178,8 @@ pub fn is_remote_url(raw: &str) -> bool {
 
 /// The connection options a launch URL sets, in the spelling the app's
 /// connection params use (`ProviderOptions`): one field, `bucket`, carries
-/// the S3 and B2 bucket, the Azure container, the kDrive id and the
-/// Cloudinary cloud name, as the connection form stores them.
+/// the S3 and B2 bucket, the Azure container, the kDrive id, the Cloudinary
+/// cloud name and the Dosya workspace, as the connection form stores them.
 fn frontend_options(
     target: &crate::launch_url::LaunchTarget,
 ) -> BTreeMap<String, serde_json::Value> {
@@ -188,7 +188,7 @@ fn frontend_options(
     fields.extend(target.host_options());
     for (key, value) in fields {
         let (name, value) = match key.as_str() {
-            "bucket" | "container" | "drive_id" | "cloud_name" => {
+            "bucket" | "container" | "drive_id" | "cloud_name" | "workspace" => {
                 ("bucket", serde_json::Value::String(value))
             }
             "region" => ("region", serde_json::Value::String(value)),
@@ -1390,6 +1390,11 @@ mod tests {
         assert!(parse_remote_url("gopher://host/").is_none());
     }
 
+    /// What the webview reads for `dosya:///Documents/?workspace=ws_team`. The
+    /// page test that saves such a link as a profile reads this line
+    /// (`src/utils/launchUrlProfile.test.ts`).
+    const DOSYA_LINK_REQUEST: &str = r#"{"kind":"remoteUrl","path":"dosya:///Documents/?workspace=ws_team","folder":"/Documents/","name":"","isDir":true,"protocol":"dosya","server":"api.dosya.dev","port":443,"initialPath":"/Documents/","options":{"bucket":"ws_team"},"origin":"commandLine"}"#;
+
     #[test]
     fn launch_urls_carry_the_account_fields_in_the_apps_option_spelling() {
         let s3 = parse_remote_url(
@@ -1413,6 +1418,18 @@ mod tests {
 
         let kdrive = parse_remote_url("kdrive://123456/").unwrap();
         assert_eq!(kdrive.options.unwrap()["bucket"], "123456");
+
+        // The workspace a link names reaches the connection, for a key that
+        // opens several.
+        let mut dosya = parse_remote_url("dosya:///Documents/?workspace=ws_team").unwrap();
+        // A key in the environment of the test run would add its handle.
+        if let Some(options) = dosya.options.as_mut() {
+            options.remove("launchSecret");
+        }
+        assert_eq!(
+            serde_json::to_value(&dosya).unwrap(),
+            serde_json::from_str::<serde_json::Value>(DOSYA_LINK_REQUEST).unwrap()
+        );
 
         let azure =
             parse_remote_url("azure://acct@acct.blob.core.windows.net/?container=c1").unwrap();

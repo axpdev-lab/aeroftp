@@ -197,6 +197,7 @@ const getProviderColor = (protocol: ProviderType | undefined): string => {
         case 'gitlab': return 'text-orange-500';
         case 'immich': return 'text-indigo-500';
         case 'twake': return 'text-sky-500';
+        case 'dosya': return 'text-green-600';
         case 'backblaze': return 'text-red-600';
         case 'sftp':
         case 'scp': return 'text-emerald-500';   // SFTP/SCP - emerald (lock)

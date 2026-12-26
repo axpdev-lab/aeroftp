@@ -30,6 +30,9 @@ export function mapUserPartitionError(err: unknown, t: Translate): string {
     ) {
         return t('accountLock.dataKeyUnreadable');
     }
+    // An unlock or a switch that a restore, or another switch, got ahead of.
+    if (has('SELECTION_OVERTAKEN')) return t('lockScreen.lockContextChanged');
+    if (has('LOCKED_OUT:')) return t('accountLock.lockedOut');
     if (has('WRONG_PASSPHRASE')) return t('accountLock.wrongPassphrase');
     if (has('PASSPHRASE_REQUIRED')) return t('accountLock.passphraseRequired');
     if (has('PASSPHRASE_NOT_NEEDED')) return t('accountLock.passphraseNotNeeded');

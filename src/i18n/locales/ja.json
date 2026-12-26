@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP は復元可能なファイルのバージョンを復元できます。フォルダーは dropbox.com の「削除したファイル」から復元してください。疑問符は、Dropbox が項目の種類を識別できなかったことを示します。",
             "openWithDefaultApp": "既定のアプリで開く",
             "extractHereUncheckedConfirm": "{name} 内のファイル名は展開前に読み取れないため、AeroFTP は「ここに展開」がこのフォルダ内の何を上書きするか確認できません。「フォルダに展開」は何も上書きしません。",
-            "dosyaTrashTitle": "Dosya ゴミ箱"
+            "dosyaTrashTitle": "Dosya ゴミ箱",
+            "trashFolderTakesEarlier": "フォルダを削除すると、以前にそのフォルダ内からゴミ箱に移動した項目も、選択していない場合でも削除されます。"
         },
         "transfer": {
             "transferring": "転送中...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "badgeServerCopy": "サーバーコピー",
             "serverCopyObjectsProgress": "オブジェクト：{done}/{total}",
-            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。"
+            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。",
+            "resumeOpenServer": "開始されませんでした: この転送は {server} へのクイック接続からキューに入れられました。同じログイン情報でそこに接続してから、再開してください。",
+            "resumeServerUnknown": "開始されませんでした: この転送はクイック接続からキューに入れられ、そのサーバーは保存されていません。ファイルパネルからもう一度開始してください。",
+            "restoredRowsRefused": "復元されなかった転送: {count}。どのサーバーまたはアカウントのものかは不明です。復元処理自体はファイルを変更していませんが、中断された転送によって不完全なファイルが残っている可能性があります。ファイルパネルからもう一度開始する前に確認してください。"
         },
         "settings": {
             "title": "設定",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AIアシスタント",
             "aeroagent": "AeroAgent",
+            "filesInClear": "このサービスはファイルを暗号化せずに転送します。内容を非公開に保つには、AeroCrypt または Rclone Crypt のオーバーレイを有効にしてください。内容はアップロード前にお使いのコンピューターで暗号化されます。オーバーレイはアクセストークンを保護しません。",
             "insecureConnectionTitle": "証明書検証が無効です",
             "update": "アップデート",
             "insecureConnectionUnencrypted": "この接続は暗号化されていません。資格情報がプレーンテキストで送信されます。",
             "secureConnectionTitle": "{protocol} による暗号化接続",
-            "usedNoCap": "使用済み (クォータ上限なし)",
             "usedScanAction": "使用ストレージを計算",
             "usedScanHint": "ツリーを再帰的にスキャンして使用容量を計算します。手動の合計値と組み合わせると使用/合計/%を表示します。必要に応じて、または保存済みプロファイルで自動スキャンが有効なときに実行されます。",
             "usedScanRunning": "使用ストレージをスキャン中...",
@@ -2615,7 +2619,8 @@
             "intervalHoursOne": "{count} 時間",
             "intervalHoursMany": "{count} 時間",
             "resumeNeedsCompare": "中断された同期を安全に再開できません。同期する前に、もう一度比較を実行してください。",
-            "planStaleAfterBatch": "このプランの計算後に別のファイル操作が完了しました。同期する前に、もう一度比較を実行してください。"
+            "planStaleAfterBatch": "このプランの計算後に別のファイル操作が完了しました。同期する前に、もう一度比較を実行してください。",
+            "leftOut": "同期されず、両側でそのまま残された項目: {count}。いずれもシンボリックリンク、読み取れなかったパス、またはサーバー上に複数存在する名前です。"
         },
         "ui": {
             "syncing": "同期中...",
@@ -4086,6 +4091,7 @@
                 "koofr-proprietary": "Koofr 独自のハッシュです。別の Koofr ハッシュとしか比較できません。",
                 "github-blob-sha": "git blob の SHA-1 で、git ヘッダーと内容の両方から計算されるため、同じファイルの単純な SHA-1 とは一致しません。",
                 "immich-asset-checksum": "Immich がアップロード時に記録するアセットのチェックサムです。",
+                "dosya-multipart": "Dosya が SHA-256 を保存するのは、1 回のリクエストでアップロードされたファイル（50 MiB まで）だけです。分割してアップロードされたファイルにはダイジェストがありません。",
                 "crypt-overlay-ciphertext": "ダイジェストはサーバーに保存された暗号化済みのバイト列を対象とします。",
                 "scp-shell-digests": "リモートホストが SSH チャネル経由で sha256sum または md5sum を使って計算します。バイト列はサーバー上で読み取られ、こちらに送られることはありません。各ダイジェストは、ホストに対応するツールがある場合にのみ提供されます。"
             },

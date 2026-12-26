@@ -21,6 +21,7 @@ vi.mock('../utils/serverProfileStore', () => ({
 }));
 
 import { MountManagerDialog } from './MountManagerDialog';
+import { loadSavedServerProfiles } from '../utils/serverProfileStore';
 
 const mockedInvoke = vi.mocked(invoke);
 
@@ -194,5 +195,74 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
 
         expect(calls).toContain('mount_stop');
         expect(container.querySelector('button[title="mountManager.start"]')).not.toBeNull();
+    });
+
+    /** Opens the saved mount, moves it to `/tmp/moved` and saves. Answers what the login entry was asked. */
+    async function moveSavedMount(autoStart: boolean, install: () => void = () => {}) {
+        let config = { ...SAMPLE_MOUNT.config, auto_start: autoStart };
+        const autostart: [string, unknown][] = [];
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [{ config, status: SAMPLE_MOUNT.status }] };
+            if (cmd === 'mount_save_config') return (config = (args as { config: typeof config }).config);
+            if (cmd === 'mount_install_autostart' || cmd === 'mount_uninstall_autostart') {
+                autostart.push([cmd, args]);
+                install();
+            }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        await click(container.querySelector('button[title="common.edit"]'));
+        const input = [...container.querySelectorAll('input')].find((field) => field.value === '/tmp/office')!;
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '/tmp/moved');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await click([...container.querySelectorAll('button')].find((button) => button.textContent === 'common.save'));
+        expect(config.mountpoint).toBe('/tmp/moved');
+        return autostart;
+    }
+
+    it('writes the login entry again when a mount that has one is edited, and starts nothing now', async () => {
+        expect(await moveSavedMount(true)).toEqual([['mount_install_autostart', { id: 'mnt-autostart-1', startNow: false }]]);
+    });
+
+    it('writes no login entry for an edited mount without autostart', async () => {
+        expect(await moveSavedMount(false)).toEqual([]);
+    });
+
+    // A server of this account can have the name of the one the mount was saved
+    // with by another account: the save says that it was picked here.
+    it.each([false, true])('says whether the server was picked in the edit: %s', async (picked) => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        const saves: unknown[] = [];
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [SAMPLE_MOUNT] };
+            if (cmd === 'mount_suggest_path') return '/tmp/office';
+            if (cmd === 'mount_save_config') { saves.push(args); return (args as { config: unknown }).config; }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const edit = () => click(container.querySelector('button[title="common.edit"]'));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? ''));
+        const save = () => click(button((text) => text === 'common.save'));
+        await edit();
+        if (picked) await click(button((text) => text.includes('office') && text.includes('sftp')));
+        await save();
+        // The next edit starts anew.
+        await edit();
+        await save();
+        expect(saves).toEqual([
+            { config: expect.objectContaining({ profile: 'office' }), serverChosen: picked },
+            { config: expect.objectContaining({ profile: 'office' }), serverChosen: false },
+        ]);
+    });
+
+    it('shows why the login entry was not written', async () => {
+        await moveSavedMount(true, () => { throw new Error('systemctl failed'); });
+        expect(container.textContent).toContain('systemctl failed');
     });
 });

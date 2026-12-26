@@ -29,9 +29,11 @@ pub mod box_provider;
 pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
+pub(crate) mod commit_message;
 pub mod content_check;
 pub mod copy_stop;
 pub mod directory;
+pub mod dosya;
 pub mod drime_cloud;
 pub mod dropbox;
 pub mod filelu;
@@ -80,6 +82,7 @@ pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
 pub(crate) mod s3_vendor_limits;
 pub mod scp;
+pub mod seen_local;
 pub mod served_file;
 pub mod server_copy_progress;
 pub mod sftp;
@@ -139,6 +142,7 @@ pub use azure::AzureProvider;
 pub use b2::B2Provider;
 pub use box_provider::BoxProvider;
 pub use cloudinary::CloudinaryProvider;
+pub use dosya::DosyaProvider;
 pub use drime_cloud::DrimeCloudProvider;
 pub use dropbox::DropboxProvider;
 pub use filelu::FileLuProvider;
@@ -435,7 +439,9 @@ impl VersionListingBudget {
 /// A version listing answer as text, read up to [`VERSION_LISTING_MAX_BYTES`].
 pub async fn version_listing_text(resp: reqwest::Response) -> Result<String, ProviderError> {
     version_listing_text_with(resp, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -611,7 +617,8 @@ async fn stage_version_body_in(
         .map_err(ProviderError::IoError)?;
     let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
+        let chunk = chunk
+            .map_err(|e| ProviderError::TransferFailed(format!("{what}: {}", e.without_url())))?;
         atomic
             .write_all(&chunk)
             .await
@@ -847,7 +854,7 @@ mod version_class_guards {
     /// [`atomic_write::write_whole`] or [`atomic_write::AtomicFile`].
     #[test]
     fn no_provider_writes_a_download_in_place() {
-        const OWN_FILES: [(&str, &str, &str); 7] = [
+        const OWN_FILES: [(&str, &str, &str); 9] = [
             ("google_drive.rs", "restore_version", "its private temp"),
             ("mtp/backend.rs", "get_object", "the provider's partial"),
             (
@@ -856,9 +863,11 @@ mod version_class_guards {
                 "the provider's partial",
             ),
             ("multi_thread.rs", "create_segmented_temp", "the temp"),
+            ("multi_thread.rs", "temp_for_tests", "a temp, in tests only"),
             ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
             ("proton_native/client.rs", "client_uid_in", "a setting"),
             ("proton_native/provider.rs", "download", "its partial"),
+            ("seen_local.rs", "create", "the compress overlay, as before"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
         let mut folders = vec![root.clone()];
@@ -2017,7 +2026,9 @@ pub async fn response_bytes_with_limit(
     limit: u64,
 ) -> Result<Vec<u8>, ProviderError> {
     body_bytes_with_limit(resp, limit, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -2342,6 +2353,146 @@ pub(crate) fn redact_values(text: &str, values: &[String], placeholder: &str) ->
             .into_owned(),
         Some(Err(_)) => placeholder.to_string(),
         None => text.to_string(),
+    }
+}
+
+/// The password and the secret `extra` values of a connection config, for
+/// [`redact_secret_values`]. Does not include non-secret options.
+pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
+    config
+        .password
+        .iter()
+        .chain(
+            config
+                .extra
+                .iter()
+                .filter(|(key, _)| crate::ai_tools::is_secret_approval_key(key))
+                .map(|(_, value)| value),
+        )
+        .cloned()
+        .collect()
+}
+
+/// `text` without the credentials a pattern can find, and without each of
+/// `secrets` of at least four characters, in its exact or percent-encoded
+/// spelling. A shorter one can be in ordinary words, and marking them would show
+/// it: a text that has it as a word of its own is not shown.
+pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
+    if holds_a_short_secret(text, secrets) {
+        return withheld_error(text, SHORT_SECRET_IN_ERROR);
+    }
+    let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() >= 4)
+            .cloned()
+            .collect(),
+    );
+    let known = |text: &str| match spellings_of(&values) {
+        Some(Ok(spellings)) => spellings
+            .find_iter(text)
+            .map(|found| found.range())
+            .collect(),
+        // `redact_values` then shows nothing of the text.
+        Some(Err(_)) | None => Vec::new(),
+    };
+    let labelled = crate::ai::sanitize_around(text, known);
+    without_cut_secrets(&redact_values(&labelled, &values, "[REDACTED]"), &values)
+}
+
+/// `text` without the first characters of one of `secrets`, eight or more, right
+/// before a `...`: [`sanitize_plain_error`] can have cut the text of a provider
+/// inside it, and what is left is no longer the secret.
+fn without_cut_secrets(text: &str, secrets: &[String]) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("...") {
+        let before = &rest[..at];
+        let held = |secret: &String| {
+            let ends = secret.char_indices().skip(8).map(|(end, _)| end);
+            ends.filter(|end| before.ends_with(&secret[..*end])).last()
+        };
+        match secrets.iter().filter_map(held).max() {
+            Some(cut) => {
+                clean.push_str(&before[..at - cut]);
+                clean.push_str("[REDACTED]");
+            }
+            None => clean.push_str(before),
+        }
+        clean.push_str("...");
+        rest = &rest[at + 3..];
+    }
+    clean.push_str(rest);
+    clean
+}
+
+/// `reason` in place of `text`, which cannot be shown. A refused sign-in still says
+/// that it is one: a caller, or `ai::safe_tool_error`, tells it apart.
+fn withheld_error(text: &str, reason: &str) -> String {
+    if crate::ai::sign_in_refused(text) {
+        format!("Authentication failed: {reason}")
+    } else {
+        reason.to_string()
+    }
+}
+
+/// Shown in place of the error of a connection whose secrets are not known.
+const UNREAD_SECRETS_IN_ERROR: &str = "the error text is not shown because the saved credentials could not be read again to keep them out of it.";
+
+/// [`redact_secret_values`] for the error of a connection. `None` when its
+/// secrets could not be read: nobody can then tell whether the text has one.
+pub(crate) fn redact_connection_secrets(text: &str, secrets: Option<&[String]>) -> String {
+    match secrets {
+        Some(secrets) => redact_secret_values(text, secrets),
+        None => withheld_error(text, UNREAD_SECRETS_IN_ERROR),
+    }
+}
+
+/// Shown in place of an error that has a short password in it.
+const SHORT_SECRET_IN_ERROR: &str = "the error text is not shown because it may contain the saved password. Only one of 4 or more characters can be cut out of it.";
+
+/// Whether one of `secrets` of fewer than four characters stands in `text` on its
+/// own, in any spelling: inside a longer word nobody can tell it from the word.
+fn holds_a_short_secret(text: &str, secrets: &[String]) -> bool {
+    let short: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() < 4)
+            .cloned()
+            .collect(),
+    );
+    let spellings = match spellings_of(&short) {
+        Some(Ok(spellings)) => spellings,
+        Some(Err(_)) => return true,
+        None => return false,
+    };
+    let joined = |left: Option<char>, right: Option<char>| {
+        left.is_some_and(char::is_alphanumeric) && right.is_some_and(char::is_alphanumeric)
+    };
+    let mut from = 0;
+    while let Some(found) = spellings.find_at(text, from) {
+        let word = found.as_str();
+        let before = joined(
+            text[..found.start()].chars().next_back(),
+            word.chars().next(),
+        );
+        let after = joined(word.chars().next_back(), text[found.end()..].chars().next());
+        if !before && !after {
+            return true;
+        }
+        // The next one can begin inside this one.
+        from = found.start() + word.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// The error of a connection as [`sanitize_api_error`] shows it, without the
+/// `secrets` of the connection. They go from the whole text: cut to its first
+/// line or to its length, it could end in half of one.
+pub(crate) fn sanitize_connect_error(error: &str, secrets: &[String]) -> String {
+    match fully_unescaped(error) {
+        Some(decoded) => sanitize_plain_error(&redact_secret_values(&decoded, secrets)),
+        None => deeply_escaped_reply(error.len()),
     }
 }
 
@@ -2694,20 +2845,20 @@ mod error_body_excerpt_tests {
 /// pipeline without performing a second XML entity decode.
 pub(crate) fn sanitize_plain_error(body: &str) -> String {
     let first_line = body.lines().next().unwrap_or("unknown error");
-    let truncated = if first_line.len() > 200 {
-        let boundary = first_line
-            .char_indices()
-            .take_while(|&(i, _)| i <= 200)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(200);
-        format!("{}...", &first_line[..boundary])
-    } else {
-        first_line.to_string()
-    };
     // Apply the same regex-based sanitization used by the AI pipeline
-    // (covers sk-*, Bearer tokens, x-api-key, Google key= params)
-    crate::ai::sanitize_error_message(&truncated)
+    // (covers sk-*, Bearer tokens, x-api-key, Google key= params), before the
+    // cut: half a key no longer looks like one.
+    let clean = crate::ai::sanitize_error_message(first_line);
+    if clean.len() <= 200 {
+        return clean;
+    }
+    let boundary = clean
+        .char_indices()
+        .take_while(|&(i, _)| i <= 200)
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(200);
+    format!("{}...", &clean[..boundary])
 }
 
 pub fn sanitize_api_error(body: &str) -> String {
@@ -2918,6 +3069,14 @@ pub fn documented_file_limits(provider: ProviderType) -> DocumentedFileLimits {
         // Size is plan-dependent up to "Custom"; public_id "Can be up to 255
         // characters". https://cloudinary.com/documentation/image_upload_api_reference
         ProviderType::Cloudinary => DocumentedFileLimits {
+            max_name_chars: Some(255),
+            ..Default::default()
+        },
+        // No plan caps a single file, total storage does; "1-255 characters
+        // after trimming" for a file name (folder segments: 100).
+        // https://dosya.dev/developer/api/
+        // https://help.dosya.dev/developers/api-rename-file
+        ProviderType::Dosya => DocumentedFileLimits {
             max_name_chars: Some(255),
             ..Default::default()
         },
@@ -3329,6 +3488,9 @@ pub fn declared_mtime_precision(provider: ProviderType) -> Option<std::time::Dur
         ProviderType::Backblaze => MILLI,
         // `created_at`, whole seconds.
         ProviderType::Cloudinary => SECOND,
+        // `updated_at`, Unix seconds: the source time an upload sent in
+        // `X-Dosya-Source-Mtime`, which cannot be changed afterwards.
+        ProviderType::Dosya => SECOND,
         // Vault entries carry no date.
         ProviderType::AeroVaultMount => None,
         // The peer's own file mtime, RFC 3339 with nanoseconds.
@@ -3647,6 +3809,7 @@ pub trait StorageProvider: Send + Sync {
         size_hint: Option<u64>,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        seen_local::ensure_not_refused(local_path)?;
         let Some(expected) = self.content_digest(remote_path, size_hint).await else {
             log::debug!("[content-check] {local_path}: no usable hash, size alone decides");
             return self
@@ -3699,6 +3862,7 @@ pub trait StorageProvider: Send + Sync {
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        seen_local::ensure_not_refused(local_path)?;
         let expected = self.content_digest(remote_path, None).await;
         let (first, rest) = multi_thread::share_progress(on_progress);
         let check = content_check::ContentCheck::expecting(expected.clone(), local_path);
@@ -3823,9 +3987,17 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
-    /// Whether aborting a multipart session after `complete_multipart_upload`
-    /// has been dispatched can undo a stored file (e.g. kDrive). Default
-    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    /// Forget the finish of the upload before. The caller of an upload that
+    /// reads [`Self::finish_was_in_flight`] calls it first: an overlay reads and
+    /// encrypts the file before its provider begins, and a Stop meanwhile must
+    /// not be told that this upload may be stored.
+    fn forget_finish(&mut self) {}
+
+    /// Whether a multipart session must be left alone once
+    /// `complete_multipart_upload` has been dispatched: the abort could undo a
+    /// stored file (kDrive), or the file may be there already, and a plain
+    /// `Cancelled` would deny it (S3). Default `false`: ordinary `Cancelled` and
+    /// abort.
     fn abort_after_finish_is_unsafe(&self) -> bool {
         false
     }
@@ -3940,7 +4112,7 @@ pub trait StorageProvider: Send + Sync {
     /// their move without the look their rename makes, OneDrive replaces in
     /// the request that moves, Google Drive uploads the new content as a
     /// revision of the file there, and MEGA, Filen, FileLu, Dropbox, Koofr,
-    /// Drime and kDrive, which have neither, set the old item aside first
+    /// Drime, kDrive and Dosya, which have neither, set the old item aside first
     /// (see [`set_aside_name`]), as WebDAV does, whose overwriting MOVE
     /// deletes the destination before it moves (RFC 4918 section 9.9.3). A
     /// backend with none of these keeps the default, whose refusal is the
@@ -3966,7 +4138,7 @@ pub trait StorageProvider: Send + Sync {
     /// backend that has actually measured its own ground says otherwise:
     /// `SftpProvider`, which asks the server whether it offers
     /// `posix-rename@openssh.com`; the backends whose replace sets the old
-    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive,
+    /// item aside (MEGA, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya,
     /// WebDAV, see [`StorageProvider::replace_sets_aside`]); those whose move over a file is not
     /// documented as one step (MEGAcmd, Jottacloud); those with no replace
     /// at all, whose rename refuses a taken name or who have no rename (each
@@ -4072,7 +4244,7 @@ pub trait StorageProvider: Send + Sync {
     /// would upload a temporary that the replace then refuses to publish.
     ///
     /// `true` on MEGA through the native API, Filen, FileLu, Dropbox, Koofr,
-    /// Drime, kDrive and WebDAV (not on a single-file WebDAV profile). Not on
+    /// Drime, kDrive, Dosya and WebDAV (not on a single-file WebDAV profile). Not on
     /// MEGAcmd or Jottacloud: their replace is a server move over the file
     /// whose atomicity is not documented, not a set-aside. The overlays
     /// (crypt, compress) forward the inner answer. Onto a free name the
@@ -5840,7 +6012,7 @@ pub async fn keep_edit_original(
 /// The name an item displaced by a replace takes until it is deleted, on a
 /// backend that can neither overwrite on a move nor swap two items in one
 /// call (MEGA, Filen, FileLu, Google Drive for folders, and through
-/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime and kDrive), or whose
+/// [`replace_by_setting_aside`] Dropbox, Koofr, Drime, kDrive and Dosya), or whose
 /// overwriting move deletes the destination first (WebDAV, through the same
 /// helper). Their `replace` renames the item at the destination to this,
 /// moves the new one in, and only then deletes it: no step can lose either
@@ -5855,6 +6027,18 @@ pub async fn keep_edit_original(
 pub(crate) fn set_aside_name(name: &str) -> String {
     let unique = uuid::Uuid::new_v4().simple().to_string();
     format!(".aeroftp-replaced-{}.{name}", &unique[..8])
+}
+
+/// [`set_aside_name`] in at most `max` characters, for a server that holds
+/// no longer name: the end of `name` is what gives way, never the marker. A
+/// space the cut leaves at the end goes too: some servers trim it.
+fn set_aside_name_within(name: &str, max: usize) -> String {
+    let aside = set_aside_name(name);
+    if aside.chars().count() <= max {
+        return aside;
+    }
+    let kept: String = aside.chars().take(max).collect();
+    kept.trim_end().to_string()
 }
 
 /// Whether `entry` is a copy of `name` set aside by [`set_aside_name`]:
@@ -6113,6 +6297,18 @@ pub(crate) async fn replace_by_setting_aside(
     from: &str,
     to: &str,
 ) -> Result<(), ProviderError> {
+    replace_by_setting_aside_within(provider, from, to, |_| usize::MAX).await
+}
+
+/// [`replace_by_setting_aside`] on a server that refuses longer names:
+/// `name_max` is the most characters a name holds there, for a folder
+/// (`true`) or a file.
+pub(crate) async fn replace_by_setting_aside_within(
+    provider: &mut dyn StorageProvider,
+    from: &str,
+    to: &str,
+    name_max: fn(bool) -> usize,
+) -> Result<(), ProviderError> {
     let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
     if from == to {
         return Ok(());
@@ -6125,7 +6321,8 @@ pub(crate) async fn replace_by_setting_aside(
     let source = provider.stat(from).await?;
     refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
     let (parent, name) = to.rsplit_once('/').unwrap_or(("", to));
-    let aside = format!("{parent}/{}", set_aside_name(name));
+    let aside = set_aside_name_within(name, name_max(occupant.is_dir));
+    let aside = format!("{parent}/{aside}");
 
     provider.rename(to, &aside).await?;
     if let Err(e) = provider.rename(from, to).await {
@@ -6489,6 +6686,10 @@ impl ProviderFactory {
                 let cloudinary_config = cloudinary::CloudinaryConfig::from_provider_config(config)?;
                 Ok(Box::new(CloudinaryProvider::new(cloudinary_config)))
             }
+            ProviderType::Dosya => {
+                let dosya_config = dosya::DosyaConfig::from_provider_config(config)?;
+                Ok(Box::new(DosyaProvider::new(dosya_config)))
+            }
             // AeroMount's unlocked-vault provider is constructed directly from an
             // in-memory `ReadableVault`, never from a persisted profile config.
             ProviderType::AeroVaultMount => Err(ProviderError::InvalidConfig(
@@ -6551,6 +6752,7 @@ impl ProviderFactory {
             ProviderType::Uploadcare,
             ProviderType::Backblaze,
             ProviderType::Cloudinary,
+            ProviderType::Dosya,
             ProviderType::Peer,
         ]
     }
@@ -6586,7 +6788,8 @@ async fn stream_answer_to_part(
     let mut transferred = part.offset();
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_http_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+        let chunk =
+            chunk.map_http_err(|e| ProviderError::TransferFailed(e.without_url().to_string()))?;
         crate::transfer_dag::throttle::charge(
             crate::transfer_dag::governor::TransferDirection::Download,
             chunk.len() as u64,
@@ -6700,12 +6903,25 @@ impl HttpResume {
         (offset > 0).then(|| format!("bytes={}-", offset - 1))
     }
 
-    /// Judge `response`, the answer to a request with [`Self::range`], and
-    /// write it. `what` names the file in a not-found error.
+    /// [`Self::accept_sized`] of a file whose size is not known.
+    #[cfg(test)]
     async fn accept(
         self,
         response: reqwest::Response,
         what: &str,
+        on_progress: &mut ProgressCallback,
+    ) -> Result<HttpResumeStep, ProviderError> {
+        self.accept_sized(response, what, None, on_progress).await
+    }
+
+    /// Judge `response`, the answer to a request with [`Self::range`], and
+    /// write it. `what` names the file in a not-found error. A whole file sent
+    /// without its length must hold `listed` bytes, when the caller knows them.
+    async fn accept_sized(
+        self,
+        response: reqwest::Response,
+        what: &str,
+        listed: Option<u64>,
         on_progress: &mut ProgressCallback,
     ) -> Result<HttpResumeStep, ProviderError> {
         use reqwest::StatusCode;
@@ -6759,7 +6975,7 @@ impl HttpResume {
                 if let Some(answer) = answer.as_ref() {
                     part.record_source(answer).await;
                 }
-                let total = response.content_length();
+                let total = response.content_length().or(listed);
                 if let Err(error) =
                     stream_answer_to_part(response, &mut part, total, None, on_progress).await
                 {
@@ -6852,6 +7068,24 @@ where
     S: Fn(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
 {
+    resume_http_download_sized(local_path, what, source, None, send, on_progress).await
+}
+
+/// [`resume_http_download`] of a file the server lists with `listed` bytes: an
+/// answer that does not give its length and ends at another size is an error,
+/// not the file.
+pub async fn resume_http_download_sized<S, Fut>(
+    local_path: &str,
+    what: &str,
+    source: &atomic_write::ResumeSource,
+    listed: Option<u64>,
+    send: S,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), ProviderError>
+where
+    S: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
+{
     let mut on_progress = on_progress;
     let mut download = HttpResume::open(local_path, source).await?;
     loop {
@@ -6860,7 +7094,10 @@ where
             Ok(response) => response,
             Err(error) => return keep_failed_download(download.part, error).await,
         };
-        match download.accept(response, what, &mut on_progress).await? {
+        match download
+            .accept_sized(response, what, listed, &mut on_progress)
+            .await?
+        {
             HttpResumeStep::Done => return Ok(()),
             HttpResumeStep::StartOver(next) if resuming => download = *next,
             HttpResumeStep::StartOver(_) => {
@@ -6898,7 +7135,9 @@ where
                 request
                     .send()
                     .await
-                    .map_http_err(|e| ProviderError::NetworkError(e.to_string()))
+                    // reqwest puts the URL in the text, and a presigned one
+                    // carries its signature in the query.
+                    .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
             }
         },
         on_progress,
@@ -7157,6 +7396,24 @@ mod http_resume_tests {
             );
             assert_eq!(std::fs::read(case.local()).unwrap(), b"old destination");
         }
+    }
+
+    /// A presigned URL is a credential: a failed request must not put it in
+    /// the error, which ends in logs and on screen.
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_presigned_url_out_of_the_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        let url = format!("http://{addr}/f.bin?X-Amz-Signature=secret");
+        let said = download(&url, local.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!said.contains("secret"), "{said}");
+        assert!(!said.contains("f.bin?"), "{said}");
     }
 
     #[tokio::test]
@@ -8116,6 +8373,19 @@ mod tests {
             assert!(aside.contains("aeroftp-replaced"), "{aside}");
             assert!(!aside.starts_with(".ht"), "{aside}");
             assert_ne!(aside, set_aside_name(name));
+        }
+    }
+
+    /// The length asked is a limit in characters, and only shortens a name
+    /// past it: a server without one keeps the whole name, as before.
+    #[test]
+    fn a_set_aside_name_is_cut_only_past_the_length_given() {
+        let name = "\u{e9}".repeat(100);
+        for (max, kept) in [(usize::MAX, 100), (127, 100), (126, 99), (30, 3)] {
+            let aside = set_aside_name_within(&name, max);
+            let (_, rest) = aside[1..].split_once('.').expect("the marker");
+            assert_eq!(rest.chars().count(), kept, "{max}");
+            assert_eq!(is_set_aside_copy_of(&aside, &name), kept == 100, "{max}");
         }
     }
 
@@ -9650,12 +9920,11 @@ mod http_timeout_class_tests {
         ("multi_thread.rs", "try_http_concurrent_range_download"),
         // A reason string for "did the object change", not an error.
         ("multi_thread.rs", "http_range_source_moved"),
-        // The answer to a copy that the server already took (a 2xx): a body
-        // that cannot be read, a timeout included, leaves the copy
-        // unconfirmed. Its destination is read, and a copy not seen there is
-        // `applied_unconfirmed`: a plain `Timeout` would be sent again. An
-        // upload completed in parts stands on the 2xx itself, and any other
-        // status is the error.
+        // The answer to a copy, or to the end of an upload in parts, that the
+        // server already took (a 2xx): a body that cannot be read, a timeout
+        // included, leaves it unconfirmed. The destination is read, and an
+        // object not seen there is `applied_unconfirmed`: a plain `Timeout`
+        // would be sent again. Any other status is the error.
         ("s3.rs", "copy_object_single_detailed"),
         ("s3.rs", "complete_multipart_upload_answered"),
     ];
@@ -10138,6 +10407,164 @@ mod http_timeout_class_tests {
             misplaced.is_empty(),
             "map_http_err where nothing was sent yet (use `map_err`): {misplaced:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_secret_is_removed_in_plain_and_percent_encoded_form() {
+        let secrets = vec!["fixture-pw-9911".to_string(), "fixture+pw/99".to_string()];
+        let text = "421 fixture-pw-9911 and fixture%2Bpw%2F99 and fixture%2Bpw/99 are all echoes";
+        let clean = redact_secret_values(text, &secrets);
+        assert_eq!(
+            clean,
+            "421 [REDACTED] and [REDACTED] and [REDACTED] are all echoes"
+        );
+    }
+
+    /// CodeRabbit on #1794: a password of up to three characters stayed in the
+    /// error. Its letters in other words are no sign of it.
+    #[test]
+    fn an_error_with_a_short_password_in_it_is_not_shown() {
+        let shown = |text: &str, secret: &str| {
+            let secrets = [secret.to_string(), "fixture-pw-9911".to_string()];
+            let clean = redact_secret_values(text, &secrets);
+            assert_eq!(sanitize_connect_error(text, &secrets), clean, "{text}");
+            clean
+        };
+        for (text, secret) in [
+            ("421 go away abc", "abc"),
+            ("421 abc: go away", "abc"),
+            ("421 abcabc and 'abc'", "abc"),
+            ("421 go away a%2Fb", "a/b"),
+            ("421 go away xa-a-a", "a-a"),
+            ("421 go away p$$", "$$"),
+        ] {
+            assert_eq!(shown(text, secret), SHORT_SECRET_IN_ERROR, "{text}");
+        }
+        let refused = shown("Authentication failed: 530 no abc", "abc");
+        assert!(!refused.contains("abc") && !refused.contains("530"));
+        assert!(crate::ai::safe_tool_error(&refused).contains("refused the sign-in"));
+        for (text, secret) in [
+            ("421 abcd is no word of it", "abc"),
+            ("421 go away", ""),
+            ("421 ABC", "abc"),
+        ] {
+            assert_eq!(shown(text, secret), text, "{secret}");
+        }
+        assert_eq!(shown("421 abcfixture-pw-9911", "abc"), "421 abc[REDACTED]");
+    }
+
+    /// Greptile and CodeRabbit on #1794: a secret that is part of a label took
+    /// the label apart, and the credential behind it stayed.
+    #[test]
+    fn a_secret_in_a_label_does_not_hide_the_credential_behind_it() {
+        for (secret, text) in [
+            ("api-key", "401 x-api-key: FIXTURE-TOKEN refused"),
+            ("authorization", "401 Authorization: Basic FIXTURE-TOKEN"),
+            ("Bearer", "401 Bearer FIXTURE-TOKEN-0123456789 refused"),
+            ("key=", "GET /list?key=FIXTURE-TOKEN refused"),
+        ] {
+            let secrets = [secret.to_string()];
+            for clean in [
+                redact_secret_values(text, &secrets),
+                sanitize_connect_error(text, &secrets),
+            ] {
+                assert!(!clean.contains("FIXTURE-TOKEN"), "{secret}: {clean}");
+                assert!(clean.contains("[REDACTED]"), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// A rule ends at a space or at `&`, and a password can have both.
+    #[test]
+    fn a_secret_a_rule_would_cut_goes_whole() {
+        for (secret, text) in [
+            (
+                "first second third",
+                "401 x-api-key: first second third refused",
+            ),
+            ("a?key=b&second third", "530 no a?key=b&second third here"),
+            (
+                "first sk-0123456789abcdefghijklm second",
+                "530 first sk-0123456789abcdefghijklm second",
+            ),
+        ] {
+            let clean = redact_secret_values(text, &[secret.to_string()]);
+            for word in ["first", "second", "third"] {
+                assert!(!clean.contains(word), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// The cut to the first line and to its length comes last.
+    #[test]
+    fn a_connection_error_is_cut_after_its_secrets() {
+        let secret = "FIXTURE-first\nFIXTURE-second".to_string();
+        let error = format!("{} {secret} end", "x".repeat(20));
+        let clean = sanitize_connect_error(&error, &[secret]);
+        assert_eq!(clean, format!("{} [REDACTED] end", "x".repeat(20)));
+
+        let long = format!("{} FIXTURE-PASSWORD-0123456789 end", "x".repeat(190));
+        let clean = sanitize_connect_error(&long, &["FIXTURE-PASSWORD-0123456789".to_string()]);
+        assert!(!clean.contains("FIXTURE"), "{clean}");
+        let long = format!("{} sk-0123456789abcdefghijklmnop end", "x".repeat(190));
+        assert!(!sanitize_api_error(&long).contains("sk-"));
+    }
+
+    #[test]
+    fn text_without_a_known_secret_is_identical() {
+        let text = "421 service unavailable, retry after 30 seconds";
+        assert_eq!(
+            redact_secret_values(text, &["fixture-pw-9911".to_string()]),
+            text
+        );
+        assert_eq!(redact_secret_values(text, &[]), text);
+    }
+
+    #[test]
+    fn config_secrets_cover_the_password_and_secret_extra_values_only() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("session_token".to_string(), "session-value-77".to_string());
+        extra.insert("bucket".to_string(), "ordinary-bucket".to_string());
+        let config = ProviderConfig {
+            name: "fixture".to_string(),
+            provider_type: ProviderType::S3,
+            host: "127.0.0.1".to_string(),
+            port: Some(9000),
+            username: Some("user".to_string()),
+            password: Some("fixture-pw-9911".to_string()),
+            initial_path: None,
+            extra,
+        };
+        let values = config_secret_values(&config);
+        let clean = redact_secret_values(
+            "echo fixture-pw-9911, session-value-77, ordinary-bucket",
+            &values,
+        );
+        assert_eq!(clean, "echo [REDACTED], [REDACTED], ordinary-bucket");
+    }
+
+    /// CodeRabbit on #1794: Google Drive cuts what the server said to 200
+    /// characters before anyone compares it with the token.
+    #[test]
+    fn a_token_the_provider_cut_in_half_is_not_shown() {
+        let token = "opaque-token-0123456789".repeat(4);
+        let secrets = [token.clone()];
+        for shown in [8, 60] {
+            let body = format!("{} {token}", "a".repeat(200 - shown));
+            let cut = sanitize_api_error(&body);
+            assert!(cut.contains(&token[..8]), "setup: {cut}");
+            let error = format!("About failed 500: {cut} [retry]");
+            let clean = redact_secret_values(&error, &secrets);
+            assert!(clean.ends_with(" [REDACTED]... [retry]"), "{clean}");
+            assert!(!clean.contains("opaque"), "{clean}");
+        }
+        let text = "opaque... reading the folder...";
+        assert_eq!(redact_secret_values(text, &secrets), text);
     }
 }
 

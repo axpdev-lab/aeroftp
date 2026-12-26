@@ -286,8 +286,16 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
+        let mut connect_secrets: zeroize::Zeroizing<Option<Vec<String>>> =
+            zeroize::Zeroizing::new(Some(Vec::new()));
         let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, target) =
-            create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
+            create_provider_from_vault_with_secrets(
+                &profile_id,
+                identity.as_deref(),
+                expected,
+                &mut connect_secrets,
+            )
+            .await?;
         let VaultTarget {
             login,
             destination,
@@ -326,11 +334,27 @@ impl ConnectionPool {
         // overlay unlock, which may publish a missing marker.
         admit(&opened)?;
         let mut connected = provider;
-        connected.connect().await.map_err(|e| {
-            // Sanitize connection errors to prevent credential leakage to AI clients
-            let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
-            format!("Connection to '{}' failed: {}", server_query, safe_msg)
-        })?;
+        let connect_result = connected.connect().await;
+        if connect_result.is_err() {
+            let now = crate::credential_store::CredentialStore::from_cache()
+                .ok_or_else(|| "Credential vault not open".to_string())
+                .and_then(|store| {
+                    let scope = crate::profile_auth::AuthScope {
+                        store: &store,
+                        user_id: saved_user,
+                    };
+                    crate::profile_auth::saved_sign_in_secrets(&scope, &saved_profile)
+                });
+            *connect_secrets = with_renewed_secrets(connect_secrets.take(), now);
+        }
+        let connect_result = connect_or_scrubbed_error(
+            async { connect_result },
+            connect_secrets.as_deref(),
+            server_query,
+        )
+        .await;
+        drop(connect_secrets);
+        connect_result?;
         // The discovery of the connect said whether the address serves a
         // file or a folder: admitted again with that, before the overlay
         // unlock, the pool entry and the sync.
@@ -980,6 +1004,7 @@ fn credential_after_strict_check<T>(
 /// `dav` answer applied when the probe ran), the captured user id and the
 /// probe's answer, so the pool builds the provider on the settled start
 /// folder (`jianguoyun_dav_folder::settle_before_connect`).
+#[cfg(test)]
 pub(crate) async fn create_provider_from_vault(
     server_query: &str,
     identity: Option<&str>,
@@ -1005,8 +1030,69 @@ pub(crate) async fn create_provider_from_vault(
         crate::user_partitions::mcp_list_server_profiles,
         crate::profile_security::strict_profiles_enabled(),
         vault_profile_password,
+        None,
     )
     .await
+}
+
+async fn create_provider_from_vault_with_secrets(
+    server_query: &str,
+    identity: Option<&str>,
+    approved: Option<&str>,
+    connect_secrets: &mut Option<Vec<String>>,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        String,
+        Option<i64>,
+        serde_json::Value,
+        Option<i64>,
+        Option<bool>,
+        VaultTarget,
+    ),
+    String,
+> {
+    create_provider_from_vault_with_reader(
+        server_query,
+        identity,
+        approved,
+        None,
+        crate::user_partitions::mcp_list_server_profiles,
+        crate::profile_security::strict_profiles_enabled(),
+        vault_profile_password,
+        Some(connect_secrets),
+    )
+    .await
+}
+
+/// The secrets of a connection that failed: those read `before` it, and the ones the
+/// vault has `now`, because the connection itself can have renewed its token. `None`
+/// when either could not be read.
+pub(crate) fn with_renewed_secrets(
+    before: Option<Vec<String>>,
+    now: Result<Vec<String>, String>,
+) -> Option<Vec<String>> {
+    let mut secrets = before?;
+    secrets.extend(now.ok()?);
+    Some(secrets)
+}
+
+/// Connects once and keeps the config's known secrets out of the error text, which
+/// is not shown when they could not be read (`None`).
+async fn connect_or_scrubbed_error(
+    connect: impl std::future::Future<Output = Result<(), crate::providers::ProviderError>>,
+    secrets: Option<&[String]>,
+    server_query: &str,
+) -> Result<(), String> {
+    connect.await.map_err(|e| {
+        let error = e.to_string();
+        let clean = match secrets {
+            Some(secrets) => crate::providers::sanitize_connect_error(&error, secrets),
+            None => crate::providers::redact_connection_secrets(&error, None),
+        };
+        format!("Connection to '{}' failed: {}", server_query, clean)
+    })
 }
 
 /// [`create_provider_from_vault`] under `account`, captured by the caller
@@ -1038,6 +1124,7 @@ pub(crate) async fn create_provider_from_vault_for_account(
         crate::user_partitions::mcp_list_server_profiles,
         crate::profile_security::strict_profiles_enabled(),
         vault_profile_password,
+        None,
     )
     .await
 }
@@ -1063,6 +1150,7 @@ fn vault_profile_password(
     Ok(resolved?.map(|s| s.to_string()).unwrap_or_default())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_provider_from_vault_with_reader(
     server_query: &str,
     identity: Option<&str>,
@@ -1071,6 +1159,7 @@ async fn create_provider_from_vault_with_reader(
     read_profiles: impl Fn(&CredentialStore, Option<i64>) -> Result<Vec<serde_json::Value>, String>,
     strict: bool,
     read_credential: impl FnOnce(&CredentialStore, Option<i64>, &str) -> Result<String, String>,
+    mut connect_secrets: Option<&mut Option<Vec<String>>>,
 ) -> Result<
     (
         Box<dyn StorageProvider>,
@@ -1162,7 +1251,7 @@ async fn create_provider_from_vault_with_reader(
                  Supported: FTP, FTPS, SFTP, WebDAV, S3, GitHub, GitLab, MEGA, Azure, \
                  Filen, Internxt, kDrive, Jottacloud, DrimeCloud, FileLu, Koofr, \
                  OpenDrive, YandexDisk, Swift, Immich, Twake Drive, ImageKit, Uploadcare, \
-                 Cloudinary, Backblaze B2. OAuth2 providers (Google Drive, Dropbox, \
+                 Cloudinary, Backblaze B2, Dosya. OAuth2 providers (Google Drive, Dropbox, \
                  OneDrive, Box, pCloud, Zoho) require valid tokens in vault.",
                 protocol, profile_name
             ));
@@ -1174,6 +1263,13 @@ async fn create_provider_from_vault_with_reader(
         user_id,
     };
     if let Some(provider) = crate::profile_auth::provider_for_profile(&scope, matched).await? {
+        if let Some(slot) = connect_secrets.as_deref_mut() {
+            let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, matched);
+            *slot = secrets.ok().map(|mut secrets| {
+                secrets.push(password);
+                secrets
+            });
+        }
         let deadline = crate::profile_auth::connection_deadline(&scope, matched)?;
         return Ok((
             provider,
@@ -1355,6 +1451,9 @@ async fn create_provider_from_vault_with_reader(
     // Where the provider lands, from the very config it is built with.
     let destinations =
         crate::ai_core::credential_provider::connection_destinations(&settled_profile, &config);
+    if let Some(slot) = connect_secrets {
+        *slot = Some(crate::providers::config_secret_values(&config));
+    }
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
     let reconciled_answer =
@@ -1408,6 +1507,73 @@ fn profile_auth_target(profile: &serde_json::Value, username: &str) -> VaultTarg
 #[cfg(test)]
 mod tests {
 
+    #[tokio::test]
+    async fn a_fake_failed_connect_does_not_repeat_the_password() {
+        let secrets = vec!["fixture-pw-9911".to_string()];
+        let message = connect_or_scrubbed_error(
+            async {
+                Err::<(), _>(crate::providers::ProviderError::ConnectionFailed(
+                    "421 go away fixture-pw-9911".to_string(),
+                ))
+            },
+            Some(&secrets),
+            "lab",
+        )
+        .await
+        .expect_err("the fake connect fails");
+        assert!(message.contains("Connection to 'lab' failed"), "{message}");
+        assert!(message.contains("421 go away [REDACTED]"), "{message}");
+        assert!(!message.contains("fixture-pw-9911"), "{message}");
+    }
+
+    /// CodeRabbit on #1794: Google Drive renews an expired token inside `connect`, and
+    /// the server can repeat the new one, which nobody had read.
+    #[tokio::test]
+    async fn a_failed_connect_does_not_repeat_the_token_it_renewed() {
+        let (old, new) = ("opaqueaccess77", "opaquerenewed88");
+        let said = |secrets: Option<Vec<String>>| async move {
+            let failed = crate::providers::ProviderError::ConnectionFailed(format!(
+                "500 after {old} came {new}"
+            ));
+            connect_or_scrubbed_error(async { Err::<(), _>(failed) }, secrets.as_deref(), "lab")
+                .await
+                .expect_err("the fake connect fails")
+        };
+        let before = || Some(vec![old.to_string()]);
+        let message = said(with_renewed_secrets(before(), Ok(vec![new.to_string()]))).await;
+        assert!(
+            message.contains("500 after [REDACTED] came [REDACTED]"),
+            "{message}"
+        );
+        for unread in [
+            with_renewed_secrets(before(), Err("locked".to_string())),
+            with_renewed_secrets(None, Ok(vec![new.to_string()])),
+        ] {
+            let message = said(unread).await;
+            assert!(message.contains("could not be read again"), "{message}");
+            assert!(!message.contains("opaque"), "{message}");
+        }
+    }
+
+    /// The saved sign-in is read a second time for the scrub: when that read fails,
+    /// the text of the server could hold it and is not shown.
+    #[tokio::test]
+    async fn a_failed_connect_says_nothing_of_the_server_when_its_secrets_are_not_known() {
+        for (error, refused) in [
+            ("[401] opaqueaccess77", true),
+            ("421 opaqueaccess77", false),
+        ] {
+            let failed = crate::providers::ProviderError::ConnectionFailed(error.to_string());
+            let message = connect_or_scrubbed_error(async { Err::<(), _>(failed) }, None, "lab")
+                .await
+                .expect_err("the fake connect fails");
+            assert!(message.contains("Connection to 'lab' failed"), "{message}");
+            assert!(message.contains("could not be read again"), "{message}");
+            assert!(!message.contains("opaqueaccess77"), "{message}");
+            assert_eq!(crate::ai::sign_in_refused(&message), refused, "{message}");
+        }
+    }
+
     /// Greptile on #1524: `agent --mcp --strict` connected saved profiles that
     /// turn a security check off. The full vault path refuses them before any
     /// credential is read; non-strict mode keeps its existing behavior.
@@ -1455,6 +1621,7 @@ mod tests {
                 read.set(true);
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await
         .err()
@@ -1546,6 +1713,7 @@ mod tests {
                 seen.borrow_mut().push(format!("cred:{user:?}:{key}"));
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await;
         let (_provider, name, proto, _deadline, ..) = result.expect("the pool connect must build");
@@ -1782,6 +1950,7 @@ mod tests {
                 drop(conn);
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await;
         let err = result
@@ -1968,6 +2137,8 @@ mod tests {
             ("upload_care", ProviderType::Uploadcare),
             ("Upload-Care", ProviderType::Uploadcare),
             ("cloudinary", ProviderType::Cloudinary),
+            ("dosya", ProviderType::Dosya),
+            ("Dosya", ProviderType::Dosya),
             ("b2", ProviderType::Backblaze),
             ("backblaze", ProviderType::Backblaze),
             ("backblazeb2", ProviderType::Backblaze),
@@ -2288,6 +2459,7 @@ mod tests {
             },
             false,
             |_, _, _| Ok("fixture-secret".to_string()),
+            None,
         );
         let result = if case.timeout_at_the_lock {
             let held = crate::user_partitions::ProfileListLock::acquire_for_path(&db).unwrap();

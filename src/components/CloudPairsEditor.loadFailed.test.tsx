@@ -223,12 +223,38 @@ describe('CloudPairsEditor saves', () => {
         await React.act(async () => (host.querySelector('button[title="cloud.disable"]') as HTMLButtonElement).click());
         const profile = Array.from(host.querySelectorAll('select')).find(select => select.value === 'nas')!;
         await React.act(async () => {
-            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(profile, 'other');
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(profile, 'srv_other');
             profile.dispatchEvent(new Event('change', { bubbles: true }));
         });
         await React.act(async () => release());
         expect(values()).toContain('docs');
         expect(values()).not.toContain('/home/a/docs');
+    });
+
+    // Two saved servers have one name: the choice is saved with the id, and
+    // can be made again. A pair whose account is not known shows none of them
+    // as chosen, so the one of its own name can be.
+    it('saves the server chosen among servers of one name by its id', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.profiles.mockImplementation(async () => [
+            { id: 'srv_a', name: 'nas', host: 'a.example', port: 21, username: 'u', protocol: 'ftp' },
+            { id: 'srv_b', name: 'nas', host: 'b.example', port: 22, username: 'u', protocol: 'sftp' },
+        ]);
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_pairs_config' ? { pairs: [READ], parallel_pairs: false } : undefined);
+        await open();
+        const server = () => host.querySelectorAll('select')[0];
+        const choose = (id: string) => React.act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(server(), id);
+            server().dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        expect(server().value).toBe('nas');
+        await choose('srv_a');
+        await choose('srv_b');
+        expect(server().value).toBe('srv_b');
+        const save = Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'common.save')!;
+        await React.act(async () => save.click());
+        const [, args] = mocks.invoke.mock.calls.find(([command]) => command === 'save_cloud_pairs_config_cmd')!;
+        expect(args.config.pairs[0]).toMatchObject({ server_profile: 'nas', server_profile_id: 'srv_b', protocol_type: 'sftp' });
     });
 
     it('rolls back only the toggle when its save fails, keeping a field typed meanwhile', async () => {
@@ -262,5 +288,42 @@ describe('CloudPairsEditor saves', () => {
         expect(host.querySelector('[role="alert"]')?.textContent).toBe('common.saveFailed Error: The AeroCloud folder pairs changed since this list was opened: open it again');
         expect(onClose).not.toHaveBeenCalled();
         expect(values()).toContain('Mine');
+    });
+});
+
+describe('CloudPairsEditor with a configuration to import', () => {
+    // The backend tells a copy of the configuration, which keeps its account,
+    // from a pair of another server by the server the page sends.
+    it.each(['cloud.pairsAdd', 'cloud.importLegacy'])('sends the server of the configuration with %s', async button => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_pairs_config' || command === 'add_cloud_pair') return { pairs: [], parallel_pairs: false };
+            if (command === 'get_cloud_config') return { enabled: true, local_folder: '/l', remote_folder: '/r', server_profile: 'nas', server_profile_id: 'srv_a' };
+            return undefined;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPairsEditor isOpen onClose={vi.fn()} />));
+        await React.act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes(button))!.click());
+        const [, args] = mocks.invoke.mock.calls.find(([command]) => command === 'add_cloud_pair')!;
+        expect(args.pair).toMatchObject({ server_profile: 'nas', server_profile_id: 'srv_a' });
+    });
+});
+
+describe('CloudPairsEditor when a pair cannot be turned on', () => {
+    it('puts the switch back and shows why', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const pair = { id: 'p1', name: 'docs', local_name: 'docs', local_path: '/l', remote_path: '/r', server_profile: 'nas', enabled: false };
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_pairs_config') return { pairs: [pair], parallel_pairs: false };
+            if (command === 'save_cloud_pairs_config_cmd') throw 'could not confirm which account';
+            return undefined;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPairsEditor isOpen onClose={vi.fn()} />));
+        const on = host.querySelector<HTMLButtonElement>('button[title="cloud.enable"]')!;
+        await React.act(async () => on.click());
+        expect(mocks.invoke.mock.calls.map(([command]) => command)).toContain('save_cloud_pairs_config_cmd');
+        expect(host.textContent).toContain('common.saveFailed could not confirm which account');
+        expect(host.querySelector('button[title="cloud.enable"]')).toBeTruthy();
     });
 });

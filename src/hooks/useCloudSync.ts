@@ -59,6 +59,8 @@ const configRereads = new Set<() => void>();
 interface CloudConfigRead {
   enabled: boolean;
   paused?: boolean;
+  /** Paused because it waits for its account, not by the user: the worker runs. */
+  waits_for_account?: boolean;
   cloud_name?: string;
   server_profile?: string;
   server_profile_id?: string | null;
@@ -79,6 +81,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   const [isCloudPaused, setIsCloudPaused] = useState(false);
   // Paused or disabled, with the transfers of the running cycle still ending.
   const [cloudStopping, setCloudStopping] = useState(false);
+  const [isCloudWaiting, setIsCloudWaiting] = useState(false);
   const [cloudServerName, setCloudServerName] = useState<string>('');
   const [cloudLastSync, setCloudLastSync] = useState<string | null>(null);
   const [cloudLocalFolder, setCloudLocalFolder] = useState<string>('');
@@ -122,6 +125,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     appliedTarget.current = { profileId, remoteFolder: config.remote_folder || '', localFolder: config.local_folder || '' };
     setIsCloudActive(config.enabled);
     setIsCloudPaused(Boolean(config.paused));
+    setIsCloudWaiting(Boolean(config.waits_for_account));
     setCloudServerName(config.cloud_name || config.server_profile || '');
     setCloudLastSync(config.last_sync || null);
     setCloudLocalFolder(config.local_folder || '');
@@ -137,6 +141,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     appliedTarget.current = null;
     setIsCloudActive(false);
     setIsCloudPaused(false);
+    setIsCloudWaiting(false);
     setCloudServerName('');
     setCloudLastSync(null);
     setCloudLocalFolder('');
@@ -384,6 +389,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       uploaded: number;
       downloaded: number;
       errors: string[];
+      skipped_details?: { left_out?: boolean }[];
       file_details?: { path: string; direction: string; size: number }[];
       preserved_backups?: { originalPath: string; backupPath: string }[];
     }>('cloud_sync_complete', (event) => {
@@ -395,9 +401,11 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         ? result.preserved_backups
         : [];
       const details = undefined;
-      const msg = hasErrors
+      const outcome = hasErrors
         ? tr('cloud.syncError', { count: result.errors.length.toString() })
         : tr('cloud.syncComplete', { uploaded: result.uploaded.toString(), downloaded: result.downloaded.toString() });
+      const leftOut = (result.skipped_details ?? []).filter(entry => entry.left_out).length;
+      const msg = leftOut > 0 ? `${outcome}. ${tr('syncPanel.leftOut', { count: leftOut.toString() })}` : outcome;
 
       if (cloudSyncLogId) {
         al.updateEntry(cloudSyncLogId, {
@@ -463,9 +471,10 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     };
   }, []);
 
-  // Auto-start background sync only after vault is unlocked and not paused
+  // Auto-start background sync only after vault is unlocked and not paused by
+  // the user. A sync that waits for its account runs: it sees the account return.
   useEffect(() => {
-    if (isAppLocked || !isCloudActive || isCloudPaused) return;
+    if (isAppLocked || !isCloudActive || (isCloudPaused && !isCloudWaiting)) return;
 
     const startSync = async () => {
       logger.debug('Vault unlocked and cloud enabled, starting background sync...');
@@ -477,7 +486,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
     };
     startSync();
-  }, [isAppLocked, isCloudActive, isCloudPaused]);
+  }, [isAppLocked, isCloudActive, isCloudPaused, isCloudWaiting]);
 
   return {
     showCloudPanel,

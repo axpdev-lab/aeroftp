@@ -6736,7 +6736,7 @@ async fn sftp_readahead_download(
         .map_err(|why| {
             ProviderError::TransferFailed(format!("the download was not kept: {why}"))
         })?;
-    tokio::fs::rename(&guard.path, local_path)
+    super::seen_local::publish_off_runtime(&guard.path, Path::new(local_path))
         .await
         .map_err(|e| {
             ProviderError::TransferFailed(format!("Failed to finalize download: {}", e))

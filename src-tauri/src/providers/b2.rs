@@ -3902,7 +3902,7 @@ impl StorageProvider for B2Provider {
 
     async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
         // B2 bills per stored byte; the API has no per-account quota endpoint,
-        // so `total` stays at 0 (signals "unmetered" to the UI). For `used` we
+        // so `total` stays at 0 (no limit reported). For `used` we
         // sum `contentLength` of every live `upload` in the configured bucket
         // by paging through `b2_list_file_names`. We cap the scan at 25 pages
         // (250k file entries) so worst-case latency stays bounded; bigger

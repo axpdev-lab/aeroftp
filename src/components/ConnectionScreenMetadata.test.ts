@@ -23,6 +23,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectionParams, ProviderType, ServerProfile } from '../types';
 import type { QuotaTab } from '../utils/quotaOwner';
+import { withQuotaAnswer } from '../utils/quotaView';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), log: vi.fn(), t: (key: string) => key }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -288,6 +289,33 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         await act(async () => toggle.click());
         expect(container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!.value).toBe('https://authenticate.blomp.com');
         expect(container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!.disabled).toBe(false);
+    });
+
+    it.each([
+        ['Blomp', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' }, 1],
+        ['Blomp with an overlay on', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } }, 0],
+        ['Swift that accepts cleartext storage', { protocol: 'swift', host: 'https://keystone.example.test', options: { allowCleartextStorage: true } }, 1],
+        ['Swift over HTTPS', { protocol: 'swift', host: 'https://keystone.example.test' }, 0],
+        ['FTP without TLS', { protocol: 'ftp', host: 'ftp.example.test', options: { tlsMode: 'none' } }, 0],
+    ] as Array<[string, Partial<ServerProfile>, number]>)('advises an overlay in the form of %s: %#', async (_name, extra, shown) => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {}, ...extra } as ServerProfile];
+        await renderEditor();
+        expect(container.querySelector<HTMLInputElement>('input[type="password"]')).not.toBeNull();
+        expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
+    });
+
+    it('keeps the advice while the overlay is on without a kind: nothing is saved for it', async () => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {},
+            protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' } as ServerProfile];
+        await renderEditor();
+        const advised = () => (container.textContent ?? '').includes('statusBar.filesInClear');
+        await act(async () => button('aerocryptProfile.overlaysSection').click());
+        const enable = [...container.querySelectorAll('label')].find(l => l.textContent?.includes('aerocryptProfile.enable'))!;
+        await act(async () => enable.click());
+        expect(container.textContent).toContain('aerocryptProfile.chooseKind');
+        expect(advised()).toBe(true);
+        await act(async () => button('aerocryptProfile.kindNative').click());
+        expect(advised()).toBe(false);
     });
 
     it.each<ProviderType>(['fourshared', 'swift'])('%s hydrates the actual profile name beside its icon in the right column', async protocol => {
@@ -2092,7 +2120,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
             quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection,
             effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
-            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }), withQuotaAnswer,
             shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
             listen: async () => () => undefined,
             activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -2289,6 +2317,10 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(atStart.persistedOn).toEqual(['P']);
     });
 
+    // What an answer without figures leaves on the account's profile: that the
+    // server has none, and no figure.
+    const noQuota = { lastQuota: undefined, lastQuotaStatus: { state: 'unsupported', checked_at: expect.any(String) } };
+
     // The switch reads the quota at once, in the render that still shows the
     // outgoing tab: neither that tab's session (its id, its capture) nor its
     // folder may name what the incoming one scans (review on #1712, R7J 3).
@@ -2314,7 +2346,8 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         // The account quota the server reported is P's: same endpoint, same
         // user. Nothing else lands on P.
         expect(quick.apiWrites).toEqual(quota === 'usable' ? ['P'] : []);
-        if (quota !== 'usable') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'none') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'empty') expect(quick.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(quick.notify.error).not.toHaveBeenCalled();
     });
 
@@ -2330,7 +2363,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         const reconnect = await switchThenScan({ liveSlot: false, saved: true, outgoing: 'Q', quota: 'empty' });
         expect(reconnect.scanArgs).toEqual([{ path: '/photos/2026' }]);
         expect(reconnect.persistedOn).toEqual([]);
-        expect(reconnect.store.get('P')).toEqual(savedProfile);
+        expect(reconnect.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(reconnect.store.get('Q')).toEqual(qProfile);
         // A live slot reuse stands in P's start through its own capture.
         const reuse = await switchThenScan({ liveSlot: true, saved: true, outgoing: 'Q', quota: 'empty' });
@@ -2525,7 +2558,7 @@ describe('Where a used-storage figure is saved', () => {
                 // App's own cap rules, so a manual cap a profile lends shows.
                 effectiveManualCap, s3PresetReportsUsage: () => false,
                 connectionSupportsStorageQuota: () => !!options.usage,
-                resolveEffectiveQuota,
+                resolveEffectiveQuota, withQuotaAnswer,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -3126,7 +3159,7 @@ describe('The quota refresh an upload schedules', () => {
                     shown.push(typeof next === 'function' ? (next as (prev: unknown) => unknown)(shown[shown.length - 1] ?? null) : next);
                 },
                 quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection, usedScanRoot,
-                effectiveManualCap, resolveEffectiveQuota, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
+                effectiveManualCap, resolveEffectiveQuota, withQuotaAnswer, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -3230,9 +3263,12 @@ describe('The quota refresh an upload schedules', () => {
         it('ignores a leftover manual total where the provider serves its own quota', async () => {
             expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' })).last).toBeNull();
         });
-        it('shows nothing after any other failure', async () => {
+        it('shows what is known after any other failure, and starts no scan', async () => {
             const lost = new Error('Failed to get storage info: Connection failed: reset');
-            expect(await connect({ manualTotalBytes: 100, autoScanUsedOnConnect: true }, { lastQuota: cached }, lost)).toMatchObject({ last: null, scans: 0 });
+            const options = { manualTotalBytes: 100, autoScanUsedOnConnect: true };
+            expect(await connect(options, { lastQuota: cached }, lost)).toMatchObject({ last: { used: 40, total: 100, free: 60 }, scans: 0 });
+            expect(await connect(options, {}, lost)).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+            expect(await connect({}, {}, lost)).toMatchObject({ last: null, scans: 0 });
         });
     });
 
@@ -4548,5 +4584,206 @@ describe('The transfer queue after a sign-in put the tab aside', () => {
         // parkActiveSession sets isConnected(false).
         expect(problem(false)).toBe('transfer.queuedForAnotherServer');
         expect(problem(true)).toBeNull();
+    });
+});
+
+describe('Mode conversion credential guard and Dosya WebDAV endpoint', () => {
+    const convertButton = () => {
+        const found = [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === 'connection.convertToMode');
+        expect(found, 'Convert button').toBeDefined();
+        return found as HTMLButtonElement;
+    };
+    const clickTab = async (label: string) => {
+        const tab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.trim() === label);
+        expect(tab, `mode tab ${label}`).toBeDefined();
+        await act(async () => tab!.click());
+    };
+    const typePassword = async (value: string) => {
+        const input = container.querySelector<HTMLInputElement>('input[type="password"]');
+        expect(input, 'password input').not.toBeNull();
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+            input!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+    const renderProfileEdit = async (profile: ServerProfile) => {
+        profiles = [profile];
+        function Harness() {
+            const [params, setParams] = useState<ConnectionParams>({ protocol: profile.protocol, server: profile.host, username: profile.username, password: '' });
+            const [dirs, setDirs] = useState({ remoteDir: profile.initialPath || '', localDir: '' });
+            return React.createElement(ConnectionScreen, {
+                connectionParams: params, quickConnectDirs: dirs, loading: false,
+                onConnectionParamsChange: setParams, onQuickConnectDirsChange: setDirs,
+                onConnect: onConnectSpy, editingProfile: profile, onFormSaved,
+            });
+        }
+        await act(async () => root.render(React.createElement(Harness)));
+    };
+
+    it('gates Convert on a non-shared credential only where the mode asks for a password', async () => {
+        const needs = (await import('./ConnectionScreen') as Record<string, unknown>).modeConvertNeedsPassword as
+            (protocol: string | undefined, providerId: string | undefined, password: string | undefined) => boolean;
+        expect(typeof needs, 'modeConvertNeedsPassword export').toBe('function');
+        expect(needs('dosya', 'dosya', '')).toBe(true);
+        expect(needs('webdav', 'dosya-webdav', '')).toBe(true);
+        expect(needs('s3', 'dosya-s3', '')).toBe(true);
+        expect(needs('filelu', undefined, '')).toBe(true);
+        expect(needs('dosya', 'dosya', 'dos_secret')).toBe(false);
+        // Credential-free Convert stays available for shared groups, OAuth,
+        // Proton (sign-in or external CLI) and the local MEGAcmd bridge.
+        expect(needs('koofr', 'koofr', '')).toBe(false);
+        expect(needs('opendrive', 'opendrive-webdav', '')).toBe(false);
+        expect(needs('proton', undefined, '')).toBe(false);
+        expect(needs('googledrive', undefined, '')).toBe(false);
+        expect(needs('webdav', 'megacmd-webdav', '')).toBe(false);
+        // SFTP asks for the password or for a private key.
+        const sftpNeeds = needs as (...args: (string | undefined)[]) => boolean;
+        expect(sftpNeeds('sftp', 'dosya-sftp', '')).toBe(true);
+        expect(sftpNeeds('sftp', 'dosya-sftp', '', '/home/me/.ssh/id_ed25519')).toBe(false);
+    });
+
+    it('disables Convert for an empty Dosya S3 key, then converts with a supplied key', async () => {
+        await renderProfileEdit({
+            id: 'dosya-api', name: 'Dosya', protocol: 'dosya', providerId: 'dosya',
+            host: 'api.dosya.dev', port: 443, username: 'api-key', password: 'fixture-password',
+            options: { bucket: 'ws_1' },
+        } as ServerProfile);
+        await clickTab('S3');
+        expect(convertButton().disabled).toBe(true);
+
+        await typePassword('s3-secret-key');
+        expect(convertButton().disabled).toBe(false);
+        await act(async () => convertButton().click());
+        await vi.waitFor(() => expect(onFormSaved).toHaveBeenCalled());
+        expect(profiles).toHaveLength(1);
+        expect(profiles[0].id).not.toBe('dosya-api');
+        expect(profiles[0].protocol).toBe('s3');
+        expect(profiles[0].hasStoredCredential).toBe(true);
+    });
+
+    const runConvertHandler = async (password: string, storeOk: boolean) => {
+        const start = CONNECTION_SCREEN.indexOf('    const handleConvertMode = async () => {');
+        const end = CONNECTION_SCREEN.indexOf('\n    const ', start + 1);
+        expect(start).toBeGreaterThan(-1);
+        const { code } = await transformWithOxc(CONNECTION_SCREEN.slice(start, end), 'convert-mode.ts');
+        const rollback = vi.fn(async () => {});
+        const original = { id: 'old', name: 'Original', protocol: 'dosya', providerId: 'dosya', host: 'api.dosya.dev', port: 443, username: 'api-key', password: 'old-key' };
+        const events: Array<{ type: string; detail?: any }> = [];
+        class Event { constructor(public type: string, public init?: { detail: unknown }) {} get detail() { return this.init?.detail; } }
+        const ctx: Record<string, any> = {
+            modeConvertNeedsPassword: (await import('./ConnectionScreen') as Record<string, unknown>).modeConvertNeedsPassword,
+            protocol: 's3', editingProfileId: 'old', modeChanged: true,
+            remotePathEscapesOverlay: false, overlaySaveBlocked: false,
+            connectionParams: { server: 'https://api.dosya.dev/s3', username: '', password, options: {} },
+            quickConnectDirs: { remoteDir: '', localDir: '' }, connectionName: 'Original',
+            selectedProvider: undefined, selectedProviderId: 'dosya-s3', activeProviderId: 'dosya-s3',
+            aeroCryptEnabled: false, customIconForSave: undefined, faviconForSave: undefined,
+            persistModeCredentials: false, inModeGroup: true, originalEditMode: { protocol: 'dosya' },
+            targetModeLabel: 'S3',
+            readProfilesForSave: vi.fn(async () => ({ profiles: [original], userId: 1, revision: 'r1' })),
+            persistProfilesForSave: vi.fn(async (list: ServerProfile[]) => list),
+            tryStoreCredential: vi.fn(async () => storeOk),
+            stashFilenApiKey: vi.fn(async () => false), migrateCryptCredentials: vi.fn(async () => ({})),
+            aeroCryptOverlayFields: vi.fn(async () => ({})), normalizeMegaOptions: (v: unknown) => v,
+            getDefaultPort: () => 443, syncPersistedModeCredentials: vi.fn(async () => true),
+            deleteModeCredentials: vi.fn(), carryFavoriteServer: vi.fn(), carryServerGroups: vi.fn(),
+            setSavedServersUpdate: vi.fn(), logActivity: vi.fn(), setGitHubAlert: vi.fn(),
+            endEditSession: vi.fn(), setConnectionName: vi.fn(), setSaveConnection: vi.fn(),
+            onConnectionParamsChange: vi.fn(), onQuickConnectDirsChange: vi.fn(), onFormSaved: vi.fn(),
+            warnIfSavedByOtherAccount: vi.fn(), getProviderById: () => undefined,
+            logger: { warn: vi.fn(), error: vi.fn() }, t: (key: string) => key,
+            window: { dispatchEvent: vi.fn((e: Event) => { events.push({ type: e.type, detail: e.detail }); }) }, CustomEvent: Event,
+            invoke: vi.fn(async () => undefined), console: { error: vi.fn() },
+            createProfileCredentialJournal: () => ({ rollback, commit: vi.fn(), assertReady: vi.fn() }),
+        };
+        const fn = new Function(...Object.keys(ctx), `${code}\nreturn handleConvertMode;`)(...Object.values(ctx)) as () => Promise<void>;
+        await fn();
+        return { ctx, events, original, rollback };
+    };
+
+    it('handleConvertMode refuses an empty key on its own before reading or writing', async () => {
+        const { ctx, events, rollback } = await runConvertHandler('', true);
+        expect(ctx.readProfilesForSave).not.toHaveBeenCalled();
+        expect(ctx.tryStoreCredential).not.toHaveBeenCalled();
+        expect(ctx.persistProfilesForSave).not.toHaveBeenCalled();
+        expect(events.filter(e => e.detail?.type === 'success')).toEqual([]);
+        expect(ctx.setGitHubAlert).toHaveBeenCalled();
+        expect(rollback).not.toHaveBeenCalled();
+    });
+
+    it('handleConvertMode stops and restores credentials when storing a non-empty password fails', async () => {
+        const { ctx, events, rollback } = await runConvertHandler('s3-secret-key', false);
+        expect(rollback).toHaveBeenCalledOnce();
+        expect(ctx.tryStoreCredential).toHaveBeenCalledOnce();
+        expect(ctx.setGitHubAlert).toHaveBeenCalledWith(expect.objectContaining({ title: 'toast.saveFailed', type: 'error' }));
+        expect(ctx.persistProfilesForSave).not.toHaveBeenCalled();
+        expect(ctx.syncPersistedModeCredentials).not.toHaveBeenCalled();
+        expect(ctx.deleteModeCredentials).not.toHaveBeenCalled();
+        expect(ctx.carryFavoriteServer).not.toHaveBeenCalled();
+        expect(ctx.endEditSession).not.toHaveBeenCalled();
+        expect(events.filter(e => e.detail?.type === 'success')).toEqual([]);
+    });
+
+    it('keeps Convert enabled on a shared-credential mode switch', async () => {
+        const needs = (await import('./ConnectionScreen') as Record<string, unknown>).modeConvertNeedsPassword as
+            (protocol: string | undefined, providerId: string | undefined, password: string | undefined) => boolean;
+        expect(needs('koofr', undefined, '')).toBe(false);
+        await renderProfileEdit({
+            id: 'koofr-api', name: 'Koofr', protocol: 'koofr', providerId: 'koofr',
+            host: 'app.koofr.net', port: 443, username: 'me@example.com', password: 'fixture-password',
+            options: {},
+        } as ServerProfile);
+        await clickTab('WebDAV');
+        expect(convertButton().disabled).toBe(false);
+    });
+
+    it('builds the Dosya WebDAV address with its workspace on mode switch', async () => {
+        await renderProfileEdit({
+            id: 'dosya-api', name: 'Dosya', protocol: 'dosya', providerId: 'dosya',
+            host: 'api.dosya.dev', port: 443, username: 'api-key', password: 'fixture-password',
+            options: { bucket: 'ws_team' },
+        } as ServerProfile);
+        await clickTab('WebDAV');
+        const urlInput = [...container.querySelectorAll<HTMLInputElement>('input[type="url"], input[type="text"]')]
+            .find(i => i.value.startsWith('https://api.dosya.dev/webdav'));
+        expect(urlInput?.value).toBe('https://api.dosya.dev/webdav/ws_team/All/');
+
+        // Back to S3: the workspace is read from the WebDAV URL into the bucket.
+        await clickTab('S3');
+        expect([...container.querySelectorAll<HTMLInputElement>('input')].some(i => i.value === 'ws_team')).toBe(true);
+    });
+
+    const dosyaWebdav = (host: string, initialPath: string, options: ServerProfile['options']) => ({
+        id: 'dosya-dav', name: 'Dosya', protocol: 'webdav', providerId: 'dosya-webdav',
+        host, port: 443, username: 'me@example.com', password: 'fixture-password', initialPath, options,
+    } as ServerProfile);
+    const inputValues = () => [...container.querySelectorAll<HTMLInputElement>('input')].map(i => i.value);
+
+    it.each(['S3', 'provider.modes.nativeApi'])('carries the workspace of a Dosya WebDAV profile imported from rclone to %s', async (mode) => {
+        await renderProfileEdit(dosyaWebdav('api.dosya.dev', '', { basePath: '/webdav/ws_1/All/', webdavScheme: 'https' }));
+        await clickTab(mode);
+        expect(inputValues(), 'the imported profile lost its workspace').toContain('ws_1');
+    });
+
+    it.each([
+        ['https://api.dosya.dev/webdav/Main/All/', '', {}],
+        ['https://api.dosya.dev/webdav/ws_1/other/', '', {}],
+        ['https://api.dosya.dev/webdav/', '/ws_1/All', {}],
+        ['api.dosya.dev', '', { basePath: '/webdav/Main/All/', webdavScheme: 'https' }],
+    ])('stops the switch from %s in "%s", which gives no workspace id', async (host, start, options) => {
+        await renderProfileEdit(dosyaWebdav(host, start, options as ServerProfile['options']));
+        for (const mode of ['S3', 'provider.modes.nativeApi']) {
+            await clickTab(mode);
+            expect(document.body.textContent, `${mode}: the switch was not refused`).toContain('toast.missingFields');
+            expect(document.body.textContent).toContain('https://api.dosya.dev/webdav/connection.forms.dosyaWorkspacePlaceholder/All/');
+            expect(inputValues(), `${mode}: the form left WebDAV`).toContain(host);
+        }
+    });
+
+    it('leaves a Dosya WebDAV address without a workspace to the user', async () => {
+        await renderProfileEdit(dosyaWebdav('https://api.dosya.dev/webdav/', '', {}));
+        await clickTab('S3');
+        expect(inputValues()).not.toContain('https://api.dosya.dev/webdav/');
+        expect(document.body.textContent).not.toContain('toast.missingFields');
     });
 });

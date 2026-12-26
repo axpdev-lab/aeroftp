@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP pode restaurar versións recuperables de ficheiros. Restaura os cartafoles desde Ficheiros eliminados en dropbox.com. Un signo de interrogación indica que Dropbox non identificou o tipo de elemento.",
             "openWithDefaultApp": "Abrir coa aplicación predeterminada",
             "extractHereUncheckedConfirm": "Os nomes dentro de {name} non se poden ler antes de extraer, así que AeroFTP non pode comprobar o que sobrescribiría «Extraer aquí» neste cartafol. «Extraer nun cartafol» nunca sobrescribe.",
-            "dosyaTrashTitle": "Papeleira de Dosya"
+            "dosyaTrashTitle": "Papeleira de Dosya",
+            "trashFolderTakesEarlier": "Ao eliminar un cartafol tamén se eliminan os elementos que antes se moveran ao lixo desde o seu interior, aínda que non estean seleccionados."
         },
         "transfer": {
             "transferring": "Transferindo...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
             "badgeServerCopy": "COPIA NO SERVIDOR",
             "serverCopyObjectsProgress": "Obxectos: {done}/{total}",
-            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo."
+            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo.",
+            "resumeOpenServer": "Non iniciado: esta transferencia púxose na cola desde unha conexión rápida a {server}. Conéctese alí co mesmo inicio de sesión e despois retómea.",
+            "resumeServerUnknown": "Non iniciado: esta transferencia púxose na cola desde unha conexión rápida e o seu servidor non se gardou. Iníciea de novo desde os paneis de ficheiros.",
+            "restoredRowsRefused": "Transferencias non restauradas: {count}. Non se sabe a que servidor ou conta pertencen. A restauración en si non modificou ningún ficheiro, pero unha transferencia interrompida puido deixar un incompleto: compróbao antes de inicialas de novo desde os paneis de ficheiros."
         },
         "settings": {
             "title": "Axustes",
@@ -1563,11 +1567,11 @@
             "aeroagentTitle": "AeroAgent - Asistente IA",
             "aeroagent": "AeroAgent",
             "activityLog": "Rexistro de actividade",
+            "filesInClear": "Este servizo transfire os ficheiros sen cifrar. Para mantelos privados, activa un overlay AeroCrypt ou Rclone Crypt: o contido cífrase no teu computador antes de subilo. O overlay non protexe o testemuño de acceso.",
             "insecureConnectionTitle": "A verificación de certificados está desactivada",
             "update": "Actualización",
             "insecureConnectionUnencrypted": "Esta conexión non está cifrada. As credenciais envíanse en texto plano.",
             "secureConnectionTitle": "Conexión cifrada vía {protocol}",
-            "usedNoCap": "usado (sen límite de cota)",
             "usedScanAction": "Calcular o almacenamento usado",
             "usedScanHint": "Escanear a árbore de forma recursiva para calcular o espazo usado. Combinado cun total manual mostra usado/total/%. Execútase baixo demanda ou cando o perfil gardado ten o escaneo automático activado.",
             "usedScanRunning": "Escaneando o almacenamento usado...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} hora",
             "intervalHoursMany": "{count} horas",
             "resumeNeedsCompare": "Non se pode retomar esta sincronización interrompida de forma segura. Realiza unha nova comparación antes de sincronizar.",
-            "planStaleAfterBatch": "Outra operación de ficheiros rematou despois de calcular este plan. Realiza unha nova comparación antes de sincronizar."
+            "planStaleAfterBatch": "Outra operación de ficheiros rematou despois de calcular este plan. Realiza unha nova comparación antes de sincronizar.",
+            "leftOut": "Sen sincronizar, déixanse como están nos dous lados: {count}. Cada elemento é unha ligazón simbólica, unha ruta que non se puido ler ou un nome que aparece máis dunha vez no servidor."
         },
         "ui": {
             "syncing": "Sincronizando...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "O hash propio de Koofr. Só se compara con outro hash de Koofr.",
                 "github-blob-sha": "O SHA-1 do blob de git, calculado sobre unha cabeceira git máis o contido, polo que non coincide cun SHA-1 simple do mesmo ficheiro.",
                 "immich-asset-checksum": "A suma de verificación do recurso que Immich rexistra ao subilo.",
+                "dosya-multipart": "Dosya garda o SHA-256 só dos ficheiros subidos nunha única petición (ata 50 MiB). Un ficheiro subido por partes non ten resumo.",
                 "crypt-overlay-ciphertext": "O hash cobre os bytes cifrados gardados no servidor.",
                 "scp-shell-digests": "Calcúlao o host remoto con sha256sum ou md5sum a través dunha canle SSH: os bytes lense no servidor e nunca se che envían. Cada resumo só se ofrece cando o host ten a ferramenta correspondente."
             },

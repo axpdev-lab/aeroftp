@@ -355,8 +355,10 @@ pub fn classify_api_error(
     let message = body
         .get("message")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown error")
-        .to_string();
+        .unwrap_or("unknown error");
+    // Shown by the app, the CLI and MCP: a server that repeats the token it was sent
+    // would put it there, and the one of a GitHub App is saved nowhere else.
+    let message = crate::ai::sanitize_error_message(message);
 
     let error_code = body
         .get("errors")
@@ -445,6 +447,21 @@ mod tests {
         let other: ProviderError =
             GitHubError::Unprocessable("Validation failed".to_string()).into();
         assert!(matches!(other, ProviderError::Other(_)), "{other:?}");
+    }
+
+    /// CodeRabbit on #1794: the message went out as the server wrote it.
+    #[test]
+    fn a_message_that_repeats_the_token_goes_out_without_it() {
+        let token = concat!("ghs_", "Fake0fakeFake1fakeFake2fakeFake3fake");
+        let body = serde_json::json!({ "message": format!("no access for {token} here") });
+        for status in [403, 422, 418, 500] {
+            let shown = classify_api_error(status, &body, None).to_string();
+            assert!(!shown.contains("ghs_"), "{status}: {shown}");
+            assert!(
+                shown.contains("no access for [REDACTED] here"),
+                "{status}: {shown}"
+            );
+        }
     }
 
     /// The Contents API's 422 comes through `classify_api_error`, which made

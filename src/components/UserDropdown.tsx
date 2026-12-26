@@ -28,6 +28,7 @@ import {
     type UserUnlockStatus,
 } from '../utils/userPartitions';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
+import { mapUserPartitionError } from '../utils/userPartitionErrors';
 import { useTranslation } from '../i18n';
 
 interface UserDropdownProps {
@@ -35,6 +36,17 @@ interface UserDropdownProps {
     onLockAccount: () => Promise<boolean>;
     lockBusy: boolean;
 }
+
+/** Sent before a switch the user asks for. The window that holds unsaved edits
+ *  sets `answer`, false to stay in the account. */
+export const LEAVE_ACCOUNT_EVENT = 'aeroftp-leave-account';
+export interface LeaveAccountDetail { answer?: Promise<boolean> }
+
+const mayLeaveAccount = (): Promise<boolean> => {
+    const detail: LeaveAccountDetail = {};
+    window.dispatchEvent(new CustomEvent(LEAVE_ACCOUNT_EVENT, { detail }));
+    return detail.answer ?? Promise.resolve(true);
+};
 
 const notifyProfilesChanged = (onUsersChanged?: () => void) => {
     try {
@@ -113,6 +125,8 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
 
     if (!isAvailable) return null;
 
+    const errorText = error ? mapUserPartitionError(error, t) : '';
+
     const hasUsers = users.length > 0;
     const activeUser = hasUsers
         ? (users.find((user) => user.isActive) ?? users[0])
@@ -125,6 +139,7 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
 
     const handleSwitch = async (user: UserMetadata) => {
         if (user.isActive && !activeLocked) return;
+        if (!user.isActive && !await mayLeaveAccount()) return;
         setError('');
         if (user.hasPassphrase) {
             setPendingUnlockUser(user);
@@ -215,9 +230,9 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
                                 <Users size={14} className="text-[var(--color-text-secondary)]" />
                                 {t('manageUsers.dropdown.users')}
                             </div>
-                            {error && (
+                            {errorText && (
                                 <div className="mt-1 rounded-md bg-red-500/10 px-2 py-1 text-[11px] text-red-500">
-                                    {error}
+                                    {errorText}
                                 </div>
                             )}
                         </div>
@@ -335,9 +350,9 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
                                 <X size={16} />
                             </button>
                         </div>
-                        {error && (
+                        {errorText && (
                             <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
-                                {error}
+                                {errorText}
                             </div>
                         )}
                         <div className="relative">

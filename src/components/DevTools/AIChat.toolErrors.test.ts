@@ -291,12 +291,16 @@ describe('the Max Tokens of a request', () => {
     });
 });
 
-describe('the calls of a local model', () => {
+describe.each([
+    ['a local model', 'ollama'],
+    ['an OpenAI-compatible provider', 'custom'],
+    ['an older Claude model', 'anthropic'],
+])('the calls of %s', (_, type) => {
     const edits = ['/a', '/b'].map(path => ({ id: `ollama_remote_edit_${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
-    /** An answer as the backend gives it for Ollama, with its turn. */
+    /** An answer as the backend gives it, with its turn. */
     const answer = (calls: typeof edits | ReturnType<typeof asksFor>['tool_calls']) => (request: Record<string, unknown>) => ({
         content: '', model: 'm', tool_calls: calls,
-        native_turn: { provider: 'ollama', model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
+        native_turn: { provider: type, model: request.model, endpoint: request.base_url, scope: request.turn_scope, transport: type === 'anthropic' ? 'anthropic' : 'chat', payload: { role: 'assistant', content: '', thinking: 'both files', tool_calls: calls } },
     });
     const messages = () => (sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<Record<string, unknown>> }).messages;
     const press = async (label: string) => {
@@ -307,7 +311,7 @@ describe('the calls of a local model', () => {
     };
     beforeEach(() => {
         const settings = JSON.parse(backend.settings);
-        settings.providers[0].type = 'ollama';
+        settings.providers[0].type = type;
         backend.settings = JSON.stringify(settings);
         backend.tool = async args => ({ success: true, original: 'x', modified: 'y', message: `edited ${(args.args as { path?: string }).path}` });
     });
@@ -324,6 +328,75 @@ describe('the calls of a local model', () => {
         expect(results[0].content).toContain('edited /a');
         expect(results[1].content).toContain('edited /b');
         expect(JSON.stringify(messages().slice(-3)[0].native_turn)).toContain('both files');
+    });
+
+    it('leave none without a result in the next question, when the user refused one', async () => {
+        backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(edits)];
+        await send('edit');
+        await press('ai.toolApproval.approveThis');
+        const asked = sent('ai_chat').length;
+        await press('ai.toolApproval.reject');
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_edit')).toHaveLength(1);
+        expect(sent('ai_chat'), 'a refusal ends the turn').toHaveLength(asked);
+        await send('and now?');
+        expect(sent('ai_chat')).toHaveLength(asked + 1);
+        expect(messages().some(message => message.tool_calls_echo || message.role === 'tool')).toBe(false);
+    });
+
+    describe('while an approved one runs', () => {
+        const labels = () => [...host.querySelectorAll('button')].map(item => item.getAttribute('aria-label') ?? '').filter(label => label.startsWith('ai.toolApproval.'));
+        const besideTheSpinner = () => host.querySelector<HTMLButtonElement>('button.ml-1[title="ai.stopGeneration"]');
+        const cancelled = () => chat.said.filter(message => message.content.includes('cancelled')) as Array<{ content: string; refusedTools?: string[] }>;
+        const edited = () => sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_edit');
+        let finish: () => void;
+        const ask = async (calls: typeof edits) => {
+            backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(calls)];
+            await send('edit');
+            backend.tool = () => new Promise(resolve => { finish = () => resolve({ success: true, message: 'edited' }); });
+        };
+        const end = async () => { await act(async () => finish()); await settle(); };
+
+        it('a call alone can be neither refused nor approved again', async () => {
+            await ask(edits.slice(0, 1));
+            expect(labels(), 'setup: it is asked').toContain('ai.toolApproval.rejectExecution');
+            await press('ai.toolApproval.allow');
+            expect(edited(), 'setup: it runs').toHaveLength(1);
+            expect(labels()).toEqual([]);
+            expect(besideTheSpinner(), 'it can still be stopped').not.toBeNull();
+            await end();
+            expect(cancelled()).toEqual([]);
+            expect(messages().slice(-1)[0].content).toContain('edited');
+        });
+
+        it('the others of its group wait for it, and are then asked', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            expect(edited(), 'setup: one runs').toHaveLength(1);
+            expect(labels().filter(label => /approve|allow|reject/i.test(label))).toEqual([]);
+            expect(host.textContent!.split('ai.batch.running'), 'only that one is shown as running').toHaveLength(2);
+            expect(besideTheSpinner(), 'it can still be stopped').not.toBeNull();
+            await end();
+            await press('ai.toolApproval.rejectExecution');
+            expect(edited()).toHaveLength(1);
+            expect(cancelled().map(message => message.refusedTools)).toEqual([['remote_edit']]);
+        });
+
+        it('a group approved together cannot be refused', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.allowAllCalls');
+            expect(edited().length, 'setup: it runs').toBeGreaterThan(0);
+            expect(labels().filter(label => /approve|allow|reject/i.test(label))).toEqual([]);
+        });
+
+        it('Stop takes its panel away with the turn', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            await act(async () => besideTheSpinner()!.click());
+            await end();
+            expect(host.textContent).not.toContain('ai.batch.pendingApprovalCount');
+            expect(edited()).toHaveLength(1);
+            expect(labels()).toEqual([]);
+        });
     });
 
     it('are the only ones that run once there is one', async () => {
@@ -476,6 +549,58 @@ describe('the output of a tool', () => {
         const { messages } = sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<{ role: string; content: string }> };
         expect(messages[0].content).toContain('AeroFTP ran that tool and its output is real');
         expect(messages.some(message => message.role === 'assistant' && message.content.includes('only.txt'))).toBe(true);
+    });
+
+    /** The chat so far, sent again with a new question. */
+    const askAgain = async () => {
+        const before = conversations.messages;
+        conversations.messages = chat.said.map(message => ({ timestamp: new Date(), ...message })) as typeof before;
+        await render();
+        await send('and now?');
+        conversations.messages = before;
+        const { messages } = sent('ai_chat').slice(-1)[0].args!.request as { messages: Array<{ role: string; content: string }> };
+        return messages.slice(1).map(message => message.content);
+    };
+    const edits = ['/a', '/b', '/c'].map(path => ({ id: `edit-${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } }));
+    const refusals = (texts: string[]) => texts.join('\n').split('\n').filter(line => line === '[AeroFTP: the user refused the tool remote_edit, so it did not run]');
+    const click = async (label: string) => {
+        const button = [...host.querySelectorAll('button')].find(one => (one.getAttribute('aria-label') ?? one.textContent)?.includes(label));
+        expect(button, label).toBeDefined();
+        await act(async () => button!.click());
+        await settle();
+    };
+
+    it.each([
+        ['the last one left', 2, 'ai.toolApproval.rejectExecution', 1],
+        ['all those left', 3, 'ai.toolApproval.rejectAllCalls', 2],
+    ])('is told from a refusal when the next message sends both, refusing %s', async (_, count, button, refused) => {
+        backend.answers = [asksFor('tool_search', { query: 'remote_edit' }), { content: '', model: 'm', tool_calls: edits.slice(0, count) }];
+        backend.tool = async args => (args.toolName === 'remote_edit' ? { success: true, original: 'x', modified: 'y', message: 'only edited' } : { success: true, original: 'x', modified: 'y' });
+        await send('edit');
+        await click('ai.toolApproval.approveThis');
+        await click(button);
+        const window = await askAgain();
+        const result = window.filter(text => text.includes('only edited'));
+        expect(result).toHaveLength(1);
+        expect(result[0]).toMatch(/^\[AeroFTP: result of the tool remote_edit\]\n/);
+        expect(refusals(window)).toHaveLength(refused);
+        expect(JSON.stringify(chat.said), 'only the model reads the note').not.toContain('[AeroFTP:');
+    });
+
+    it.each([
+        ['the approval window', []],
+        ['the approval window of a new try', [{ approved: true, grantId: 'grant' }]],
+    ])('is told from a refusal in %s', async (_, grants) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        const given: unknown[] = [...grants];
+        backend.grant = async () => given.shift() ?? { approved: false };
+        backend.tool = async () => { throw 'HTTP 503 from the server'; };
+        await send('list');
+        const window = await askAgain();
+        expect(listed(), 'setup: the tries that were allowed').toHaveLength(grants.length);
+        expect(window.filter(text => text.startsWith('[AeroFTP: the user refused the tool remote_list, so it did not run]\n'))).toHaveLength(1);
+        expect(window.join('\n')).not.toContain('result of the tool remote_list');
     });
 
     const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);

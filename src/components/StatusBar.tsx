@@ -292,7 +292,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                         ? `${t('statusBar.usedScanRunning')} ${label}`
                         : shown.total > 0
                             ? label
-                            : `${label} ${t('statusBar.usedNoCap')}`;
+                            : t('introHub.storageNoCapReported', { used: label });
                     // The chip is a click target to force a fresh recursive
                     // scan (item 4b): a stale cached figure stayed stuck when
                     // the scan action only appeared with no value shown.

@@ -1062,7 +1062,8 @@
             "dropboxRestoreLimit": "AeroFTP può ripristinare le versioni recuperabili dei file. Ripristina le cartelle da File eliminati su dropbox.com. Un punto interrogativo indica che Dropbox non ha identificato il tipo di elemento.",
             "openWithDefaultApp": "Apri con l'app predefinita",
             "extractHereUncheckedConfirm": "I nomi dentro {name} non si possono leggere prima dell'estrazione, quindi AeroFTP non può verificare cosa sovrascriverebbe Estrai qui in questa cartella. Estrai nella cartella non sovrascrive mai.",
-            "dosyaTrashTitle": "Cestino Dosya"
+            "dosyaTrashTitle": "Cestino Dosya",
+            "trashFolderTakesEarlier": "Eliminando una cartella si elimina anche ciò che in precedenza era stato spostato da lì nel cestino, anche se non è selezionato."
         },
         "transfer": {
             "transferring": "Trasferimento in corso...",
@@ -1156,6 +1157,9 @@
             "resumeConnectConfirm_one": "Connettersi a \"{name}\" e riprendere {count} trasferimento?",
             "resumeConnectConfirm_many": "Connettersi a \"{name}\" e riprendere {count} trasferimenti?",
             "connectAndResume": "Connetti e riprendi",
+            "resumeOpenServer": "Non avviato: questo trasferimento era in coda da una connessione rapida a {server}. Connettiti lì con lo stesso accesso, poi riprendilo.",
+            "resumeServerUnknown": "Non avviato: questo trasferimento era in coda da una connessione rapida e il suo server non è stato salvato. Avvialo di nuovo dai pannelli dei file.",
+            "restoredRowsRefused": "Trasferimenti non ripristinati: {count}. Non si sa a quale server o account appartengono. Il ripristino non ha modificato nessun file, ma un trasferimento interrotto può averne lasciato uno incompleto: controlla prima di avviarli di nuovo dai pannelli dei file.",
             "resumeNoProfile": "Questo trasferimento non ha un profilo server salvato. Connettiti manualmente, poi riprendi.",
             "resumeProfileMissing": "Il server salvato per questo trasferimento non è stato trovato (potrebbe essere stato eliminato).",
             "connectingToResume": "Connessione a {name} per riprendere i trasferimenti…",
@@ -2090,11 +2094,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistente AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Questo servizio trasferisce i file in chiaro. Per tenerli privati, attiva un overlay AeroCrypt o Rclone Crypt: i contenuti vengono cifrati sul tuo computer prima del caricamento. L'overlay non protegge il token di accesso.",
             "insecureConnectionTitle": "La verifica dei certificati è disattivata",
             "update": "Aggiornamento",
             "secureConnectionTitle": "Connessione cifrata via {protocol}",
             "insecureConnectionUnencrypted": "Questa connessione non è cifrata. Le credenziali vengono inviate in chiaro.",
-            "usedNoCap": "utilizzati (provider senza quota)",
             "usedScanAction": "Calcola lo spazio usato",
             "usedScanHint": "Scansiona ricorsivamente l'albero per calcolare lo spazio usato. Combinato con un totale manuale mostra usato/totale/%. Parte su richiesta o quando il profilo salvato ha l'auto-scan attivo.",
             "usedScanRunning": "Scansione dello spazio usato...",
@@ -2870,7 +2874,8 @@
             "intervalHoursOne": "{count} ora",
             "intervalHoursMany": "{count} ore",
             "resumeNeedsCompare": "Impossibile riprendere in sicurezza questa sincronizzazione interrotta. Esegui un nuovo confronto prima di sincronizzare.",
-            "planStaleAfterBatch": "Un'altra operazione sui file è terminata dopo il calcolo di questo piano. Esegui un nuovo confronto prima di sincronizzare."
+            "planStaleAfterBatch": "Un'altra operazione sui file è terminata dopo il calcolo di questo piano. Esegui un nuovo confronto prima di sincronizzare.",
+            "leftOut": "Non sincronizzati, lasciati come sono su entrambi i lati: {count}. Ogni elemento è un collegamento simbolico, un percorso che non è stato possibile leggere o un nome presente più volte nella stessa cartella del server."
         },
         "ui": {
             "syncing": "Sincronizzazione...",
@@ -4553,6 +4558,7 @@
                 "koofr-proprietary": "L'hash proprietario di Koofr. Si confronta solo con un altro hash Koofr.",
                 "github-blob-sha": "Lo SHA-1 del blob git, calcolato su un'intestazione git più il contenuto, quindi non corrisponde a un semplice SHA-1 dello stesso file.",
                 "immich-asset-checksum": "Il checksum dell'asset che Immich registra al momento del caricamento.",
+                "dosya-multipart": "Dosya conserva lo SHA-256 solo per i file caricati in un'unica richiesta (fino a 50 MiB). Un file caricato a parti non ha digest.",
                 "crypt-overlay-ciphertext": "L'hash copre i byte cifrati memorizzati sul server.",
                 "scp-shell-digests": "Calcolato dall'host remoto con sha256sum o md5sum su un canale SSH: i byte vengono letti sul server, mai inviati a te. Ogni digest viene offerto solo se l'host ha il relativo strumento."
             },

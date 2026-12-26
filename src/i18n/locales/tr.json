@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP, kurtarılabilir dosya sürümlerini geri yükleyebilir. Klasörleri dropbox.com üzerindeki Silinen dosyalar bölümünden geri yükleyin. Soru işareti, Dropbox'ın öğe türünü belirleyemediği anlamına gelir.",
             "openWithDefaultApp": "Varsayılan uygulamayla aç",
             "extractHereUncheckedConfirm": "{name} içindeki adlar çıkarmadan önce okunamaz, bu yüzden AeroFTP “Buraya Çıkar” seçeneğinin bu klasörde neyin üzerine yazacağını denetleyemez. “Klasöre Çıkar” hiçbir zaman üzerine yazmaz.",
-            "dosyaTrashTitle": "Dosya Çöp Kutusu"
+            "dosyaTrashTitle": "Dosya Çöp Kutusu",
+            "trashFolderTakesEarlier": "Bir klasör silindiğinde, daha önce içinden çöp kutusuna taşınmış öğeler de seçili olmasalar bile silinir."
         },
         "transfer": {
             "transferring": "Aktarılıyor...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "badgeServerCopy": "SUNUCU KOPYASI",
             "serverCopyObjectsProgress": "Nesneler: {done}/{total}",
-            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin.",
+            "resumeOpenServer": "Başlatılmadı: bu aktarım {server} sunucusuna yapılan hızlı bağlantıdan kuyruğa alınmıştı. Oraya aynı oturum bilgileriyle bağlanın, ardından sürdürün.",
+            "resumeServerUnknown": "Başlatılmadı: bu aktarım hızlı bağlantıdan kuyruğa alınmıştı ve sunucusu kaydedilmedi. Dosya panellerinden yeniden başlatın.",
+            "restoredRowsRefused": "Geri yüklenmeyen aktarımlar: {count}. Hangi sunucuya veya hesaba ait oldukları bilinmiyor. Geri yükleme işlemi hiçbir dosyayı değiştirmedi, ancak yarıda kesilen bir aktarım eksik bir dosya bırakmış olabilir: bunları dosya panellerinden yeniden başlatmadan önce kontrol edin."
         },
         "settings": {
             "title": "Ayarlar",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Asistanı",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Bu hizmet dosyaları şifrelemeden aktarır. Gizli kalmaları için bir AeroCrypt veya Rclone Crypt katmanı açın: içerik, yüklenmeden önce bilgisayarınızda şifrelenir. Katman, erişim belirtecini korumaz.",
             "insecureConnectionTitle": "Sertifika doğrulama devre dışı",
             "update": "Güncelleme",
             "insecureConnectionUnencrypted": "Bu bağlantı şifrelenmemiştir. Kimlik bilgileri düz metin olarak gönderilmektedir.",
             "secureConnectionTitle": "{protocol} üzerinden şifreli bağlantı",
-            "usedNoCap": "kullanılan (kota sınırı yok)",
             "usedScanAction": "Kullanılan depolamayı hesapla",
             "usedScanHint": "Kullanılan alanı hesaplamak için ağacı özyinelemeli tarar. Manuel bir toplamla birlikte kullanılan/toplam/% gösterir. İstendiğinde veya kayıtlı profilde otomatik tarama etkin olduğunda çalışır.",
             "usedScanRunning": "Kullanılan depolama taranıyor...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} saat",
             "intervalHoursMany": "{count} saat",
             "resumeNeedsCompare": "Kesintiye uğrayan bu eşitleme güvenle sürdürülemez. Eşitlemeden önce yeni bir karşılaştırma yapın.",
-            "planStaleAfterBatch": "Bu plan hesaplandıktan sonra başka bir dosya işlemi tamamlandı. Eşitlemeden önce yeni bir karşılaştırma yapın."
+            "planStaleAfterBatch": "Bu plan hesaplandıktan sonra başka bir dosya işlemi tamamlandı. Eşitlemeden önce yeni bir karşılaştırma yapın.",
+            "leftOut": "Eşitlenmedi, her iki tarafta da olduğu gibi bırakıldı: {count}. Her biri bir sembolik bağlantı, okunamayan bir yol veya sunucuda birden fazla kez bulunan bir addır."
         },
         "ui": {
             "syncing": "Senkronize ediliyor...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofr'un kendi karması. Yalnızca başka bir Koofr karmasıyla karşılaştırılır.",
                 "github-blob-sha": "git blob SHA-1'i, bir git başlığı ile içeriğin üzerinden hesaplanır, bu yüzden aynı dosyanın düz SHA-1'iyle eşleşmez.",
                 "immich-asset-checksum": "Immich'in yükleme sırasında kaydettiği öğe sağlama toplamı.",
+                "dosya-multipart": "Dosya, SHA-256 değerini yalnızca tek istekte yüklenen dosyalar için saklar (50 MiB'a kadar). Parçalar hâlinde yüklenen bir dosyanın özeti yoktur.",
                 "crypt-overlay-ciphertext": "Karma, sunucuda saklanan şifreli baytları kapsar.",
                 "scp-shell-digests": "Uzak makine tarafından bir SSH kanalı üzerinden sha256sum veya md5sum ile hesaplanır: baytlar sunucuda okunur, size hiç gönderilmez. Her özet yalnızca makinede ilgili araç varsa sunulur."
             },

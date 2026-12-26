@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "Maaaring ibalik ng AeroFTP ang mga bersyon ng file na maaari pang mabawi. Ibalik ang mga folder mula sa Mga na-delete na file sa dropbox.com. Ang tandang pananong ay nangangahulugang hindi natukoy ng Dropbox ang uri ng item.",
             "openWithDefaultApp": "Buksan gamit ang default na app",
             "extractHereUncheckedConfirm": "Hindi mababasa ang mga pangalan sa loob ng {name} bago mag-extract, kaya hindi masusuri ng AeroFTP kung ano ang ii-overwrite ng “I-extract Dito” sa folder na ito. Hindi kailanman nag-o-overwrite ang “I-extract sa Folder”.",
-            "dosyaTrashTitle": "Dosya Basurahan"
+            "dosyaTrashTitle": "Dosya Basurahan",
+            "trashFolderTakesEarlier": "Kapag tinanggal ang isang folder, matatanggal din ang mga item na dating inilipat mula sa loob nito papunta sa basurahan, kahit hindi napili ang mga iyon."
         },
         "transfer": {
             "transferring": "Naglilipat...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "badgeServerCopy": "KOPYA SA SERVER",
             "serverCopyObjectsProgress": "Mga object: {done}/{total}",
-            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito.",
+            "resumeOpenServer": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon sa {server}. Kumonekta roon gamit ang parehong login, pagkatapos ay ipagpatuloy ito.",
+            "resumeServerUnknown": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon at hindi na-save ang server nito. Simulan itong muli mula sa mga panel ng file.",
+            "restoredRowsRefused": "Mga transfer na hindi naibalik: {count}. Hindi alam kung saang server o account kabilang ang mga ito. Walang file na binago ng mismong pagbabalik, ngunit maaaring nag-iwan ng hindi kumpletong file ang isang naputol na transfer: suriin muna bago simulan muli ang mga ito mula sa mga panel ng file."
         },
         "settings": {
             "title": "Mga Setting",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Assistant",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ipinapadala ng serbisyong ito ang mga file nang hindi naka-encrypt. Para mapanatiling pribado ang mga ito, i-on ang AeroCrypt o Rclone Crypt overlay: ine-encrypt ang nilalaman sa iyong computer bago i-upload. Hindi pinoprotektahan ng overlay ang access token.",
             "insecureConnectionTitle": "Naka-disable ang pag-verify ng certificate",
             "update": "Update",
             "insecureConnectionUnencrypted": "Ang koneksyon na ito ay hindi naka-encrypt. Ang mga kredensyal ay ipinapadala bilang plain text.",
             "secureConnectionTitle": "Naka-encrypt na koneksyon sa pamamagitan ng {protocol}",
-            "usedNoCap": "ginamit (walang limitasyon ng quota)",
             "usedScanAction": "Kalkulahin ang nagamit na storage",
             "usedScanHint": "Paulit-ulit na ini-scan ang tree para kalkulahin ang nagamit na espasyo. Kasama ang manu-manong kabuuan, ipinapakita ang nagamit/kabuuan/%. Tatakbo kapag hiniling o kapag pinagana ang awtomatikong pag-scan sa naka-save na profile.",
             "usedScanRunning": "Sina-scan ang nagamit na storage...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} oras",
             "intervalHoursMany": "{count} oras",
             "resumeNeedsCompare": "Hindi ligtas na maipagpapatuloy ang naantalang pag-sync na ito. Magsagawa ng bagong paghahambing bago mag-sync.",
-            "planStaleAfterBatch": "May ibang operasyon sa file na natapos matapos makalkula ang planong ito. Magsagawa ng bagong paghahambing bago mag-sync."
+            "planStaleAfterBatch": "May ibang operasyon sa file na natapos matapos makalkula ang planong ito. Magsagawa ng bagong paghahambing bago mag-sync.",
+            "leftOut": "Hindi na-sync, iniwan kung ano sila sa magkabilang panig: {count}. Ang bawat isa ay symbolic link, path na hindi nabasa, o pangalang mahigit isang beses na makikita sa server."
         },
         "ui": {
             "syncing": "Sinsi-sync...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Sariling hash ng Koofr. Maihahambing lang ito sa ibang hash ng Koofr.",
                 "github-blob-sha": "Ito ang SHA-1 ng git blob, na kinakalkula mula sa isang git header kasama ang nilalaman, kaya hindi ito tumutugma sa payak na SHA-1 ng parehong file.",
                 "immich-asset-checksum": "Ang checksum ng asset na itinatala ng Immich sa oras ng pag-upload.",
+                "dosya-multipart": "Iniimbak lang ng Dosya ang SHA-256 para sa mga file na na-upload sa iisang request (hanggang 50 MiB). Walang digest ang file na na-upload nang bahagi-bahagi.",
                 "crypt-overlay-ciphertext": "Sumasaklaw ang digest sa mga naka-encrypt na byte na nakaimbak sa server.",
                 "scp-shell-digests": "Kinakalkula ng malayong host gamit ang sha256sum o md5sum sa isang SSH channel: binabasa ang mga byte sa server at hindi kailanman ipinapadala sa iyo. Iniaalok lang ang bawat digest kung nasa host ang kaukulang tool."
             },

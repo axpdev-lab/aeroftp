@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP-k fitxategien bertsio berreskuragarriak lehenera ditzake. Berreskuratu karpetak dropbox.com-eko Ezabatutako fitxategiak ataletik. Galdera-markak esan nahi du Dropbox-ek ez duela elementu mota identifikatu.",
             "openWithDefaultApp": "Ireki aplikazio lehenetsiarekin",
             "extractHereUncheckedConfirm": "{name} barruko izenak ezin dira erauzi aurretik irakurri, beraz AeroFTP-k ezin du egiaztatu «Erauzi hemen» aukerak karpeta honetan zer gainidatziko lukeen. «Erauzi karpetara» aukerak ez du inoiz ezer gainidatziko.",
-            "dosyaTrashTitle": "Dosya zakarrontzia"
+            "dosyaTrashTitle": "Dosya zakarrontzia",
+            "trashFolderTakesEarlier": "Karpeta bat ezabatzean, lehenago haren barrutik zakarrontzira eramandako elementuak ere ezabatzen dira, hautatuta ez badaude ere."
         },
         "transfer": {
             "transferring": "Transferitzen...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "badgeServerCopy": "ZERBITZARI-KOPIA",
             "serverCopyObjectsProgress": "Objektuak: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
+            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro.",
+            "resumeOpenServer": "Ez da hasi: transferentzia hau {server} zerbitzarirako konexio azkar batetik jarri zen ilaran. Konektatu bertara saio-hasiera berarekin, eta ondoren berrekin.",
+            "resumeServerUnknown": "Ez da hasi: transferentzia hau konexio azkar batetik jarri zen ilaran eta bere zerbitzaria ez zen gorde. Hasi berriro fitxategi-paneletatik.",
+            "restoredRowsRefused": "Leheneratu gabeko transferentziak: {count}. Ez da ezagutzen zein zerbitzariri edo konturi dagozkion. Leheneratzeak berak ez du fitxategirik aldatu, baina baliteke etendako transferentzia batek osatu gabeko fitxategi bat utzi izana: egiaztatu fitxategi-paneletatik berriro hasi aurretik."
         },
         "settings": {
             "title": "Ezarpenak",
@@ -1563,11 +1567,11 @@
             "aeroagentTitle": "AeroAgent - AI Laguntzailea",
             "aeroagent": "AeroAgent",
             "activityLog": "Jarduera erregistroa",
+            "filesInClear": "Zerbitzu honek fitxategiak zifratu gabe transferitzen ditu. Pribatu mantentzeko, aktibatu AeroCrypt edo Rclone Crypt gainjartze bat: edukia zure ordenagailuan zifratzen da igo aurretik. Gainjartzeak ez du sarbide-tokena babesten.",
             "insecureConnectionTitle": "Ziurtagirien egiaztapena desgaituta dago",
             "update": "Eguneraketa",
             "insecureConnectionUnencrypted": "Konexio hau ez dago enkriptatuta. Kredentzialak testu arrunt gisa bidaltzen dira.",
             "secureConnectionTitle": "Konexio enkriptatua {protocol} bidez",
-            "usedNoCap": "erabilita (kuota mugarik gabe)",
             "usedScanAction": "Kalkulatu erabilitako biltegiratzea",
             "usedScanHint": "Eskaneatu zuhaitza modu errekurtsiboan erabilitako espazioa kalkulatzeko. Eskuzko guztizko batekin konbinatuta erabilia/guztira/% erakusten du. Eskariaren arabera exekutatzen da edo gordetako profilak eskaneatze automatikoa gaituta duenean.",
             "usedScanRunning": "Erabilitako biltegiratzea eskaneatzen...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} ordu",
             "intervalHoursMany": "{count} ordu",
             "resumeNeedsCompare": "Ezin da etendako sinkronizazio hau segurtasunez berrekin. Egin konparazio berri bat sinkronizatu aurretik.",
-            "planStaleAfterBatch": "Beste fitxategi-eragiketa bat amaitu da plan hau kalkulatu ondoren. Egin konparazio berri bat sinkronizatu aurretik."
+            "planStaleAfterBatch": "Beste fitxategi-eragiketa bat amaitu da plan hau kalkulatu ondoren. Egin konparazio berri bat sinkronizatu aurretik.",
+            "leftOut": "Sinkronizatu gabe, bi aldeetan zeuden bezala utzita: {count}. Elementu bakoitza esteka sinbolikoa da, irakurri ezin izan den bidea, edo zerbitzarian behin baino gehiagotan dagoen izena."
         },
         "ui": {
             "syncing": "Sinkronizatzen...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofren hash propioa. Koofren beste hash batekin soilik alderatzen da.",
                 "github-blob-sha": "git bloben SHA-1a, git goiburu bat eta edukia hartuta kalkulatua, beraz ez dator bat fitxategi beraren SHA-1 soilarekin.",
                 "immich-asset-checksum": "Immichek igotzean erregistratzen duen elementuaren kontrol-batura.",
+                "dosya-multipart": "Dosyak eskaera bakarrean igotako fitxategien SHA-256 bakarrik gordetzen du (50 MiB arte). Zatika igotako fitxategi batek ez du laburpenik.",
                 "crypt-overlay-ciphertext": "Laburpenak zerbitzarian gordetako byte zifratuak hartzen ditu.",
                 "scp-shell-digests": "Urruneko ostalariak sha256sum edo md5sum erabiliz kalkulatzen du, SSH kanal baten bidez: byteak zerbitzarian irakurtzen dira eta ez zaizkizu inoiz bidaltzen. Laburpen bakoitza ostalariak dagokion tresna duenean soilik eskaintzen da."
             },

@@ -22,6 +22,7 @@ fn config(base_url: String) -> AgentConfig {
         token_limit: None,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
         tools_refused: AtomicBool::new(false),
+        tools_warned: AtomicBool::new(false),
     }
 }
 
@@ -263,6 +264,40 @@ async fn cli_runner_says_when_the_model_refused_the_tools() {
         let status: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(status["response"], "ok");
         assert_eq!(status["tools_refused"], refuses);
+    }
+}
+
+/// `agent/chat` says it too, of the run that just ended and not of an earlier one.
+#[tokio::test]
+async fn an_agent_chat_says_when_its_own_run_had_no_tools() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = AgentConfig {
+        provider_type: ftp_client_gui_lib::ai::AIProviderType::Ollama,
+        model: "fixture".into(),
+        ..config(format!("http://{}", listener.local_addr().unwrap()))
+    };
+    let mut messages = Vec::new();
+    for refuses in [true, false, true] {
+        let server = async {
+            let (mut socket, _) = next_model_request(&listener).await;
+            if refuses {
+                let error = json!({"error":"fixture does not support tools"}).to_string();
+                respond(&mut socket, "400 Bad Request", &error).await;
+                socket = next_model_request(&listener).await.0;
+            }
+            let answer = json!({"message":{"content":"ok"},"done":true});
+            respond(&mut socket, "200 OK", &format!("{answer}\n")).await;
+        };
+        messages.push(serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap());
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            agent_chat_result(&cfg, &outcome.unwrap(), 2),
+            json!({"status":"ok","response":"ok","messages":2,"tools_refused":refuses})
+        );
     }
 }
 

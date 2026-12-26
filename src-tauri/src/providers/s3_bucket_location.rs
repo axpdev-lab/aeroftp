@@ -386,12 +386,9 @@ mod tests {
         assert_eq!(regions, vec![Some("eu-central-1".to_string()), None]);
     }
 
-    /// A Telnyx host made to answer from the loopback service: the "not found"
-    /// names the other region, and a lookup that never answers leaves the
-    /// plain message instead of holding the connect.
-    #[tokio::test]
-    async fn a_stalled_location_leaves_the_plain_not_found() {
-        let (endpoint, _) = spawn_location_server("eu-central-1").await;
+    /// A provider whose Telnyx host answers from the loopback service at
+    /// `endpoint`.
+    fn telnyx_provider_on(endpoint: &str) -> S3Provider {
         let address: std::net::SocketAddr = endpoint.trim_start_matches("http://").parse().unwrap();
         let host = "us-central-1.telnyxcloudstorage.com";
         let mut provider =
@@ -403,6 +400,51 @@ mod tests {
             .unwrap();
         // A public name over plain http is signed for only with this consent.
         provider.config.allow_cleartext_endpoint = true;
+        provider
+    }
+
+    /// The region of a reply goes to the bucket list and into the "not found"
+    /// message: one that repeats the account key must reach neither.
+    #[tokio::test]
+    async fn a_region_that_repeats_the_key_reaches_neither_the_list_nor_the_message() {
+        for (reply, listed, message) in [
+            (
+                "eu-central-1",
+                Some("eu-central-1"),
+                "Bucket 'test-bucket' not found in region us-east-1: it is in eu-central-1. \
+                 Choose that region in the profile.",
+            ),
+            ("eu-key0199ABCDEF-1", None, "Bucket 'test-bucket' not found"),
+        ] {
+            let (endpoint, seen) = spawn_location_server(reply).await;
+            let mut provider = telnyx_provider_on(&endpoint);
+            provider.config.access_key_id = "KEY0199abcdef".to_string();
+            let regions = provider
+                .discovered_bucket_regions(&["data".to_string()], REGION_LOOKUP_LIMIT)
+                .await;
+            let not_found = provider.bucket_not_found_message().await;
+            // Compared together, so a failure shows both.
+            assert_eq!(
+                (regions, not_found.as_str()),
+                (vec![listed.map(str::to_string)], message),
+                "{reply}"
+            );
+            // Both asked the service: neither answer is a lookup not made.
+            assert_eq!(
+                *seen.lock().unwrap(),
+                ["/data?location=", "/test-bucket?location="],
+                "{reply}"
+            );
+        }
+    }
+
+    /// A Telnyx host made to answer from the loopback service: the "not found"
+    /// names the other region, and a lookup that never answers leaves the
+    /// plain message instead of holding the connect.
+    #[tokio::test]
+    async fn a_stalled_location_leaves_the_plain_not_found() {
+        let (endpoint, _) = spawn_location_server("eu-central-1").await;
+        let mut provider = telnyx_provider_on(&endpoint);
         let limit = std::time::Duration::from_secs(2);
         let elsewhere = provider.bucket_not_found_message_within(limit).await;
         assert!(elsewhere.contains("it is in eu-central-1"), "{elsewhere}");

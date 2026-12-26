@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kann wiederherstellbare Dateiversionen wiederherstellen. Stellen Sie Ordner unter „Gelöschte Dateien“ auf dropbox.com wieder her. Ein Fragezeichen bedeutet, dass Dropbox den Elementtyp nicht erkannt hat.",
             "openWithDefaultApp": "Mit Standard-App öffnen",
             "extractHereUncheckedConfirm": "Die Namen in {name} können vor dem Entpacken nicht gelesen werden, daher kann AeroFTP nicht prüfen, was „Hier entpacken“ in diesem Ordner überschreiben würde. „In Ordner entpacken“ überschreibt nie etwas.",
-            "dosyaTrashTitle": "Dosya Papierkorb"
+            "dosyaTrashTitle": "Dosya Papierkorb",
+            "trashFolderTakesEarlier": "Beim Löschen eines Ordners werden auch die Elemente gelöscht, die zuvor aus ihm in den Papierkorb verschoben wurden, selbst wenn sie nicht ausgewählt sind."
         },
         "transfer": {
             "transferring": "Übertragung...",
@@ -717,7 +718,10 @@
             "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
             "badgeServerCopy": "SERVER-KOPIE",
             "serverCopyObjectsProgress": "Objekte: {done}/{total}",
-            "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort."
+            "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort.",
+            "resumeOpenServer": "Nicht gestartet: Diese Übertragung wurde aus einer Schnellverbindung zu {server} eingereiht. Verbinden Sie sich dort mit denselben Anmeldedaten und setzen Sie sie dann fort.",
+            "resumeServerUnknown": "Nicht gestartet: Diese Übertragung wurde aus einer Schnellverbindung eingereiht und ihr Server wurde nicht gespeichert. Starten Sie sie erneut aus den Dateipanels.",
+            "restoredRowsRefused": "Nicht wiederhergestellte Übertragungen: {count}. Es ist nicht bekannt, zu welchem Server oder Konto sie gehören. Die Wiederherstellung selbst hat keine Datei geändert, aber eine unterbrochene Übertragung kann eine unvollständige Datei hinterlassen haben: Prüfen Sie das, bevor Sie sie erneut aus den Dateipanels starten."
         },
         "settings": {
             "title": "Einstellungen",
@@ -1563,11 +1567,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - KI-Assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Dieser Dienst überträgt Dateien unverschlüsselt. Um sie privat zu halten, aktivieren Sie ein AeroCrypt- oder Rclone-Crypt-Overlay: Die Inhalte werden vor dem Hochladen auf Ihrem Computer verschlüsselt. Das Overlay schützt das Zugriffstoken nicht.",
             "insecureConnectionTitle": "Zertifikatsüberprüfung ist deaktiviert",
             "update": "Aktualisierung",
             "insecureConnectionUnencrypted": "Diese Verbindung ist nicht verschlüsselt. Anmeldedaten werden im Klartext gesendet.",
             "secureConnectionTitle": "Verschlüsselte Verbindung über {protocol}",
-            "usedNoCap": "belegt (kein Kontingentlimit)",
             "usedScanAction": "Belegten Speicher berechnen",
             "usedScanHint": "Den Baum rekursiv scannen, um den belegten Speicher zu berechnen. Zusammen mit einem manuellen Gesamtwert zeigt es belegt/gesamt/%. Wird bei Bedarf ausgeführt oder wenn für das gespeicherte Profil automatisches Scannen aktiviert ist.",
             "usedScanRunning": "Belegter Speicher wird gescannt...",
@@ -2640,7 +2644,8 @@
             "intervalHoursOne": "{count} Stunde",
             "intervalHoursMany": "{count} Stunden",
             "resumeNeedsCompare": "Diese unterbrochene Synchronisierung kann nicht sicher fortgesetzt werden. Führen Sie vor der Synchronisierung einen neuen Vergleich durch.",
-            "planStaleAfterBatch": "Ein anderer Dateivorgang wurde abgeschlossen, nachdem dieser Plan berechnet wurde. Führen Sie vor der Synchronisierung einen neuen Vergleich durch."
+            "planStaleAfterBatch": "Ein anderer Dateivorgang wurde abgeschlossen, nachdem dieser Plan berechnet wurde. Führen Sie vor der Synchronisierung einen neuen Vergleich durch.",
+            "leftOut": "Nicht synchronisiert, auf beiden Seiten unverändert gelassen: {count}. Jeder Eintrag ist eine symbolische Verknüpfung, ein Pfad, der nicht gelesen werden konnte, oder ein Name, der auf dem Server mehrfach vorhanden ist."
         },
         "ui": {
             "syncing": "Synchronisiere...",
@@ -4111,6 +4116,7 @@
                 "koofr-proprietary": "Koofrs eigener Hash. Er lässt sich nur mit einem anderen Koofr-Hash vergleichen.",
                 "github-blob-sha": "Die SHA-1 des git-Blobs, berechnet über einen git-Header plus den Inhalt, sie entspricht daher nicht einer einfachen SHA-1 derselben Datei.",
                 "immich-asset-checksum": "Die Prüfsumme des Assets, die Immich beim Hochladen festhält.",
+                "dosya-multipart": "Dosya speichert den SHA-256 nur für Dateien, die in einer einzigen Anfrage hochgeladen wurden (bis 50 MiB). Eine in Teilen hochgeladene Datei hat keine Prüfsumme.",
                 "crypt-overlay-ciphertext": "Die Prüfsumme deckt die verschlüsselten Bytes ab, die auf dem Server liegen.",
                 "scp-shell-digests": "Vom entfernten Host mit sha256sum oder md5sum über einen SSH-Kanal berechnet: Die Bytes werden auf dem Server gelesen und nie an Sie gesendet. Jede Prüfsumme wird nur angeboten, wenn der Host das zugehörige Tool hat."
             },
