@@ -46,6 +46,9 @@ it('shows the thinking in the colours of the theme', async () => {
     expect(block.textContent, 'setup: it is open').toContain('the thinking');
     expect([...label.classList]).toEqual(expect.arrayContaining(['theme-text', 'theme-hover']));
     expect([...block.classList]).toEqual(expect.arrayContaining(['theme-border', 'theme-bg']));
+    const text = [...block.querySelectorAll('div')].find(part => part.childElementCount === 0 && part.textContent === 'the thinking')!;
+    expect([...text.classList]).toContain('theme-text');
+    expect([...text.parentElement!.classList], 'the line above it').toEqual(expect.arrayContaining(['border-t', 'theme-border']));
     expect(block.outerHTML).not.toMatch(/(?:text|bg|border)-gray-/);
 });
 
