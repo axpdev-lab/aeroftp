@@ -14,6 +14,7 @@ authors:
     given-names: "A."
     alias: axpnet
     affiliation: Axpdev Lab
+    orcid: "https://orcid.org/0009-0000-0577-0061"
 repository-code: "https://github.com/axpdev-lab/aeroftp"
 url: "https://aeroftp.app"
 license: GPL-3.0-or-later
