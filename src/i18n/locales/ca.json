@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "No s'ha obert: el servidor ha canviat mentre es llegia el fitxer. Torna a obrir-lo.",
             "remoteTargetChanged": "No s'ha canviat res: el servidor, el compte o la capa xifrada ha canviat des que l'acció va començar, o encara s'està reconnectant. Torna-ho a provar amb la connexió actual.",
             "connectEarlierNotStopped": "No s'ha pogut aturar un intent de connexió anterior i encara s'està executant, per això aquesta connexió no s'ha iniciat. Torneu-ho a provar quan acabi.",
-            "copyStopped": "Còpia aturada"
+            "copyStopped": "Còpia aturada",
+            "stillConnectingBrowser": "AeroFTP està esperant que acabi d'iniciar sessió al navegador. Continuï esperant o cancel·li la connexió (també pot prémer Esc).",
+            "stillConnectingEmail": "{provider} pot ser que estigui esperant que aprovi aquest inici de sessió per correu electrònic. Revisi la seva safata d'entrada, actualitzi-la i aprovi el missatge per continuar."
         },
         "about": {
             "tagline": "Més que FTP. Un conjunt complet d'eines per a desenvolupadors.",
@@ -6392,7 +6394,9 @@
             "keepEditing": "Continua editant",
             "discardAndClose": "Descarta i tanca",
             "busyBodyKeepsRunning": "Hi ha una operació en curs. Continuarà després de tancar aquesta finestra i el resultat no es mostrarà aquí. Tancar igualment?",
-            "closeAnyway": "Tanca igualment"
+            "closeAnyway": "Tanca igualment",
+            "dirtyBodySave": "Té canvis sense desar. Vol desar-los abans de tancar?",
+            "dirtyBodySaveBlocked": "Aquests canvis encara no es poden desar: al formulari hi falta alguna cosa o no és vàlida. Descartar-los i tancar?"
         },
         "modalView": {
             "listView": "Vista de llista",

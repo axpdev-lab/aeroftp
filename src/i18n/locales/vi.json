@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Chưa mở: máy chủ đã thay đổi trong khi đọc tệp. Hãy mở lại.",
             "remoteTargetChanged": "Không có gì được thay đổi: máy chủ, tài khoản hoặc lớp mã hóa đã thay đổi kể từ khi thao tác bắt đầu, hoặc vẫn đang kết nối lại. Hãy thử lại trên kết nối hiện tại.",
             "connectEarlierNotStopped": "Không thể dừng một lần thử kết nối trước đó và nó vẫn đang chạy, nên kết nối này chưa được bắt đầu. Hãy thử lại sau khi nó kết thúc.",
-            "copyStopped": "Đã dừng sao chép"
+            "copyStopped": "Đã dừng sao chép",
+            "stillConnectingBrowser": "AeroFTP đang chờ bạn hoàn tất đăng nhập trong trình duyệt của bạn. Hãy tiếp tục chờ, hoặc hủy kết nối (bạn cũng có thể nhấn Esc).",
+            "stillConnectingEmail": "{provider} có thể đang chờ bạn phê duyệt việc đăng nhập này qua email. Hãy kiểm tra hộp thư đến, làm mới hộp thư và phê duyệt thư đó để tiếp tục."
         },
         "about": {
             "tagline": "Hơn cả FTP. Bộ công cụ hoàn chỉnh cho nhà phát triển.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Tiếp tục chỉnh sửa",
             "discardAndClose": "Bỏ và đóng",
             "busyBodyKeepsRunning": "Một thao tác vẫn đang chạy. Thao tác này sẽ tiếp tục sau khi đóng cửa sổ này, và kết quả sẽ không hiển thị ở đây. Vẫn đóng?",
-            "closeAnyway": "Vẫn đóng"
+            "closeAnyway": "Vẫn đóng",
+            "dirtyBodySave": "Bạn có thay đổi chưa lưu. Lưu trước khi đóng?",
+            "dirtyBodySaveBlocked": "Chưa thể lưu các thay đổi này: biểu mẫu còn thiếu hoặc có mục không hợp lệ. Bỏ và đóng?"
         },
         "modalView": {
             "listView": "Xem danh sách",

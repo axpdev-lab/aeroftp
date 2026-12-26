@@ -807,6 +807,100 @@ describe('Find Duplicates enhancements from Discussion #347', () => {
     });
   });
 
+  // Wish 5: Similarity is the default group order
+
+  describe('Wish 5: non-identical groups open ordered by similarity, not wasted space', () => {
+    it('shows the closest fuzzy group first on entering non-identical mode, then flips on waste', async () => {
+      // The backend hands fuzzy groups back in wasted-space order: the loose,
+      // large group is first in the array, the close, small group second.
+      const fuzzyGroups: DuplicateGroup[] = [
+        {
+          hash: 'g-loose',
+          size: 5_000_000,
+          files: ['/photos/loose-a.jpg', '/photos/loose-b.jpg'],
+          file_sizes: [5_000_000, 5_000_000],
+          similarity: 'raster',
+          distance: 18,
+        },
+        {
+          hash: 'g-close',
+          size: 100_000,
+          files: ['/photos/close-a.jpg', '/photos/close-b.jpg'],
+          file_sizes: [100_000, 100_000],
+          similarity: 'raster',
+          distance: 1,
+        },
+      ];
+      invokeMock.mockImplementation((cmd: string, args?: { mode?: string }) => {
+        if (cmd === 'find_duplicate_files') {
+          return Promise.resolve(args?.mode === 'non-identical' ? fuzzyGroups : []);
+        }
+        return Promise.resolve([]);
+      });
+
+      await act(async () => {
+        root.render(
+          <DuplicateFinderDialog
+            isOpen={true}
+            scanPath="/photos"
+            onClose={vi.fn()}
+            onDeleteFiles={vi.fn(async () => {})}
+          />,
+        );
+      });
+
+      const nonIdenticalBtn = Array.from(host.querySelectorAll('button')).find(
+        (b) => b.textContent === 'duplicates.modeNonIdentical',
+      ) as HTMLButtonElement;
+      expect(nonIdenticalBtn).toBeTruthy();
+      await act(async () => {
+        nonIdenticalBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+
+      const select = Array.from(host.querySelectorAll('select')).find(
+        (s) => Array.from(s.options).some((o) => o.value === 'waste'),
+      ) as HTMLSelectElement;
+      expect(select).toBeTruthy();
+      expect(Array.from(select.options).map((o) => o.value)).toEqual([
+        'similarity',
+        'waste',
+        'sizeSpread',
+      ]);
+      expect(select.value).toBe('similarity');
+
+      const shownFiles = () => {
+        const names = new Set([
+          'close-a.jpg',
+          'close-b.jpg',
+          'loose-a.jpg',
+          'loose-b.jpg',
+        ]);
+        return Array.from(host.querySelectorAll('span[title]'))
+          .map((el) => el.getAttribute('title'))
+          .filter((title): title is string => title !== null && names.has(title));
+      };
+
+      expect(shownFiles()).toEqual([
+        'close-a.jpg',
+        'close-b.jpg',
+        'loose-a.jpg',
+        'loose-b.jpg',
+      ]);
+
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, 'waste');
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      expect(shownFiles()).toEqual([
+        'loose-a.jpg',
+        'loose-b.jpg',
+        'close-a.jpg',
+        'close-b.jpg',
+      ]);
+    });
+  });
+
   describe('Full-group delete safety guard', () => {
     it('confirms when Select All ticks every copy even with confirmBeforeDelete off', async () => {
       const groups: DuplicateGroup[] = [

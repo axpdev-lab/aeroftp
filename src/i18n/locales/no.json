@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Ikke åpnet: serveren ble endret mens filen ble lest. Åpne den på nytt.",
             "remoteTargetChanged": "Ingenting ble endret: serveren, kontoen eller det krypterte laget er endret siden handlingen startet, eller kobler fortsatt til på nytt. Prøv igjen på gjeldende tilkobling.",
             "connectEarlierNotStopped": "Et tidligere tilkoblingsforsøk kunne ikke stoppes og kjører fortsatt, så denne tilkoblingen ble ikke startet. Prøv igjen når det er ferdig.",
-            "copyStopped": "Kopiering stoppet"
+            "copyStopped": "Kopiering stoppet",
+            "stillConnectingBrowser": "AeroFTP venter på at du fullfører innloggingen i nettleseren din. Fortsett å vente, eller avbryt tilkoblingen (du kan også trykke Esc).",
+            "stillConnectingEmail": "{provider} venter kanskje på at du godkjenner denne innloggingen via e-post. Sjekk innboksen din, oppdater den og godkjenn meldingen for å fortsette."
         },
         "about": {
             "tagline": "Mer enn FTP. Et komplett utviklerverktøy.",
@@ -6392,7 +6394,9 @@
             "keepEditing": "Fortsett redigering",
             "discardAndClose": "Forkast og lukk",
             "busyBodyKeepsRunning": "En operasjon pågår fortsatt. Den fortsetter etter at dette vinduet er lukket, og resultatet vises ikke her. Lukk likevel?",
-            "closeAnyway": "Lukk likevel"
+            "closeAnyway": "Lukk likevel",
+            "dirtyBodySave": "Du har ulagrede endringer. Vil du lagre dem før du lukker?",
+            "dirtyBodySaveBlocked": "Endringene kan ikke lagres ennå: noe i skjemaet mangler eller er ugyldig. Forkast og lukk?"
         },
         "modalView": {
             "listView": "Listevisning",

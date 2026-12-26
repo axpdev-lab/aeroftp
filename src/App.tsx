@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { sendTerminalCommand } from './components/DevTools/terminalCommands';
+import { requestSshShell, sendTerminalCommand } from './components/DevTools/terminalCommands';
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
 import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
@@ -9,7 +9,7 @@ import { runOwnedConnectionCleanup } from './gui/connectionCleanup';
 import { buildGeneralProjection, type AiSettingsProjection } from './gui/settingsSchema';
 import { createSettingsHandlers } from './gui/settingsHandlers';
 import { createToolsHandlers } from './gui/toolsHandlers';
-import type { ToolsControl, RegisterToolsControl } from './gui/toolsWorkspace';
+import { toolsPanelCapacity, type ToolsControl, type RegisterToolsControl } from './gui/toolsWorkspace';
 import type { GuiToolsProjection } from './gui/toolsSchema';
 import { bindSettingsScope } from './gui/settingsScope';
 import {
@@ -620,6 +620,8 @@ import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { isServerCopyStoppedError, serverCopySource, takeServerCopyLogOwner } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
+import { connectWaitOf, duringConnectWait } from './utils/connectWait';
+import { StillConnectingReason } from './components/StillConnectingReason';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
@@ -2996,6 +2998,8 @@ const App: React.FC = () => {
     activeConnectTokenRef.current = token;
     connectCancelledRef.current = false;
     if (stillConnectingTimerRef.current) clearTimeout(stillConnectingTimerRef.current);
+    // A dialog still open is of the attempt this one replaces, and says what that one waits for.
+    setStillConnecting(false);
     stillConnectingTimerRef.current = setTimeout(() => {
       // Only show the modal if this very attempt is still the live one.
       if (activeConnectTokenRef.current === token) setStillConnecting(true);
@@ -3258,9 +3262,9 @@ const App: React.FC = () => {
     heldToken?: string | null,
   ): Promise<T> => cancellableConnect<T>((token) => {
     wentOnOverScpRef.current = false;
-    return scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
+    return duringConnectWait(token, connectWaitOf(params), () => scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
       () => invoke<T>(command, { params: { ...params, connectToken: token } })) :
-      invoke<T>(command, { params: { ...params, connectToken: token } });
+      invoke<T>(command, { params: { ...params, connectToken: token } }));
   }, receipt, heldToken ? { token: heldToken } : undefined).then((answer) => {
     if (command === 'provider_connect') {
       noteSavedAccountStamp(params, answer);
@@ -5650,6 +5654,14 @@ const App: React.FC = () => {
   // offered on a connected FTP/FTPS session only. Computed here, ahead of the
   // command palette that lists it.
   const canSendSiteCommand = siteCommandAvailable(isConnected, liveConnectionParams.protocol);
+  const canOpenSshShell = isConnected && isSshProtocol(liveConnectionParams.protocol);
+  const openSshShell = useCallback(() => {
+    setDevToolsOpen(true);
+    // Next to the other tools, or alone where there is room for one.
+    const show = toolsPanelCapacity(window.innerWidth) > 1 ? 'devtools-panel-ensure' : 'devtools-panel-solo';
+    window.dispatchEvent(new CustomEvent(show, { detail: 'terminal' }));
+    requestSshShell();
+  }, []);
   // One at a time: async commands run as separate tasks, and an older value that
   // lands last would stay in force against the setting on screen.
   const downloadContentCheckSent = useRef<Promise<unknown>>(Promise.resolve());
@@ -6787,6 +6799,7 @@ const App: React.FC = () => {
     // File
     { id: 'file-newfolder', label: t('contextMenu.newFolder'), category: 'file' as CommandCategory, icon: <FolderPlus size={14} />, action: () => createFolder(activePanel === 'remote'), keywords: ['create', 'directory', 'mkdir'] },
     { id: 'file-refresh', label: t('contextMenu.refresh'), category: 'file' as CommandCategory, icon: <RefreshCw size={14} />, action: () => { if (activePanel === 'remote') loadRemoteFiles(); else loadLocalFiles(currentLocalPath); }, keywords: ['reload'] },
+    ...(canOpenSshShell ? [{ id: 'connection-ssh-shell', label: t('devtools.terminalPanel.sshShellTo', { host: serverHost(liveConnectionParams.server) }), category: 'navigation' as CommandCategory, icon: <Terminal size={14} />, action: openSshShell, keywords: ['ssh', 'shell', 'terminal', 'console'] }] : []),
     ...(canSendSiteCommand ? [{ id: 'connection-site-command', label: t('menu.siteCommand'), category: 'navigation' as CommandCategory, icon: <Terminal size={14} />, action: () => setShowSiteCommand(true), keywords: ['site', 'ftp', 'raw', 'quote', 'command', 'glftpd'] }] : []),
     // AI
     { id: 'ai-agent', label: 'AeroAgent', category: 'ai' as CommandCategory, icon: <Bot size={14} />, action: () => window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'agent' })), keywords: ['chat', 'assistant', 'ai'] },
@@ -6806,7 +6819,7 @@ const App: React.FC = () => {
       action: () => window.dispatchEvent(new CustomEvent('aerovault-overlay-toggle')),
       keywords: ['vault', 'aerovault', 'overlay', 'crypt', 'lock', 'unlock', 'encrypt'],
     },
-  ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, loadLocalFiles]);
+  ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, canOpenSshShell, openSshShell, liveConnectionParams.server, loadLocalFiles]);
 
   // The local panels that show `dirs` (one folder, or each folder a batch
   // wrote to), each reloaded once however many of them it shows. A download
@@ -11054,7 +11067,7 @@ const App: React.FC = () => {
                 lower.includes('token expired') ||
                 (lower.includes('token') && lower.includes('refresh'))) {
               logger.debug('[switchSession] OAuth token invalid, re-authenticating...');
-              await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => countedOAuthLogin(oauthLoginKey(protocol, targetSession.savedServerId), () => invoke('oauth2_full_auth', { params: { ...oauthParams, connect_token: token } }))), switchReceipt));
+              await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => countedOAuthLogin(oauthLoginKey(protocol, targetSession.savedServerId), () => invoke('oauth2_full_auth', { params: { ...oauthParams, connect_token: token } }), token)), switchReceipt));
               await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => invoke('oauth2_connect', { params: { ...oauthParams, connect_token: token } })), switchReceipt));
               switchReplacedAt = switchReceipt.mark!.replacements;
             } else {
@@ -23301,7 +23314,7 @@ const App: React.FC = () => {
                 <Loader2 size={22} className="text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
                 <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">{t('toast.stillConnecting')}</h3>
               </div>
-              <p className="text-sm text-gray-600 dark:text-gray-300 mb-5">{t('toast.stillConnectingHint')}</p>
+              <StillConnectingReason connectToken={() => activeConnectTokenRef.current} />
               <div className="flex justify-end gap-2">
                 <button
                   onClick={() => {
@@ -24837,6 +24850,16 @@ const App: React.FC = () => {
                         <Zap size={16} />
                         {effectiveTransferSpeedLabel}
                       </button>
+                      {canOpenSshShell && (
+                        <button
+                          onClick={openSshShell}
+                          className="px-3 py-1.5 rounded-lg text-sm flex items-center gap-1.5 transition-colors bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500"
+                          title={t('devtools.terminalPanel.sshShellTo', { host: serverHost(liveConnectionParams.server) })}
+                        >
+                          <Terminal size={16} />
+                          SSH
+                        </button>
+                      )}
                     </>
                   )}
                 </div>

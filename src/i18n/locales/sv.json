@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Inte öppnad: servern ändrades medan filen lästes. Öppna den igen.",
             "remoteTargetChanged": "Ingenting ändrades: servern, kontot eller det krypterade lagret har ändrats sedan åtgärden startade, eller ansluter fortfarande på nytt. Försök igen på den aktuella anslutningen.",
             "connectEarlierNotStopped": "Ett tidigare anslutningsförsök kunde inte stoppas och pågår fortfarande, så den här anslutningen startades inte. Försök igen när det har avslutats.",
-            "copyStopped": "Kopieringen stoppad"
+            "copyStopped": "Kopieringen stoppad",
+            "stillConnectingBrowser": "AeroFTP väntar på att du slutför inloggningen i din webbläsare. Fortsätt vänta eller avbryt anslutningen (du kan också trycka på Esc).",
+            "stillConnectingEmail": "{provider} väntar kanske på att du godkänner den här inloggningen via e-post. Kontrollera din inkorg, uppdatera den och godkänn meddelandet för att fortsätta."
         },
         "about": {
             "tagline": "Mer än FTP. En komplett utvecklarverktygslåda.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Fortsätt redigera",
             "discardAndClose": "Kasta och stäng",
             "busyBodyKeepsRunning": "En åtgärd pågår fortfarande. Den fortsätter när det här fönstret har stängts, och resultatet visas inte här. Stäng ändå?",
-            "closeAnyway": "Stäng ändå"
+            "closeAnyway": "Stäng ändå",
+            "dirtyBodySave": "Du har osparade ändringar. Vill du spara dem innan du stänger?",
+            "dirtyBodySaveBlocked": "Ändringarna kan inte sparas ännu: något i formuläret saknas eller är ogiltigt. Kasta och stäng?"
         },
         "modalView": {
             "listView": "Listvy",

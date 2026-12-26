@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Açılmadı: dosya okunurken sunucu değişti. Tekrar açın.",
             "remoteTargetChanged": "Hiçbir şey değiştirilmedi: sunucu, hesap veya şifreli katman işlem başladığından beri değişti ya da hâlâ yeniden bağlanıyor. Geçerli bağlantıda tekrar deneyin.",
             "connectEarlierNotStopped": "Önceki bir bağlantı denemesi durdurulamadı ve hâlâ çalışıyor, bu nedenle bu bağlantı başlatılmadı. Sona erdiğinde tekrar deneyin.",
-            "copyStopped": "Kopyalama durduruldu"
+            "copyStopped": "Kopyalama durduruldu",
+            "stillConnectingBrowser": "AeroFTP, tarayıcınızda girişi tamamlamanızı bekliyor. Beklemeye devam edin veya bağlantıyı iptal edin (Esc tuşuna da basabilirsiniz).",
+            "stillConnectingEmail": "{provider} bu girişi e-postayla onaylamanızı bekliyor olabilir. Gelen kutunuzu kontrol edin, kutuyu yenileyin ve devam etmek için mesajı onaylayın."
         },
         "about": {
             "tagline": "FTP'den fazlası. Tam bir geliştirici araç seti.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Düzenlemeye devam et",
             "discardAndClose": "At ve kapat",
             "busyBodyKeepsRunning": "Bir işlem hâlâ sürüyor. Bu pencere kapandıktan sonra da devam eder ve sonucu burada gösterilmez. Yine de kapatılsın mı?",
-            "closeAnyway": "Yine de kapat"
+            "closeAnyway": "Yine de kapat",
+            "dirtyBodySave": "Kaydedilmemiş değişiklikleriniz var. Kapatmadan önce kaydedilsin mi?",
+            "dirtyBodySaveBlocked": "Bu değişiklikler henüz kaydedilemiyor: formda eksik veya geçersiz bir şey var. Atıp kapat?"
         },
         "modalView": {
             "listView": "Liste görünümü",

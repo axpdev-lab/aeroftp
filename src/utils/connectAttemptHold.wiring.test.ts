@@ -24,6 +24,7 @@ import {
 } from './connectCancel';
 import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './connectLogHost';
+import { connectWaitOf, duringConnectWait } from './connectWait';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -136,6 +137,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         activeConnectTokenRef: { current: null },
         connectCancelledRef: { current: false },
         stillConnectingTimerRef: { current: null },
+        connectWaitOf, duringConnectWait,
         extendHardTimeoutRef: { current: null },
         remoteConnectPhaseVersionRef: { current: 1 },
         setStillConnecting: vi.fn(),
@@ -489,6 +491,7 @@ ${MEGA_PREFLIGHT}
             activeConnectTokenRef: { current: null },
             connectCancelledRef: { current: false },
             stillConnectingTimerRef: { current: null },
+            connectWaitOf, duringConnectWait,
             extendHardTimeoutRef: { current: null },
             remoteConnectPhaseVersionRef: { current: 1 },
             setStillConnecting: vi.fn(),

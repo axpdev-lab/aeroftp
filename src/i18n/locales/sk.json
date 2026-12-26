@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Neotvorené: server sa zmenil počas čítania súboru. Otvorte ho znova.",
             "remoteTargetChanged": "Nič sa nezmenilo: server, účet alebo šifrovaná vrstva sa od začiatku akcie zmenili, alebo sa stále znovu pripájajú. Skúste to znova na aktuálnom pripojení.",
             "connectEarlierNotStopped": "Predchádzajúci pokus o pripojenie sa nepodarilo zastaviť a stále beží, preto sa toto pripojenie nespustilo. Skúste to znova, keď skončí.",
-            "copyStopped": "Kopírovanie zastavené"
+            "copyStopped": "Kopírovanie zastavené",
+            "stillConnectingBrowser": "AeroFTP čaká, kým dokončíte prihlásenie vo svojom prehliadači. Pokračujte v čakaní alebo zrušte pripojenie (môžete stlačiť aj Esc).",
+            "stillConnectingEmail": "{provider} možno čaká na schválenie tohto prihlásenia e-mailom. Skontrolujte svoju doručenú poštu, obnovte ju a schváľte správu, aby ste mohli pokračovať."
         },
         "about": {
             "tagline": "Viac ako FTP. Kompletná sada nástrojov pre vývojárov.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Pokračovať v úpravách",
             "discardAndClose": "Zahodiť a zavrieť",
             "busyBodyKeepsRunning": "Operácia stále prebieha. Bude pokračovať aj po zavretí tohto okna a jej výsledok sa tu nezobrazí. Napriek tomu zavrieť?",
-            "closeAnyway": "Napriek tomu zavrieť"
+            "closeAnyway": "Napriek tomu zavrieť",
+            "dirtyBodySave": "Máte neuložené zmeny. Uložiť ich pred zatvorením?",
+            "dirtyBodySaveBlocked": "Tieto zmeny zatiaľ nemožno uložiť: vo formulári niečo chýba alebo nie je platné. Zahodiť a zavrieť?"
         },
         "modalView": {
             "listView": "Zobrazenie zoznamu",

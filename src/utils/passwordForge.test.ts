@@ -3,7 +3,8 @@
 import { describe, expect, it } from 'vitest';
 import {
     FILEN_BRIDGE_MAX_LENGTH,
-    FILEN_BRIDGE_REJECTED_CHARACTERS,
+    FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS,
+    FILEN_S3_REJECTED_CHARACTERS,
     PASSWORD_PRESETS,
     filenBridgeCredentialError,
     passwordCommandArgs,
@@ -13,7 +14,8 @@ describe('passwordForge', () => {
     it('keeps the internal Filen bridge generator at the longest accepted length', () => {
         const preset = PASSWORD_PRESETS.compatible;
         expect(preset.length).toBe(FILEN_BRIDGE_MAX_LENGTH);
-        expect([...preset.customCharacters].some(char => FILEN_BRIDGE_REJECTED_CHARACTERS.includes(char))).toBe(false);
+        // Filen Desktop takes only letters and digits in its S3 access key.
+        expect([preset.symbols, preset.symbolGroups, preset.customCharacters]).toEqual([false, [], '']);
         expect(passwordCommandArgs(preset).requireEachGroup).toBe(true);
     });
 
@@ -21,5 +23,14 @@ describe('passwordForge', () => {
         expect(filenBridgeCredentialError('A'.repeat(33))).toBe('tooLong');
         expect(filenBridgeCredentialError('valid-but-rejected')).toBe('rejected');
         expect(filenBridgeCredentialError('Valid!BridgeKey23')).toBeNull();
+    });
+
+    it('refuses in a Filen S3 key the symbols Filen Desktop refuses', () => {
+        for (const symbol of '!@#$%^&*()[]{}<>?~') {
+            expect(filenBridgeCredentialError(`Key${symbol}23`, FILEN_S3_REJECTED_CHARACTERS)).toBe('rejected');
+        }
+        expect(filenBridgeCredentialError('Secret+Key=23', FILEN_S3_REJECTED_CHARACTERS)).toBeNull();
+        expect(filenBridgeCredentialError('Access+Key=23', FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBe('rejected');
+        expect(filenBridgeCredentialError('AccessKey23', FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBeNull();
     });
 });

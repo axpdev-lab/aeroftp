@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
-import { announceCommandFailure, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
+import { announceCommandFailure, receiveSshShellRequests, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
 import { TERMINAL_REPLIES, UnsentLine } from './unsentLine';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
@@ -790,13 +790,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         const writeWelcome = () => {
             fitAddon.fit();
             xterm.focus();
-            const currentTab = tabs.find(t => t.id === tabId);
+            // Over what the shell has already written.
+            if (connectedTabs.current.has(tabId)) return;
+            const currentTab = tabsRef.current.find(t => t.id === tabId);
             if (currentTab?.type === 'ssh') {
                 xterm.writeln('\x1b[1;36m╔════════════════════════════════════════╗\x1b[0m');
                 xterm.writeln('\x1b[1;36m║\x1b[0m   \x1b[1;33mSSH Remote Shell\x1b[0m                     \x1b[1;36m║\x1b[0m');
                 xterm.writeln('\x1b[1;36m╚════════════════════════════════════════╝\x1b[0m');
                 xterm.writeln('');
-                xterm.writeln(`\x1b[90m${t('devtools.terminalPanel.connectPrompt', { host: sshConnection?.host || t('devtools.terminalPanel.remoteServer') })}\x1b[0m`);
+                if (!currentTab.isConnecting) xterm.writeln(`\x1b[90m${t('devtools.terminalPanel.connectPrompt', { host: sshConnection?.host || t('devtools.terminalPanel.remoteServer') })}\x1b[0m`);
             } else {
                 xterm.writeln('\x1b[1;35m╔════════════════════════════════════════╗\x1b[0m');
                 xterm.writeln('\x1b[1;35m║\x1b[0m   \x1b[1;36mAeroFTP Terminal\x1b[0m                     \x1b[1;35m║\x1b[0m');
@@ -1133,10 +1135,12 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         return id;
     }, [t]);
 
-    // Add SSH shell tab
+    // Add SSH shell tab. Its shell starts once the tab is in view.
+    const startOnceShown = useRef<string | null>(null);
     const addSshTab = useCallback(() => {
         if (!sshConnection) return;
         const id = nextTabId();
+        startOnceShown.current = id;
         const label = `SSH ${sshConnection.host}`;
         setTabs(prev => [...prev, { id, label, isConnected: false, isConnecting: false, type: 'ssh', connection: sshConnection }]);
         setActiveTabId(id);
@@ -1293,6 +1297,30 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         // Two commands at once took a tab each: a tab starts only in view.
         else if (waiting.length > 0) setActiveTabId(waiting[0].id);
     }, [activeTabId, tabs, startShell]);
+
+    useEffect(() => {
+        if (!activeTabId || startOnceShown.current !== activeTabId) return;
+        startOnceShown.current = null;
+        void startShell(activeTabId);
+    }, [activeTabId, startShell]);
+
+    // The SSH button of the main toolbar: the shell already open on this
+    // server, or a new one.
+    useEffect(() => receiveSshShellRequests(() => {
+        if (!sshConnection) return;
+        const here = tabs.filter(({ type, connection }) => type === 'ssh'
+            && connection?.host === sshConnection.host
+            && connection.port === sshConnection.port
+            && connection.username === sshConnection.username);
+        const tab = here.find(({ isConnected, isConnecting }) => isConnected || isConnecting) ?? here[0];
+        if (!tab) {
+            addSshTab();
+            return;
+        }
+        setActiveTabId(tab.id);
+        xtermInstances.current.get(tab.id)?.focus();
+        void startShell(tab.id);
+    }), [tabs, sshConnection, addSshTab, startShell]);
 
     const [emptyBefore, emptyAfter] = t('devtools.terminalPanel.emptyClickPlus').split('{plus}');
     const [sshHintBefore, sshHintAfter] = t('devtools.terminalPanel.emptySshHint', { host: sshConnection?.host ?? '', ssh: '{ssh}' }).split('{ssh}');

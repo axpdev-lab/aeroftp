@@ -11,6 +11,7 @@ import {
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
 import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
+import { connectWaitOf, duringConnectWait } from './connectWait';
 import type { OpenRequest } from '../types';
 import { ConnectScope } from '../gui/connectScope';
 import { resolveProfileS3Location } from '../providers/registry';
@@ -1206,7 +1207,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             let n = 0;
             const given: Record<string, unknown> = {
                 useCallback: <F,>(f: F) => f, useRef: <V,>(current: V) => ({ current }), useLatestCallback: <F,>(f: F) => f,
-                activeConnectTokenRef: { current: null }, connectCancelledRef: { current: false }, stillConnectingTimerRef: { current: null }, extendHardTimeoutRef: { current: null },
+                activeConnectTokenRef: { current: null }, connectCancelledRef: { current: false }, stillConnectingTimerRef: { current: null }, extendHardTimeoutRef: { current: null }, connectWaitOf, duringConnectWait,
                 remoteConnectPhaseVersionRef: { current: 5 }, launchConnectPhaseRef: { current: 5 }, remoteConnectPhaseRef: { current: 'connect' },
                 openRequestScopesRef: { current: new Set() }, settleExternalUrlConfirm: vi.fn(), releaseRemoteNavigation: vi.fn(),
                 makeConnectToken: () => `token-${++n}`, STILL_CONNECTING_DELAY_MS: 8000, CONNECT_HARD_TIMEOUT_MS: 120000,

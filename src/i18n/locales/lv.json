@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Nav atvērts: faila lasīšanas laikā serveris mainījās. Atveriet to vēlreiz.",
             "remoteTargetChanged": "Nekas netika mainīts: serveris, konts vai šifrētais slānis ir mainījies kopš darbības sākuma vai vēl savienojas atkārtoti. Mēģiniet vēlreiz pašreizējā savienojumā.",
             "connectEarlierNotStopped": "Iepriekšējo savienojuma mēģinājumu nevarēja apturēt, un tas joprojām darbojas, tāpēc šis savienojums netika sākts. Mēģiniet vēlreiz, kad tas beigsies.",
-            "copyStopped": "Kopēšana apturēta"
+            "copyStopped": "Kopēšana apturēta",
+            "stillConnectingBrowser": "AeroFTP gaida, kamēr jūs pabeidzat pierakstīšanos savā pārlūkprogrammā. Turpiniet gaidīt vai atceliet savienojumu (varat arī nospiest Esc).",
+            "stillConnectingEmail": "Iespējams, {provider} gaida, ka jūs apstiprināsiet šo pierakstīšanos pa e-pastu. Pārbaudiet savu iesūtni, atsvaidziniet to un apstipriniet ziņojumu, lai turpinātu."
         },
         "about": {
             "tagline": "Vairāk nekā FTP. Pilns izstrādātāja rīku komplekts.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Turpināt rediģēšanu",
             "discardAndClose": "Atmest un aizvērt",
             "busyBodyKeepsRunning": "Darbība joprojām notiek. Tā turpināsies pēc šī loga aizvēršanas, un tās rezultāts šeit netiks rādīts. Tomēr aizvērt?",
-            "closeAnyway": "Tomēr aizvērt"
+            "closeAnyway": "Tomēr aizvērt",
+            "dirtyBodySave": "Tev ir nesaglabātas izmaiņas. Saglabāt tās pirms aizvēršanas?",
+            "dirtyBodySaveBlocked": "Šīs izmaiņas vēl nevar saglabāt: veidlapā kaut kā trūkst vai kaut kas nav derīgs. Atmest un aizvērt?"
         },
         "modalView": {
             "listView": "Saraksta skats",

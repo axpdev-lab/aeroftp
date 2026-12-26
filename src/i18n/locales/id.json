@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Tidak dibuka: server berubah saat file sedang dibaca. Buka lagi.",
             "remoteTargetChanged": "Tidak ada yang diubah: server, akun, atau lapisan terenkripsi berubah sejak tindakan dimulai, atau masih menyambung ulang. Coba lagi pada koneksi saat ini.",
             "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai.",
-            "copyStopped": "Penyalinan dihentikan"
+            "copyStopped": "Penyalinan dihentikan",
+            "stillConnectingBrowser": "AeroFTP menunggu Anda menyelesaikan proses masuk di browser Anda. Terus tunggu, atau batalkan koneksi (Anda juga bisa menekan Esc).",
+            "stillConnectingEmail": "{provider} mungkin sedang menunggu Anda menyetujui proses masuk ini melalui email. Periksa kotak masuk Anda, segarkan, dan setujui pesan untuk melanjutkan."
         },
         "about": {
             "tagline": "Lebih dari FTP. Perangkat lengkap untuk pengembang.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Lanjut menyunting",
             "discardAndClose": "Buang dan tutup",
             "busyBodyKeepsRunning": "Sebuah operasi masih berjalan. Operasi ini tetap berlanjut setelah jendela ini ditutup, dan hasilnya tidak ditampilkan di sini. Tutup saja?",
-            "closeAnyway": "Tutup saja"
+            "closeAnyway": "Tutup saja",
+            "dirtyBodySave": "Anda punya perubahan yang belum disimpan. Simpan sebelum menutup?",
+            "dirtyBodySaveBlocked": "Perubahan ini belum dapat disimpan: ada isian formulir yang kurang atau tidak valid. Buang dan tutup?"
         },
         "modalView": {
             "listView": "Tampilan daftar",

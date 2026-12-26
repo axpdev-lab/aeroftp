@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Nicht geöffnet: Der Server hat sich während des Lesens der Datei geändert. Öffne sie erneut.",
             "remoteTargetChanged": "Nichts wurde geändert: Server, Konto oder verschlüsseltes Overlay haben sich seit dem Start der Aktion geändert oder verbinden sich noch neu. Versuchen Sie es erneut mit der aktuellen Verbindung.",
             "connectEarlierNotStopped": "Ein früherer Verbindungsversuch konnte nicht gestoppt werden und läuft noch, daher wurde diese Verbindung nicht gestartet. Versuchen Sie es erneut, sobald er beendet ist.",
-            "copyStopped": "Kopieren gestoppt"
+            "copyStopped": "Kopieren gestoppt",
+            "stillConnectingBrowser": "AeroFTP wartet darauf, dass Sie die Anmeldung in Ihrem Browser abschließen. Warten Sie weiter oder brechen Sie die Verbindung ab (Sie können auch Esc drücken).",
+            "stillConnectingEmail": "{provider} wartet möglicherweise darauf, dass Sie diese Anmeldung per E-Mail bestätigen. Prüfen Sie Ihr Postfach, aktualisieren Sie es und bestätigen Sie die Nachricht, um fortzufahren."
         },
         "about": {
             "tagline": "Mehr als FTP. Ein komplettes Entwickler-Toolkit.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Weiter bearbeiten",
             "discardAndClose": "Verwerfen und schließen",
             "busyBodyKeepsRunning": "Ein Vorgang läuft noch. Er läuft nach dem Schließen dieses Fensters weiter, und sein Ergebnis wird hier nicht angezeigt. Trotzdem schließen?",
-            "closeAnyway": "Trotzdem schließen"
+            "closeAnyway": "Trotzdem schließen",
+            "dirtyBodySave": "Es gibt nicht gespeicherte Änderungen. Vor dem Schließen speichern?",
+            "dirtyBodySaveBlocked": "Diese Änderungen können noch nicht gespeichert werden: Im Formular fehlt etwas oder ist ungültig. Verwerfen und schließen?"
         },
         "modalView": {
             "listView": "Listenansicht",

@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Tidak dibuka: pelayan berubah semasa fail dibaca. Buka semula.",
             "remoteTargetChanged": "Tiada apa yang diubah: pelayan, akaun atau lapisan tersulit telah berubah sejak tindakan bermula, atau masih menyambung semula. Cuba lagi pada sambungan semasa.",
             "connectEarlierNotStopped": "Percubaan sambungan sebelumnya tidak dapat dihentikan dan masih berjalan, jadi sambungan ini tidak dimulakan. Cuba lagi selepas ia tamat.",
-            "copyStopped": "Penyalinan dihentikan"
+            "copyStopped": "Penyalinan dihentikan",
+            "stillConnectingBrowser": "AeroFTP sedang menunggu anda menyelesaikan log masuk dalam pelayar anda. Teruskan menunggu, atau batalkan sambungan (anda juga boleh tekan Esc).",
+            "stillConnectingEmail": "{provider} mungkin sedang menunggu anda meluluskan log masuk ini melalui e-mel. Semak peti masuk anda, segarkan semula peti masuk itu dan luluskan mesej untuk meneruskan."
         },
         "about": {
             "tagline": "Lebih daripada FTP. Kit alat lengkap untuk pembangun.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Teruskan menyunting",
             "discardAndClose": "Buang dan tutup",
             "busyBodyKeepsRunning": "Operasi masih berjalan. Ia akan terus berjalan selepas tetingkap ini ditutup, dan hasilnya tidak dipaparkan di sini. Tutup juga?",
-            "closeAnyway": "Tutup juga"
+            "closeAnyway": "Tutup juga",
+            "dirtyBodySave": "Anda mempunyai perubahan belum disimpan. Simpan sebelum menutup?",
+            "dirtyBodySaveBlocked": "Perubahan ini belum boleh disimpan: ada sesuatu dalam borang yang tiada atau tidak sah. Buang dan tutup?"
         },
         "modalView": {
             "listView": "Paparan senarai",

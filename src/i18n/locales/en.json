@@ -15,6 +15,8 @@
             "closeAnyway": "Close anyway",
             "dirtyTitle": "Unsaved changes",
             "dirtyBody": "You have unsaved changes. Discard them and close?",
+            "dirtyBodySave": "You have unsaved changes. Save them before closing?",
+            "dirtyBodySaveBlocked": "These changes cannot be saved yet: something in the form is missing or not valid. Discard them and close?",
             "keepEditing": "Keep editing",
             "discardAndClose": "Discard and close"
         },
@@ -4722,6 +4724,8 @@
             "megacmdWarmup": "MEGAcmd server not running, starting in the background...",
             "stillConnecting": "Still connecting...",
             "stillConnectingHint": "The server is taking longer than usual to respond. Keep waiting, or cancel the connection (you can also press Esc).",
+            "stillConnectingBrowser": "AeroFTP is waiting for you to finish signing in in your browser. Keep waiting, or cancel the connection (you can also press Esc).",
+            "stillConnectingEmail": "{provider} may be waiting for you to approve this sign-in by email. Check your inbox, refresh it, and approve the message to continue.",
             "connectionCancelled": "Connection cancelled",
             "connectionCancelledHint": "The listing was stopped and the connection closed.",
             "connectTimedOut": "Connection timed out. The server never responded and the attempt was aborted.",

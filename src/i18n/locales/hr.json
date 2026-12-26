@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Nije otvoreno: poslužitelj se promijenio tijekom čitanja datoteke. Otvorite je ponovno.",
             "remoteTargetChanged": "Ništa nije promijenjeno: poslužitelj, račun ili šifrirani sloj promijenio se otkako je radnja započela ili se još ponovno povezuje. Pokušajte ponovno na trenutnoj vezi.",
             "connectEarlierNotStopped": "Prethodni pokušaj povezivanja nije se mogao zaustaviti i još uvijek traje, pa ovo povezivanje nije pokrenuto. Pokušajte ponovno kada završi.",
-            "copyStopped": "Kopiranje zaustavljeno"
+            "copyStopped": "Kopiranje zaustavljeno",
+            "stillConnectingBrowser": "AeroFTP čeka da dovršite prijavu u pregledniku. Nastavite čekati ili otkažite vezu (možete pritisnuti i Esc).",
+            "stillConnectingEmail": "{provider} možda čeka da odobrite ovu prijavu e-poštom. Provjerite primljenu poštu, osvježite je i odobrite poruku za nastavak."
         },
         "about": {
             "tagline": "Više od FTP-a. Potpuni alat za programere.",
@@ -6373,7 +6375,9 @@
             "keepEditing": "Nastavi uređivanje",
             "discardAndClose": "Odbaci i zatvori",
             "busyBodyKeepsRunning": "Operacija je još u tijeku. Nastavit će se nakon zatvaranja ovog prozora, a njezin rezultat neće biti prikazan ovdje. Ipak zatvoriti?",
-            "closeAnyway": "Ipak zatvori"
+            "closeAnyway": "Ipak zatvori",
+            "dirtyBodySave": "Imate nespremljene promjene. Spremiti ih prije zatvaranja?",
+            "dirtyBodySaveBlocked": "Ove se promjene još ne mogu spremiti: nešto u obrascu nedostaje ili nije valjano. Odbaciti i zatvoriti?"
         },
         "modalView": {
             "listView": "Prikaz popisa",

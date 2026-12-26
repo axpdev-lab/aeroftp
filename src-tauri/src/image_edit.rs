@@ -8,6 +8,7 @@
 // and saves the result to the specified output path and format.
 
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,10 @@ fn stage_image(
             let encoder = JpegEncoder::new_with_quality(&mut writer, quality);
             rgb.write_with_encoder(encoder)
                 .map_err(|e| format!("Failed to encode JPEG: {e}"))?;
+        } else if format == image::ImageFormat::Png {
+            writer
+                .write_all(&encode_png(img)?)
+                .map_err(|e| format!("Failed to save image: {e}"))?;
         } else {
             img.write_to(&mut writer, format)
                 .map_err(|e| format!("Failed to save image: {e}"))?;
@@ -210,6 +215,106 @@ fn stage_image(
             .map_err(|e| format!("Failed to flush output file: {e}"))?;
     }
     Ok(staged)
+}
+
+/// Encodes a PNG small enough that a crop does not outgrow its original: the
+/// `image` crate compresses for speed by default and never writes a palette
+/// (#1800). Photos, screenshots and pictures of few colors each want another
+/// encoding, so the smallest is kept.
+///
+/// A small picture is compressed as far as it goes: on a very regular one the
+/// default level gives up much, and an original that did not would be smaller
+/// than its crop. On a large photo that takes ten seconds and gains 3%.
+fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    const SMALL: u64 = 1_000_000;
+    let (width, height) = img.dimensions();
+    let thorough = if u64::from(width) * u64::from(height) <= SMALL {
+        CompressionType::Best
+    } else {
+        CompressionType::Default
+    };
+    let encode = |level, filter| {
+        let mut out = Vec::new();
+        img.write_with_encoder(PngEncoder::new_with_quality(&mut out, level, filter))
+            .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+        Ok::<_, String>(out)
+    };
+    let (adaptive, plain) = std::thread::scope(|scope| {
+        let adaptive = scope.spawn(|| encode(thorough, PngFilter::Adaptive));
+        let plain = encode(CompressionType::Default, PngFilter::NoFilter);
+        (adaptive.join(), plain)
+    });
+    let adaptive = adaptive.map_err(|_| "Failed to encode PNG".to_string())??;
+    let mut smallest = adaptive;
+    for other in [Some(plain?), encode_palette_png(img)?]
+        .into_iter()
+        .flatten()
+    {
+        if other.len() < smallest.len() {
+            smallest = other;
+        }
+    }
+    Ok(smallest)
+}
+
+/// The picture with a palette, when it has at most 256 colors: decoding turned
+/// the palette of the original into full colors, several times its size. Up to
+/// 16 colors, several pixels share a byte.
+fn encode_palette_png(img: &DynamicImage) -> Result<Option<Vec<u8>>, String> {
+    if img.color().bytes_per_pixel() > img.color().channel_count() {
+        return Ok(None); // more than 8 bits for a channel
+    }
+    let (width, height) = img.dimensions();
+    let mut index_of = std::collections::HashMap::new();
+    let (mut palette, mut alpha) = (Vec::new(), Vec::new());
+    let mut indexes = Vec::new();
+    for (_, _, image::Rgba([r, g, b, a])) in img.pixels() {
+        let index = match index_of.get(&[r, g, b, a]) {
+            Some(index) => *index,
+            None => {
+                let Ok(index) = u8::try_from(alpha.len()) else {
+                    return Ok(None);
+                };
+                index_of.insert([r, g, b, a], index);
+                palette.extend([r, g, b]);
+                alpha.push(a);
+                index
+            }
+        };
+        indexes.push(index);
+    }
+    let (depth, bits) = match alpha.len() {
+        0..=2 => (png::BitDepth::One, 1),
+        3..=4 => (png::BitDepth::Two, 2),
+        5..=16 => (png::BitDepth::Four, 4),
+        _ => (png::BitDepth::Eight, 8),
+    };
+    // Each line starts on a new byte, its first pixel in the high bits.
+    let packed: Vec<u8> = indexes
+        .chunks(width as usize)
+        .flat_map(|line| line.chunks(8 / bits))
+        .map(|pixels| {
+            let byte = pixels
+                .iter()
+                .fold(0, |byte, i| (byte << bits) | u32::from(*i));
+            (byte << (bits * (8 / bits - pixels.len()))) as u8
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_depth(depth);
+    encoder.set_palette(palette);
+    if alpha.iter().any(|a| *a != u8::MAX) {
+        encoder.set_trns(alpha);
+    }
+    encoder.set_compression(png::Compression::Balanced);
+    encoder.set_filter(png::Filter::NoFilter);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&packed))
+        .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+    Ok(Some(out))
 }
 
 /// Apply a single operation to a DynamicImage, returning the modified image.
@@ -493,6 +598,97 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(dir.path()).expect("outputs").count(), 14);
+    }
+
+    /// #1800: a crop came out larger than its original. The originals here are
+    /// written as other programs do: with a palette, or fully compressed.
+    #[tokio::test]
+    async fn a_cropped_png_is_smaller_than_its_original_and_keeps_its_pixels() {
+        const SIDE: u32 = 400;
+        // Few colors, some of them transparent; many flat areas with text-like
+        // edges; a smooth picture with some grain.
+        let few = image::RgbaImage::from_fn(SIDE + 1, SIDE, |x, y| {
+            let n = (x / 7 * 31 + y / 5 * 17) % 200;
+            image::Rgba([n as u8, 255 - n as u8, 90, if n < 9 { 40 } else { 255 }])
+        });
+        let flat = image::RgbaImage::from_fn(SIDE + 1, SIDE, |x, y| {
+            let line = (x * x / 3 + y / 9 * 13) % 11 < 3 && y % 9 < 6;
+            let shade = (x / 40 * 23 + y / 9 * 5) as u8;
+            image::Rgba([if line { 20 } else { shade }, shade, (y / 2) as u8, 255])
+        });
+        let smooth = image::RgbaImage::from_fn(SIDE + 1, SIDE, |x, y| {
+            let grain = (x * 7919 + y * 104_729 + x * y) % 5;
+            image::Rgba([
+                (x / 2 + grain) as u8,
+                (y / 2 + grain) as u8,
+                ((x + y) / 4) as u8,
+                255,
+            ])
+        });
+        // 2, 4 and 16 colors without a pattern to compress: several pixels to a
+        // byte, on lines that do not end on one.
+        let noise = |colors: u32| {
+            let mut state = 1_u32;
+            image::RgbaImage::from_fn(SIDE + 1, SIDE, move |_, _| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let shade = ((state >> 24) % colors * 15) as u8;
+                image::Rgba([shade, shade, 200, 255])
+            })
+        };
+        let dir = tempfile::tempdir().expect("test directory");
+        for (name, picture) in [
+            ("few", few),
+            ("few 2", noise(2)),
+            ("few 4", noise(4)),
+            ("few 16", noise(16)),
+            ("flat", flat),
+            ("smooth", smooth),
+        ] {
+            let picture = DynamicImage::ImageRgba8(picture);
+            let original = if name.starts_with("few") {
+                encode_palette_png(&picture)
+                    .expect("palette")
+                    .expect("at most 256 colors")
+            } else {
+                let mut out = Vec::new();
+                picture
+                    .write_with_encoder(PngEncoder::new_with_quality(
+                        &mut out,
+                        CompressionType::Best,
+                        PngFilter::Adaptive,
+                    ))
+                    .expect("original");
+                out
+            };
+            let input = dir.path().join(format!("{name}.png"));
+            std::fs::write(&input, &original).expect("original file");
+            let output = dir.path().join(format!("{name}_edited.png"));
+            let result = process_image(
+                input.to_string_lossy().into_owned(),
+                output.to_string_lossy().into_owned(),
+                vec![ImageOperation::Crop {
+                    x: 20,
+                    y: 20,
+                    width: SIDE - 39,
+                    height: SIDE - 40,
+                }],
+                None,
+            )
+            .await
+            .expect("crop");
+            assert!(
+                result.size < original.len() as u64,
+                "{name}: {} bytes from {}",
+                result.size,
+                original.len()
+            );
+            let saved = image::open(&output).expect("saved crop").to_rgba8();
+            assert_eq!(
+                saved,
+                picture.crop_imm(20, 20, SIDE - 39, SIDE - 40).to_rgba8(),
+                "{name}"
+            );
+        }
     }
 
     /// A 4x2 JPEG whose EXIF says "turn 90 degrees clockwise to view".
