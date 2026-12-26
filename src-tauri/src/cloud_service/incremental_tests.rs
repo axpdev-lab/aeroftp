@@ -2644,6 +2644,56 @@ async fn filen_bridge_incremental_folder_is_not_probed_as_an_object() {
     assert!(remote.state().readiness_calls.is_empty());
 }
 
+/// What a pass between two full scans leaves out loses its green emblem, with
+/// all that is in it, and what the last full scan left out keeps none.
+#[test]
+fn the_emblem_follows_what_a_pass_leaves_out() {
+    run_with_isolated_sync_index(|| async {
+        use crate::sync_badge::{register_sync_root, set_left_out, status_for_test};
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            pair_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        {
+            let mut state = remote.state();
+            state.kind = Some(ProviderType::GoogleDrive);
+            state.dirs.insert("/remote/album".into());
+            state.twice.insert("/remote/album".into());
+        }
+        std::fs::create_dir(root.path().join("album")).unwrap();
+        for name in ["album/new.jpg", "album/old.jpg", "single.txt"] {
+            std::fs::write(root.path().join(name), name).unwrap();
+        }
+        register_sync_root(root.path().to_path_buf()).await;
+        let id = config.pair_id.as_deref();
+        set_left_out(id, root.path(), ["earlier"].into_iter());
+        let status = |path: &str| status_for_test(&root.path().join(path));
+        assert_eq!(status("album/old.jpg"), "OK", "setup");
+
+        let index = empty_index(&config);
+        let changed = ["album/new.jpg", "single.txt"];
+        let (run, _) = execute(
+            &config,
+            work(prep(&config, &index, &changed)),
+            &mut remote,
+            None,
+        )
+        .await;
+        let (result, _) = done(run);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(remote.state().uploads, ["/remote/single.txt"]);
+        for path in ["album", "album/old.jpg", "earlier"] {
+            assert_eq!(status(path), "IGNORE", "{path}");
+        }
+        assert_eq!(status(""), "NOP", "the folder around them");
+        assert_eq!(status("single.txt"), "OK");
+        set_left_out(id, root.path(), std::iter::empty());
+        assert_eq!(status("album"), "OK", "a full scan found it whole");
+    });
+}
+
 /// Requested 160, between two full scans: an edit, a deletion, a rename or a
 /// new file at a path the server holds twice reaches neither copy. The path is
 /// named as left out, its baseline stays for the next full scan, and the rest

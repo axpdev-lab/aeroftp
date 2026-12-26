@@ -324,8 +324,9 @@ struct SyncStateTracker {
     /// Registered sync root directories
     sync_roots: Vec<PathBuf>,
     /// What the last full scan of each folder pair (by its id, None for the
-    /// main configuration) left out: links, unreadable paths, names the server
-    /// holds twice. Two pairs may share a folder. Outside `states`, whose every entry a cycle marks as synced.
+    /// main configuration) left out, and the incremental passes since: links,
+    /// unreadable paths, names the server holds twice. Two pairs may share a
+    /// folder. Outside `states`, whose every entry a cycle marks as synced.
     left_out: HashMap<Option<String>, LeftOut>,
     /// Max tracked files before LRU eviction
     max_entries: usize,
@@ -410,6 +411,18 @@ impl SyncStateTracker {
         } else {
             let root = root.to_path_buf();
             self.left_out.insert(pair, LeftOut { root, paths });
+        }
+    }
+
+    /// Add what an incremental pass of `pair` left out: it saw only the paths
+    /// that changed, so what the last full scan left out stays.
+    fn add_left_out(&mut self, pair: Option<&str>, root: &Path, paths: HashMap<PathBuf, bool>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.left_out.get_mut(&pair.map(str::to_owned)) {
+            Some(left) if left.root == root => left.paths.extend(paths),
+            _ => self.set_left_out(pair, root, paths),
         }
     }
 
@@ -1194,6 +1207,25 @@ pub fn set_left_out<'a>(pair: Option<&str>, root: &Path, paths: impl Iterator<It
     tracker.set_left_out(pair, root, paths);
 }
 
+/// Add what an incremental pass of a folder pair left out
+/// ([`SyncStateTracker::add_left_out`]).
+pub(crate) fn add_left_out<'a>(
+    pair: Option<&str>,
+    root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) {
+    let paths = left_out_paths(root, paths);
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.add_left_out(pair, root, paths);
+}
+
+/// What a file manager is told of `path`.
+#[cfg(test)]
+pub(crate) fn status_for_test(path: &Path) -> &'static str {
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    tracker.status_of(path)
+}
+
 /// The folder pairs were saved as `pairs`: see
 /// [`SyncStateTracker::keep_left_out_of`].
 pub(crate) fn keep_left_out_of(pairs: &[crate::cloud_pairs::CloudPathPair]) {
@@ -1893,6 +1925,13 @@ mod tests {
         tracker.keep_left_out_of(&[pair("one", "/elsewhere"), pair("two", "/cloud")]);
         assert_eq!(tracker.status_of(&twice), "OK");
         assert_eq!(tracker.status_of(&root), "OK");
+
+        // A pass on the new folder does not bring the old one's back.
+        tracker.set_left_out(Some("one"), &root, left());
+        let new = PathBuf::from("/elsewhere");
+        let link = HashMap::from([(new.join("link"), true)]);
+        tracker.add_left_out(Some("one"), &new, link);
+        assert_eq!(tracker.status_of(&twice), "OK");
     }
 }
 
