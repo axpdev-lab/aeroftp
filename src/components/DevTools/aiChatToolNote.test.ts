@@ -34,6 +34,19 @@ describe('the history sent to the model', () => {
         expect(text).not.toContain('result of the tool');
     });
 
+    it.each([
+        ['unknown', 'so it may have run to the end. How it ended is not known'],
+        ['finished', 'and it ran to the end. Its result was not kept'],
+        ['failed', 'and it ended with an error. Part of its work may be done'],
+    ] as const)('says that a tool had started when the turn was stopped, and that its end is %s', (outcome, end) => {
+        const [text] = texts([said('stopped', { stoppedTools: [{ id: '1', name: 'shell_execute', outcome }, { id: '2', name: 'x\ny', outcome }] })]);
+        expect(text.split('\n')).toEqual([
+            `[AeroFTP: the tool shell_execute had already started when the turn was stopped, ${end}]`,
+            `[AeroFTP: a tool had already started when the turn was stopped, ${end}]`,
+            'stopped',
+        ]);
+    });
+
     it('is as it was for a message that does not say which tool it is about', () => {
         const old = [said('```\nthe word is STORK\n```'), said('Operation cancelled.'), said('question', { role: 'user' })];
         expect(texts(old)).toEqual(old.map(message => message.content));
