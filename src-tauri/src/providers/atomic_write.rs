@@ -2769,13 +2769,6 @@ async fn settle_inplace_opens_warning_after(path: &Path, warning: std::time::Dur
     }
 }
 
-/// Opens `path` to write it whole (created, truncated), counted for
-/// [`settle_inplace_opens`]: for a provider that writes its download at the
-/// final name itself.
-pub(crate) async fn open_to_write_whole(path: &Path) -> std::io::Result<tokio::fs::File> {
-    inplace_open::open(path).await
-}
-
 /// The in-place opens in flight ([`settle_inplace_opens`]): each counted from
 /// before its blocking task starts until the open returns in it.
 mod inplace_open {
@@ -2994,6 +2987,31 @@ async fn rename_off_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
 pub async fn write_whole(final_path: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
     let mut atomic = AtomicFile::new(final_path).await?;
     atomic.write_all(bytes).await?;
+    atomic.commit().await
+}
+
+/// [`write_whole`] for a body read from `reader`, `total` bytes long: a read
+/// that breaks off half way leaves the user's file as it was too.
+pub(crate) async fn write_from(
+    mut reader: impl tokio::io::AsyncRead + Send + Unpin,
+    final_path: &str,
+    total: u64,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), std::io::Error> {
+    let mut atomic = AtomicFile::new(final_path).await?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        atomic.write_all(&buf[..n]).await?;
+        done += n as u64;
+        if let Some(ref cb) = on_progress {
+            cb(done, total);
+        }
+    }
     atomic.commit().await
 }
 

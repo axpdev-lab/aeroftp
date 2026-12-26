@@ -142,6 +142,63 @@ impl SeenLocal {
     }
 }
 
+/// The files a scan of this computer found, looked up by a path of the other
+/// side.
+pub struct ScannedLocals<'a> {
+    exact: HashMap<&'a str, ScannedFile<'a>>,
+    /// By [`same_place`]. `None`: more than one file.
+    other_spellings: std::cell::OnceCell<HashMap<String, Option<ScannedFile<'a>>>>,
+}
+
+/// The size and the date, as [`SeenLocal::from_scan`] takes them.
+type ScannedFile<'a> = (u64, Option<&'a str>);
+
+/// Two paths with the same answer are one file on a disk that ignores case, or
+/// the Unicode form of a name.
+fn same_place(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
+
+impl<'a> ScannedLocals<'a> {
+    pub fn new(files: impl IntoIterator<Item = (&'a str, ScannedFile<'a>)>) -> Self {
+        Self {
+            exact: files.into_iter().collect(),
+            other_spellings: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// What the scan saw at the place a file named `path` is about to fill. With
+    /// no file of that name it is the one spelled in another way (`Foo.txt` here,
+    /// `foo.txt` on the server): on Windows and on a Mac they are the same place,
+    /// and "nothing was there" refused the download in every run. Where they are
+    /// two places this one is empty, so nothing is asked, and a file created there
+    /// since is not the one stated.
+    pub fn at(&self, path: &str) -> SeenLocal {
+        let found = self.exact.get(path).copied().or_else(|| {
+            self.other_spellings
+                .get_or_init(|| {
+                    let mut by_place = HashMap::new();
+                    for (path, file) in &self.exact {
+                        by_place
+                            .entry(same_place(path))
+                            .and_modify(|one| *one = None)
+                            .or_insert(Some(*file));
+                    }
+                    by_place
+                })
+                .get(&same_place(path))
+                .copied()
+                .flatten()
+        });
+        SeenLocal::from_scan(found)
+    }
+}
+
 struct Entry {
     owner: u64,
     seen: SeenLocal,
@@ -244,8 +301,8 @@ fn refuse(path: &Path) -> std::io::Error {
 
 /// Whether `path` still holds what every statement on it saw. Asked when the turn
 /// of the file comes, so that nothing is downloaded over a file saved while it
-/// waited, and by [`replace`]. A second attempt does not ask before it starts: a
-/// provider that writes on the name itself has changed the file with its first.
+/// waited, and by [`replace`]. A second attempt does not ask before it starts: in
+/// place, the first has changed the file.
 pub fn check(path: &Path) -> std::io::Result<()> {
     let key = key(path);
     if !register().contains_key(&key) {
@@ -575,6 +632,46 @@ mod tests {
         assert_eq!(SeenLocal::from_scan(None), SeenLocal::Absent);
     }
 
+    /// `Foo.txt` here and `foo.txt` on the server are one place on Windows and on a
+    /// Mac. The scan is asked for the server's name and answers with the file there.
+    #[test]
+    fn a_name_spelled_in_another_way_is_the_file_the_scan_saw() {
+        let date = Some("2026-01-02T03:04:05");
+        let scanned = ScannedLocals::new([
+            ("Docs/Foo.txt", (1, date)),
+            ("caff\u{e8}.txt", (2, date)),
+            ("two.txt", (3, date)),
+            ("Two.txt", (4, date)),
+        ]);
+        let seen = |size| SeenLocal::from_scan(Some((size, date)));
+        for (path, expected) in [
+            ("Docs/Foo.txt", seen(1)),
+            ("docs/foo.txt", seen(1)),
+            ("caffe\u{300}.txt", seen(2)),
+            ("CAFFE\u{300}.TXT", seen(2)),
+            ("Two.txt", seen(4)),
+            // Two files differ only in case: the disk tells them apart, and
+            // neither is at this name.
+            ("TWO.txt", SeenLocal::Absent),
+            ("other.txt", SeenLocal::Absent),
+        ] {
+            assert_eq!(scanned.at(path), expected, "{path}");
+        }
+
+        // What `foo.txt` opens on a disk that ignores case is `Foo.txt`: here the
+        // same file under the server's name.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.txt");
+        write_dated(&path, b"abc", DAY_MS);
+        let day = chrono::DateTime::from_timestamp_millis(DAY_MS).unwrap();
+        let day = day.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let scanned = ScannedLocals::new([("Foo.txt", (3, Some(day.as_str())))]);
+        let _held = expect(&path, scanned.at("foo.txt"));
+        assert!(check(&path).is_ok(), "refused in every run");
+        write_dated(&path, b"saved by the user", DAY_MS + 5000);
+        assert!(check(&path).is_err(), "a saved file is kept there too");
+    }
+
     #[test]
     fn only_the_file_the_comparison_saw_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -696,9 +793,10 @@ mod tests {
         write_dated(&path, b"arrived", DAY_MS);
         let _held = expect(&path, file(7, DAY_MS));
 
-        let writer = crate::providers::atomic_write::open_to_write_whole(&path)
-            .await
-            .unwrap();
+        let writer =
+            crate::providers::atomic_write::AtomicFile::new_in(path.to_str().unwrap(), true)
+                .await
+                .unwrap();
         std::fs::write(&path, b"arr").unwrap();
         drop(writer);
         assert!(
@@ -711,6 +809,67 @@ mod tests {
         write_dated(&path, b"saved by the user", DAY_MS + 5000);
         left_in_part(&path).await;
         assert!(check(&path).is_err(), "the saved file was replaced");
+    }
+
+    /// The folder providers read a file of this computer or of the network. One
+    /// that breaks off half way leaves the file that was there, so the attempt that
+    /// follows, asked about the same file, goes through.
+    #[tokio::test]
+    async fn a_folder_download_that_breaks_off_leaves_the_file_for_the_next_attempt() {
+        use crate::providers::directory::DirectoryProvider;
+        use crate::providers::peer::{PeerProvider, PeerProviderConfig};
+        use crate::providers::StorageProvider;
+        use futures_util::FutureExt;
+
+        let served = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..3_000_000u32).map(|i| i as u8).collect();
+        std::fs::write(served.path().join("a.bin"), &body).unwrap();
+        let providers: [(&str, Box<dyn StorageProvider>); 2] = [
+            (
+                "directory",
+                Box::new(DirectoryProvider::local(served.path().to_path_buf())),
+            ),
+            (
+                "peer",
+                Box::new(PeerProvider::new(PeerProviderConfig {
+                    friend_afid: "AFID1testtesttesttesttesttesttest".to_string(),
+                    friend_alias: "Carol".to_string(),
+                    namespace_id: "8ce68153".to_string(),
+                    replica_root: served.path().to_path_buf(),
+                    role: "replicator".to_string(),
+                })),
+            ),
+        ];
+        for (name, mut provider) in providers {
+            provider.connect().await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.bin");
+            let to = path.to_str().unwrap();
+            write_dated(&path, b"compared", DAY_MS);
+            let _held = expect(&path, file(8, DAY_MS));
+
+            // Ends at the first piece written, as a dropped connection does.
+            let breaks: Box<dyn Fn(u64, u64) + Send> =
+                Box::new(|done, total| panic!("setup: broken off at {done} of {total}"));
+            let broken =
+                std::panic::AssertUnwindSafe(provider.download("/a.bin", to, Some(breaks)))
+                    .catch_unwind()
+                    .await;
+            assert!(broken.is_err(), "{name}: setup: it did not break off");
+            assert!(
+                std::fs::read(&path).unwrap() == b"compared",
+                "{name}: the file that was there is gone"
+            );
+
+            check(&path).unwrap_or_else(|e| panic!("{name}: the next attempt: {e}"));
+            provider.download("/a.bin", to, None).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == body, "{name}: not whole");
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "{name}: a temporary was left"
+            );
+        }
     }
 
     #[test]

@@ -77,6 +77,36 @@ const sourceSha256 = (
     return checksum && alg?.toLowerCase() === 'sha256' ? checksum : null;
 };
 
+/** Two paths with the same answer are one file on a disk that ignores case, or the Unicode form of a name. */
+const samePlace = (path: string): string => path.normalize('NFC').toLowerCase().normalize('NFC');
+
+/**
+ * Finds the row whose file on `side` is where `e` is about to be written. With no file of that
+ * name there it is the one spelled in another way (`Foo.txt` here, `foo.txt` on the server): on
+ * Windows and on a Mac they are one place, and "no file" refused the download in every run.
+ */
+const destinationFinder = (plan: PresetPlan) => {
+    const rows: Partial<Record<'left' | 'right', Map<string, CompareResultEntry | null>>> = {};
+    const fileOn = (e: CompareResultEntry, side: 'left' | 'right'): boolean => side === 'left'
+        ? typeof e.leftSize === 'number' && e.leftIsDir !== true
+        : typeof e.rightSize === 'number' && e.rightIsDir !== true;
+    return (e: CompareResultEntry, side: 'left' | 'right'): CompareResultEntry => {
+        if (typeof (side === 'left' ? e.leftSize : e.rightSize) === 'number') return e;
+        let there = rows[side];
+        if (!there) {
+            there = new Map();
+            for (const row of plan.bucketPlans.flatMap(bucket => bucket.entries)) {
+                if (!fileOn(row, side)) continue;
+                const place = samePlace(sidePath(row, side));
+                // Two files here: the disk tells them apart.
+                there.set(place, there.has(place) ? null : row);
+            }
+            rows[side] = there;
+        }
+        return there.get(samePlace(sidePath(e, side))) ?? e;
+    };
+};
+
 /**
  * Translate a resolved `PresetPlan` into the runner's input.
  *
@@ -97,6 +127,7 @@ export const buildRemoteSyncInput = (
     // Right is remote iff left is local; left is remote otherwise.
     const rightIsRemote = leftIsLocal;
     const leftIsRemote = !leftIsLocal;
+    const destinationOf = destinationFinder(plan);
 
     const pushCopy = (
         entry: CompareResultEntry,
@@ -106,6 +137,7 @@ export const buildRemoteSyncInput = (
     ): void => {
         if (entry.nameMatchBlocked) return;
         const meta = sourceSide === 'left' ? leftMeta(entry) : rightMeta(entry);
+        const destSide = sourceSide === 'left' ? 'right' : 'left';
         if (meta.isDir) {
             // A directory entry is created (recursively, via the runner's
             // parent-dir pre-pass) on the destination; nested files surface
@@ -123,7 +155,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: overwrites,
-            ...seenAt(entry, sourceSide === 'left' ? 'right' : 'left'),
+            ...seenAt(destinationOf(entry, destSide), destSide),
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });

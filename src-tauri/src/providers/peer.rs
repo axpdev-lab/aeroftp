@@ -341,7 +341,6 @@ impl StorageProvider for PeerProvider {
         local_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let vpath = self.virtual_path(remote_path)?;
         let src = self.contained(&self.fs_path(&vpath)?)?;
         let meta = tokio::fs::metadata(&src)
@@ -356,39 +355,12 @@ impl StorageProvider for PeerProvider {
             )));
         }
         let total = meta.len();
-        let mut reader = tokio::fs::File::open(&src)
+        let reader = tokio::fs::File::open(&src)
             .await
             .map_err(ProviderError::IoError)?;
-        if let Some(parent) = Path::new(local_path).parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(ProviderError::IoError)?;
-        }
-        // Counted, so a Ctrl-C cleanup waits for this truncating open.
-        let mut writer = crate::providers::atomic_write::open_to_write_whole(Path::new(local_path))
+        crate::providers::atomic_write::write_from(reader, local_path, total, on_progress)
             .await
-            .map_err(ProviderError::IoError)?;
-        let mut buf = vec![0u8; 1024 * 1024];
-        let mut done: u64 = 0;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .await
-                .map_err(ProviderError::IoError)?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..n])
-                .await
-                .map_err(ProviderError::IoError)?;
-            done += n as u64;
-            if let Some(ref cb) = on_progress {
-                cb(done, total);
-            }
-        }
-        writer.flush().await.map_err(ProviderError::IoError)?;
-        Ok(())
+            .map_err(ProviderError::IoError)
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {

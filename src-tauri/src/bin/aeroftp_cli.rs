@@ -64675,14 +64675,15 @@ async fn cmd_sync(
         download_jobs.push((relative, local_path, remote_path, size));
     }
     // Held until the run ends: a file saved after the scan is not replaced.
-    let _seen: Vec<_> = download_jobs
-        .iter()
-        .map(|(relative, local_path, _, _)| {
-            use ftp_client_gui_lib::providers::seen_local::{expect, SeenLocal};
-            let seen = SeenLocal::from_scan(local_map.get(relative.as_str()).copied());
-            expect(Path::new(local_path), seen)
-        })
-        .collect();
+    let _seen: Vec<_> = {
+        let scanned = seen_local::ScannedLocals::new(local_map.iter().map(|(p, file)| (*p, *file)));
+        download_jobs
+            .iter()
+            .map(|(relative, local_path, _, _)| {
+                seen_local::expect(Path::new(local_path), scanned.at(relative))
+            })
+            .collect()
+    };
 
     // G91: mirror of the upload batch above, for the download leg. The delta
     // engine has always routed both directions

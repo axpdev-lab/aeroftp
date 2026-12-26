@@ -387,4 +387,27 @@ describe('buildRemoteSyncInput: what the compare saw where a file is written', (
         const none = { size: null, modifiedMs: null };
         expect(files.map((f) => f.seenDestination)).toEqual([none, none]);
     });
+
+    it('takes the file spelled in another way, one place on Windows and on a Mac', () => {
+        const plan = planOf([
+            { entry: entry('Docs/Foo.txt', { leftSize: 10, leftMtimeMs: 1000 }), action: 'skip' },
+            { entry: entry('docs/foo.txt', { rightSize: 5 }), action: 'copy-to-left' },
+            { entry: entry('caff\u00e8.txt', { leftSize: 11, leftMtimeMs: 1100 }), action: 'skip' },
+            { entry: entry('Caffe\u0300.txt', { rightSize: 5 }), action: 'copy-to-left' },
+            // Two files here differ only in case: neither is at the third name.
+            { entry: entry('two.txt', { leftSize: 12 }), action: 'skip' },
+            { entry: entry('Two.txt', { leftSize: 13 }), action: 'skip' },
+            { entry: entry('TWO.txt', { rightSize: 5 }), action: 'copy-to-left' },
+            { entry: entry('Name', { leftSize: 0, leftIsDir: true }), action: 'skip' },
+            { entry: entry('name', { rightSize: 5 }), action: 'copy-to-left' },
+        ]);
+        const { files } = buildRemoteSyncInput(plan, true);
+        const none = { size: null, modifiedMs: null };
+        expect(files.map((f) => [f.relativePath, f.seenDestination])).toEqual([
+            ['docs/foo.txt', { size: 10, modifiedMs: 1000 }],
+            ['Caffe\u0300.txt', { size: 11, modifiedMs: 1100 }],
+            ['TWO.txt', none],
+            ['name', none],
+        ]);
+    });
 });

@@ -1728,7 +1728,7 @@ pub async fn sync_tree_core(
         opts.direction,
         SyncDirection::Download | SyncDirection::Both
     ) {
-        let _seen = expect_scanned_locals(local_root, &locals, &remotes);
+        let sink = &mut ScannedLocalsSink::new(sink, local_root, &locals, &remotes);
         for remote_entry in &remotes {
             if !seen_remote.insert(remote_entry.rel_path.clone()) {
                 continue;
@@ -2785,33 +2785,63 @@ pub(crate) async fn perform_upload(
     }
 }
 
-/// State what the scan saw at the destination of every file the server lists,
-/// for as long as the answer is held: a file saved while the run goes on is
-/// not replaced (see [`crate::providers::seen_local`]).
-pub(crate) fn expect_scanned_locals(
-    local_root: &str,
-    locals: &[crate::sync_core::LocalEntry],
-    remotes: &[crate::sync_core::RemoteEntry],
-) -> Vec<crate::providers::seen_local::Expectation> {
-    use crate::providers::seen_local::{expect, SeenLocal};
-    let seen: std::collections::HashMap<&str, (u64, Option<&str>)> = locals
-        .iter()
-        .map(|entry| {
-            (
-                entry.rel_path.as_str(),
-                (entry.size, entry.mtime.as_deref()),
-            )
-        })
-        .collect();
-    remotes
-        .iter()
-        .filter(|remote| validate_relative_path(&remote.rel_path).is_ok())
-        .map(|remote| {
-            let local_path = join_clean(local_root, &remote.rel_path);
-            let seen = SeenLocal::from_scan(seen.get(remote.rel_path.as_str()).copied());
-            expect(Path::new(&local_path), seen)
-        })
-        .collect()
+/// The sink of a run that also holds what its scan saw at the destination of
+/// every file the server lists: a file saved while the run goes on is not
+/// replaced (see [`crate::providers::seen_local`]). What is held for a file ends
+/// when its download is done, repair included, not with the run: another
+/// download of that file may replace what this one left, and nothing saved after.
+pub(crate) struct ScannedLocalsSink<'a> {
+    sink: &'a mut dyn SyncProgressSink,
+    held: std::collections::HashMap<String, crate::providers::seen_local::Expectation>,
+}
+
+impl<'a> ScannedLocalsSink<'a> {
+    pub(crate) fn new(
+        sink: &'a mut dyn SyncProgressSink,
+        local_root: &str,
+        locals: &[crate::sync_core::LocalEntry],
+        remotes: &[crate::sync_core::RemoteEntry],
+    ) -> Self {
+        use crate::providers::seen_local::{expect, ScannedLocals};
+        let seen = ScannedLocals::new(locals.iter().map(|entry| {
+            let file = (entry.size, entry.mtime.as_deref());
+            (entry.rel_path.as_str(), file)
+        }));
+        let held = remotes
+            .iter()
+            .filter(|remote| validate_relative_path(&remote.rel_path).is_ok())
+            .map(|remote| {
+                let local_path = join_clean(local_root, &remote.rel_path);
+                let expected = expect(Path::new(&local_path), seen.at(&remote.rel_path));
+                (remote.rel_path.clone(), expected)
+            })
+            .collect();
+        Self { sink, held }
+    }
+}
+
+impl SyncProgressSink for ScannedLocalsSink<'_> {
+    fn on_phase(&mut self, phase: SyncPhase) {
+        self.sink.on_phase(phase);
+    }
+    fn on_file_start(
+        &mut self,
+        rel: &str,
+        total: u64,
+        op: &'static str,
+        decision_policy: DeltaPolicy,
+    ) {
+        self.sink.on_file_start(rel, total, op, decision_policy);
+    }
+    fn on_file_progress(&mut self, rel: &str, sent: u64, total: u64) {
+        self.sink.on_file_progress(rel, sent, total);
+    }
+    fn on_file_done(&mut self, rel: &str, outcome: &FileOutcome) {
+        if matches!(outcome, FileOutcome::Downloaded { .. }) {
+            self.held.remove(rel);
+        }
+        self.sink.on_file_done(rel, outcome);
+    }
 }
 
 // download_segments is a runtime-configuration parameter (set by the
@@ -2860,7 +2890,7 @@ pub(crate) async fn perform_download(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // The run stated what its scan saw there (`expect_scanned_locals`).
+    // The run stated what its scan saw there ([`ScannedLocalsSink`]).
     if let Err(kept) = crate::providers::seen_local::check(Path::new(&local_path)) {
         return FileOutcome::Failed {
             error: kept.to_string(),
