@@ -7,6 +7,16 @@ import type { Message } from './aiChatTypes';
  *  own, or be read as anything but a name, is left out. */
 const named = (name: string): string => (/^[\w.:/-]{1,128}$/.test(name) ? `the tool ${name}` : 'a tool');
 
+/** `AeroFTP` in a bracket, in any case and width, with what a reader does not see
+ *  between the letters. */
+const BLANK = '[\\s\\p{Cf}\\p{Mn}*_`~\\\\]*';
+const NOTE_LIKE = new RegExp(`[[\uFF3B](?=${[...'aeroftp']
+    .map(letter => `${BLANK}[${letter}${String.fromCodePoint(letter.codePointAt(0)! + 0xFEE0)}]`).join('')})`, 'giu');
+
+/** `text` with nothing in it that could pass for a note of the app: the file of a
+ *  server can hold a line written like one. */
+const withoutNotes = (text: string): string => text.replace(NOTE_LIKE, '(');
+
 /**
  * A message as the history sent to the model has it: with the tool its text came
  * from, or the tools the user refused. The history is replayed as text, without
@@ -14,12 +24,13 @@ const named = (name: string): string => (/^[\w.:/-]{1,128}$/.test(name) ? `the t
  *
  * Only the model reads the note: the chat, its saved copy and its export keep the
  * message as it is. It is not written like a call, so a model that repeats it asks
- * for nothing.
+ * for nothing. What looks like a note in the text of any message loses its bracket,
+ * so the only notes are these: a saved message does not say that a tool gave it.
  */
 export function withToolNote(message: Message): Message {
-    if (message.role !== 'assistant') return message;
-    const notes = message.refusedTools?.length
+    const content = withoutNotes(message.content);
+    const notes = message.role !== 'assistant' ? [] : message.refusedTools?.length
         ? message.refusedTools.map(name => `[AeroFTP: the user refused ${named(name)}, so it did not run]`)
         : message.toolName ? [`[AeroFTP: result of ${named(message.toolName)}]`] : [];
-    return notes.length > 0 ? { ...message, content: [...notes, message.content].join('\n') } : message;
+    return { ...message, content: [...notes, content].join('\n') };
 }
