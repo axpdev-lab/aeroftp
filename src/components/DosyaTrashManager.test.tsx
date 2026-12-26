@@ -146,7 +146,9 @@ describe('the Dosya trash manager', () => {
         const asked = async () => {
             click(button('contextMenu.permanentDelete'));
             await flush();
-            const question = [...host.querySelectorAll('[role="dialog"]')].pop()!.textContent;
+            // What a screen reader says for the dialog, not only what it shows.
+            const dialog = [...host.querySelectorAll('[role="dialog"]')].pop()!;
+            const question = document.getElementById(dialog.getAttribute('aria-describedby')!)?.textContent;
             click(button('common.cancel'));
             await flush();
             return question;

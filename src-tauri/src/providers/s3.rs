@@ -3967,6 +3967,15 @@ impl S3Provider {
             .marker_source_validations
             .get(key)
             .and_then(SourceValidation::size);
+        self.check_size_of_copy(key, source, copied)
+    }
+
+    fn check_size_of_copy(
+        &self,
+        key: &str,
+        source: Option<u64>,
+        copied: Option<u64>,
+    ) -> Result<(), ProviderError> {
         match (source, copied) {
             (Some(size), Some(copied)) if size != copied => Err(ProviderError::Other(format!(
                 "the copy of {} does not have the size of its source ({copied} bytes, the source \
@@ -3979,24 +3988,23 @@ impl S3Provider {
     }
 
     /// [`Self::check_copy_size`] for a folder rename, before any original is
-    /// deleted: one listing of the destination answers for every copied key,
-    /// and a copy it does not show with the size expected is read by HEAD.
+    /// deleted, and again before a second delete: `sources` are the copied
+    /// keys with the size each had. One listing of the destination answers for
+    /// all of them, and a copy it does not show with the size expected is read
+    /// by HEAD.
     async fn check_folder_copies(
         &self,
-        keys: &[String],
+        sources: Vec<(String, Option<u64>)>,
         prefix: &str,
         to_prefix: &str,
     ) -> Result<(), ProviderError> {
         let mut copies = Vec::new();
-        for key in keys {
-            let size = self
-                .marker_source_validations
-                .get(key)
-                .and_then(SourceValidation::size);
+        for (key, size) in sources {
             // An empty marker holds nothing to lose, and some servers never
             // show the copy of one.
             if !(key.ends_with('/') && size == Some(0)) {
-                copies.push((key, key.replacen(prefix, to_prefix, 1), size));
+                let copy = key.replacen(prefix, to_prefix, 1);
+                copies.push((key, copy, size));
             }
         }
         if copies.is_empty() {
@@ -4013,7 +4021,7 @@ impl S3Provider {
                 continue;
             }
             let copied = self.verify_copy_target_exists(&copy).await?;
-            self.check_copy_size(key, copied)?;
+            self.check_size_of_copy(&key, size, copied)?;
         }
         Ok(())
     }
@@ -5879,7 +5887,14 @@ impl S3Provider {
             // Before all of this every copy is checked to be there, with the
             // size of its source.
             if !to_delete.is_empty() {
-                self.check_folder_copies(&to_delete, &prefix, &to_prefix)
+                let sources = to_delete
+                    .iter()
+                    .map(|key| {
+                        let validation = self.marker_source_validations.get(key);
+                        (key.clone(), validation.and_then(SourceValidation::size))
+                    })
+                    .collect();
+                self.check_folder_copies(sources, &prefix, &to_prefix)
                     .await
                     .map_err(|e| {
                         let sent = self.sent_secrets();
@@ -6015,12 +6030,30 @@ impl S3Provider {
                         break;
                     }
                     // Each file gets one more delete, on the checks of the
-                    // first, so a file written since is kept.
+                    // first: a file written since is kept, and so is one whose
+                    // copy is gone, which would be the only one left.
                     let again: Vec<(String, SourceValidation)> = left
                         .iter()
                         .filter_map(|key| second_try.remove_entry(key))
                         .collect();
                     if !again.is_empty() {
+                        let sources = again.iter().map(|(k, v)| (k.clone(), v.size())).collect();
+                        self.check_folder_copies(sources, &prefix, &to_prefix)
+                            .await
+                            .map_err(|e| {
+                                let sent = self.sent_secrets();
+                                ProviderError::Other(format!(
+                                    "every file of {from} was copied to {to}, but {left} of them \
+                                     are still in {from} after the server answered that they were \
+                                     deleted, and they were not deleted again because a copy could \
+                                     not be confirmed: compare the two folders before deleting \
+                                     either: {e}",
+                                    from = shown_path(from, &sent),
+                                    to = shown_path(to, &sent),
+                                    left = left.len(),
+                                    e = listed_key_cause_text(&e, &sent)
+                                ))
+                            })?;
                         self.delete_rename_sources(again, to_delete.len(), to)
                             .await?;
                         continue;
@@ -24140,6 +24173,8 @@ mod tests {
         /// It answers success, and an older copy of the object, one second
         /// before it, takes its place (measured live, 2026-12-26).
         ShowsAnOlderCopy,
+        /// The same, and another client removes `moved/a.txt` meanwhile.
+        ShowsAnOlderCopyAndLosesTheMovedOne,
         /// It removes the object, and another client writes `newer` there at
         /// once.
         IsFollowedByAWrite,
@@ -24323,6 +24358,9 @@ mod tests {
                             for name in named {
                                 match first_delete_of(&name) {
                                     Some(FirstDelete::ShowsAnOlderCopy) => {}
+                                    Some(FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne) => {
+                                        store.remove("moved/a.txt");
+                                    }
                                     Some(FirstDelete::IsFollowedByAWrite) => {
                                         store.get_mut(&name).unwrap().1 = b"newer".to_vec();
                                     }
@@ -24380,6 +24418,10 @@ mod tests {
                             }
                             match first_delete_of(&key) {
                                 Some(FirstDelete::ShowsAnOlderCopy) => {
+                                    return answer(204, String::new());
+                                }
+                                Some(FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne) => {
+                                    store.remove("moved/a.txt");
                                     return answer(204, String::new());
                                 }
                                 Some(FirstDelete::IsFollowedByAWrite) => {
@@ -25066,6 +25108,38 @@ mod tests {
                     how.starts_with("mv"),
                     "{case}"
                 );
+            }
+        }
+    }
+
+    /// The file is still there after its delete, and another client has
+    /// removed the copy: the original is the only one left, and it stays.
+    #[tokio::test]
+    async fn a_filelu_file_whose_copy_is_gone_is_not_deleted_again() {
+        for refuse_batch in [false, true] {
+            for how in ["mv file", "mv folder"] {
+                let case = format!("{how}, no batch {refuse_batch}");
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders: true,
+                        refuse_batch,
+                        first_delete: Some((
+                            "docs/a.txt",
+                            FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne,
+                        )),
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs/", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = filelu_delete(&mut provider, how).await;
+                server.abort();
+                assert!(done.is_err(), "{case}");
+                let store = objects.lock().unwrap();
+                assert_eq!(store["docs/a.txt"].1, b"a", "{case}");
             }
         }
     }
