@@ -243,6 +243,9 @@ type MountManagerOpenOptions = {
 // the target (the caller's check, or the backend's for a stale epoch) is
 // thrown, as QueuedTargetChangedError, so the loop stops at that entry.
 type TransferErrorMode = 'notify' | 'throw' | 'notify-stop-on-target';
+/** How a paused batch ends its wait: the user's Resume or Cancel, or `leave`
+ *  when another account came into the window. */
+type BatchPauseAnswer = 'resume' | 'cancel' | 'leave';
 const throwsTransferError = (mode: TransferErrorMode, error: unknown): boolean =>
   mode === 'throw' || (mode === 'notify-stop-on-target' && (error instanceof QueuedTargetChangedError || isTargetChangedRefusal(error)));
 
@@ -1085,8 +1088,9 @@ const App: React.FC = () => {
   }, []);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   // Moves on when another account comes in: DevTools is mounted anew, which
-  // ends its terminals with their sessions.
-  const [devToolsMount, setDevToolsMount] = useState(0);
+  // ends its terminals with their sessions, and so is the servers screen,
+  // which drops its connection drafts with the passwords typed in them.
+  const [windowMount, setWindowMount] = useState(0);
   // The params of the connection on screen: the active session's, else the
   // form (before a connect, during one from the servers screen, and on the
   // AeroCloud tab, which has no session). See resolveLiveConnectionParams.
@@ -2183,7 +2187,7 @@ const App: React.FC = () => {
   const circuitBreaker = useCircuitBreaker();
   const [isBatchPaused, setIsBatchPaused] = React.useState(false);
   const [batchPauseReason, setBatchPauseReason] = React.useState<string | null>(null);
-  const batchResumeResolverRef = React.useRef<((action: 'resume' | 'cancel') => void) | null>(null);
+  const batchResumeResolverRef = React.useRef<((action: BatchPauseAnswer) => void) | null>(null);
 
   // Race condition guard for loadLocalFiles: increments on each call,
   // stale responses are discarded when callId !== current counter value.
@@ -13511,10 +13515,8 @@ const App: React.FC = () => {
   const closeForAccountChange = useLatestCallback(async () => {
     // Asked before anything is awaited: the connection to end is the one of
     // now, never one the new account opens meanwhile.
-    const generations = Promise.all([
-      invoke<number>('provider_connection_generation'),
-      invoke<number>('ftp_connection_generation'),
-    ]);
+    const providerGeneration = invoke<number>('provider_connection_generation');
+    const ftpGeneration = invoke<number>('ftp_connection_generation');
     const vaults = new Set([aeroVaultOverlaySession, ...allSessions.map(session => session.aeroVaultOverlaySession)]
       .map(vault => vault?.sessionId).filter((id): id is string => !!id));
 
@@ -13534,6 +13536,8 @@ const App: React.FC = () => {
     folderOverwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
     overwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
     leaveQuestion?.answer(false);
+    gitHubCommitDialog?.onCancel?.();
+    batchResumeResolverRef.current?.('leave');
     setHostKeyDialog({ visible: false, info: null, host: '', port: 22, resolve: null });
     setFolderOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
     setOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
@@ -13641,40 +13645,51 @@ const App: React.FC = () => {
     setActiveBatchSnapshot(null);
     setExportImportBridgeFile(null);
     setExportImportAccountId(null);
-    setDevToolsMount(mount => mount + 1);
+    setWindowMount(mount => mount + 1);
     setShowConnectionScreen(true);
     activityLog.clear();
 
-    try {
-      const [provider, ftp] = await generations;
+    // Each on its own: one that waits for a running transfer, or fails, leaves
+    // none of the others open.
+    const end = async (what: string, close: () => Promise<unknown>) => {
       for (;;) {
         try {
-          await invoke('provider_disconnect', { expectedGeneration: provider });
-          break;
+          await close();
+          return;
         } catch (error) {
           // The backend waited for a running transfer in vain: ask again. Once
           // another connection is in its place it answers at once.
-          if (!String(error).includes('Transfer still in progress')) throw error;
+          if (String(error).includes('Transfer still in progress')) continue;
+          logger.warn(`[closeForAccountChange] ${what} was not closed`, error);
+          return;
         }
       }
-      await invoke('disconnect_ftp', { expectedGeneration: ftp });
-    } catch (error) {
-      logger.warn('[closeForAccountChange] the connection was not closed', error);
-    }
-    for (const sessionId of vaults) {
-      await invoke('aerovault_overlay_lock', { sessionId }).catch(error => {
-        logger.warn('[closeForAccountChange] the vault was not locked', error);
-      });
-    }
+    };
+    await Promise.all([
+      ...[...vaults].map(sessionId => end('a vault', () => invoke('aerovault_overlay_lock', { sessionId }))),
+      end('the provider connection', async () => invoke('provider_disconnect', { expectedGeneration: await providerGeneration })),
+      end('the FTP connection', async () => invoke('disconnect_ftp', { expectedGeneration: await ftpGeneration })),
+    ]);
   });
 
   // Asks which account is in the window, and closes what another one left
-  // open. A lock and an unlock of the same account change nothing.
+  // open. A lock and an unlock of the same account change nothing. Nor does a
+  // question that failed: it says nothing about the account, so it is asked
+  // again until it is answered.
   const accountAskRef = React.useRef(0);
   const followAccount = useLatestCallback(async () => {
     const ask = ++accountAskRef.current;
-    const account = await getUnlockStatus().then(status => status.activeUserId ?? null, () => undefined);
-    if (ask !== accountAskRef.current || account === tabsAccountRef.current) return;
+    let account: number | null | undefined;
+    for (let wait = 1000; account === undefined; wait = Math.min(wait * 2, 30_000)) {
+      try {
+        account = (await getUnlockStatus()).activeUserId ?? null;
+      } catch (error) {
+        logger.warn('[followAccount] the account could not be read', error);
+        await new Promise(resolve => setTimeout(resolve, wait));
+      }
+      if (ask !== accountAskRef.current) return;
+    }
+    if (account === tabsAccountRef.current) return;
     const first = tabsAccountRef.current === undefined;
     tabsAccountRef.current = account;
     setTabsAccount(account);
@@ -14389,7 +14404,11 @@ const App: React.FC = () => {
   // Tracks consecutive resume attempts per file index to prevent infinite i-- loops
   const batchResumeAttemptsRef = React.useRef({ fileIndex: -1, count: 0 });
 
-  const waitForBatchResume = (currentFileIndex: number): Promise<'resume' | 'cancel'> => {
+  const waitForBatchResume = (currentFileIndex: number, queuedFor: QueuedTarget): Promise<BatchPauseAnswer> => {
+    // Its account left the window meanwhile: the next one is shown no pause.
+    if (queuedFor.account !== undefined && tabsAccountRef.current !== undefined
+      && queuedFor.account !== tabsAccountRef.current) return Promise.resolve('leave');
+
     // Track resume attempts for same file index
     if (batchResumeAttemptsRef.current.fileIndex === currentFileIndex) {
       batchResumeAttemptsRef.current.count++;
@@ -14407,7 +14426,7 @@ const App: React.FC = () => {
 
     setIsBatchPaused(true);
     setBatchPauseReason(t('transfer.circuitBreaker.connectionLost'));
-    return new Promise<'resume' | 'cancel'>((resolve) => {
+    return new Promise<BatchPauseAnswer>((resolve) => {
       batchResumeResolverRef.current = (action) => {
         setIsBatchPaused(false);
         setBatchPauseReason(null);
@@ -14417,8 +14436,21 @@ const App: React.FC = () => {
     });
   };
 
+  /** Settles the rows from `from` on after a pause that does not resume; true
+   *  when it did. Cancelled rows are the user's Stop. Those of an account that
+   *  left the window stay failed in its queue, where it can retry them. */
+  const endPausedBatch = (answer: BatchPauseAnswer, items: { id: string }[], from: number): boolean => {
+    if (answer === 'resume') return false;
+    for (let j = from; j < items.length; j++) {
+      if (answer === 'cancel') transferQueue.cancelTransfer(items[j].id, t('transfer.cancelledByUser'));
+      else transferQueue.failTransfer(items[j].id, t('transfer.queuedForAnotherServer'));
+    }
+    return true;
+  };
+
   // Resume batch after pause: attempt connection verify first
   const resumeBatch = async () => {
+    const paused = batchResumeResolverRef.current;
     const protocol = liveConnectionParams.protocol;
     const isProvider = usesProviderApi(protocol);
 
@@ -14434,10 +14466,10 @@ const App: React.FC = () => {
         notify.error(t('toast.connectionLostTitle'), t('transfer.circuitBreaker.reconnectFailed'));
     }
 
+    // Stopped, or left by its account, while the connection was checked.
+    if (!paused || batchResumeResolverRef.current !== paused) return;
     circuitBreaker.reset();
-    if (batchResumeResolverRef.current) {
-      batchResumeResolverRef.current('resume');
-    }
+    paused('resume');
   };
 
   // Retry all failed items in queue
@@ -17403,25 +17435,13 @@ const App: React.FC = () => {
             if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
               const reconnected = await attemptBatchReconnect();
               if (!reconnected) {
-                const decision = await waitForBatchResume(i);
-                if (decision === 'cancel') {
-                  for (let j = i; j < queueItems.length; j++) {
-                    transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                  }
-                  break;
-                }
+                if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
                 i--;
                 continue;
               }
             } else {
               // Non-network consecutive errors (rate_limit, unknown): pause and wait
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               circuitBreaker.reset();
               i--;
               continue;
@@ -17642,25 +17662,13 @@ const App: React.FC = () => {
           if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
             const reconnected = await attemptBatchReconnect();
             if (!reconnected) {
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               i--;
               continue;
             }
           } else {
             // Non-network consecutive errors (rate_limit, unknown): pause and wait
-            const decision = await waitForBatchResume(i);
-            if (decision === 'cancel') {
-              for (let j = i; j < queueItems.length; j++) {
-                transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-              }
-              break;
-            }
+            if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
             circuitBreaker.reset();
             i--;
             continue;
@@ -17936,25 +17944,13 @@ const App: React.FC = () => {
           if (errorKind && RECONNECT_ERROR_KINDS.has(errorKind)) {
             const reconnected = await attemptBatchReconnect();
             if (!reconnected) {
-              const decision = await waitForBatchResume(i);
-              if (decision === 'cancel') {
-                for (let j = i; j < queueItems.length; j++) {
-                  transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-                }
-                break;
-              }
+              if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
               i--;
               continue;
             }
           } else {
             // Non-network consecutive errors (rate_limit, unknown): pause and wait
-            const decision = await waitForBatchResume(i);
-            if (decision === 'cancel') {
-              for (let j = i; j < queueItems.length; j++) {
-                transferQueue.cancelTransfer(queueItems[j].id, t('transfer.cancelledByUser'));
-              }
-              break;
-            }
+            if (endPausedBatch(await waitForBatchResume(i, queuedTarget), queueItems, i)) break;
             circuitBreaker.reset();
             i--;
             continue;
@@ -23607,10 +23603,12 @@ const App: React.FC = () => {
           {/* IntroHub stays mounted across connect/disconnect so the saved
               servers list is already rendered when the user comes back via
               the Home button or '+' tab. Hidden via CSS when a session is in
-              the foreground: zero remount = zero flash of the empty state. */}
+              the foreground: zero remount = zero flash of the empty state.
+              Only another account mounts it anew (see `windowMount`). */}
           <div className={showConnectionScreen ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
             <IntroHub
               visible={showConnectionScreen}
+              key={windowMount}
               vaultReady={vaultBootComplete && !isAppLocked && !showMasterPasswordSetup}
               registerProfileConnector={registerProfileConnector}
               connectionParams={connectionParams}
@@ -25879,7 +25877,7 @@ const App: React.FC = () => {
 
         {/* DevTools V2 - Responsive Column Layout (at bottom, below ActivityLog) */}
         <DevToolsV2
-          key={devToolsMount}
+          key={windowMount}
           isOpen={devToolsOpen}
           registerGuiTools={registerGuiTools}
           onGuiToolsState={setGuiToolsState}

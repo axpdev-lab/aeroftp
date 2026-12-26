@@ -308,8 +308,8 @@ describe('App', () => {
 
     /** The tab list of App, with its close and its account check, over a backend
      *  that has one account active. */
-    async function tabs(closes = true) {
-        const backend = { account: ANNA, calls: [] as string[], refusals: 0 };
+    async function tabs(closes = true, more: Record<string, unknown> = {}) {
+        const backend = { account: ANNA, calls: [] as string[], refusals: 0, unread: 0, fail: {} as Record<string, () => Promise<never>> };
         let all: { id: string; account?: number }[] = [];
         let account: number | undefined;
         const context: Record<string, unknown> = {
@@ -319,11 +319,15 @@ describe('App', () => {
             useState: (first: unknown) => Array.isArray(first)
                 ? [all, (next: unknown) => { all = typeof next === 'function' ? next(all) : next as typeof all; }]
                 : [account, (next: number) => { account = next; }],
-            getUnlockStatus: async () => ({ activeUserId: backend.account }),
+            getUnlockStatus: async () => {
+                if (backend.unread-- > 0) throw new Error('database is locked');
+                return { activeUserId: backend.account };
+            },
             invoke: vi.fn(async (command: string, args?: { expectedGeneration?: number }) => {
                 if (command.endsWith('_generation')) return command.startsWith('provider') ? 7 : 3;
                 backend.calls.push(`${command} ${args?.expectedGeneration ?? ''} tabs:${all.length}`);
                 if (command === 'provider_disconnect' && backend.refusals-- > 0) throw new Error('Transfer still in progress; connection or overlay was not changed');
+                await backend.fail[command]?.();
             }),
             backendReplacementSeqRef: { current: 4 }, remoteConnectPhaseVersionRef: { current: 1 }, remoteConnectPhaseRef: { current: 'connect' },
             providerCapsVersionRef: { current: 0 }, fileClipboardRef: { current: {} }, overlayReloadedVaultRef: { current: 'v' },
@@ -332,6 +336,7 @@ describe('App', () => {
             supersedeOlderConnects: vi.fn(), takeOverActiveSession: vi.fn(), forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
             dispatchTransferToast: vi.fn(), activityLog: { clear: vi.fn() }, logger: { warn: vi.fn() }, aeroVaultOverlaySession: null,
             confirmDialog: { onCancel: vi.fn() }, deltaEligibilityPrompt: null, gitHubSyncWarning: null, hostKeyDialog: { resolve: vi.fn() }, folderOverwriteDialog: {},
+            gitHubCommitDialog: null, batchResumeResolverRef: { current: null }, ...more,
         };
         const list = block('  const [tabsAccount, setTabsAccount]', '  const [activeSessionId, setActiveSessionId]');
         const close = block('  const closeForAccountChange = useLatestCallback', '  // Asks which account is in the window');
@@ -358,16 +363,146 @@ describe('App', () => {
         expect(held()).toEqual([]);
         expect(context.setConnectionParams).toHaveBeenCalledWith({ server: '', username: '', password: '' });
         expect((context.activityLog as { clear: () => void }).clear).toHaveBeenCalledOnce();
-        expect(context.setDevToolsMount).toHaveBeenCalledOnce();
+        expect(context.setWindowMount).toHaveBeenCalledOnce();
         expect(context.closeUniversalPreview, 'a file of Anna open in the preview').toHaveBeenCalledOnce();
         expect((context.overwriteDialog as { resolve: () => void }).resolve).toHaveBeenCalledWith({ action: 'cancel', applyToAll: false });
         // The page went first, and only the connection of then is ended, asked
         // again when a running transfer held it.
-        expect(backend.calls).toEqual(['provider_disconnect 7 tabs:0', 'provider_disconnect 7 tabs:0', 'disconnect_ftp 3 tabs:0']);
+        expect([...backend.calls].sort()).toEqual(['disconnect_ftp 3 tabs:0', 'provider_disconnect 7 tabs:0', 'provider_disconnect 7 tabs:0']);
 
         open('late, of Anna', 4);
         open('of Bruno', 5);
         expect(held()).toEqual(['of Bruno']);
+    });
+
+    it('closes nothing while the account cannot be read, and asks until it knows', async () => {
+        vi.useFakeTimers();
+        try {
+            const { backend, context, page, open, held } = await tabs();
+            await page.followAccount();
+            open('of Anna', 4);
+            const ask = async (unread: number) => {
+                backend.unread = unread;
+                const asked = page.followAccount();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(held()).toEqual(['of Anna']);
+                expect(context.setWindowMount, 'the editors with their unsaved edits').not.toHaveBeenCalled();
+                expect(backend.calls).toEqual([]);
+                await vi.advanceTimersByTimeAsync(60_000);
+                await asked;
+            };
+            await ask(3);
+            expect(held(), 'it was the same account').toEqual(['of Anna']);
+            backend.account = BRUNO;
+            await ask(3);
+            expect(held(), 'it was another one').toEqual([]);
+            expect(backend.calls).toHaveLength(2);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([
+        ['waits for a running transfer', () => new Promise<never>(() => undefined)],
+        ['fails', () => Promise.reject(new Error('backend failure'))],
+    ])('closes everything else when one closing %s', async (_how, fail) => {
+        const commands = ['provider_disconnect', 'disconnect_ftp', 'aerovault_overlay_lock'];
+        for (const stuck of commands) {
+            const { backend, page } = await tabs(true, { aeroVaultOverlaySession: { sessionId: 'vault' } });
+            await page.followAccount();
+            backend.fail[stuck] = fail;
+            backend.account = BRUNO;
+            void page.followAccount();
+            await vi.waitFor(() => expect(backend.calls.map(call => call.split(' ')[0]).sort(), `${stuck} stuck`).toEqual([...commands].sort()));
+        }
+    });
+
+    it('asks again for the FTP connection a running transfer holds', async () => {
+        const { backend, page } = await tabs();
+        await page.followAccount();
+        let held = 2;
+        backend.fail.disconnect_ftp = async () => { if (held-- > 0) throw new Error('Transfer still in progress'); return undefined as never; };
+        backend.account = BRUNO;
+        await page.followAccount();
+        expect(backend.calls.filter(call => call.startsWith('disconnect_ftp'))).toHaveLength(3);
+    });
+
+    it('answers the commit message question of the account that left, so the next batch runs', async () => {
+        let dialog: { onCancel: () => void } | null = null;
+        const ask = await compile(block('  const requestGitHubBatchCommitMessage = ', '  useEffect(() => {\n    const protocol = getActiveProviderProtocol'), 'requestGitHubBatchCommitMessage', {
+            useCallback: (run: unknown) => run, gitHubRepoInfo: { writeModeKind: 'direct', branch: 'main' },
+            setGitHubCommitDialog: (next: typeof dialog) => { dialog = next; },
+        });
+        const latch = await compile(block('  const withBatchLatch = ', '  // Issue #591: every GUI entry point'), 'withBatchLatch', {
+            batchOpInFlightRef: { current: false }, batchOperationPendingRef: { current: null }, batchGenerationRef: { current: 0 },
+            withTransferRun: async (run: () => unknown) => run(),
+        });
+        const upload = latch(async () => (await ask([], 'upload')) ?? 'no message');
+        const next = latch(async () => 'ran');
+        const first = upload();
+        await vi.waitFor(() => expect(dialog, 'setup: the question is open').not.toBeNull());
+        expect(await next(), 'setup: it holds the next batch').toBeUndefined();
+
+        const { backend, page } = await tabs(true, { gitHubCommitDialog: dialog });
+        await page.followAccount();
+        backend.account = BRUNO;
+        await page.followAccount();
+        expect(await first).toBe('no message');
+        expect(await next()).toBe('ran');
+    });
+
+    it('ends the pause of a batch with its account, which keeps the files left', async () => {
+        const ids: string[] = [];
+        await change(() => queue.setAccount(ANNA));
+        await change(() => { for (const name of ['sent', 'second', 'third']) ids.push(queue.addItem(name, `/${name}`, 1, 'upload')); });
+        await change(() => queue.completeTransfer(ids[0]));
+        const resolver: { current: ((answer: string) => void) | null } = { current: null };
+        const context = {
+            React: { useRef: (current: unknown) => ({ current }) }, batchResumeResolverRef: resolver, tabsAccountRef: { current: ANNA },
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), t: (key: string) => key,
+            notify: { error: vi.fn(), warning: vi.fn() }, setIsBatchPaused: vi.fn(), setBatchPauseReason: vi.fn(),
+            liveConnectionParams: { protocol: 'ftp' }, usesProviderApi: () => false, circuitBreaker: { reset: vi.fn() }, invoke: vi.fn(async () => undefined),
+        };
+        const pause = await compile(block('  const batchResumeAttemptsRef =', '  // Retry all failed items in queue'), '{ waitForBatchResume, endPausedBatch, resumeBatch }', context);
+        const rows = ids.map(id => ({ id }));
+
+        const resumed = pause.waitForBatchResume(1, { account: ANNA });
+        await pause.resumeBatch();
+        expect(pause.endPausedBatch(await resumed, rows, 1), 'setup: Resume goes on').toBe(false);
+
+        const paused = pause.waitForBatchResume(1, { account: ANNA });
+        const { backend, page } = await tabs(true, { batchResumeResolverRef: resolver });
+        await page.followAccount();
+        // Pressed just before the account changed: the connection is still checked.
+        context.circuitBreaker.reset.mockClear();
+        let checked = () => undefined as void;
+        context.invoke.mockImplementationOnce(() => new Promise(resolve => { checked = () => resolve(undefined); }));
+        const pressed = pause.resumeBatch();
+        backend.account = BRUNO;
+        await change(() => queue.setAccount(BRUNO));
+        await page.followAccount();
+        checked();
+        await pressed;
+        expect(context.circuitBreaker.reset).not.toHaveBeenCalled();
+        expect(resolver.current, 'no pause left to resume').toBeNull();
+        expect(context.setIsBatchPaused).toHaveBeenLastCalledWith(false);
+        const answer = await paused;
+        await change(() => { expect(pause.endPausedBatch(answer, rows, 1)).toBe(true); });
+
+        // The batch reaches its pause only now, with Bruno in the window.
+        context.tabsAccountRef.current = BRUNO;
+        context.setIsBatchPaused.mockClear();
+        expect(await pause.waitForBatchResume(2, { account: ANNA })).toBe('leave');
+        expect(context.setIsBatchPaused).not.toHaveBeenCalled();
+
+        await change(() => queue.setAccount(ANNA));
+        expect(status(ids[0])).toBe('completed');
+        await change(() => { expect(queue.retryAllFailed(() => true), 'not cancelled').toEqual(ids.slice(1)); });
+
+        await change(() => { pause.endPausedBatch('cancel', rows, 1); });
+        await change(() => { expect(queue.retryAllFailed(() => true), 'the Cancel of the user').toEqual([]); });
+        expect(app.match(/if \(endPausedBatch\(await waitForBatchResume\(i, queuedTarget\), queueItems, i\)\) break;/g)).toHaveLength(6);
+        expect(app.match(/waitForBatchResume\(/g)).toHaveLength(6);
     });
 
     it('does not reopen a tab of another account that was left open', async () => {
@@ -453,7 +588,8 @@ describe('App', () => {
         expect(app).toContain("onLockAccount={() => lockFromWindow('account')}");
     });
 
-    it('mounts the terminals anew for the next account, which ends their sessions', () => {
-        expect(app).toMatch(/<DevToolsV2\s+key=\{devToolsMount\}/);
+    it('mounts anew for the next account the terminals, with their sessions, and the servers screen, with the passwords of its drafts', () => {
+        expect(app).toMatch(/<DevToolsV2\s+key=\{windowMount\}/);
+        expect(app).toMatch(/<IntroHub\s+visible=\{showConnectionScreen\}\s+key=\{windowMount\}/);
     });
 });
