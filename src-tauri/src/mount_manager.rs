@@ -2515,7 +2515,9 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
         arguments.push_str(" --read-only");
     }
     let task = task_name_for_slot(&unique_autostart_slot_key(&cfg.id));
-    create_login_task(&task, &cli_display, &arguments)
+    let sidecar = sidecar_path();
+    let folder = sidecar.parent().unwrap_or_else(|| Path::new("."));
+    create_login_task(folder, &task, &cli_display, &arguments)
 }
 
 /// `value` as one argument of a Windows command line. `upsert_config` refuses a
@@ -2581,18 +2583,22 @@ fn render_login_task(user: &str, command: &str, arguments: &str) -> String {
     }
 }
 
-/// Make the login task `task` of the current user, or replace it.
+/// Make the login task `task` of the current user, or replace it. Windows reads
+/// it from a file, which is in `folder` only for that time.
 #[cfg(windows)]
-fn create_login_task(task: &str, command: &str, arguments: &str) -> Result<(), String> {
+fn create_login_task(
+    folder: &Path,
+    task: &str,
+    command: &str,
+    arguments: &str,
+) -> Result<(), String> {
     use std::io::Write;
     let user = crate::cloud_filter_packaged::current_user_sid()?;
     let xml = render_login_task(&user, command, arguments);
-    let sidecar = sidecar_path();
-    let folder = sidecar.parent().unwrap_or_else(|| Path::new("."));
     let not_written = |e: std::io::Error| format!("Cannot write the login task {task}: {e}");
     std::fs::create_dir_all(folder).map_err(not_written)?;
     let mut file = tempfile::Builder::new()
-        .prefix(LOGIN_TASK_FILE_PREFIX)
+        .prefix(".aeroftp-login-task-")
         .suffix(".xml")
         .tempfile_in(folder)
         .map_err(not_written)?;
@@ -2625,9 +2631,6 @@ fn create_login_task(task: &str, command: &str, arguments: &str) -> Result<(), S
         String::from_utf8_lossy(&output.stderr).trim()
     ))
 }
-
-#[cfg(windows)]
-const LOGIN_TASK_FILE_PREFIX: &str = ".aeroftp-login-task-";
 
 #[cfg(windows)]
 fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
@@ -2736,7 +2739,8 @@ mod tests {
         let slot = format!("test-{}", uuid::Uuid::new_v4());
         let task = task_name_for_slot(&slot);
         uninstall_autostart_slot_platform(&slot).expect("nothing to remove");
-        create_login_task(&task, "cmd", "/c exit").expect("setup: the task is made");
+        let folder = tempfile::tempdir().unwrap();
+        create_login_task(folder.path(), &task, "cmd", "/c exit").expect("setup: the task is made");
         let there = login_task_file(&task).exists();
         let removed = uninstall_autostart_slot_platform(&slot);
         assert!(
@@ -5385,22 +5389,17 @@ mod tests {
     #[ignore = "trial"]
     fn trial_login_task_of_this_account() {
         let out = PathBuf::from(std::env::var("TRIAL_OUT").expect("setup: a folder"));
+        let make = |task: &str, arguments: &str| create_login_task(&out, task, "cmd", arguments);
         for slot in std::env::var("TRIAL_SLOTS").unwrap_or_default().split(',') {
             let task = task_name_for_slot(slot);
-            let made = create_login_task(&task, "cmd", "/c exit");
+            let made = make(&task, "/c exit");
             println!("TRIAL == over {task}: {made:?}");
         }
         let ran = out.join("con spazi è & basta.txt");
         let arguments = format!("/c echo ran> {}", quoted_argument(&ran.to_string_lossy()));
         let task = task_name_for_slot("trial-own");
-        println!(
-            "TRIAL == own made: {:?}",
-            create_login_task(&task, "cmd", &arguments)
-        );
-        println!(
-            "TRIAL == own replaced: {:?}",
-            create_login_task(&task, "cmd", &arguments)
-        );
+        println!("TRIAL == own made: {:?}", make(&task, &arguments));
+        println!("TRIAL == own replaced: {:?}", make(&task, &arguments));
         let run = crate::hidden_command("schtasks")
             .args(["/Run", "/TN", &task])
             .output();
@@ -5424,18 +5423,12 @@ mod tests {
     fn windows_keeps_a_login_task_as_it_was_made() {
         let slot = format!("test-{}", uuid::Uuid::new_v4());
         let task = task_name_for_slot(&slot);
-        let leftovers = || {
-            let sidecar = sidecar_path();
-            let folder = std::fs::read_dir(sidecar.parent().unwrap()).unwrap();
-            folder
-                .filter(|entry| {
-                    let name = entry.as_ref().unwrap().file_name();
-                    name.to_string_lossy().starts_with(LOGIN_TASK_FILE_PREFIX)
-                })
-                .count()
-        };
-        create_login_task(&task, "cmd", "/c rem first").expect("the task is made");
-        let replaced = create_login_task(&task, "cmd", "/c rem Città & casa");
+        let folder = tempfile::tempdir().unwrap();
+        let make =
+            |task: &str, arguments: &str| create_login_task(folder.path(), task, "cmd", arguments);
+        let leftovers = || std::fs::read_dir(folder.path()).unwrap().count();
+        make(&task, "/c rem first").expect("the task is made");
+        let replaced = make(&task, "/c rem Città & casa");
         let kept = std::fs::read(login_task_file(&task));
         let removed = uninstall_autostart_slot_platform(&slot);
         replaced.expect("the task is replaced");
@@ -5459,7 +5452,7 @@ mod tests {
         assert!(!kept.contains("HighestAvailable"), "{kept}");
         assert_eq!(leftovers(), 0);
         // Refused: an administrator cannot make it either.
-        let refused = create_login_task("AeroFTP-Mount-test-a/b*", "cmd", "");
+        let refused = make("AeroFTP-Mount-test-a/b*", "");
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(leftovers(), 0, "after a refusal");
     }

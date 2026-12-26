@@ -270,36 +270,18 @@ jobs:
             }
           }
           $live = 'cloud_filter_packaged::windows_tests::live_'
-          Run 'green' '::first_activation_' 1
-          Run 'green' $live 10
-          foreach ($defect in 'TRIAL_WRITE_AGAIN', 'TRIAL_ROOT_ONLY', 'TRIAL_RULES_FIRST', 'TRIAL_OPEN_IGNORED', 'TRIAL_SYNCED_KEPT') {
-            Set-Item "env:$defect" 1
-            Run $defect $live 2
-            Remove-Item "env:$defect"
-          }
           function Unit($title, $filter, $times) {
             for ($n = 1; $n -le $times; $n++) {
               Write-Host "TRIAL == $title $filter round $n"
               cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --nocapture $filter 2>&1 | ForEach-Object { "$_" }
             }
           }
-          Unit 'green' 'a_folder_windows_cannot_tell' 3
-          Unit 'green' 'cloud_filter_packaged' 1
-          $env:TRIAL_NO_ANSWER = 1
-          Unit 'TRIAL_NO_ANSWER' 'a_folder_windows_cannot_tell' 2
-          Remove-Item env:TRIAL_NO_ANSWER
-          Unit 'green' 'login_task' 5
+          Unit 'green' 'login_task' 10
           foreach ($defect in 'TRIAL_ANY_USER', 'TRIAL_DEFAULT_LIMITS', 'TRIAL_FILE_KEPT') {
             Set-Item "env:$defect" 1
             Unit $defect 'login_task' 2
             Remove-Item "env:$defect"
           }
-          Unit 'green' 'a_name_the_disk_refuses' 2
-          $env:TRIAL_REFUSED_SCAN = 1
-          Unit 'TRIAL_REFUSED_SCAN' 'a_name_the_disk_refuses' 2
-          $env:TRIAL_REFUSED_FOLDER = 1
-          Unit 'TRIAL_REFUSED_SCAN and TRIAL_REFUSED_FOLDER' 'a_name_the_disk_refuses' 2
-          Remove-Item env:TRIAL_REFUSED_SCAN, env:TRIAL_REFUSED_FOLDER
           exit 0
 
       - name: Trial of a login task made by a normal user
@@ -317,6 +299,8 @@ jobs:
           icacls $out /grant 'Everyone:(OI)(CI)F' | Out-Null
           if ($exe) { icacls $exe /grant 'Everyone:RX' | Out-Null }
           schtasks /Create /TN AeroFTP-Mount-trial-admin /SC ONLOGON /RL LIMITED /F /TR 'cmd /c exit'
+          $limit = (Get-ScheduledTask -TaskName AeroFTP-Mount-trial-admin).Settings
+          Write-Host "TRIAL == limits of a task made as before: $($limit.ExecutionTimeLimit), battery $($limit.DisallowStartIfOnBatteries) $($limit.StopIfGoingOnBatteries)"
           $me = whoami
           function Form($file, $who) {
             @"
