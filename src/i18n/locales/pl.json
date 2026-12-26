@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie.",
             "resumeOpenServer": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia z {server}. Połącz się tam, używając tych samych danych logowania, a następnie go wznów.",
             "resumeServerUnknown": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia, a jego serwer nie został zapisany. Uruchom go ponownie z paneli plików.",
-            "restoredRowsRefused": "Transfery pozostawione przez wcześniejszą wersję i nieprzywrócone: {count}. Ich serwer nie jest znany. Żaden plik nie został zmieniony; uruchom je ponownie z paneli plików."
+            "restoredRowsRefused": "Transfery pozostawione przez wcześniejszą wersję i nieprzywrócone: {count}. Nie wiadomo, do którego serwera lub konta należą. Samo przywracanie nie zmieniło żadnego pliku, ale przerwany transfer mógł pozostawić niekompletny plik: sprawdź to, zanim uruchomisz je ponownie z paneli plików."
         },
         "settings": {
             "title": "Ustawienia",

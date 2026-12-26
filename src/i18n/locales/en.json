@@ -4851,7 +4851,7 @@
             "connectAndResume": "Connect & Resume",
             "resumeOpenServer": "Not started: this transfer was queued from a quick connect to {server}. Connect there with the same login, then resume it.",
             "resumeServerUnknown": "Not started: this transfer was queued from a quick connect and its server was not saved. Start it again from the file panels.",
-            "restoredRowsRefused": "Transfers left by an earlier version and not restored: {count}. Their server is not known. No file was changed; start them again from the file panels.",
+            "restoredRowsRefused": "Transfers left by an earlier version and not restored: {count}. The server or account they belong to is not known. The restore itself changed no file, but a transfer that was interrupted may have left an incomplete one: check before you start them again from the file panels.",
             "resumeNoProfile": "This transfer has no saved server profile. Connect manually, then resume.",
             "resumeProfileMissing": "The saved server for this transfer was not found (it may have been deleted).",
             "connectingToResume": "Connecting to {name} to resume transfers…",

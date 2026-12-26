@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen.",
             "resumeOpenServer": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä palvelimeen {server}. Yhdistä sinne samalla kirjautumisella ja jatka sitten siirtoa.",
             "resumeServerUnknown": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä, eikä sen palvelinta tallennettu. Aloita se uudelleen tiedostopaneeleista.",
-            "restoredRowsRefused": "Aiemmasta versiosta jääneet palauttamattomat siirrot: {count}. Niiden palvelinta ei tiedetä. Yhtään tiedostoa ei muutettu; aloita ne uudelleen tiedostopaneeleista."
+            "restoredRowsRefused": "Aiemmasta versiosta jääneet palauttamattomat siirrot: {count}. Ei tiedetä, mille palvelimelle tai tilille ne kuuluvat. Itse palautus ei muuttanut yhtään tiedostoa, mutta keskeytynyt siirto on voinut jättää jälkeensä vajaan tiedoston: tarkista tilanne, ennen kuin aloitat ne uudelleen tiedostopaneeleista."
         },
         "settings": {
             "title": "Asetukset",

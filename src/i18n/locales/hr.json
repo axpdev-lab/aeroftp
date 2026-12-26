@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite.",
             "resumeOpenServer": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja s {server}. Povežite se ondje s istom prijavom, zatim ga nastavite.",
             "resumeServerUnknown": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja, a njegov poslužitelj nije spremljen. Pokrenite ga ponovno iz panela datoteka.",
-            "restoredRowsRefused": "Prijenosi preostali iz ranije verzije koji nisu vraćeni: {count}. Njihov poslužitelj nije poznat. Nijedna datoteka nije promijenjena; pokrenite ih ponovno iz panela datoteka."
+            "restoredRowsRefused": "Prijenosi preostali iz ranije verzije koji nisu vraćeni: {count}. Nije poznato kojem poslužitelju ili korisničkom računu pripadaju. Samo vraćanje nije promijenilo nijednu datoteku, ali prekinuti prijenos možda je ostavio nepotpunu datoteku: provjerite prije nego što ih ponovno pokrenete iz panela datoteka."
         },
         "settings": {
             "title": "Postavke",

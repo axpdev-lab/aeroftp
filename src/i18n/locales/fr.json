@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau.",
             "resumeOpenServer": "Non démarré : ce transfert a été mis en file d'attente depuis une connexion rapide à {server}. Connectez-vous à ce serveur avec le même identifiant, puis reprenez-le.",
             "resumeServerUnknown": "Non démarré : ce transfert a été mis en file d'attente depuis une connexion rapide et son serveur n'a pas été enregistré. Relancez-le depuis les panneaux de fichiers.",
-            "restoredRowsRefused": "Transferts laissés par une version antérieure et non restaurés : {count}. Leur serveur est inconnu. Aucun fichier n'a été modifié ; relancez-les depuis les panneaux de fichiers."
+            "restoredRowsRefused": "Transferts laissés par une version antérieure et non restaurés : {count}. On ne sait pas à quel serveur ou compte ils appartiennent. La restauration elle-même n'a modifié aucun fichier, mais un transfert interrompu a pu en laisser un incomplet : vérifiez avant de les relancer depuis les panneaux de fichiers."
         },
         "settings": {
             "title": "Paramètres",

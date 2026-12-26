@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą.",
             "resumeOpenServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo prie {server}. Prisijunkite ten tais pačiais prisijungimo duomenimis, tada tęskite.",
             "resumeServerUnknown": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo, o jo serveris nebuvo išsaugotas. Pradėkite jį iš naujo iš failų skydelių.",
-            "restoredRowsRefused": "Ankstesnės versijos palikti ir neatkurti perdavimai: {count}. Jų serveris nežinomas. Joks failas nebuvo pakeistas; pradėkite juos iš naujo iš failų skydelių."
+            "restoredRowsRefused": "Ankstesnės versijos palikti ir neatkurti perdavimai: {count}. Nežinoma, kuriam serveriui ar paskyrai jie priklauso. Pats atkūrimas nepakeitė jokio failo, tačiau nutrūkęs perdavimas galėjo palikti nepilną failą: patikrinkite prieš pradėdami juos iš naujo iš failų skydelių."
         },
         "settings": {
             "title": "Nustatymai",

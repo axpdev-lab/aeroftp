@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin.",
             "resumeOpenServer": "Başlatılmadı: bu aktarım {server} sunucusuna yapılan hızlı bağlantıdan kuyruğa alınmıştı. Oraya aynı oturum bilgileriyle bağlanın, ardından sürdürün.",
             "resumeServerUnknown": "Başlatılmadı: bu aktarım hızlı bağlantıdan kuyruğa alınmıştı ve sunucusu kaydedilmedi. Dosya panellerinden yeniden başlatın.",
-            "restoredRowsRefused": "Önceki bir sürümden kalan ve geri yüklenmeyen aktarımlar: {count}. Sunucuları bilinmiyor. Hiçbir dosya değiştirilmedi; bunları dosya panellerinden yeniden başlatın."
+            "restoredRowsRefused": "Önceki bir sürümden kalan ve geri yüklenmeyen aktarımlar: {count}. Hangi sunucuya veya hesaba ait oldukları bilinmiyor. Geri yükleme işlemi hiçbir dosyayı değiştirmedi, ancak yarıda kesilen bir aktarım eksik bir dosya bırakmış olabilir: bunları dosya panellerinden yeniden başlatmadan önce kontrol edin."
         },
         "settings": {
             "title": "Ayarlar",

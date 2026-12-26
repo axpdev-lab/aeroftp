@@ -17,7 +17,7 @@ import {
 } from '../utils/transferQueueJournal';
 import { translationsInEveryLanguage } from '../i18n/I18nContext';
 
-const LOCALES = import.meta.glob<{ translations: { transfer: { cancelledByUser: string } } }>(
+const LOCALES = import.meta.glob<{ translations: { transfer: { cancelledByUser: string; restoredRowsRefused: string } } }>(
     '../i18n/locales/*.json',
     { eager: true, import: 'default' },
 );
@@ -75,6 +75,28 @@ describe('a stopped row, in every language', () => {
         expect(isRestorableJournalEntry({ status: 'failed', last_error: label }, legacy)).toBe(false);
         // A real failure of that older build still comes back.
         expect(isRestorableJournalEntry({ status: 'failed', last_error: 'Connection reset' }, legacy)).toBe(true);
+    });
+});
+
+// The notice said that no file was changed, which only the restore can promise:
+// a transfer the older build left half way may have left half a file.
+describe('the notice about rows that were not restored', () => {
+    const notice = (language: string) => LOCALES[`../i18n/locales/${language}.json`].translations.transfer.restoredRowsRefused;
+
+    it('warns of a file left incomplete', () => {
+        expect(notice('en')).toContain('incomplete');
+        expect(notice('en')).not.toContain('No file was changed');
+        expect(notice('it')).toContain('incompleto');
+    });
+
+    // A profile saved in two accounts leaves the server known and the owner not.
+    it('names the account beside the server', () => {
+        expect(notice('en')).toContain('server or account');
+        expect(notice('it')).toContain('server o account');
+    });
+
+    it('keeps the count in every language', () => {
+        for (const { language } of LABELS) expect(notice(language).split('{count}'), language).toHaveLength(2);
     });
 });
 

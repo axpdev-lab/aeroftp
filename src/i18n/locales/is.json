@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur.",
             "resumeOpenServer": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu við {server}. Tengstu þar með sömu innskráningu og haltu honum síðan áfram.",
             "resumeServerUnknown": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu og netþjónn hans var ekki vistaður. Ræstu hann aftur úr skráaspjöldunum.",
-            "restoredRowsRefused": "Flutningar sem eldri útgáfa skildi eftir og voru ekki endurheimtir: {count}. Netþjónn þeirra er óþekktur. Engri skrá var breytt; ræstu þá aftur úr skráaspjöldunum."
+            "restoredRowsRefused": "Flutningar sem eldri útgáfa skildi eftir og voru ekki endurheimtir: {count}. Ekki er vitað hvaða netþjóni eða notandareikningi þeir tilheyra. Endurheimtin sjálf breytti engri skrá, en flutningur sem var rofinn gæti hafa skilið eftir ófullgerða skrá: athugaðu það áður en þú ræsir þá aftur úr skráaspjöldunum."
         },
         "settings": {
             "title": "Stillingar",

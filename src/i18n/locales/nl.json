@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw.",
             "resumeOpenServer": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding met {server}. Maak daar verbinding met dezelfde aanmelding en hervat de overdracht daarna.",
             "resumeServerUnknown": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding en de server ervan is niet opgeslagen. Start de overdracht opnieuw vanuit de bestandspanelen.",
-            "restoredRowsRefused": "Overdrachten die door een eerdere versie zijn achtergelaten en niet zijn hersteld: {count}. Hun server is niet bekend. Er is geen bestand gewijzigd; start ze opnieuw vanuit de bestandspanelen."
+            "restoredRowsRefused": "Overdrachten die door een eerdere versie zijn achtergelaten en niet zijn hersteld: {count}. Het is niet bekend bij welke server of welk account ze horen. Het herstel zelf heeft geen bestand gewijzigd, maar een onderbroken overdracht kan een onvolledig bestand hebben achtergelaten: controleer dit voordat u ze opnieuw start vanuit de bestandspanelen."
         },
         "settings": {
             "title": "Instellingen",
