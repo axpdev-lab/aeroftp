@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} stunda",
             "intervalHoursMany": "{count} stundas",
             "resumeNeedsCompare": "Šo pārtraukto sinhronizāciju nevar droši atsākt. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
-            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu."
+            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
+            "leftOut": "Nav sinhronizēts, atstāts nemainīts abās pusēs: {count}. Katrs vienums ir simboliskā saite, ceļš, ko neizdevās nolasīt, vai nosaukums, kas serverī sastopams vairāk nekā vienu reizi."
         },
         "ui": {
             "syncing": "Sinhronizē...",

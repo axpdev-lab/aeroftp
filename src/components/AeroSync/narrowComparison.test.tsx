@@ -175,6 +175,20 @@ describe('narrowComparison', () => {
         expect(state!.context.compareNarrowed).toBe(true);
     });
 
+    it('keeps naming what the scan left out, except what the new settings exclude', async () => {
+        state = context();
+        const scanned = { ...result, leftOut: ['album/link', '.stfolder-link'] };
+        state.context = { ...state.context, compareResult: scanned };
+        await render(React.createElement(Harness));
+        leftOut([...scanned.entries.map(() => false), false, true]);
+        await React.act(async () => actions.narrowComparison(['.stfolder*'], backup));
+        expect(mocks.invoke).toHaveBeenCalledWith('compare_paths_left_out', expect.objectContaining({
+            paths: expect.arrayContaining([{ local_path: 'album/link', remote_path: 'album/link', is_dir: false }]),
+        }));
+        expect(state!.context.compareResult!.leftOut).toEqual(['album/link']);
+        expect(state!.context.compareResult!.entries).toHaveLength(scanned.entries.length);
+    });
+
     it('lets a scan started meanwhile win', async () => {
         state = context();
         await render(React.createElement(Harness));

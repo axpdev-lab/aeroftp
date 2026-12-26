@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} 小时",
             "intervalHoursMany": "{count} 小时",
             "resumeNeedsCompare": "无法安全地恢复此中断的同步。请在同步前重新比较。",
-            "planStaleAfterBatch": "计算此方案后，另一项文件操作已完成。请在同步前重新比较。"
+            "planStaleAfterBatch": "计算此方案后，另一项文件操作已完成。请在同步前重新比较。",
+            "leftOut": "未同步，两侧均保持原样：{count}。每一项都是符号链接、无法读取的路径，或在服务器上出现多次的名称。"
         },
         "ui": {
             "syncing": "正在同步...",

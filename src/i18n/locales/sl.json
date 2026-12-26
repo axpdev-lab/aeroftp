@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} ura",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Te prekinjene sinhronizacije ni mogoče varno nadaljevati. Pred sinhronizacijo izvedite novo primerjavo.",
-            "planStaleAfterBatch": "Po izračunu tega načrta se je končala druga datotečna operacija. Pred sinhronizacijo izvedite novo primerjavo."
+            "planStaleAfterBatch": "Po izračunu tega načrta se je končala druga datotečna operacija. Pred sinhronizacijo izvedite novo primerjavo.",
+            "leftOut": "Nesinhronizirano, na obeh straneh puščeno nespremenjeno: {count}. Vsak element je simbolna povezava, pot, ki je ni bilo mogoče prebrati, ali ime, ki se na strežniku pojavi več kot enkrat."
         },
         "ui": {
             "syncing": "Sinhronizacija...",

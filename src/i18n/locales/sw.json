@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "Saa {count}",
             "intervalHoursMany": "Saa {count}",
             "resumeNeedsCompare": "Usawazishaji huu uliokatizwa hauwezi kuendelea kwa usalama. Linganisha upya kabla ya kusawazisha.",
-            "planStaleAfterBatch": "Operesheni nyingine ya faili imekamilika baada ya mpango huu kukokotolewa. Linganisha upya kabla ya kusawazisha."
+            "planStaleAfterBatch": "Operesheni nyingine ya faili imekamilika baada ya mpango huu kukokotolewa. Linganisha upya kabla ya kusawazisha.",
+            "leftOut": "Hazikusawazishwa, zimeachwa zilivyo pande zote mbili: {count}. Kila moja ni kiungo ishara, njia ambayo haikuweza kusomwa, au jina ambalo lipo zaidi ya mara moja kwenye seva."
         },
         "ui": {
             "syncing": "Inasawazisha...",

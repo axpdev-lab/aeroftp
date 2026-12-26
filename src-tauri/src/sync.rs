@@ -154,12 +154,50 @@ pub struct CompareReport {
     /// left after a deletion would read as edited against the older one.
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
+    /// Paths no row covers because a scan did not follow or read them (see
+    /// [`crate::sync_core::ScanBound::left_out`]): links, unreadable paths,
+    /// names the server holds more than once.
+    /// They stay as they are on both sides. With one here the pair cannot be
+    /// called identical, whatever the rows say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     /// Non-blocked identical local file entries captured before identical file
     /// rows are omitted from `differences`. Only populated when
     /// `CompareOptions::collect_identical_files` is true so non-badge callers
     /// pay zero inventory duplication cost.
     #[serde(skip)]
     pub identical_local_files: Vec<(String, FileInfo)>,
+}
+
+impl CompareReport {
+    /// Name the paths the scans left out, except the ones these options leave
+    /// out anyway: the user asked for those.
+    pub fn with_left_out(
+        mut self,
+        paths: impl IntoIterator<Item = (String, Option<bool>)>,
+        options: &CompareOptions,
+    ) -> Self {
+        let excludes = options.excludes_or_everything();
+        let backup_dir = options.parsed_backup_dir().ok().flatten();
+        self.left_out = paths
+            .into_iter()
+            .filter(|(path, is_dir)| {
+                // A link of unknown type is left out by a rule for either.
+                let kinds: &[bool] = match is_dir {
+                    Some(true) => &[true],
+                    Some(false) => &[false],
+                    None => &[false, true],
+                };
+                !kinds.iter().any(|&is_dir| {
+                    options.leaves_out(&excludes, backup_dir.as_ref(), path, path, is_dir)
+                })
+            })
+            .map(|(path, _)| path)
+            .collect();
+        self.left_out.sort();
+        self.left_out.dedup();
+        self
+    }
 }
 
 fn default_error_correction_pct() -> u32 {
@@ -1690,6 +1728,7 @@ pub async fn sync_tree_core(
         opts.direction,
         SyncDirection::Download | SyncDirection::Both
     ) {
+        let sink = &mut ScannedLocalsSink::new(sink, local_root, &locals, &remotes);
         for remote_entry in &remotes {
             if !seen_remote.insert(remote_entry.rel_path.clone()) {
                 continue;
@@ -1813,6 +1852,7 @@ pub async fn sync_tree_core(
                                 local_root,
                                 opts.scan.local_access.as_deref(),
                                 &local_entry.rel_path,
+                                local_entry.seen(),
                                 opts.delta_policy,
                                 opts.dry_run,
                                 sink,
@@ -2457,6 +2497,8 @@ async fn verify_repair_sync_ec_after_download(
     options: &SyncErrorCorrectionOptions,
     local_access: Option<&crate::sync_core::access::LocalAccessScope>,
 ) -> Option<SyncEcStatus> {
+    // The file of the download is in place, by whichever way it came.
+    crate::providers::seen_local::landed(Path::new(local_path));
     if !options.enabled() {
         return None;
     }
@@ -2494,6 +2536,11 @@ async fn verify_repair_sync_ec_after_download(
             return Some(SyncEcStatus::VerifyFailed);
         }
     };
+    // The repair makes it the server's file again: one the user saved while the
+    // sidecar was on its way is not damaged, and stays.
+    if crate::providers::seen_local::check(Path::new(local_path)).is_err() {
+        return Some(SyncEcStatus::VerifyFailed);
+    }
     match verify_repair_sync_file_streamed(
         rel,
         &expected_sha256,
@@ -2507,6 +2554,7 @@ async fn verify_repair_sync_ec_after_download(
                 rel,
                 recovered_shards
             );
+            crate::providers::seen_local::repaired(Path::new(local_path));
             Some(SyncEcStatus::Repaired)
         }
         Err(e) => {
@@ -2743,6 +2791,65 @@ pub(crate) async fn perform_upload(
     }
 }
 
+/// The sink of a run that also holds what its scan saw at the destination of
+/// every file the server lists: a file saved while the run goes on is not
+/// replaced (see [`crate::providers::seen_local`]). What is held for a file ends
+/// when its download is done, repair included, not with the run: another
+/// download of that file may replace what this one left, and nothing saved after.
+pub(crate) struct ScannedLocalsSink<'a> {
+    sink: &'a mut dyn SyncProgressSink,
+    held: std::collections::HashMap<String, crate::providers::seen_local::Expectation>,
+}
+
+impl<'a> ScannedLocalsSink<'a> {
+    pub(crate) fn new(
+        sink: &'a mut dyn SyncProgressSink,
+        local_root: &str,
+        locals: &[crate::sync_core::LocalEntry],
+        remotes: &[crate::sync_core::RemoteEntry],
+    ) -> Self {
+        use crate::providers::seen_local::{expect, ScannedLocals};
+        let seen = ScannedLocals::new(locals.iter().map(|entry| {
+            let file = (entry.size, entry.mtime.as_deref());
+            (entry.rel_path.as_str(), file)
+        }));
+        let held = remotes
+            .iter()
+            .filter(|remote| validate_relative_path(&remote.rel_path).is_ok())
+            .map(|remote| {
+                let local_path = join_clean(local_root, &remote.rel_path);
+                let expected = expect(Path::new(&local_path), seen.at(&remote.rel_path));
+                (remote.rel_path.clone(), expected)
+            })
+            .collect();
+        Self { sink, held }
+    }
+}
+
+impl SyncProgressSink for ScannedLocalsSink<'_> {
+    fn on_phase(&mut self, phase: SyncPhase) {
+        self.sink.on_phase(phase);
+    }
+    fn on_file_start(
+        &mut self,
+        rel: &str,
+        total: u64,
+        op: &'static str,
+        decision_policy: DeltaPolicy,
+    ) {
+        self.sink.on_file_start(rel, total, op, decision_policy);
+    }
+    fn on_file_progress(&mut self, rel: &str, sent: u64, total: u64) {
+        self.sink.on_file_progress(rel, sent, total);
+    }
+    fn on_file_done(&mut self, rel: &str, outcome: &FileOutcome) {
+        if matches!(outcome, FileOutcome::Downloaded { .. }) {
+            self.held.remove(rel);
+        }
+        self.sink.on_file_done(rel, outcome);
+    }
+}
+
 // download_segments is a runtime-configuration parameter (set by the
 // caller's segments preset), distinct from the transfer descriptor in
 // SyncTransferSpec. Folding it into the spec would conflate runtime
@@ -2787,6 +2894,13 @@ pub(crate) async fn perform_download(
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
     if let Some(parent) = Path::new(&local_path).parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+
+    // The run stated what its scan saw there ([`ScannedLocalsSink`]).
+    if let Err(kept) = crate::providers::seen_local::check(Path::new(&local_path)) {
+        return FileOutcome::Failed {
+            error: kept.to_string(),
+        };
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
@@ -3156,10 +3270,13 @@ pub(crate) async fn perform_remote_delete(
     }
 }
 
+/// `seen` is what the scan recorded at `rel`: the deletes run after every
+/// transfer, and a file saved since is kept.
 pub(crate) fn perform_local_delete(
     local_root: &str,
     local_access: Option<&crate::sync_core::access::LocalAccessScope>,
     rel: &str,
+    seen: crate::providers::seen_local::SeenLocal,
     decision_policy: DeltaPolicy,
     dry_run: bool,
     sink: &mut dyn SyncProgressSink,
@@ -3173,6 +3290,11 @@ pub(crate) fn perform_local_delete(
     }
     let path = join_clean(local_root, rel);
     authorize_sync_io!(local_access, local_root, rel);
+    if let Err(kept) = crate::providers::seen_local::unchanged(Path::new(&path), seen.into()) {
+        return FileOutcome::Failed {
+            error: kept.to_string(),
+        };
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => FileOutcome::Deleted {
             ec_sidecar_status: None,
@@ -6933,6 +7055,7 @@ pub fn classify_with_summary(
         summary,
         modify_window: options.modify_window,
         mirrored,
+        left_out: Vec::new(),
         identical_local_files,
     }
 }
@@ -7586,8 +7709,13 @@ fn ipc_error_parts(command: &str, error: &IpcError) -> (String, String) {
             // Classified as the page reads it, with its colon: the bare word
             // is no refusal (`is_target_changed_text`), and would be read as
             // a generic, retryable failure.
-            let info = classify_sync_error(&format!("{marker}: "), None);
+            let info = if *marker == crate::providers::seen_local::MARKER {
+                classify_sync_error(crate::providers::seen_local::CHANGED, None)
+            } else {
+                classify_sync_error(&format!("{marker}: "), None)
+            };
             let human = match *marker {
+                crate::providers::seen_local::MARKER => crate::providers::seen_local::CHANGED,
                 "CONNECTION_CHANGED" => "The connection changed; reconnect and compare again",
                 _ => kind_message(&info.kind),
             };
@@ -7699,6 +7827,16 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
     if crate::providers::types::is_target_changed_text(raw) {
         return SyncErrorInfo {
             kind: SyncErrorKind::Auth,
+            message: raw.to_string(),
+            retryable: false,
+            file_path: file_path.map(|s| s.to_string()),
+        };
+    }
+    // The saved file stays until a new comparison: the same download is refused
+    // again.
+    if raw.contains(crate::providers::seen_local::CHANGED) {
+        return SyncErrorInfo {
+            kind: SyncErrorKind::Unknown,
             message: raw.to_string(),
             retryable: false,
             file_path: file_path.map(|s| s.to_string()),
@@ -8159,6 +8297,11 @@ pub struct SyncJournalEntry {
     /// When an upload ended, for the same reason: the index dates it with this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_at: Option<String>,
+    /// What the comparison saw where this entry writes on this computer: a
+    /// resumed run has no comparison, and keeps a file saved since that one.
+    /// No size: no file. Absent (older journals): the comparison is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_destination: Option<crate::providers::seen_local::SeenLocalParam>,
 }
 
 /// Persistent transfer journal for checkpoint/resume
@@ -8199,6 +8342,10 @@ pub struct SyncJournal {
     pub remote_dirs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_dirs: Option<Vec<String>>,
+    /// What the comparison left out ([`CompareReport::left_out`]): a resumed
+    /// run has no comparison, and names it in its result all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<String>>,
     /// Sync direction
     pub direction: CompareDirection,
     /// Retry policy used
@@ -8237,6 +8384,7 @@ impl SyncJournal {
             ec_max_file_size: None,
             remote_dirs: None,
             local_dirs: None,
+            left_out: None,
             direction,
             retry_policy,
             verify_policy,
@@ -11206,6 +11354,36 @@ mod narrow_tests {
             assert_eq!(out, !compared.contains(*path), "{path}");
         }
         assert_eq!(compared.len(), 2);
+    }
+
+    /// Requested 275: the report names what the scans left out, but not what
+    /// the user's own settings leave out, whichever type a link stands for.
+    #[test]
+    fn a_report_names_what_was_left_out_except_what_the_settings_exclude() {
+        let options = CompareOptions {
+            exclude_patterns: vec!["cache".into(), "*.log".into()],
+            backup_dir: Some("backup".into()),
+            ..CompareOptions::default()
+        };
+        let left_out = [
+            ("photos", None),
+            ("cache", None),
+            ("debug.log", None),
+            ("backup", Some(true)),
+            ("album/link", Some(false)),
+        ]
+        .map(|(path, is_dir)| (path.to_string(), is_dir));
+        let report = classify_with_summary(HashMap::new(), HashMap::new(), &options, None)
+            .with_left_out(left_out, &options);
+        assert_eq!(report.left_out, ["album/link", "photos"]);
+        assert!(report.differences.is_empty(), "never a difference");
+        let sent = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent["left_out"][0], "album/link");
+        let clean = classify_with_summary(HashMap::new(), HashMap::new(), &options, None);
+        assert!(serde_json::to_value(&clean)
+            .unwrap()
+            .get("left_out")
+            .is_none());
     }
 
     #[test]
@@ -14345,6 +14523,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         let mut value = serde_json::to_value(&journal).unwrap();
         assert_eq!(value["resume_safe"], false);
@@ -14368,6 +14547,111 @@ mod tests {
         value.as_object_mut().unwrap().remove("resume_safe");
         let legacy: SyncJournal = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.resume_safe, None);
+    }
+
+    /// What the comparison left out comes back from the disk, and a journal
+    /// signed before that field stays as it was: read, checked and written
+    /// again, it carries no trace of it and its signature holds.
+    #[test]
+    fn a_journal_keeps_what_was_left_out_and_an_older_signature_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let holds = || {
+            let key = journal_signing_key_in(dir.path(), "/local", "/remote").unwrap();
+            verify_journal_signature_in(dir.path(), "/local", "/remote", &key).unwrap()
+        };
+        let load = || {
+            load_sync_journal_in(dir.path(), "/local", "/remote")
+                .unwrap()
+                .unwrap()
+        };
+        let path = dir.path().join(journal_filename("/local", "/remote"));
+        let mut older = serde_json::to_value(SyncJournal::new(
+            "/local".into(),
+            "/remote".into(),
+            CompareDirection::Bidirectional,
+            RetryPolicy::default(),
+            VerifyPolicy::default(),
+        ))
+        .unwrap();
+        assert!(older.as_object_mut().unwrap().remove("left_out").is_none());
+        save_sync_journal_in(dir.path(), &serde_json::from_value(older).unwrap()).unwrap();
+        for written in ["once", "again"] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("left_out"), "{written}: {text}");
+            assert_eq!(serde_json::to_string(&load()).unwrap(), text, "{written}");
+            assert!(holds(), "{written}");
+            assert_eq!(load().left_out, None, "{written}");
+            save_sync_journal_in(dir.path(), &load()).unwrap();
+        }
+
+        let mut journal = load();
+        journal.left_out = Some(vec!["album/link".into(), "photos".into()]);
+        for _ in 0..2 {
+            save_sync_journal_in(dir.path(), &journal).unwrap();
+            assert!(holds());
+            journal = load();
+            assert_eq!(
+                journal.left_out.as_deref().unwrap(),
+                ["album/link", "photos"]
+            );
+        }
+    }
+
+    /// The journal keeps what the comparison saw as the page sends it, "no
+    /// file" apart from "not known". One written before that field reads, has
+    /// entries to resume, and is written back, so signed, as it was.
+    #[test]
+    fn a_journal_keeps_what_the_comparison_saw_and_an_older_one_still_reads() {
+        use crate::providers::seen_local::{Compared, SeenLocal};
+        let mut journal = SyncJournal::new(
+            "/local".into(),
+            "/remote".into(),
+            CompareDirection::Bidirectional,
+            RetryPolicy::default(),
+            VerifyPolicy::default(),
+        );
+        let entry = serde_json::json!({
+            "relative_path": "a.txt", "action": "download", "status": "pending", "attempts": 0,
+            "last_error": null, "verified": null, "bytes_transferred": 0,
+        });
+        let mut with_file = entry.clone();
+        with_file["seen_destination"] = serde_json::json!({ "size": 3, "modifiedMs": 1500 });
+        let mut respelled = with_file.clone();
+        respelled["seen_destination"]["foundAs"] = "A.txt".into();
+        let mut with_none = entry.clone();
+        with_none["seen_destination"] = serde_json::json!({ "size": null, "modifiedMs": null });
+        for value in [&with_file, &with_none, &entry, &respelled] {
+            journal
+                .entries
+                .push(serde_json::from_value(value.clone()).unwrap());
+        }
+        let text = serde_json::to_string(&journal).unwrap();
+        let read: SyncJournal = serde_json::from_str(&text).unwrap();
+        let seen: Vec<Option<Compared>> = read
+            .entries
+            .iter()
+            .map(|entry| entry.seen_destination.clone().map(Compared::from))
+            .collect();
+        let file = SeenLocal::File {
+            size: 3,
+            modified_ms: Some(1500),
+        };
+        let expected: [Option<Compared>; 3] =
+            [Some(file.into()), Some(SeenLocal::Absent.into()), None];
+        assert_eq!(seen[..3], expected, "{text}");
+        assert_eq!(serde_json::to_value(&read.entries[0]).unwrap(), with_file);
+        assert_eq!(serde_json::to_value(&read.entries[3]).unwrap(), respelled);
+
+        journal.entries.pop();
+        journal.entries.drain(..2);
+        let older = serde_json::to_string(&journal).unwrap();
+        assert!(!older.contains("seen_destination"), "{older}");
+        let read: SyncJournal = serde_json::from_str(&older).unwrap();
+        assert!(read.has_resumable_entries());
+        assert_eq!(
+            sign_journal(&read, b"test-secret").unwrap(),
+            sign_journal(&journal, b"test-secret").unwrap()
+        );
     }
 
     #[test]
@@ -14401,6 +14685,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         assert!(journal.has_resumable_entries());
         let old_wire = serde_json::to_string(&journal).unwrap();
@@ -14460,6 +14745,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
@@ -14483,6 +14769,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         assert_eq!(journal.count_by_status(&JournalEntryStatus::Completed), 1);
         assert_eq!(journal.count_by_status(&JournalEntryStatus::Failed), 1);
@@ -18839,6 +19126,7 @@ mod sync_intent_tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
 
         let mut base = SyncIndex::new("/local".into(), "/remote".into());

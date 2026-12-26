@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} saat",
             "intervalHoursMany": "{count} saat",
             "resumeNeedsCompare": "Kesintiye uğrayan bu eşitleme güvenle sürdürülemez. Eşitlemeden önce yeni bir karşılaştırma yapın.",
-            "planStaleAfterBatch": "Bu plan hesaplandıktan sonra başka bir dosya işlemi tamamlandı. Eşitlemeden önce yeni bir karşılaştırma yapın."
+            "planStaleAfterBatch": "Bu plan hesaplandıktan sonra başka bir dosya işlemi tamamlandı. Eşitlemeden önce yeni bir karşılaştırma yapın.",
+            "leftOut": "Eşitlenmedi, her iki tarafta da olduğu gibi bırakıldı: {count}. Her biri bir sembolik bağlantı, okunamayan bir yol veya sunucuda birden fazla kez bulunan bir addır."
         },
         "ui": {
             "syncing": "Senkronize ediliyor...",

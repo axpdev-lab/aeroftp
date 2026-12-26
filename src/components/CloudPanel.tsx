@@ -23,6 +23,7 @@ import { WatcherStatus } from './WatcherStatus';
 import { SelectiveSyncTree } from './Sync/SelectiveSyncTree';
 import { VersionBrowser } from './Sync/VersionBrowser';
 import { CloudPairsEditor } from './CloudPairsEditor';
+import type { CloudPathPair } from '../types';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
 import { ConfirmOverlay } from './common/ConfirmOverlay';
 import { MODAL_Z } from '../utils/modalLayers';
@@ -177,6 +178,8 @@ const CloudDashboard: React.FC<{
     status: CloudSyncStatus;
     /** Paused, with the transfers of the running cycle still ending. */
     stopping?: boolean;
+    /** The last scan left something out: no green check, nor "Synced". */
+    leftOut?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
     /** A Pause, Resume or Disable is in flight: the three wait for it. */
@@ -187,7 +190,7 @@ const CloudDashboard: React.FC<{
     onSettings: () => void;
     onManagePairs: () => void;
     settingsDisabled?: boolean;
-}> = ({ config, status, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -245,7 +248,7 @@ const CloudDashboard: React.FC<{
             case 'paused': return <Pause size={24} />;
             case 'has_conflicts': return <AlertCircle size={24} />;
             case 'error': return <X size={24} />;
-            default: return <Check size={24} />;
+            default: return leftOut ? <AlertCircle size={24} /> : <Check size={24} />;
         }
     };
 
@@ -256,14 +259,14 @@ const CloudDashboard: React.FC<{
             case 'paused': return t('cloud.paused');
             case 'has_conflicts': return t('cloud.conflictsCount', { count: status.count ?? 0 });
             case 'error': return status.message || t('cloud.error');
-            default: return `${t('cloud.synced')} ${formatLastSync(config.last_sync)}`;
+            default: return `${leftOut ? `${t('cloud.lastSync')}:` : t('cloud.synced')} ${formatLastSync(config.last_sync)}`;
         }
     };
 
     return (
         <div className="cloud-dashboard">
             <div className="dashboard-header">
-                <div className={`status-indicator status-${status.type}`}>
+                <div className={`status-indicator status-${status.type === 'idle' && leftOut ? 'has_conflicts' : status.type}`}>
                     {getStatusIcon()}
                 </div>
                 <div className="status-info">
@@ -362,7 +365,7 @@ const CloudDashboard: React.FC<{
                     <button
                         onClick={onPause}
                         className="px-4 py-2 text-sm rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors flex items-center gap-1.5 border border-gray-300 dark:border-gray-600 disabled:opacity-50 disabled:cursor-not-allowed"
-                        disabled={lifecycleBusy || status.type === 'not_configured' || status.type === 'error'}
+                        disabled={lifecycleBusy || status.type === 'not_configured'}
                     >
                         <Pause size={16} /> {t('cloud.pause')}
                     </button>
@@ -374,6 +377,30 @@ const CloudDashboard: React.FC<{
             </div>
         </div>
     );
+};
+
+/**
+ * Whether `scope`, the `review_scope` of a cycle (its profile and folders, see
+ * `CloudService::completion_payload`), is of one of `setups`. The cycle of a
+ * setup saved with a `~/docs` or a `docs` folder, which are both under the login
+ * folder, names the one it opened, `/home/u/docs`.
+ * The profile id tells two setups apart only where both have one.
+ */
+const isScopeOf = (
+    scope: string,
+    setups: { server_profile_id?: string | null; server_profile: string; local_folder: string; remote_folder: string }[],
+): boolean => {
+    let named: unknown;
+    try { named = JSON.parse(scope); } catch { return true; }
+    if (!Array.isArray(named)) return true;
+    const [profileId, profile, local, remote] = named;
+    const opened = (folder: string): boolean => {
+        const below = folder.replace(/^(~|\.)(?=\/|$)/u, '').replace(/^\/+|\/+$/gu, '');
+        return !folder.startsWith('/') && String(remote).replace(/\/+$/u, '').endsWith(below && `/${below}`);
+    };
+    return setups.some(setup => (!setup.server_profile_id || !profileId || setup.server_profile_id === profileId)
+        && setup.server_profile === profile && setup.local_folder === local
+        && (setup.remote_folder === remote || opened(setup.remote_folder)));
 };
 
 // Main CloudPanel Component
@@ -398,6 +425,14 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const reviewFiles = Object.values(reviewByScope).flat();
     const [errorsByScope, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
+    // No cycle of a pair that is gone, or of the setup before, clears what its
+    // last one reported.
+    const keepScopes = (keep: (scope: string) => boolean) => {
+        const kept = <T,>(previous: Record<string, T>): Record<string, T> =>
+            Object.fromEntries(Object.entries(previous).filter(([scope]) => keep(scope)));
+        setReviewByScope(kept);
+        setErrorsByScope(kept);
+    };
     // Why the last Resume or Disable was refused, with the name of the action.
     // Not the status, which the next cycle replaces and which would hide
     // Resume while paused.
@@ -518,13 +553,16 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         loadConfig();
     }, []);
 
-    // A reopened panel reads what changed while it was closed; closing drops
-    // the replies still in flight.
-    const openedOnce = useRef(false);
+    // An opened panel reads what changed while it was closed, the first time
+    // too: the app mounts it closed when it starts, and cycles run before it
+    // is opened. A panel mounted open has the load above. Closing drops the
+    // replies still in flight.
+    const mounted = useRef(false);
     useEffect(() => {
+        const loadedByMount = !mounted.current;
+        mounted.current = true;
         if (!isOpen) return;
-        if (openedOnce.current) void loadConfig(true);
-        openedOnce.current = true;
+        if (!loadedByMount) void loadConfig(true);
         return () => { latestRead.current += 1; };
     }, [isOpen]);
 
@@ -540,7 +578,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         if (result.review_scope !== undefined) {
             const scope = result.review_scope;
             setReviewByScope(previous => {
-                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review);
+                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out);
                 const kept = result.review_inventory_complete ? [] : (previous[scope] ?? []);
                 const byPath = new Map(kept.map(entry => [entry.path, entry]));
                 incoming.forEach(entry => byPath.set(entry.path, entry));
@@ -561,8 +599,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 `Synced: ↑${result.uploaded} ↓${result.downloaded} files`
             );
         }
-        // A background sync moved last_sync too; a closed panel reads it when
-        // it opens again.
+        // The cycle saved a new last_sync. A closed panel reads it when opened.
         if (isOpen) void loadConfig(true);
     });
 
@@ -654,9 +691,18 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const disowned = () => superseded() || installed !== configGeneration.current;
             // Pair-specific settings own Update whenever pairs exist. Failure
             // to read them must not expose an ineffective legacy checkbox.
-            const pairs = await invoke<{ pairs: unknown[] }>('get_cloud_pairs_config').catch(() => null);
+            const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config').catch(() => null);
             if (disowned()) return;
             setHasCloudPairs(pairs ? pairs.pairs.length > 0 : null);
+            if (pairs) {
+                // With pairs the background syncs them, and Sync Now still
+                // syncs the configuration.
+                const setups = [cfg, ...pairs.pairs.map(pair => ({
+                    server_profile_id: pair.server_profile_id, server_profile: pair.server_profile,
+                    local_folder: pair.local_path, remote_folder: pair.remote_path,
+                }))];
+                keepScopes(scope => isScopeOf(scope, setups));
+            }
 
             if (cfg.enabled) {
                 const sts = await invoke<CloudSyncStatus>('get_cloud_status');
@@ -700,7 +746,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const result = await invoke<string>('trigger_cloud_sync');
             logger.debug('Sync result:', result);
             if (asked !== configIdentity.current) return;
-            setStatus({ type: 'idle' });
+            // The cycle's own events say how it ended: conflicts and errors stay.
+            setStatus(prev => prev.type === 'syncing' ? { type: 'idle' } : prev);
             // Reload config to update last_sync: a refresh, not a new
             // configuration: an open settings draft must survive it.
             loadConfig(true);
@@ -774,6 +821,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             await invoke('disable_aerocloud');
             if (asked !== configIdentity.current) return;
             replaceConfig(null);
+            keepScopes(() => false);
             setStatus({ type: 'not_configured' });
             logger.debug('AeroCloud disabled');
         } catch (error) {
@@ -1206,6 +1254,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudDashboard
                     config={config}
                     status={status}
+                    leftOut={reviewFiles.some(entry => entry.left_out)}
                     stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}

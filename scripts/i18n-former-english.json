@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "79da164d3d4b575b7a21635ac915a93440c2ec0170ca1676c36f17d12e6032be",
+    "enHash": "65a003348f60b2e5aec9c2017e6b70eacc102cfa2bddf2ceeb8be08cc096984e",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -782,6 +782,9 @@
         ],
         "syncPanel.canaryDryRun": [
             "Nothing is transferred: this previews what a full sync would do, computed from the sample (similar to rclone --dry-run)."
+        ],
+        "syncPanel.leftOut": [
+            "Not synced, left as they are on both sides: {count}. Each is a symbolic link, or a path that could not be read."
         ],
         "syncPanel.maniacWarningBody": [
             "No journal. No verification. No retry. Maximum raw speed. If something fails, it's gone. A full verification scan will run after sync completes."

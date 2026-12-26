@@ -295,7 +295,7 @@ describe('remoteSyncRunner on a native bulk', () => {
     it('captures local state before uploading a lone file without scan mtime', async () => {
         const order: string[] = [];
         const h = harness({
-            get_file_properties: () => { order.push('read'); return { size: 7, modified: '2026-10-25T01:00:00' }; },
+            get_file_properties: () => { order.push('read'); return { size: 7, modified: '2026-10-25T01:00:00Z' }; },
             provider_upload_file: () => order.push('write'),
         });
         await runRemoteSync(files(1, 'upload').map((f) => ({ ...f, mtime: null })),
@@ -518,7 +518,7 @@ it('never dispatches a bulk before its write-ahead checkpoint is persisted', asy
 it('preserves the acknowledged upload local timestamp in an index-writing resume', async () => {
     let current = true;
     const first = harness({
-        get_file_properties: () => ({ size: 1024, modified: '2026-11-11T01:02:03' }),
+        get_file_properties: () => ({ size: 1024, modified: '2026-11-11T01:02:03Z' }),
         provider_sync_transfer_bulk: args => { current = false; return (args!.items as BulkItem[]).map(() => ({ status: 'completed' })); },
     });
     first.deps.writeIndex = true;
@@ -546,7 +546,7 @@ it.each(['upload', 'download'] as const)('requires a fresh compare before an unp
     // The local file now contains a same-size user edit; a signed journal's
     // ownership proof alone is no content proof. Do not generate stale parity
     // or repair over that edit, even when size/mtime happen to match.
-    const resumed = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-12T00:00:00' }) }, undefined, first.intentFixture);
+    const resumed = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-12T00:00:00Z' }) }, undefined, first.intentFixture);
     await expect(runRemoteSync(filesFromJournal(journal), { remote: [], local: [] }, settings, {}, { ...resumed.deps, resumeJournal: journal })).rejects.toThrow('SYNC_RESUME_NEEDS_COMPARE');
     expect(resumed.calls).toHaveLength(0);
 });
@@ -579,14 +579,14 @@ it.each([true, false])('stops all dispatch when an archive checkpoint rejects (b
 
 it('never adopts a same-size edited acknowledged download as the synced index baseline', async () => {
     let current = true;
-    const first = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-11T00:00:00' }),
+    const first = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-11T00:00:00Z' }),
         provider_sync_transfer_bulk: args => { current = false; return (args!.items as BulkItem[]).map(() => ({ status: 'completed' })); } });
     first.deps.writeIndex = true;
     first.deps.remoteTarget!.assertCurrent = () => { if (!current) throw new Error('CONNECTION_CHANGED: the remote target changed'); };
     await runRemoteSync(files(3, 'download').map(file => ({ ...file, mtime: null })), { remote: [], local: [] }, config({ verifyPolicy: 'size_only' }), {}, first.deps);
     const journal = structuredClone(first.journal());
     expect(journal.entries.every(entry => entry.local_modified === '2026-11-11T00:00:00Z')).toBe(true);
-    const resumed = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-12T00:00:00' }), verify_local_transfer: () => ({ passed: true }) }, undefined, first.intentFixture);
+    const resumed = harness({ get_file_properties: () => ({ size: 1024, modified: '2026-11-12T00:00:00Z' }), verify_local_transfer: () => ({ passed: true }) }, undefined, first.intentFixture);
     resumed.deps.writeIndex = true;
     await expect(runRemoteSync(filesFromJournal(journal), { remote: [], local: [] }, config({ verifyPolicy: 'size_only' }), {}, { ...resumed.deps, resumeJournal: journal })).rejects.toThrow('SYNC_RESUME_NEEDS_COMPARE');
     expect(resumed.of('save_sync_index_cmd')).toHaveLength(0);

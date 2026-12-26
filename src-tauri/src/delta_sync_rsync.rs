@@ -546,7 +546,7 @@ impl ClassicFallbackStage {
                 )
             },
         )?;
-        std::fs::rename(&self.staged, &self.target)
+        crate::providers::seen_local::publish(&self.staged, &self.target)
             .map_err(|e| format!("publish {}: {e}", self.target.display()))?;
         Ok((warnings, carried))
     }

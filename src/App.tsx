@@ -114,6 +114,8 @@ interface ConnectedRemoteRunOptions {
    * value when the launch is asked for.
    */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /**
    * E1, E3, P1, and #1561's target binding: the connection the plan's
    * comparison was taken on, captured by `openAeroSync`
@@ -177,6 +179,8 @@ interface LocalLocalRunOptions {
   maniac?: boolean;
   /** As in `ConnectedRemoteRunOptions`. */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /** The folders the plan was compared on: the left one (source) and the
    *  right one (destination). The run acts on these, never on the panels'
    *  folders at launch, which may have moved since. */
@@ -1470,6 +1474,7 @@ const App: React.FC = () => {
   const [remoteSyncResult, setRemoteSyncResult] = useState<{
     report: SyncRunReport;
     localLocal: boolean;
+    leftOut?: string[];
   } | null>(null);
   const remoteSyncRunningRef = useRef(false);
   const syncPreflightPendingRef = useRef<symbol | null>(null);
@@ -15021,7 +15026,7 @@ const App: React.FC = () => {
               progressId: scanProgressId,
             });
             // Both sides are local: local_info = left, remote_info = right.
-            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window);
+            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window, report.left_out);
           } catch (err) {
             // Stopped from the dialog, which already shows it as stopped.
             if (isCompareCancelled(err)) return;
@@ -15170,7 +15175,7 @@ const App: React.FC = () => {
             isProviderConn ? 'provider_compare_directories' : 'compare_directories',
             compareArgs,
           );
-          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window);
+          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window, report.left_out);
         } catch (err) {
           // Stopped from the dialog, which already shows it as stopped.
           if (isCompareCancelled(err)) return;
@@ -15321,6 +15326,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15386,6 +15395,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       uploadLimitKbps: readLimit('aerosync.bandwidth.upload'),
       downloadLimitKbps: readLimit('aerosync.bandwidth.download'),
       // GAP-9a: Maniac drops the journal and runs a post-sync verify sweep.
@@ -15472,7 +15482,7 @@ const App: React.FC = () => {
             { invoke, deltaStats, resumeJournal: opts.resumeJournal, writeIndex: true,
               remoteTarget: { epoch, assertCurrent: checkTarget, ownerBinding } },
           ));
-          setRemoteSyncResult({ report, localLocal: false });
+          setRemoteSyncResult({ report, localLocal: false, leftOut: opts.leftOut });
           if (!report.cancelled && (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0)) {
             const refreshController = new AbortController();
             syncRefreshAbortRef.current = refreshController;
@@ -15652,6 +15662,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15689,6 +15703,7 @@ const App: React.FC = () => {
       versionedBackup: opts.versionedBackup ?? null,
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
+      leftOut: opts.leftOut,
       // Maniac drops the journal and runs a post-sync verify sweep.
       journalEnabled: !opts.maniac,
       postSyncVerification: opts.maniac === true,
@@ -15711,7 +15726,7 @@ const App: React.FC = () => {
           },
           { invoke, resumeJournal: opts.resumeJournal, writeIndex: true },
         ));
-        setRemoteSyncResult({ report, localLocal: true });
+        setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
           await loadLocalFiles(currentLocalPath);
           await loadLocalFiles2(currentLocalPath2);
@@ -15742,11 +15757,12 @@ const App: React.FC = () => {
     // case (via the `isLocalLocal` mode) instead of the flat name-staging
     // dance, which could not address files inside subdirectories.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'local_to_remote',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15757,7 +15773,7 @@ const App: React.FC = () => {
     // runner so nested files land in the right subdirs.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the left side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'local_to_remote' : 'remote_to_local',
@@ -15765,6 +15781,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15785,11 +15802,12 @@ const App: React.FC = () => {
     // GAP-10 — local-local mirror flowing the other way: source = the right
     // panel, destination = the left.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'remote_to_local',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15799,7 +15817,7 @@ const App: React.FC = () => {
     // visual right side, destination = the left side.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the right side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'remote_to_local' : 'local_to_remote',
@@ -15807,6 +15825,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15844,6 +15863,7 @@ const App: React.FC = () => {
         retryPolicy: journal.retry_policy,
         versionedBackup: journal.backup_dir ? { dir: journal.backup_dir } : null,
         resumeJournal: journal,
+        leftOut: journal.left_out,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15857,6 +15877,7 @@ const App: React.FC = () => {
       errorCorrection: journal.ec_enabled ? { enabled: true, pct: journal.ec_pct ?? 0,
         ...(journal.ec_max_file_size != null ? { maxFileSize: journal.ec_max_file_size } : {}) } : null,
       resumeJournal: journal,
+      leftOut: journal.left_out,
       profileId: context.activeProfileId,
       requestedConnection,
     });
@@ -15940,6 +15961,7 @@ const App: React.FC = () => {
         versionedBackup: runtime.versionedBackup,
         maniac: runtime.speedMode === 'maniac',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15977,6 +15999,7 @@ const App: React.FC = () => {
           // P3: thread EC (only populated for backup preset from Plan tab)
           errorCorrection: runtime.errorCorrection,
           planBatchGeneration: context.batchGeneration,
+          leftOut: context.compareResult?.leftOut,
           requestedConnection,
         });
       };
@@ -22339,6 +22362,7 @@ const App: React.FC = () => {
         <RemoteSyncResultDialog
           report={remoteSyncResult?.report ?? null}
           localLocal={remoteSyncResult?.localLocal ?? false}
+          leftOut={remoteSyncResult?.leftOut}
           onClose={() => setRemoteSyncResult(null)}
         />
 

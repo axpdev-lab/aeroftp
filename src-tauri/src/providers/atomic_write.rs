@@ -13,6 +13,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::multi_thread::RangeSourceFingerprint;
+use super::types::ProviderError;
 
 /// Global flag: when true, skip .aerotmp and write directly to the final path.
 /// Set via `set_inplace_mode(true)` from the CLI when --inplace is passed.
@@ -2769,13 +2770,6 @@ async fn settle_inplace_opens_warning_after(path: &Path, warning: std::time::Dur
     }
 }
 
-/// Opens `path` to write it whole (created, truncated), counted for
-/// [`settle_inplace_opens`]: for a provider that writes its download at the
-/// final name itself.
-pub(crate) async fn open_to_write_whole(path: &Path) -> std::io::Result<tokio::fs::File> {
-    inplace_open::open(path).await
-}
-
 /// The in-place opens in flight ([`settle_inplace_opens`]): each counted from
 /// before its blocking task starts until the open returns in it.
 mod inplace_open {
@@ -2821,11 +2815,13 @@ mod inplace_open {
             let _counted = counted;
             #[cfg(test)]
             delay::wait(&path);
-            std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&path)
+                .open(&path)?;
+            crate::providers::seen_local::written_in_place(&path);
+            Ok::<_, std::io::Error>(file)
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -2958,12 +2954,12 @@ impl AtomicFile {
             return Ok(());
         }
         let key = self.settlement_key.clone();
+        let publication = super::seen_local::Publication::of(&self.final_path);
         part_settlement::finish(key, async move {
             self.file.may_publish(&self.temp_path)?;
-            rename_off_runtime(&self.temp_path, &self.final_path).await?;
-            self.committed = true;
-            drop(self);
-            Ok(())
+            let temp = self.temp_path.clone();
+            let close = |mut writer: Self| writer.committed = true;
+            rename_off_runtime(temp, publication, self, close).await.0
         })
         .await
     }
@@ -2974,16 +2970,32 @@ impl AtomicFile {
     }
 }
 
-/// `fs::rename`, which a test can hold by the name `to`.
-async fn rename_off_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || {
+/// The rename that ends a commit, then `close`, which ends the hold of `writer` on
+/// the file, as one step. A rename that did not run gives the writer back.
+/// `publication` was made before the commit became one that a dropped await does
+/// not stop.
+async fn rename_off_runtime<W: Send + 'static>(
+    from: PathBuf,
+    publication: super::seen_local::Publication,
+    writer: W,
+    close: fn(W),
+) -> (std::io::Result<()>, Option<W>) {
+    let step = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        inplace_open::delay::wait(&to);
-        std::fs::rename(from, to)
-    })
-    .await
-    .map_err(std::io::Error::other)?
+        hold_in_tests(publication.path());
+        let mut writer = Some(writer);
+        let published =
+            publication.publish_and_close(&from, || writer.take().into_iter().for_each(close));
+        (published, writer)
+    });
+    step.await
+        .unwrap_or_else(|stopped| (Err(std::io::Error::other(stopped)), None))
+}
+
+/// Where a test can hold a publication that waits for its turn, by its path.
+#[cfg(test)]
+pub(super) fn hold_in_tests(path: &Path) {
+    inplace_open::delay::wait(path);
 }
 
 /// Write a whole downloaded body to `final_path`, which keeps what it held
@@ -2993,6 +3005,57 @@ pub async fn write_whole(final_path: &str, bytes: &[u8]) -> Result<(), std::io::
     let mut atomic = AtomicFile::new(final_path).await?;
     atomic.write_all(bytes).await?;
     atomic.commit().await
+}
+
+/// [`write_whole`] for a copy of the open file `reader`, `total` bytes long: a
+/// read that breaks off half way leaves the user's file as it was too.
+pub(crate) async fn write_from(
+    mut reader: fs::File,
+    final_path: &str,
+    total: u64,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), ProviderError> {
+    if !inplace_active() {
+        refuse_own_source(&reader, Path::new(final_path)).await?;
+    }
+    let mut atomic = AtomicFile::new(final_path).await?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        atomic.write_all(&buf[..n]).await?;
+        done += n as u64;
+        if let Some(ref cb) = on_progress {
+            cb(done, total);
+        }
+    }
+    Ok(atomic.commit().await?)
+}
+
+/// Refuse to fill `final_path` from a file that has one of the names
+/// [`AtomicFile`] clears next to it, or that such a name leads to: a copy of
+/// `report.aerosrctmp` to `report` took its source for the record of an earlier
+/// part and removed it. The open file is compared, not its path, so a link to it
+/// and another spelling are found too.
+async fn refuse_own_source(source: &fs::File, final_path: &Path) -> Result<(), ProviderError> {
+    let source = source.try_clone().await?.into_std().await;
+    for name in [
+        AtomicFile::temp_path_for(final_path),
+        part_record_path_for(final_path),
+    ] {
+        if is_still_at(&name, &source) {
+            return Err(ProviderError::InvalidPath(format!(
+                "{} is the source itself, and a copy to {} needs that name for its own temporary \
+                 file: choose another name for the copy",
+                name.display(),
+                final_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for AtomicFile {
@@ -3428,6 +3491,7 @@ impl ResumableFile {
             return Err(differs);
         }
         let key = self.settlement_key.clone();
+        let publication = super::seen_local::Publication::of(&self.final_path);
         part_settlement::finish(key, async move {
             self.file.sync_all().await?;
             self.file.shutdown().await?;
@@ -3436,7 +3500,19 @@ impl ResumableFile {
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
-                fs::rename(&self.temp_path, &self.final_path).await?;
+                let temp = self.temp_path.clone();
+                let close = |mut writer: Self| writer.committed = true;
+                let (published, writer) = rename_off_runtime(temp, publication, self, close).await;
+                // A file saved meanwhile stays, and the part goes: without its
+                // record nothing goes on from it.
+                if let Some(writer) = writer {
+                    if published.as_ref().is_err_and(super::seen_local::is_refusal)
+                        && writer.file.is_at(&writer.temp_path)
+                    {
+                        let _ = fs::remove_file(&writer.temp_path).await;
+                    }
+                }
+                return published;
             }
             self.committed = true;
             drop(self);
@@ -3807,6 +3883,129 @@ mod tests {
             file.write_all(b"whole").await.unwrap();
             file.commit().await.expect("the retry lost its temporary");
             assert_eq!(std::fs::read(&target).unwrap(), b"whole");
+        }
+    }
+
+    /// A file saved while a finished download is flushed and closed stays: the
+    /// question comes with the rename, not before those steps. The part goes with
+    /// its record, and a retry is refused too.
+    #[tokio::test]
+    async fn a_file_saved_while_a_download_is_finalized_stays() {
+        use super::super::seen_local::{expect, was_refused, SeenLocal, CHANGED};
+        for resumable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"compared").unwrap();
+            let path = target.to_str().unwrap();
+            let _seen = expect(&target, SeenLocal::now(&target));
+            let held = inplace_open::delay::hold(&target);
+            let mut commit: futures_util::future::BoxFuture<'_, std::io::Result<()>> = if resumable
+            {
+                let mut file = ResumableFile::fresh_at(target.clone(), false)
+                    .await
+                    .unwrap();
+                file.write_all(b"downloaded").await.unwrap();
+                Box::pin(file.commit())
+            } else {
+                let mut file = AtomicFile::new_in(path, false).await.unwrap();
+                file.write_all(b"downloaded").await.unwrap();
+                Box::pin(file.commit())
+            };
+            while !held.is_waited_for() {
+                tokio::select! {
+                    _ = &mut commit => panic!("setup: the held commit returned"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+            std::fs::write(&target, b"saved by the user").unwrap();
+            drop(held);
+            let kept = commit.await.expect_err("the saved file was replaced");
+            assert!(kept.to_string().contains(CHANGED), "{kept}");
+            assert!(was_refused(&target));
+            assert_eq!(std::fs::read(&target).unwrap(), b"saved by the user");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, 1, "resumable: {resumable}: a temporary was left");
+            write_whole(path, b"downloaded")
+                .await
+                .expect_err("the retry replaced the saved file");
+        }
+    }
+
+    /// CodeRabbit 5059047253 on #1795: a download dropped while its rename waits
+    /// for its turn still runs that rename, and it still keeps a file saved since
+    /// the comparison. With nothing saved the file is replaced as before.
+    #[tokio::test]
+    async fn a_file_saved_while_a_dropped_download_is_finalized_stays() {
+        use super::super::seen_local::{expect, is_expected, publish_off_runtime, SeenLocal};
+        type Ending = futures_util::future::BoxFuture<'static, ()>;
+        for (way, saved) in (0..4).flat_map(|way| [(way, true), (way, false)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"compared").unwrap();
+            let path = target.to_str().unwrap().to_string();
+            let seen = expect(&target, SeenLocal::now(&target));
+            let held = inplace_open::delay::hold(&target);
+            let mut download: Ending = match way {
+                0 => {
+                    let mut file = AtomicFile::new_in(&path, false).await.unwrap();
+                    file.write_all(b"downloaded").await.unwrap();
+                    Box::pin(async move { drop((file.commit().await, seen)) })
+                }
+                1 => {
+                    let mut file = ResumableFile::fresh_at(target.clone(), false)
+                        .await
+                        .unwrap();
+                    file.write_all(b"downloaded").await.unwrap();
+                    Box::pin(async move { drop((file.commit().await, seen)) })
+                }
+                2 => {
+                    let staged = dir.path().join("staged");
+                    std::fs::write(&staged, b"downloaded").unwrap();
+                    let to = target.clone();
+                    Box::pin(async move { drop((publish_off_runtime(&staged, &to).await, seen)) })
+                }
+                _ => {
+                    let temp = super::super::multi_thread::temp_for_tests(&target, b"downloaded");
+                    let to = target.clone();
+                    Box::pin(async move { drop((temp.publish(&to).await, seen)) })
+                }
+            };
+            while !held.is_waited_for() {
+                tokio::select! {
+                    () = &mut download => panic!("setup: the held download returned"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+            drop(download);
+            if saved {
+                std::fs::write(&target, b"saved by the user").unwrap();
+            }
+            drop(held);
+            let settled = || {
+                let bytes = std::fs::read(&target).unwrap();
+                let left = std::fs::read_dir(dir.path()).unwrap().count();
+                // The refused staged file is its caller's to remove, and the
+                // caller is gone.
+                let beside = usize::from(way == 2 && saved);
+                (bytes == b"downloaded" || saved) && left == 1 + beside
+            };
+            // The statement goes with the publication that relies on it, and not
+            // before: CodeRabbit 5059796768 on #1795, the saved file beside the
+            // staged one looked settled while the rename was still to run.
+            for _ in 0..2000 {
+                if !is_expected(&target) && settled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(!is_expected(&target), "way {way}: it still runs");
+            assert!(settled(), "way {way}, saved: {saved}: something was left");
+            let kept: &[u8] = if saved {
+                b"saved by the user"
+            } else {
+                b"downloaded"
+            };
+            assert_eq!(std::fs::read(&target).unwrap(), kept, "way {way}");
         }
     }
 

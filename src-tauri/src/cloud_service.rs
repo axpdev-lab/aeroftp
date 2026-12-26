@@ -198,6 +198,35 @@ pub struct SkippedEntry {
     /// A never-synced destination file needs an explicit AeroSync decision.
     #[serde(default)]
     pub needs_review: bool,
+    /// A link, a path that could not be read, or a name the server holds more
+    /// than once: no copy was compared, so the pair cannot be called identical.
+    #[serde(default)]
+    pub left_out: bool,
+}
+
+impl SkippedEntry {
+    /// A path no copy of which was compared (see the field).
+    fn left_out(path: String, is_dir: Option<bool>) -> Self {
+        Self {
+            path,
+            reason: "a symbolic link, a path that could not be read, or a name the server holds more than once: left as it is on both sides".to_string(),
+            is_dir: is_dir.unwrap_or(false),
+            needs_review: false,
+            left_out: true,
+        }
+    }
+
+    /// What the scans of a pair left out, as the bound of that pair names it.
+    fn left_out_of(
+        bound: &crate::sync_core::ScanBound,
+        local: &crate::sync_core::ScanBoundaries,
+    ) -> Vec<Self> {
+        bound
+            .left_out(local)
+            .into_iter()
+            .map(|(path, is_dir)| Self::left_out(path, is_dir))
+            .collect()
+    }
 }
 
 /// Result of a sync operation
@@ -252,6 +281,9 @@ struct SyncPlan {
     stored_date: Option<DateTime<Utc>>,
     local_str: String,
     remote_str: String,
+    /// Links and unreadable paths, on neither side of `comparisons`. Reported,
+    /// never executed.
+    left_out: Vec<SkippedEntry>,
     /// Baseline paths gone from both sides, forgotten when the cycle ends
     /// clean (see [`CloudService::gone_on_both`]).
     gone_on_both: Vec<String>,
@@ -1504,6 +1536,18 @@ impl CloudService {
     pub(crate) fn note_pending_reconciliation(&self) {
         self.cycle_pending_reconciliation
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The folder is not synced while something of it was left out. A link on
+    /// this computer does not count: it is excluded, and marked so in Explorer
+    /// (`mark_excluded_items`), which only a folder certified as synced gets.
+    fn note_left_out(&self, root: &Path, left_out: &[SkippedEntry]) {
+        if left_out
+            .iter()
+            .any(|entry| !crate::sync_badge::is_link(&root.join(&entry.path)))
+        {
+            self.note_pending_reconciliation();
+        }
     }
 
     pub(crate) fn take_pending_reconciliation(&self) -> bool {
@@ -4503,7 +4547,7 @@ impl CloudService {
 
         // Get file listings
         // CLAUDE-AV-B3-16: local scan reports completeness (see scan_local_folder).
-        let (mut local_files, local_complete) = self.scan_local_folder(config).await?;
+        let (mut local_files, local_complete, local_seen) = self.scan_local_folder(config).await?;
         // A preview changes nothing, and may run next to a cycle.
         if ensure_remote {
             if let Ok(mut left) = self.left_stages.lock() {
@@ -4547,12 +4591,14 @@ impl CloudService {
         // refuses the cycle, as the GUI Compare does.
         // Baseline cleanup below keeps what the remote scan did not see.
         let unseen_remote = remote_boundaries.clone();
-        Self::bound_scan_paths(
+        let bound = Self::bound_scan_paths(
             &local_str,
             &mut local_files,
             &mut remote_files,
+            &local_seen,
             remote_boundaries,
         )?;
+        let left_out = SkippedEntry::left_out_of(&bound, &local_seen);
 
         // Load prior sync index (if any) for delete propagation + conflict detection.
         let (mut index, stored_date) = self.load_index_dated(config).unwrap_or_default();
@@ -4571,7 +4617,7 @@ impl CloudService {
                 &local_files,
                 &remote_files,
                 index.as_ref(),
-                &unseen_remote,
+                (&local_seen, &unseen_remote),
                 packaged,
             )?
         } else {
@@ -4911,6 +4957,7 @@ impl CloudService {
             index,
             local_str,
             remote_str,
+            left_out,
             gone_on_both,
             takeover_unsaved,
         })
@@ -4940,6 +4987,7 @@ impl CloudService {
             update_policy,
             delete_refusal,
             inspection_errors,
+            left_out,
             ..
         } = self
             .build_sync_plan_with_provider(provider, &config, false)
@@ -4949,8 +4997,8 @@ impl CloudService {
             uploaded: 0,
             downloaded: 0,
             deleted: 0,
-            skipped: 0,
-            skipped_details: Vec::new(),
+            skipped: left_out.len() as u32,
+            skipped_details: left_out,
             conflicts: 0,
             errors: inspection_errors
                 .into_iter()
@@ -5033,8 +5081,8 @@ impl CloudService {
             uploaded: 0,
             downloaded: 0,
             deleted: 0,
-            skipped: 0,
-            skipped_details: Vec::new(),
+            skipped: plan.left_out.len() as u32,
+            skipped_details: plan.left_out.clone(),
             conflicts: 0,
             errors: plan
                 .inspection_errors
@@ -5134,6 +5182,13 @@ impl CloudService {
             result.errors.push(Self::unsettled_message(&config, &path));
         }
 
+        // The emblem of the folder follows what this scan of all of it left out.
+        crate::sync_badge::set_left_out(
+            config.pair_id.as_deref(),
+            &config.local_folder,
+            plan.left_out.iter().map(|entry| entry.path.as_str()),
+        );
+
         if plan.transient_incomplete {
             self.note_pending_reconciliation();
             self.note_retry_full_scan();
@@ -5141,6 +5196,7 @@ impl CloudService {
         if plan.non_authoritative_listing {
             self.note_pending_reconciliation();
         }
+        self.note_left_out(&config.local_folder, &plan.left_out);
         if !result.errors.is_empty() {
             self.note_retry_full_scan();
         }
@@ -5290,6 +5346,7 @@ impl CloudService {
                     reason,
                     is_dir: comparison.is_dir,
                     needs_review,
+                    left_out: false,
                 });
             }
             SyncAction::AskUser => {}
@@ -5305,30 +5362,34 @@ impl CloudService {
         local_root: &str,
         locals: &mut HashMap<String, FileInfo>,
         remotes: &mut HashMap<String, FileInfo>,
-    ) {
+    ) -> crate::sync_core::ScanBound {
         // No remote boundaries, so nothing can refuse.
-        let _ = Self::bound_scan_paths(
+        Self::bound_scan_paths(
             local_root,
             locals,
             remotes,
+            &crate::sync_core::ScanBoundaries::default(),
             crate::sync_core::ScanBoundaries::default(),
-        );
+        )
+        .unwrap_or_default()
     }
 
     /// [`Self::bound_local_scan_paths`] plus what the remote scan did not
     /// see: every unseen remote path leaves both sides, with everything under
-    /// it. `Err` when the remote scan missed a part it cannot name.
+    /// it, as does every local one in `local_boundaries`. `Err` when the remote
+    /// scan missed a part it cannot name.
     fn bound_scan_paths(
         local_root: &str,
         locals: &mut HashMap<String, FileInfo>,
         remotes: &mut HashMap<String, FileInfo>,
+        local_boundaries: &crate::sync_core::ScanBoundaries,
         remote_boundaries: crate::sync_core::ScanBoundaries,
-    ) -> Result<(), String> {
+    ) -> Result<crate::sync_core::ScanBound, String> {
         let bound = crate::sync_core::ScanBound::for_sync(
             local_root,
             locals.keys().map(String::as_str),
             remotes.keys().map(String::as_str),
-            &crate::sync_core::ScanBoundaries::default(),
+            local_boundaries,
             remote_boundaries,
         );
         if let Some(refusal) = bound.refusal() {
@@ -5336,7 +5397,7 @@ impl CloudService {
         }
         locals.retain(|path, _| !bound.covers(path));
         remotes.retain(|path, _| !bound.covers(path));
-        Ok(())
+        Ok(bound)
     }
 
     /// The baseline paths gone from both sides since the last cycle: deleted
@@ -5371,7 +5432,7 @@ impl CloudService {
             locals,
             remotes,
             index,
-            remote_boundaries,
+            (&Default::default(), remote_boundaries),
             crate::windows_packaging::is_packaged(),
         )
     }
@@ -5382,7 +5443,10 @@ impl CloudService {
         locals: &HashMap<String, FileInfo>,
         remotes: &HashMap<String, FileInfo>,
         index: Option<&SyncIndex>,
-        remote_boundaries: &crate::sync_core::ScanBoundaries,
+        (local_boundaries, remote_boundaries): (
+            &crate::sync_core::ScanBoundaries,
+            &crate::sync_core::ScanBoundaries,
+        ),
         packaged: bool,
     ) -> Result<Vec<String>, String> {
         let Some(index) = index else {
@@ -5404,21 +5468,23 @@ impl CloudService {
         }
         // What `bound_scan_paths` leaves out, for these paths: a local link,
         // stage or unreadable folder above one, or the path itself a link,
-        // asked of the disk in the local spelling; and what the remote scan
+        // asked of the disk in the spelling of the key, and of the local scan
+        // for a link in another Unicode form; and what the remote scan
         // did not see, asked in the spelling the remote has the path in (a
         // key `cafe\u{301}/...` recorded as `café/...` there sits under a
-        // remote boundary named `café/...`). The scans' own bound probes only
-        // the paths the remote lists.
+        // remote boundary named `café/...`), or in another Unicode form when
+        // none is recorded. The scans' own bound probes only the paths the
+        // remote lists.
         let local_bound = crate::sync_core::ScanBound::for_sync(
             local_root,
             std::iter::empty(),
             candidates.iter().copied(),
-            &crate::sync_core::ScanBoundaries::default(),
+            local_boundaries,
             crate::sync_core::ScanBoundaries::default(),
         );
         let remote_bound = crate::sync_core::ScanBound::for_sync(
             local_root,
-            std::iter::empty(),
+            candidates.iter().copied(),
             std::iter::empty(),
             &crate::sync_core::ScanBoundaries::default(),
             remote_boundaries.clone(),
@@ -5430,7 +5496,9 @@ impl CloudService {
                     .remote_spellings
                     .get(*key)
                     .map_or(*key, String::as_str);
-                !local_bound.covers(key) && !remote_bound.covers(remote)
+                !local_bound.covers(key)
+                    && !remote_bound.covers(key)
+                    && !remote_bound.covers(remote)
             })
             .map(str::to_string)
             .collect())
@@ -5448,10 +5516,19 @@ impl CloudService {
     async fn scan_local_folder(
         &self,
         config: &CloudConfig,
-    ) -> Result<(HashMap<String, FileInfo>, bool), String> {
+    ) -> Result<
+        (
+            HashMap<String, FileInfo>,
+            bool,
+            crate::sync_core::ScanBoundaries,
+        ),
+        String,
+    > {
         let mut files = HashMap::new();
         let mut complete = true;
         let mut stages = Vec::new();
+        // The links the walk does not follow and what it could not read, by name.
+        let mut seen = crate::sync_core::ScanBoundaries::default();
         let base_path = &config.local_folder;
 
         // Absent root stays a complete empty map: the empty-side safety gate
@@ -5459,7 +5536,7 @@ impl CloudService {
         // propagation, matching the pre-existing first-run / not-yet-created
         // local-folder path. Do not reclassify it as incomplete.
         if !base_path.exists() {
-            return Ok((files, true));
+            return Ok((files, true, seen));
         }
 
         // Load .aeroignore from sync root (if present)
@@ -5490,10 +5567,26 @@ impl CloudService {
             >,
             complete: &mut bool,
             stages: &mut Vec<PathBuf>,
+            seen: &mut crate::sync_core::ScanBoundaries,
             exclude: &crate::sync_exclude::ExcludeMatcher,
             excluded_folders: &[String],
             aeroignore: Option<&crate::sync_ignore::AeroIgnore>,
         ) -> Result<(), String> {
+            // Whether a path the walk does not enter is one the user wants
+            // synced, and so is told about: no rule leaves it out, as a file or
+            // as a folder when it is not known which.
+            let wanted = |relative: &str, is_dir: Option<bool>| {
+                [false, true]
+                    .into_iter()
+                    .filter(|kind| is_dir.is_none_or(|is_dir| is_dir == *kind))
+                    .all(|kind| {
+                        crate::sync_ignore::scan_decision(aeroignore, relative, kind, exclude)
+                            == crate::sync_ignore::ScanDecision::Keep
+                    })
+                    && !excluded_folders
+                        .iter()
+                        .any(|folder| folder.trim_matches('/') == relative)
+            };
             let mut local_proofs = local_proofs;
             let entries = std::fs::read_dir(current)
                 .map_err(|e| format!("Failed to read directory: {}", e))?;
@@ -5512,12 +5605,23 @@ impl CloudService {
                 // Use symlink_metadata to avoid following symlinks (CF-007)
                 let metadata = match path.symlink_metadata() {
                     Ok(m) => m,
-                    Err(_) => {
+                    Err(why) => {
                         // CLAUDE-AV-B3-16: an unstattable entry is invisible to
                         // the comparator. Keep skipping it (do not invent a
                         // fake FileInfo) but mark the scan incomplete so the
-                        // delete safety gate refuses to act on the lie.
+                        // delete safety gate refuses to act on the lie. It is
+                        // named too, unless it went away since the listing.
                         *complete = false;
+                        let relative = normalize_relative_key(
+                            &path
+                                .strip_prefix(base)
+                                .map_err(|e| e.to_string())?
+                                .to_string_lossy(),
+                        );
+                        let is_dir = entry.file_type().ok().map(|kind| kind.is_dir());
+                        if why.kind() != std::io::ErrorKind::NotFound && wanted(&relative, is_dir) {
+                            seen.unseen(&relative, "unreadable", is_dir);
+                        }
                         continue;
                     }
                 };
@@ -5528,11 +5632,6 @@ impl CloudService {
                     if entry.file_name() == download_stage::NAME {
                         stages.push(path);
                     }
-                    continue;
-                }
-
-                // Skip symlinks entirely to prevent symlink-following attacks
-                if metadata.file_type().is_symlink() {
                     continue;
                 }
 
@@ -5564,6 +5663,19 @@ impl CloudService {
                         .to_string_lossy(),
                 );
 
+                // Symlinks are never followed nor synced (symlink-following
+                // attacks). One a rule leaves out anyway, as a file or as a
+                // folder, is not named.
+                if metadata.file_type().is_symlink() {
+                    if wanted(&relative, None) {
+                        seen.links
+                            .push(crate::sync_core::scan::SkippedLink::on_disk(
+                                &path, relative,
+                            ));
+                    }
+                    continue;
+                }
+
                 let is_dir = metadata.is_dir();
 
                 // Check exclusions: .aeroignore first (with negation), then config patterns
@@ -5590,6 +5702,7 @@ impl CloudService {
                         local_proofs.as_deref_mut(),
                         complete,
                         stages,
+                        seen,
                         exclude,
                         excluded_folders,
                         aeroignore,
@@ -5641,6 +5754,7 @@ impl CloudService {
                         local_proofs.as_deref_mut(),
                         complete,
                         stages,
+                        seen,
                         exclude,
                         excluded_folders,
                         aeroignore,
@@ -5658,6 +5772,7 @@ impl CloudService {
             collect_proofs.then_some(&mut local_proofs),
             &mut complete,
             &mut stages,
+            &mut seen,
             &excludes,
             &config.excluded_folders,
             aeroignore.as_ref(),
@@ -5672,7 +5787,7 @@ impl CloudService {
         if let Ok(mut left) = self.left_stages.lock() {
             *left = stages;
         }
-        Ok((files, complete))
+        Ok((files, complete, seen))
     }
 
     /// Scan remote folder using any StorageProvider (multi-protocol support)
@@ -5738,13 +5853,18 @@ impl CloudService {
                 }
             };
 
+            let doubled = crate::sync_core::scan::doubled_names(&entries);
+            let mut doubled_done = std::collections::HashSet::new();
             for entry in entries {
                 let relative_path = if relative_prefix.is_empty() {
                     entry.name.clone()
                 } else {
                     format!("{}/{}", relative_prefix, entry.name)
                 };
-                let child_path = format!("{}/{}", current_path, entry.name);
+                // The chosen folder may end with `/` (the setup window writes it
+                // so). A second one is harmless on a disk but, where a path is
+                // an object's key, names another object.
+                let child_path = format!("{}/{}", current_path.trim_end_matches('/'), entry.name);
                 use crate::sync_core::WalkStep;
                 match scope.locate(&current_path, &child_path) {
                     WalkStep::Follow => {}
@@ -5786,6 +5906,45 @@ impl CloudService {
                     continue;
                 }
 
+                // Selective sync: a folder the user turned off is not descended.
+                let is_excluded = entry.is_dir
+                    && config.excluded_folders.iter().any(|ef| {
+                        let ef_norm = ef.trim_matches('/');
+                        relative_path == ef_norm
+                            || relative_path.starts_with(&format!("{}/", ef_norm))
+                    });
+
+                // Several objects of one name share one path: none is a row,
+                // and the path stays out of the cycle on both sides, its
+                // baseline entry included, until one is left.
+                if !is_excluded {
+                    if let Some(is_dir) = doubled.get(&entry.name) {
+                        if doubled_done.insert(entry.name.clone()) {
+                            boundaries.unseen(&relative_path, "duplicate_name", *is_dir);
+                        }
+                        continue;
+                    }
+                }
+
+                // A link to a folder is not followed, as in every other walk:
+                // what it leads to can lie outside the sync folder, and a
+                // cycle would copy it here and write or delete in it there.
+                // The path stays out of the cycle on both sides, with what an
+                // earlier cycle synced through it.
+                if entry.is_dir && !entry.is_walkable_dir() && !is_excluded {
+                    tracing::warn!(
+                        "Remote scan: skipping link {} -> {}: not followed",
+                        relative_path,
+                        entry.link_target.as_deref().unwrap_or("?")
+                    );
+                    boundaries.links.push(crate::sync_core::scan::SkippedLink {
+                        rel_path: relative_path,
+                        link_target: entry.link_target,
+                        is_dir: Some(true),
+                    });
+                    continue;
+                }
+
                 // A walk-only directory is not listed; its children decide alone.
                 if decision == crate::sync_ignore::ScanDecision::Keep {
                     // P1-6: Cap file index at 100K to prevent unbounded memory growth.
@@ -5805,7 +5964,7 @@ impl CloudService {
                         relative_path.clone(),
                         FileInfo {
                             name: entry.name.clone(),
-                            path: format!("{}/{}", current_path, entry.name),
+                            path: child_path.clone(),
                             size: entry.size,
                             modified: entry
                                 .modified
@@ -5821,12 +5980,6 @@ impl CloudService {
                 }
 
                 if entry.is_dir {
-                    // Selective sync: skip excluded folders (don't descend)
-                    let is_excluded = config.excluded_folders.iter().any(|ef| {
-                        let ef_norm = ef.trim_matches('/');
-                        relative_path == ef_norm
-                            || relative_path.starts_with(&format!("{}/", ef_norm))
-                    });
                     if is_excluded {
                         continue;
                     }
@@ -8945,8 +9098,9 @@ pub(crate) mod baseline_tests {
     /// remote (`café`) sits under a remote stage folder named in the remote
     /// spelling. The cleanup asked the remote boundaries in the local
     /// spelling, missed it, and a clean save dropped the entry. It now asks
-    /// them in the remote spelling the baseline recorded; without that
-    /// record the key is read in its own spelling, and is forgotten.
+    /// them in the remote spelling the baseline recorded, and in every
+    /// Unicode form when none is recorded. A key under another folder is
+    /// still forgotten.
     #[test]
     fn a_remote_stage_bounds_a_baseline_key_spelled_differently_on_the_remote() {
         let root = tempfile::tempdir().unwrap();
@@ -8954,17 +9108,21 @@ pub(crate) mod baseline_tests {
             local_folder: root.path().into(),
             ..Default::default()
         };
-        let key = "cafe\u{301}/.aeroftp-fallback-dl-x/photo.jpg";
         let mut boundaries = crate::sync_core::ScanBoundaries::default();
         boundaries.unseen(
             "caf\u{e9}/.aeroftp-fallback-dl-x",
             "download_stage",
             Some(true),
         );
-        for recorded in [true, false] {
+        for (folder, recorded, kept) in [
+            ("cafe\u{301}", true, true),
+            ("cafe\u{301}", false, true),
+            ("cafe", false, false),
+        ] {
+            let key = format!("{folder}/.aeroftp-fallback-dl-x/photo.jpg");
             let mut index = SyncIndex::new(root.path().display().to_string(), "/remote".into());
             index.files.insert(
-                key.into(),
+                key.clone(),
                 SyncIndexEntry {
                     size: 5,
                     modified: None,
@@ -8974,7 +9132,7 @@ pub(crate) mod baseline_tests {
             );
             if recorded {
                 index.remote_spellings.insert(
-                    key.into(),
+                    key.clone(),
                     "caf\u{e9}/.aeroftp-fallback-dl-x/photo.jpg".into(),
                 );
             }
@@ -8987,14 +9145,8 @@ pub(crate) mod baseline_tests {
                 &boundaries,
             )
             .unwrap();
-            if recorded {
-                assert!(
-                    gone.is_empty(),
-                    "the remote stage keeps the entry: {gone:?}"
-                );
-            } else {
-                assert_eq!(gone, vec![key.to_string()], "the control");
-            }
+            let forgotten = if kept { Vec::new() } else { vec![key] };
+            assert_eq!(gone, forgotten, "{folder}, recorded: {recorded}");
         }
     }
 
@@ -12584,6 +12736,7 @@ pub(crate) mod baseline_tests {
                 recovery_fence_tokens: Vec::new(),
             };
             let mut plan5 = SyncPlan {
+                left_out: Vec::new(),
                 inventory_complete: true,
                 transient_incomplete: false,
                 non_authoritative_listing: false,
@@ -14440,7 +14593,7 @@ pub(crate) mod baseline_tests {
         );
 
         std::fs::write(root.path().join("album").join("photo.jpg"), b"published").unwrap();
-        let (files, complete) = CloudService::new()
+        let (files, complete, _) = CloudService::new()
             .scan_local_folder(&config)
             .await
             .unwrap();
@@ -14476,7 +14629,7 @@ pub(crate) mod baseline_tests {
             exclude_patterns: vec!["**".into()],
             ..Default::default()
         };
-        let (files, complete) = CloudService::new()
+        let (files, complete, _) = CloudService::new()
             .scan_local_folder(&config)
             .await
             .unwrap();
@@ -14544,7 +14697,7 @@ pub(crate) mod baseline_tests {
             exclude_patterns: vec!["**".into()],
             ..Default::default()
         };
-        let (files, complete) = CloudService::new()
+        let (files, complete, _) = CloudService::new()
             .scan_local_folder(&config)
             .await
             .expect("an unrelated unreadable tree must not be entered");
@@ -14592,7 +14745,7 @@ pub(crate) mod baseline_tests {
             local_folder: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let (files, complete) = svc
+        let (files, complete, _) = svc
             .scan_local_folder(&config)
             .await
             .expect("scan should succeed");
@@ -14648,7 +14801,7 @@ pub(crate) mod baseline_tests {
             local_folder: dir.path().to_path_buf(),
             ..Default::default()
         };
-        let (local_files, _complete) = svc
+        let (local_files, _complete, _) = svc
             .scan_local_folder(&config)
             .await
             .expect("scan should succeed");
@@ -14703,7 +14856,7 @@ pub(crate) mod baseline_tests {
         // Always restore so TempDir cleanup can remove the tree.
         let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
 
-        let (files, complete) = result.expect("scan should not hard-error");
+        let (mut files, complete, seen) = result.expect("scan should not hard-error");
         assert!(
             !complete,
             "an unstattable local entry must mark the scan incomplete"
@@ -14724,6 +14877,32 @@ pub(crate) mod baseline_tests {
             1,
             !remote_complete || !local_complete,
         ));
+        // The server holds nothing at that path: only the scan can name it.
+        let bound = CloudService::bound_scan_paths(
+            &dir.path().to_string_lossy(),
+            &mut files,
+            &mut HashMap::new(),
+            &seen,
+            crate::sync_core::ScanBoundaries::default(),
+        )
+        .unwrap();
+        let left_out: Vec<_> = SkippedEntry::left_out_of(&bound, &seen)
+            .into_iter()
+            .map(|entry| (entry.path, entry.is_dir))
+            .collect();
+        assert_eq!(left_out, [("secret.txt".to_string(), false)]);
+
+        // One a rule leaves out is no news.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o400))
+            .expect("chmod r--");
+        let excluded = CloudConfig {
+            exclude_patterns: vec!["secret.txt".into()],
+            ..config
+        };
+        let result = svc.scan_local_folder(&excluded).await;
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+        let (_, complete, seen) = result.expect("scan should not hard-error");
+        assert!(!complete && seen.unseen.is_empty(), "{:?}", seen.unseen);
     }
 
     #[tokio::test]
@@ -14740,7 +14919,7 @@ pub(crate) mod baseline_tests {
             local_folder: gone,
             ..Default::default()
         };
-        let (files, complete) = svc
+        let (files, complete, _) = svc
             .scan_local_folder(&config)
             .await
             .expect("absent root is Ok");
@@ -14780,6 +14959,9 @@ pub(crate) mod baseline_tests {
         on_before_download: Option<Arc<dyn Fn() + Send + Sync>>,
         on_after_download: Option<Arc<dyn Fn() + Send + Sync>>,
         on_after_upload: Option<Arc<dyn Fn() + Send + Sync>>,
+        /// Folders listed as links: what `stored` holds under one is what the
+        /// link leads to.
+        links: Vec<String>,
     }
 
     impl MemoryProvider {
@@ -14859,7 +15041,10 @@ pub(crate) mod baseline_tests {
             }
             out.extend(folders.into_iter().map(|folder| {
                 let path = format!("{prefix}{folder}");
-                ProviderRemoteEntry::directory(folder, path)
+                let is_symlink = self.links.contains(&path);
+                let mut entry = ProviderRemoteEntry::directory(folder, path);
+                entry.is_symlink = is_symlink;
+                entry
             }));
             Ok(out)
         }
@@ -20693,6 +20878,209 @@ pub(crate) mod baseline_tests {
         svc.perform_full_sync_with_provider(provider).await.unwrap()
     }
 
+    /// A file here that cannot be read, and that the server does not hold, is
+    /// known only to the scan of this side: the cycle names it all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_cannot_be_read_here_is_named_by_the_cycle() {
+        use std::os::unix::fs::PermissionsExt;
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let locked = local.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("secret.txt"), b"x").unwrap();
+            let svc = CloudService::new();
+            svc.init(gone_config(local.path())).await;
+            // The folder lists, and what is in it cannot be asked about.
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&locked, mode(0o400)).unwrap();
+            let preview = svc
+                .preview_full_sync_with_provider(&mut MemoryProvider::default())
+                .await;
+            std::fs::set_permissions(&locked, mode(0o700)).unwrap();
+            let named: Vec<String> = preview
+                .unwrap()
+                .skipped_details
+                .into_iter()
+                .filter(|entry| entry.left_out)
+                .map(|entry| entry.path)
+                .collect();
+            assert_eq!(named, ["locked/secret.txt"]);
+        });
+    }
+
+    /// Requested 275: a synced file that became a link here is not a deletion:
+    /// the cycle that propagates a real one leaves its remote copy alone, and
+    /// names it with every other link, in the preview and in the run. A link
+    /// the settings exclude is not named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_left_out_is_named_and_never_counted_as_a_deletion() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("f"), b"f").unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "off.txt", "moved.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+            std::fs::remove_file(local.path().join("moved.txt")).unwrap();
+            for link in ["moved.txt", "alone", "left.skip"] {
+                std::os::unix::fs::symlink(outside.path().join("f"), local.path().join(link))
+                    .unwrap();
+            }
+            let config = CloudConfig {
+                exclude_patterns: vec!["*.skip".to_string()],
+                ..setup_config(local.path(), Some("one"))
+            };
+            let svc = CloudService::new();
+            svc.init(config).await;
+            let preview = svc
+                .preview_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            let run = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            // A link here is excluded: the folder around it is synced.
+            assert!(!svc.take_pending_reconciliation());
+            assert!(!svc.take_needs_retry_full_scan());
+            for (case, result) in [("preview", preview), ("run", run)] {
+                assert!(result.errors.is_empty(), "{case}: {:?}", result.errors);
+                assert_eq!(result.deleted, 1, "{case}: only off.txt is a deletion");
+                let named: Vec<&str> = result
+                    .skipped_details
+                    .iter()
+                    .filter(|entry| entry.left_out)
+                    .map(|entry| entry.path.as_str())
+                    .collect();
+                assert_eq!(named, ["alone", "moved.txt"], "{case}");
+            }
+            let there = |name: &str| {
+                provider
+                    .stored
+                    .contains_key(&format!("{GONE_REMOTE}/{name}"))
+            };
+            assert!(!there("off.txt"), "setup: a real deletion propagates");
+            assert!(there("moved.txt"), "a link here deleted the remote copy");
+            assert!(local.path().join("moved.txt").is_symlink());
+        });
+    }
+
+    /// A link to a folder on the server is not followed: what it leads to is
+    /// not downloaded, and what an earlier version synced through it is not
+    /// read as deleted: nothing under it is replaced, deleted or sent on either
+    /// side, whichever way the pair syncs, and its baseline stays. The link is
+    /// named, in the preview and in the run. The sync folder may be a link
+    /// itself, and the rest of the cycle goes on, a real deletion included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_link_on_the_server_is_named_and_never_followed() {
+        with_scratch_index(async {
+            for direction in [
+                CompareDirection::Bidirectional,
+                CompareDirection::LocalToRemote,
+                CompareDirection::RemoteToLocal,
+            ] {
+                let case = format!("{direction:?}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                std::fs::create_dir(local.path().join("linked")).unwrap();
+                let behind_link = ["linked/edited", "linked/gone", "linked/same"];
+                for name in behind_link.iter().chain(&["keep.txt", "off.txt"]) {
+                    std::fs::write(local.path().join(name), name).unwrap();
+                }
+                let first =
+                    full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(first.errors.is_empty(), "{case}: {:?}", first.errors);
+                assert_eq!(first.file_details.len(), 5, "{case}");
+
+                let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+                provider.links = vec![GONE_REMOTE.into(), there("linked"), there("alone")];
+                provider.put(&there("alone/secret"), b"outside the sync folder");
+                provider.put(&there("linked/new"), b"new behind the link");
+                std::fs::remove_file(local.path().join("off.txt")).unwrap();
+                std::fs::remove_file(local.path().join("linked/gone")).unwrap();
+                std::fs::write(local.path().join("linked/edited"), b"edited here").unwrap();
+                std::fs::write(local.path().join("linked/created"), b"created here").unwrap();
+                let behind = |provider: &MemoryProvider| {
+                    let mut rows: Vec<_> = provider
+                        .stored
+                        .iter()
+                        .filter(|(path, _)| {
+                            path.starts_with(&there("linked/"))
+                                || path.starts_with(&there("alone/"))
+                        })
+                        .map(|(path, row)| (path.clone(), row.clone()))
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                let before = behind(&provider);
+
+                let config = CloudConfig {
+                    sync_direction: direction,
+                    preserve_remote_deletes: false,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                let svc = CloudService::new();
+                svc.init(config.clone()).await;
+                let preview = svc
+                    .preview_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                let run = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                // `linked` is a real folder here: it is not synced.
+                assert!(svc.take_pending_reconciliation(), "{case}");
+                assert!(!svc.take_needs_retry_full_scan(), "{case}");
+                // As after a restart, on the baseline the run saved.
+                let again = full_cycle(&mut provider, config).await;
+                for (step, result) in [("preview", &preview), ("run", &run), ("again", &again)] {
+                    assert!(
+                        result.errors.is_empty(),
+                        "{case} {step}: {:?}",
+                        result.errors
+                    );
+                    let mut named: Vec<&str> = result
+                        .skipped_details
+                        .iter()
+                        .filter(|entry| entry.left_out)
+                        .map(|entry| entry.path.as_str())
+                        .collect();
+                    named.sort();
+                    assert_eq!(named, ["alone", "linked"], "{case} {step}");
+                }
+                if direction == CompareDirection::Bidirectional {
+                    assert_eq!(run.deleted, 1, "only off.txt is a deletion");
+                    assert!(!provider.stored.contains_key(&there("off.txt")));
+                }
+                assert_eq!(behind(&provider), before, "{case}: went through the link");
+                for name in ["alone", "linked/new", "linked/gone"] {
+                    assert!(!local.path().join(name).exists(), "{case}: {name}");
+                }
+                for (name, content) in [
+                    ("linked/edited", "edited here"),
+                    ("linked/created", "created here"),
+                    ("linked/same", "linked/same"),
+                ] {
+                    let kept = std::fs::read_to_string(local.path().join(name)).unwrap();
+                    assert_eq!(kept, content, "{case}: {name}");
+                }
+                let root = local.path().to_string_lossy().into_owned();
+                let index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                for name in behind_link {
+                    assert!(index.files.contains_key(name), "{case}: baseline of {name}");
+                }
+            }
+        });
+    }
+
     /// Most of the baseline is withheld, and most of what can still delete is
     /// gone on this computer: the gate measures the deletes against those files
     /// alone, not against the ones that can cause none.
@@ -24347,7 +24735,7 @@ mod walk_scope_tests {
             ..Default::default()
         };
         let svc = CloudService::new();
-        let (mut locals, local_complete) = svc.scan_local_folder(&config).await.unwrap();
+        let (mut locals, local_complete, _) = svc.scan_local_folder(&config).await.unwrap();
         let RemoteScan {
             files: mut remotes,
             complete,
@@ -24369,6 +24757,7 @@ mod walk_scope_tests {
             &local.path().to_string_lossy(),
             &mut locals,
             &mut remotes,
+            &Default::default(),
             boundaries,
         )
         .unwrap();
@@ -24380,6 +24769,287 @@ mod walk_scope_tests {
             );
         }
         assert!(locals.contains_key("keep.txt") && remotes.contains_key("keep.txt"));
+    }
+
+    /// CodeRabbit 5058354247 on #1795: a synced folder the server spells in
+    /// another Unicode form and comes to hold as a link, or twice. The local
+    /// copies are not read as deleted on the server, and stay in the history.
+    #[tokio::test]
+    async fn a_folder_left_out_on_the_server_keeps_its_local_spelling() {
+        use crate::sync_core::scan::tests::{listed_with_id, WalkTreeProvider};
+        let (local_dir, server_dir) = ("caf\u{e9}", "cafe\u{301}");
+        let photo = format!("{local_dir}/photo.jpg");
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(local.path().join(local_dir)).unwrap();
+        std::fs::write(local.path().join(&photo), b"data").unwrap();
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            sync_direction: CompareDirection::Bidirectional,
+            preserve_remote_deletes: false,
+            conflict_strategy: ConflictStrategy::AskUser,
+            ..Default::default()
+        };
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in ["keep.txt", photo.as_str()] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let mut recorded = index.clone();
+        recorded
+            .remote_spellings
+            .insert(photo.clone(), format!("{server_dir}/photo.jpg"));
+        let svc = CloudService::new();
+        let options = CompareOptions::default();
+        let keep = listed_with_id("/root/keep.txt", false, 4, ("id", "k"));
+        let folder = |id| listed_with_id(&format!("/root/{server_dir}"), true, 0, ("id", id));
+        let mut link = folder("l");
+        link.is_symlink = true;
+        link.link_target = Some("/elsewhere".into());
+        for (case, listing) in [
+            ("a link", vec![keep.clone(), link]),
+            ("twice", vec![keep, folder("1"), folder("2")]),
+        ] {
+            let mut provider =
+                WalkTreeProvider::new(HashMap::from([("/root".to_string(), listing)]), false);
+            let (scanned, _, local_seen) = svc.scan_local_folder(&config).await.unwrap();
+            assert!(scanned.contains_key(&photo), "setup: {:?}", scanned.keys());
+            let RemoteScan {
+                files: mut remotes,
+                complete,
+                boundaries,
+            } = svc
+                .scan_remote_folder_with_provider(&mut provider, &config)
+                .await
+                .unwrap();
+            assert!(complete, "{case}: the rest of the cycle runs");
+            for index in [&index, &recorded] {
+                let deletes = |locals: &HashMap<String, FileInfo>,
+                               remotes: &HashMap<String, FileInfo>| {
+                    classify_with_summary(locals.clone(), remotes.clone(), &options, Some(index))
+                        .differences
+                        .into_iter()
+                        .filter(|row| {
+                            matches!(
+                                svc.resolve_action(&config, row, UpdatePolicy::default()),
+                                SyncAction::DeleteLocal | SyncAction::DeleteRemote
+                            )
+                        })
+                        .map(|row| row.relative_path)
+                        .collect::<Vec<_>>()
+                };
+                let mut locals = scanned.clone();
+                assert_eq!(
+                    deletes(&locals, &remotes),
+                    std::slice::from_ref(&photo),
+                    "setup, {case}: unbounded, the local copy reads as deleted"
+                );
+                CloudService::bound_scan_paths(
+                    &root,
+                    &mut locals,
+                    &mut remotes,
+                    &local_seen,
+                    boundaries.clone(),
+                )
+                .unwrap();
+                assert_eq!(deletes(&locals, &remotes), Vec::<String>::new(), "{case}");
+                assert!(!locals.contains_key(&photo) && !locals.contains_key(local_dir));
+                assert!(locals.contains_key("keep.txt"));
+                let gone = CloudService::gone_on_both(
+                    &config,
+                    &root,
+                    &locals,
+                    &remotes,
+                    Some(index),
+                    &boundaries,
+                )
+                .unwrap();
+                assert!(gone.is_empty(), "{case}: the history lost {gone:?}");
+            }
+        }
+    }
+
+    /// CodeRabbit, second review of #1795: a synced folder is replaced here by a
+    /// link that spells its name in another Unicode form. The compare leaves the
+    /// server's files out, and the cleanup does not read them as gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_link_in_another_spelling_keeps_the_history_under_it() {
+        let photo = "caf\u{e9}/photo.jpg";
+        let local = tempfile::tempdir().expect("temp dir");
+        let elsewhere = tempfile::tempdir().expect("temp dir");
+        std::os::unix::fs::symlink(elsewhere.path(), local.path().join("cafe\u{301}")).unwrap();
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in [photo, "deleted.txt"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let (mut locals, complete, local_seen) = CloudService::new()
+            .scan_local_folder(&config)
+            .await
+            .unwrap();
+        assert!(complete, "setup: only a complete scan cleans the history");
+        let mut remotes = HashMap::from([(
+            photo.to_string(),
+            FileInfo {
+                name: "photo.jpg".into(),
+                path: format!("/root/{photo}"),
+                size: 4,
+                modified: None,
+                is_dir: false,
+                checksum: None,
+                checksum_alg: None,
+            },
+        )]);
+        CloudService::bound_scan_paths(
+            &root,
+            &mut locals,
+            &mut remotes,
+            &local_seen,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(remotes.is_empty(), "setup: the link leaves the file out");
+        let gone = CloudService::gone_on_both_with_packaged(
+            &config,
+            &root,
+            &locals,
+            &remotes,
+            Some(&index),
+            (&local_seen, &Default::default()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gone,
+            ["deleted.txt"],
+            "a file still on the server is not gone"
+        );
+    }
+
+    /// Requested 160: a synced file whose name the server comes to hold twice.
+    /// The cycle neither deletes the local copy nor forgets it was synced, and
+    /// once one copy is left the next cycle compares it again by itself.
+    #[tokio::test]
+    async fn a_synced_file_doubled_on_the_server_waits_until_one_copy_is_left() {
+        use crate::sync_core::scan::tests::{listed_with_id, WalkTreeProvider};
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        std::fs::write(local.path().join("report.txt"), b"data").unwrap();
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            sync_direction: CompareDirection::Bidirectional,
+            preserve_remote_deletes: false,
+            conflict_strategy: ConflictStrategy::AskUser,
+            ..Default::default()
+        };
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in ["keep.txt", "report.txt"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let svc = CloudService::new();
+        let options = CompareOptions::default();
+        let deletes = |locals: &HashMap<String, FileInfo>, remotes: &HashMap<String, FileInfo>| {
+            classify_with_summary(locals.clone(), remotes.clone(), &options, Some(&index))
+                .differences
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        svc.resolve_action(&config, row, UpdatePolicy::default()),
+                        SyncAction::DeleteLocal | SyncAction::DeleteRemote
+                    )
+                })
+                .map(|row| row.relative_path)
+                .collect::<Vec<_>>()
+        };
+        let at =
+            |name: &str, id: &str| listed_with_id(&format!("/root/{name}"), false, 4, ("id", id));
+        for (doubled, listing) in [
+            (
+                true,
+                vec![
+                    at("keep.txt", "k"),
+                    at("report.txt", "r1"),
+                    at("report.txt", "r2"),
+                ],
+            ),
+            (false, vec![at("keep.txt", "k"), at("report.txt", "r2")]),
+        ] {
+            let mut provider =
+                WalkTreeProvider::new(HashMap::from([("/root".to_string(), listing)]), false);
+            let (mut locals, local_complete, _) = svc.scan_local_folder(&config).await.unwrap();
+            let RemoteScan {
+                files: mut remotes,
+                complete,
+                boundaries,
+            } = svc
+                .scan_remote_folder_with_provider(&mut provider, &config)
+                .await
+                .unwrap();
+            assert!(local_complete && complete, "the rest of the cycle runs");
+            assert_eq!(remotes.contains_key("report.txt"), !doubled);
+            if doubled {
+                assert_eq!(
+                    deletes(&locals, &remotes),
+                    ["report.txt"],
+                    "setup: unbounded, the local copy reads as deleted on the server"
+                );
+            }
+            let bound = CloudService::bound_scan_paths(
+                &root,
+                &mut locals,
+                &mut remotes,
+                &Default::default(),
+                boundaries.clone(),
+            )
+            .unwrap();
+            assert_eq!(deletes(&locals, &remotes), Vec::<String>::new());
+            assert_eq!(locals.contains_key("report.txt"), !doubled);
+            assert_eq!(remotes.contains_key("report.txt"), !doubled);
+            assert_eq!(bound.covers("report.txt"), doubled);
+            let gone = CloudService::gone_on_both(
+                &config,
+                &root,
+                &locals,
+                &remotes,
+                Some(&index),
+                &boundaries,
+            )
+            .unwrap();
+            assert!(gone.is_empty(), "the sync history keeps it: {gone:?}");
+        }
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a remote regular file named
@@ -24425,7 +25095,7 @@ mod walk_scope_tests {
             ..Default::default()
         };
         let svc = CloudService::new();
-        let (mut locals, _) = svc.scan_local_folder(&config).await.unwrap();
+        let (mut locals, _, _) = svc.scan_local_folder(&config).await.unwrap();
         let RemoteScan {
             files: mut remotes,
             boundaries,
@@ -24474,7 +25144,14 @@ mod walk_scope_tests {
             "the control: unbounded, the baseline deletes the remote file: {blind:?}"
         );
         let unseen_remote = boundaries.clone();
-        CloudService::bound_scan_paths(&root, &mut locals, &mut remotes, boundaries).unwrap();
+        CloudService::bound_scan_paths(
+            &root,
+            &mut locals,
+            &mut remotes,
+            &Default::default(),
+            boundaries,
+        )
+        .unwrap();
         assert!(
             !remotes.contains_key("album/.aeroftp-fallback-dl-x"),
             "{:?}",
@@ -24544,7 +25221,7 @@ mod walk_scope_tests {
             ..Default::default()
         };
         let svc = CloudService::new();
-        let (mut locals, _) = svc.scan_local_folder(&config).await.unwrap();
+        let (mut locals, _, _) = svc.scan_local_folder(&config).await.unwrap();
         let RemoteScan {
             files: mut remotes,
             boundaries,
@@ -24555,7 +25232,14 @@ mod walk_scope_tests {
             .unwrap();
         let unseen_remote = boundaries.clone();
         let root = local.path().to_string_lossy().into_owned();
-        CloudService::bound_scan_paths(&root, &mut locals, &mut remotes, boundaries).unwrap();
+        CloudService::bound_scan_paths(
+            &root,
+            &mut locals,
+            &mut remotes,
+            &Default::default(),
+            boundaries,
+        )
+        .unwrap();
         let mut index = SyncIndex::new(root.clone(), "/root".into());
         for key in ["keep.txt", ".aeroftp-fallback-dl-x/photo.jpg"] {
             index.files.insert(

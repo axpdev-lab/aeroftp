@@ -1193,6 +1193,8 @@ export interface CompareReport {
   differences: FileComparison[];
   summary: CompareSummary;
   modify_window: ModifyWindow;
+  /** Links and unreadable paths no row covers; absent when there are none. */
+  left_out?: string[];
 }
 
 export type ConflictStrategy =
@@ -1660,6 +1662,8 @@ export interface SyncJournalEntry {
   local_modified?: string | null;
   /** When an upload ended, for the same reason: the index dates it with this. */
   uploaded_at?: string | null;
+  /** What the compare saw where this entry writes on this computer (no size: no file). Absent in older journals. `foundAs`: it was found there spelled this way. */
+  seen_destination?: { size: number | null; modifiedMs: number | null; foundAs?: string } | null;
 }
 
 export interface SyncJournal {
@@ -1682,6 +1686,8 @@ export interface SyncJournal {
   ec_max_file_size?: number | null;
   remote_dirs?: string[];
   local_dirs?: string[];
+  /** What the comparison left out (`CompareResult.leftOut`), for the result of a resumed run. Absent in older journals. */
+  left_out?: string[];
   direction: SyncDirection;
   retry_policy: RetryPolicy;
   verify_policy: VerifyPolicy;
