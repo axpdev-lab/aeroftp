@@ -783,7 +783,7 @@ impl SegmentedTemp {
         let final_path = final_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let renamed = crate::providers::atomic_write::may_publish(&held.path, held.file())
-                .and_then(|()| std::fs::rename(&held.path, &final_path));
+                .and_then(|()| super::seen_local::publish(&held.path, &final_path));
             if renamed.is_err() {
                 held.remove();
             }

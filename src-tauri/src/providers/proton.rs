@@ -550,10 +550,7 @@ impl ProtonCliProvider {
                     }
                     Ok(metadata) if metadata.is_file() => {
                         let local_path = Path::new(&items[index].local_path);
-                        match super::seen_local::may_publish(local_path) {
-                            Ok(()) => tokio::fs::rename(&staged, local_path).await,
-                            Err(kept) => Err(kept),
-                        }
+                        super::seen_local::publish_off_runtime(&staged, local_path).await
                     }
                     Ok(_) => Err(std::io::Error::other(
                         "The native CLI wrote something other than a regular file",
@@ -2008,11 +2005,7 @@ impl StorageProvider for ProtonCliProvider {
                     )));
                 }
             }
-            super::seen_local::may_publish(&final_path).map_err(ProviderError::IoError)?;
-            if final_path.exists() {
-                let _ = tokio::fs::remove_file(&final_path).await;
-            }
-            tokio::fs::rename(&downloaded, &final_path)
+            super::seen_local::publish_off_runtime(&downloaded, &final_path)
                 .await
                 .map_err(ProviderError::IoError)?;
             Ok::<(), ProviderError>(())

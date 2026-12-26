@@ -3,9 +3,13 @@
 //! A sync decides from a comparison and downloads later, sometimes hours later.
 //! A file the user saved in between was replaced by the older copy of the
 //! server. A sync states here what it saw, with [`expect`]; the download asks
-//! [`check`] when its turn comes and [`may_publish`] right before its file takes
-//! the name. When the place holds another file than the one seen, that file stays,
-//! the download fails and the next comparison decides.
+//! [`check`] when its turn comes, and [`publish`] asks again as the last thing
+//! before its file takes the name. When the place holds another file than the one
+//! seen, that file stays, the download fails and the next comparison decides.
+//!
+//! A statement counts until a file has landed or its owner drops it: a rename that
+//! failed leaves it as it was, so the retry is asked the same question. Two
+//! statements on one place both count, and each ends alone.
 //!
 //! A download the user asked for states nothing and replaces the file as always.
 //! The register is one for the process, not a task-local: the last step of a
@@ -13,7 +17,7 @@
 //!
 //! Two gaps stay open: a download that writes on the file itself (in place, or by
 //! the `rsync` program of the system) asks only before it starts, and nothing is
-//! asked in the instant between [`may_publish`] and the rename.
+//! asked in the instant between the question and the rename.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -141,12 +145,14 @@ struct Entry {
     owner: u64,
     seen: SeenLocal,
     refused: bool,
+    /// A download has opened the file itself to write in it.
+    written: bool,
 }
 
-static EXPECTED: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::default);
+static EXPECTED: LazyLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> = LazyLock::new(Mutex::default);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
-fn register() -> MutexGuard<'static, HashMap<PathBuf, Entry>> {
+fn register() -> MutexGuard<'static, HashMap<PathBuf, Vec<Entry>>> {
     EXPECTED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -167,11 +173,11 @@ pub struct Expectation {
 impl Drop for Expectation {
     fn drop(&mut self) {
         let mut register = register();
-        if register
-            .get(&self.path)
-            .is_some_and(|entry| entry.owner == self.owner)
-        {
-            register.remove(&self.path);
+        if let Some(entries) = register.get_mut(&self.path) {
+            entries.retain(|entry| entry.owner != self.owner);
+            if entries.is_empty() {
+                register.remove(&self.path);
+            }
         }
     }
 }
@@ -179,17 +185,15 @@ impl Drop for Expectation {
 /// The download that fills `path` may replace `seen` and nothing else.
 pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
     #[cfg(feature = "aerorsync")]
-    crate::aerorsync::publish_gate::set(may_publish);
+    crate::aerorsync::streaming_writer::set_publish_gate(check, landed);
     let path = key(path);
     let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
-    register().insert(
-        path.clone(),
-        Entry {
-            owner,
-            seen,
-            refused: false,
-        },
-    );
+    register().entry(path.clone()).or_default().push(Entry {
+        owner,
+        seen,
+        refused: false,
+        written: false,
+    });
     Expectation { path, owner }
 }
 
@@ -218,43 +222,108 @@ fn refuse(path: &Path) -> std::io::Error {
     std::io::Error::other(CHANGED)
 }
 
-/// Asked once, when the turn of the file comes: nothing is downloaded over a
-/// file saved while it waited. Not for a second attempt: a provider that writes
-/// on the name itself has changed the file with its first.
+/// Whether `path` still holds what every statement on it saw. Asked when the turn
+/// of the file comes, so that nothing is downloaded over a file saved while it
+/// waited, and by [`replace`]. A second attempt does not ask before it starts: a
+/// provider that writes on the name itself has changed the file with its first.
 pub fn check(path: &Path) -> std::io::Result<()> {
     let key = key(path);
-    let Some(seen) = register().get(&key).map(|entry| entry.seen) else {
-        return Ok(());
-    };
-    // Read outside the lock: a slow disk must not hold the other downloads.
-    if seen.is_still(&SeenLocal::now(path)) {
+    if !register().contains_key(&key) {
         return Ok(());
     }
-    if let Some(entry) = register().get_mut(&key) {
-        entry.refused = true;
+    // Read outside the lock: a slow disk must not hold the other downloads.
+    let now = SeenLocal::now(path);
+    let mut changed = false;
+    for entry in register().get_mut(&key).into_iter().flatten() {
+        if !entry.seen.is_still(&now) {
+            entry.refused = true;
+            changed = true;
+        }
+    }
+    if changed {
+        return Err(refuse(path));
+    }
+    Ok(())
+}
+
+/// For a step that takes away the file at `path` (a delete, a move to the backup
+/// folder) and knows itself what the comparison `seen` there: nothing is stated.
+pub(crate) fn unchanged(path: &Path, seen: SeenLocal) -> std::io::Result<()> {
+    if seen.is_still(&SeenLocal::now(path)) {
+        return Ok(());
     }
     Err(refuse(path))
 }
 
-/// Asked by every writer right before its finished file takes the name `path`.
-/// A yes is given once: what is written there afterwards (a repair of the file
-/// just downloaded) finds the download's own file, not the one that was seen.
-pub fn may_publish(path: &Path) -> std::io::Result<()> {
+/// [`check`], then `act`, which puts the download's own file at `path`. The
+/// statements end only when it did: what is written there afterwards (a repair of
+/// the file just downloaded) finds that file, not the one that was seen.
+pub fn replace<T>(path: &Path, act: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     check(path)?;
-    register().remove(&key(path));
-    Ok(())
+    let done = act()?;
+    landed(path);
+    Ok(done)
 }
 
-/// [`may_publish`], then the rename of the finished file at `written`.
+/// The last step of a download: the finished file at `written` takes the name
+/// `path`, if what is there may be replaced.
 pub fn publish(written: &Path, path: &Path) -> std::io::Result<()> {
-    may_publish(path)?;
-    std::fs::rename(written, path)
+    replace(path, || std::fs::rename(written, path))
+}
+
+/// [`publish`] for async callers. It ends as a whole also when its await is
+/// dropped, so a rename that ran is never without its [`landed`].
+pub async fn publish_off_runtime(written: &Path, path: &Path) -> std::io::Result<()> {
+    let (written, path) = (written.to_path_buf(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || publish(&written, &path))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// The download to `path` has ended: what is there is its own file, which a
-/// repair may replace. For the writers that never ask [`may_publish`].
+/// repair may replace. For the writers that never ask [`replace`].
 pub fn landed(path: &Path) {
     register().remove(&key(path));
+}
+
+/// A download has opened `path` itself (in place) and emptied it: what is there
+/// from now on is its own.
+pub fn written_in_place(path: &Path) {
+    for entry in register().get_mut(&key(path)).into_iter().flatten() {
+        entry.written = true;
+    }
+}
+
+/// A download to `path` failed. A part it wrote on the file itself is what the
+/// next one may replace, not the file that was seen before it. A download that
+/// opened nothing changes nothing: a file saved meanwhile is still the user's.
+pub async fn left_in_part(path: &Path) {
+    let key = key(path);
+    if !register().contains_key(&key) {
+        return;
+    }
+    super::atomic_write::settle_inplace_opens(path).await;
+    let written = register()
+        .get(&key)
+        .is_some_and(|entries| entries.iter().any(|entry| entry.written));
+    if !written {
+        return;
+    }
+    // The last write can still be landing when the download has given up.
+    let mut now = SeenLocal::now(path);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let again = SeenLocal::now(path);
+        if again == now {
+            break;
+        }
+        now = again;
+    }
+    for entry in register().get_mut(&key).into_iter().flatten() {
+        if std::mem::take(&mut entry.written) {
+            entry.seen = now;
+        }
+    }
 }
 
 /// Whether the download to `path` was refused here: another attempt would read
@@ -262,7 +331,7 @@ pub fn landed(path: &Path) {
 pub fn was_refused(path: &Path) -> bool {
     register()
         .get(&key(path))
-        .is_some_and(|entry| entry.refused)
+        .is_some_and(|entries| entries.iter().any(|entry| entry.refused))
 }
 
 /// For a download that takes over from one refused here (one stream after the
@@ -278,20 +347,19 @@ pub(crate) fn ensure_not_refused(path: &str) -> Result<(), super::ProviderError>
 mod tests {
     use super::*;
 
-    /// Every rename that ends a download asks first. A new one that does not is
-    /// a place where a saved file is lost again.
+    /// Every rename that ends a download goes through [`replace`], which asks as
+    /// the step before it. A new one that does not is a place where a saved file
+    /// is lost again.
     #[test]
     fn every_rename_of_a_download_asks_first() {
-        const ASKS: [&str; 6] = [
-            "may_publish(",
+        const ASKS: [&str; 4] = [
             "seen_local::publish(",
-            "before_publish(",
-            "check_content(",
-            "publish_gate::ask(",
-            "publish_without_replacing(",
+            "seen_local::publish_off_runtime(",
+            "seen_local::replace(",
+            "publish_through_gate(",
         ];
         /// File, text of the line, and why it replaces no compared file.
-        const NOT_A_DOWNLOAD: [(&str, &str, &str); 9] = [
+        const NOT_A_DOWNLOAD: [(&str, &str, &str); 10] = [
             (
                 "providers/directory.rs",
                 "rename(&src, &dest)",
@@ -337,6 +405,11 @@ mod tests {
                 "rename(unnamed, dir.path().join(COPY_STAGING_LOCK))",
                 "the lock of a temporary folder",
             ),
+            (
+                "providers/seen_local.rs",
+                "replace(path, || std::fs::rename(written, path))",
+                "the one that asks",
+            ),
         ];
         fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -370,6 +443,10 @@ mod tests {
                 .position(|pair| pair[0] == "#[cfg(test)]" && pair[1].contains("mod tests"))
                 .unwrap_or(lines.len());
             for (at, line) in lines[..end].iter().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                asked += usize::from(ASKS.iter().any(|ask| line.contains(ask)));
                 let renames = line.contains("fs::rename(")
                     || line.contains(".persist(")
                     || line.contains("dir.rename(");
@@ -380,15 +457,14 @@ mod tests {
                 {
                     continue;
                 }
-                let before = lines[at.saturating_sub(24)..=at].join("\n");
-                if ASKS.iter().any(|ask| before.contains(ask)) {
-                    asked += 1;
-                } else {
+                // The question is the call the rename is handed to.
+                let call = lines[at.saturating_sub(2)..=at].join("\n");
+                if !call.contains("publish_through_gate(") {
                     missing.push(format!("{name}:{}: {}", at + 1, line.trim()));
                 }
             }
         }
-        assert!(asked >= 12, "setup: only {asked} renames were found");
+        assert!(asked >= 17, "setup: only {asked} questions were found");
         assert!(missing.is_empty(), "no question before: {missing:#?}");
     }
 
@@ -478,24 +554,30 @@ mod tests {
     fn only_the_file_the_comparison_saw_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
-        assert!(may_publish(&path).is_ok(), "nobody stated anything");
+        let arrived = dir.path().join("arrived");
+        let publish_new = || {
+            std::fs::write(&arrived, b"new").unwrap();
+            publish(&arrived, &path)
+        };
+        assert!(publish_new().is_ok(), "nobody stated anything");
 
         write_dated(&path, b"abc", DAY_MS);
         let held = expect(&path, file(3, DAY_MS));
         assert!(check(&path).is_ok(), "untouched");
         write_dated(&path, b"abd", DAY_MS + 5000);
         assert!(!was_refused(&path), "setup: not asked yet");
-        assert!(may_publish(&path).is_err(), "the saved file was replaced");
+        assert!(publish_new().is_err(), "the saved file was replaced");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abd");
         assert!(was_refused(&path), "another attempt would run");
         write_dated(&path, b"abc", DAY_MS);
-        assert!(may_publish(&path).is_ok(), "untouched again");
-        write_dated(&path, b"repaired", DAY_MS + 9000);
-        assert!(may_publish(&path).is_ok(), "a yes is given once");
+        assert!(publish_new().is_ok(), "untouched again");
+        assert!(publish_new().is_ok(), "the repair was refused");
         drop(held);
 
+        write_dated(&path, b"abc", DAY_MS + 5000);
         let held = expect(&path, file(3, DAY_MS));
         landed(&path);
-        assert!(may_publish(&path).is_ok(), "the repair was refused");
+        assert!(publish_new().is_ok(), "the repair was refused");
         drop(held);
 
         let missing = dir.path().join("b.txt");
@@ -503,6 +585,88 @@ mod tests {
         assert!(check(&missing).is_ok(), "still absent");
         std::fs::write(&missing, b"new").unwrap();
         assert!(check(&missing).is_err(), "the created file was replaced");
+    }
+
+    /// A rename that failed has replaced nothing: the retry is asked about the
+    /// same file, and one saved meanwhile stays.
+    #[test]
+    fn a_failed_publication_keeps_the_statement_for_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, arrived) = (dir.path().join("a.txt"), dir.path().join("arrived"));
+        write_dated(&path, b"abc", DAY_MS);
+        let _held = expect(&path, file(3, DAY_MS));
+        let failed = publish(&arrived, &path).unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::NotFound, "setup");
+        assert!(!was_refused(&path), "a retry may help");
+        write_dated(&path, b"saved by the user", DAY_MS + 5000);
+        std::fs::write(&arrived, b"new").unwrap();
+        let kept = publish(&arrived, &path).unwrap_err();
+        assert!(kept.to_string().contains(CHANGED), "{kept}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved by the user");
+        assert!(arrived.exists(), "the caller's to remove");
+    }
+
+    /// A request on a path another one is filling does not take over what that
+    /// one said: refused or dropped, it leaves the first protected, and a newer
+    /// state it saw does not let the first replace it.
+    #[test]
+    fn a_second_statement_does_not_replace_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"abc", DAY_MS);
+        let _first = expect(&path, file(3, DAY_MS));
+
+        let refused = expect(&path, SeenLocal::Absent);
+        assert!(check(&path).is_err(), "setup: the second is refused");
+        drop(refused);
+        assert!(!was_refused(&path), "the first was not");
+        assert!(check(&path).is_ok(), "the first goes on");
+
+        write_dated(&path, b"saved by the user", DAY_MS + 5000);
+        assert!(check(&path).is_err(), "the first lost its statement");
+        let newer = expect(&path, SeenLocal::now(&path));
+        assert!(check(&path).is_err(), "the first may not replace it");
+        drop(newer);
+    }
+
+    /// What a failed download wrote on the file itself is replaced by the next
+    /// one, and nothing else is: not a file the user saved over that part, nor one
+    /// saved while a download failed that had opened nothing.
+    #[tokio::test]
+    async fn a_part_left_in_place_is_replaced_and_a_saved_file_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"arrived", DAY_MS);
+        let _held = expect(&path, file(7, DAY_MS));
+
+        let writer = crate::providers::atomic_write::open_to_write_whole(&path)
+            .await
+            .unwrap();
+        std::fs::write(&path, b"arr").unwrap();
+        drop(writer);
+        assert!(
+            check(&path).is_err(),
+            "setup: another file than the one seen"
+        );
+        left_in_part(&path).await;
+        assert!(check(&path).is_ok(), "the next attempt was refused");
+
+        write_dated(&path, b"saved by the user", DAY_MS + 5000);
+        left_in_part(&path).await;
+        assert!(check(&path).is_err(), "the saved file was replaced");
+    }
+
+    #[test]
+    fn a_file_is_taken_away_only_as_it_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"abc", DAY_MS);
+        assert!(unchanged(&path, file(3, DAY_MS)).is_ok(), "untouched");
+        assert!(unchanged(&path, file(3, DAY_MS - 5000)).is_err(), "saved");
+        assert!(unchanged(&path, SeenLocal::Absent).is_err(), "created");
+        assert!(check(&path).is_ok(), "nothing is stated for a download");
+        std::fs::remove_file(&path).unwrap();
+        assert!(unchanged(&path, file(3, DAY_MS)).is_ok(), "already gone");
     }
 
     #[test]

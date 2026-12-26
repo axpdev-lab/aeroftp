@@ -25699,6 +25699,7 @@ mod tests {
                 stamp.clone(),
                 "kept.txt".into(),
                 None,
+                None,
             )
             .await
             .map(drop),

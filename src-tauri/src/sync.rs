@@ -1852,6 +1852,7 @@ pub async fn sync_tree_core(
                                 local_root,
                                 opts.scan.local_access.as_deref(),
                                 &local_entry.rel_path,
+                                local_entry.seen(),
                                 opts.delta_policy,
                                 opts.dry_run,
                                 sink,
@@ -3233,10 +3234,13 @@ pub(crate) async fn perform_remote_delete(
     }
 }
 
+/// `seen` is what the scan recorded at `rel`: the deletes run after every
+/// transfer, and a file saved since is kept.
 pub(crate) fn perform_local_delete(
     local_root: &str,
     local_access: Option<&crate::sync_core::access::LocalAccessScope>,
     rel: &str,
+    seen: crate::providers::seen_local::SeenLocal,
     decision_policy: DeltaPolicy,
     dry_run: bool,
     sink: &mut dyn SyncProgressSink,
@@ -3250,6 +3254,11 @@ pub(crate) fn perform_local_delete(
     }
     let path = join_clean(local_root, rel);
     authorize_sync_io!(local_access, local_root, rel);
+    if let Err(kept) = crate::providers::seen_local::unchanged(Path::new(&path), seen) {
+        return FileOutcome::Failed {
+            error: kept.to_string(),
+        };
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => FileOutcome::Deleted {
             ec_sidecar_status: None,

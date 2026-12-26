@@ -1417,10 +1417,8 @@ async fn write_plaintext_atomic(output_path: &str, plaintext: &[u8]) -> Result<(
         return Err(ProviderError::IoError(e));
     }
     let published =
-        match crate::providers::seen_local::may_publish(std::path::Path::new(output_path)) {
-            Ok(()) => tokio::fs::rename(&tmp, output_path).await,
-            Err(kept) => Err(kept),
-        };
+        crate::providers::seen_local::publish_off_runtime(&tmp, std::path::Path::new(output_path))
+            .await;
     if let Err(e) = published {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ProviderError::IoError(e));

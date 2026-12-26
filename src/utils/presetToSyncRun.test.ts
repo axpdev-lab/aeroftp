@@ -364,6 +364,20 @@ describe('buildRemoteSyncInput: what the compare saw where a file is written', (
         expect(files[1].seenDestination).toEqual({ size: 10, modifiedMs: 1000 });
     });
 
+    it('takes the side a file is deleted from, and says nothing of a folder', () => {
+        const plan = planOf([
+            { entry: entry('here.txt', { leftSize: 10, leftMtimeMs: 1000 }), action: 'delete-left' },
+            { entry: entry('there.txt', { rightSize: 20, rightMtimeMs: 2000.4 }), action: 'delete-right' },
+            { entry: entry('dir', { leftSize: 0, leftIsDir: true }), action: 'delete-left' },
+        ]);
+        const { files } = buildRemoteSyncInput(plan, true);
+        expect(files.map((f) => [f.action, f.seenDestination])).toEqual([
+            ['delete-local', { size: 10, modifiedMs: 1000 }],
+            ['delete-remote', { size: 20, modifiedMs: 2000 }],
+            ['delete-local', undefined],
+        ]);
+    });
+
     it('says that there was no file for a new one and for a keep-both copy', () => {
         const plan = planOf([
             { entry: entry('new.txt', { rightSize: 5, rightMtimeMs: 1000 }), action: 'copy-to-left' },

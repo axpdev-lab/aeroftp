@@ -40,7 +40,6 @@ pub mod mock;
 pub mod multi_entry_tests;
 pub mod native_driver;
 pub mod progress;
-pub mod publish_gate;
 pub mod real_wire;
 pub mod remote_command;
 pub mod russh_session_transport;

@@ -2821,11 +2821,13 @@ mod inplace_open {
             let _counted = counted;
             #[cfg(test)]
             delay::wait(&path);
-            std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&path)
+                .open(&path)?;
+            crate::providers::seen_local::written_in_place(&path);
+            Ok::<_, std::io::Error>(file)
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -2974,13 +2976,13 @@ impl AtomicFile {
     }
 }
 
-/// `fs::rename`, which a test can hold by the name `to`.
+/// [`super::seen_local::publish`], which a test can hold by the name `to`.
 async fn rename_off_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         inplace_open::delay::wait(&to);
-        std::fs::rename(from, to)
+        super::seen_local::publish(&from, &to)
     })
     .await
     .map_err(std::io::Error::other)?
@@ -3436,7 +3438,16 @@ impl ResumableFile {
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
-                fs::rename(&self.temp_path, &self.final_path).await?;
+                let published = rename_off_runtime(&self.temp_path, &self.final_path).await;
+                // A file saved meanwhile stays, and the part goes: without its
+                // record nothing goes on from it.
+                if published.is_err()
+                    && super::seen_local::was_refused(&self.final_path)
+                    && self.file.is_at(&self.temp_path)
+                {
+                    let _ = fs::remove_file(&self.temp_path).await;
+                }
+                published?;
             }
             self.committed = true;
             drop(self);
@@ -3807,6 +3818,51 @@ mod tests {
             file.write_all(b"whole").await.unwrap();
             file.commit().await.expect("the retry lost its temporary");
             assert_eq!(std::fs::read(&target).unwrap(), b"whole");
+        }
+    }
+
+    /// A file saved while a finished download is flushed and closed stays: the
+    /// question comes with the rename, not before those steps. The part goes with
+    /// its record, and a retry is refused too.
+    #[tokio::test]
+    async fn a_file_saved_while_a_download_is_finalized_stays() {
+        use super::super::seen_local::{expect, was_refused, SeenLocal, CHANGED};
+        for resumable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"compared").unwrap();
+            let path = target.to_str().unwrap();
+            let _seen = expect(&target, SeenLocal::now(&target));
+            let held = inplace_open::delay::hold(&target);
+            let mut commit: futures_util::future::BoxFuture<'_, std::io::Result<()>> = if resumable
+            {
+                let mut file = ResumableFile::fresh_at(target.clone(), false)
+                    .await
+                    .unwrap();
+                file.write_all(b"downloaded").await.unwrap();
+                Box::pin(file.commit())
+            } else {
+                let mut file = AtomicFile::new_in(path, false).await.unwrap();
+                file.write_all(b"downloaded").await.unwrap();
+                Box::pin(file.commit())
+            };
+            while !held.is_waited_for() {
+                tokio::select! {
+                    _ = &mut commit => panic!("setup: the held commit returned"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+            std::fs::write(&target, b"saved by the user").unwrap();
+            drop(held);
+            let kept = commit.await.expect_err("the saved file was replaced");
+            assert!(kept.to_string().contains(CHANGED), "{kept}");
+            assert!(was_refused(&target));
+            assert_eq!(std::fs::read(&target).unwrap(), b"saved by the user");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, 1, "resumable: {resumable}: a temporary was left");
+            write_whole(path, b"downloaded")
+                .await
+                .expect_err("the retry replaced the saved file");
         }
     }
 

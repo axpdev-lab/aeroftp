@@ -959,6 +959,7 @@ const runSync = async (
         side: 'local' | 'remote',
         dir: string,
         relativePath: string,
+        seen?: SeenFile,
     ): Promise<string | null | undefined> => {
         backupStamp ??= await invoke<string>('sync_backup_run_stamp');
         if (side === 'local' || config.isLocalLocal) {
@@ -967,6 +968,7 @@ const runSync = async (
                 dir,
                 stamp: backupStamp,
                 rel: relativePath,
+                ...(seen ? { seenLocal: seen } : {}),
             });
         }
         return invoke<string | null>('sync_backup_archive_remote', {
@@ -996,8 +998,14 @@ const runSync = async (
         await saveRequiredCheckpoint();
         let kept: string | null | undefined;
         try {
-            kept = await archiveOne(side, backup.dir, relativePath);
+            kept = await archiveOne(side, backup.dir, relativePath, entry.seen_destination ?? undefined);
         } catch (e) {
+            if (isLocalChanged(e)) {
+                // Refused before the move: nothing is left half done here.
+                entry.archive_state = previousReceipt ? 'archived' : null;
+                await saveRequiredCheckpoint();
+                throw e;
+            }
             throw new Error(`Backup failed for ${relativePath}: ${String(e)}`);
         }
         if (kept == null && previousReceipt) {
@@ -1127,10 +1135,12 @@ const runSync = async (
         }).catch(() => undefined);
     }
 
-    /** Where a file is written, when that is on this computer. */
+    /** Where a file is written or deleted, when that is on this computer. A
+     *  folder is removed only once it is empty, so nothing is asked of it. */
     const localDestination = (f: SyncRunFile): string | null => {
-        if (f.action === 'download') return `${localBase}/${f.relativePath}`;
-        return f.action === 'upload' && config.isLocalLocal ? `${remoteBase}/${f.relativePath}` : null;
+        if (f.isDir) return null;
+        if (f.action === 'download' || f.action === 'delete-local') return `${localBase}/${f.relativePath}`;
+        return config.isLocalLocal ? `${remoteBase}/${f.relativePath}` : null;
     };
 
     // ── Build (or resume) the checkpoint journal ───────────────────────────
@@ -2013,11 +2023,12 @@ const runSync = async (
                 if (journalEntry) journalEntry.status = 'completed';
                 setStatus(item.relativePath, 'success');
             } else try {
+                const seen = item.seenDestination ? { seenLocal: item.seenDestination } : {};
                 if (item.action === 'delete-remote') {
                     if (config.isLocalLocal) {
                         // GAP-10: the "remote" side is a local directory,
                         // so the file goes through `delete_local_file`.
-                        await invoke('delete_local_file', { path: remoteFilePath });
+                        await invoke('delete_local_file', { path: remoteFilePath, ...seen });
                     } else if (config.isProvider) {
                         await invoke('provider_delete_file', { path: remoteFilePath });
                     } else {
@@ -2028,14 +2039,14 @@ const runSync = async (
                     // sidecar is excluded from comparison, so it is never its own action.
                     await deleteRemoteSidecar(remoteFilePath);
                 } else {
-                    await invoke('delete_local_file', { path: localFilePath });
+                    await invoke('delete_local_file', { path: localFilePath, ...seen });
                 }
                 deleted++;
                 didTransfer = true;
                 if (journalEntry) journalEntry.status = 'completed';
                 setStatus(item.relativePath, 'success');
             } catch (e) {
-                const errInfo: SyncErrorInfo = {
+                const errInfo: SyncErrorInfo = isLocalChanged(e) ? localChangedError(item.relativePath) : {
                     kind: 'permission_denied',
                     message: `Delete failed: ${item.relativePath} - ${redactCredentials(withoutErrorTag((e as { toString?: () => string })?.toString?.() || 'unknown'))}`,
                     retryable: false,

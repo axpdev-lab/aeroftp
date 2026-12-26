@@ -212,16 +212,6 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
 /// Called by a writer with the finished bytes at `written`, before they take the
 /// name `final_path`. An error means they must not.
 pub async fn before_publish(written: &Path, final_path: &Path) -> std::io::Result<()> {
-    has_published_content(written, final_path).await?;
-    // Asked last: hashing a large file leaves time to save the one it replaces.
-    // Written in place, there is nothing left to keep.
-    if written == final_path {
-        return Ok(());
-    }
-    super::seen_local::may_publish(final_path)
-}
-
-async fn has_published_content(written: &Path, final_path: &Path) -> std::io::Result<()> {
     let Ok(state) = CHECK.try_with(Arc::clone) else {
         return Ok(());
     };

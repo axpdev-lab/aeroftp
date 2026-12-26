@@ -1441,6 +1441,7 @@ impl ProviderDownloadExecutor {
             }
         }
 
+        crate::providers::seen_local::left_in_part(&destination).await;
         self.failed_download(entry, last_error)
     }
 

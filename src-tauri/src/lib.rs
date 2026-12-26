@@ -9362,6 +9362,7 @@ async fn delete_local_file(
     is_provider: Option<bool>,
     sync_run_lease: Option<String>,
     operation_id: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<String, String> {
     delete_local_file_with(
         app,
@@ -9372,13 +9373,15 @@ async fn delete_local_file(
         is_provider,
         sync_run_lease,
         operation_id,
+        seen_local,
     )
     .await
 }
 
 /// The body of `delete_local_file`. The cancel state is taken before the
 /// target pin, which can wait: a Stop raised while it waits stops the
-/// delete (H8).
+/// delete (H8). `seen_local` is the file a comparison chose to delete: another
+/// one found there by then is kept, and the page is told so.
 #[allow(clippy::too_many_arguments)]
 async fn delete_local_file_with<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -9389,6 +9392,7 @@ async fn delete_local_file_with<R: tauri::Runtime>(
     is_provider: Option<bool>,
     sync_run_lease: Option<String>,
     operation_id: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<String, String> {
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let cancel = state.operation_cancel(sync_run_lease.is_some(), operation_id.as_deref());
@@ -9407,6 +9411,19 @@ async fn delete_local_file_with<R: tauri::Runtime>(
         .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error));
     };
     let _target = pinned?;
+    if let Some(seen) = seen_local {
+        let file = std::path::Path::new(&path);
+        // A comparison states what it saw for a file only: a folder there now
+        // is not it, and would be deleted whole.
+        if local_delete_walks_into(file)
+            || providers::seen_local::unchanged(file, seen.into()).is_err()
+        {
+            return Err(crate::sync::ipc_error_render(
+                "delete_local_file",
+                &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
+            ));
+        }
+    }
     let result = delete_local_file_inner(app.clone(), cancel, path.clone())
         .await
         .and_then(|answer| {
@@ -9536,6 +9553,7 @@ mod local_delete_cancel_tests {
                 Some(false),
                 None,
                 Some("gesture-h8-0001".to_string()),
+                None,
             )
             .await
         });
@@ -9633,6 +9651,7 @@ mod local_delete_cancel_tests {
             Some(false),
             Some(token.clone()),
             None,
+            None,
         )
         .await;
         crate::sync_run_lease::release(&token).unwrap();
@@ -9651,6 +9670,57 @@ mod local_delete_cancel_tests {
             Some("Deletion cancelled: 0 of 1 files deleted")
         );
         assert!(super::run_cancel_is_an_error(true, "Deleted".into()).is_ok());
+    }
+
+    /// A sync deletes the file its comparison saw: one saved or created since,
+    /// or a folder in its place, stays, and the page gets the marker it reads.
+    #[tokio::test]
+    async fn a_delete_of_a_sync_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::SeenLocalParam;
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::AppState::new());
+        app.manage(crate::provider_commands::ProviderState::new());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orphan.txt");
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside.txt"), b"a").unwrap();
+        let delete = |path: &std::path::Path, size: Option<u64>| {
+            let handle = app.handle().clone();
+            let path = path.to_string_lossy().into_owned();
+            async move {
+                super::delete_local_file_with(
+                    handle.clone(),
+                    handle.state::<super::AppState>(),
+                    path,
+                    handle.state::<crate::provider_commands::ProviderState>(),
+                    Some(0),
+                    Some(false),
+                    None,
+                    None,
+                    Some(SeenLocalParam {
+                        size,
+                        modified_ms: None,
+                    }),
+                )
+                .await
+            }
+        };
+        let folder_size = std::fs::metadata(&folder).unwrap().len();
+        for (path, seen) in [
+            (&file, Some(3)),
+            (&file, None),
+            (&folder, Some(folder_size)),
+        ] {
+            let kept = delete(path, seen).await.unwrap_err();
+            assert!(kept.starts_with("LOCAL_CHANGED:"), "{kept}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+        assert!(folder.join("inside.txt").exists());
+        delete(&file, Some(17)).await.unwrap();
+        assert!(!file.exists(), "the file the comparison saw");
     }
 
     /// K2: a single file is deleted only if no cancel came first: a later
@@ -9695,6 +9765,7 @@ mod local_delete_cancel_tests {
                 Some(false),
                 None,
                 Some("gesture-single-0002".to_string()),
+                None,
             )
             .await
         });
@@ -12431,9 +12502,9 @@ fn publish_local_copy<T>(
     let published = written.and_then(|written| {
         target = Some(written);
         match publish {
-        LocalPublish::Replace => providers::seen_local::may_publish(to)
-            .and_then(|()| std::fs::rename(temp, to))
-            .map_err(local_copy_failed),
+        LocalPublish::Replace => {
+            providers::seen_local::publish(temp, to).map_err(local_copy_failed)
+        }
         LocalPublish::NoReplace => rename_no_replace(temp, to).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 crate::sync::IpcError::from(format!("{DEST_EXISTS_MARKER}: {}", to.display()))
@@ -28504,30 +28575,42 @@ async fn sync_backup_archive_local(
     stamp: String,
     rel: String,
     sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<Option<String>, String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let _target = provider_state
         .pin_gui_local_target(expected_gui_target, is_provider.unwrap_or(false))
         .await?;
-    sync_backup_archive_local_inner(native_work, root, dir, stamp, rel).await
+    sync_backup_archive_local_inner(native_work, root, dir, stamp, rel, seen_local).await
 }
 
 /// `native_work` is the command's admission. As in `copy_local_file`, the
 /// blocking work owns it: the move of the file counts as work of the run
-/// until it ends, not until the handler that awaited it is gone.
+/// until it ends, not until the handler that awaited it is gone. A file that is
+/// not the one the comparison saw (`seen_local`) stays where it is.
 async fn sync_backup_archive_local_inner(
     native_work: crate::sync_run_lease::NativeWork,
     root: String,
     dir: String,
     stamp: String,
     rel: String,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<Option<String>, String> {
     validate_path(&root)?;
     tokio::task::spawn_blocking(move || {
         let _native_work = native_work;
         let dir = sync_backup::BackupDir::parse(&dir).map_err(|e| e.to_string())?;
         sync::validate_relative_path(&rel)?;
-        sync_backup::archive_local(std::path::Path::new(&root), &dir, &stamp, &rel)
+        let root = std::path::Path::new(&root);
+        if let Some(seen) = seen_local {
+            if providers::seen_local::unchanged(&root.join(&rel), seen.into()).is_err() {
+                return Err(sync::ipc_error_render(
+                    "sync_backup_archive_local",
+                    &sync::IpcError::Marker(providers::seen_local::MARKER),
+                ));
+            }
+        }
+        sync_backup::archive_local(root, &dir, &stamp, &rel)
             .map(|p| p.map(|p| p.to_string_lossy().to_string()))
             .map_err(|e| format!("Backup of {} failed: {}", rel, e))
     })
@@ -49539,10 +49622,44 @@ mod sync_backup_archive_local_tests {
                 ".aeroftp-versions".to_string(),
                 "20260925T070000Z".to_string(),
                 "a.txt".to_string(),
+                None,
             )
             .await;
             assert!(outcome.is_err(), "{root:?} was accepted: {outcome:?}");
         }
+    }
+
+    /// The move to the backup folder takes the file away, and the transfer after
+    /// it finds nothing to keep: a file saved since the comparison stays.
+    #[tokio::test]
+    async fn a_file_saved_after_the_comparison_is_not_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("docs/a.txt");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let archive = |size| {
+            super::sync_backup_archive_local_inner(
+                crate::sync_run_lease::admit(None).unwrap(),
+                root.path().to_string_lossy().into_owned(),
+                ".aeroftp-versions".to_string(),
+                "20260925T070000Z".to_string(),
+                "docs/a.txt".to_string(),
+                Some(crate::providers::seen_local::SeenLocalParam {
+                    size,
+                    modified_ms: None,
+                }),
+            )
+        };
+        for seen in [Some(3), None] {
+            let kept = archive(seen).await.unwrap_err();
+            assert!(kept.starts_with("LOCAL_CHANGED:"), "{kept}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+            assert!(!root.path().join(".aeroftp-versions").exists());
+        }
+        let moved = archive(Some(17)).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(moved).unwrap(), b"saved by the user");
+        assert!(!file.exists());
+        assert_eq!(archive(Some(17)).await, Ok(None), "nothing to keep");
     }
 }
 

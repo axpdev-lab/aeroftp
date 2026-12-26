@@ -12033,6 +12033,8 @@ async fn download_transfer_on(
     // the single-file commands and remove that partial artifact.
     if result.is_err() && cli.inplace && !cli.partial {
         remove_inplace_leftover(&local_path, before).await;
+    } else if result.is_err() {
+        seen_local::left_in_part(Path::new(&local_path)).await;
     }
 
     // Account transferred bytes, and keep the remote mtime on the local copy
@@ -112360,6 +112362,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
         /// What the user saves on this computer when a download fails.
         saved_on_failure: Vec<(std::path::PathBuf, Vec<u8>)>,
+        /// By path, which download of it (the first is 1) ends halfway, on the
+        /// destination itself, as `--inplace` writes it.
+        breaks_in_place: HashMap<String, usize>,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
         /// `supports_resume` answers yes while the provider has no append
@@ -112578,6 +112583,16 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 .get(remote_path)
                 .cloned()
                 .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))?;
+            let breaks = {
+                let st = self.state.lock().unwrap();
+                let time = st.served.iter().filter(|(_, p)| p == remote_path).count();
+                st.breaks_in_place.get(remote_path) == Some(&time)
+            };
+            if breaks {
+                std::fs::write(local_path, &bytes[..bytes.len() / 2]).expect("setup: the part");
+                seen_local::written_in_place(Path::new(local_path));
+                return Err(ProviderError::NotFound(remote_path.to_string()));
+            }
             std::fs::write(local_path, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -116190,6 +116205,68 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             let times = |path: &str| served.iter().filter(|served| *served == path).count();
             assert_eq!(times("/root/f1.txt"), 1, "{case}: {served:?}");
             assert_eq!(times("/root/f2.txt"), 3, "{case}: {served:?}");
+        }
+    }
+
+    /// With `--inplace --partial` a download that breaks off leaves its part on
+    /// the file itself. When that file had arrived in an earlier attempt of the
+    /// same `get`, the next attempt took the part for a file the user had changed
+    /// and never finished it.
+    #[test]
+    fn a_later_attempt_of_a_get_finishes_a_part_left_in_place() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, recursive, source) in [
+            (false, true, "/root"),
+            (false, false, "/root/*.txt"),
+            (true, true, "/root"),
+            (true, false, "/root/*.txt"),
+        ] {
+            let case = format!("{source}, pooled: {pooled}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (_, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                inplace: true,
+                partial: true,
+                ..cli
+            };
+            let target = dir.path().join("down");
+            std::fs::create_dir(&target).unwrap();
+            let target_dir = target.to_string_lossy().into_owned();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            {
+                let mut st = state.lock().unwrap();
+                st.pooled = pooled;
+                // The first attempt fails for f3, the second for f1, which had
+                // arrived in the first.
+                st.breaks_in_place =
+                    HashMap::from([("/root/f3.txt".to_string(), 1), ("/root/f1.txt".into(), 2)]);
+            }
+            let code = run_on_fake(&state, || {
+                get_with_retries(
+                    "memory://",
+                    source,
+                    Some(&target_dir),
+                    recursive,
+                    1,
+                    false,
+                    &cli,
+                    OutputFormat::Text,
+                    Arc::new(AtomicBool::new(false)),
+                )
+            });
+            for i in 1..=5 {
+                assert_eq!(
+                    std::fs::read(target.join(format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}").into_bytes(),
+                    "{case}"
+                );
+            }
+            assert_eq!(code, 0, "{case}");
+            let served = state.lock().unwrap().served.clone();
+            let times = |path: &str| served.iter().filter(|(_, p)| p == path).count();
+            assert_eq!(times("/root/f1.txt"), 3, "{case}: {served:?}");
         }
     }
 

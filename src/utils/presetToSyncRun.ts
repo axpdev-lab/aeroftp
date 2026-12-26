@@ -47,7 +47,7 @@ const rightMeta = (e: CompareResultEntry): SideMeta => ({
 });
 
 /**
- * What the compare saw where a file is about to be written. A side with no size
+ * What the compare saw where a file is about to be written or deleted. A side with no size
  * holds no file. A folder says nothing: a file never replaces one.
  */
 const seenAt = (e: CompareResultEntry, side: 'left' | 'right'): Pick<SyncRunFile, 'seenDestination'> => {
@@ -145,6 +145,7 @@ export const buildRemoteSyncInput = (
             action: targetIsRemote ? 'delete-remote' : 'delete-local',
             size: meta.size,
             mtime: null,
+            ...seenAt(entry, targetSide),
             isDir: meta.isDir,
         });
     };

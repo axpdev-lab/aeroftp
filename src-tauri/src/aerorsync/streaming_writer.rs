@@ -63,6 +63,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -86,6 +87,42 @@ static TEMP_SUFFIX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// cover that, and a destination that refuses every one is not retried
 /// for ever.
 const EXCLUSIVE_TEMP_ATTEMPTS: usize = 8;
+
+type AskToPublish = fn(&Path) -> io::Result<()>;
+type TellPublished = fn(&Path);
+
+/// What the application answers right before a finished download takes the name
+/// of the file it replaces, and hears right after. This module names no type of
+/// the application, so both are functions set once; with none set, every file
+/// is published.
+static PUBLISH_GATE: OnceLock<(AskToPublish, TellPublished)> = OnceLock::new();
+
+/// Ask `ask` before each rename that ends a download from now on, and tell
+/// `published` of each that succeeded. The first pair set stays.
+pub fn set_publish_gate(ask: AskToPublish, published: TellPublished) {
+    let _ = PUBLISH_GATE.set((ask, published));
+}
+
+/// The question, `rename` and its outcome as one step, which ends as a whole
+/// also when its await is dropped. An answer that is an error means that the file
+/// at `target` must stay: `rename` does not run.
+pub(crate) async fn publish_through_gate(
+    target: &Path,
+    rename: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Some((ask, published)) = PUBLISH_GATE.get() else {
+            return rename();
+        };
+        ask(&target)?;
+        rename()?;
+        published(&target);
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
 
 /// Open the temporary at `temp` for this writer, claimed, and empty it.
 ///
@@ -801,14 +838,13 @@ async fn write_atomic_chunked_core(
                 }
             })?;
         }
-        let published = match crate::aerorsync::publish_gate::ask(local_path) {
-            Ok(()) => fs::rename(&tmp_path, local_path).await,
-            Err(kept) => Err(kept),
-        };
-        published.map_err(|e| WriteAtomicError::PostOpen {
-            stage: "rename",
-            source: e,
-        })?;
+        let (from, to) = (tmp_path.clone(), local_path.to_path_buf());
+        publish_through_gate(local_path, || std::fs::rename(from, to))
+            .await
+            .map_err(|e| WriteAtomicError::PostOpen {
+                stage: "rename",
+                source: e,
+            })?;
         Ok(())
     }
     .await;
@@ -1238,22 +1274,18 @@ async fn finalize_after_acl(
         }
     }
 
-    // Refused, the temporary is still this writer's to remove.
-    crate::aerorsync::publish_gate::ask(target).map_err(|e| WriteAtomicError::PostOpen {
-        stage: "rename",
-        source: e,
-    })?;
+    // Refused or failed, the temporary is `finalize`'s to remove.
     *committed = true;
     match bound {
         Some(bound) => {
             let dir = std::sync::Arc::clone(&bound.dir);
             let (from, to) = (bound.temp_name.clone(), bound.name.clone());
-            tokio::task::spawn_blocking(move || dir.rename(&from, &dir, &to))
-                .await
-                .map_err(io::Error::other)
-                .and_then(|renamed| renamed)
+            publish_through_gate(target, move || dir.rename(&from, &dir, &to)).await
         }
-        None => fs::rename(temp, target).await,
+        None => {
+            let (from, to) = (temp.to_path_buf(), target.to_path_buf());
+            publish_through_gate(target, || std::fs::rename(from, to)).await
+        }
     }
     .map_err(|e| WriteAtomicError::PostOpen {
         stage: "rename",

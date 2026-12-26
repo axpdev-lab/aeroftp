@@ -3654,6 +3654,69 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         expect(report.errors).toHaveLength(1 - archived);
     });
 
+    it('sends what the compare saw with every delete on this computer, and with no other', async () => {
+        const run = async (over: Partial<RemoteSyncConfig>, item: SyncRunFile) => {
+            const { invoke, calls } = makeInvoke({
+                sync_backup_run_stamp: () => '20260925T070000Z',
+                sync_backup_archive_local: () => '/kept/a.txt',
+                sync_backup_archive_remote: () => '/kept/a.txt',
+            });
+            const report = await runRemoteSync([item], noDirs, baseConfig(over), {}, noWaitDeps(invoke));
+            expect(report.deleted).toBe(1);
+            return calls;
+        };
+        const item = (action: SyncRunFile['action']) => file('a.txt', action, { seenDestination: seen });
+        const versionedBackup = { dir: '.aeroftp-versions' };
+        const sent = (calls: Call[], cmd: string) => calls.filter((c) => c.cmd === cmd).map((c) => c.args?.seenLocal);
+
+        expect(sent(await run({}, item('delete-local')), 'delete_local_file')).toEqual([seen]);
+        // The second one is the parity sidecar, which no compare lists.
+        expect(sent(await run({ isLocalLocal: true }, item('delete-remote')), 'delete_local_file')).toEqual([seen, undefined]);
+        expect(sent(await run({}, item('delete-remote')), 'delete_remote_file')).toEqual([undefined, undefined]);
+        expect(sent(await run({ versionedBackup }, item('delete-local')), 'sync_backup_archive_local')).toEqual([seen]);
+        expect(sent(await run({ versionedBackup }, item('delete-remote')), 'sync_backup_archive_remote')).toEqual([undefined, undefined]);
+    });
+
+    it.each([
+        ['deleted', null, 'delete_local_file'],
+        ['moved to the backup folder', { dir: '.aeroftp-versions' }, 'sync_backup_archive_local'],
+    ])('keeps a file saved since the compare that was to be %s', async (_name, versionedBackup, cmd) => {
+        const { invoke, calls } = makeInvoke({
+            sync_backup_run_stamp: () => '20260925T070000Z',
+            [cmd]: (args) => {
+                if (String(args?.path ?? args?.rel).endsWith('kept.txt')) throw new Error(refusal);
+                return '/kept/gone.txt';
+            },
+        });
+        const report = await runRemoteSync(
+            [file('kept.txt', 'delete-local', { seenDestination: seen }), file('gone.txt', 'delete-local', { seenDestination: seen })],
+            noDirs, baseConfig({ versionedBackup }), {}, noWaitDeps(invoke),
+        );
+        expect(report.deleted).toBe(1);
+        expect(report.errors).toHaveLength(1);
+        expect(report.errors[0]).toMatchObject({ file_path: 'kept.txt', retryable: false });
+        expect(report.errors[0].message).toMatch(/saved after the comparison, so it was kept/);
+        // Refused before the move: a run resumed later finds no half-made backup.
+        const [kept] = lastSavedJournal(calls)!.entries;
+        expect(kept.status).toBe('failed');
+        expect(kept.archive_state ?? null).toBeNull();
+    });
+
+    it('keeps a file saved between the check of the page and the move to the backup folder', async () => {
+        const { invoke, calls } = makeInvoke({
+            sync_backup_run_stamp: () => '20260925T070000Z',
+            get_file_properties: () => ({ size: 3, modified: '2026-05-22T10:00:00Z' }),
+            sync_backup_archive_local: () => { throw new Error(refusal); },
+        });
+        const report = await runRemoteSync(
+            [file('a.txt', 'download', { overwritesExisting: true, seenDestination: seen })],
+            noDirs, baseConfig({ versionedBackup: { dir: '.aeroftp-versions' } }), {}, noWaitDeps(invoke),
+        );
+        expect(calls.some((c) => c.cmd === 'download_file')).toBe(false);
+        expect(report.errors.map((e) => e.message)).toEqual([expect.stringMatching(/saved after the comparison, so it was kept/)]);
+        expect(lastSavedJournal(calls)!.entries[0].archive_state ?? null).toBeNull();
+    });
+
     /** A disk whose downloads refuse, as the native side does, a file that is not the one stated. */
     const disk = (files: Record<string, { size: number; modified: string }>, more: Parameters<typeof makeInvoke>[0] = {}) => {
         const replaced: string[] = [];

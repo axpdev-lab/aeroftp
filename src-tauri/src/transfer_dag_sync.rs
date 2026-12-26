@@ -186,6 +186,8 @@ struct PlannedDelete {
     rel: String,
     /// `"delete_remote"` or `"delete_local"`.
     op: &'static str,
+    /// What the scan recorded, for a local file: one saved since is kept.
+    seen: crate::providers::seen_local::SeenLocal,
 }
 
 /// The fully resolved plan of a sync session, computed before any transfer.
@@ -319,6 +321,7 @@ fn plan_sync_dag(
                         deletes.push(PlannedDelete {
                             rel: remote_entry.rel_path.clone(),
                             op: "delete_remote",
+                            seen: crate::providers::seen_local::SeenLocal::Absent,
                         });
                     }
                 }
@@ -329,6 +332,7 @@ fn plan_sync_dag(
                         deletes.push(PlannedDelete {
                             rel: local_entry.rel_path.clone(),
                             op: "delete_local",
+                            seen: local_entry.seen(),
                         });
                     }
                 }
@@ -1951,6 +1955,7 @@ pub async fn execute_sync_dag(
                 local_root,
                 opts.scan.local_access.as_deref(),
                 &delete.rel,
+                delete.seen,
                 opts.delta_policy,
                 false,
                 sink,
@@ -2546,8 +2551,9 @@ mod tests {
     }
 
     /// A sync replaces the file its scan saw and no other. While the first file
-    /// comes down, the user saves that one, one that waits its turn and one the
-    /// scan did not find: all three stay, and each is reported.
+    /// comes down, the user saves that one, one that waits its turn, one the scan
+    /// did not find and one the server does not hold, to be deleted last: all four
+    /// stay, and each is reported.
     #[tokio::test]
     async fn a_file_saved_while_the_sync_runs_is_kept() {
         use crate::providers::seen_local::CHANGED;
@@ -2564,10 +2570,21 @@ mod tests {
             .iter()
             .map(|name| ProviderRemoteEntry::file(name.to_string(), format!("/root/{name}"), 4))
             .collect();
-        for name in ["a-during.txt", "b-queued.txt", "d-untouched.txt"] {
+        for name in [
+            "a-during.txt",
+            "b-queued.txt",
+            "d-untouched.txt",
+            "e-orphan.txt",
+            "f-orphan-untouched.txt",
+        ] {
             std::fs::write(at(name), b"old").unwrap();
         }
-        let saved = ["a-during.txt", "b-queued.txt", "c-created.txt"];
+        let saved = [
+            "a-during.txt",
+            "b-queued.txt",
+            "c-created.txt",
+            "e-orphan.txt",
+        ];
         let mut tree = WalkTreeProvider::new(HashMap::from([("/root".into(), remote)]), false);
         tree.publishes = true;
         tree.saved_meanwhile = saved
@@ -2578,6 +2595,7 @@ mod tests {
         let mut provider: Box<dyn StorageProvider> = Box::new(tree);
         let mut options = opts(SyncDirection::Download);
         options.conflict_mode = crate::sync::ConflictMode::Larger;
+        options.delete_orphans = true;
         let report = crate::sync::sync_tree_core(
             &mut provider,
             home.path().to_str().unwrap(),
@@ -2614,6 +2632,7 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(at("d-untouched.txt")).unwrap(), b"data");
+        assert!(!at("f-orphan-untouched.txt").exists(), "not deleted");
         assert_eq!(
             downloads,
             ["/root/a-during.txt", "/root/d-untouched.txt"],
@@ -2743,6 +2762,7 @@ mod tests {
             home.path().to_str().unwrap(),
             Some(&scope),
             ".ssh/key",
+            crate::providers::seen_local::SeenLocal::Absent,
             DeltaPolicy::SizeOnly,
             false,
             &mut TestSyncSink::default(),
