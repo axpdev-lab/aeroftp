@@ -5256,20 +5256,17 @@ impl StorageProvider for ZohoWorkdriveProvider {
                     total = found.attributes.storage_quota.unwrap_or(total);
                 }
             }
-            let matched_team = raw
-                .get("data")
-                .and_then(|data| data.as_array())
-                .and_then(|teams| {
-                    teams.iter().find(|team| {
-                        team.get("id")
-                            .and_then(|id| id.as_str())
-                            .map(|id| id == team_id)
-                            .unwrap_or(false)
-                    })
-                });
-            let quota_source = matched_team.unwrap_or(&raw);
-            used = find_byte_amount_by_keys(quota_source, ZOHO_USED_QUOTA_KEYS).unwrap_or(used);
-            total = find_byte_amount_by_keys(quota_source, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(total);
+            // In a list without this team every figure is of another one.
+            let quota_source = match raw.get("data").and_then(|data| data.as_array()) {
+                Some(teams) => teams.iter().find(|team| {
+                    team.get("id").and_then(|id| id.as_str()) == Some(team_id.as_str())
+                }),
+                None => Some(&raw),
+            };
+            if let Some(source) = quota_source {
+                used = find_byte_amount_by_keys(source, ZOHO_USED_QUOTA_KEYS).unwrap_or(used);
+                total = find_byte_amount_by_keys(source, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(total);
+            }
         }
         if total > 0 && used > total {
             total = used;
@@ -9017,6 +9014,23 @@ mod tests {
         const LISTED: &str =
             r#"{"data":[{"id":"T","attributes":{"name":"Team","storage_quota":100}}]}"#;
         assert_eq!(read((200, LISTED)).await.unwrap(), (26, 100, 74));
+    }
+
+    /// The first figure of the answer was read when this team was not in the
+    /// list, so the card showed the space of another team.
+    #[tokio::test]
+    async fn the_figures_of_another_team_are_not_read() {
+        let read = |list| {
+            let record = serde_json::json!({ "storage_used": 26 });
+            quota_against(true, 200, record, Some((200, list)))
+        };
+        const OTHERS: &str = r#"{"data":[
+            {"id":"A","attributes":{"name":"A","storage_used":7,"storage_quota":100}},
+            {"id":"B","attributes":{"name":"B","storage_used":8,"storage_quota":200}}]}"#;
+        assert_eq!(read(OTHERS).await.unwrap(), (26, 0, 0));
+        // An answer that is no list speaks of the team that was asked.
+        const ALONE: &str = r#"{"data":{"attributes":{"storage_quota":100}}}"#;
+        assert_eq!(read(ALONE).await.unwrap(), (26, 100, 74));
     }
 
     /// A WorkDrive file can carry several external links, and the Manage
