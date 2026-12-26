@@ -449,10 +449,8 @@ impl StorageProvider for CompressOverlayProvider {
 
         // Created, the file is this download's: a retry may write on it again.
         let mut out =
-            crate::providers::seen_local::replace(std::path::Path::new(local_path), || {
-                std::fs::File::create(local_path)
-            })
-            .map_err(|e| ProviderError::TransferFailed(format!("create local: {e}")))?;
+            crate::providers::seen_local::InPlace::create(std::path::Path::new(local_path))
+                .map_err(|e| ProviderError::TransferFailed(format!("create local: {e}")))?;
         match plan {
             WirePlan::Legacy => {
                 // Whole blob is plaintext: emit the bytes we already read, then the rest.

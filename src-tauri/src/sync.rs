@@ -2536,6 +2536,11 @@ async fn verify_repair_sync_ec_after_download(
             return Some(SyncEcStatus::VerifyFailed);
         }
     };
+    // The repair makes it the server's file again: one the user saved while the
+    // sidecar was on its way is not damaged, and stays.
+    if crate::providers::seen_local::check(Path::new(local_path)).is_err() {
+        return Some(SyncEcStatus::VerifyFailed);
+    }
     match verify_repair_sync_file_streamed(
         rel,
         &expected_sha256,
@@ -2549,6 +2554,7 @@ async fn verify_repair_sync_ec_after_download(
                 rel,
                 recovered_shards
             );
+            crate::providers::seen_local::repaired(Path::new(local_path));
             Some(SyncEcStatus::Repaired)
         }
         Err(e) => {
@@ -3284,7 +3290,7 @@ pub(crate) fn perform_local_delete(
     }
     let path = join_clean(local_root, rel);
     authorize_sync_io!(local_access, local_root, rel);
-    if let Err(kept) = crate::providers::seen_local::unchanged(Path::new(&path), seen) {
+    if let Err(kept) = crate::providers::seen_local::unchanged(Path::new(&path), seen.into()) {
         return FileOutcome::Failed {
             error: kept.to_string(),
         };
@@ -14596,7 +14602,7 @@ mod tests {
     /// entries to resume, and is written back, so signed, as it was.
     #[test]
     fn a_journal_keeps_what_the_comparison_saw_and_an_older_one_still_reads() {
-        use crate::providers::seen_local::SeenLocal;
+        use crate::providers::seen_local::{Compared, SeenLocal};
         let mut journal = SyncJournal::new(
             "/local".into(),
             "/remote".into(),
@@ -14610,36 +14616,33 @@ mod tests {
         });
         let mut with_file = entry.clone();
         with_file["seen_destination"] = serde_json::json!({ "size": 3, "modifiedMs": 1500 });
+        let mut respelled = with_file.clone();
+        respelled["seen_destination"]["foundAs"] = "A.txt".into();
         let mut with_none = entry.clone();
         with_none["seen_destination"] = serde_json::json!({ "size": null, "modifiedMs": null });
-        for value in [&with_file, &with_none, &entry] {
+        for value in [&with_file, &with_none, &entry, &respelled] {
             journal
                 .entries
                 .push(serde_json::from_value(value.clone()).unwrap());
         }
         let text = serde_json::to_string(&journal).unwrap();
         let read: SyncJournal = serde_json::from_str(&text).unwrap();
-        let seen: Vec<Option<SeenLocal>> = read
+        let seen: Vec<Option<Compared>> = read
             .entries
             .iter()
-            .map(|entry| entry.seen_destination.map(SeenLocal::from))
+            .map(|entry| entry.seen_destination.clone().map(Compared::from))
             .collect();
-        assert!(
-            matches!(
-                seen[..],
-                [
-                    Some(SeenLocal::File {
-                        size: 3,
-                        modified_ms: Some(1500)
-                    }),
-                    Some(SeenLocal::Absent),
-                    None
-                ]
-            ),
-            "{text}"
-        );
+        let file = SeenLocal::File {
+            size: 3,
+            modified_ms: Some(1500),
+        };
+        let expected: [Option<Compared>; 3] =
+            [Some(file.into()), Some(SeenLocal::Absent.into()), None];
+        assert_eq!(seen[..3], expected, "{text}");
         assert_eq!(serde_json::to_value(&read.entries[0]).unwrap(), with_file);
+        assert_eq!(serde_json::to_value(&read.entries[3]).unwrap(), respelled);
 
+        journal.entries.pop();
         journal.entries.drain(..2);
         let older = serde_json::to_string(&journal).unwrap();
         assert!(!older.contains("seen_destination"), "{older}");

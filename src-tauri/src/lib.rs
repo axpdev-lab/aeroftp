@@ -5583,7 +5583,8 @@ async fn download_file_unless_changed<R: tauri::Runtime>(
     let destination = PathBuf::from(&params.local_path);
     let _seen = params
         .seen_local
-        .map(|seen| providers::seen_local::expect(&destination, seen.into()));
+        .clone()
+        .map(|seen| providers::seen_local::expect(&destination, seen));
     let result = match providers::seen_local::check(&destination) {
         Ok(()) => download_file_for_ipc(app, state, provider_state, params).await,
         Err(kept) => Err(kept.to_string().into()),
@@ -6564,8 +6565,7 @@ pub fn preserve_remote_mtime(local_path: &str, remote_modified: Option<&str>) {
         log::debug!("[mtime] {local_path}: '{text}' is not an instant with a known zone, mtime left as written");
         return;
     };
-    let ft = filetime::FileTime::from_unix_time(secs, 0);
-    let _ = filetime::set_file_mtime(local_path, ft);
+    providers::seen_local::date(std::path::Path::new(local_path), secs);
 }
 
 /// Unix seconds of a provider-reported modification time. Only an instant with
@@ -6945,8 +6945,7 @@ pub fn preserve_remote_mtime_dt(
     remote_modified: Option<chrono::DateTime<chrono::Utc>>,
 ) {
     if let Some(dt) = remote_modified {
-        let ft = filetime::FileTime::from_unix_time(dt.timestamp(), 0);
-        let _ = filetime::set_file_mtime(local_path, ft);
+        providers::seen_local::date(local_path, dt.timestamp());
     }
 }
 
@@ -9705,7 +9704,7 @@ mod local_delete_cancel_tests {
                     None,
                     Some(SeenLocalParam {
                         size,
-                        modified_ms: None,
+                        ..Default::default()
                     }),
                 )
                 .await
@@ -11415,10 +11414,16 @@ async fn copy_local_file_unless_changed(
     sync_run_lease: Option<String>,
     seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<(), String> {
+    // Before anything is stated: a request of a run that is over must not hold
+    // back the copy of the one that goes on.
+    let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let destination = PathBuf::from(&to);
-    let _seen = seen_local.map(|seen| providers::seen_local::expect(&destination, seen.into()));
+    // The copy goes on also when this command is dropped, and keeps it too.
+    let seen = seen_local.map(|seen| Arc::new(providers::seen_local::expect(&destination, seen)));
     let result = match providers::seen_local::check(&destination) {
-        Ok(()) => copy_local_file_with(cancel, from, to, overwrite, sync_run_lease).await,
+        Ok(()) => {
+            copy_local_file_admitted(native_work, cancel, from, to, overwrite, seen.clone()).await
+        }
         Err(kept) => Err(kept.to_string()),
     };
     result.map_err(|error| {
@@ -11442,7 +11447,7 @@ async fn copy_local_file_with(
     sync_run_lease: Option<String>,
 ) -> Result<(), String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
-    copy_local_file_admitted(native_work, cancel, from, to, overwrite).await
+    copy_local_file_admitted(native_work, cancel, from, to, overwrite, None).await
 }
 
 async fn copy_local_file_admitted(
@@ -11451,6 +11456,7 @@ async fn copy_local_file_admitted(
     from: String,
     to: String,
     overwrite: Option<bool>,
+    seen: Option<Arc<providers::seen_local::Expectation>>,
 ) -> Result<(), String> {
     validate_path(&from)?;
     validate_path(&to)?;
@@ -11475,6 +11481,7 @@ async fn copy_local_file_admitted(
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _native_work = native_work;
+        let _seen = seen;
         let from_path = std::path::Path::new(&from);
         let copied = if from_path.is_dir() {
             // Recursive directory copy
@@ -11599,8 +11606,7 @@ pub(crate) mod held_local_copy {
 
     static HELD: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
 
-    // Held only by the Unix tests in sync_run_lease.rs; `wait` runs on
-    // every platform.
+    // Held only by Unix tests; `wait` runs on every platform.
     #[cfg(unix)]
     pub(crate) fn hold(source: &Path) {
         HELD.0
@@ -17128,12 +17134,9 @@ mod local_link_tests {
         };
         let compared = SeenLocalParam {
             size: Some(3),
-            modified_ms: None,
+            ..Default::default()
         };
-        let created = SeenLocalParam {
-            size: None,
-            modified_ms: None,
-        };
+        let created = SeenLocalParam::default();
         for seen in [compared, created] {
             let refused = copy(Some(seen)).await.unwrap_err();
             assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
@@ -17141,13 +17144,112 @@ mod local_link_tests {
         }
         let untouched = SeenLocalParam {
             size: Some(17),
-            modified_ms: None,
+            ..Default::default()
         };
         copy(Some(untouched)).await.unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new", "untouched");
         std::fs::write(&to, b"saved by the user").unwrap();
         copy(None).await.unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new", "asked by the user");
+
+        // CodeRabbit on #1795: a request of a run that is over ends before it says
+        // what it saw, which would have refused the copy of the run that goes on.
+        let stale = SeenLocalParam {
+            size: Some(17),
+            ..Default::default()
+        };
+        let over = copy_local_file_unless_changed(
+            std::sync::Arc::default(),
+            src.to_string_lossy().into(),
+            to.to_string_lossy().into(),
+            None,
+            Some("a lease that has ended".to_string()),
+            Some(stale),
+        )
+        .await
+        .unwrap_err();
+        assert!(over.starts_with("SYNC_RUN_BUSY:"), "{over}");
+    }
+
+    /// The copy goes on when the command that asked for it is dropped, and still
+    /// keeps a file saved since the comparison.
+    #[tokio::test]
+    async fn an_abandoned_local_copy_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::{expect_as_it_is, SeenLocalParam};
+        for saved in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, to) = (dir.path().join("src.txt"), dir.path().join("to.txt"));
+            std::fs::write(&src, b"new").unwrap();
+            std::fs::write(&to, b"old").unwrap();
+            crate::held_local_copy::hold(&src);
+            let copy = tokio::spawn(copy_local_file_unless_changed(
+                std::sync::Arc::default(),
+                src.to_string_lossy().into(),
+                to.to_string_lossy().into(),
+                None,
+                None,
+                Some(SeenLocalParam {
+                    size: Some(3),
+                    ..Default::default()
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let waited = !copy.is_finished();
+            copy.abort();
+            let _ = copy.await;
+            if saved {
+                std::fs::write(&to, b"saved by the user").unwrap();
+            }
+            crate::held_local_copy::release(&src);
+            assert!(waited, "setup: the held copy ended");
+            // Nobody speaks for the place once the copy has ended.
+            for _ in 0..400 {
+                if expect_as_it_is(&to).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let kept: &[u8] = if saved { b"saved by the user" } else { b"new" };
+            assert_eq!(std::fs::read(&to).unwrap(), kept, "saved: {saved}");
+        }
+    }
+
+    /// A repair mends the file that was there when it was asked for, and not one
+    /// the user saved while the sidecar was on its way.
+    #[test]
+    fn a_repair_keeps_a_file_saved_after_the_download() {
+        use crate::error_correction::aerosync::{
+            generate_sync_sidecar_for_bytes, SyncEcRepairResult,
+        };
+        use crate::providers::seen_local::{check, expect_as_it_is};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let hash = Sha256::digest(&original).into();
+        let sidecar = generate_sync_sidecar_for_bytes("a.bin", &original, 20).sidecar_bytes;
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        let _held = expect_as_it_is(&path);
+        let repair = || super::repair_unless_saved("a.bin", &hash, &path, &sidecar);
+        assert!(matches!(
+            repair().unwrap(),
+            SyncEcRepairResult::Repaired { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(
+            check(&path).is_ok(),
+            "the repaired file is the downloaded one"
+        );
+
+        // One byte changed: the parity takes the user's file for a damaged one.
+        std::fs::write(&path, &damaged).unwrap();
+        let later = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 60, 0);
+        filetime::set_file_mtime(&path, later).unwrap();
+        repair().expect_err("the saved file was taken for a damaged one");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
     }
 
     #[tokio::test]
@@ -24520,6 +24622,30 @@ async fn sync_ec_verify_repair(
     .map(|result| result.for_ipc("sync_ec_verify_repair"))
 }
 
+/// The repair makes `path` the server's file again: one the user saved while the
+/// sidecar was on its way is not damaged, and stays.
+fn repair_unless_saved(
+    relative_path: &str,
+    expected_sha256: &[u8; 32],
+    path: &Path,
+    sidecar: &[u8],
+) -> Result<crate::error_correction::aerosync::SyncEcRepairResult, String> {
+    providers::seen_local::check(path).map_err(|kept| kept.to_string())?;
+    let result = crate::error_correction::aerosync::verify_repair_sync_file(
+        relative_path,
+        expected_sha256,
+        path,
+        sidecar,
+    )?;
+    if matches!(
+        result,
+        crate::error_correction::aerosync::SyncEcRepairResult::Repaired { .. }
+    ) {
+        providers::seen_local::repaired(path);
+    }
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_ec_verify_repair_for_ipc(
     state: State<'_, AppState>,
@@ -24550,6 +24676,8 @@ async fn sync_ec_verify_repair_for_ipc(
         };
     let sidecar_path =
         crate::error_correction::aerosync::sync_error_correction_sidecar_path(&remote_path);
+    // What is there now may be repaired, a file saved from now on may not.
+    let _seen = providers::seen_local::expect_as_it_is(Path::new(&local_path));
     let Some(sidecar_bytes) =
         sync_ec_download_remote_bytes(&state, &provider_state, is_provider, &sidecar_path).await?
     else {
@@ -24562,7 +24690,7 @@ async fn sync_ec_verify_repair_for_ipc(
 
     let repair_path = local_path.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::error_correction::aerosync::verify_repair_sync_file(
+        repair_unless_saved(
             &relative_path,
             &expected_sha256,
             Path::new(&repair_path),
@@ -33935,6 +34063,7 @@ mod background_sync_quit_guard_tests {
                     src.to_string_lossy().into_owned(),
                     dst.to_string_lossy().into_owned(),
                     Some(false),
+                    None,
                 )
                 .await
             }
@@ -50088,7 +50217,7 @@ mod sync_backup_archive_local_tests {
                 "docs/a.txt".to_string(),
                 Some(crate::providers::seen_local::SeenLocalParam {
                     size,
-                    modified_ms: None,
+                    ..Default::default()
                 }),
             )
         };

@@ -88,37 +88,38 @@ static TEMP_SUFFIX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// for ever.
 const EXCLUSIVE_TEMP_ATTEMPTS: usize = 8;
 
-type AskToPublish = fn(&Path) -> io::Result<()>;
-type TellPublished = fn(&Path);
+/// The rename that ends a download.
+pub type Rename = Box<dyn FnOnce() -> io::Result<()> + Send>;
+/// Runs a [`Rename`], or answers with the error that keeps the file it would
+/// have replaced.
+pub type Publish = Box<dyn FnOnce(Rename) -> io::Result<()> + Send>;
+/// For the finished file and the name it is about to take.
+type PublishGate = fn(written: &Path, target: &Path) -> Publish;
 
-/// What the application answers right before a finished download takes the name
-/// of the file it replaces, and hears right after. This module names no type of
-/// the application, so both are functions set once; with none set, every file
-/// is published.
-static PUBLISH_GATE: OnceLock<(AskToPublish, TellPublished)> = OnceLock::new();
+/// Who runs the rename with which a finished download takes the name of the file
+/// it replaces. This module names no type of the application, so it is a function
+/// set once; with none set, every file is published.
+static PUBLISH_GATE: OnceLock<PublishGate> = OnceLock::new();
 
-/// Ask `ask` before each rename that ends a download from now on, and tell
-/// `published` of each that succeeded. The first pair set stays.
-pub fn set_publish_gate(ask: AskToPublish, published: TellPublished) {
-    let _ = PUBLISH_GATE.set((ask, published));
+/// Hand each rename that ends a download from now on to what `gate` answers. The
+/// first one set stays.
+pub fn set_publish_gate(gate: PublishGate) {
+    let _ = PUBLISH_GATE.set(gate);
 }
 
 /// The question, `rename` and its outcome as one step, which ends as a whole
-/// also when its await is dropped. An answer that is an error means that the file
-/// at `target` must stay: `rename` does not run.
+/// also when its await is dropped: the gate is asked before that step is queued,
+/// so it knows of the download that waits. An answer that is an error means that
+/// the file at `target` must stay: `rename` does not run.
 pub(crate) async fn publish_through_gate(
+    written: &Path,
     target: &Path,
     rename: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
-    let target = target.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let Some((ask, published)) = PUBLISH_GATE.get() else {
-            return rename();
-        };
-        ask(&target)?;
-        rename()?;
-        published(&target);
-        Ok(())
+    let publish = PUBLISH_GATE.get().map(|gate| gate(written, target));
+    tokio::task::spawn_blocking(move || match publish {
+        Some(publish) => publish(Box::new(rename)),
+        None => rename(),
     })
     .await
     .map_err(io::Error::other)?
@@ -839,7 +840,7 @@ async fn write_atomic_chunked_core(
             })?;
         }
         let (from, to) = (tmp_path.clone(), local_path.to_path_buf());
-        publish_through_gate(local_path, || std::fs::rename(from, to))
+        publish_through_gate(&tmp_path, local_path, || std::fs::rename(from, to))
             .await
             .map_err(|e| WriteAtomicError::PostOpen {
                 stage: "rename",
@@ -1280,11 +1281,11 @@ async fn finalize_after_acl(
         Some(bound) => {
             let dir = std::sync::Arc::clone(&bound.dir);
             let (from, to) = (bound.temp_name.clone(), bound.name.clone());
-            publish_through_gate(target, move || dir.rename(&from, &dir, &to)).await
+            publish_through_gate(temp, target, move || dir.rename(&from, &dir, &to)).await
         }
         None => {
             let (from, to) = (temp.to_path_buf(), target.to_path_buf());
-            publish_through_gate(target, || std::fs::rename(from, to)).await
+            publish_through_gate(temp, target, || std::fs::rename(from, to)).await
         }
     }
     .map_err(|e| WriteAtomicError::PostOpen {

@@ -6455,7 +6455,7 @@ pub async fn provider_download_file<R: tauri::Runtime>(
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     // A file saved after the comparison of a sync is kept.
     let destination = std::path::PathBuf::from(&local_path);
-    let _seen = seen_local.map(|saw| seen::expect(&destination, saw.into()));
+    let _seen = seen_local.map(|saw| seen::expect(&destination, saw));
     if seen::check(&destination).is_err() {
         return ipc_result(
             "provider_download_file",
@@ -25628,7 +25628,7 @@ mod tests {
             None,
             Some(crate::providers::seen_local::SeenLocalParam {
                 size: Some(3),
-                modified_ms: None,
+                ..Default::default()
             }),
         )
         .await

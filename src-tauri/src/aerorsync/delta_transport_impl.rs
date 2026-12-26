@@ -1123,7 +1123,8 @@ where
         }
         between().await;
         let (from, to) = (temp_path.clone(), local_path.to_path_buf());
-        let published = publish_through_gate(local_path, || std::fs::rename(from, to)).await;
+        let published =
+            publish_through_gate(&temp_path, local_path, || std::fs::rename(from, to)).await;
         if let Err(e) = published {
             let _ = fs::remove_file(&temp_path).await;
             return Err(TransferError::Hard {

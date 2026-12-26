@@ -556,7 +556,8 @@ pub(crate) async fn run_sync_bulk(
         .filter_map(|item| {
             let path = std::path::Path::new(&item.local_path);
             item.seen_local
-                .map(|seen| crate::providers::seen_local::expect(path, seen.into()))
+                .clone()
+                .map(|seen| crate::providers::seen_local::expect(path, seen))
         })
         .collect();
     let run = chrono::Utc::now().timestamp_millis();
@@ -1338,7 +1339,7 @@ pub(crate) mod tests {
             item.local_path = path.to_string_lossy().into_owned();
             item.seen_local = Some(SeenLocalParam {
                 size: Some(3),
-                modified_ms: None,
+                ..Default::default()
             });
         }
         let saved = dir.path().join("saved.txt");

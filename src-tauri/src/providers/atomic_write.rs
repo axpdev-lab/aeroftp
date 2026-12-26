@@ -2953,9 +2953,10 @@ impl AtomicFile {
             return Ok(());
         }
         let key = self.settlement_key.clone();
+        let publication = super::seen_local::Publication::of(&self.final_path);
         part_settlement::finish(key, async move {
             self.file.may_publish(&self.temp_path)?;
-            rename_off_runtime(&self.temp_path, &self.final_path).await?;
+            rename_off_runtime(&self.temp_path, publication).await?;
             self.committed = true;
             drop(self);
             Ok(())
@@ -2969,16 +2970,26 @@ impl AtomicFile {
     }
 }
 
-/// [`super::seen_local::publish`], which a test can hold by the name `to`.
-async fn rename_off_runtime(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+/// The rename that ends a commit. `publication` was made before the commit became
+/// one that a dropped await does not stop.
+async fn rename_off_runtime(
+    from: &Path,
+    publication: super::seen_local::Publication,
+) -> std::io::Result<()> {
+    let from = from.to_path_buf();
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        inplace_open::delay::wait(&to);
-        super::seen_local::publish(&from, &to)
+        hold_in_tests(publication.path());
+        publication.publish(&from)
     })
     .await
     .map_err(std::io::Error::other)?
+}
+
+/// Where a test can hold a publication that waits for its turn, by its path.
+#[cfg(test)]
+pub(super) fn hold_in_tests(path: &Path) {
+    inplace_open::delay::wait(path);
 }
 
 /// Write a whole downloaded body to `final_path`, which keeps what it held
@@ -3448,6 +3459,7 @@ impl ResumableFile {
             return Err(differs);
         }
         let key = self.settlement_key.clone();
+        let publication = super::seen_local::Publication::of(&self.final_path);
         part_settlement::finish(key, async move {
             self.file.sync_all().await?;
             self.file.shutdown().await?;
@@ -3456,11 +3468,10 @@ impl ResumableFile {
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
-                let published = rename_off_runtime(&self.temp_path, &self.final_path).await;
+                let published = rename_off_runtime(&self.temp_path, publication).await;
                 // A file saved meanwhile stays, and the part goes: without its
                 // record nothing goes on from it.
-                if published.is_err()
-                    && super::seen_local::was_refused(&self.final_path)
+                if published.as_ref().is_err_and(super::seen_local::is_refusal)
                     && self.file.is_at(&self.temp_path)
                 {
                     let _ = fs::remove_file(&self.temp_path).await;
@@ -3881,6 +3892,82 @@ mod tests {
             write_whole(path, b"downloaded")
                 .await
                 .expect_err("the retry replaced the saved file");
+        }
+    }
+
+    /// CodeRabbit 5059047253 on #1795: a download dropped while its rename waits
+    /// for its turn still runs that rename, and it still keeps a file saved since
+    /// the comparison. With nothing saved the file is replaced as before.
+    #[tokio::test]
+    async fn a_file_saved_while_a_dropped_download_is_finalized_stays() {
+        use super::super::seen_local::{expect, publish_off_runtime, SeenLocal};
+        type Ending = futures_util::future::BoxFuture<'static, ()>;
+        for (way, saved) in (0..4).flat_map(|way| [(way, true), (way, false)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"compared").unwrap();
+            let path = target.to_str().unwrap().to_string();
+            let seen = expect(&target, SeenLocal::now(&target));
+            let held = inplace_open::delay::hold(&target);
+            let mut download: Ending = match way {
+                0 => {
+                    let mut file = AtomicFile::new_in(&path, false).await.unwrap();
+                    file.write_all(b"downloaded").await.unwrap();
+                    Box::pin(async move { drop((file.commit().await, seen)) })
+                }
+                1 => {
+                    let mut file = ResumableFile::fresh_at(target.clone(), false)
+                        .await
+                        .unwrap();
+                    file.write_all(b"downloaded").await.unwrap();
+                    Box::pin(async move { drop((file.commit().await, seen)) })
+                }
+                2 => {
+                    let staged = dir.path().join("staged");
+                    std::fs::write(&staged, b"downloaded").unwrap();
+                    let to = target.clone();
+                    Box::pin(async move { drop((publish_off_runtime(&staged, &to).await, seen)) })
+                }
+                _ => {
+                    let temp = super::super::multi_thread::temp_for_tests(&target, b"downloaded");
+                    let to = target.clone();
+                    Box::pin(async move { drop((temp.publish(&to).await, seen)) })
+                }
+            };
+            while !held.is_waited_for() {
+                tokio::select! {
+                    () = &mut download => panic!("setup: the held download returned"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                }
+            }
+            drop(download);
+            if saved {
+                std::fs::write(&target, b"saved by the user").unwrap();
+            }
+            drop(held);
+            let settled = || {
+                let bytes = std::fs::read(&target).unwrap();
+                let left = std::fs::read_dir(dir.path()).unwrap().count();
+                // The refused staged file is its caller's to remove, and the
+                // caller is gone.
+                let beside = usize::from(way == 2 && saved);
+                (bytes == b"downloaded" || saved) && left == 1 + beside
+            };
+            for _ in 0..400 {
+                if settled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Whatever still runs has the time to do harm.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(settled(), "way {way}, saved: {saved}: something was left");
+            let kept: &[u8] = if saved {
+                b"saved by the user"
+            } else {
+                b"downloaded"
+            };
+            assert_eq!(std::fs::read(&target).unwrap(), kept, "way {way}");
         }
     }
 
