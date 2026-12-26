@@ -1460,4 +1460,16 @@ describe('the footer total', () => {
     it('leaves out used space without a limit', () => {
         expect(sum(swift({ lastQuota: { used: GB, total: 0, fetched_at: 'now' } }))).toEqual([0, 0, 0]);
     });
+    it('joins the used space one profile knows with the total another one has', () => {
+        const sftp = (id: string, extra: Partial<ServerProfile>): ServerProfile => ({
+            ...make({ id, protocol: 'sftp', host: 'nas.example.com', username: 'ada' }), ...extra,
+        });
+        const scanned = sftp('a', { lastQuota: { used: 700, total: 0, fetched_at: 'now', usedSource: 'scan' } });
+        const capped = sftp('b', { options: { manualTotalBytes: 1000 } });
+        for (const servers of [[scanned, capped], [capped, scanned]]) {
+            const summary = aggregateByDedupKey(servers);
+            expect(summary).toMatchObject({ uniqueCount: 1, totalUsed: 700, totalTotal: 1000, dedupedQuotaCount: 1 });
+            expect(summary.byProtocolClass).toMatchObject([{ used: 700, total: 1000, quotaCount: 1 }]);
+        }
+    });
 });

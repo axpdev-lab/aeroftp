@@ -944,8 +944,8 @@ export interface DedupAggregate {
  */
 export const aggregateByDedupKey = (servers: ServerProfile[]): DedupAggregate => {
     interface Bucket {
-        used?: number;
-        total?: number;
+        used: number;
+        total: number;
         classes: Set<ProtocolClass>;
     }
     const buckets = new Map<string, Bucket>();
@@ -968,26 +968,25 @@ export const aggregateByDedupKey = (servers: ServerProfile[]): DedupAggregate =>
 
         let bucket = buckets.get(key);
         if (!bucket) {
-            bucket = { classes: new Set<ProtocolClass>() };
+            bucket = { used: 0, total: 0, classes: new Set<ProtocolClass>() };
             buckets.set(key, bucket);
         }
         bucket.classes.add(cls);
 
         // The same reading as the row above the footer: a manual total wins,
         // with a figure read before or without, and a figure the server took
-        // back does not count.
+        // back does not count. One profile may know the used space and another
+        // the total of the same storage.
         const quota = quotaView(server);
-        if (quota.kind === 'full' || quota.kind === 'cap') {
-            bucket.used = Math.max(bucket.used ?? 0, quota.kind === 'full' ? quota.used : 0);
-            bucket.total = Math.max(bucket.total ?? 0, quota.total);
-        }
+        if ('used' in quota) bucket.used = Math.max(bucket.used, quota.used);
+        if ('total' in quota) bucket.total = Math.max(bucket.total, quota.total);
     }
 
     let totalUsed = 0;
     let totalTotal = 0;
     let dedupedQuotaCount = 0;
     for (const bucket of buckets.values()) {
-        if (typeof bucket.used === 'number' && typeof bucket.total === 'number' && bucket.total > 0) {
+        if (bucket.total > 0) {
             totalUsed += bucket.used;
             totalTotal += bucket.total;
             dedupedQuotaCount += 1;
@@ -1002,7 +1001,7 @@ export const aggregateByDedupKey = (servers: ServerProfile[]): DedupAggregate =>
         let quotaCount = 0;
         for (const k of keys) {
             const b = buckets.get(k);
-            if (b && typeof b.used === 'number' && typeof b.total === 'number' && b.total > 0) {
+            if (b && b.total > 0) {
                 used += b.used;
                 total += b.total;
                 quotaCount += 1;
