@@ -1445,6 +1445,15 @@ describe('the footer total', () => {
     it('counts the manual total in place of the cached one', () => {
         expect(sum(swift({ options: { manualTotalBytes: 100 * GB } }))).toEqual([GB, 100 * GB, 1]);
     });
+    it('counts the manual total of a profile without a saved figure, as its row does', () => {
+        const options = { manualTotalBytes: 100 * GB };
+        for (const extra of [{}, { lastQuotaStatus: { state: 'unsupported' as const, checked_at: 'now' } }]) {
+            const server = swift({ lastQuota: undefined, options, ...extra });
+            expect(sum(server)).toEqual([0, 100 * GB, 1]);
+            expect(aggregateByDedupKey([server]).byProtocolClass).toMatchObject([{ used: 0, total: 100 * GB, quotaCount: 1 }]);
+        }
+        expect(sum(swift({ lastQuota: undefined }))).toEqual([0, 0, 0]);
+    });
     it('drops a figure the server took back', () => {
         expect(sum(swift({ lastQuotaStatus: { state: 'unsupported', checked_at: 'now' } }))).toEqual([0, 0, 0]);
     });

@@ -274,6 +274,16 @@ export const isNativeApiProtocol = (protocol?: string | null): boolean => {
 
 const NATIVE_API_WITHOUT_QUOTA: ReadonlySet<string> = new Set(["azure", "immich", "github", "gitlab"]);
 
+/** The host an address reaches. A path or a query can name any other one. */
+const hostOf = (address?: string | null): string => {
+  const written = (address ?? "").trim();
+  try {
+    return new URL(written.includes("://") ? written : `https://${written}`).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+};
+
 // True when the backend reports its own real storage quota, so the
 // manual total-storage override and the recursive used-storage scan are
 // pointless noise and must be hidden in the connection form.
@@ -311,20 +321,20 @@ export const providerServesQuota = (
   // manual cap and used-scan checkbox are noise on that form (live-test LT7).
   if (protocol === "mtp") return true;
   if (protocol === "swift") {
-    return server ? server.toLowerCase().includes("authenticate.blomp.com") : providerId === "blomp";
+    return server ? hostOf(server) === "authenticate.blomp.com" : providerId === "blomp";
   }
   if (isNativeApiProtocol(protocol)) return !NATIVE_API_WITHOUT_QUOTA.has(protocol as string);
   if (protocol === "webdav") {
-    const host = (server || "").toLowerCase();
+    const host = hostOf(server);
     if (providerId === "megacmd" || providerId === "megacmd-webdav") return true;
-    if (providerId === "koofr" || host.includes("koofr")) return true;
+    if (providerId === "koofr" || host === "app.koofr.net") return true;
     if (
       providerId === "opendrive-webdav" ||
-      host.includes("webdav.opendrive.com")
+      host === "webdav.opendrive.com"
     ) {
       return true;
     }
-    if (providerId === "yandexdisk-webdav" || host.includes("webdav.yandex")) {
+    if (providerId === "yandexdisk-webdav" || host.startsWith("webdav.yandex.")) {
       return true;
     }
   }

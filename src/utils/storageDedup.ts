@@ -974,9 +974,10 @@ export const aggregateByDedupKey = (servers: ServerProfile[]): DedupAggregate =>
         bucket.classes.add(cls);
 
         // The same reading as the row above the footer: a manual total wins,
-        // and a figure the server took back does not count.
-        const quota = server.lastQuota ? quotaView(server) : undefined;
-        if (quota?.kind === 'full' || quota?.kind === 'cap') {
+        // with a figure read before or without, and a figure the server took
+        // back does not count.
+        const quota = quotaView(server);
+        if (quota.kind === 'full' || quota.kind === 'cap') {
             bucket.used = Math.max(bucket.used ?? 0, quota.kind === 'full' ? quota.used : 0);
             bucket.total = Math.max(bucket.total ?? 0, quota.total);
         }
