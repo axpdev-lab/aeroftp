@@ -2476,19 +2476,8 @@ impl StorageProvider for SwiftProvider {
             Some(quota) => (container_used, quota),
             None => {
                 let account_url = self.storage_url()?.to_string();
-                match (
-                    self.head_usage(&account_url, "account").await,
-                    self.published_quota(),
-                ) {
-                    (Ok((used, Some(quota))), _) => (used, quota),
-                    (Ok((_, None)), published) => (container_used, published.unwrap_or(0)),
-                    // Blomp refuses the account to its users: its published
-                    // plan does not depend on that answer.
-                    (Err(ProviderError::PermissionDenied(_)), Some(quota)) => {
-                        (container_used, quota)
-                    }
-                    (Err(e), _) => return Err(e),
-                }
+                let account = self.head_usage(&account_url, "account").await;
+                quota_from_account(container_used, account, self.published_quota())?
             }
         };
 
@@ -2505,6 +2494,27 @@ impl StorageProvider for SwiftProvider {
             supports_resume_download: true,
             ..Default::default()
         }
+    }
+}
+
+/// Used bytes and limit for a container that answered without a quota, from
+/// the answer of its account.
+fn quota_from_account(
+    container_used: u64,
+    account: Result<(u64, Option<u64>), ProviderError>,
+    published: Option<u64>,
+) -> Result<(u64, u64), ProviderError> {
+    match (account, published) {
+        (Ok((used, Some(quota))), _) => Ok((used, quota)),
+        (Ok((_, None)), published) => Ok((container_used, published.unwrap_or(0))),
+        // Blomp refuses the account to its users, some proxies with a 401 that
+        // a new login does not change: its published plan does not depend on
+        // that answer, and the container has just accepted the same login.
+        (
+            Err(ProviderError::PermissionDenied(_) | ProviderError::AuthenticationFailed(_)),
+            Some(quota),
+        ) => Ok((container_used, quota)),
+        (Err(e), _) => Err(e),
     }
 }
 
@@ -2630,6 +2640,23 @@ mod tests {
             let read = quota_against(BLOMP, container, (403, "0", &[])).await;
             assert_eq!(read.unwrap(), (23, GIB40, GIB40 - 23), "{container:?}");
         }
+    }
+
+    /// The account refused with a 401 after the new login is refused as with
+    /// a 403. Asked of the function, because that login goes to Blomp itself.
+    #[test]
+    fn a_refused_account_leaves_blomp_its_published_plan() {
+        let refusals: [fn(String) -> ProviderError; 2] = [
+            ProviderError::AuthenticationFailed,
+            ProviderError::PermissionDenied,
+        ];
+        for refusal in refusals {
+            let read = |published| quota_from_account(23, Err(refusal("no".into())), published);
+            assert_eq!(read(Some(40)).unwrap(), (23, 40));
+            assert!(read(None).is_err(), "only a published plan is known");
+        }
+        let broken = Err(ProviderError::ServerError("503".into()));
+        assert!(quota_from_account(23, broken, Some(40)).is_err());
     }
 
     /// A failed question hides a limit the profile may have saved. Answered as

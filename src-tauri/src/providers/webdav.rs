@@ -9129,12 +9129,17 @@ fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
 /// What a refused quota question means. Never `NotSupported`, which is
 /// remembered as "this server has no quota": only a server that answered, and
 /// left the figure out, says that. A 403 can be an expired session or a
-/// folder this account may not read.
+/// folder this account may not read. A 400, 405 or 501 is a refusal that
+/// asking again does not change, so it counts as a 403: the app then saves
+/// nothing and goes on showing the figure it has.
 fn quota_refusal(status: StatusCode) -> ProviderError {
     let message = format!("Quota request failed: HTTP {status}");
     match status {
         StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
-        StatusCode::FORBIDDEN => ProviderError::PermissionDenied(message),
+        StatusCode::FORBIDDEN
+        | StatusCode::BAD_REQUEST
+        | StatusCode::METHOD_NOT_ALLOWED
+        | StatusCode::NOT_IMPLEMENTED => ProviderError::PermissionDenied(message),
         StatusCode::NOT_FOUND => ProviderError::NotFound(message),
         _ => ProviderError::ServerError(message),
     }
@@ -9265,14 +9270,16 @@ mod tests {
     /// there, so a refused question must not read as one.
     #[tokio::test]
     async fn a_refused_quota_question_is_a_failure() {
+        // Asking again does not change these: the app keeps the known figure.
+        const LASTING: [u16; 4] = [400, 403, 405, 501];
         for code in [400, 401, 403, 404, 405, 408, 429, 500, 501, 503] {
             let read = quota_against(code, String::new()).await;
             assert!(
                 match &read {
                     Err(ProviderError::AuthenticationFailed(_)) => code == 401,
-                    Err(ProviderError::PermissionDenied(_)) => code == 403,
+                    Err(ProviderError::PermissionDenied(_)) => LASTING.contains(&code),
                     Err(ProviderError::NotFound(_)) => code == 404,
-                    Err(ProviderError::ServerError(_)) => ![401, 403, 404].contains(&code),
+                    Err(ProviderError::ServerError(_)) => [408, 429, 500, 503].contains(&code),
                     _ => false,
                 },
                 "{code}: {read:?}"
@@ -9308,11 +9315,13 @@ mod tests {
                 "{status}: {read:?}"
             );
         }
-        let forbidden = answer(propstat(EMPTY, "403 Forbidden")).await;
-        assert!(
-            matches!(forbidden, Err(ProviderError::PermissionDenied(_))),
-            "{forbidden:?}"
-        );
+        for status in ["403 Forbidden", "501 Not Implemented"] {
+            let refused = answer(propstat(EMPTY, status)).await;
+            assert!(
+                matches!(refused, Err(ProviderError::PermissionDenied(_))),
+                "{status}: {refused:?}"
+            );
+        }
         // The limit alone failed: "5 used, no limit" would replace a saved one.
         let half = propstat(USED, "200 OK")
             + &propstat("<d:quota-available-bytes/>", "500 Internal Server Error");
