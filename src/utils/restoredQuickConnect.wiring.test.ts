@@ -4,7 +4,7 @@
 import { expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
-import type { ConnectionParams } from '../types';
+import { telnyxProfileLabel, type ConnectionParams } from '../types';
 import type { QueuedTarget } from './queuedTarget';
 import { quickConnectServer } from './quickConnectServer';
 import { groupIdsByProfileId, parentDir } from './transferQueueJournal';
@@ -116,8 +116,43 @@ it('says which server to open when nothing is connected', async () => {
     expect(resumed.uploadFile).not.toHaveBeenCalled();
 });
 
-it('keeps no secret of the server it names', async () => {
-    const server = await quickConnectServer(target({ protocol: 'webdav', server: 'https://anna:pw@dav.example/files?token=t', port: 443 }));
-    expect(server?.label).toBe('webdav://dav.example/files:443');
-    expect(server?.target).toMatch(/^[0-9a-f]{64}$/);
+it.each([
+    ['https://anna:pw@dav.example/public.php/dav/files/SHARE?token=t', 443, 'webdav://dav.example:443'],
+    ['https://anna:p@w@dav.example:8443/dav', 8443, 'webdav://dav.example:8443'],
+    ['dav.example/files/me@mail.example/', 443, 'webdav://dav.example:443'],
+    ['http://[::1]:8080/dav', 8080, 'webdav://[::1]:8080'],
+])('shows of %s neither a secret nor the path that can hold one', async (server, port, label) => {
+    const kept = await quickConnectServer(target({ protocol: 'webdav', server, port }));
+    expect(kept?.label).toBe(label);
+    expect(kept?.target).toMatch(/^[0-9a-f]{64}$/);
+});
+
+const reached = async (params: Partial<ConnectionParams>) => (await quickConnectServer(target(params)))?.target;
+
+it('knows the server again after the password in its address changed, and nothing else', async () => {
+    const dav = (server: string, over: Partial<ConnectionParams> = {}) => reached({ protocol: 'webdav', server, port: 443, ...over });
+    const own = await dav('https://anna:old@dav.example/files');
+    expect(await dav('https://anna:new@dav.example/files')).toBe(own);
+    for (const other of [
+        dav('https://bruno:old@dav.example/files'), dav('https://anna:old@two.example/files'), dav('https://anna:old@dav.example/other'),
+        dav('http://anna:old@dav.example/files'), dav('https://anna:old@dav.example/files', { port: 444 }),
+        dav('https://anna:old@dav.example/files', { username: 'bruno' }),
+    ]) expect(await other).not.toBe(own);
+});
+
+it('names no Swift server: the next connect can open another container', async () => {
+    expect(await reached({ protocol: 'swift', server: 'https://auth.example/v2.0', port: 443 })).toBeUndefined();
+});
+
+it('names a Telnyx server only when the user name says whose key signs', async () => {
+    const telnyx = (username: string, password: string) =>
+        reached({ protocol: 's3', server: 'https://us-central-1.telnyxcloudstorage.com', port: 443, username, password, options: { bucket: 'b' } });
+    // The key is the password: the same name would stand for two accounts.
+    expect(await telnyx('anna', 'KEY1')).toBeUndefined();
+    const own = await telnyx(await telnyxProfileLabel('KEY1'), 'KEY1');
+    expect(own).toMatch(/^[0-9a-f]{64}$/);
+    expect(await telnyx(await telnyxProfileLabel('KEY2'), 'KEY2')).not.toBe(own);
+    expect(await telnyx(await telnyxProfileLabel('KEY1'), 'KEY2'), 'a label left from another key').toBeUndefined();
+    expect(await telnyx('KEY1', 'x')).toBeDefined();
+    expect(await reached({ protocol: 's3', server: 'https://s3.example', port: 443, username: 'anna' })).toBeDefined();
 });
