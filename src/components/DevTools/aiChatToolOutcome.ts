@@ -56,6 +56,12 @@ export function toolFailed(reason: string): ToolOutcome {
 /** Thrown when the user answers no in the approval window. */
 export class ToolDeniedError extends Error {}
 
+/** Whether the app stopped waiting for a tool because its turn ended: the text of
+ *  `ai_core::tools::CANCELLED`, or the code of a cancelled MCP call. It says nothing
+ *  of the tool: a step under way, or another server, can go on to the end. */
+export const stoppedWaiting = (error: unknown): boolean =>
+    /Tool cancelled: the turn was stopped|\bMCP_TOOL_CANCELLED\b/.test(toolErrorText(error));
+
 export const TOOL_CANCELLED: ToolOutcome = { content: 'Error: execution cancelled', status: 'cancelled' };
 export const TOOL_TARGET_CHANGED: ToolOutcome = {
     content: 'Error: the connection or the account changed during this turn, so the turn ended.', status: 'target_changed',

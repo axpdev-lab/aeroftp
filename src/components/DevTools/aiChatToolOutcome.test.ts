@@ -2,9 +2,28 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { joinToolOutcomes, resultReportsFailure, safeToolError, stepFailed, toolErrorText, toolFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, safeToolError, stepFailed, stoppedWaiting, toolErrorText, toolFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, type ToolOutcome } from './aiChatToolOutcome';
 import { executePipeline } from './aiChatToolPipeline';
 import type { AgentToolCall } from '../../types/tools';
+import toolsSource from '../../../src-tauri/src/ai_core/tools.rs?raw';
+import bridgeSource from '../../../src-tauri/src/mcp_client_bridge.rs?raw';
+
+describe('a tool the app stopped waiting for', () => {
+    // The two texts are written by the backend: if one changes there, this fails.
+    it.each([
+        [toolsSource, /pub const CANCELLED: &str = "([^"]+)"/],
+        [bridgeSource, /HttpError::Cancelled\) => \{\s*"([A-Z_]+)"/],
+    ])('is told by the text of the backend', (source, constant) => {
+        const text = constant.exec(source)?.[1];
+        expect(text, 'the text is found in the source').toBeTruthy();
+        expect(stoppedWaiting(text)).toBe(true);
+        expect(stoppedWaiting(new Error(text))).toBe(true);
+    });
+
+    it.each(['Permission denied', 'MCP_SERVER_TIMEOUT', 'the transfer was cancelled', undefined])('is not one that failed: %s', error => {
+        expect(stoppedWaiting(error)).toBe(false);
+    });
+});
 
 describe('the text of a tool error', () => {
     it.each([

@@ -424,6 +424,22 @@ describe.each([
             expect(outcomes()).toEqual([[['remote_edit', 'failed']]]);
         });
 
+        // Stop makes the backend answer at once, while a step under way goes on.
+        it.each([
+            ['the app', 'Tool cancelled: the turn was stopped'],
+            ['an MCP server', new Error('MCP_TOOL_CANCELLED')],
+        ])('Stop does not call it an error when %s only stopped waiting', async (_, answer) => {
+            await ask(edits.slice(0, 1));
+            let go = () => {};
+            backend.tool = async () => { await new Promise<void>(resolve => { go = resolve; }); throw answer; };
+            await press('ai.toolApproval.allow');
+            await stop();
+            await act(async () => go());
+            await settle();
+            expect(outcomes()).toEqual([[['remote_edit', 'unknown']]]);
+            expect(stopped()[0].content).toBe('ai.stoppedTool.unknown');
+        });
+
         it('Stop says it of the tool of a plugin too', async () => {
             const name = buildToolRegistry(plugins as never, []).find(entry => entry.source.kind === 'plugin')!.tool.name;
             await ask([{ id: 'plug', name, arguments: {} }] as never, name);

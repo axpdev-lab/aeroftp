@@ -26,7 +26,7 @@ import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentM
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, EARLIER_TURNS_GUIDE, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { contextWindowForReply, fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
-import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, stoppedWaiting, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { acceptsTextToolCalls, appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
@@ -1877,7 +1877,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 run.ended(resultReportsFailure(result) ? 'failed' : 'finished');
                 return result;
             } catch (error: unknown) {
-                run.ended('failed');
+                if (!stoppedWaiting(error)) run.ended('failed');
                 throw error;
             }
         };
