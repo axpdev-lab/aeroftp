@@ -244,8 +244,8 @@ fn entry_to_node(entry: RemoteEntry, depth: u32, parent_path: &str) -> ScanNode 
 /// and each path is one node: the walk used to queue every folder at the
 /// path its listing gave, so a folder listed inside itself or as `/` showed
 /// the same rows again, and a folder outside the root showed as part of it.
-/// A folder it does not follow, a link included, gets no node and is counted
-/// as omitted at its level, the signal the per-level cap gives.
+/// A folder it does not follow gets no node and is counted as omitted at
+/// its level, the signal the per-level cap gives.
 pub async fn walk_remote_provider(
     provider: &mut dyn StorageProvider,
     cancel_flag: &Arc<AtomicBool>,
@@ -301,11 +301,6 @@ pub async fn walk_remote_provider(
         let mut kept: u32 = 0;
         let mut refused: u32 = 0;
         for entry in entries.into_iter().take(cap) {
-            // The download does not follow a link to a folder: no row for it.
-            if entry.is_dir && !entry.is_walkable_dir() {
-                refused += 1;
-                continue;
-            }
             let path_for_descent = entry.path.clone();
             let is_dir = entry.is_dir;
             use crate::sync_core::WalkStep;
@@ -523,19 +518,5 @@ mod tests {
             let omitted: u32 = result.truncated_parents.iter().map(|t| t.omitted).sum();
             assert_eq!(omitted as usize, shape.refused, "{case}");
         }
-    }
-
-    /// The download leaves a link to a folder alone, so the preview does not
-    /// go into it either, and counts it as omitted.
-    #[tokio::test]
-    async fn the_queue_scan_does_not_go_into_a_folder_link() {
-        let mut provider = crate::sync_core::scan::tests::folder_link_listing();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let result =
-            walk_remote_provider(&mut provider, &cancel, "/root", HARD_DEPTH_CAP, 100).await;
-        let paths: Vec<&str> = result.nodes.iter().map(|n| n.path.as_str()).collect();
-        assert_eq!(paths, ["/root/real", "/root/real/f.txt"]);
-        let omitted: u32 = result.truncated_parents.iter().map(|t| t.omitted).sum();
-        assert_eq!(omitted, 1);
     }
 }
