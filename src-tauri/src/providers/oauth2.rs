@@ -1987,6 +1987,28 @@ impl OAuth2Manager {
             .map(|record| record.region.as_deref().and_then(recorded_region))
     }
 
+    /// Record with the stored tokens the region whose host accepted
+    /// `access_token`, when they name another or none. The sign-in stays the
+    /// same one, and one made meanwhile, with another token, is left alone.
+    pub(crate) fn keep_token_region(
+        &self,
+        config: &OAuthConfig,
+        access_token: &str,
+        region: &str,
+    ) -> Result<(), ProviderError> {
+        let mut observed = self.load_token_record(config.provider, &config.profile_id)?;
+        let accepted = recorded_region(region);
+        if accepted.is_none()
+            || observed.tokens.access_token != access_token
+            || observed.region.as_deref().and_then(recorded_region) == accepted
+        {
+            return Ok(());
+        }
+        observed.region = accepted;
+        let account = Self::token_account_key(config.provider, &config.profile_id);
+        self.persist_refreshed_record(&account, &observed, &observed.tokens)
+    }
+
     fn decode_record(
         json: &str,
         source: TokenSource,
@@ -3360,6 +3382,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(region().as_deref(), Some("us"), "after a new sign-in");
+        // The host that accepted a token names its region, never the region of
+        // a sign-in made meanwhile.
+        let config = OAuthConfig::pcloud("app", "secret", "us").with_profile_id("one");
+        manager.keep_token_region(&config, "second", "eu").unwrap();
+        assert_eq!(region().as_deref(), Some("us"), "another token");
+        manager.keep_token_region(&config, "third", "eu").unwrap();
+        assert_eq!(region().as_deref(), Some("eu"), "the stored token");
         CredentialStore::clear_cache();
     }
 
