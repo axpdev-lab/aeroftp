@@ -1650,8 +1650,9 @@ class TestMemoryCapPolicy(unittest.TestCase):
                 line = f"        timeout-minutes: {minutes}\n"
                 changes["build step without its budget"] = (whole, whole.replace(line, ""))
             else:
-                changes["deadline past the job's cap"] = (" + 45 * 60 - 180 ", " + 60 * 60 - 180 ")
-                changes["job cap under the deadline"] = ("    timeout-minutes: 45\n    ", "    timeout-minutes: 30\n    ")
+                cap = int(re.search(r"^    timeout-minutes: (\d+)$", body, re.M).group(1))
+                changes["deadline past the job's cap"] = (f" + {cap} * 60 - 180 ", f" + {cap + 15} * 60 - 180 ")
+                changes["job cap under the deadline"] = (f"    timeout-minutes: {cap}\n    ", f"    timeout-minutes: {cap - 15}\n    ")
             for run_name, command in spec["runs"].items():
                 rest = body[body.index(f"      - name: {run_name}\n" if f"      - name: {run_name}\n" in body
                                        else f'      - name: "{run_name}"\n'):]
