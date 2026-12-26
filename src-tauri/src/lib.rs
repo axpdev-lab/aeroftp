@@ -28803,9 +28803,12 @@ async fn walk_cloud_folder_tree(
             }
             // The synced folder itself: one that is not there yet is made by
             // the first sync and has no folders. Any other refusal is an error
-            // the picker shows, never an empty tree.
+            // the picker shows, never an empty tree. S3 says a missing folder
+            // by itself, and its `exists` asks for an object of that name,
+            // which a folder made only of its files does not have.
             if matches!(e, providers::ProviderError::NotFound(_))
-                || matches!(provider.exists(&path).await, Ok(false))
+                || (provider.provider_type() != providers::ProviderType::S3
+                    && matches!(provider.exists(&path).await, Ok(false)))
             {
                 continue;
             }

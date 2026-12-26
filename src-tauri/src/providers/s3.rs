@@ -13393,7 +13393,13 @@ mod tests {
     #[tokio::test]
     async fn a_refused_s3_folder_is_an_error_and_a_missing_one_is_not_found() {
         for (status, code) in [(403, "AccessDenied"), (404, "NoSuchBucket")] {
-            let app = axum::Router::new().fallback(move || async move {
+            // A folder has no object of its own name, so HEAD finds nothing.
+            let app = axum::Router::new().fallback(move |method: axum::http::Method| async move {
+                let status = if method == axum::http::Method::HEAD {
+                    404
+                } else {
+                    status
+                };
                 (
                     axum::http::StatusCode::from_u16(status).unwrap(),
                     format!("<Error><Code>{code}</Code><Message>refused</Message></Error>"),
