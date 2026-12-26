@@ -82533,6 +82533,16 @@ DISCONNECT\n";
 
 /// Detect AI provider from environment variables
 fn detect_ai_provider() -> Option<(String, String, String)> {
+    let ollama = std::path::Path::new("/usr/local/bin/ollama").exists();
+    ai_provider_from(|name| std::env::var(name).ok(), ollama)
+}
+
+/// The provider that the variables `read` gives choose. Without one it is the
+/// `ollama` of this machine.
+fn ai_provider_from(
+    read: impl Fn(&str) -> Option<String>,
+    ollama: bool,
+) -> Option<(String, String, String)> {
     // Returns (provider_name, api_key, base_url)
     let providers = [
         (
@@ -82573,24 +82583,20 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
         ),
     ];
     for (name, env_key, base_url) in &providers {
-        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(std::env::var(env_key).ok()) {
+        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(read(env_key)) {
             return Some((name.to_string(), key, base_url.to_string()));
         }
     }
     // Neon is picked by itself only with both variables: a token alone has no
     // address to go to, and must not take the place of a local Ollama.
     if let (Some(key), Some(base_url)) = (
-        ftp_client_gui_lib::ai::clean_api_key(std::env::var("NEON_AI_GATEWAY_TOKEN").ok()),
-        std::env::var("NEON_AI_GATEWAY_BASE_URL")
-            .ok()
-            .filter(|address| !address.trim().is_empty()),
+        ftp_client_gui_lib::ai::clean_api_key(read("NEON_AI_GATEWAY_TOKEN")),
+        read("NEON_AI_GATEWAY_BASE_URL").filter(|address| !address.trim().is_empty()),
     ) {
         return Some(("neon".to_string(), key, base_url));
     }
     // Check Ollama (no API key needed)
-    if std::env::var("OLLAMA_HOST").is_ok()
-        || std::path::Path::new("/usr/local/bin/ollama").exists()
-    {
+    if ollama || read("OLLAMA_HOST").is_some() {
         return Some((
             "ollama".to_string(),
             String::new(),
@@ -93751,6 +93757,41 @@ mod tests {
         let openai = known_ai_base_url("openai");
         assert_eq!(openai, "https://api.openai.com/v1");
         assert_eq!(agent_ai_address("openai", openai, false).unwrap(), openai);
+    }
+
+    /// A Neon token without an address has nowhere to go: it must not take the
+    /// place of the Ollama that would have answered.
+    #[test]
+    fn a_neon_token_is_picked_only_with_its_address() {
+        let picked = |variables: &[(&str, &str)], ollama: bool| {
+            let read = |name: &str| {
+                let of = variables.iter().find(|(variable, _)| *variable == name);
+                of.map(|(_, value)| value.to_string())
+            };
+            ai_provider_from(read, ollama)
+        };
+        let token = ("NEON_AI_GATEWAY_TOKEN", "FIXTURE-TOKEN");
+        let address = |value| ("NEON_AI_GATEWAY_BASE_URL", value);
+        let host = ("OLLAMA_HOST", "127.0.0.1");
+        for blank in ["", " ", "\t\n"] {
+            for (variables, ollama) in [
+                (vec![token, address(blank)], true),
+                (vec![token, address(blank), host], false),
+            ] {
+                let (name, key, _) = picked(&variables, ollama).unwrap();
+                assert_eq!((name.as_str(), key.as_str()), ("ollama", ""), "{blank:?}");
+            }
+            assert!(picked(&[token, address(blank)], false).is_none());
+        }
+        assert_eq!(picked(&[token], true).unwrap().0, "ollama");
+        let (name, key, base_url) =
+            picked(&[token, address("https://neon.test/v1")], true).unwrap();
+        assert_eq!((name.as_str(), key.as_str()), ("neon", "FIXTURE-TOKEN"));
+        assert_eq!(base_url, "https://neon.test/v1");
+        // The key of another provider comes first.
+        let openai = ("OPENAI_API_KEY", "FIXTURE-OTHER");
+        let both = [token, address("https://neon.test/v1"), openai];
+        assert_eq!(picked(&both, true).unwrap().0, "openai");
     }
 
     /// The key goes with the address, so two of them are never mixed: a key from
