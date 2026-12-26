@@ -33,6 +33,14 @@ pub struct CloudPathPair {
     #[serde(default)]
     pub server_profile: String,
 
+    /// As [`CloudConfig::server_profile_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_profile_id: Option<String>,
+
+    /// As [`CloudConfig::account`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+
     /// "ftp", "sftp", "mega", etc. Resolved at sync time for CLI-created pairs.
     #[serde(default = "default_protocol_type")]
     pub protocol_type: String,
@@ -104,6 +112,8 @@ impl CloudPathPair {
             remote_path: legacy.remote_folder.clone(),
             enabled: legacy.enabled,
             server_profile: legacy.server_profile.clone(),
+            server_profile_id: legacy.server_profile_id.clone(),
+            account: legacy.account.clone(),
             protocol_type: legacy.protocol_type.clone(),
             connection_params: legacy.connection_params.clone(),
             sync_direction: legacy.sync_direction,
@@ -131,6 +141,8 @@ impl CloudPathPair {
             local_folder: self.local_path.clone(),
             remote_folder: self.remote_path.clone(),
             server_profile: self.server_profile.clone(),
+            server_profile_id: self.server_profile_id.clone(),
+            account: self.account.clone(),
             sync_interval_secs: 86400,
             sync_on_change: true,
             sync_on_startup: false,
@@ -383,29 +395,58 @@ pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     })
 }
 
-/// Whether AeroCloud is paused, for a command to read when it starts. A
-/// configuration that cannot be read does not say so.
-pub fn is_paused() -> bool {
-    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| now.paused)
+/// The pauses of AeroCloud when a command started: the one it was in
+/// ([`CloudConfig::pause`]), and the last one, whose id a Resume leaves.
+#[derive(Debug, Clone, Default)]
+pub struct PauseAtStart {
+    current: Option<String>,
+    last_id: Option<String>,
 }
 
-/// Whether AeroCloud was paused after a command started. One started while it
-/// was `paused` was asked for all the same, and nobody can pause it again.
-fn paused_since(paused: bool) -> bool {
-    !paused && is_paused()
+impl PauseAtStart {
+    fn of(config: &CloudConfig) -> Self {
+        PauseAtStart {
+            current: config.pause(),
+            last_id: config.pause_id.clone(),
+        }
+    }
+}
+
+/// [`PauseAtStart`] for a command to read when it starts. A configuration that
+/// cannot be read has none.
+pub fn current_pause() -> PauseAtStart {
+    crate::cloud_config::load_cloud_config_strict()
+        .map(|now| PauseAtStart::of(&now))
+        .unwrap_or_default()
+}
+
+/// Whether AeroCloud was paused after a command started, also when a Resume
+/// has already ended that pause. One started during a pause was asked for all
+/// the same, and goes on under that one and after its Resume: only another
+/// pause stops it.
+fn paused_since(at_start: &PauseAtStart) -> bool {
+    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| {
+        now.pause()
+            .is_some_and(|pause| at_start.current.as_ref() != Some(&pause))
+            || (now.pause_id.is_some() && now.pause_id != at_start.last_id)
+    })
 }
 
 /// The stop of a command that syncs AeroCloud: the app can pause it, turn it
 /// off, or set it up on other folders, meanwhile ([`main_setup_is_on`]).
 pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(running.paused))
+    let pause = PauseAtStart::of(&running);
+    std::sync::Arc::new(move || !main_setup_is_on(&running) || paused_since(&pause))
 }
 
 /// The stop of a command that syncs the pair `started`
-/// ([`started_pair_goes_on`]). `paused` is [`is_paused`] when the command
+/// ([`started_pair_goes_on`]). `pause` is [`current_pause`] when the command
 /// started, which can be many pairs before this one.
-pub fn stop_with_pair(started: CloudPathPair, paused: bool) -> crate::cloud_service::StopSignal {
-    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(paused))
+pub fn stop_with_pair(
+    started: CloudPathPair,
+    pause: PauseAtStart,
+) -> crate::cloud_service::StopSignal {
+    std::sync::Arc::new(move || !started_pair_goes_on(&started) || paused_since(&pause))
 }
 
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit
@@ -501,11 +542,7 @@ pub fn pairs_save(
         pairs
     };
     if setup(stored) != setup(read_as) {
-        return Err(
-            "The AeroCloud folder pairs changed since this list was opened: open it again to \
-             edit them as they are now"
-                .to_string(),
-        );
+        return Err(LIST_CHANGED.to_string());
     }
     for pair in &mut draft.pairs {
         let (Some(read), Some(now)) = (
@@ -514,9 +551,30 @@ pub fn pairs_save(
         ) else {
             continue;
         };
-        let moved = target(read) != target(pair);
+        let moved = target(read) != target(pair)
+            || crate::cloud_account::differ(
+                read.server_profile_id.as_deref(),
+                pair.server_profile_id.as_deref(),
+            );
         if moved {
             pair.last_sync = None;
+        }
+        // The account and the id recorded since the read stay with the
+        // profile they are of; an edit that chose another, or that turned on a
+        // pair whose account was not known, brings its own: for the server and
+        // the folder it was read with.
+        if read.server_profile == pair.server_profile {
+            let chosen = pair.server_profile_id.is_some()
+                && pair.server_profile_id != read.server_profile_id;
+            if pair.account == read.account && !chosen {
+                pair.server_profile_id = now.server_profile_id.clone();
+                pair.account = now.account.clone();
+            } else if now.account != read.account
+                || now.server_profile_id != read.server_profile_id
+                || (!moved && now.remote_path != read.remote_path)
+            {
+                return Err(LIST_CHANGED.to_string());
+            }
         }
         let (Ok(read), Ok(now), Ok(mut edited)) = (
             serde_json::to_value(read),
@@ -550,6 +608,9 @@ pub fn pairs_save(
     }
     Ok(draft)
 }
+
+const LIST_CHANGED: &str = "The AeroCloud folder pairs changed since this list was opened: \
+     open it again to edit them as they are now";
 
 /// The fields of a pair a sync writes for its target: [`pairs_save`] never
 /// carries them over to another target.
@@ -635,6 +696,8 @@ pub fn new_cloud_path_pair(
         remote_path: remote,
         enabled: true,
         server_profile: profile,
+        server_profile_id: None,
+        account: None,
         protocol_type: default_protocol_type(),
         connection_params: serde_json::Value::Null,
         sync_direction: CompareDirection::Bidirectional,
@@ -654,6 +717,57 @@ pub fn new_cloud_path_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that reads the pause between two steps can miss it whole: a
+    /// pause that a Resume ended meanwhile stops it too. The pause it started
+    /// under, or one that ended before it started, does not.
+    #[test]
+    fn a_pause_that_ended_meanwhile_stops_a_command() {
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let set = |edit: fn(&mut CloudConfig)| {
+                crate::cloud_config::with_cloud_config_mut(|stored| {
+                    edit(stored);
+                    Ok(stored.clone())
+                })
+                .unwrap()
+            };
+            let pause: fn(&mut CloudConfig) = CloudConfig::start_pause;
+            let resume: fn(&mut CloudConfig) = |stored| stored.paused = false;
+            let main = set(|stored| {
+                stored.enabled = true;
+                stored.setup_id = Some("one".to_string());
+            });
+            let pair = CloudPathPair::from_legacy(&main);
+            with_cloud_pairs_mut(|stored| {
+                stored.pairs = vec![pair.clone()];
+                Ok(())
+            })
+            .unwrap();
+            let started = |main: CloudConfig| {
+                [
+                    stop_with_main_setup(main),
+                    stop_with_pair(pair.clone(), current_pause()),
+                ]
+            };
+            let stops =
+                |signals: &[crate::cloud_service::StopSignal; 2]| [signals[0](), signals[1]()];
+
+            let never_paused = started(main);
+            assert_eq!(stops(&never_paused), [false; 2]);
+            set(pause);
+            let during = started(crate::cloud_config::load_cloud_config());
+            assert_eq!(stops(&during), [false; 2], "it was asked for all the same");
+            let after = started(set(resume));
+            assert_eq!(stops(&never_paused), [true; 2], "a pause already ended");
+            assert_eq!(stops(&during), [false; 2], "its own pause ended");
+            assert_eq!(stops(&after), [false; 2], "paused before it started");
+
+            set(pause);
+            set(resume);
+            assert_eq!(stops(&during), [true; 2], "another pause already ended");
+            assert_eq!(stops(&after), [true; 2]);
+        });
+    }
 
     /// A `cloud_pairs.json` that exists but does not parse is an error on
     /// the write path: the mutator reports it and the file bytes stay
@@ -935,6 +1049,8 @@ mod tests {
             remote_path: "/r1".into(),
             enabled: true,
             server_profile: "p".into(),
+            server_profile_id: None,
+            account: None,
             protocol_type: "ftp".into(),
             connection_params: serde_json::Value::Null,
             sync_direction: CompareDirection::Bidirectional,

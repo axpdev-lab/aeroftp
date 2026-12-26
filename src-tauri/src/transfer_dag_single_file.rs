@@ -1755,6 +1755,9 @@ pub async fn execute_single_file_dag_with(
     });
 
     let runner: Arc<dyn DagNodeRunner> = {
+        // The graph runs each node on a task of its own, where the commit
+        // message the caller put around this transfer is not in reach.
+        let commit_message = crate::providers::commit_message::current();
         let provider = Arc::clone(&provider);
         let remote = Arc::clone(&remote);
         let local = Arc::clone(&local);
@@ -1771,6 +1774,7 @@ pub async fn execute_single_file_dag_with(
         let bytes_total = Arc::clone(&bytes_total);
         let wire_bytes_total = Arc::clone(&wire_bytes_total);
         Arc::new(move |node: TransferNode| -> NodeFuture {
+            let commit_message = commit_message.clone();
             let provider = Arc::clone(&provider);
             let remote = Arc::clone(&remote);
             let local = Arc::clone(&local);
@@ -1848,7 +1852,10 @@ pub async fn execute_single_file_dag_with(
                         };
                         p.forget_finish();
                         whole_upload_started.store(true, Ordering::SeqCst);
-                        let ul = p.upload(&local, &remote, cb);
+                        let ul = crate::providers::commit_message::with(
+                            commit_message.as_deref(),
+                            p.upload(&local, &remote, cb),
+                        );
                         let res = match &cancel_token {
                             Some(tok) => tokio::select! {
                                 biased;

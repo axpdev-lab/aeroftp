@@ -2800,9 +2800,9 @@
                 "addModel": "Dodaj model",
                 "editModel": "Uredi model",
                 "modelName": "Ime modela (API)",
-                "modelNamePlaceholder": "npr. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "npr. gpt-..., claude-..., gemini-...",
                 "displayName": "Prikazno ime",
-                "displayNamePlaceholder": "npr. GPT-4 Turbo",
+                "displayNamePlaceholder": "npr. Claude",
                 "maxTokens": "Največje število žetonov",
                 "capabilities": "Zmožnosti",
                 "streaming": "Pretakanje",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Sistemski poziv po meri",
                 "downloadModel": "Prenesi model",
                 "fetchModelsFilter": "Filtriraj modele...",
+                "fetchModelsShowUnfit": "Prikaži tudi modele, ki niso primerni za AeroAgent ({count})",
                 "hideKey": "Skrij",
                 "knownModelHint": "Znan model - specifikacije samodejno izpolnjene",
                 "macroParameters": "Parametri",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Kompakten model: navodila naj bodo jedrnata. Najboljši za osredotočene naloge, ne za dolga besedila.",
                 "familyHintGemma": "Oblika navodil v slogu Google. Dober pri povzemanju in analizi.",
                 "familyHintStarcoder": "Usmerjen v dokončevanje kode. Za najboljše rezultate navedite kontekst datoteke in uvoze.",
-                "maxResponseOrder": "Omejitev, ki jo nastavite za model, ima prednost, nato ta vrednost. Če za model niste nastavili omejitve in je ta vrednost 4096, Claude in Gemini uporabljata največjo vrednost modela, do 32000 žetonov, vendar samo pri neposredni povezavi z Anthropic in Google."
+                "maxResponseOrder": "Omejitev, ki jo nastavite za model, ima prednost, nato ta vrednost. Če niste nastavili ne enega ne drugega, Claude in Gemini uporabljata največjo vrednost modela, do 32000 žetonov, vendar samo pri neposredni povezavi z Anthropic in Google in samo, če AeroFTP pozna to največjo vrednost. Sicer velja ta vrednost. Noben odgovor ne preseže največje vrednosti modela, kadar jo AeroFTP pozna."
             },
             "copy": "Kopiraj",
             "attachImage": "Priloži sliko",
@@ -3038,7 +3039,8 @@
                 "title": "Časovna omejitev pretakanja",
                 "description": "Največji čas čakanja na pretočni odgovor pred iztekom.",
                 "seconds": "sekund",
-                "hint": "Povečajte to vrednost pri uporabi razširjenih proračunov razmišljanja (50K+ žetonov). Razpon: 30-600 sekund."
+                "hint": "Povečajte to vrednost pri uporabi razširjenih proračunov razmišljanja (50K+ žetonov). Razpon: 30-600 sekund.",
+                "ollama": "Dokler te vrednosti ne spremenite, ima Ollama 600 sekund: model, ki teče na procesorju, lahko do prve besede potrebuje več minut."
             },
             "analyzeThisImage": "Analiziraj to sliko",
             "error": {

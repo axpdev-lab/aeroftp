@@ -252,3 +252,8 @@ export const KiloIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => 
         <path d="M7.5 6h2.6v4.9L14.6 6h3.2l-5.2 6.1L18.1 18h-3.3l-3.5-5.3-1.2 1.4V18H7.5z" fill="#F5C518" />
     </svg>
 );
+
+// Neon (Neon AI Gateway) - the same brand mark as the Neon storage preset
+export const NeonIcon: React.FC<IconProps> = ({ size = 16, className = '' }) => (
+    <img src="/icons/providers/neon.png" alt="" width={size} height={size} className={className} style={{ objectFit: 'contain' }} />
+);

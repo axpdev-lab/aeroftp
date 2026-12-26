@@ -2590,6 +2590,14 @@ impl CloudService {
         )
     }
 
+    /// The scope a cycle of `config` over a connection of `identity` gives its
+    /// receipts; `None` where it would mint none.
+    pub(crate) fn receipt_mark(config: &CloudConfig, identity: Option<String>) -> Option<String> {
+        let mut service = Self::new();
+        service.connection_identity = Some(identity);
+        service.effective_receipt_scope(config)
+    }
+
     /// Add the factory's resolved target; unknown authenticated accounts cannot authorize deletion.
     fn effective_receipt_scope(&self, config: &CloudConfig) -> Option<String> {
         let key =
@@ -7790,6 +7798,7 @@ async fn anchor_and_save_login_relative_remote_folder(
     let config_unplaced = |stored: &CloudConfig| {
         stored.remote_folder == unresolved
             && stored.local_folder == config.local_folder
+            && !crate::cloud_account::differ(stored.account.as_deref(), config.account.as_deref())
             && same_server_profile(
                 stored.server_profile_id.as_deref(),
                 &stored.server_profile,
@@ -7801,11 +7810,17 @@ async fn anchor_and_save_login_relative_remote_folder(
     // Profile names are not unique: the local folder is part of the pair's
     // identity (`pair_key`), so an homonymous pair on another machine keeps
     // its own `~` form until its own connect places it.
-    // A pair names its profile without an id, so it resolves by name: a
+    // A pair saved without the id of its profile resolves by name: a
     // connection pinned by id may have reached another homonymous profile.
     let pair_unplaced = |pair: &cloud_pairs::CloudPathPair| {
         pair.remote_path == unresolved
-            && same_server_profile(None, &pair.server_profile, config, resolution)
+            && !crate::cloud_account::differ(pair.account.as_deref(), config.account.as_deref())
+            && same_server_profile(
+                pair.server_profile_id.as_deref(),
+                &pair.server_profile,
+                config,
+                resolution,
+            )
             && pair.local_path == config.local_folder
             && reaches_the_endpoint(&pair.to_cloud_config())
     };
@@ -16762,8 +16777,13 @@ pub(crate) mod baseline_tests {
                 protocol_type: "sftp".to_string(),
                 ..Default::default()
             };
+            // Saved before a pair recorded the id of its profile: it names it.
+            let named_pair = || crate::cloud_pairs::CloudPathPair {
+                server_profile_id: None,
+                ..crate::cloud_pairs::CloudPathPair::from_legacy(&by_id)
+            };
             let reset = || {
-                let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&by_id);
+                let pair = named_pair();
                 cloud_pairs::with_cloud_pairs_mut(|pairs| {
                     pairs.pairs = vec![pair];
                     Ok(())
@@ -16872,7 +16892,7 @@ pub(crate) mod baseline_tests {
                 server_profile: "old-nas".to_string(),
                 ..by_id.clone()
             };
-            let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&by_id);
+            let pair = named_pair();
             cloud_pairs::with_cloud_pairs_mut(|pairs| {
                 pairs.pairs = vec![pair];
                 Ok(())
@@ -20830,29 +20850,45 @@ pub(crate) mod baseline_tests {
     /// CodeRabbit 5049560160 on #1789: a sync of the CLI reads the saved setup
     /// while it runs, so AeroCloud or a pair turned off in the app holds its
     /// deletes back, and so does a pause (5054444651). One left on, and one that
-    /// was off or paused and was asked for all the same, delete as before.
+    /// was off or paused and was asked for all the same, delete as before. A
+    /// second pause, after a Resume the sync may not have seen, holds them back
+    /// too.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_setup_turned_off_during_a_cli_sync_holds_its_deletes_back() {
         with_scratch_index(async {
-            // Whether it is on, and whether AeroCloud is paused.
-            const ON: (bool, bool) = (true, false);
-            const OFF: (bool, bool) = (false, false);
-            const PAUSED: (bool, bool) = (true, true);
-            const OFF_PAUSED: (bool, bool) = (false, true);
+            // Whether it is on, and the pause AeroCloud is in: one saved by an
+            // older version has no id.
+            type State = (bool, Option<&'static str>);
+            const ON: State = (true, None);
+            const OFF: State = (false, None);
+            const PAUSED: State = (true, Some("one"));
+            const PAUSED_AGAIN: State = (true, Some("two"));
+            const PAUSED_BEFORE_IDS: State = (true, Some(""));
+            const OFF_PAUSED: State = (false, Some("one"));
+            const OFF_PAUSED_AGAIN: State = (false, Some("two"));
             for (a_pair, before, after, deleted) in [
                 (false, ON, OFF, 0),
                 (false, ON, ON, 1),
                 (false, ON, PAUSED, 0),
                 (false, PAUSED, PAUSED, 1),
+                (false, PAUSED, PAUSED_AGAIN, 0),
+                (false, PAUSED, ON, 1),
+                (false, ON, PAUSED_BEFORE_IDS, 0),
+                (false, PAUSED_BEFORE_IDS, PAUSED_BEFORE_IDS, 1),
+                (false, PAUSED_BEFORE_IDS, PAUSED, 0),
                 (true, ON, OFF, 0),
                 (true, ON, ON, 1),
                 (true, OFF, OFF, 1),
                 (true, ON, PAUSED, 0),
                 (true, PAUSED, PAUSED, 1),
+                (true, PAUSED, PAUSED_AGAIN, 0),
+                (true, PAUSED_BEFORE_IDS, PAUSED_BEFORE_IDS, 1),
+                (true, PAUSED_BEFORE_IDS, PAUSED, 0),
                 (true, OFF_PAUSED, OFF_PAUSED, 1),
+                (true, OFF_PAUSED, OFF_PAUSED_AGAIN, 0),
             ] {
-                let case = format!("pair: {a_pair}, (on, paused): {before:?}, then: {after:?}");
+                let case = format!("pair: {a_pair}, (on, pause): {before:?}, then: {after:?}");
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let names = ["keep.txt", "off.txt"];
@@ -20860,10 +20896,11 @@ pub(crate) mod baseline_tests {
                 let config = setup_config(local.path(), Some("one"));
                 let save = {
                     let config = config.clone();
-                    move |(enabled, paused): (bool, bool)| {
+                    move |(enabled, pause): State| {
                         let main = CloudConfig {
                             enabled,
-                            paused,
+                            paused: pause.is_some(),
+                            pause_id: pause.filter(|id| !id.is_empty()).map(String::from),
                             ..config.clone()
                         };
                         let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&main);
@@ -20886,7 +20923,7 @@ pub(crate) mod baseline_tests {
 
                 let mut svc = CloudService::new();
                 svc.stop = Some(if a_pair {
-                    crate::cloud_pairs::stop_with_pair(pair, crate::cloud_pairs::is_paused())
+                    crate::cloud_pairs::stop_with_pair(pair, crate::cloud_pairs::current_pause())
                 } else {
                     crate::cloud_pairs::stop_with_main_setup(main)
                 });

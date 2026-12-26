@@ -2800,9 +2800,9 @@
                 "addModel": "Tambah Model",
                 "editModel": "Edit Model",
                 "modelName": "Nama Model (API)",
-                "modelNamePlaceholder": "mis. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "mis. gpt-..., claude-..., gemini-...",
                 "displayName": "Nama Tampilan",
-                "displayNamePlaceholder": "mis. GPT-4 Turbo",
+                "displayNamePlaceholder": "mis. Claude",
                 "maxTokens": "Token Maks",
                 "capabilities": "Kemampuan",
                 "streaming": "Streaming",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Prompt sistem kustom",
                 "downloadModel": "Unduh model",
                 "fetchModelsFilter": "Filter model...",
+                "fetchModelsShowUnfit": "Tampilkan juga model yang tidak cocok untuk AeroAgent ({count})",
                 "hideKey": "Sembunyikan",
                 "knownModelHint": "Model dikenal - spesifikasi terisi otomatis",
                 "macroParameters": "Parameter",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Model ringkas: jaga instruksi tetap singkat. Terbaik untuk tugas terfokus, bukan teks panjang.",
                 "familyHintGemma": "Format instruksi gaya Google. Bagus dalam meringkas dan menganalisis.",
                 "familyHintStarcoder": "Berfokus pada pelengkapan kode. Berikan konteks file dan impor untuk hasil terbaik.",
-                "maxResponseOrder": "Batas yang Anda tetapkan pada model didahulukan, lalu nilai ini. Jika Anda tidak menetapkan batas pada model dan nilai ini 4096, Claude dan Gemini menggunakan maksimum model, hingga 32000 token, tetapi hanya saat terhubung langsung ke Anthropic dan Google."
+                "maxResponseOrder": "Batas yang Anda tetapkan pada model didahulukan, lalu nilai ini. Jika Anda tidak menetapkan keduanya, Claude dan Gemini menggunakan maksimum model, hingga 32000 token, tetapi hanya saat terhubung langsung ke Anthropic dan Google dan hanya jika AeroFTP mengetahui maksimum tersebut. Jika tidak, nilai ini yang berlaku. Tidak ada respons yang melampaui maksimum model, jika AeroFTP mengetahuinya."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan Gambar",
@@ -3038,7 +3039,8 @@
                 "title": "Waktu Habis Streaming",
                 "description": "Waktu maksimum menunggu respons streaming sebelum waktu habis.",
                 "seconds": "detik",
-                "hint": "Tingkatkan nilai ini saat menggunakan anggaran berpikir diperpanjang (50K+ token). Rentang: 30-600 detik."
+                "hint": "Tingkatkan nilai ini saat menggunakan anggaran berpikir diperpanjang (50K+ token). Rentang: 30-600 detik.",
+                "ollama": "Selama Anda belum mengubah nilai ini, Ollama mendapat 600 detik: model di CPU bisa memerlukan beberapa menit sebelum kata pertamanya."
             },
             "analyzeThisImage": "Analisis gambar ini",
             "error": {

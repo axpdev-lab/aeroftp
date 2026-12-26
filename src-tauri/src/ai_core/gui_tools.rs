@@ -97,22 +97,20 @@ fn expand_upload_directory(base: &std::path::Path) -> Result<Vec<(String, String
     Ok(expanded_paths)
 }
 
-/// Interim crypt-overlay guard for the AeroAgent `gui_tools` paths.
+/// Crypt-overlay guard for the AeroAgent `gui_tools` paths.
 ///
-/// Delegates to the shared [`ProviderState::guard_no_raw_crypt_write`], which
-/// refuses a direct write to the RAW `ProviderState::provider` while the session
-/// is crypt-CAPABLE but currently UNWRAPPED (badge locked / outside the encrypted
-/// scope). The same guard now protects the regular GUI command layer
-/// (`provider_upload_file`/`_folder`, mkdir/delete/rename/server-copy); the
-/// `gui_tools` read paths (`download_files`, `sync_preview`, `remote_edit`) call
-/// it too so a raw read never returns ciphertext. The CLI, cross-profile/agent
-/// transfer, and MCP backends are crypt-aware (Phases 1-2), so steer the agent
-/// there.
-fn guard_no_raw_crypt_write(
+/// Delegates to the shared
+/// [`ProviderState::guard_no_raw_crypt_write_outside`]: while the overlay of the
+/// session is closed, a tool works outside its folder and is refused in it. The
+/// read paths (`download_files`, `sync_preview`, `preview_edit`) call it too, so
+/// a raw read never returns ciphertext.
+fn guard_no_raw_crypt_write<P: AsRef<str>>(
     state: &tauri::State<'_, crate::provider_commands::ProviderState>,
     op: &str,
+    paths: &[P],
 ) -> Result<(), String> {
-    state.guard_no_raw_crypt_write(op)
+    let paths: Vec<&str> = paths.iter().map(AsRef::as_ref).collect();
+    state.guard_no_raw_crypt_write_outside(op, &paths)
 }
 
 /// Publish the edited text staged at `local_temp` over `path` on the
@@ -221,7 +219,13 @@ impl UploadRemote for LiveUploadRemote<'_> {
     async fn mkdir(&mut self, path: &str) {
         if has_provider(self.state).await {
             let mut provider = self.state.provider.lock().await;
-            if let Some(p) = provider.as_mut() {
+            // Asked again under the lock: the overlay may have been closed since
+            // the call began.
+            let refused = self
+                .state
+                .guard_no_raw_crypt_write_outside("upload_files", &[path])
+                .is_err();
+            if let Some(p) = provider.as_mut().filter(|_| !refused) {
                 let _ = p.mkdir(path).await;
             }
         } else if has_ftp(self.app_state).await {
@@ -236,6 +240,13 @@ impl UploadRemote for LiveUploadRemote<'_> {
             let provider = provider
                 .as_mut()
                 .ok_or_else(|| "No active provider connection".to_string())?;
+            // As in `mkdir`.
+            if let Err(refused) = self
+                .state
+                .guard_no_raw_crypt_write_outside("upload_files", &[remote])
+            {
+                return Ok(Err(refused));
+            }
             Ok(provider
                 .upload(local, remote, None)
                 .await
@@ -250,6 +261,11 @@ impl UploadRemote for LiveUploadRemote<'_> {
             Ok(Err("Not connected to any server".to_string()))
         }
     }
+}
+
+/// The remote path a file of `upload_files` goes to.
+fn upload_target(remote_dir: &str, rel_path: &str) -> String {
+    format!("{}/{}", remote_dir.trim_end_matches('/'), rel_path)
 }
 
 /// One file of `upload_files`. The file the policy approves is the file sent
@@ -276,7 +292,7 @@ pub(crate) async fn upload_one_file(
             return Ok(());
         }
     };
-    let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), rel_path);
+    let remote_path = upload_target(remote_dir, rel_path);
 
     // Ensure remote parent directory exists (create each level)
     if let Some(parent) = std::path::Path::new(&remote_path).parent() {
@@ -605,7 +621,7 @@ pub async fn dispatch_gui_tool(
             const MAX_PREVIEW_BYTES: usize = 100 * 1024; // 100KB
 
             let mut content = if remote {
-                guard_no_raw_crypt_write(&state, "preview_edit (remote)")?;
+                guard_no_raw_crypt_write(&state, "preview_edit (remote)", &[&path])?;
                 let bytes = download_from_provider(&state, &app_state, &path).await?;
                 if bytes.len() > MAX_PREVIEW_BYTES {
                     return Ok(json!({
@@ -818,8 +834,6 @@ pub async fn dispatch_gui_tool(
 
         }
         "upload_files" => {
-            guard_no_raw_crypt_write(&state, "upload_files")?;
-
             let local_paths: Vec<String> = args
                 .get("paths")
                 .and_then(|v| v.as_array())
@@ -851,6 +865,12 @@ pub async fn dispatch_gui_tool(
                 }
             }
 
+            let targets: Vec<String> = expanded_paths
+                .iter()
+                .map(|(_, rel_path)| upload_target(&remote_dir, rel_path))
+                .collect();
+            guard_no_raw_crypt_write(&state, "upload_files", &targets)?;
+
             let total = expanded_paths.len();
             let mut remote = LiveUploadRemote {
                 state: state.inner(),
@@ -881,8 +901,6 @@ pub async fn dispatch_gui_tool(
 
         }
         "download_files" => {
-            guard_no_raw_crypt_write(&state, "download_files")?;
-
             let remote_paths: Vec<String> = args
                 .get("paths")
                 .and_then(|v| v.as_array())
@@ -892,6 +910,7 @@ pub async fn dispatch_gui_tool(
                         .collect()
                 })
                 .ok_or("Missing 'paths' array parameter")?;
+            guard_no_raw_crypt_write(&state, "download_files", &remote_paths)?;
             let local_dir =
                 resolve_local_path(&get_str_s(args, "local_dir")?, context_local_path.as_deref());
             validate_path(&local_dir, "local_dir")?;
@@ -956,10 +975,9 @@ pub async fn dispatch_gui_tool(
 
         }
         "sync_preview" => {
-            guard_no_raw_crypt_write(&state, "sync_preview")?;
-
             let local_path = get_str_s(args, "local_path")?;
             let remote_path = get_str_s(args, "remote_path")?;
+            guard_no_raw_crypt_write(&state, "sync_preview", &[&remote_path])?;
             validate_path(&local_path, "local_path")?;
             validate_path(&remote_path, "remote_path")?;
 
@@ -1075,9 +1093,8 @@ pub async fn dispatch_gui_tool(
 
         }
         "remote_edit" => {
-            guard_no_raw_crypt_write(&state, "remote_edit")?;
-
             let path = get_str_s(args, "path")?;
+            guard_no_raw_crypt_write(&state, "remote_edit", &[&path])?;
             let find = get_str_s(args, "find")?;
             let replace = get_str_s(args, "replace")?;
             let replace_all = args
@@ -1131,13 +1148,17 @@ pub async fn dispatch_gui_tool(
                 let mut provider = state.provider.lock().await;
                 // No early return: the local temporary is removed below
                 // whatever happens here.
-                match provider.as_mut() {
-                    Some(p) => {
+                // Asked again under the lock: the overlay may have been closed
+                // since the file was read.
+                let allowed = guard_no_raw_crypt_write(&state, "remote_edit", &[&path]);
+                match (allowed, provider.as_mut()) {
+                    (Err(refused), _) => Err(refused),
+                    (Ok(()), Some(p)) => {
                         let publish =
                             publish_remote_edit(p.as_mut(), &tmp_path, &path, allow_non_atomic);
                         warnings.scope(publish).await
                     }
-                    None => Err("No active provider connection".to_string()),
+                    (Ok(()), None) => Err("No active provider connection".to_string()),
                 }
             } else if has_ftp(&app_state).await {
                 let mut manager = app_state.ftp_manager.lock().await;

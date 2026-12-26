@@ -2800,9 +2800,9 @@
                 "addModel": "Ongeza Modeli",
                 "editModel": "Hariri Modeli",
                 "modelName": "Jina la Modeli (API)",
-                "modelNamePlaceholder": "mf., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "mf., gpt-..., claude-..., gemini-...",
                 "displayName": "Jina la Kuonyesha",
-                "displayNamePlaceholder": "mf., GPT-4 Turbo",
+                "displayNamePlaceholder": "mf., Claude",
                 "maxTokens": "Tokeni za Juu",
                 "capabilities": "Uwezo",
                 "streaming": "Utiririkaji",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Maelekezo Maalum ya Mfumo",
                 "downloadModel": "Pakua modeli",
                 "fetchModelsFilter": "Chuja modeli...",
+                "fetchModelsShowUnfit": "Onyesha pia modeli zisizofaa kwa AeroAgent ({count})",
                 "hideKey": "Ficha",
                 "knownModelHint": "Modeli inayojulikana - vipimo vimejazwa kiotomatiki",
                 "macroParameters": "Vigezo",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Modeli ndogo: weka maelekezo mafupi. Bora kwa kazi mahususi, si maandishi marefu.",
                 "familyHintGemma": "Muundo wa maelekezo wa mtindo wa Google. Nzuri katika muhtasari na uchambuzi.",
                 "familyHintStarcoder": "Imelenga ukamilishaji wa msimbo. Toa muktadha wa faili na uingizaji kwa matokeo bora.",
-                "maxResponseOrder": "Kikomo unachoweka kwenye modeli kinatangulia, kisha thamani hii. Ikiwa hujaweka kikomo kwenye modeli na thamani hii ni 4096, Claude na Gemini hutumia kiwango cha juu cha modeli, hadi tokeni 32000, lakini tu zinapounganishwa moja kwa moja na Anthropic na Google."
+                "maxResponseOrder": "Kikomo unachoweka kwenye modeli kinatangulia, kisha thamani hii. Ikiwa hujaweka chochote kati ya hivi viwili, Claude na Gemini hutumia kiwango cha juu cha modeli, hadi tokeni 32000, lakini tu zinapounganishwa moja kwa moja na Anthropic na Google na tu ikiwa AeroFTP inajua kiwango hicho cha juu. Vinginevyo, thamani hii ndiyo inayotumika. Hakuna jibu linalozidi kiwango cha juu cha modeli, AeroFTP inapokijua."
             },
             "copy": "Nakili",
             "attachImage": "Ambatanisha picha",
@@ -3038,7 +3039,8 @@
                 "title": "Muda wa Kuisha wa Utiririkaji",
                 "description": "Muda wa juu wa kusubiri jibu la utiririkaji kabla ya kuisha muda.",
                 "seconds": "sekunde",
-                "hint": "Ongeza thamani hii unapotumia bajeti za mawazo zilizopanuliwa (tokeni 50K+). Masafa: sekunde 30-600."
+                "hint": "Ongeza thamani hii unapotumia bajeti za mawazo zilizopanuliwa (tokeni 50K+). Masafa: sekunde 30-600.",
+                "ollama": "Hadi ubadilishe thamani hii, Ollama hupata sekunde 600: modeli inayotumia CPU inaweza kuchukua dakika kadhaa kabla ya neno lake la kwanza."
             },
             "analyzeThisImage": "Chambua picha hii",
             "error": {

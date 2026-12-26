@@ -30,7 +30,7 @@ const BUILTIN_MACRO_TEXT: Record<string, { name: string; description: string }> 
 };
 import { detectOllamaModelFamily } from '../DevTools/aiProviderProfiles';
 import { OllamaGpuMonitor } from '../DevTools/OllamaGpuMonitor';
-import { GeminiIcon, OpenAIIcon, AnthropicIcon, XAIIcon, OpenRouterIcon, OllamaIcon, KimiIcon, AlibabaModelStudioIcon, DeepSeekIcon, MistralIcon, GroqIcon, PerplexityIcon, CohereIcon, TogetherIcon, AI21Icon, CerebrasIcon, SambaNovaIcon, FireworksIcon, NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, BedrockIcon } from '../DevTools/AIIcons';
+import { GeminiIcon, OpenAIIcon, AnthropicIcon, XAIIcon, OpenRouterIcon, OllamaIcon, KimiIcon, AlibabaModelStudioIcon, DeepSeekIcon, MistralIcon, GroqIcon, PerplexityIcon, CohereIcon, TogetherIcon, AI21Icon, CerebrasIcon, SambaNovaIcon, FireworksIcon, NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, NeonIcon, BedrockIcon } from '../DevTools/AIIcons';
 import { AIProvider, AIModel, AISettings, AIProviderType, PROVIDER_PRESETS, DEFAULT_MODELS, generateId, getDefaultAISettings } from '../../types/ai';
 import { logger } from '../../utils/logger';
 import './AISettingsPanel.css';
@@ -39,7 +39,7 @@ import { ProviderMarketplace } from './ProviderMarketplace';
 import { PluginBrowser } from './PluginBrowser';
 import { McpServersPanel } from './McpServersPanel';
 import { applyDiscoveredModelDefaults, buildSavedModelRecord, getModelCapabilitySource, lookupModelSpec } from '../../types/aiModelRegistry';
-import { CAPABILITY_KEYS, DiscoveredModelInfo, normalizeModelCatalog, providerModelSnapshot, reconcileProviderModels, reconcileProviderNames, resolveProviderModel, withProviderEdit } from '../../types/aiModelDiscovery';
+import { CAPABILITY_KEYS, DiscoveredModelInfo, normalizeModelCatalog, pickerModels, providerModelSnapshot, reconcileProviderModels, reconcileProviderNames, refreshUntouchedModel, resolveProviderModel, withProviderEdit } from '../../types/aiModelDiscovery';
 import { useTranslation } from '../../i18n';
 import { AEROAGENT_VERSION } from '../../utils/aeroagentVersion';
 import { createTauriListener } from '../../hooks/useTauriListener';
@@ -107,6 +107,8 @@ const getProviderIcon = (type: AIProviderType): React.ReactNode => {
             return <YiIcon size={16} />;
         case 'kilo':
             return <KiloIcon size={16} />;
+        case 'neon':
+            return <NeonIcon size={16} />;
         case 'custom':
             return <Server size={14} className="text-gray-400" />;
         default:
@@ -134,7 +136,9 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
         name: model?.name || '',
         displayName: model?.displayName || '',
         maxTokens: model?.maxTokens || 4096,
+        maxTokensChosen: model?.maxTokensChosen ?? false,
         maxContextTokens: model?.maxContextTokens ?? 0,
+        maxContextTokensChosen: model?.maxContextTokensChosen ?? false,
         supportsStreaming: model?.supportsStreaming ?? true,
         supportsTools: model?.supportsTools ?? false,
         supportsVision: model?.supportsVision ?? false,
@@ -154,7 +158,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
         setFormData((prev) => {
             const spec = lookupModelSpec(name);
             const discovered = provider && providerModelSnapshot(provider, name);
-            if (discovered) return { ...prev, name, maxContextTokens: discovered.maxContextTokens || 0,
+            if (discovered) return { ...prev, name, maxContextTokens: discovered.maxContextTokens || 0, maxContextTokensChosen: false,
                 supportsStreaming: discovered.supportsStreaming ?? true, supportsTools: discovered.supportsTools ?? false,
                 supportsVision: discovered.supportsVision ?? false, supportsThinking: discovered.supportsThinking ?? false };
             if (!spec) return { ...prev, name };
@@ -163,7 +167,9 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                 name,
                 displayName: spec.displayName,
                 maxTokens: spec.maxTokens,
+                maxTokensChosen: false,
                 maxContextTokens: spec.maxContextTokens,
+                maxContextTokensChosen: false,
                 supportsStreaming: spec.supportsStreaming,
                 supportsTools: spec.supportsTools,
                 supportsVision: spec.supportsVision,
@@ -217,6 +223,8 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                                 setFormData({
                                     ...formData,
                                     maxTokens: parseInt(e.target.value) || 4096,
+                                    // An emptied field goes back to the starting value, which is no choice.
+                                    maxTokensChosen: parseInt(e.target.value) > 0,
                                 })
                             }
                             className="w-full px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
@@ -244,6 +252,7 @@ const ModelEditModal: React.FC<ModelEditModalProps> = ({ model, providerId, prov
                                 setFormData({
                                     ...formData,
                                     maxContextTokens: parseInt(e.target.value) || 0,
+                                    maxContextTokensChosen: parseInt(e.target.value) > 0,
                                 })
                             }
                             placeholder={t('ai.settings.contextWindowPlaceholder')}
@@ -324,12 +333,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
     const [fetchingModels, setFetchingModels] = useState<string | null>(null);
     const [availableModels, setAvailableModels] = useState<{
         providerId: string;
-        models: string[];
-        metadata?: DiscoveredModelInfo[];
+        metadata: DiscoveredModelInfo[];
     } | null>(null);
     const [addedModels, setAddedModels] = useState<Set<string>>(new Set());
     const [showApiKey, setShowApiKey] = useState<Record<string, boolean>>({});
     const [modelFilter, setModelFilter] = useState('');
+    const [showUnfitModels, setShowUnfitModels] = useState(false);
     const refreshedCatalogs = useRef(new Set<string>());
 
     // Ollama pull model state
@@ -695,13 +704,18 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
     const detectOllamaModels = async (provider: AIProvider) => {
         setDetectingModels(provider.id);
         try {
-            const modelNames = await invoke<string[]>('ai_list_models', {
+            const metadata = normalizeModelCatalog(await invoke('ai_list_models', {
                 providerType: 'ollama',
                 baseUrl: provider.baseUrl,
                 apiKey: null,
-            });
+                includeMetadata: true,
+            }));
 
-            if (modelNames.length === 0) {
+            // The list is about the server that was asked, not about one the user has typed since.
+            const current = settingsRef.current;
+            const live = current.providers.find(p => p.id === provider.id && p.type === provider.type && p.baseUrl === provider.baseUrl);
+            if (!live) return;
+            if (metadata.length === 0) {
                 setTestResults((prev) => ({
                     ...prev,
                     [provider.id]: { status: 'error', message: t('ai.settings.fetchModelsEmpty') },
@@ -709,31 +723,26 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                 return;
             }
 
-            const existingNames = settings.models.filter((m) => m.providerId === provider.id).map((m) => m.name);
-
-            const newModels = modelNames
-                .filter((name: string) => !existingNames.includes(name))
-                .map(
-                    (name: string, index: number) =>
-                        applyDiscoveredModelDefaults({
-                            id: generateId(),
-                            providerId: provider.id,
-                            name,
-                            displayName: name
-                                .split(':')[0]
-                                .replace(/-/g, ' ')
-                                .replace(/\b\w/g, (c: string) => c.toUpperCase()),
-                            isEnabled: true,
-                            isDefault: existingNames.length === 0 && index === 0,
-                        }) as AIModel
-                );
-
-            if (newModels.length > 0) {
-                saveSettings({
-                    ...settings,
-                    models: [...settings.models, ...newModels],
-                });
-            }
+            const existingNames = current.models.filter((m) => m.providerId === provider.id).map((m) => m.name);
+            // Models saved before the server said what they can do learn it here,
+            // unless the user has edited them.
+            const known = current.models.map(model => model.providerId === provider.id
+                ? refreshUntouchedModel(model, live, metadata.find(info => info.id === model.name)) : model);
+            const added = metadata
+                .filter(info => !existingNames.includes(info.id))
+                .map((info, index) => resolveProviderModel(applyDiscoveredModelDefaults({
+                    id: generateId(),
+                    providerId: provider.id,
+                    name: info.id,
+                    displayName: info.id
+                        .split(':')[0]
+                        .replace(/-/g, ' ')
+                        .replace(/\b\w/g, (c: string) => c.toUpperCase()),
+                    isEnabled: true,
+                    isDefault: existingNames.length === 0 && index === 0,
+                }) as AIModel, live, info) as AIModel);
+            const models = [...known, ...added];
+            if (JSON.stringify(models) !== JSON.stringify(current.models)) saveSettings({ ...current, models });
             setTestResults((prev) => ({
                 ...prev,
                 [provider.id]: { status: 'success' },
@@ -773,8 +782,9 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                     setIsPulling(false);
                     setPullProgress(null);
                     setPullModelName('');
-                    // Refresh model list
-                    detectOllamaModels(provider);
+                    // Refresh model list, of the provider as it is after the download
+                    const live = settingsRef.current.providers.find(p => p.id === provider.id && p.type === provider.type);
+                    if (live) detectOllamaModels(live);
                 }, 1500);
                 return;
             }
@@ -814,9 +824,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
             const current = settingsRef.current;
             const live = current.providers.find(p => p.id === provider.id && p.type === provider.type && p.baseUrl === provider.baseUrl);
             if (!live) return;
-            setAvailableModels({ providerId: provider.id, models: metadata.map(m => m.id), metadata });
+            setShowUnfitModels(false);
+            setAvailableModels({ providerId: provider.id, metadata });
+            // What the user set by hand before the list was read stays.
+            const refresh = live.type === 'ollama' || live.type === 'neon' ? refreshUntouchedModel : resolveProviderModel;
             const models = current.models.map(model => model.providerId === provider.id
-                ? resolveProviderModel(model, live, metadata.find(m => m.id === model.name)) as AIModel : model);
+                ? refresh(model, live, metadata.find(m => m.id === model.name)) as AIModel : model);
             if (JSON.stringify(models) !== JSON.stringify(current.models)) saveSettings({ ...current, models });
         } catch (error: any) {
             const msg = typeof error === 'string' ? error : error?.message || t('ai.settings.fetchModelsError');
@@ -852,7 +865,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                     .replace(/\b\w/g, (c) => c.toUpperCase()) || modelName,
             isEnabled: true,
             isDefault: noExisting,
-        }) as AIModel, provider, availableModels?.metadata?.find(m => m.id === modelName)) as AIModel;
+        }) as AIModel, provider, availableModels?.metadata.find(m => m.id === modelName)) as AIModel;
         saveSettings({
             ...current,
             models: [...current.models, newModel],
@@ -866,9 +879,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
         const provider = settings.providers.find(p => p.id === model.providerId);
         const automatic = resolveProviderModel({ ...model, capabilityOverrides: undefined }, provider);
         const overrides = { ...(previous?.name === model.name ? previous.capabilityOverrides : {}) };
+        // Nobody has said yet what this model can do: only the edit itself tells a choice from a starting value.
+        const unread = previous?.name === model.name && automatic.capabilitySource !== 'provider' && automatic.capabilitySource !== 'registry'
+            ? previous : undefined;
         for (const key of CAPABILITY_KEYS) {
-            if (model[key] !== automatic[key]) overrides[key] = model[key];
-            else delete overrides[key];
+            if (model[key] !== automatic[key] || (unread && model[key] !== unread[key])) overrides[key] = model[key];
+            else if (!unread) delete overrides[key];
         }
         model = resolveProviderModel({ ...model, capabilityOverrides: overrides }, provider) as AIModel;
         const existingIndex = settings.models.findIndex((m) => m.id === model.id);
@@ -1224,7 +1240,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                                                     baseUrl: e.target.value,
                                                                 })
                                                             }
-                                                            placeholder={t('ai.settings.baseUrlPlaceholder')}
+                                                            placeholder={provider.type === 'neon' ? 'https://br-...-api.ai.c-....aws.neon.tech' : t('ai.settings.baseUrlPlaceholder')}
                                                             className="w-full px-3 py-2 bg-gray-900 border border-gray-600 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-purple-500"
                                                         />
                                                     </div>
@@ -1761,6 +1777,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                                 advancedSettings: {
                                                     ...settings.advancedSettings,
                                                     maxTokens: parseInt(e.target.value) || 4096,
+                                                    maxTokensChosen: parseInt(e.target.value) > 0,
                                                 },
                                             };
                                             setSettings(newSettings);
@@ -1902,6 +1919,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                     <span className="text-sm text-gray-400">{t('ai.streamingTimeout.seconds')}</span>
                                 </div>
                                 <p className="text-[10px] text-gray-500 mt-2 italic">{t('ai.streamingTimeout.hint')}</p>
+                                <p className="text-[10px] text-gray-500 mt-1 italic">{t('ai.streamingTimeout.ollama')}</p>
                             </div>
 
                             {/* Chat History Retention */}
@@ -2193,7 +2211,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                 (() => {
                     const provider = settings.providers.find((p) => p.id === availableModels.providerId);
                     const existingNames = new Set(settings.models.filter((m) => m.providerId === availableModels.providerId).map((m) => m.name));
-                    const filtered = availableModels.models.filter((m) => !modelFilter || m.toLowerCase().includes(modelFilter.toLowerCase()));
+                    const { shown: filtered, hidden: unfitCount } = pickerModels(availableModels.metadata, modelFilter, showUnfitModels);
 
                     return (
                         <div
@@ -2225,6 +2243,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                 </div>
                                 <div className="px-4 py-2 border-b border-gray-700/50">
                                     <input type="text" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)} placeholder={t('ai.settings.fetchModelsFilter')} className="w-full px-3 py-1.5 bg-gray-900 border border-gray-600 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" autoFocus />
+                                    {unfitCount > 0 && (
+                                        <label className="mt-2 flex items-center gap-2 text-xs text-gray-400 cursor-pointer">
+                                            <input type="checkbox" checked={showUnfitModels} onChange={(e) => setShowUnfitModels(e.target.checked)} />
+                                            {t('ai.settings.fetchModelsShowUnfit', { count: unfitCount })}
+                                        </label>
+                                    )}
                                 </div>
                                 <div className="flex-1 overflow-auto px-2 py-1">
                                     {filtered.length === 0 ? (
@@ -2251,7 +2275,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
                                 </div>
                                 <div className="px-4 py-2 border-t border-gray-700/50 text-xs text-indigo-400 font-medium">
                                     {t('ai.settings.modelsAvailable', {
-                                        count: availableModels.models.length,
+                                        count: availableModels.metadata.length - (showUnfitModels ? 0 : unfitCount),
                                     })}
                                 </div>
                             </div>

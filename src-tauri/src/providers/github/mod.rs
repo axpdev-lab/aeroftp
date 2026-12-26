@@ -33,8 +33,8 @@ use self::releases_mode::{
 use crate::providers::HttpResultExt;
 
 use super::{
-    ProviderConfig, ProviderError, ProviderType, RemoteEntry, ShareLinkOptions, ShareLinkResult,
-    StorageProvider,
+    commit_message, ProviderConfig, ProviderError, ProviderType, RemoteEntry, ShareLinkOptions,
+    ShareLinkResult, StorageProvider,
 };
 use async_trait::async_trait;
 use secrecy::SecretString;
@@ -2210,9 +2210,9 @@ impl StorageProvider for GitHubProvider {
 
         let file_name = resolved.rsplit('/').next().unwrap_or(&resolved);
         let message = if sha.is_some() {
-            self.with_co_author(&format!("Update {}", file_name))
+            self.with_co_author(&commit_message::or_else(|| format!("Update {}", file_name)))
         } else {
-            self.with_co_author(&format!("Create {}", file_name))
+            self.with_co_author(&commit_message::or_else(|| format!("Create {}", file_name)))
         };
 
         let update = GitHubContentUpdate {
@@ -2295,15 +2295,17 @@ impl StorageProvider for GitHubProvider {
                         Err(GitHubError::PathNotFound(_) | GitHubError::RepoNotFound) => None,
                         Err(e) => return Err(ProviderError::from(e)),
                     };
-                    let message = self.with_co_author(&format!(
-                        "{} {}",
-                        if destination_sha.is_some() {
-                            "Update"
-                        } else {
-                            "Create"
-                        },
-                        file_name
-                    ));
+                    let message = self.with_co_author(&commit_message::or_else(|| {
+                        format!(
+                            "{} {}",
+                            if destination_sha.is_some() {
+                                "Update"
+                            } else {
+                                "Create"
+                            },
+                            file_name
+                        )
+                    }));
                     // QA-GH-019: Mutate the existing body in-place: no clone of the
                     // large base64 content. `body` is already a serde_json::Value on the stack.
                     // The upload goes to the working branch by name; the
@@ -2389,7 +2391,9 @@ impl StorageProvider for GitHubProvider {
         let gitkeep_path = format!("{}/.gitkeep", resolved);
 
         let update = GitHubContentUpdate {
-            message: self.with_co_author(&format!("Create directory {}", resolved)),
+            message: self.with_co_author(&commit_message::or_else(|| {
+                format!("Create directory {}", resolved)
+            })),
             content: String::new(), // empty file
             sha: None,
             branch: Some(self.content_branch().to_string()),
@@ -2459,10 +2463,12 @@ impl StorageProvider for GitHubProvider {
         };
 
         let del = GitHubContentDelete {
-            message: self.with_co_author(&format!(
-                "Delete {}",
-                resolved.rsplit('/').next().unwrap_or(&resolved)
-            )),
+            message: self.with_co_author(&commit_message::or_else(|| {
+                format!(
+                    "Delete {}",
+                    resolved.rsplit('/').next().unwrap_or(&resolved)
+                )
+            })),
             sha,
             branch: Some(self.content_branch().to_string()),
             committer: self.content_committer(),

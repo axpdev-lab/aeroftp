@@ -2800,9 +2800,9 @@
                 "addModel": "Pridať model",
                 "editModel": "Upraviť model",
                 "modelName": "Názov modelu (API)",
-                "modelNamePlaceholder": "napr. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "napr. gpt-..., claude-..., gemini-...",
                 "displayName": "Zobrazený názov",
-                "displayNamePlaceholder": "napr. GPT-4 Turbo",
+                "displayNamePlaceholder": "napr. Claude",
                 "maxTokens": "Max. tokenov",
                 "capabilities": "Schopnosti",
                 "streaming": "Streamovanie",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Vlastný systémový prompt",
                 "downloadModel": "Stiahnuť model",
                 "fetchModelsFilter": "Filtrovať modely...",
+                "fetchModelsShowUnfit": "Zobraziť aj modely nevhodné pre AeroAgent ({count})",
                 "hideKey": "Skryť",
                 "knownModelHint": "Známy model - špecifikácie automaticky vyplnené",
                 "macroParameters": "Parametre",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Kompaktný model: udržujte pokyny stručné. Najlepší pre cielené úlohy, nie pre dlhé texty.",
                 "familyHintGemma": "Formát pokynov v štýle Google. Dobrý v sumarizácii a analýze.",
                 "familyHintStarcoder": "Zameraný na dopĺňanie kódu. Pre najlepšie výsledky uveďte kontext súboru a importy.",
-                "maxResponseOrder": "Limit nastavený pri modeli má prednosť, až potom táto hodnota. Ak ste pri modeli nenastavili limit a táto hodnota je 4096, Claude a Gemini používajú maximum modelu, najviac 32000 tokenov, ale len pri priamom pripojení k Anthropic a Google."
+                "maxResponseOrder": "Limit nastavený pri modeli má prednosť, až potom táto hodnota. Ak ste nenastavili ani jedno, Claude a Gemini používajú maximum modelu, najviac 32000 tokenov, ale len pri priamom pripojení k Anthropic a Google a len vtedy, ak AeroFTP pozná toto maximum. Inak platí táto hodnota. Žiadna odpoveď neprekročí maximum modelu, ak ho AeroFTP pozná."
             },
             "copy": "Kopírovať",
             "attachImage": "Priložiť obrázok",
@@ -3038,7 +3039,8 @@
                 "title": "Časový limit streamovania",
                 "description": "Maximálny čas čakania na streamovanú odpoveď.",
                 "seconds": "sekúnd",
-                "hint": "Zvýšte hodnotu pri použití rozšírených rozpočtov premýšľania (50K+ tokenov). Rozsah: 30-600 sekúnd."
+                "hint": "Zvýšte hodnotu pri použití rozšírených rozpočtov premýšľania (50K+ tokenov). Rozsah: 30-600 sekúnd.",
+                "ollama": "Kým túto hodnotu nezmeníte, má Ollama 600 sekúnd: modelu bežiacemu na procesore môže prvé slovo trvať aj niekoľko minút."
             },
             "analyzeThisImage": "Analyzovať tento obrázok",
             "error": {

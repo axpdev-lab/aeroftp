@@ -60,15 +60,22 @@ export const reviewedPlans = new Map<string, HeldTurn>();
  * be closed and opened again between two messages.
  */
 export function createAccountHistory() {
-    let last: string | undefined;
-    // Something was said before any account could be read.
-    let unknown = false;
+    // The account of the last message sent: undefined in it when none could be
+    // read yet, no value while nothing was sent.
+    let last: { account: string | undefined } | undefined;
     let before: Promise<unknown> = Promise.resolve();
+    // Under whom each message was said. It is known from the next one sent, or
+    // when its chat leaves the screen: it can come back under another account.
+    const saidUnder = new Map<string, string | undefined>();
     const withheld = new Set<string>();
+    const note = (messages: readonly { id: string }[]) => {
+        if (last) for (const { id } of messages) if (!saidUnder.has(id)) saidUnder.set(id, last.account);
+    };
     const classify = <T extends { id: string }>(messages: readonly T[], account: string | undefined): T[] => {
-        if ((last !== undefined || unknown) && (account === undefined || account !== last)) for (const { id } of messages) withheld.add(id);
-        if (account !== undefined) last = account;
-        else unknown = true;
+        note(messages);
+        if (last) for (const { id } of messages) if (account === undefined || saidUnder.get(id) !== account) withheld.add(id);
+        if (account !== undefined || !last) last = { account };
+        note(messages);
         return messages.filter(({ id }) => !withheld.has(id));
     };
     return {
@@ -82,6 +89,18 @@ export function createAccountHistory() {
             const own = before.then(() => account).catch(() => undefined).then(read => classify(messages, read));
             before = own;
             return own;
+        },
+        /** `to` is a copy of the message `from`, as a branch makes: said under the same account. */
+        copied(from: string, to: string): void {
+            before = before.then(() => {
+                note([{ id: from }]);
+                if (saidUnder.has(from)) saidUnder.set(to, saidUnder.get(from));
+                if (withheld.has(from)) withheld.add(to);
+            });
+        },
+        /** Another chat, or another branch, takes the place of `messages` on screen. */
+        left(messages: readonly { id: string }[]): void {
+            before = before.then(() => note(messages));
         },
     };
 }

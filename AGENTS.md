@@ -373,7 +373,7 @@ The output includes provider name, active model, and source (`vault`, `env`, or 
 
 ```bash
 # Run a single instruction and exit
-aeroftp-cli agent --provider xai --model grok-3-mini \
+aeroftp-cli agent --provider xai --model "<model-id>" \
   -m "List files on the Production server at /var/www/" \
   --auto-approve all -y --json
 ```
@@ -399,13 +399,13 @@ The agent has two tools for vault-backed server operations:
 Example orchestration flow:
 ```bash
 # Step 1: Discover servers
-aeroftp-cli agent -p xai -m "List all saved servers" -y --json
+aeroftp-cli agent -p xai --model "<model-id>" -m "List all saved servers" -y --json
 
 # Step 2: Check a specific server
-aeroftp-cli agent -p xai -m "List files on axpdev.it at /www.axpdev.it/" -y --json
+aeroftp-cli agent -p xai --model "<model-id>" -m "List files on axpdev.it at /www.axpdev.it/" -y --json
 
 # Step 3: Verify file integrity
-aeroftp-cli agent -p xai -m "Compute SHA-256 of /var/www/app.js" -y --json
+aeroftp-cli agent -p xai --model "<model-id>" -m "Compute SHA-256 of /var/www/app.js" -y --json
 ```
 
 ### Auto-Approval Levels

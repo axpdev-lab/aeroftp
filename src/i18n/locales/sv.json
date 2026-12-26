@@ -2800,9 +2800,9 @@
                 "addModel": "Lägg till modell",
                 "editModel": "Redigera modell",
                 "modelName": "Modellnamn (API)",
-                "modelNamePlaceholder": "t.ex. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "t.ex. gpt-..., claude-..., gemini-...",
                 "displayName": "Visningsnamn",
-                "displayNamePlaceholder": "t.ex. GPT-4 Turbo",
+                "displayNamePlaceholder": "t.ex. Claude",
                 "maxTokens": "Max tokens",
                 "capabilities": "Funktioner",
                 "streaming": "Streaming",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Anpassad systemprompt",
                 "downloadModel": "Ladda ner modell",
                 "fetchModelsFilter": "Filtrera modeller...",
+                "fetchModelsShowUnfit": "Visa även modeller som inte passar för AeroAgent ({count})",
                 "hideKey": "Dölj",
                 "knownModelHint": "Känd modell - specifikationer ifyllda automatiskt",
                 "macroParameters": "Parametrar",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Kompakt modell: håll instruktionerna koncisa. Bäst för fokuserade uppgifter, inte långa texter.",
                 "familyHintGemma": "Instruktionsformat i Google-stil. Bra på sammanfattning och analys.",
                 "familyHintStarcoder": "Inriktad på kodkomplettering. Ange filkontext och importer för bästa resultat.",
-                "maxResponseOrder": "En gräns som du anger på modellen går först, sedan detta värde. Om du inte har angett någon gräns på modellen och detta värde är 4096 använder Claude och Gemini modellens maximum, upp till 32000 tokens, men bara vid direkt anslutning till Anthropic och Google."
+                "maxResponseOrder": "En gräns som du anger på modellen går först, sedan detta värde. Om du inte har angett någotdera använder Claude och Gemini modellens maximum, upp till 32000 tokens, men bara vid direkt anslutning till Anthropic och Google och bara om AeroFTP känner till detta maximum. Annars gäller detta värde. Inget svar överskrider modellens maximum när AeroFTP känner till det."
             },
             "copy": "Kopiera",
             "attachImage": "Bifoga bild",
@@ -3038,7 +3039,8 @@
                 "title": "Streaming-tidsgräns",
                 "description": "Maximal väntetid för ett streamingsvar innan timeout.",
                 "seconds": "sekunder",
-                "hint": "Öka detta värde vid användning av utökade tänkebudgetar (50K+ tokens). Intervall: 30-600 sekunder."
+                "hint": "Öka detta värde vid användning av utökade tänkebudgetar (50K+ tokens). Intervall: 30-600 sekunder.",
+                "ollama": "Tills du ändrar det här värdet får Ollama 600 sekunder: en modell på processorn kan behöva flera minuter före det första ordet."
             },
             "analyzeThisImage": "Analysera denna bild",
             "error": {
