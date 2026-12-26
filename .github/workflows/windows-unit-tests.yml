@@ -288,6 +288,12 @@ jobs:
           $env:TRIAL_NO_ANSWER = 1
           Unit 'TRIAL_NO_ANSWER' 'a_folder_windows_cannot_tell' 2
           Remove-Item env:TRIAL_NO_ANSWER
+          Unit 'green' 'login_task' 5
+          foreach ($defect in 'TRIAL_ANY_USER', 'TRIAL_DEFAULT_LIMITS', 'TRIAL_FILE_KEPT') {
+            Set-Item "env:$defect" 1
+            Unit $defect 'login_task' 2
+            Remove-Item "env:$defect"
+          }
           Unit 'green' 'a_name_the_disk_refuses' 2
           $env:TRIAL_REFUSED_SCAN = 1
           Unit 'TRIAL_REFUSED_SCAN' 'a_name_the_disk_refuses' 2
@@ -298,11 +304,19 @@ jobs:
 
       - name: Trial of a login task made by a normal user
         if: always()
-        timeout-minutes: 10
+        timeout-minutes: 20
+        working-directory: src-tauri
+        env:
+          AEROFTP_EMBED_TEST_MANIFEST: "1"
         run: |
+          $messages = cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-run --message-format=json
+          $exe = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable })[0].executable
+          Write-Host "TRIAL == executable $exe"
           $out = Join-Path $env:RUNNER_TEMP 'login-forms'
           New-Item -ItemType Directory -Force $out | Out-Null
           icacls $out /grant 'Everyone:(OI)(CI)F' | Out-Null
+          if ($exe) { icacls $exe /grant 'Everyone:RX' | Out-Null }
+          schtasks /Create /TN AeroFTP-Mount-trial-admin /SC ONLOGON /RL LIMITED /F /TR 'cmd /c exit'
           $me = whoami
           function Form($file, $who) {
             @"
@@ -317,10 +331,13 @@ jobs:
           }
           Form 'mine.xml' "<UserId>$me</UserId>"
           Form 'any.xml' ''
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          Form 'sid.xml' "<UserId>$sid</UserId>"
           $forms = [ordered]@{
             'today' = '/SC ONLOGON /RL LIMITED /TR "cmd /c exit"'
             'named-user' = "/SC ONLOGON /RL LIMITED /RU `"$me`" /IT /TR `"cmd /c exit`""
             'xml-mine' = "/XML `"$out\mine.xml`""
+            'xml-sid' = "/XML `"$out\sid.xml`""
             'xml-any' = "/XML `"$out\any.xml`""
           }
           $lines = @('@echo off', "cd /d `"$out`"", 'whoami /groups /fo csv')
@@ -334,6 +351,9 @@ jobs:
             $lines += "schtasks /Delete /TN AeroFTP-Mount-form-$name /F 2>&1"
             $lines += 'echo TRIAL == removed: %errorlevel%'
           }
+          $lines += "set PATH=$env:PATH", "set TRIAL_OUT=$out", 'set TRIAL_SLOTS=trial-admin'
+          $lines += "`"$exe`" --ignored --nocapture --test-threads=1 trial_login_task_of_this_account 2>&1"
+          $lines += "`"$exe`" --nocapture --test-threads=1 login_task 2>&1"
           $lines += 'echo done > done.txt'
           $lines | Set-Content -Encoding ascii (Join-Path $out 'forms.cmd')
           runas /trustlevel:0x20000 "cmd /c $out\forms.cmd > $out\limited.txt"
@@ -341,7 +361,9 @@ jobs:
           Write-Host "TRIAL == the normal user is done: $(Test-Path "$out\done.txt")"
           Get-Content "$out\limited.txt" -ErrorAction Continue
           Write-Host 'TRIAL == the same as an administrator'
+          Remove-Item "$out\con spazi*" -ErrorAction SilentlyContinue
           cmd /c "$out\forms.cmd"
+          schtasks /Delete /TN AeroFTP-Mount-trial-admin /F
           exit 0
 
       - name: Purge transient whisper-rs-sys build artifacts before cache save

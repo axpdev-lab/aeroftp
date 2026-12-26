@@ -2535,7 +2535,7 @@ fn quoted_argument(value: &str) -> String {
 #[cfg(any(windows, test))]
 fn render_login_task(user: &str, command: &str, arguments: &str) -> String {
     use quick_xml::escape::escape;
-    format!(
+    let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -2567,7 +2567,18 @@ fn render_login_task(user: &str, command: &str, arguments: &str) -> String {
         user = escape(user),
         command = escape(command),
         arguments = escape(arguments),
-    )
+    );
+    let on = |defect: &str| std::env::var_os(defect).is_some();
+    let xml = if on("TRIAL_ANY_USER") {
+        xml.replacen(&format!("<UserId>{user}</UserId>"), "", 1)
+    } else {
+        xml
+    };
+    if on("TRIAL_DEFAULT_LIMITS") {
+        xml.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "")
+    } else {
+        xml
+    }
 }
 
 /// Make the login task `task` of the current user, or replace it.
@@ -2592,7 +2603,10 @@ fn create_login_task(task: &str, command: &str, arguments: &str) -> Result<(), S
     file.write_all(&utf16).map_err(not_written)?;
     // Closed for schtasks, which cannot read a file open for writing. It is
     // deleted when `file` goes, whatever happens below.
-    let file = file.into_temp_path();
+    let mut file = file.into_temp_path();
+    if std::env::var_os("TRIAL_FILE_KEPT").is_some() {
+        file.disable_cleanup(true);
+    }
     // #351: hidden_command avoids a console window flash on Windows.
     let output = crate::hidden_command("schtasks")
         .args(["/Create", "/TN", task, "/F", "/XML"])
@@ -5363,6 +5377,45 @@ mod tests {
             assert_eq!(value(tag), expected, "{tag}");
         }
         assert!(!xml.contains("Città & <casa>"), "written as it is");
+    }
+
+    /// Trial only: what this account can do with login tasks.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "trial"]
+    fn trial_login_task_of_this_account() {
+        let out = PathBuf::from(std::env::var("TRIAL_OUT").expect("setup: a folder"));
+        for slot in std::env::var("TRIAL_SLOTS").unwrap_or_default().split(',') {
+            let task = task_name_for_slot(slot);
+            let made = create_login_task(&task, "cmd", "/c exit");
+            println!("TRIAL == over {task}: {made:?}");
+        }
+        let ran = out.join("con spazi è & basta.txt");
+        let arguments = format!("/c echo ran> {}", quoted_argument(&ran.to_string_lossy()));
+        let task = task_name_for_slot("trial-own");
+        println!(
+            "TRIAL == own made: {:?}",
+            create_login_task(&task, "cmd", &arguments)
+        );
+        println!(
+            "TRIAL == own replaced: {:?}",
+            create_login_task(&task, "cmd", &arguments)
+        );
+        let run = crate::hidden_command("schtasks")
+            .args(["/Run", "/TN", &task])
+            .output();
+        println!("TRIAL == own started: {run:?}");
+        for _ in 0..40 {
+            if ran.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!("TRIAL == own ran: {:?}", std::fs::read_to_string(&ran));
+        println!(
+            "TRIAL == own removed: {:?}",
+            uninstall_autostart_slot_platform("trial-own")
+        );
     }
 
     /// What Windows keeps of the task, and that nothing else is left behind.
