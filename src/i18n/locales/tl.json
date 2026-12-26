@@ -375,7 +375,8 @@
             "fieldNotEmail": "Gamitin dito ang iyong username, hindi ang email",
             "fieldAwsAccessKeyId": "Ang AWS access key ID ay nagsisimula sa AKIA o ASIA at may 20 character",
             "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character",
-            "launchFolderUnavailable": "Hindi mabuksan ang folder ng link na {folder}, kaya {shown} ang ipinapakita sa halip."
+            "launchFolderUnavailable": "Hindi mabuksan ang folder ng link na {folder}, kaya {shown} ang ipinapakita sa halip.",
+            "tabFolderUnavailable": "Hindi mabuksan ang folder na {folder}, kaya {shown} ang ipinapakita sa halip."
         },
         "connectUrl": {
             "title": "Kumonekta sa URL",

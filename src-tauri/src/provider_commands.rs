@@ -9557,7 +9557,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
     let fname_progress = filename.clone();
 
     let speed_meter = crate::transfer_speed::SpeedMeter::new();
-    let progress_cb: Option<Box<dyn Fn(u64, u64) + Send>> = if file_size > 0 {
+    let mut progress_cb: Option<Box<dyn Fn(u64, u64) + Send>> = if file_size > 0 {
         Some(Box::new(move |transferred: u64, total: u64| {
             let pct = if total > 0 {
                 ((transferred as f64 / total as f64) * 100.0) as u8
@@ -9825,7 +9825,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                     progress_cb,
                 );
                 tokio::pin!(up_fut);
-                let mut resume_outcome: Option<Result<(), ProviderError>> = None;
+                let mut resume_outcome = None;
                 let cancelled = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => true,
@@ -9850,8 +9850,15 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                     );
                     return Err(crate::sync::IpcError::Cancelled);
                 }
-                return match resume_outcome.expect("resume outcome set when not cancelled") {
-                    Ok(()) => {
+                match resume_outcome.expect("resume outcome set when not cancelled") {
+                    // Nothing was sent: the whole file goes below, as if no
+                    // resume had been asked.
+                    Ok(crate::upload_resume::Appended::Refused { error, on_progress }) => {
+                        warn!("{filename}: the server refused to append ({error}); uploading it whole");
+                        progress_cb = on_progress;
+                        plan.ticket
+                    }
+                    Ok(crate::upload_resume::Appended::Done) => {
                         // A completed upload has no resume left to prove.
                         if let Some(ticket) = plan.ticket {
                             ticket.completed();
@@ -9879,7 +9886,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                             },
                         );
                         info!("Upload resumed to completion: {}", filename);
-                        Ok(format!("Uploaded: {}", filename))
+                        return Ok(format!("Uploaded: {}", filename));
                     }
                     Err(e) => {
                         let error = crate::sync::IpcError::of(&e);
@@ -9899,9 +9906,9 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                             },
                             &error,
                         );
-                        Err(error)
+                        return Err(error);
                     }
-                };
+                }
             }
             // Hold the ticket across the DAG upload below; progress_cb is
             // untouched here.

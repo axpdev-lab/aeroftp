@@ -514,6 +514,19 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(controls.pendingFileTargetPaths.current.get('report.csv')).toEqual(['/b/report.csv']);
     });
 
+    it('(n2) a child outside the folder keeps its own path, though its name begins with the folder\'s', async () => {
+        const { entries, controls } = await mount('/remote', '/home/u');
+        controls.pendingFileTargetPaths.current.set('docs', ['/home/u/Downloads/docs']);
+        await emit({ event_type: 'start', transfer_id: 'dl-folder-9', filename: 'docs', direction: 'download', path: '/remote/docs' });
+        await emit({ event_type: 'file_start', transfer_id: 'dl-folder-9-0', filename: 'f.txt', path: '/remote/docs2/f.txt', direction: 'download' });
+        await emit({ event_type: 'file_error', transfer_id: 'dl-folder-9-0', filename: 'f.txt', path: '/remote/docs2/f.txt', direction: 'download', message: 'io error' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/remote/docs2/f.txt');
+        expect(errorEntries[0].message).not.toContain('/home/u/Downloads');
+    });
+
     it('(q) a batch download child\'s file_error maps the remote path onto the batch\'s bound local destination', async () => {
         const { entries, controls } = await mount('/remote', '/home/u');
         // App registers the batch's local destination under its "N files" label.

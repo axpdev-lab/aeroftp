@@ -13,6 +13,7 @@ import { rowForFileStart } from '../components/transferQueueActions';
 import { emptySpeedProfile, recordProgress, type SpeedProfile } from '../utils/speedProfile';
 import { currentTransferRun } from '../utils/transferRun';
 import { noteServerCopyLogOwner } from '../utils/serverCopySource';
+import { suffixUnder } from '../utils/syncNavigationPath';
 import type { TransferToastLane, TransferToastState } from '../components/Transfer';
 import type { ActivityLogContextValue } from './useActivityLog';
 import type { useHumanizedLog } from './useHumanizedLog';
@@ -1219,10 +1220,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           const parentId = [...startedAggregateIds.current].find(id => data.transfer_id.startsWith(`${id}-`));
           const root = parentId === undefined ? undefined : aggregateRemoteRoots.current.get(parentId);
           const parentLocal = parentId === undefined ? undefined : transferIdToBoundTarget.current.get(parentId);
-          if (parentId !== undefined && root && parentLocal && data.path.startsWith(root)) {
-            const rel = data.path.slice(root.length);
-            displayName = rel.startsWith('/') ? parentLocal + rel : `${parentLocal}/${rel}`;
-          }
+          const below = root ? suffixUnder(data.path, root) : null;
+          if (parentLocal && below) displayName = parentLocal + below;
         }
         // Consume the pending target here too: the caller's cleanup must not
         // be the only place the entry leaves the queue.

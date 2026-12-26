@@ -377,6 +377,50 @@ fn shown_error_code(code: Option<&str>) -> &'static str {
         .unwrap_or("with an unrecognized error code")
 }
 
+/// Tells a page of a blob listing that is whole from one that is cut off or
+/// not well-formed, which would read as a page with fewer blobs.
+#[derive(Default)]
+struct ListingCompleteness {
+    /// The reader ends quietly inside an open element, so they are counted.
+    open_elements: usize,
+    any_element: bool,
+}
+
+impl ListingCompleteness {
+    fn see(&mut self, event: &Result<Event<'_>, quick_xml::Error>) -> Result<(), ProviderError> {
+        match event {
+            Ok(Event::Start(e) | Event::Empty(e))
+                if self.open_elements == 0
+                    && (self.any_element || e.name().as_ref() != "EnumerationResults") =>
+            {
+                return Err(ProviderError::ParseError(
+                    "The server did not return a blob listing".to_string(),
+                ));
+            }
+            Ok(Event::Start(_)) => {
+                self.open_elements += 1;
+                self.any_element = true;
+            }
+            Ok(Event::Empty(_)) => self.any_element = true,
+            Ok(Event::End(_)) => self.open_elements = self.open_elements.saturating_sub(1),
+            Ok(Event::Eof) if !self.any_element || self.open_elements > 0 => {
+                return Err(ProviderError::ParseError(
+                    "The server's list of blobs ends before it is complete".to_string(),
+                ));
+            }
+            // The reader's own text quotes the page, which can repeat the
+            // session signature it was asked with.
+            Err(_) => {
+                return Err(ProviderError::ParseError(
+                    "The server's list of blobs cannot be read: it is not valid XML".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// The `x-ms-error-code` of a failed answer.
 fn error_code_of(resp: &reqwest::Response) -> Option<String> {
     resp.headers()
@@ -1133,21 +1177,11 @@ impl AzureProvider {
         // to zero. Later keys must not be read as blob fields.
         let mut metadata_depth: u32 = 0;
         let mut buf = Vec::new();
-        // The reader ends quietly inside an open element, so they are counted.
-        let mut open_elements: usize = 0;
-        let mut any_element = false;
+        let mut completeness = ListingCompleteness::default();
 
         loop {
             let event = reader.read_event_into(&mut buf);
-            match &event {
-                Ok(Event::Start(_)) => {
-                    open_elements += 1;
-                    any_element = true;
-                }
-                Ok(Event::Empty(_)) => any_element = true,
-                Ok(Event::End(_)) => open_elements = open_elements.saturating_sub(1),
-                _ => {}
-            }
+            completeness.see(&event)?;
             match event {
                 Ok(Event::Start(ref e)) => {
                     let owned = e.name();
@@ -1368,20 +1402,7 @@ impl AzureProvider {
                         }
                     }
                 }
-                Ok(Event::Eof) if any_element && open_elements == 0 => break,
-                Ok(Event::Eof) => {
-                    return Err(ProviderError::ParseError(
-                        "The server's list of blobs ends before it is complete".to_string(),
-                    ));
-                }
-                // The reader's own text quotes the page, which can repeat the
-                // session signature it was asked with.
-                Err(_) => {
-                    return Err(ProviderError::ParseError(
-                        "The server's list of blobs cannot be read: it is not valid XML"
-                            .to_string(),
-                    ));
-                }
+                Ok(Event::Eof) => break,
                 _ => {}
             }
             buf.clear();
@@ -3508,14 +3529,19 @@ impl AzureProvider {
                 .await?;
 
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
             if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
                 return Err(ProviderError::ServerError(format!(
                     "List deleted blobs failed ({}): {}",
                     status,
                     parse_azure_xml_error(&body)
                 )));
             }
+
+            let body = response
+                .text()
+                .await
+                .map_http_err(|e| ProviderError::ParseError(e.without_url().to_string()))?;
 
             let mut next_marker: Option<String> = None;
             let mut reader = quick_xml::Reader::from_str(&body);
@@ -3529,9 +3555,12 @@ impl AzureProvider {
             let mut blob_modified: Option<String> = None;
             let mut deleted = String::new();
             let mut tag_name = String::new();
+            let mut completeness = ListingCompleteness::default();
 
             loop {
-                match reader.read_event_into(&mut buf) {
+                let event = reader.read_event_into(&mut buf);
+                completeness.see(&event)?;
+                match event {
                     Ok(quick_xml::events::Event::Start(ref e)) => {
                         let name = e.name().as_ref().to_string();
                         if name == "Blob" {
@@ -3617,7 +3646,6 @@ impl AzureProvider {
                         in_blob = false;
                     }
                     Ok(quick_xml::events::Event::Eof) => break,
-                    Err(_) => break,
                     _ => {}
                 }
                 buf.clear();
@@ -4659,14 +4687,12 @@ mod tests {
         .await
     }
 
-    /// Greptile on #1752: every write of a folder copy is sent only where
-    /// nothing is. Where the service refuses such a write, the folder went
-    /// file by file with writes that overwrite a blob put there meanwhile.
-    /// The refusal now ends the copy at its one request, whatever its status
-    /// and words, for a folder with its marker (`/d/`) and for one that is
-    /// only a prefix (`/d`), which is not downloaded as a blob either.
-    #[tokio::test]
-    async fn a_folder_copy_refused_at_its_first_write_is_not_tried_another_way() {
+    /// Copies the folder `d`, whose blobs are `existing`, named with and
+    /// without its final slash, to services that refuse the first write with
+    /// each status and words. Returns what did not end as a refused copy with
+    /// that one write.
+    async fn not_ended_at_the_refusal(existing: &'static [&'static str]) -> Vec<String> {
+        let mut wrong = Vec::new();
         for from in ["/d", "/d/"] {
             for (to, status) in [
                 ("/NOCONDITION", 501),
@@ -4674,32 +4700,44 @@ mod tests {
                 ("/NOCONDITION_400_WORDS", 400),
                 ("/NOCONDITION_405_WORDS", 405),
             ] {
-                let (provider, puts) = provider_on_copy_storage(
-                    FOLDER,
-                    &[
-                        "/mycontainer/d/",
-                        "/mycontainer/d/a.txt",
-                        "/mycontainer/d/sub/b.txt",
-                    ],
-                    None,
-                )
-                .await;
+                let (provider, puts) = provider_on_copy_storage(FOLDER, existing, None).await;
                 let outcome = copied_by_the_pipeline(provider, from, to).await;
                 let puts = puts.lock().unwrap().clone();
-                assert_eq!(
-                    puts,
-                    [(format!("/mycontainer{to}/"), None)],
-                    "{from} {to}: {outcome:?}"
-                );
-                let Err(error @ ProviderError::CopyRefused(_)) = outcome else {
-                    panic!("{from} {to}: {outcome:?}");
-                };
-                let text = error.to_string();
-                assert!(text.contains("Nothing was copied"), "{text}");
-                assert!(text.contains(&format!("HTTP {status}")), "{text}");
-                assert!(text.contains("download the folder"), "{text}");
+                let told = matches!(&outcome, Err(ProviderError::CopyRefused(text))
+                    if text.contains("Nothing was copied")
+                        && text.contains(&format!("HTTP {status}"))
+                        && text.contains("download the folder"));
+                if !told || puts != [(format!("/mycontainer{to}/"), None)] {
+                    wrong.push(format!("{from} {to}: {outcome:?} after {puts:?}"));
+                }
             }
         }
+        wrong
+    }
+
+    /// Greptile on #1752: every write of a folder copy is sent only where
+    /// nothing is. Where the service refuses such a write, the folder went
+    /// file by file with writes that overwrite a blob put there meanwhile.
+    /// The refusal now ends the copy at its one request, whatever its status
+    /// and words. Here the folder has its marker blob, `d/`.
+    #[tokio::test]
+    async fn a_folder_copy_refused_at_its_first_write_is_not_tried_another_way() {
+        let wrong = not_ended_at_the_refusal(&[
+            "/mycontainer/d/",
+            "/mycontainer/d/a.txt",
+            "/mycontainer/d/sub/b.txt",
+        ])
+        .await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The same for a folder that is only a prefix: no blob is named `d/`,
+    /// and it is not downloaded as a blob that does not exist either.
+    #[tokio::test]
+    async fn a_refused_copy_of_a_folder_without_a_marker_is_not_tried_another_way() {
+        let wrong =
+            not_ended_at_the_refusal(&["/mycontainer/d/a.txt", "/mycontainer/d/sub/b.txt"]).await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A copy whose first read fails asks whether the source is a folder only
@@ -6900,6 +6938,98 @@ Time:2026-01-01</Message>
         assert!(matches!(error, ProviderError::ParseError(_)), "{error:?}");
         assert!(!error.to_string().contains("REFLECT1234"), "{error}");
         assert_eq!(seen.count("REFLECT1234"), 1, "sent with the signature");
+    }
+
+    #[test]
+    fn a_blob_listing_requires_one_enumeration() {
+        let complete = |xml: &str| {
+            let mut reader = quick_xml::Reader::from_str(xml);
+            let mut page = ListingCompleteness::default();
+            loop {
+                let event = reader.read_event();
+                if page.see(&event).is_err() {
+                    return false;
+                }
+                if matches!(event, Ok(Event::Eof)) {
+                    return true;
+                }
+            }
+        };
+        assert!(!complete("<html><body>Sign in</body></html>"));
+        assert!(!complete("<Error/>"));
+        assert!(!complete("<EnumerationResults/><EnumerationResults/>"));
+        assert!(complete(
+            "<EnumerationResults><Blobs/></EnumerationResults>"
+        ));
+    }
+
+    /// The list of deleted blobs is whole or an error, on every page: a list
+    /// cut short would show fewer blobs to restore as if there were no others.
+    #[tokio::test]
+    async fn a_deleted_blob_list_that_is_not_whole_is_an_error() {
+        use crate::providers::copy_stop::fixture;
+        async fn outcome(
+            answer: impl Fn(&str) -> axum::response::Response + Send + Sync + 'static,
+        ) -> Result<Vec<String>, ProviderError> {
+            let (base, _) = fixture::serve(move |request, _| answer(request)).await;
+            let mut config = test_config();
+            config.endpoint = Some(base);
+            config.sas_token = Some(secrecy::SecretString::from("sig=REFLECT1234".to_string()));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let listed = provider.list_deleted_blobs().await?;
+            Ok(listed.into_iter().map(|entry| entry.path).collect())
+        }
+        const FIRST: &str = "<EnumerationResults><Blobs><Blob><Name>d/a.txt</Name><Deleted>true</Deleted></Blob></Blobs><NextMarker>m2</NextMarker></EnumerationResults>";
+        const LAST: &str = "<EnumerationResults><Blobs><Blob><Name>d/b.txt</Name><Deleted>true</Deleted></Blob><Blob><Name>d/live.txt</Name></Blob></Blobs><NextMarker/></EnumerationResults>";
+        let two_pages = |last: String| {
+            move |request: &str| {
+                let second = request.contains("marker=m2");
+                fixture::reply(
+                    200,
+                    if second {
+                        last.clone()
+                    } else {
+                        FIRST.to_string()
+                    },
+                )
+            }
+        };
+        assert_eq!(
+            outcome(two_pages(LAST.to_string())).await.unwrap(),
+            ["d/a.txt", "d/b.txt"]
+        );
+        for broken in [
+            "",
+            "not xml at all <<<",
+            &LAST[..LAST.len() - 1],
+            &LAST[..LAST.find("<Blob><Name>d/live").unwrap()],
+            &LAST[..LAST.find("<NextMarker").unwrap()],
+            "<Error><Code>REFLECT1234</Code></Error>",
+            "<EnumerationResults></REFLECT1234>",
+        ] {
+            let error = outcome(two_pages(broken.to_string()))
+                .await
+                .expect_err(broken);
+            assert!(matches!(error, ProviderError::ParseError(_)), "{error:?}");
+            assert!(!error.to_string().contains("REFLECT1234"), "{error}");
+        }
+        let error = outcome(|_| {
+            // Half a page is sent, then the connection breaks.
+            let parts = futures_util::stream::unfold(0, |sent| async move {
+                if sent == 0 {
+                    let half = axum::body::Bytes::from_static(b"<EnumerationResults><Blobs>");
+                    return Some((Ok(half), 1));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Some((Err(std::io::Error::other("cut")), 2))
+            });
+            axum::response::Response::new(axum::body::Body::from_stream(parts))
+        })
+        .await
+        .expect_err("half a page");
+        assert!(matches!(error, ProviderError::ParseError(_)), "{error:?}");
+        assert!(!error.to_string().contains("REFLECT1234"), "{error}");
     }
 
     /// CR-536 regression: a whitespace-ONLY Text fragment is indentation

@@ -123,6 +123,33 @@ export function isWithinSyncFolder(path: string, folder: string): boolean {
     return onePath === root || onePath === oneFolder || onePath.startsWith(`${root}/`);
 }
 
+/**
+ * What follows `folder` in `path`: empty for the folder itself, `/a/b` below
+ * it, null outside it (`/www2` is not under `/www`). For the paths a server or
+ * an overlay reports, used as given: a `.` or a doubled slash is kept, where
+ * `relativeSyncSegments` refuses it; a `..` step is under no folder.
+ */
+export function suffixUnder(path: string, folder: string): string | null {
+    if (savedLocationProblem(path) || savedLocationProblem(folder)) return null;
+    const [onePath, oneFolder] = withOneSeparator(path, folder);
+    const root = oneFolder.replace(/\/+$/u, '');
+    if (onePath === root || onePath === oneFolder) return '';
+    return onePath.startsWith(`${root}/`) ? onePath.slice(root.length) : null;
+}
+
+/**
+ * The folder of the other panel that mirrors `source`, joined as text: the
+ * place of `source` below `sourceBase`, below `destBase`. A folder outside
+ * `sourceBase` has no mirror, and the other panel stays at its base.
+ */
+export function joinedMirrorPath(source: string, sourceBase: string, destBase: string): string {
+    const base = destBase.endsWith('/') ? destBase.slice(0, -1) : destBase;
+    const suffix = suffixUnder(source, sourceBase);
+    // A bare drive letter opens the drive's current directory on Windows.
+    if (!suffix && /^[A-Za-z]:\/$/u.test(destBase)) return destBase;
+    return `${base}${suffix ?? ''}` || '/';
+}
+
 /** Display coherence only; this equality never chooses a destination for I/O. */
 export function canonicalSyncSuffixEqual(left: string, right: string): boolean {
     return left.normalize('NFC') === right.normalize('NFC');

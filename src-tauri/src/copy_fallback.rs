@@ -147,7 +147,7 @@ pub async fn copy_via_download_upload_observed(
             .download_checked(from, &temp_str, None, None)
             .await?;
         stop_before_write(observer)?;
-        provider.upload(&temp_str, to, None).await?;
+        provider.upload_copy(&temp_str, to, None).await?;
         Ok::<(), ProviderError>(())
     }
     .await;

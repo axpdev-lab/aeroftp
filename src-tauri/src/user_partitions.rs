@@ -2382,7 +2382,7 @@ impl ProfileListLock {
         });
         let resolved = resolved.map_err(|e| format!("Resolve user partitions dir: {e}"))?;
         #[cfg(test)]
-        let wait = wait.max(TEST_LOCK_WAIT);
+        let wait = wait.max(profile_list_wait_in_test());
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -15353,6 +15353,19 @@ pub async fn user_partitions_storage_stats(
 #[cfg(test)]
 const TEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The least [`ProfileListLock`] waits in tests: [`TEST_LOCK_WAIT`], or, for a
+/// test that holds the list while a write is queued, as long as that test needs
+/// to release it.
+#[cfg(test)]
+fn profile_list_wait_in_test() -> std::time::Duration {
+    use crate::jianguoyun_dav_folder::{QUEUED_LOCK_WAIT, QUEUED_WRITE_IN_TEST};
+    if QUEUED_WRITE_IN_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        QUEUED_LOCK_WAIT
+    } else {
+        TEST_LOCK_WAIT
+    }
+}
+
 /// Serializes the tests that prime, hold or clear the session, or that read
 /// what clearing it cancels, here and in the modules whose transactions go
 /// through a partition. The session is process-wide: a test that changed it
@@ -16694,6 +16707,7 @@ mod tests {
                     size: 1,
                     modified_unix_nanos: None,
                     file_id: None,
+                    changed_unix_nanos: None,
                 },
                 CheckpointDestinationIdentity {
                     provider: "S3".into(),

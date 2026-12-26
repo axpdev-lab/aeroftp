@@ -375,7 +375,8 @@
             "fieldNotEmail": "请在此输入用户名，而不是电子邮件地址",
             "fieldAwsAccessKeyId": "AWS access key ID 以 AKIA 或 ASIA 开头，共 20 个字符",
             "fieldR2AccountId": "Cloudflare 账户 ID 为 32 个十六进制字符",
-            "launchFolderUnavailable": "无法打开链接的文件夹 {folder}，因此改为显示 {shown}。"
+            "launchFolderUnavailable": "无法打开链接的文件夹 {folder}，因此改为显示 {shown}。",
+            "tabFolderUnavailable": "无法打开文件夹 {folder}，因此改为显示 {shown}。"
         },
         "connectUrl": {
             "title": "连接到 URL",

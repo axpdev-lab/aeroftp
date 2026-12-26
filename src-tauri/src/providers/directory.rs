@@ -112,6 +112,9 @@ pub struct DirectoryProvider {
     identity: DirectoryIdentity,
     display_name: String,
     cwd: String,
+    /// Which volume an existing path is on. A test puts its own here, since it
+    /// cannot mount one.
+    volume_of: fn(&Path) -> Option<String>,
 }
 
 // Kept separate so metadata failures after path resolution can be injected
@@ -133,6 +136,7 @@ impl DirectoryProvider {
             identity: DirectoryIdentity::Mtp { device_id },
             display_name,
             cwd: "/".to_string(),
+            volume_of: crate::providers::volume_id::volume_id,
         }
     }
 
@@ -146,6 +150,29 @@ impl DirectoryProvider {
             identity: DirectoryIdentity::Local,
             display_name,
             cwd: "/".to_string(),
+            volume_of: crate::providers::volume_id::volume_id,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_volume_of(mut self, volume_of: fn(&Path) -> Option<String>) -> Self {
+        self.volume_of = volume_of;
+        self
+    }
+
+    /// The volume the file at `path` is on, or will be: the one of its nearest
+    /// folder that exists, which can be mounted anywhere below the root.
+    fn volume_holding(&self, path: &str) -> Option<String> {
+        let mut vpath = self.virtual_path(path).ok()?;
+        loop {
+            match self.resolve_existing(&vpath) {
+                Ok(real) => return (self.volume_of)(&real),
+                Err(ProviderError::NotFound(_)) if vpath != "/" => {
+                    let parent = vpath.rfind('/').filter(|at| *at > 0).unwrap_or(1);
+                    vpath.truncate(parent);
+                }
+                Err(_) => return None,
+            }
         }
     }
 
@@ -1155,13 +1182,14 @@ impl StorageProvider for DirectoryProvider {
         self.is_local()
     }
 
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         // Debug, not `display`: a root that is not UTF-8 keeps its own name.
         let root = self.root.as_ref().filter(|_| self.is_local())?;
         Some(crate::transfer_dag::EndpointIdentity {
             protocol: "local".to_string(),
             host: format!("{root:?}"),
-            account: String::new(),
+            // Another drive mounted at the same path is another target.
+            account: self.volume_holding(remote_path)?,
         })
     }
 

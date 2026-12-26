@@ -13,7 +13,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,8 @@ use crate::credential_store::{lock_file_waiting, out_of_files, FileLockError, He
 use crate::providers::types::{is_session_closed_error_message, ProviderError};
 use crate::providers::StorageProvider;
 use crate::transfer_dag::{
-    held_file_id, modified_unix_nanos, CheckpointDestinationIdentity, CheckpointSourceIdentity,
+    held_change_time, held_file_id, modified_unix_nanos, only_renumbered,
+    CheckpointDestinationIdentity, CheckpointSourceIdentity,
 };
 
 /// Record schema. A record of any other schema proves nothing.
@@ -462,7 +464,7 @@ pub async fn reserve_upload(
 
     // A target that cannot be told apart from another cannot be proven: two
     // different servers would share one record.
-    let Some(target) = provider.resume_target() else {
+    let Some(target) = provider.resume_target(remote_path) else {
         return Ok(UploadReservation::without_record(false));
     };
     let Some(absolute_remote_path) = session_absolute(provider, remote_path).await else {
@@ -671,7 +673,7 @@ fn whole_without_ticket() -> UploadPlan {
     }
 }
 
-/// Size, mtime and file id from the one open handle, so they describe one
+/// Size, times and file id from the one open handle, so they describe one
 /// file even if the path is swapped while they are read.
 fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdentity> {
     let meta = file.metadata().ok()?;
@@ -680,6 +682,7 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
         size: meta.len(),
         modified_unix_nanos: modified_unix_nanos(&meta),
         file_id: held_file_id(file),
+        changed_unix_nanos: held_change_time(file),
     })
 }
 
@@ -735,6 +738,45 @@ async fn wait_for_record_lock(path: &Path) -> std::io::Result<Option<File>> {
     }
 }
 
+/// A progress callback, as the providers take it.
+type Progress = Box<dyn Fn(u64, u64) + Send>;
+
+/// How a resume that did not fail ended.
+pub enum Appended {
+    /// The remote file is whole.
+    Done,
+    /// The server refused to append and nothing was sent. The partial was
+    /// checked again and is still ours, so the caller sends the whole file,
+    /// under the same ticket, with the callback it gets back here.
+    Refused {
+        error: ProviderError,
+        on_progress: Option<Progress>,
+    },
+}
+
+impl std::fmt::Debug for Appended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Done => f.write_str("Done"),
+            Self::Refused { error, .. } => f.debug_tuple("Refused").field(error).finish(),
+        }
+    }
+}
+
+/// Whether the error is the server refusing the append itself, for good: an
+/// account that may store files but not append to them, a server without the
+/// command. A whole upload can still work then. Not a full disk, which would
+/// stop that one too with the partial already cut, nor a refusal for now.
+fn refuses_append(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::PermissionDenied(_)
+        | ProviderError::NotSupported(_)
+        | ProviderError::InvalidPath(_) => true,
+        ProviderError::FtpRefused { code, .. } => (500..600).contains(code) && *code != 552,
+        _ => false,
+    }
+}
+
 /// Append the tail of the local file at `offset`, holding both files to the
 /// proof.
 ///
@@ -748,14 +790,18 @@ async fn wait_for_record_lock(path: &Path) -> std::io::Result<Option<File>> {
 /// file, which can have been edited in place, is checked last.
 /// A failure is reported, never a success; a rerun plans from what is there.
 /// As in the plan, bytes outside the windows are not compared.
+///
+/// A server that refuses the append before any byte is no failure
+/// ([`Appended::Refused`]), as long as the partial is still the one checked:
+/// the whole upload that follows overwrites it.
 pub async fn append_and_check(
     provider: &mut dyn StorageProvider,
     local_path: &str,
     remote_path: &str,
     offset: u64,
     proof: &ResumeProof,
-    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
-) -> Result<(), ProviderError> {
+    on_progress: Option<Progress>,
+) -> Result<Appended, ProviderError> {
     let source_changed = || {
         ProviderError::TransferFailed(format!(
             "{local_path} was changed while its upload was being resumed: upload it again"
@@ -777,9 +823,37 @@ pub async fn append_and_check(
         return Err(source_changed());
     }
     let source = local_file.try_clone().map_err(ProviderError::IoError)?;
-    provider
-        .append_tail(source, remote_path, offset, on_progress)
-        .await?;
+    // The callback is lent to the append, and tells whether it sent anything.
+    let sent = Arc::new(AtomicBool::new(false));
+    let on_progress = Arc::new(Mutex::new(on_progress));
+    let lent: Progress = {
+        let (sent, on_progress) = (Arc::clone(&sent), Arc::clone(&on_progress));
+        Box::new(move |done, total| {
+            if done > offset {
+                sent.store(true, Ordering::Relaxed);
+            }
+            if let Ok(Some(on_progress)) = on_progress.lock().as_deref() {
+                on_progress(done, total);
+            }
+        })
+    };
+    if let Err(error) = provider
+        .append_tail(source, remote_path, offset, Some(lent))
+        .await
+    {
+        if sent.load(Ordering::Relaxed) || !refuses_append(&error) {
+            return Err(error);
+        }
+        let still_ours = provider.size(remote_path).await? == offset
+            && (proof.remote_modified.is_none()
+                || provider.stat(remote_path).await?.modified == proof.remote_modified)
+            && windows_match(provider, remote_path, &mut local_file, offset).await?;
+        if !still_ours {
+            return Err(remote_changed());
+        }
+        let on_progress = on_progress.lock().ok().and_then(|mut slot| slot.take());
+        return Ok(Appended::Refused { error, on_progress });
+    }
     let same_bytes = windows_match(provider, remote_path, &mut local_file, offset).await?;
     if !File::open(local_path).is_ok_and(|file| is_source(&file, &proof.source)) {
         return Err(source_changed());
@@ -787,7 +861,7 @@ pub async fn append_and_check(
     if !same_bytes {
         return Err(remote_changed());
     }
-    Ok(())
+    Ok(Appended::Done)
 }
 
 /// Whether the open file is the one identified, unchanged since.
@@ -878,16 +952,31 @@ async fn check_resume(
     }
 }
 
-/// Same source: path, size, mtime and file id equal. An unknown mtime or id
-/// equals nothing, not even another unknown one: an edit, or another file put
-/// at the path with the same size and time, would not show.
+/// Same source: path, size, mtime, change time and file id equal. An unknown
+/// time or id equals nothing, not even another unknown one: an edit, or
+/// another file put at the path with the same size and time, would not show.
+/// A disk that numbers its files anew by itself is recognized by the rest
+/// ([`only_renumbered`]).
+/// The change time is what shows an edit in place that put the mtime back; a
+/// record written before it was kept starts the upload again from zero.
 fn same_source(recorded: &CheckpointSourceIdentity, current: &CheckpointSourceIdentity) -> bool {
     recorded.local_path == current.local_path
         && recorded.size == current.size
         && recorded.modified_unix_nanos.is_some()
         && recorded.modified_unix_nanos == current.modified_unix_nanos
-        && recorded.file_id.is_some()
-        && recorded.file_id == current.file_id
+        && recorded
+            .file_id
+            .zip(current.file_id)
+            .is_some_and(|(then, now)| {
+                then == now
+                    || only_renumbered(
+                        Path::new(&current.local_path),
+                        recorded.changed_unix_nanos,
+                        current.changed_unix_nanos,
+                    )
+            })
+        && recorded.changed_unix_nanos.is_some()
+        && recorded.changed_unix_nanos == current.changed_unix_nanos
 }
 
 /// The remote may have grown since the upload started, but not be exactly
@@ -972,7 +1061,6 @@ mod tests {
     use crate::providers::types::{ProviderType, RemoteEntry};
     use crate::transfer_dag::governor::EndpointIdentity;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
 
     /// A scripted failure of the mock's `size`.
     #[derive(Clone, Copy)]
@@ -1060,6 +1148,10 @@ mod tests {
         during_stat: Option<Box<dyn FnOnce() + Send>>,
         /// Runs once while an append is being stored.
         during_resume: Option<RemoteEdit>,
+        /// The answer to every append, given before a byte is stored.
+        append_refused: Option<fn() -> ProviderError>,
+        /// The next upload stores this many bytes, then loses the session.
+        upload_cut_at: Option<usize>,
     }
 
     /// An in-memory provider with an append path, counting every request the
@@ -1099,7 +1191,7 @@ mod tests {
         fn supports_resume_upload_append(&self) -> bool {
             self.state.lock().unwrap().append_capable
         }
-        fn resume_target(&self) -> Option<EndpointIdentity> {
+        fn resume_target(&self, _remote_path: &str) -> Option<EndpointIdentity> {
             let st = self.state.lock().unwrap();
             (!st.host.is_empty()).then(|| EndpointIdentity {
                 protocol: "mock".to_string(),
@@ -1154,6 +1246,11 @@ mod tests {
             let local = std::fs::read(local_path).map_err(ProviderError::IoError)?;
             let mut st = self.state.lock().unwrap();
             st.upload_calls += 1;
+            if let Some(cut_at) = st.upload_cut_at.take() {
+                st.files
+                    .insert(remote_path.to_string(), local[..cut_at].to_vec());
+                return Err(SizeError::LostSession.to_provider_error());
+            }
             st.files.insert(remote_path.to_string(), local);
             Ok(())
         }
@@ -1257,6 +1354,9 @@ mod tests {
             if let Some(meanwhile) = st.during_resume.take() {
                 meanwhile(&mut st.files);
             }
+            if let Some(refusal) = st.append_refused {
+                return Err(refusal());
+            }
             st.resume_bytes_sent += (local.len() as u64).saturating_sub(offset);
             st.files
                 .entry(remote_path.to_string())
@@ -1316,10 +1416,43 @@ mod tests {
     /// Another file at the same path, with the same bytes, size and time.
     fn replace_keeping_size_and_time(path: &str) {
         let modified = fs::metadata(path).unwrap().modified().unwrap();
+        // Past the clock tick of the file's own write.
+        std::thread::sleep(Duration::from_millis(50));
         let other = format!("{path}.other");
         fs::copy(path, &other).expect("copy");
         set_mtime(Path::new(&other), modified);
         fs::rename(&other, path).expect("replace");
+    }
+
+    /// Change one byte of the file in place, then put its time back: same
+    /// inode, same size, same modification time (a VeraCrypt container,
+    /// `rsync --inplace`, `touch -r`).
+    fn edit_in_place_keeping_the_time(path: &str, at: u64) {
+        let before = File::open(path).unwrap();
+        let modified = before.metadata().unwrap().modified().unwrap();
+        // Past the clock tick of the file's own write.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open in place");
+        let mut byte = [0u8; 1];
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(&[byte[0] ^ 0xff]).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let after = File::open(path).unwrap();
+        let (was, is) = (before.metadata().unwrap(), after.metadata().unwrap());
+        assert_eq!(is.modified().unwrap(), modified, "setup: the time moved");
+        assert_eq!(is.len(), was.len(), "setup: the size moved");
+        assert_eq!(
+            held_file_id(&after),
+            held_file_id(&before),
+            "setup: another file"
+        );
     }
 
     fn remote_bytes(state: &Arc<Mutex<MockState>>, path: &str) -> Vec<u8> {
@@ -1800,6 +1933,368 @@ mod tests {
         }
     }
 
+    /// A source rewritten in place with its size and time kept is another
+    /// version: joining its tail to the bytes already sent makes a file that
+    /// never existed.
+    #[tokio::test]
+    async fn a_source_edited_in_place_with_its_time_put_back_uploads_whole() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "vault.hc", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+
+        seed_interrupted(&store, &mut provider, &local, "/vault.hc").await;
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/vault.hc".to_string(), bytes[..r].to_vec());
+        let untouched = plan_upload(&mut provider, Some(&store), &local, "/vault.hc", true)
+            .await
+            .expect("plan");
+        assert!(
+            matches!(untouched.action, UploadAction::Resume { .. }),
+            "setup: the untouched file must resume"
+        );
+        drop(untouched);
+        // Between the two windows the plan compares.
+        edit_in_place_keeping_the_time(&local, 1024 * 1024);
+
+        let plan = plan_upload(&mut provider, Some(&store), &local, "/vault.hc", true)
+            .await
+            .expect("plan");
+        assert!(
+            matches!(plan.action, UploadAction::Whole),
+            "the partial holds a byte of the older version"
+        );
+    }
+
+    /// A record written before the change time was kept proves nothing: the
+    /// upload starts again from zero, once and with no error, and its new
+    /// record resumes the next interruption.
+    #[tokio::test]
+    async fn a_record_from_before_the_change_time_starts_again_once() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+
+        seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        let record = &record_files(&store)[0];
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        json["source"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changed_unix_nanos");
+        fs::write(record, serde_json::to_vec(&json).unwrap()).unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
+            // The upload from zero is interrupted in its turn, further on.
+            st.upload_cut_at = Some(r + 4096);
+        }
+
+        let cut = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+        {
+            let st = state.lock().unwrap();
+            assert!(st.resume_offsets.is_empty(), "resumed on an older record");
+            assert_eq!(st.upload_calls, 1, "one upload from zero");
+        }
+        assert!(cut.is_err(), "setup: the mock cuts it: {cut:?}");
+        let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(remote_bytes(&state, "/big.bin") == bytes, "content");
+        let st = state.lock().unwrap();
+        assert_eq!(st.resume_offsets, vec![r as u64 + 4096]);
+        assert_eq!(st.upload_calls, 1, "from zero once only");
+    }
+
+    /// A disk that gave the file another number since (CIFS with
+    /// `noserverino`, a remount) does not cost the resume: size and both times
+    /// are those of the record.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_file_the_disk_renumbered_is_still_resumed() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+
+        seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        let record = &record_files(&store)[0];
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        let number = json["source"]["file_id"][1].as_u64();
+        json["source"]["file_id"][1] = (number.expect("setup: a number") ^ 1).into();
+        fs::write(record, serde_json::to_vec(&json).unwrap()).unwrap();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/big.bin".to_string(), bytes[..r].to_vec());
+
+        let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(remote_bytes(&state, "/big.bin") == bytes, "content");
+        assert_eq!(
+            state.lock().unwrap().resume_offsets,
+            vec![r as u64],
+            "the file was sent again from zero"
+        );
+    }
+
+    /// An upload of a group on the mock server, as the desktop's default path
+    /// runs it, with its records in `store`.
+    async fn group_upload(
+        state: &Arc<Mutex<MockState>>,
+        store: &UploadResumeStore,
+        local: &str,
+        resume: bool,
+    ) -> crate::transfer_domain::TransferOutcome {
+        use crate::provider_transfer_executor::{
+            ProviderExecutorSessionModel, ProviderUploadExecutor,
+        };
+        use crate::transfer_domain::TransferEntry;
+        use crate::transfer_orchestrator::TransferExecutor;
+        let provider: Box<dyn StorageProvider> = Box::new(MockProvider {
+            state: Arc::clone(state),
+        });
+        let executor = ProviderUploadExecutor::new(
+            Arc::new(crate::transfer_event_sink::NoopTransferSink),
+            Arc::new(tokio::sync::Mutex::new(Some(provider))),
+            crate::transfer_settings::ResolvedTransferSettings {
+                requested_max_concurrent: 1,
+                max_concurrent: 1,
+                retry_count: 0,
+                timeout_seconds: 30,
+                download_segments: crate::transfer_settings::ResolvedDownloadSegments::explicit(1),
+                sftp_download_preset: None,
+            },
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            ProviderExecutorSessionModel::locked(Some(ProviderType::Sftp)),
+            crate::transfer_dag::TransferCapabilities::default(),
+        )
+        .with_resume_uploads(resume);
+        let upload = executor.execute(TransferEntry {
+            id: "group".to_string(),
+            display_name: "big.bin".to_string(),
+            remote_path: "/big.bin".to_string(),
+            local_path: local.to_string(),
+            size: fs::metadata(local).unwrap().len(),
+            modified: None,
+        });
+        DEFAULT_STORE_DIR
+            .scope(store.directory().to_path_buf(), upload)
+            .await
+    }
+
+    /// The desktop uploads through the group path unless told otherwise, so an
+    /// interruption there must leave what Resume needs, and a finished upload
+    /// must leave nothing.
+    #[tokio::test]
+    async fn an_interrupted_group_upload_can_be_resumed() {
+        use crate::transfer_domain::TransferOutcome;
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (_, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+
+        state.lock().unwrap().upload_cut_at = Some(r);
+        let cut = group_upload(&state, &store, &local, false).await;
+        assert!(matches!(cut, TransferOutcome::Failed(_)), "setup: {cut:?}");
+        assert_eq!(
+            remote_bytes(&state, "/big.bin").len(),
+            r,
+            "setup: a partial is there"
+        );
+        let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(remote_bytes(&state, "/big.bin") == bytes, "content");
+        assert_eq!(
+            state.lock().unwrap().resume_offsets,
+            vec![r as u64],
+            "Resume sent the whole file again"
+        );
+        assert!(record_files(&store).is_empty(), "record left");
+
+        let whole = group_upload(&state, &store, &local, false).await;
+        assert!(matches!(whole, TransferOutcome::Success), "{whole:?}");
+        assert!(record_files(&store).is_empty(), "record left");
+    }
+
+    /// A group upload asked to resume sends only the tail of its own partial,
+    /// and the whole file over one that is not.
+    #[tokio::test]
+    async fn a_group_upload_asked_to_resume_sends_the_tail() {
+        use crate::transfer_domain::TransferOutcome;
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let r = 8 * 1024 * 1024;
+        for (case, partial, resumed) in [
+            ("ours", bytes[..r].to_vec(), true),
+            ("unrelated", content(r, 77), false),
+        ] {
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/big.bin".to_string(), partial);
+
+            let outcome = group_upload(&state, &store, &local, true).await;
+            assert!(
+                matches!(outcome, TransferOutcome::Success),
+                "{case}: {outcome:?}"
+            );
+            assert!(remote_bytes(&state, "/big.bin") == bytes, "{case}: content");
+            let st = state.lock().unwrap();
+            let (offsets, whole) = if resumed {
+                (vec![r as u64], 0)
+            } else {
+                (Vec::new(), 1)
+            };
+            assert_eq!(st.resume_offsets, offsets, "{case}: resumed from");
+            assert_eq!(st.upload_calls, whole, "{case}: whole uploads");
+            assert!(record_files(&store).is_empty(), "{case}: record left");
+        }
+    }
+
+    /// The group upload of another file replaces the record of the earlier
+    /// one: its partial is about to be cut.
+    #[tokio::test]
+    async fn a_group_upload_of_another_file_ends_the_earlier_resume() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let first = local_file(local_dir.path(), "first.bin", &content(18 * 1024 * 1024, 3));
+        let second = local_file(
+            local_dir.path(),
+            "second.bin",
+            &content(18 * 1024 * 1024, 9),
+        );
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        seed_interrupted(&store, &mut provider, &first, "/big.bin").await;
+        state.lock().unwrap().upload_cut_at = Some(8 * 1024 * 1024);
+        let record = || fs::read_to_string(&record_files(&store)[0]).unwrap();
+        assert!(record().contains("first.bin"), "setup: {}", record());
+        group_upload(&state, &store, &second, false).await;
+        assert!(record().contains("second.bin"), "{}", record());
+        assert!(!record().contains("first.bin"), "{}", record());
+    }
+
+    /// A server that stores files but refuses to append to them gets the whole
+    /// file: a resume is never an error where a plain upload works.
+    #[tokio::test]
+    async fn a_refused_append_sends_the_whole_file() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let r = 8 * 1024 * 1024;
+        let refusals: [fn() -> ProviderError; 4] = [
+            || ProviderError::PermissionDenied("mock: no append".to_string()),
+            || ProviderError::NotSupported("mock: no append".to_string()),
+            // What the FTP provider makes of a 550 to APPE.
+            || ProviderError::InvalidPath("mock: 550".to_string()),
+            || ProviderError::FtpRefused {
+                code: 502,
+                during: "APPE".to_string(),
+            },
+        ];
+        for refusal in refusals {
+            let case = refusal().to_string();
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
+                st.append_refused = Some(refusal);
+            }
+            let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+            assert!(outcome.is_ok(), "{case}: {outcome:?}");
+            assert!(remote_bytes(&state, "/big.bin") == bytes, "{case}: content");
+            assert!(record_files(&store).is_empty(), "{case}: record left");
+            assert_eq!(state.lock().unwrap().upload_calls, 1, "{case}");
+        }
+    }
+
+    /// The whole upload overwrites what is there, so a partial that changed
+    /// before the refusal is an error and stays as it is. So does ours when
+    /// the refusal says nothing about appending: a full disk or a lost session
+    /// would end the whole upload too, with the partial cut.
+    #[tokio::test]
+    async fn a_refused_append_overwrites_only_our_partial() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let r = 8 * 1024 * 1024;
+        type Refusal = fn() -> ProviderError;
+        let denied: Refusal = || ProviderError::PermissionDenied("mock: no append".to_string());
+        let cases: [(&str, Refusal, Option<Vec<u8>>); 5] = [
+            ("another length", denied, Some(content(r + 1, 3))),
+            ("other bytes", denied, Some(content(r, 77))),
+            (
+                "quota",
+                || ProviderError::QuotaExceeded("mock".to_string()),
+                None,
+            ),
+            (
+                "session",
+                || ProviderError::ConnectionLost("mock".to_string()),
+                None,
+            ),
+            (
+                "busy for now",
+                || ProviderError::FtpRefused {
+                    code: 450,
+                    during: "APPE".to_string(),
+                },
+                None,
+            ),
+        ];
+        for (case, refusal, replaced) in cases {
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            let ours = bytes[..r].to_vec();
+            let expected = replaced.clone().unwrap_or_else(|| ours.clone());
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/big.bin".to_string(), ours);
+                st.append_refused = Some(refusal);
+                st.during_resume = replaced.map(|other| -> RemoteEdit {
+                    Box::new(move |files: &mut RemoteFiles| {
+                        files.insert("/big.bin".to_string(), other);
+                    })
+                });
+            }
+            let outcome = desktop_upload(&state, &store, &local, true, |_| async {}).await;
+            assert!(outcome.is_err(), "{case}: {outcome:?}");
+            assert!(remote_bytes(&state, "/big.bin") == expected, "{case}");
+            assert_eq!(state.lock().unwrap().upload_calls, 0, "{case}");
+        }
+    }
+
     /// The limit the guide states: only the head and tail windows are
     /// compared, so a byte changed between them is not seen.
     #[tokio::test]
@@ -2172,14 +2667,76 @@ mod tests {
             let root = base.path().join(name);
             std::fs::create_dir(&root).expect("create root");
             let mut provider = crate::providers::directory::DirectoryProvider::local(root.clone());
-            assert!(provider.resume_target().is_none(), "not connected yet");
+            assert!(
+                provider.resume_target("/big.bin").is_none(),
+                "not connected yet"
+            );
             provider.connect().await.expect("connect");
-            let target = provider.resume_target().expect("a connected folder");
+            let target = provider
+                .resume_target("/big.bin")
+                .expect("a connected folder");
             let real = root.canonicalize().expect("real root");
             assert_eq!(target.host, format!("{real:?}"));
             targets.push(target);
         }
         assert_ne!(targets[0], targets[1]);
+    }
+
+    /// Two drives take turns at one path, and the second one holds the same
+    /// beginning: a copy of the first. The record of one never resumes on the
+    /// other, wherever it is mounted, nor where no volume can be told.
+    #[tokio::test]
+    async fn a_drive_mounted_in_the_place_of_another_gets_the_whole_file() {
+        type VolumeOf = fn(&Path) -> Option<String>;
+        let one: VolumeOf = |_| Some("one".to_string());
+        let two: VolumeOf = |_| Some("two".to_string());
+        // The root stays, and only the folder below it is another volume.
+        let two_below: VolumeOf = |path| {
+            let below = path.components().any(|part| part.as_os_str() == "usb");
+            Some(if below { "two" } else { "one" }.to_string())
+        };
+        let unknown: VolumeOf = |_| None;
+        for (volume_of, resumes, case) in [
+            (one, true, "the same drive"),
+            (two, false, "another drive at the root"),
+            (two_below, false, "another drive below the root"),
+            (unknown, false, "no identity"),
+        ] {
+            let local_dir = tempfile::tempdir().unwrap();
+            let remote_dir = tempfile::tempdir().unwrap();
+            let store_dir = tempfile::tempdir().unwrap();
+            let bytes = content(17 * 1024 * 1024, 21);
+            let local = local_file(local_dir.path(), "big.bin", &bytes);
+            let store = UploadResumeStore::new(store_dir.path());
+            let folder = remote_dir.path().join("usb");
+            std::fs::create_dir(&folder).expect("setup: the mount folder");
+            let on = |volume_of| {
+                crate::providers::directory::DirectoryProvider::local(
+                    remote_dir.path().to_path_buf(),
+                )
+                .with_volume_of(volume_of)
+            };
+            // The folders of the upload do not exist yet when it is recorded.
+            let remote = "/usb/new/big.bin";
+            let mut provider = on(one);
+            provider.connect().await.expect("setup: connect");
+            seed_interrupted(&store, &mut provider, &local, remote).await;
+            std::fs::create_dir(folder.join("new")).expect("setup: the folder");
+            std::fs::write(folder.join("new/big.bin"), &bytes[..8 * 1024 * 1024])
+                .expect("setup: the partial");
+
+            let mut provider = on(volume_of);
+            provider.connect().await.expect("setup: connect again");
+            let plan = plan_upload(&mut provider, Some(&store), &local, remote, true)
+                .await
+                .expect("setup: a plan");
+            assert_eq!(
+                matches!(plan.action, UploadAction::Resume { .. }),
+                resumes,
+                "{case}: {:?}",
+                plan.action
+            );
+        }
     }
 
     /// A missing file whose name reads like a transport failure is a missing

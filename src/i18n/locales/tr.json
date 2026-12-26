@@ -375,7 +375,8 @@
             "fieldNotEmail": "Buraya e-posta değil, kullanıcı adınızı yazın",
             "fieldAwsAccessKeyId": "Bir AWS access key ID AKIA veya ASIA ile başlar ve 20 karakterdir",
             "fieldR2AccountId": "Cloudflare hesap kimliği 32 onaltılık karakterdir",
-            "launchFolderUnavailable": "Bağlantının klasörü {folder} açılamadı, bu yüzden bunun yerine {shown} gösteriliyor."
+            "launchFolderUnavailable": "Bağlantının klasörü {folder} açılamadı, bu yüzden bunun yerine {shown} gösteriliyor.",
+            "tabFolderUnavailable": "{folder} klasörü açılamadı, bu yüzden bunun yerine {shown} gösteriliyor."
         },
         "connectUrl": {
             "title": "URL'ye bağlan",

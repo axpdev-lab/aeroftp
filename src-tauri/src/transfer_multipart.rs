@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
 
 use crate::providers::{MultipartHandle, ProviderError, StorageProvider, UploadedPart};
-use crate::transfer_dag::multipart_part_byte_len;
+use crate::transfer_dag::{multipart_part_byte_len, FileMark};
 use crate::transfer_domain::{TransferFailure, TransferFailureKind};
 
 /// Resolved multipart layout for one file (neutral, executor-facing).
@@ -462,9 +462,9 @@ pub struct DiskSlicePart {
     offset: u64,
     len: u64,
     /// The identity of the file the upload observed before its first read
-    /// (see [`crate::transfer_dag::open_file_id`]). When set, every open of
+    /// (see [`crate::transfer_dag::open_file_mark`]). When set, every open of
     /// this slice is refused unless the handle is that same file.
-    pinned_id: Option<(u64, u64)>,
+    pinned: Option<FileMark>,
 }
 
 impl DiskSlicePart {
@@ -474,7 +474,7 @@ impl DiskSlicePart {
             path: Arc::new(path.into()),
             offset,
             len,
-            pinned_id: None,
+            pinned: None,
         }
     }
 
@@ -485,8 +485,8 @@ impl DiskSlicePart {
     /// before the commit misses a pathname swapped to another file and back
     /// between two parts: both ends then match while some parts came from the
     /// other file. Checking the handle right after each open does not.
-    pub fn pinned_to(mut self, file_id: Option<(u64, u64)>) -> Self {
-        self.pinned_id = file_id;
+    pub fn pinned_to(mut self, file: Option<FileMark>) -> Self {
+        self.pinned = file;
         self
     }
 
@@ -522,9 +522,9 @@ impl DiskSlicePart {
     /// part offset. Replayable, because each call re-opens from scratch.
     async fn open_reader(&self) -> std::io::Result<tokio::io::Take<tokio::fs::File>> {
         let mut file = tokio::fs::File::open(self.path.as_ref()).await?;
-        if let Some(expected) = self.pinned_id {
-            let seen = crate::transfer_dag::open_file_id(&file).await?;
-            if seen != Some(expected) {
+        if let Some(expected) = self.pinned {
+            let seen = crate::transfer_dag::open_file_mark(&file).await?;
+            if !seen.is_some_and(|seen| expected.is_still(&seen, &self.path)) {
                 return Err(std::io::Error::other(format!(
                     "{} {} (it was replaced by another file); nothing was committed",
                     self.path.display(),
@@ -607,14 +607,14 @@ impl PartBody {
     }
 
     /// A disk slice whose every read is refused unless the opened file is the
-    /// one with `file_id` ([`DiskSlicePart::pinned_to`]).
+    /// one marked as `file` ([`DiskSlicePart::pinned_to`]).
     pub fn pinned_disk_slice(
         path: impl Into<PathBuf>,
         offset: u64,
         len: u64,
-        file_id: Option<(u64, u64)>,
+        file: Option<FileMark>,
     ) -> Self {
-        PartBody::DiskSlice(DiskSlicePart::new(path, offset, len).pinned_to(file_id))
+        PartBody::DiskSlice(DiskSlicePart::new(path, offset, len).pinned_to(file))
     }
 
     /// Exact byte length of the part (known for both variants without reading).
@@ -952,7 +952,7 @@ mod tests {
         let aside = dir.path().join("part.original");
         tokio::fs::write(&path, b"0123456789").await.expect("write");
         let opened = tokio::fs::File::open(&path).await.expect("open");
-        let id = crate::transfer_dag::open_file_id(&opened)
+        let id = crate::transfer_dag::open_file_mark(&opened)
             .await
             .expect("identity");
         drop(opened);
@@ -987,6 +987,29 @@ mod tests {
         std::fs::remove_file(&path).expect("remove the other file");
         std::fs::rename(&aside, &path).expect("restore the original");
         assert_eq!(slice.read_to_vec().await.expect("original back"), b"23456");
+    }
+
+    /// A disk that gives the file another number between two opens, as a CIFS
+    /// mount with `noserverino` does, does not stop the upload: the change
+    /// time says it is the same file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_pinned_slice_reads_the_file_its_disk_renumbered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        tokio::fs::write(&path, b"0123456789").await.expect("write");
+        // A change this recent proves nothing yet.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let opened = tokio::fs::File::open(&path).await.expect("open");
+        let mark = crate::transfer_dag::open_file_mark(&opened)
+            .await
+            .expect("setup: the mark")
+            .expect("setup: a number");
+        let slice = DiskSlicePart::new(path, 2, 5).pinned_to(Some(mark.renumbered()));
+        assert_eq!(
+            slice.read_to_vec().await.expect("taken for another file"),
+            b"23456"
+        );
     }
 
     #[tokio::test]
