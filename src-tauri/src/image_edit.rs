@@ -221,20 +221,27 @@ fn stage_image(
 /// `image` crate compresses for speed by default and never writes a palette
 /// (#1800). Photos, screenshots and pictures of few colors each want another
 /// encoding, so the smallest is kept.
+///
+/// A small picture is compressed as far as it goes: on a very regular one the
+/// default level gives up much, and an original that did not would be smaller
+/// than its crop. On a large photo that takes ten seconds and gains 3%.
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
-    let encode = |filter| {
+    const SMALL: u64 = 1_000_000;
+    let (width, height) = img.dimensions();
+    let thorough = if u64::from(width) * u64::from(height) <= SMALL {
+        CompressionType::Best
+    } else {
+        CompressionType::Default
+    };
+    let encode = |level, filter| {
         let mut out = Vec::new();
-        img.write_with_encoder(PngEncoder::new_with_quality(
-            &mut out,
-            CompressionType::Default,
-            filter,
-        ))
-        .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+        img.write_with_encoder(PngEncoder::new_with_quality(&mut out, level, filter))
+            .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         Ok::<_, String>(out)
     };
     let (adaptive, plain) = std::thread::scope(|scope| {
-        let adaptive = scope.spawn(|| encode(PngFilter::Adaptive));
-        let plain = encode(PngFilter::NoFilter);
+        let adaptive = scope.spawn(|| encode(thorough, PngFilter::Adaptive));
+        let plain = encode(CompressionType::Default, PngFilter::NoFilter);
         (adaptive.join(), plain)
     });
     let adaptive = adaptive.map_err(|_| "Failed to encode PNG".to_string())??;
