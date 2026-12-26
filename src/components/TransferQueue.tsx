@@ -1071,11 +1071,13 @@ export const useTransferQueue = () => {
         setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending', 'transferring'], 'Stopped by user'), isStoppable));
     };
 
-    /** Whether every row transferring now is of an account that is not in the
-     *  window: the backend's Stop, which stops whatever runs, would stop those. */
+    /** Whether a row of an account that is not in the window is transferring and
+     *  none of this one: the backend's Stop, which stops whatever runs, would
+     *  stop it. An account that is gone has no say in it. */
     const onlyOthersTransferNow = () => {
         const running = itemsRef.current.filter(item => item.status === 'transferring');
-        return running.length > 0 && !running.some(isStoppable);
+        return running.some(item => !isStoppable(item))
+            && !running.some(item => isStoppable(item) && item.account !== ACCOUNT_GONE);
     };
     /** Whether Stop has a row to act on in one of these states. */
     const canStop = (...states: TransferStatus[]) =>

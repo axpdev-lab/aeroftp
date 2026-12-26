@@ -641,9 +641,10 @@ describe('App', () => {
         const notify = { error: vi.fn() };
         const hydrated = new Map<number | null, number | null>();
         const retireTransfers = vi.fn();
+        const closeForAccountChange = vi.fn(async () => undefined);
         const show = await compile(block('  const queueLoadRef =', '  React.useEffect(() => {\n    if (vaultBootComplete && !isAppLocked'), 'showAccountQueue', {
             React: { useRef: (current: unknown) => ({ current }) }, useLatestCallback: (run: unknown) => run,
-            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), retireTransfers,
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), retireTransfers, closeForAccountChange,
             invoke: () => new Promise((resolve, reject) => answers.push({ resolve, reject })), journalHydratedRef: { current: hydrated },
             restoreJournalEntries: (entries: string[], account: number | null) => restored.push([entries, account]),
             notify, logger: { warn: vi.fn() }, windowLocked: false, setTimeout: (run: () => void, wait: number) => later.push({ run, wait }),
@@ -652,7 +653,7 @@ describe('App', () => {
         const answer = (account: number | null, entries: string[] = [], over = {}) =>
             ({ account, created: account && account * 100, entries, local: 0, refused: 0, problem: null, ...over });
         const load = async (queueOf: unknown) => act(async () => { const done = show(); answers.pop()!.resolve(queueOf); await done; });
-        return { show, answers, later, restored, notify, hydrated, answer, load, retireTransfers };
+        return { show, answers, later, restored, notify, hydrated, answer, load, retireTransfers, closeForAccountChange };
     }
 
     it('restores each account once, and shows no answer that came after another switch', async () => {
@@ -676,8 +677,10 @@ describe('App', () => {
     });
 
     it('restores the account that an import put in the place of another with its id', async () => {
-        const { show, answers, restored, hydrated, answer, load, retireTransfers } = await loader();
+        const { show, answers, restored, hydrated, answer, load, retireTransfers, closeForAccountChange } = await loader();
         await load(answer(ANNA, ['before']));
+        await load(answer(ANNA, ['before']));
+        expect(closeForAccountChange, 'a lock and an unlock keep the tabs').not.toHaveBeenCalled();
         await change(() => { queue.addItem('of who is gone', '/g', 1, 'upload', { id: 'gone' }); queue.startTransfer('gone'); });
         await change(() => { queue.addItem('left waiting', '/w', 1, 'upload', { restored: true }); queue.addItem('staged', '/s', 1, 'upload', { staged: true }); });
         // Not read yet: nothing of the other one shows, nor is it saved for it.
@@ -689,6 +692,7 @@ describe('App', () => {
         expect(shown()).toEqual([]);
         expect(status('gone'), 'it goes on unseen').toBe('transferring');
         expect(retireTransfers.mock.calls).toEqual([[ANNA]]);
+        expect(closeForAccountChange, 'its tabs, connection and log go').toHaveBeenCalledOnce();
         // Nobody could discard the rows that wait, and they would hold the tabs.
         expect(queue.items.map(item => item.id)).toEqual(['gone']);
         expect([queue.hasActiveTransfers, queue.canStop('transferring')], 'it can be stopped').toEqual([true, true]);
@@ -874,6 +878,29 @@ describe('App', () => {
         expect(calls).toEqual(['stop_starting_transfers', 'cancel_transfer']);
         expect(status(ids.running)).toBe('error');
         expect(queue.canStop('transferring', 'pending')).toBe(false);
+    });
+
+    it('leaves the transfer of another account running also beside one of an account that is gone', async () => {
+        const CARLA = 3;
+        const start = (name: string) => { const id = queue.addItem(name, `/${name}`, 1, 'upload'); queue.startTransfer(id); return id; };
+        await change(() => queue.setAccount(ANNA));
+        let gone = '', ofCarla = '', waiting = '';
+        await change(() => { gone = start('gone'); });
+        await change(() => { queue.retireRows(ANNA); queue.setAccount(CARLA); });
+        await change(() => { ofCarla = start('of Carla'); });
+        await change(() => queue.setAccount(BRUNO));
+        await change(() => { waiting = queue.addItem('of Bruno', '/b', 1, 'upload'); });
+        const { calls, press } = await stop();
+        await press();
+        await press();
+        expect(calls).toEqual([]);
+        expect([status(gone), status(ofCarla), status(waiting)]).toEqual(['transferring', 'transferring', 'error']);
+
+        await change(() => queue.completeTransfer(ofCarla));
+        await press();
+        await press();
+        expect(calls).toEqual(['stop_starting_transfers', 'cancel_transfer']);
+        expect(status(gone)).toBe('error');
     });
 
     it('stops what ran before the first account while that one is read', async () => {

@@ -13506,12 +13506,14 @@ const App: React.FC = () => {
           notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
         }
         const hydrated = journalHydratedRef.current;
-        // An import gave this id to another account: nothing of the one that is
-        // gone shows, and its creation time is not saved with any more.
+        // An import gave this id to another account: it comes in as after a
+        // switch, with nothing of the one that is gone, whose creation time is
+        // not saved with any more.
         if (load === queueLoadRef.current && queue.account !== null && hydrated.has(queue.account) && hydrated.get(queue.account) !== queue.created) {
           hydrated.delete(queue.account);
           transferQueue.retireRows(queue.account);
           retireTransfers(queue.account);
+          void closeForAccountChange();
         }
         // Back on an account seen in this session: its rows are still here. An
         // answer from before the first account comes too late after one of it.
