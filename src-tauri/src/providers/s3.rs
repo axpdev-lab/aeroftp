@@ -1207,10 +1207,6 @@ pub struct S3Provider {
     finish_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// The flag of the batch executor, raised with the one above.
     finish_dispatched: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
-    /// The FileLu folders this session deleted something from, without slashes
-    /// around them: an empty object of such a name is the marker the folder
-    /// leaves, not an empty file. Shared by the clones.
-    filelu_emptied: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Keys uploaded this session while directory markers are skipped, and when.
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
     /// write-back. Shared across clones of this provider.
@@ -1654,6 +1650,17 @@ fn names_zero_length(headers: &reqwest::header::HeaderMap) -> bool {
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim() == "0")
+}
+
+/// What `name/` is on FileLu (see `S3Provider::filelu_name`).
+enum FileluName {
+    Absent,
+    /// The marker of a folder, with its ETag when that names one version.
+    Folder(Option<String>),
+    /// An empty object without the directory content type.
+    EmptyObject,
+    /// An object with bytes.
+    File,
 }
 
 /// A single strong ETag: the value is one quoted string, `"..."`, whose
@@ -2272,7 +2279,6 @@ impl S3Provider {
             multipart_starts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             finish_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             finish_dispatched: Arc::new(std::sync::Mutex::new(None)),
-            filelu_emptied: Default::default(),
             recent_markerless_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             marker_source_validations: HashMap::new(),
             #[cfg(test)]
@@ -4468,7 +4474,6 @@ impl S3Provider {
             .map_err(ProviderError::IoError)?;
         let total_size = file_meta.len();
         let key = remote_path.trim_start_matches('/');
-        self.forget_filelu_folder(key);
 
         // UPLOAD-02: Use streaming multipart upload for files larger than 5MB.
         // Reads chunks from disk instead of buffering entire file in RAM.
@@ -4744,11 +4749,6 @@ impl S3Provider {
                 .mime_type
                 .as_deref()
                 .is_some_and(is_s3_directory_content_type);
-
-        // Forgotten before the write, as an upload does: its answer can be lost.
-        if !is_marker {
-            self.forget_filelu_folder(to_key);
-        }
 
         // A vendor without CopyObject (Telnyx, Altare) sends no request it is
         // known to refuse.
@@ -5103,12 +5103,17 @@ impl S3Provider {
             return Ok(false);
         }
         let prefix = format!("{from_trimmed}/");
-        let keys = crate::sync_core::keys_under_prefix(
+        let mut keys = crate::sync_core::keys_under_prefix(
             &prefix,
             self.list_keys_with_prefix(&prefix).await?,
             "copy",
         )?;
-        if keys.is_empty() {
+        let folders = match self.is_filelu_s3_endpoint() {
+            true => self.filelu_marked_folders(from_trimmed).await?,
+            false => Vec::new(),
+        };
+        keys.retain(|key| !folders.contains(key));
+        if keys.is_empty() && folders.is_empty() {
             return Ok(false);
         }
         if folder_copy_into_itself(from_trimmed, to_trimmed) {
@@ -5136,6 +5141,12 @@ impl S3Provider {
             keys.iter()
                 .map(|key| (key.clone(), format!("{to_prefix}{}", &key[prefix.len()..]))),
         );
+        // Written, not copied, and last: [`Self::filelu_marked_folders`].
+        let first_folder = copies.len();
+        copies.extend(folders.iter().map(|folder| {
+            let target = format!("{to_trimmed}{}", &folder[from_trimmed.len()..]);
+            (folder.clone(), target)
+        }));
         let total = copies.len();
         // The listing names keys without sizes, and a HEAD per key only to
         // count bytes would double the requests: the copy reports objects.
@@ -5154,10 +5165,14 @@ impl S3Provider {
             }
             let source = format!("/{key}");
             let target = format!("/{target_key}");
-            let step = match self
-                .server_side_copy_recorded(&source, &target, false, observer)
-                .await
-            {
+            let attempt = match copied < first_folder {
+                true => {
+                    self.server_side_copy_recorded(&source, &target, false, observer)
+                        .await
+                }
+                false => self.put_filelu_folder(target_key).await,
+            };
+            let step = match attempt {
                 // A copy refused for a capability reason: a marker carries no
                 // data and is written the way `mkdir` writes it; anything that
                 // holds bytes, a slash-ending key included, goes through
@@ -5629,6 +5644,10 @@ impl S3Provider {
                 "a move would leave it behind, and nothing was changed",
             ));
         }
+        // An empty folder of FileLu has no key under it: its marker says it.
+        let from_is_dir = !keys.is_empty()
+            || (self.is_filelu_s3_endpoint()
+                && matches!(self.filelu_name(from_trimmed).await?, FileluName::Folder(_)));
         // A replace puts a file in place of a file and a folder in place of a
         // folder. A folder here is only a prefix, so the copy of a file onto
         // one put a key named like the folder beside it, and a folder onto a
@@ -5645,11 +5664,11 @@ impl S3Provider {
                 self.object_exists(to_trimmed, &first).await?
             };
             if occupant_is_dir || occupant_is_file {
-                super::refuse_replace_across_types(to, !keys.is_empty(), occupant_is_dir)?;
+                super::refuse_replace_across_types(to, from_is_dir, occupant_is_dir)?;
             }
             // A folder over a folder copied the keys in beside the ones there:
             // a merge, not a replace.
-            if occupant_is_dir && !keys.is_empty() {
+            if occupant_is_dir && from_is_dir {
                 return Err(ProviderError::AlreadyExists(format!(
                     "{to} is a folder, and on S3 moving a folder over it would merge the two: \
                      nothing was changed"
@@ -5657,7 +5676,7 @@ impl S3Provider {
             }
         }
 
-        if keys.is_empty() {
+        if !from_is_dir {
             if self.is_filelu_s3_endpoint() {
                 return self.rename_filelu_safe(from, to).await;
             }
@@ -5744,10 +5763,14 @@ impl S3Provider {
             // delete; a key that had to be copied is deleted like any other.
             let mut to_delete: Vec<String> = Vec::with_capacity(keys.len());
             let mut moved = 0usize;
-            // FileLu keeps the marker of the folder outside the keys listed
-            // under it: it moves on its own, or the old folder stays, empty.
-            let filelu_marker = self.is_filelu_s3_endpoint()
-                && !self.folder_marker_keys(from_trimmed).await?.is_empty();
+            // FileLu keeps the markers of the folder and of those inside it
+            // outside the keys listed under it: they move on their own, or the
+            // old folder stays, empty.
+            let filelu = self.is_filelu_s3_endpoint();
+            let mut filelu_folders = match filelu {
+                true => self.filelu_marked_folders(from_trimmed).await?,
+                false => Vec::new(),
+            };
             for old_key in keys.iter() {
                 let new_key = old_key.replacen(&prefix, &to_prefix, 1);
                 let step = if self.tigris_rename_enabled() {
@@ -5784,8 +5807,9 @@ impl S3Provider {
                 }
                 to_delete.push(old_key.clone());
             }
-            if filelu_marker {
-                self.put_folder_marker(&to_prefix).await.map_err(|e| {
+            for folder in &filelu_folders {
+                let target = format!("{to_trimmed}{}", &folder[from_trimmed.len()..]);
+                self.put_filelu_folder(&target).await.map_err(|e| {
                     let sent = self.sent_secrets();
                     ProviderError::Other(partial_rename_message(
                         moved,
@@ -5793,7 +5817,7 @@ impl S3Provider {
                         keys.len(),
                         &shown_path(from, &sent),
                         &shown_path(to, &sent),
-                        &listed_key_text(from_trimmed, &sent),
+                        &listed_key_text(folder, &sent),
                         &listed_key_cause_text(&e, &sent),
                     ))
                 })?;
@@ -5938,17 +5962,39 @@ impl S3Provider {
             }
             // Last, once every file has moved: until here the old folder
             // stays, and shows what is still in it.
-            if filelu_marker {
-                self.delete_filelu_marker(from_trimmed).await.map_err(|e| {
+            if filelu {
+                let copied: std::collections::HashSet<&String> = to_delete.iter().collect();
+                let left = self
+                    .list_keys_with_prefix(&prefix)
+                    .await
+                    .map_err(|e| self.filelu_source_unread(from, to, &e))?
+                    .iter()
+                    .filter(|key| copied.contains(key))
+                    .count();
+                if left > 0 {
                     let sent = self.sent_secrets();
-                    ProviderError::Other(format!(
-                        "every file of {from} moved to {to}, but the old folder {from} could not \
-                         be removed and stays, empty: {e}",
+                    return Err(ProviderError::Other(format!(
+                        "every file of {from} was copied to {to}, but {left} of them are still in \
+                         {from} after the server answered that they were deleted: they are now \
+                         under both names",
                         from = shown_path(from, &sent),
                         to = shown_path(to, &sent),
-                        e = listed_key_cause_text(&e, &sent)
-                    ))
-                })?;
+                    )));
+                }
+                filelu_folders.retain(|folder| folder != from_trimmed);
+                filelu_folders.insert(0, from_trimmed.to_string());
+                for folder in filelu_folders.iter().rev() {
+                    self.remove_filelu_folder(folder).await.map_err(|e| {
+                        let sent = self.sent_secrets();
+                        ProviderError::Other(format!(
+                            "every file of {from} moved to {to}, but the old folder {from} stays, \
+                             empty: {e}",
+                            from = shown_path(from, &sent),
+                            to = shown_path(to, &sent),
+                            e = listed_key_cause_text(&e, &sent)
+                        ))
+                    })?;
+                }
             }
 
             self.log_renamed_folder(moved, to_delete.len(), from, to);
@@ -6026,7 +6072,6 @@ impl S3Provider {
             }
         }
 
-        self.forget_filelu_folder(to_key);
         let started = std::time::Instant::now();
         let put_response = self
             .s3_request_ext(
@@ -6085,6 +6130,19 @@ impl S3Provider {
             ),
         )
         .await?;
+        let left = self
+            .filelu_name(from)
+            .await
+            .map_err(|e| self.filelu_source_unread(from, to, &e))?;
+        if let FileluName::EmptyObject | FileluName::File = left {
+            let sent = self.sent_secrets();
+            return Err(ProviderError::Other(format!(
+                "{} was copied to {}, but it is still there after the server answered that it was \
+                 deleted: it is now under both names",
+                shown_path(from, &sent),
+                shown_path(to, &sent)
+            )));
+        }
         self.log_renamed_file("FileLu safe path", from, to);
         Ok(())
     }
@@ -9039,11 +9097,12 @@ impl S3Provider {
         }
     }
 
-    /// FileLu lists the marker of the folder `sub/` as an empty object `sub`
-    /// beside that folder, so the folder showed twice, and a download or sync
-    /// of its parent refused the two entries of one name. The empty file goes
-    /// when the same listing holds a folder of exactly its name. `entries` is
-    /// the whole listing: the two rows can come in different pages.
+    /// FileLu listed the marker of the folder `sub/` as an empty object `sub`
+    /// (until 2026-12-25, see [`Self::filelu_name`]) beside that folder, so
+    /// the folder showed twice, and a download or sync of its parent refused
+    /// the two entries of one name. The empty file goes when the same listing
+    /// holds a folder of exactly its name. `entries` is the whole listing: the
+    /// two rows can come in different pages.
     fn drop_filelu_marker_rows(&self, entries: &mut Vec<RemoteEntry>) {
         if !self.is_filelu_s3_endpoint() {
             return;
@@ -9057,8 +9116,8 @@ impl S3Provider {
     }
 
     /// Whether the object FileLu's HEAD of `path` describes, given its
-    /// `headers`, is a folder. FileLu keeps the marker of the folder `docs/`
-    /// as the object `docs` and answers for either name, so `docs` looked
+    /// `headers`, is a folder. FileLu kept the marker of the folder `docs/`
+    /// as the object `docs` and answered for either name, so `docs` looked
     /// like an empty file: a delete removed that marker, reported success and
     /// left every file in the folder (measured live, 2026-12-25). The
     /// directory content type `mkdir` writes says it; a zero-byte object
@@ -9087,17 +9146,9 @@ impl S3Provider {
     /// deletes besides the keys listed under it: `name/`, and the slashless
     /// `name` when HEAD says it is a gateway's directory marker. A slashless
     /// key is a distinct object on S3: without that proof, deleting
-    /// `reports/` would also erase the unrelated file `reports`. On FileLu
-    /// only the slashless key exists, and a DELETE of `name/` removes it
-    /// whatever it is, a file included, so `name/` is never sent there.
+    /// `reports/` would also erase the unrelated file `reports`. Not for
+    /// FileLu, which has [`Self::remove_filelu_folder`].
     async fn folder_marker_keys(&mut self, name: &str) -> Result<Vec<String>, ProviderError> {
-        if self.is_filelu_s3_endpoint() {
-            return match self.stat(name).await {
-                Ok(entry) if entry.is_dir => Ok(vec![name.to_string()]),
-                Ok(_) | Err(ProviderError::NotFound(_)) => Ok(Vec::new()),
-                Err(error) => Err(error),
-            };
-        }
         let mut markers = vec![format!("{name}/")];
         if self.slashless_key_is_directory_marker(name).await? {
             markers.push(name.to_string());
@@ -9105,79 +9156,167 @@ impl S3Provider {
         Ok(markers)
     }
 
-    /// Remember the folders above `key`, deleted by this session
-    /// (`filelu_emptied`).
-    fn note_filelu_delete(&self, key: &str) {
-        if !self.is_filelu_s3_endpoint() {
-            return;
-        }
-        let key = key.trim_matches('/');
-        self.filelu_emptied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(
-                key.match_indices('/')
-                    .map(|(cut, _)| key[..cut].to_string()),
-            );
-    }
-
-    /// Forget that `key` was a folder (`filelu_emptied`): it is gone, or this
-    /// session wrote a file there.
-    fn forget_filelu_folder(&self, key: &str) {
-        self.filelu_emptied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key.trim_matches('/'));
-    }
-
-    /// Whether an empty object `name` on FileLu is the marker of a folder.
-    /// Once the last file of a folder is deleted, nothing tells a marker
-    /// without the directory type from an empty file, except that this session
-    /// deleted it. A client of `serve` can ask to remove a folder by the name
-    /// of a file, and an empty file nothing was deleted under stays.
-    async fn filelu_marks_a_folder(&mut self, name: &str) -> Result<bool, ProviderError> {
-        let emptied = self
-            .filelu_emptied
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(name);
-        Ok(emptied || !self.folder_marker_keys(name).await?.is_empty())
-    }
-
-    /// Delete the FileLu folder marker `name` if it is still an empty object:
-    /// bytes another client wrote there since are kept. The delete carries the
-    /// ETag of the empty object. FileLu ignores that condition (measured live,
-    /// 2026-12-25), so there a write between the two requests is still lost.
-    async fn delete_filelu_marker(&mut self, name: &str) -> Result<(), ProviderError> {
-        let headers = match self.stat_with_headers(&format!("/{name}")).await {
-            Ok((_, headers)) if names_zero_length(&headers) => headers,
-            Ok(_) | Err(ProviderError::NotFound(_)) => {
-                self.forget_filelu_folder(name);
-                return Ok(());
+    /// What FileLu answers to a HEAD of `name/`. It kept the marker of a folder
+    /// as the object `name` until 2026-12-25 and keeps it as `name/` since
+    /// 2026-12-26 (both measured live). Either way `name/` answers with the
+    /// marker, or with the file `name` when there is one, and only the
+    /// directory content type `mkdir` writes tells the two apart.
+    async fn filelu_name(&self, name: &str) -> Result<FileluName, ProviderError> {
+        let name = name.trim_matches('/');
+        let response = self
+            .s3_request(Method::HEAD, &format!("{name}/"), None, None)
+            .await?;
+        let headers = response.headers();
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(FileluName::Absent),
+            StatusCode::OK if response_is_zero_byte_directory_marker(headers) => {
+                Ok(FileluName::Folder(single_etag_quoted(headers)))
             }
-            Err(error) => return Err(error),
-        };
+            StatusCode::OK if names_zero_length(headers) => Ok(FileluName::EmptyObject),
+            StatusCode::OK => Ok(FileluName::File),
+            status => Err(ProviderError::ServerError(format!(
+                "HEAD of the folder {} returned status {status}",
+                listed_key_text(name, &self.sent_secrets())
+            ))),
+        }
+    }
+
+    /// The folder `name` of FileLu and the ones inside it, each before those
+    /// it holds. The flat listing names no folder, and FileLu keeps a folder
+    /// that still holds one, answering its DELETE with a success.
+    async fn filelu_folders_from(&mut self, name: &str) -> Result<Vec<String>, ProviderError> {
+        let mut folders = vec![name.to_string()];
+        let mut read = 0;
+        while let Some(folder) = folders.get(read).cloned() {
+            read += 1;
+            let inside = format!("{folder}/");
+            for entry in self.list(&format!("/{folder}")).await? {
+                let path = entry.path.trim_matches('/');
+                if entry.is_dir && path.starts_with(&inside) {
+                    folders.push(path.to_string());
+                }
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Those of [`Self::filelu_folders_from`] that have a marker of their own:
+    /// a move or a copy writes it again at the new place, since the flat
+    /// listing does not name it and CopyObject does not find it.
+    async fn filelu_marked_folders(&mut self, name: &str) -> Result<Vec<String>, ProviderError> {
+        let mut marked = Vec::new();
+        for folder in self.filelu_folders_from(name).await? {
+            if let FileluName::Folder(_) = self.filelu_name(&folder).await? {
+                marked.push(folder);
+            }
+        }
+        Ok(marked)
+    }
+
+    /// Write the marker of the FileLu folder `name` and see it there: the
+    /// marker it stands for is deleted next.
+    async fn put_filelu_folder(&mut self, name: &str) -> Result<(), ProviderError> {
+        self.put_folder_marker(&format!("{name}/")).await?;
+        match self.filelu_name(name).await? {
+            FileluName::Folder(_) => Ok(()),
+            _ => Err(ProviderError::ServerError(format!(
+                "the server accepted the folder {}, but does not show it",
+                listed_key_text(name, &self.sent_secrets())
+            ))),
+        }
+    }
+
+    /// Remove the FileLu folder `name`, whose files are gone. Only a marker
+    /// with the directory content type is deleted: an empty object without it
+    /// can be a file, also one that another client wrote at the name of a
+    /// folder this session emptied, and stays. The delete carries the ETag of
+    /// the marker (FileLu ignores that condition, measured live, 2026-12-25).
+    /// Its 204 proves nothing, so the name is read again.
+    async fn remove_filelu_folder(&mut self, name: &str) -> Result<(), ProviderError> {
         let shown = listed_key_text(name, &self.sent_secrets());
         let kept = |why: String| {
-            ProviderError::Other(format!("the folder marker {shown} was not deleted: {why}"))
+            ProviderError::Other(format!("the folder {shown} was not removed: {why}"))
         };
-        let Some(etag) = single_etag_quoted(&headers) else {
-            return Err(kept("it has no ETag that tells it is unchanged".into()));
-        };
-        let marker = SourceValidation::EmptyMarker(etag);
-        match self.delete_if_match(name, &marker, true).await? {
-            StatusCode::OK
-            | StatusCode::ACCEPTED
-            | StatusCode::NO_CONTENT
-            | StatusCode::NOT_FOUND
-            // Written since: a file now, as when the HEAD finds bytes.
-            | StatusCode::PRECONDITION_FAILED => {
-                self.forget_filelu_folder(name);
-                self.note_filelu_delete(name);
-                Ok(())
+        let mut found = self.filelu_name(name).await?;
+        if let FileluName::Folder(etag) = found {
+            let Some(etag) = etag else {
+                return Err(kept(
+                    "its marker has no ETag that tells it is unchanged".into(),
+                ));
+            };
+            let marker = SourceValidation::EmptyMarker(etag);
+            match self
+                .delete_if_match(&format!("{name}/"), &marker, true)
+                .await?
+            {
+                StatusCode::OK
+                | StatusCode::ACCEPTED
+                | StatusCode::NO_CONTENT
+                | StatusCode::NOT_FOUND
+                // Written since: a file now, which stays.
+                | StatusCode::PRECONDITION_FAILED => {}
+                status => return Err(kept(format!("the server answered HTTP {status}"))),
             }
-            status => Err(kept(format!("the server answered HTTP {status}"))),
+            found = self.filelu_name(name).await?;
         }
+        match found {
+            FileluName::Absent => Ok(()),
+            FileluName::Folder(_) => Err(kept(
+                "the server still shows it, and something may have been added to it".into(),
+            )),
+            FileluName::EmptyObject => Err(kept(
+                "an empty object of its name is there. It can be a file, so it was not deleted: \
+                 delete it as a file if you do not need it"
+                    .into(),
+            )),
+            // The file answers for the folder: only the listing shows both.
+            FileluName::File => {
+                let (parent, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+                let listed = self.list(&format!("/{parent}")).await?;
+                match listed.iter().any(|row| row.is_dir && row.name == leaf) {
+                    true => Err(kept(
+                        "a file of the same name answers for it: rename that file first".into(),
+                    )),
+                    false => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// A move whose copies were seen and whose deletes were accepted, when the
+    /// old name could not be read again: only what is left there is unknown,
+    /// and a second move would find nothing to move.
+    fn filelu_source_unread(&self, from: &str, to: &str, e: &ProviderError) -> ProviderError {
+        let sent = self.sent_secrets();
+        super::applied_unconfirmed(format!(
+            "{from} was copied to {to} and the server accepted its deletion, but {from} could not \
+             be read again to check it, so something may still be there: {e}",
+            from = shown_path(from, &sent),
+            to = shown_path(to, &sent),
+            e = listed_key_cause_text(e, &sent)
+        ))
+    }
+
+    /// Whether the DELETE of `path` that FileLu answered with a success did
+    /// remove it: a 204 also comes for a name that only a folder has, and once
+    /// came for a file that stayed (measured live, 2026-12-26).
+    async fn confirm_filelu_delete(&self, path: &str) -> Result<(), ProviderError> {
+        if !self.is_filelu_s3_endpoint() {
+            return Ok(());
+        }
+        let left = match self.filelu_name(path).await? {
+            FileluName::Absent => return Ok(()),
+            FileluName::Folder(_) => {
+                "no file has this name now, but a folder has: remove it as a folder"
+            }
+            FileluName::EmptyObject | FileluName::File => {
+                "the server answered that it was deleted, but it is still there"
+            }
+        };
+        Err(ProviderError::Other(format!(
+            "{}: {left}",
+            shown_path(path, &self.sent_secrets())
+        )))
     }
 
     /// A file already stored at the folder's slashless name blocks the prefix
@@ -9462,7 +9601,9 @@ impl S3Provider {
             .await?
             .is_empty()
             || self.is_dosya_folder(&prefix).await?
-            || self.object_exists(key, &first).await?)
+            || self.object_exists(key, &first).await?
+            || (self.is_filelu_s3_endpoint()
+                && matches!(self.filelu_name(key).await?, FileluName::Folder(_))))
     }
 
     /// Whether the object `key` exists, given the `first` key a listing with
@@ -10520,8 +10661,7 @@ impl StorageProvider for S3Provider {
 
         match response.status() {
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => {
-                self.note_filelu_delete(key);
-                Ok(())
+                self.confirm_filelu_delete(path).await
             }
             StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
             status => Err(ProviderError::ServerError(format!(
@@ -10559,11 +10699,7 @@ impl StorageProvider for S3Provider {
             return Err(dosya_keeps_folders(path, "nothing was changed"));
         }
         if self.is_filelu_s3_endpoint() {
-            let name = path.trim_matches('/');
-            if self.filelu_marks_a_folder(name).await? {
-                self.delete_filelu_marker(name).await?;
-            }
-            return Ok(());
+            return self.remove_filelu_folder(path.trim_matches('/')).await;
         }
         let markers = self.folder_marker_keys(path.trim_matches('/')).await?;
         let objects: Vec<(String, Option<String>)> =
@@ -10594,11 +10730,9 @@ impl StorageProvider for S3Provider {
 
         // Always include the directory marker itself (key with trailing slash).
         // MinIO and some S3-compatible providers create this marker on mkdir
-        // but list_keys_with_prefix may not return it as a regular key. That
-        // of FileLu can have become a file: it goes below, on its own check.
+        // but list_keys_with_prefix may not return it as a regular key. Those
+        // of FileLu go below, each on its own check.
         let name = path.trim_matches('/');
-        let filelu_marker =
-            self.is_filelu_s3_endpoint() && self.filelu_marks_a_folder(name).await?;
         if !self.is_filelu_s3_endpoint() {
             for marker in self.folder_marker_keys(name).await? {
                 if !keys.contains(&marker) {
@@ -10617,9 +10751,6 @@ impl StorageProvider for S3Provider {
         // request. Delete the current version of each key (no version id).
         let objects: Vec<(String, Option<String>)> = keys.into_iter().map(|k| (k, None)).collect();
         self.batch_delete_objects(&objects).await?;
-        if filelu_marker {
-            self.delete_filelu_marker(name).await?;
-        }
         // A gateway can expose previously hidden children after deletion of
         // a conflicting object. Never report a complete purge with leftovers.
         if !self.list_keys_with_prefix(&prefix).await?.is_empty() {
@@ -10627,6 +10758,11 @@ impl StorageProvider for S3Provider {
                 "Directory '{}' still contains objects after recursive deletion",
                 path
             )));
+        }
+        if self.is_filelu_s3_endpoint() {
+            for folder in self.filelu_folders_from(name).await?.iter().rev() {
+                self.remove_filelu_folder(folder).await?;
+            }
         }
         if self.is_dosya_folder(&prefix).await? {
             return Err(dosya_keeps_folders(
@@ -10648,7 +10784,20 @@ impl StorageProvider for S3Provider {
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
-        let (mut entry, headers) = self.stat_with_headers(path).await?;
+        let (mut entry, headers) = match self.stat_with_headers(path).await {
+            // FileLu knows a folder under `name/` only.
+            Err(ProviderError::NotFound(missing)) if self.is_filelu_s3_endpoint() => {
+                let name = path.trim_matches('/');
+                return match self.filelu_name(name).await? {
+                    FileluName::Folder(_) => Ok(RemoteEntry::directory(
+                        name.rsplit('/').next().unwrap_or(name).to_string(),
+                        format!("/{name}"),
+                    )),
+                    _ => Err(ProviderError::NotFound(missing)),
+                };
+            }
+            described => described?,
+        };
         if !entry.is_dir && self.filelu_answers_for_a_folder(path, &headers).await? {
             entry.is_dir = true;
         }
@@ -11137,7 +11286,9 @@ impl StorageProvider for S3Provider {
             // here too: it is copied with the keys, and alone it is an empty
             // folder. One HEAD per folder copy, none per file.
             let from_trimmed = from.trim_matches('/');
-            let slashless_marker = self.slashless_key_is_directory_marker(from_trimmed).await?;
+            // Not on FileLu, where the copy writes the marker itself.
+            let slashless_marker = !self.is_filelu_s3_endpoint()
+                && self.slashless_key_is_directory_marker(from_trimmed).await?;
             if self
                 .copy_folder_keys(from, to, slashless_marker, observer)
                 .await?
@@ -11173,7 +11324,9 @@ impl StorageProvider for S3Provider {
                             .as_deref()
                             .is_some_and(is_s3_directory_content_type)) =>
             {
-                if self.copy_folder_keys(from, to, true, observer).await? {
+                let marker = !self.is_filelu_s3_endpoint()
+                    || matches!(self.filelu_name(from).await?, FileluName::EmptyObject);
+                if self.copy_folder_keys(from, to, marker, observer).await? {
                     Ok(())
                 } else {
                     self.copy_empty_folder_marker_observed(from, to, meta, observer)
@@ -11326,7 +11479,6 @@ impl StorageProvider for S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
-        self.forget_filelu_folder(&handle.remote_path);
         let mut numbered: Vec<(u32, String)> =
             parts.into_iter().map(|p| (p.part_number, p.etag)).collect();
         numbered.sort_by_key(|(pn, _)| *pn);
@@ -12468,9 +12620,6 @@ impl S3Provider {
             }
         }
         batch_delete_result(&failures, requested)?;
-        for (key, _) in objects {
-            self.note_filelu_delete(key);
-        }
         Ok(())
     }
 
@@ -21397,10 +21546,13 @@ mod tests {
                         )
                 };
                 let response = match line.as_str() {
-                    "HEAD src.md" | "GET src.md" if deleted.load(Ordering::SeqCst) => {
+                    "HEAD src.md" | "HEAD src.md/" | "GET src.md"
+                        if deleted.load(Ordering::SeqCst) =>
+                    {
                         reply.status(404).body(String::new())
                     }
-                    "HEAD src.md" => object(source, 86400).body(String::new()),
+                    // FileLu answers for the file under the other name too.
+                    "HEAD src.md" | "HEAD src.md/" => object(source, 86400).body(String::new()),
                     "GET src.md" => object(source, 86400).body("hello".to_string()),
                     "GET src.md?tagging=" => reply.body(
                         "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet>\
@@ -23843,8 +23995,9 @@ mod tests {
         assert!(refused.contains("header of the source"), "{refused}");
     }
 
-    /// What the FileLu double keeps: every object under its slashless name,
-    /// with its content type, as FileLu does (measured live, 2026-12-25).
+    /// What the FileLu double keeps, with its content type: every object under
+    /// its slashless name, as FileLu did (measured live, 2026-12-25), or a
+    /// folder under `name/` (`FileluDouble::slash_folders`).
     type FileluObjects =
         std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, Vec<u8>)>>>;
 
@@ -23863,6 +24016,14 @@ mod tests {
         late_write: Option<&'static str>,
         /// What a DELETE with `If-Match` does.
         if_match: IfMatch,
+        /// A folder is the object `name/`, no flat listing names it, and its
+        /// DELETE leaves it while it holds something (measured live,
+        /// 2026-12-26). A file `name` answers a HEAD of `name/`.
+        slash_folders: bool,
+        /// A delete of this object answers success and leaves it.
+        keeps: Option<&'static str>,
+        /// Once something was deleted, every read answers 403.
+        unread_after_delete: bool,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -23890,14 +24051,26 @@ mod tests {
                 .insert(key.to_string(), (content_type.to_string(), data.to_vec()));
         }
         let store = std::sync::Arc::clone(&objects);
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
                 let store = std::sync::Arc::clone(&store);
+                let deleted = std::sync::Arc::clone(&deleted);
                 async move {
                     let (head, body) = req.into_parts();
                     let method = head.method.clone();
                     let url = reqwest::Url::parse(&format!("http://fixture{}", head.uri)).unwrap();
                     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                    if method == Method::DELETE || query.contains_key("delete") {
+                        deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else if double.unread_after_delete
+                        && deleted.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return axum::http::Response::builder()
+                            .status(403)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
                     let named = |path: &str| {
                         let path = urlencoding::decode(path).unwrap().into_owned();
                         let path = path.trim_start_matches('/');
@@ -23928,6 +24101,15 @@ mod tests {
                             .unwrap()
                     };
                     let mut store = store.lock().unwrap();
+                    let folder = format!("{key}/");
+                    let names_a_folder =
+                        double.slash_folders && !key.is_empty() && url.path().ends_with('/');
+                    let answers_as_file =
+                        method != Method::PUT && method != Method::DELETE && store.contains_key(&key);
+                    let key = match names_a_folder && !answers_as_file {
+                        true => folder,
+                        false => key,
+                    };
                     match method {
                         Method::GET if key.is_empty() => {
                             if double.refuse_listings {
@@ -23950,6 +24132,7 @@ mod tests {
                                         );
                                         rows.insert(folder, row);
                                     }
+                                    None if name.ends_with('/') => {}
                                     None => {
                                         let row = format!(
                                             "<Contents><Key>{name}</Key><Size>{}</Size>\
@@ -23989,7 +24172,10 @@ mod tests {
                                 return answer(501, "<Error><Code>NotImplemented</Code></Error>".into());
                             }
                             let body = String::from_utf8_lossy(&body).into_owned();
-                            store.retain(|name, _| !body.contains(&format!("<Key>{name}</Key>")));
+                            store.retain(|name, _| {
+                                double.keeps == Some(name.as_str())
+                                    || !body.contains(&format!("<Key>{name}</Key>"))
+                            });
                             answer(200, "<DeleteResult/>".into())
                         }
                         Method::PUT => {
@@ -24037,7 +24223,11 @@ mod tests {
                                     _ => {}
                                 }
                             }
-                            store.remove(&key);
+                            let holds = key.ends_with('/')
+                                && store.keys().any(|name| *name != key && name.starts_with(&key));
+                            if !holds && double.keeps != Some(key.as_str()) {
+                                store.remove(&key);
+                            }
                             answer(204, String::new())
                         }
                         _ => {
@@ -24101,11 +24291,17 @@ mod tests {
             assert!(refused.is_err(), "{case}: {refused:?}");
             assert_eq!(filelu_names(&objects).len(), 4, "{case}: nothing deleted");
 
-            crate::providers::delete_recursive(&mut provider, "/docs")
-                .await
-                .unwrap();
+            // A marker without the directory type can be an empty file: it
+            // stays, and the removal says so.
+            let typed = content_type == FILELU_FOLDER;
+            let removed = crate::providers::delete_recursive(&mut provider, "/docs").await;
             server.abort();
-            assert_eq!(filelu_names(&objects), ["docs.txt"], "{case}");
+            assert_eq!(removed.is_ok(), typed, "{case}: {removed:?}");
+            let left: &[&str] = match typed {
+                true => &["docs.txt"],
+                false => &["docs", "docs.txt"],
+            };
+            assert_eq!(filelu_names(&objects), left, "{case}");
         }
     }
 
@@ -24308,7 +24504,8 @@ mod tests {
 
     /// A folder rename on FileLu moved the files and left the old folder
     /// behind, empty: its marker is not among the keys under it. It moves
-    /// too, and it is the last thing deleted.
+    /// too, and it is the last thing deleted. One without the directory type
+    /// can be an empty file: it stays, and the rename says so.
     #[tokio::test]
     async fn a_filelu_folder_rename_leaves_no_empty_folder_behind() {
         for (case, content_type) in [("mkdir", FILELU_FOLDER), ("no type", FILELU_PLAIN)] {
@@ -24322,30 +24519,33 @@ mod tests {
                 ],
             )
             .await;
-            provider.rename("/docs", "/moved").await.unwrap();
+            let typed = content_type == FILELU_FOLDER;
+            let renamed = provider.rename("/docs", "/moved").await;
             server.abort();
+            assert_eq!(renamed.is_ok(), typed, "{case}: {renamed:?}");
+            let marker = if typed { "moved" } else { "docs" };
             assert_eq!(
                 filelu_names(&objects),
-                ["moved", "moved/a.txt", "moved/sub", "moved/sub/b.txt"],
+                [marker, "moved/a.txt", "moved/sub", "moved/sub/b.txt"],
                 "{case}"
             );
             let objects = objects.lock().unwrap();
-            assert_eq!(objects["moved"], (FILELU_FOLDER.to_string(), Vec::new()));
+            assert_eq!(objects[marker], (content_type.to_string(), Vec::new()));
             assert_eq!(objects["moved/sub/b.txt"].1, b"b", "{case}");
         }
     }
 
     /// A removal that deletes the files one by one and then the folder (one
-    /// with a filter does) left a marker without the directory type behind, and
-    /// said it was done: with no file under it the marker looks like an empty
-    /// file. A folder that holds something is refused, and a file with bytes at
-    /// its name stays. The deletes can come from a clone of the session.
+    /// with a filter does): with no file under it, a marker without the
+    /// directory type looks like an empty file, so it stays and the removal
+    /// says so. A folder that holds something is refused, and a file with bytes
+    /// at its name stays.
     #[tokio::test]
     async fn a_filelu_folder_emptied_file_by_file_is_removed() {
-        for (case, content_type, data, left) in [
-            ("mkdir", FILELU_FOLDER, b"".as_slice(), false),
-            ("no type", FILELU_PLAIN, b"".as_slice(), false),
-            ("a file", FILELU_PLAIN, b"a file".as_slice(), true),
+        for (case, content_type, data, left, done) in [
+            ("mkdir", FILELU_FOLDER, b"".as_slice(), false, true),
+            ("no type", FILELU_PLAIN, b"".as_slice(), true, false),
+            ("a file", FILELU_PLAIN, b"a file".as_slice(), true, true),
         ] {
             let (mut provider, objects, server) = spawn_filelu_s3(
                 FileluDouble::default(),
@@ -24359,8 +24559,9 @@ mod tests {
             assert_eq!(filelu_names(&objects), ["docs", "docs/a.txt"], "{case}");
             let mut worker = provider.clone_for_transfer().unwrap();
             worker.delete("/docs/a.txt").await.unwrap();
-            provider.rmdir("/docs").await.unwrap();
+            let removed = provider.rmdir("/docs").await;
             server.abort();
+            assert_eq!(removed.is_ok(), done, "{case}: {removed:?}");
             assert_eq!(
                 objects
                     .lock()
@@ -24373,23 +24574,22 @@ mod tests {
         }
     }
 
-    /// The folders inside go first, and their markers have no type either.
-    /// An empty file nothing was deleted under is no folder: a client of
+    /// The folders inside go first. An empty file is no folder: a client of
     /// `serve` can ask to remove one by its name, and it stays.
     #[tokio::test]
     async fn a_filelu_folder_removal_never_takes_an_empty_file() {
         let (mut provider, objects, server) = spawn_filelu_s3(
             FileluDouble::default(),
             &[
-                ("docs", FILELU_PLAIN, b""),
+                ("docs", FILELU_FOLDER, b""),
                 ("docs/empty.txt", FILELU_PLAIN, b""),
-                ("docs/sub", FILELU_PLAIN, b""),
+                ("docs/sub", FILELU_FOLDER, b""),
                 ("docs/sub/b.txt", FILELU_PLAIN, b"b"),
             ],
         )
         .await;
-        let _ = provider.rmdir("/docs/empty.txt").await;
-        let _ = provider.rmdir_recursive("/docs/empty.txt").await;
+        assert!(provider.rmdir("/docs/empty.txt").await.is_err());
+        assert!(provider.rmdir_recursive("/docs/empty.txt").await.is_err());
         assert_eq!(filelu_names(&objects).len(), 4, "an empty file stays");
         provider.delete("/docs/sub/b.txt").await.unwrap();
         provider.rmdir("/docs/sub").await.unwrap();
@@ -24400,72 +24600,279 @@ mod tests {
         assert_eq!(filelu_names(&objects), Vec::<String>::new());
     }
 
-    /// An empty file this session uploads at the name of a folder it emptied
-    /// is a file: a removal of the folder of that name leaves it, whether the
-    /// marker of the folder was removed before or was never there.
+    /// An empty file at the name of a folder this session emptied is a file,
+    /// whoever writes it: another client, or this session by an upload, a copy
+    /// or a rename. A removal of the folder of that name leaves it.
     #[tokio::test]
     async fn a_filelu_folder_name_taken_by_an_empty_file_is_a_file() {
-        for removed_first in [true, false] {
-            let (mut provider, objects, server) = spawn_filelu_s3(
-                FileluDouble::default(),
-                &[("docs/a.txt", FILELU_PLAIN, b"a")],
-            )
-            .await;
-            provider.delete("/docs/a.txt").await.unwrap();
-            if removed_first {
-                provider.rmdir("/docs").await.unwrap();
+        for slash_folders in [false, true] {
+            for writer in ["another client", "upload", "copy", "rename"] {
+                let case = format!("{writer}, slash {slash_folders}");
+                let marker = if slash_folders { "docs/" } else { "docs" };
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders,
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        (marker, FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                        ("empty.txt", FILELU_PLAIN, b""),
+                    ],
+                )
+                .await;
+                provider.delete("/docs/a.txt").await.unwrap();
+                match writer {
+                    "another client" => {
+                        let file = (FILELU_PLAIN.to_string(), Vec::new());
+                        objects.lock().unwrap().insert("docs".into(), file);
+                    }
+                    "upload" => {
+                        let empty = tempfile::NamedTempFile::new().unwrap();
+                        let path = empty.path().to_str().unwrap();
+                        provider.upload(path, "/docs", None).await.unwrap();
+                    }
+                    _ => {
+                        provider.rmdir("/docs").await.unwrap();
+                        match writer {
+                            "rename" => provider.rename("/empty.txt", "/docs").await.unwrap(),
+                            _ => StorageProvider::server_side_copy(
+                                &mut provider,
+                                "/empty.txt",
+                                "/docs",
+                            )
+                            .await
+                            .unwrap(),
+                        }
+                    }
+                }
+                assert!(provider.rmdir("/docs").await.is_err(), "{case}");
+                assert!(provider.rmdir_recursive("/docs").await.is_err(), "{case}");
+                server.abort();
+                let objects = objects.lock().unwrap();
+                let (content_type, data) = objects.get("docs").expect("the file stays");
+                assert_ne!(content_type, FILELU_FOLDER, "{case}");
+                assert!(data.is_empty(), "{case}");
             }
-            let empty = tempfile::NamedTempFile::new().unwrap();
-            let path = empty.path().to_str().unwrap();
-            provider.upload(path, "/docs", None).await.unwrap();
-            let _ = provider.rmdir("/docs").await;
-            let _ = provider.rmdir_recursive("/docs").await;
-            server.abort();
-            assert_eq!(filelu_names(&objects), ["docs"], "{removed_first}");
         }
     }
 
-    /// The same for an empty file that a copy, a rename or the end of an upload
-    /// in parts puts at that name.
+    /// FileLu keeps a folder as `name/` since 2026-12-26: the DELETE of `name`
+    /// answered 204 and left it, so `rm` said the folder was deleted. A folder
+    /// goes with the empty ones inside it; without `-r` only an empty one goes.
     #[tokio::test]
-    async fn a_filelu_folder_name_taken_by_a_copied_empty_file_is_a_file() {
-        for renames in [true, false] {
+    async fn a_filelu_folder_kept_under_its_slash_is_removed() {
+        let double = FileluDouble {
+            slash_folders: true,
+            ..FileluDouble::default()
+        };
+        let (mut provider, objects, server) = spawn_filelu_s3(
+            double,
+            &[
+                ("top/", FILELU_FOLDER, b""),
+                ("top/a.txt", FILELU_PLAIN, b"a"),
+                ("top/void/", FILELU_FOLDER, b""),
+                ("top/void/deep/", FILELU_FOLDER, b""),
+                ("top.txt", FILELU_PLAIN, b"kept"),
+                ("void/", FILELU_FOLDER, b""),
+            ],
+        )
+        .await;
+        crate::providers::delete_non_recursive(&mut provider, "/void")
+            .await
+            .unwrap();
+        assert!(!filelu_names(&objects).contains(&"void/".to_string()));
+        assert!(!provider.exists("/void").await.unwrap());
+        provider.mkdir("/void").await.unwrap();
+        assert!(provider.stat("/void").await.unwrap().is_dir);
+        crate::providers::delete_recursive(&mut provider, "/void")
+            .await
+            .unwrap();
+        assert!(!filelu_names(&objects).contains(&"void/".to_string()));
+        let refused = crate::providers::delete_non_recursive(&mut provider, "/top").await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(filelu_names(&objects).len(), 5, "nothing deleted");
+        // FileLu answers 204 to this one too, and keeps the folder.
+        assert!(provider.rmdir("/top/void").await.is_err());
+        assert!(provider.delete("/top/void").await.is_err());
+        assert_eq!(filelu_names(&objects).len(), 5, "nothing deleted");
+        crate::providers::delete_recursive(&mut provider, "/top")
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(filelu_names(&objects), ["top.txt"]);
+    }
+
+    /// The rename of such a folder takes the empty folders inside it along and
+    /// leaves nothing behind; an empty folder is renamed too, and a taken name
+    /// is refused even when the folder there is empty.
+    #[tokio::test]
+    async fn a_filelu_folder_kept_under_its_slash_is_renamed() {
+        let (mut provider, objects, server) = spawn_filelu_s3(
+            FileluDouble {
+                slash_folders: true,
+                ..FileluDouble::default()
+            },
+            &[
+                ("docs/", FILELU_FOLDER, b""),
+                ("docs/a.txt", FILELU_PLAIN, b"a"),
+                ("docs/void/", FILELU_FOLDER, b""),
+                ("taken/", FILELU_FOLDER, b""),
+            ],
+        )
+        .await;
+        let refused = provider.rename("/docs", "/taken").await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        provider.rename("/docs", "/moved").await.unwrap();
+        provider.rename("/taken", "/free").await.unwrap();
+        server.abort();
+        assert_eq!(
+            filelu_names(&objects),
+            ["free/", "moved/", "moved/a.txt", "moved/void/"]
+        );
+        assert_eq!(objects.lock().unwrap()["moved/a.txt"].1, b"a");
+    }
+
+    /// The copy of such a folder holds its files and the empty folders inside
+    /// it, asked with or without the slash; an empty folder is copied too.
+    #[tokio::test]
+    async fn a_filelu_folder_kept_under_its_slash_is_copied() {
+        for slash in ["", "/"] {
             let (mut provider, objects, server) = spawn_filelu_s3(
-                FileluDouble::default(),
+                FileluDouble {
+                    slash_folders: true,
+                    ..FileluDouble::default()
+                },
                 &[
+                    ("docs/", FILELU_FOLDER, b""),
                     ("docs/a.txt", FILELU_PLAIN, b"a"),
-                    ("empty.txt", FILELU_PLAIN, b""),
+                    ("docs/void/", FILELU_FOLDER, b""),
                 ],
             )
             .await;
-            provider.delete("/docs/a.txt").await.unwrap();
-            match renames {
-                true => provider.rename("/empty.txt", "/docs").await.unwrap(),
-                false => StorageProvider::server_side_copy(&mut provider, "/empty.txt", "/docs")
+            for (from, to) in [("/docs", "/copy"), ("/docs/void", "/void")] {
+                let from = format!("{from}{slash}");
+                StorageProvider::server_side_copy(&mut provider, &from, to)
                     .await
-                    .unwrap(),
+                    .unwrap();
             }
-            let _ = provider.rmdir("/docs").await;
-            let _ = provider.rmdir_recursive("/docs").await;
             server.abort();
-            let expected: &[&str] = if renames {
-                &["docs"]
-            } else {
-                &["docs", "empty.txt"]
-            };
-            assert_eq!(filelu_names(&objects), expected, "rename {renames}");
+            assert_eq!(
+                filelu_names(&objects),
+                [
+                    "copy/",
+                    "copy/a.txt",
+                    "copy/void/",
+                    "docs/",
+                    "docs/a.txt",
+                    "docs/void/",
+                    "void/"
+                ],
+                "slash {slash:?}"
+            );
         }
+    }
 
-        let (mut provider, _aborts, _log) =
-            logged_ending_uploads(Ending::Answer(504, ""), Shown::Nothing).await;
-        provider.force_filelu = true;
-        let handle = provider
-            .begin_multipart_upload("/docs", 4, None, None)
-            .await
-            .unwrap();
-        provider.note_filelu_delete("docs/a.txt");
-        let _ = provider.complete_multipart_upload(handle, Vec::new()).await;
-        assert!(provider.filelu_emptied.lock().unwrap().is_empty());
+    /// FileLu answered that a file was deleted and still had it, so a move was
+    /// reported as done with the file under both names (measured live,
+    /// 2026-12-26). A delete, a removal and a rename read the name again.
+    #[tokio::test]
+    async fn a_filelu_delete_that_removes_nothing_is_not_a_success() {
+        for slash_folders in [false, true] {
+            let marker = if slash_folders { "docs/" } else { "docs" };
+            for keeps in ["docs/a.txt", marker] {
+                for operation in ["remove", "rename"] {
+                    let case = format!("{operation}, keeps {keeps}");
+                    let (mut provider, objects, server) = spawn_filelu_s3(
+                        FileluDouble {
+                            slash_folders,
+                            keeps: Some(keeps),
+                            ..FileluDouble::default()
+                        },
+                        &[
+                            (marker, FILELU_FOLDER, b""),
+                            ("docs/a.txt", FILELU_PLAIN, b"a"),
+                        ],
+                    )
+                    .await;
+                    let done = match operation {
+                        "remove" => provider.rmdir_recursive("/docs").await,
+                        _ => provider.rename("/docs", "/moved").await,
+                    };
+                    assert!(done.is_err(), "{case}");
+                    assert!(
+                        filelu_names(&objects).contains(&keeps.to_string()),
+                        "{case}"
+                    );
+                    if keeps == "docs/a.txt" {
+                        assert!(provider.delete("/docs/a.txt").await.is_err(), "{case}");
+                        let moved = provider.rename("/docs/a.txt", "/b.txt").await;
+                        assert!(moved.is_err(), "{case}: {moved:?}");
+                        assert_eq!(objects.lock().unwrap()["docs/a.txt"].1, b"a", "{case}");
+                    }
+                    server.abort();
+                }
+            }
+        }
+    }
+
+    /// The files have moved and the old name cannot be read again: the error
+    /// says so, and nothing sends the move a second time.
+    #[tokio::test]
+    async fn a_filelu_move_that_cannot_be_checked_says_it_was_made() {
+        for (from, to, moved) in [
+            ("/docs", "/moved", "moved/a.txt"),
+            ("/docs/a.txt", "/b.txt", "b.txt"),
+        ] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble {
+                    unread_after_delete: true,
+                    ..FileluDouble::default()
+                },
+                &[("docs/a.txt", FILELU_PLAIN, b"a")],
+            )
+            .await;
+            let error = provider.rename(from, to).await.unwrap_err();
+            server.abort();
+            assert!(crate::providers::was_applied(&error), "{from}: {error}");
+            assert!(
+                error.to_string().contains("could not be read again"),
+                "{error}"
+            );
+            assert_eq!(filelu_names(&objects), [moved], "{from}");
+        }
+    }
+
+    /// A file at the name of a folder answers for it, empty or not. It is never
+    /// deleted with the folder, and a folder it hides is not reported as gone.
+    #[tokio::test]
+    async fn a_filelu_file_named_like_a_folder_is_never_removed_with_it() {
+        for data in [b"".as_slice(), b"a file".as_slice()] {
+            for renames in [false, true] {
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders: true,
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs", FILELU_PLAIN, data),
+                        ("docs/", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = match renames {
+                    true => provider.rename("/docs", "/moved").await,
+                    false => provider.rmdir_recursive("/docs").await,
+                };
+                server.abort();
+                assert!(done.is_err(), "the folder is still there");
+                assert_eq!(objects.lock().unwrap()["docs"].1, data);
+            }
+        }
     }
 
     /// Another client writes a file at the name of a folder's marker after it
