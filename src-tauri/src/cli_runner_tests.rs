@@ -891,7 +891,8 @@ async fn cli_runner_refuses_a_tool_name_with_control_characters() {
     assert!(!dispatched, "the refused call was dispatched");
 }
 
-/// The live answer as a terminal shows it, and what stdout alone holds.
+/// Concatenated LiveLine pieces (both streams, then stdout pieces alone).
+/// This excludes the sink's final newline and does not exercise stream routing.
 fn shown_live(chunks: &[(&str, &str, bool)]) -> (String, String) {
     let (mut line, mut terminal, mut stdout) = (LiveLine::default(), String::new(), String::new());
     for (thinking, content, done) in chunks {

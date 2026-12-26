@@ -7,8 +7,8 @@
 //! scan, up to a day later, it showed the pair as synced.
 //!
 //! One file per setup of a pair, next to its sync index and apart from it: the
-//! index decides what is copied and deleted, this only what the panel says. A
-//! file that is missing or cannot be read is a pair with nothing open.
+//! index decides what is copied and deleted. The panel defaults to empty,
+//! but an unreadable record cannot certify children for Explorer.
 
 use crate::cloud_config::CloudConfig;
 use crate::cloud_service::SyncOperationResult;
@@ -76,12 +76,18 @@ pub(crate) fn file_of(config: &CloudConfig) -> Result<PathBuf, String> {
     Ok(sync_index_dir()?.join(name).with_extension("open"))
 }
 
-fn read(path: &Path) -> OpenItems {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+fn checked_read(path: &Path) -> Result<OpenItems, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OpenItems::default()),
+        Err(e) => Err(e.to_string()),
+    }
 }
+
+// A later successful partial write cannot reconstruct the exclusions lost
+// on a failed write. Wait for a complete inventory before promoting children.
+static UNCERTAIN: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
 
 fn remove(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
@@ -92,18 +98,28 @@ fn remove(path: &Path) -> Result<(), String> {
 
 /// What the pair of `config` still has open.
 pub(crate) fn load(config: &CloudConfig) -> OpenItems {
-    file_of(config).map_or_else(|_| OpenItems::default(), |path| read(&path))
+    file_of(config)
+        .and_then(|path| checked_read(&path))
+        .unwrap_or_default()
 }
 
 /// The files the pairs of `configs` still have in conflict or in error, where
 /// they are on this computer. An error of a whole cycle is under a name that is
 /// no file: the caller finds nothing there.
 #[cfg(any(windows, test))]
-pub(crate) fn open_paths(configs: &[CloudConfig]) -> Vec<PathBuf> {
+pub(crate) fn open_paths(configs: &[CloudConfig]) -> Result<Vec<PathBuf>, String> {
     use crate::cloud_filter_packaged_policy::is_safe_verified_relative_path;
     let mut paths = Vec::new();
     for config in configs {
-        let OpenItems { conflicts, errors } = load(config);
+        let path = file_of(config)?;
+        if UNCERTAIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&path)
+        {
+            return Err("AeroCloud open items need a complete scan".into());
+        }
+        let OpenItems { conflicts, errors } = checked_read(&path)?;
         let names = conflicts.into_iter().chain(errors.into_keys());
         paths.extend(
             names
@@ -111,7 +127,7 @@ pub(crate) fn open_paths(configs: &[CloudConfig]) -> Vec<PathBuf> {
                 .map(|name| config.local_folder.join(name)),
         );
     }
-    paths
+    Ok(paths)
 }
 
 /// Record how a cycle of the pair of `config` ended. A failure is logged and
@@ -125,21 +141,34 @@ pub(crate) fn record(
     complete: bool,
     all_compared: bool,
 ) {
-    let written = file_of(config).and_then(|path| {
-        let before = read(&path);
+    let file = file_of(config);
+    let written = file.as_ref().map_err(String::clone).and_then(|path| {
+        let before = match checked_read(path) {
+            Ok(items) => items,
+            Err(_) if complete && all_compared => OpenItems::default(),
+            Err(e) => return Err(e),
+        };
         let after =
             before
                 .clone()
                 .after_cycle(result, paths, settled, conflicts, complete, all_compared);
         if after == OpenItems::default() {
-            remove(&path)
+            remove(path)
         } else if after == before {
             Ok(())
         } else {
             let bytes = serde_json::to_vec(&after).map_err(|e| e.to_string())?;
-            crate::sync::atomic_write(&path, &bytes)
+            crate::sync::atomic_write(path, &bytes)
         }
     });
+    if let Ok(path) = file {
+        let mut uncertain = UNCERTAIN.lock().unwrap_or_else(|e| e.into_inner());
+        if written.is_err() {
+            uncertain.insert(path);
+        } else if complete && all_compared {
+            uncertain.remove(&path);
+        }
+    }
     if let Err(e) = written {
         tracing::warn!("Failed to record what AeroCloud left open: {e}");
     }
@@ -154,7 +183,14 @@ pub(crate) fn forget_ended(before: &[CloudConfig], after: &[CloudConfig]) {
         .map(file_of)
         .filter(|path| !kept.contains(path))
     {
-        if let Err(e) = path.and_then(|path| remove(&path)) {
+        if let Err(e) = path.and_then(|path| {
+            remove(&path)?;
+            UNCERTAIN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&path);
+            Ok(())
+        }) {
             tracing::warn!("Failed to remove what an AeroCloud pair left open: {e}");
         }
     }
@@ -251,7 +287,19 @@ mod tests {
 
             std::fs::write(file_of(&one).unwrap(), b"{ cut").unwrap();
             assert_eq!(load(&one), OpenItems::default());
+            assert!(open_paths(std::slice::from_ref(&one)).is_err());
             conflict(&one, "b.txt");
+            assert!(open_paths(std::slice::from_ref(&one)).is_err());
+            record(
+                &one,
+                &cycle(&[], &[]),
+                &HashSet::new(),
+                &[],
+                vec!["b.txt".into()],
+                true,
+                true,
+            );
+            assert!(open_paths(std::slice::from_ref(&one)).is_ok());
             assert_eq!(load(&one).conflicts.len(), 1);
         });
     }
@@ -263,7 +311,7 @@ mod tests {
         with_isolated_index(async {
             let (one, two) = (setup("/local", "one"), setup("/local", "two"));
             let both = [one.clone(), two.clone()];
-            assert_eq!(open_paths(&both), Vec::<PathBuf>::new());
+            assert_eq!(open_paths(&both).unwrap(), Vec::<PathBuf>::new());
 
             conflict(&one, "album/a.txt");
             conflict(&two, "b.txt");
@@ -287,14 +335,14 @@ mod tests {
                     .collect()
             };
             assert_eq!(
-                open_paths(&both),
+                open_paths(&both).unwrap(),
                 paths(&["album/a.txt", "b.txt", "deep/c.txt"])
             );
 
             let scan = cycle(&[], &[]);
             record(&two, &scan, &HashSet::new(), &[], Vec::new(), true, true);
-            assert_eq!(open_paths(&both), paths(&["album/a.txt"]));
-            assert_eq!(open_paths(&[two]), Vec::<PathBuf>::new());
+            assert_eq!(open_paths(&both).unwrap(), paths(&["album/a.txt"]));
+            assert_eq!(open_paths(&[two]).unwrap(), Vec::<PathBuf>::new());
         });
     }
 
@@ -329,7 +377,7 @@ mod tests {
             });
             let certified = || -> Vec<String> {
                 let root = &config.local_folder;
-                let open = open_paths(std::slice::from_ref(&config));
+                let open = open_paths(std::slice::from_ref(&config)).unwrap();
                 let left_out = with_the_folders_around(root, &open);
                 let entries = certifiable_entries(root, &verified, &left_out);
                 entries.into_iter().map(|e| e.relative_path).collect()
@@ -352,6 +400,48 @@ mod tests {
             assert_eq!(certified(), ["album/ok.txt", "z"], "an error");
             quick_pass(&[], &a(), Vec::new());
             assert_eq!(certified(), names, "the error is gone");
+        });
+    }
+
+    #[test]
+    fn failed_record_cannot_certify_a_child_until_a_complete_scan() {
+        with_isolated_index(async {
+            let config = setup("/cloud", "write");
+            let path = file_of(&config).unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            conflict(&config, "blocked");
+            std::fs::remove_dir(&path).unwrap();
+            assert!(open_paths(std::slice::from_ref(&config)).is_err());
+            record(
+                &config,
+                &cycle(&[], &[]),
+                &HashSet::new(),
+                &[],
+                Vec::new(),
+                true,
+                true,
+            );
+            assert!(open_paths(&[config]).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn rollback_restores_conflicts_and_commit_cleans_them() {
+        with_isolated_index(async {
+            let pair = CloudPathPair::from_legacy(&setup("/local", "old"));
+            with_cloud_pairs_mut(|stored| {
+                stored.pairs = vec![pair.clone()];
+                Ok(())
+            })
+            .unwrap();
+            let config = crate::cloud_pairs::load_cloud_pairs_config().pairs[0].to_cloud_config();
+            conflict(&config, "open.txt");
+            let change = crate::cloud_pairs::start_new_setups().unwrap();
+            crate::cloud_pairs::restore_setups(&change);
+            assert!(load(&config).conflicts.contains("open.txt"));
+            let change = crate::cloud_pairs::start_new_setups().unwrap();
+            crate::cloud_pairs::commit_setups(&change);
+            assert!(load(&config).conflicts.is_empty());
         });
     }
 

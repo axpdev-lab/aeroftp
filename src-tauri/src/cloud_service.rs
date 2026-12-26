@@ -541,11 +541,17 @@ pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
 /// has.
 type KeptFile = (Option<String>, u64);
 
+#[derive(Default)]
+struct CycleConflicts {
+    details: Vec<FileConflict>,
+    paths: Vec<String>,
+}
+
 /// Cloud Sync Service state
 pub struct CloudService {
     config: Arc<RwLock<CloudConfig>>,
     status: Arc<RwLock<CloudSyncStatus>>,
-    conflicts: Arc<RwLock<Vec<FileConflict>>>,
+    conflicts: Arc<RwLock<CycleConflicts>>,
     task_tx: Option<mpsc::Sender<SyncTask>>,
     app_handle: Option<AppHandle>,
     /// What each transfer of the running cycle left (relative path), for the
@@ -860,7 +866,7 @@ impl CloudService {
         Self {
             config: Arc::new(RwLock::new(CloudConfig::default())),
             status: Arc::new(RwLock::new(CloudSyncStatus::NotConfigured)),
-            conflicts: Arc::new(RwLock::new(Vec::new())),
+            conflicts: Arc::new(RwLock::new(CycleConflicts::default())),
             task_tx: None,
             app_handle: None,
             landed: Arc::default(),
@@ -2416,13 +2422,13 @@ impl CloudService {
 
     /// Get pending conflicts
     pub async fn get_conflicts(&self) -> Vec<FileConflict> {
-        self.conflicts.read().await.clone()
+        self.conflicts.read().await.details.clone()
     }
 
     /// Clear conflicts
     pub async fn clear_conflicts(&self) {
         let mut conflicts = self.conflicts.write().await;
-        conflicts.clear();
+        *conflicts = CycleConflicts::default();
     }
 
     // --- Task 1/2 helpers: index-aware sync + safety gate + post-sync baseline ---
@@ -5188,6 +5194,8 @@ impl CloudService {
         let mut last_status_update = std::time::Instant::now();
         let status_interval = std::time::Duration::from_millis(500);
         let mut ahead = bulk::BulkAhead::new(plan.update_policy);
+        self.clear_conflicts().await;
+        let mut settled = Vec::new();
         let mut all_compared = true;
         for (index, comparison) in comparisons.iter().enumerate() {
             // Update progress (throttled)
@@ -5213,6 +5221,9 @@ impl CloudService {
                         self.push_conflict(comparison).await;
                     }
                     _ => {
+                        if matches!(action, SyncAction::DeleteLocal | SyncAction::DeleteRemote) {
+                            settled.push(comparison.relative_path.clone());
+                        }
                         self.record_sync_action(&mut result, &config, comparison, &action);
                         self.finalize_completed_action(&config, comparison, &action);
                         if action == SyncAction::Skip {
@@ -5314,11 +5325,12 @@ impl CloudService {
             .await;
         }
 
+        self.keep_conflicts_left_out(&config, &plan.left_out).await;
         self.report_cycle(
             &config,
             &result,
             comparisons.iter().map(|c| &*c.relative_path).collect(),
-            Vec::new(),
+            settled,
             plan.inventory_complete && result.errors.is_empty(),
             all_compared && plan.inventory_complete,
         )
@@ -5331,8 +5343,9 @@ impl CloudService {
     /// unbounded growth).
     async fn push_conflict(&self, comparison: &FileComparison) {
         let mut conflicts = self.conflicts.write().await;
-        if conflicts.len() < 10_000 {
-            conflicts.push(FileConflict {
+        conflicts.paths.push(comparison.relative_path.clone());
+        if conflicts.details.len() < 10_000 {
+            conflicts.details.push(FileConflict {
                 relative_path: comparison.relative_path.clone(),
                 local_modified: comparison.local_info.as_ref().and_then(|i| i.modified),
                 remote_modified: comparison.remote_info.as_ref().and_then(|i| i.modified),
@@ -5341,6 +5354,23 @@ impl CloudService {
                 status: comparison.status.clone(),
             });
         }
+    }
+
+    /// A scan does not look at or below an item it leaves out, such as a link:
+    /// a conflict recorded there is still open, and stays in the list.
+    async fn keep_conflicts_left_out(&self, config: &CloudConfig, left_out: &[SkippedEntry]) {
+        if left_out.is_empty() {
+            return;
+        }
+        let mut conflicts = self.conflicts.write().await;
+        let mut open = crate::cloud_open_items::load(config).conflicts;
+        open.retain(|path| {
+            left_out.iter().any(|entry| {
+                path.strip_prefix(&entry.path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }) && !conflicts.paths.contains(path)
+        });
+        conflicts.paths.extend(open);
     }
 
     /// Keep what the cycle left open for the next start of the app, then tell
@@ -5355,13 +5385,7 @@ impl CloudService {
         complete: bool,
         all_compared: bool,
     ) {
-        let conflicts = self
-            .conflicts
-            .read()
-            .await
-            .iter()
-            .map(|c| c.relative_path.clone())
-            .collect();
+        let conflicts = self.conflicts.read().await.paths.clone();
         crate::cloud_open_items::record(
             config,
             result,
@@ -5425,10 +5449,7 @@ impl CloudService {
     ) -> serde_json::Value {
         let mut value = Self::completion_payload(config, result, complete, preserved_backups);
         let conflicts = self.conflicts.read().await;
-        value["conflict_paths"] = conflicts
-            .iter()
-            .map(|conflict| conflict.relative_path.as_str())
-            .collect();
+        value["conflict_paths"] = serde_json::json!(&conflicts.paths);
         value["conflicts_complete"] = all_compared.into();
         value
     }
@@ -6955,6 +6976,13 @@ impl CloudService {
                                 ));
                             }
                         }
+                        // The transactional sibling is discarded on success. Keep the
+                        // user-selected history separately, after staging and the fence.
+                        let archived = if replacing_existing && before.is_still_at(&local_path) {
+                            archive_before_replacing(config, &local_path)
+                        } else {
+                            None
+                        };
                         let install_result = {
                             #[cfg(all(test, not(windows)))]
                             {
@@ -7005,6 +7033,11 @@ impl CloudService {
                                 )
                             }
                         };
+                        if install_result.is_err() && before.is_still_at(&local_path) {
+                            if let Some(copy) = archived {
+                                let _ = std::fs::remove_file(copy);
+                            }
+                        }
                         match install_result {
                             Ok(installed_proof) => {
                                 // Transactional promotion succeeded and wrote the

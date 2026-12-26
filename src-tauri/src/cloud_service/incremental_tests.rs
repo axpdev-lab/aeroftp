@@ -40,6 +40,7 @@ struct RemoteState {
     clock: i64,
     refuse_rename: bool,
     refuse_upload: bool,
+    refuse_delete: bool,
     refuse_download: bool,
     /// Written, once, by a download that is about to be refused: an edit that
     /// lands while it runs.
@@ -272,6 +273,9 @@ impl StorageProvider for MemRemote {
     async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
         let mut state = self.state();
         state.deletes.push(path.to_string());
+        if state.refuse_delete {
+            return Err(ProviderError::Other("delete refused".into()));
+        }
         state
             .files
             .remove(path)
@@ -1242,7 +1246,28 @@ async fn the_event_of_a_cycle_names_its_conflicts_and_its_pair() {
         scope,
         serde_json::json!([null, "nas", root.path(), "/remote"])
     );
+    let mut row = crate::sync::FileComparison {
+        relative_path: String::new(),
+        local_relative_path: None,
+        remote_relative_path: None,
+        name_match_blocked: false,
+        status: SyncStatus::RemoteOnly,
+        local_info: None,
+        remote_info: None,
+        is_dir: false,
+        sync_reason: String::new(),
+        previously_synced: false,
+        baseline_key: None,
+        recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
+    };
+    for n in 0..10_000 {
+        row.relative_path = format!("extra-{n}");
+        svc.push_conflict(&row).await;
+    }
+    assert_eq!(svc.get_conflicts().await.len(), 10_000);
     let full = svc.cycle_payload(&config, &result, true, true, &[]).await;
+    assert_eq!(full["conflict_paths"].as_array().unwrap().len(), 10_001);
     assert_eq!(full["conflicts_complete"], true);
 }
 
@@ -8259,5 +8284,139 @@ fn a_conflict_without_a_baseline_closes_when_the_two_sides_are_the_same() {
         let (run, _) = execute(&config, plan, &mut remote, None).await;
         assert_eq!(done(run).0.conflicts, 0);
         assert_eq!(crate::cloud_open_items::load(&config), Default::default());
+    });
+}
+
+#[test]
+fn guarded_download_keeps_version_history() {
+    let _store = StoreProofs::hold();
+    run_with_isolated_sync_index(|| async {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pair(root.path());
+        config.versioning_strategy =
+            crate::sync_versioning::VersioningStrategy::Simple { max_copies: 5 };
+        let file = root.path().join("target.txt");
+        std::fs::write(&file, b"LOCAL-V1").unwrap();
+        set_mtime(&file, SYNCED_AT);
+        let mut remote = MemRemote::new();
+        for update in [false, true] {
+            if update {
+                remote.put("/remote/target.txt", b"REMOTE-V2", SYNCED_AT + 2000);
+            }
+            let mut svc = CloudService::new();
+            svc.force_packaged_download_guard = true;
+            svc.init(config.clone()).await;
+            let result = svc
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        }
+        assert_eq!(std::fs::read(file).unwrap(), b"REMOTE-V2");
+        assert!(std::fs::read_dir(root.path().join(".aeroversions"))
+            .unwrap()
+            .flatten()
+            .any(|e| std::fs::read(e.path()).is_ok_and(|v| v == b"LOCAL-V1")));
+    });
+}
+
+#[test]
+fn successful_delete_settles_a_previous_error() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            sync_direction: CompareDirection::Bidirectional,
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        for name in ["a.txt", "keep.txt"] {
+            synced(&mut index, &remote, root.path(), name, b"old");
+        }
+        std::fs::remove_file(root.path().join("a.txt")).unwrap();
+        for retry in [false, true] {
+            remote.state().refuse_delete = !retry;
+            let (run, _) = execute(
+                &config,
+                work(prep(&config, &index, &["a.txt"])),
+                &mut remote,
+                None,
+            )
+            .await;
+            assert_eq!(done(run).0.deleted, u32::from(retry));
+            assert_ne!(
+                crate::cloud_open_items::load(&config)
+                    .errors
+                    .contains_key("a.txt"),
+                retry
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn skipped_link_does_not_settle_a_conflict_below_it() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        std::os::unix::fs::symlink("missing", root.path().join("sub")).unwrap();
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let mut remote = MemRemote::new();
+        let result = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        crate::cloud_open_items::record(
+            &config,
+            &result,
+            &HashSet::new(),
+            &[],
+            vec!["sub/f".into(), "settled.txt".into(), "subway/f".into()],
+            false,
+            false,
+        );
+        svc.perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        // One the scan did compare is settled, also with a link in the pair.
+        let open = crate::cloud_open_items::load(&config).conflicts;
+        assert_eq!(open.into_iter().collect::<Vec<_>>(), ["sub/f"]);
+    });
+}
+
+#[test]
+fn an_index_save_error_ends_the_cycle_without_inventing_a_file() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        let mut remote = MemRemote::new();
+        let index = empty_index(&config);
+        std::fs::write(root.path().join("new.txt"), b"new").unwrap();
+        crate::cloud_config::save_cloud_config(&config).unwrap();
+        let mut svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let plan = work(prep(&config, &index, &["new.txt"]));
+        // A second publication between prepare and save makes this pass stale.
+        svc.before_index_save = Some(Arc::new(move || {
+            crate::sync::save_sync_index(&index).unwrap();
+        }));
+        let run = svc
+            .perform_incremental_sync_with_provider(&mut remote, plan, None)
+            .await
+            .unwrap();
+        let (result, _) = done(run);
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.starts_with("Failed to save AeroCloud sync index:")));
+        assert!(matches!(
+            svc.get_status().await,
+            CloudSyncStatus::Error { .. }
+        ));
+        let payload = svc.cycle_payload(&config, &result, false, false, &[]).await;
+        assert_eq!(payload["errors"], serde_json::json!(&result.errors));
+        assert!(crate::cloud_open_items::load(&config).errors.is_empty());
     });
 }

@@ -28605,12 +28605,18 @@ async fn get_cloud_open_items() -> Result<Vec<(String, cloud_open_items::OpenIte
 /// The body of `get_cloud_open_items`. A pair that waits for another account is
 /// left out: its file names are not for this one.
 fn cloud_open_items_of_this_account() -> Vec<(String, cloud_open_items::OpenItems)> {
-    let mut configs = enabled_cloud_configs();
-    if let Some(store) = credential_store::CredentialStore::from_cache() {
-        configs.retain(|config| !cloud_account::waits(&store, config));
-    }
-    configs
+    scoped_open_items(credential_store::CredentialStore::from_cache())
+}
+
+fn scoped_open_items(
+    store: Option<credential_store::CredentialStore>,
+) -> Vec<(String, cloud_open_items::OpenItems)> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    enabled_cloud_configs()
         .iter()
+        .filter(|config| !cloud_account::waits(&store, config))
         .map(|config| {
             let scope = cloud_service::CloudService::review_scope(config);
             (scope, cloud_open_items::load(config))
@@ -28972,21 +28978,85 @@ fn is_a_regular_file(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// The backup of a file that has to stay at `from`: a second name for it, which
-/// takes no space however often a sync refuses the download. A download takes the
-/// place by a rename, so the backup keeps what was there. A disk without hard
-/// links gets a copy.
+/// Create the archive exclusively even on a volume without hard links or
+/// exclusive rename. Only return a receipt after the contents and date land.
 fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to).or_else(|_| copy_with_its_date(from, to))
+    let (mut source, meta) = open_regular_file(from)?;
+    let (mut copy, inherited) = open_local_copy_temp(to).map_err(|e| {
+        std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e))
+    })?;
+    let result = (|| {
+        if std::io::copy(&mut source, &mut copy)? != meta.len() {
+            return Err(std::io::Error::other("File changed during backup"));
+        }
+        copy.sync_all()?;
+        copy.set_modified(meta.modified()?)?;
+        #[cfg(target_os = "macos")]
+        macos_acl::restore(&copy, inherited)?;
+        #[cfg(not(target_os = "macos"))]
+        let () = inherited;
+        copy.set_permissions(meta.permissions())
+    })();
+    drop(copy);
+    if result.is_err() {
+        remove_local_copy_temp(to);
+    }
+    result
 }
 
-fn copy_with_its_date(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    let modified = std::fs::metadata(from)?.modified()?;
-    copy_file_cancellable(from, to, &AtomicBool::new(false), LocalPublish::NoReplace).map_err(
-        |e| std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e)),
-    )?;
-    let copy = std::fs::File::options().write(true).open(to)?;
-    copy.set_modified(modified)
+/// A refused download may be retried on every run. Only reuse a previous
+/// independent archive of the same relative name, date and complete contents.
+/// Never trust a legacy hard link to the current file.
+fn prior_snapshot(
+    root: &std::path::Path,
+    dir: &sync_backup::BackupDir,
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    use std::fs::{self, File};
+    let versions = root.join(dir.as_str());
+    let latest = fs::read_dir(&versions)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let stamp = name.to_string_lossy();
+            stamp.len() == 16
+                && stamp.bytes().enumerate().all(|(i, b)| match i {
+                    8 => b == b'T',
+                    15 => b == b'Z',
+                    _ => b.is_ascii_digit(),
+                })
+        })
+        .map(|entry| entry.path().join(rel))
+        .filter(|path| {
+            is_a_regular_file(path)
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| *parent != root)
+                    .all(|parent| fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()))
+        })
+        .max()?;
+    let (mut old, a) = open_regular_file(&latest).ok()?;
+    let (mut live, b) = open_regular_file(root.join(rel)).ok()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&a) != 1 {
+        return None;
+    }
+    if a.len() != b.len()
+        || a.modified().ok()? != b.modified().ok()?
+        || a.permissions() != b.permissions()
+        || transfer_dag::held_file_id(&old)? == transfer_dag::held_file_id(&live)?
+    {
+        return None;
+    }
+    let digest = |file: &mut File| {
+        let mut hash = blake3::Hasher::new();
+        std::io::copy(file, &mut hash).ok()?;
+        Some(hash.finalize())
+    };
+    (digest(&mut old)? == digest(&mut live)?).then_some(latest)
 }
 
 /// Move `<root>/<rel>` into the backup folder on the local disk before the
@@ -29048,12 +29118,16 @@ async fn sync_backup_archive_local_inner(
                     )
                 };
                 providers::seen_local::unchanged(&file, seen.clone()).map_err(changed)?;
+                if let Some(previous) = prior_snapshot(root, &dir, &rel) {
+                    providers::seen_local::unchanged(&file, seen).map_err(changed)?;
+                    return Ok(Some(previous.to_string_lossy().into_owned()));
+                }
                 let kept = sync_backup::archive_local_with(root, &dir, &stamp, &rel, keep_in_place)
                     .map_err(|e| format!("Backup of {rel} failed: {e}"))?;
                 if let Err(error) = providers::seen_local::unchanged(&file, seen) {
                     // Of a file saved meanwhile, which stays where it is.
                     if let Some(kept) = &kept {
-                        let _ = std::fs::remove_file(kept);
+                        remove_local_copy_temp(kept);
                     }
                     return Err(changed(error));
                 }
@@ -29551,6 +29625,7 @@ fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
     // Save configuration. The wizard may overwrite even an unreadable file:
     // setting up AeroCloud from scratch is the explicit intent.
     cloud_config::save_cloud_config_unchecked(config)
+        .inspect(|_| cloud_pairs::commit_setups(&renewed))
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
@@ -29812,6 +29887,7 @@ fn end_setup() -> Result<(), String> {
     };
     // Explicit reset to defaults: may overwrite even an unreadable file.
     cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+        .inspect(|_| cloud_pairs::commit_setups(&renewed))
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
@@ -36674,6 +36750,7 @@ mod background_sync_quit_guard_tests {
 
             // The waiting pair is the last of the list, then the first.
             save_pairs(vec![one.clone(), two.clone()]);
+            assert!(scoped_open_items(None).is_empty(), "locked vault");
             let shown = || -> Vec<String> {
                 let items = cloud_open_items_of_this_account();
                 items.into_iter().map(|(scope, _)| scope).collect()
@@ -51179,16 +51256,39 @@ mod sync_backup_archive_local_tests {
         {
             use std::os::unix::fs::MetadataExt;
             let of = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
-            assert_eq!(
+            assert_ne!(
                 of(std::path::Path::new(&kept)),
                 of(&file),
-                "it takes no space"
+                "the archive must be independent"
             );
         }
-        let _held = expect(&file, seen);
+        let held = expect(&file, seen.clone());
         std::fs::write(&staged, b"abc").unwrap();
         assert!(publish(&staged, &file).as_ref().is_err_and(is_refusal));
         assert_eq!(std::fs::read(&file).unwrap(), b"abcdef");
+        drop(held);
+        let retry = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".into(),
+            "20260925T070001Z".into(),
+            "a.txt".into(),
+            Some(seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry, kept);
+        assert_eq!(
+            std::fs::read_dir(root.path().join(".aeroftp-versions"))
+                .unwrap()
+                .count(),
+            1
+        );
+        std::fs::write(&file, b"edited").unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        let archive = crate::sync_backup::BackupDir::parse(".aeroftp-versions").unwrap();
+        assert!(super::prior_snapshot(root.path(), &archive, "a.txt").is_none());
         std::fs::write(&staged, b"xyz").unwrap();
         publish(&staged, &file).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"xyz");
@@ -51205,12 +51305,18 @@ mod sync_backup_archive_local_tests {
         let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let writable = std::fs::File::options().write(true).open(&file).unwrap();
         writable.set_modified(date).unwrap();
-        for save in [super::keep_in_place, super::copy_with_its_date] {
+        drop(writable);
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        {
+            let save = super::keep_in_place;
             save(&file, &kept).unwrap();
+            assert!(std::fs::metadata(&kept).unwrap().permissions().readonly());
             assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
             assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), date);
             assert!(save(&file, &kept).is_err(), "an earlier backup is replaced");
-            std::fs::remove_file(&kept).unwrap();
+            super::remove_local_copy_temp(&kept);
         }
     }
 

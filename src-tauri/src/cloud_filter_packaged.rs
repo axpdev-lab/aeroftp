@@ -3780,12 +3780,20 @@ pub fn update_packaged_directory_state_for_publication(
                         // What the scans left out, and what a pair still has in
                         // conflict or in error.
                         let mut left_out = crate::sync_badge::left_out_but_links();
-                        left_out.extend(crate::cloud_open_items::open_paths(
+                        let open = crate::cloud_open_items::open_paths(
                             &crate::saved_enabled_cloud_configs(),
-                        ));
+                        );
+                        let can_promote = open.is_ok();
+                        match open {
+                            Ok(paths) => left_out.extend(paths),
+                            Err(e) => warn!("Skipping child promotion without open items: {e}"),
+                        }
                         let left_out = with_the_folders_around(&root, &left_out);
-                        let verified =
-                            certifiable_entries(&root, &scope.verified_entries, &left_out);
+                        let verified = if can_promote {
+                            certifiable_entries(&root, &scope.verified_entries, &left_out)
+                        } else {
+                            Vec::new()
+                        };
                         if verified.is_empty() && left_out.is_empty() {
                             return Ok(PackagedBadgeCommitOutcome::Applied);
                         }

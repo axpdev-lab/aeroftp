@@ -444,7 +444,7 @@ impl SyncStateTracker {
     fn left_out_but_links(&self) -> Vec<PathBuf> {
         let left_out = self.left_out.values().flat_map(|left| &left.paths);
         left_out
-            .filter(|(_, is_link)| !**is_link)
+            .filter(|(path, was_link)| !**was_link || !is_link(path))
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -1930,11 +1930,25 @@ mod tests {
         assert_eq!(tracker.status_of(&album), "OK", "pairs sync in its place");
     }
 
-    /// A link on this computer is excluded, not waiting to be synced: Explorer
-    /// takes the synced mark only off the other items left out.
+    /// An old link flag cannot exclude the file now at that path.
+    #[test]
+    fn a_regular_replacement_of_a_link_is_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("item");
+        let mut tracker = SyncStateTracker::new();
+        tracker.set_left_out(None, root.path(), HashMap::from([(file.clone(), true)]));
+        std::fs::write(&file, b"new").unwrap();
+        assert_eq!(tracker.left_out_but_links(), [file]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_link_is_not_among_what_is_left_to_mark() {
-        let root = PathBuf::from("/cloud");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let link = root.join("album/link");
+        std::fs::create_dir(root.join("album")).unwrap();
+        std::os::unix::fs::symlink("missing", &link).unwrap();
         let mut tracker = SyncStateTracker::new();
         tracker.set_left_out(
             None,
@@ -1948,6 +1962,9 @@ mod tests {
             tracker.left_out_but_links(),
             [root.join("papers/twice.txt")]
         );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"file").unwrap();
+        assert!(tracker.left_out_but_links().contains(&link));
     }
 
     /// A pair that is off, and moved to another folder, never scans the old
