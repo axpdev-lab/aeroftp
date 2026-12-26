@@ -381,7 +381,8 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
             <button
               onClick={handlePermanentDelete}
               disabled={loading || selected.size === 0 || actionLoading !== null}
-              title={t('contextMenu.permanentDeleteHint')}
+              title={t(getSelectedItems().some(item => trashTarget(item).isFolder)
+                ? 'contextMenu.trashFolderTakesEarlier' : 'contextMenu.permanentDeleteHint')}
               className="flex items-center gap-1.5 px-3 py-1 text-xs rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {actionLoading === 'delete' ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
