@@ -100,6 +100,7 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
     // APPE and sends nothing when it differs.
     let mut size: u64 = 1024;
     let mut modified = "20260101000000".to_string();
+    let mut folder = "/".to_string();
     while let Ok(Some(line)) = lines.next_line().await {
         commands.lock().unwrap().push(line.clone());
         let verb = line.split_whitespace().next().unwrap_or("").to_uppercase();
@@ -117,7 +118,25 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                 }
                 _ => reply(&mut write, b"211-Features:\r\n MLST\r\n211 End\r\n").await,
             },
-            "PWD" => reply(&mut write, b"257 \"/\"\r\n").await,
+            "PWD" => reply(&mut write, format!("257 \"{folder}\"\r\n").as_bytes()).await,
+            "CWD" if matches!(script, Script::SilentMfmt) => {
+                folder = line.split(' ').nth(1).unwrap_or("/").to_string();
+                reply(&mut write, b"250 Changed\r\n").await
+            }
+            "LIST" if matches!(script, Script::SilentMfmt) => {
+                reply(&mut write, b"150 Opening data connection\r\n").await;
+                if let Some(listener) = _pasv.take() {
+                    if let Ok((mut data, _)) = listener.accept().await {
+                        let row = b"-rw-r--r-- 1 u g 1 Jan 1 00:00 other.txt\r\n";
+                        let _ = data.write_all(row).await;
+                    }
+                }
+                reply(&mut write, b"226 Listed\r\n").await;
+            }
+            "DELE" if matches!(script, Script::SilentMfmt) => {
+                commands.lock().unwrap().push(format!("deleted in {folder}"));
+                reply(&mut write, b"250 Deleted\r\n").await
+            }
             "SIZE" => reply(&mut write, format!("213 {size}\r\n").as_bytes()).await,
             "MFMT" if matches!(script, Script::SilentMfmt) => continue,
             "MFMT" => {
@@ -339,6 +358,31 @@ async fn silent_mfmt_finishes_and_the_next_command_redials() {
     assert_eq!(
         commands.iter().filter(|c| c.starts_with("USER ")).count(),
         2
+    );
+}
+
+/// A search of another folder that redials leaves the session in its own: the
+/// redial went back to the folder searched, and a relative delete acted there.
+#[tokio::test]
+async fn a_search_that_redials_leaves_the_session_in_its_folder() {
+    let server = start_fake_ftp(Script::SilentMfmt).await;
+    let mut provider = connected(server.port).await;
+    provider.cd("/work").await.unwrap();
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), [42; 4096]).unwrap();
+    provider
+        .resume_upload(local.path().to_str().unwrap(), "/resume.bin", 1024, None)
+        .await
+        .unwrap();
+    let found = provider.find("/else", "*").await.unwrap();
+    assert_eq!(found.len(), 1, "setup: the search listed the folder");
+    provider.delete("x").await.unwrap();
+    let commands = server.commands.lock().unwrap();
+    let logins = commands.iter().filter(|c| c.starts_with("USER ")).count();
+    assert_eq!(logins, 2, "setup: the search redialed");
+    assert!(
+        commands.iter().any(|c| c == "deleted in /work"),
+        "{commands:?}"
     );
 }
 

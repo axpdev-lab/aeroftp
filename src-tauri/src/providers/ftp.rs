@@ -3098,9 +3098,9 @@ impl StorageProvider for FtpProvider {
             let mut dirs_to_scan = vec![search_path];
 
             while let Some(dir) = dirs_to_scan.pop() {
-                // Save current_path, list, restore
+                // `current_path` stays the session's folder: a redial inside the
+                // listing goes back to it, and relative commands act there.
                 let saved = self.current_path.clone();
-                self.current_path = dir.clone();
                 let entries = match self.list(&dir).await {
                     Ok(e) => e,
                     // A folder searched that cannot be read is not an empty result,
@@ -3131,7 +3131,6 @@ impl StorageProvider for FtpProvider {
                         continue;
                     }
                 };
-                self.current_path = saved;
 
                 // A row whose name points outside the folder searched, or back
                 // onto it, is neither followed nor reported: skipped with a
