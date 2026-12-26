@@ -13489,6 +13489,7 @@ const App: React.FC = () => {
   const queueLoadRef = React.useRef(0);
   const showAccountQueue = useLatestCallback(async () => {
     const load = ++queueLoadRef.current;
+    const tabsBefore = tabsAccountRef.current;
     transferQueue.setAccount(undefined);
     const failed = (problem: string, wait: number) => {
       logger.warn('[TQ-7b] failed to load transfer queue journal', problem);
@@ -13513,7 +13514,9 @@ const App: React.FC = () => {
           hydrated.delete(queue.account);
           transferQueue.retireRows(queue.account);
           retireTransfers(queue.account);
-          void closeForAccountChange();
+          // The tabs of another id were closed by its switch already: one that
+          // is open by now, after reads that failed, is of the new account.
+          if (tabsBefore === queue.account) void closeForAccountChange();
         }
         // Back on an account seen in this session: its rows are still here. An
         // answer from before the first account comes too late after one of it.

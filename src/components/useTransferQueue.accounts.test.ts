@@ -642,9 +642,10 @@ describe('App', () => {
         const hydrated = new Map<number | null, number | null>();
         const retireTransfers = vi.fn();
         const closeForAccountChange = vi.fn(async () => undefined);
+        const tabsAccountRef = { current: ANNA };
         const show = await compile(block('  const queueLoadRef =', '  React.useEffect(() => {\n    if (vaultBootComplete && !isAppLocked'), 'showAccountQueue', {
             React: { useRef: (current: unknown) => ({ current }) }, useLatestCallback: (run: unknown) => run,
-            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), retireTransfers, closeForAccountChange,
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), retireTransfers, closeForAccountChange, tabsAccountRef,
             invoke: () => new Promise((resolve, reject) => answers.push({ resolve, reject })), journalHydratedRef: { current: hydrated },
             restoreJournalEntries: (entries: string[], account: number | null) => restored.push([entries, account]),
             notify, logger: { warn: vi.fn() }, windowLocked: false, setTimeout: (run: () => void, wait: number) => later.push({ run, wait }),
@@ -653,7 +654,7 @@ describe('App', () => {
         const answer = (account: number | null, entries: string[] = [], over = {}) =>
             ({ account, created: account && account * 100, entries, local: 0, refused: 0, problem: null, ...over });
         const load = async (queueOf: unknown) => act(async () => { const done = show(); answers.pop()!.resolve(queueOf); await done; });
-        return { show, answers, later, restored, notify, hydrated, answer, load, retireTransfers, closeForAccountChange };
+        return { show, answers, later, restored, notify, hydrated, answer, load, retireTransfers, closeForAccountChange, tabsAccountRef };
     }
 
     it('restores each account once, and shows no answer that came after another switch', async () => {
@@ -711,6 +712,19 @@ describe('App', () => {
         });
         expect([...hydrated]).toEqual([[ANNA, 101]]);
         expect(restored).toHaveLength(2);
+    });
+
+    it('does not close the tabs again when the account an import replaced comes back from another one', async () => {
+        const { answers, later, show, answer, load, retireTransfers, closeForAccountChange, tabsAccountRef } = await loader();
+        await load(answer(ANNA));
+        await load(answer(BRUNO));
+        tabsAccountRef.current = BRUNO;
+        await act(async () => { const done = show(); answers.pop()!.reject('database is locked'); await done; });
+        // The switch has closed them meanwhile, and the new account opened its own.
+        tabsAccountRef.current = ANNA;
+        await act(async () => { later.shift()!.run(); answers.pop()!.resolve(answer(ANNA, [], { created: 101 })); await Promise.resolve(); });
+        expect(retireTransfers, 'setup: it was replaced').toHaveBeenCalledOnce();
+        expect(closeForAccountChange).not.toHaveBeenCalled();
     });
 
     it('goes on for new work when the journal cannot be read, and never writes it', async () => {
