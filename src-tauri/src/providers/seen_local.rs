@@ -9,7 +9,8 @@
 //!
 //! A statement counts until a file has landed or its owner drops it: a rename that
 //! failed leaves it as it was, so the retry is asked the same question. Two
-//! statements on one place both count, and each ends alone.
+//! statements on one place both count, and each ends alone: when the download of
+//! one has landed and is over, the other may replace that file and no later one.
 //!
 //! A download the user asked for states nothing and replaces the file as always.
 //! The register is one for the process, not a task-local: the last step of a
@@ -147,6 +148,8 @@ struct Entry {
     refused: bool,
     /// A download has opened the file itself to write in it.
     written: bool,
+    /// A download has landed: its own repair may replace what is there.
+    landed: bool,
 }
 
 static EXPECTED: LazyLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> = LazyLock::new(Mutex::default);
@@ -172,11 +175,25 @@ pub struct Expectation {
 
 impl Drop for Expectation {
     fn drop(&mut self) {
-        let mut register = register();
-        if let Some(entries) = register.get_mut(&self.path) {
+        let others_wait = {
+            let mut register = register();
+            let Some(entries) = register.get_mut(&self.path) else {
+                return;
+            };
             entries.retain(|entry| entry.owner != self.owner);
             if entries.is_empty() {
                 register.remove(&self.path);
+                return;
+            }
+            entries.iter().any(|entry| entry.landed)
+        };
+        // This download is over. What it left is what the others may replace.
+        if others_wait {
+            let now = SeenLocal::now(&self.path);
+            for entry in register().get_mut(&self.path).into_iter().flatten() {
+                if std::mem::take(&mut entry.landed) {
+                    entry.seen = now;
+                }
             }
         }
     }
@@ -193,6 +210,7 @@ pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
         seen,
         refused: false,
         written: false,
+        landed: false,
     });
     Expectation { path, owner }
 }
@@ -200,7 +218,9 @@ pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
 /// For a download that goes on from a part and that no comparison preceded: it
 /// may replace what is there now. `None` when a sync already said what it saw.
 pub fn expect_as_it_is(path: &Path) -> Option<Expectation> {
-    let known = register().contains_key(&key(path));
+    let known = register()
+        .get(&key(path))
+        .is_some_and(|entries| entries.iter().any(|entry| !entry.landed));
     (!known).then(|| expect(path, SeenLocal::now(path)))
 }
 
@@ -235,7 +255,7 @@ pub fn check(path: &Path) -> std::io::Result<()> {
     let now = SeenLocal::now(path);
     let mut changed = false;
     for entry in register().get_mut(&key).into_iter().flatten() {
-        if !entry.seen.is_still(&now) {
+        if !entry.landed && !entry.seen.is_still(&now) {
             entry.refused = true;
             changed = true;
         }
@@ -283,14 +303,18 @@ pub async fn publish_off_runtime(written: &Path, path: &Path) -> std::io::Result
 /// The download to `path` has ended: what is there is its own file, which a
 /// repair may replace. For the writers that never ask [`replace`].
 pub fn landed(path: &Path) {
-    register().remove(&key(path));
+    for entry in register().get_mut(&key(path)).into_iter().flatten() {
+        entry.landed = true;
+        entry.refused = false;
+        entry.written = false;
+    }
 }
 
 /// A download has opened `path` itself (in place) and emptied it: what is there
 /// from now on is its own.
 pub fn written_in_place(path: &Path) {
     for entry in register().get_mut(&key(path)).into_iter().flatten() {
-        entry.written = true;
+        entry.written = !entry.landed;
     }
 }
 
@@ -627,6 +651,38 @@ mod tests {
         let newer = expect(&path, SeenLocal::now(&path));
         assert!(check(&path).is_err(), "the first may not replace it");
         drop(newer);
+    }
+
+    /// Two downloads fill one path. When the first has landed and is over, the
+    /// second may replace its file, and not one the user saved after it.
+    #[test]
+    fn a_file_saved_after_another_download_landed_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, arrived) = (dir.path().join("a.txt"), dir.path().join("arrived"));
+        let publish_new = |bytes: &[u8]| {
+            std::fs::write(&arrived, bytes).unwrap();
+            publish(&arrived, &path)
+        };
+        for saved in [false, true] {
+            write_dated(&path, b"abc", DAY_MS);
+            let first = expect(&path, file(3, DAY_MS));
+            let _second = expect(&path, file(3, DAY_MS));
+            publish_new(b"from the first").unwrap();
+            // Its own last steps: a repair, and the date of the server.
+            publish_new(b"repaired").unwrap();
+            write_dated(&path, b"repaired", DAY_MS + 5000);
+            drop(first);
+            if saved {
+                write_dated(&path, b"saved by the user", DAY_MS + 9000);
+            }
+            assert_eq!(publish_new(b"from the second").is_err(), saved);
+            let kept: &[u8] = if saved {
+                b"saved by the user"
+            } else {
+                b"from the second"
+            };
+            assert_eq!(std::fs::read(&path).unwrap(), kept);
+        }
     }
 
     /// What a failed download wrote on the file itself is replaced by the next
