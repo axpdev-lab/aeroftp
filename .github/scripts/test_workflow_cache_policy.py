@@ -1433,7 +1433,7 @@ class TestMemoryCapPolicy(unittest.TestCase):
         ("nightly-telemetry.yml", "telemetry"): {
             "capped": {
                 "Clippy (deny warnings)": [CAP + "cargo clippy --all-targets -- -D warnings"],
-                "Compile the unit tests": [CAP + "cargo test --lib --no-run"],
+                "Compile the unit tests": [CAP + "cargo test --lib --test telemetry_nightly --no-run"],
             },
             "minutes": 40,
             "runs": {

@@ -334,6 +334,39 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         ]);
     });
 
+    // CodeRabbit 5062737545 on #1805: the form kept a mount without an id, and
+    // the next Save made a second one.
+    it('saves the same mount again when neither the login entry nor the way back could be written', async () => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        const saves: { id: string; auto_start: boolean }[] = [];
+        let broken = true;
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: saves.length ? [{ ...SAMPLE_MOUNT, config: { ...saves[0], id: 'mnt-new' } }] : [] };
+            if (cmd === 'mount_suggest_path') return '/tmp/office';
+            if (cmd === 'mount_install_autostart' && broken) throw new Error('systemctl failed');
+            if (cmd === 'mount_save_config') {
+                const { config } = args as { config: { id: string; auto_start: boolean } };
+                saves.push(config);
+                if (broken && saves.length === 2) throw new Error('disk full');
+                return { ...config, id: config.id || 'mnt-new' };
+            }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? ''));
+        await click(button((text) => text === 'mountManager.addMount'));
+        const autostart = [...container.querySelectorAll('[role="checkbox"]')].find((box) => box.parentElement?.textContent === 'mountManager.fieldAutoStart');
+        await click(autostart);
+        await click(button((text) => text === 'common.save'));
+        expect(saves.map((config) => config.id)).toEqual(['', 'mnt-new']);
+        expect(container.textContent).toContain('systemctl failed');
+        broken = false;
+        await click(button((text) => text === 'common.save'));
+        expect(saves[2]).toMatchObject({ id: 'mnt-new', auto_start: true });
+    });
+
     it('shows why the login entry was not written', async () => {
         await moveSavedMount(true, () => { throw new Error('systemctl failed'); });
         expect(container.textContent).toContain('systemctl failed');

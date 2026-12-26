@@ -395,7 +395,16 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                     // The switch goes back to what is true of the system, so
                     // that it can be tried again.
                     if (saved.auto_start !== wasAutostart) {
-                        await invoke('mount_save_config', { config: { ...saved, auto_start: wasAutostart }, serverChosen: false });
+                        try {
+                            await invoke('mount_save_config', { config: { ...saved, auto_start: wasAutostart }, serverChosen: false });
+                        } catch {
+                            // The mount is saved: the form stays open on it, so
+                            // that Save tries again instead of making another.
+                            await refresh();
+                            setDraft(saved);
+                            setError(autostartError);
+                            return;
+                        }
                     }
                 }
             }

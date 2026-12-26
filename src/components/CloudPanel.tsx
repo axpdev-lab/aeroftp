@@ -434,7 +434,6 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [pendingDisableConfirm, setPendingDisableConfirm] = useState(false);
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
     const [reviewByScope, setReviewByScope] = useState<Record<string, CloudSkippedEntry[]>>({});
-    const reviewFiles = Object.values(reviewByScope).flat();
     const [eventErrors, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
     // No cycle of a pair that is gone, or of the setup before, clears what its
@@ -467,18 +466,20 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             .filter(([path]) => !errors.some(error => error.startsWith(`${path}: `)))
             .map(([path, kind]) => `${path}: ${t(`syncPanel.errorKind.${kind}`)}`)];
     }
-    const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     const [hasCloudPairs, setHasCloudPairs] = useState<boolean | null>(null);
     // The pairs that are on, `null` while they are not known.
     const [pairsOn, setPairsOn] = useState<PairTarget[] | null>(null);
     // A pair removed, turned off or given another folder has no cycle left to
-    // settle its conflicts and errors.
+    // settle its conflicts, its errors and the files left for later. The main
+    // configuration is synced only while there are no pairs.
     const ofPairsOn = <T,>(byScope: Record<string, T[]>): T[] => Object.entries(byScope)
         .filter(([scope]) => !config || pairsOn === null
-            || isScopeOf(scope, [{ profile: config.server_profile, local: config.local_folder, remote: config.remote_folder }, ...pairsOn]))
+            || isScopeOf(scope, hasCloudPairs ? pairsOn : [{ profile: config.server_profile, local: config.local_folder, remote: config.remote_folder }]))
         .flatMap(([, entries]) => entries);
+    const reviewFiles = ofPairsOn(reviewByScope);
     const openConflicts = ofPairsOn(conflictsByScope).length;
-    const openErrors = ofPairsOn(errorsByScope).length > 0 || workerErrors.length > 0;
+    const cycleErrors = [...new Set([...ofPairsOn(errorsByScope), ...workerErrors])];
+    const openErrors = cycleErrors.length > 0;
     const shownStatus: CloudSyncStatus = openConflicts > 0 && (status.type === 'idle' || status.type === 'has_conflicts')
         ? { type: 'has_conflicts', count: Math.max(status.count ?? 0, openConflicts) }
         : status;
@@ -747,10 +748,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (pairs) {
                 const targets = pairs.pairs.map(pair => ({ on: pair.enabled, profile: pair.server_profile, local: pair.local_path, remote: pair.remote_path }));
                 setPairsOn(targets.filter(pair => pair.on));
-                // With pairs the background syncs them, and Sync Now still
-                // syncs the configuration.
                 const setup = { profile: cfg.server_profile, local: cfg.local_folder, remote: cfg.remote_folder };
-                keepScopes(scope => isScopeOf(scope, [setup, ...targets]));
+                keepScopes(scope => isScopeOf(scope, targets.length > 0 ? targets : [setup]));
             } else setPairsOn(null);
 
             if (cfg.enabled) {

@@ -48,3 +48,26 @@ it('shows the date of a sync that ends while it is open, and keeps what is typed
     const sent = mocks.invoke.mock.calls.find(([command]) => command === 'save_cloud_pairs_config_cmd')![1] as { readAs: { pairs: { name: string; last_sync: string | null }[] } };
     expect(sent.readAs.pairs[0]).toMatchObject({ name: 'a', last_sync: '2026-12-25T12:00:00Z' });
 });
+
+it('takes no late reply with an older sync date for an edit', async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    const pair = { id: 'a', name: 'a', local_path: '/a', remote_path: '/r', enabled: true, server_profile: 'nas', protocol_type: 'ftp', connection_params: {}, last_sync: null as string | null };
+    let stored = pair;
+    let reply!: (saved: unknown) => void;
+    let sent: unknown;
+    mocks.invoke.mockImplementation(async (command: string, args?: { config?: unknown }) => {
+        if (command === 'get_cloud_pairs_config') return { pairs: [stored], parallel_pairs: false };
+        if (command === 'save_cloud_pairs_config_cmd') { sent = args!.config; return new Promise(resolve => { reply = resolve; }); }
+        return undefined;
+    });
+    const onClose = vi.fn();
+    host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+    await React.act(async () => root!.render(<CloudPairsEditor isOpen onClose={onClose} />));
+    await React.act(async () => host.querySelector<HTMLElement>('button[title="cloud.disable"]')!.click());
+    // The sync writes its date after the save of the toggle read the file.
+    stored = { ...pair, enabled: false, last_sync: '2026-12-25T12:00:00Z' };
+    await React.act(async () => { for (const ended of mocks.ended) await ended(); });
+    await React.act(async () => reply(sent));
+    await React.act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(onClose, 'nothing was typed: it closes without asking').toHaveBeenCalled();
+});

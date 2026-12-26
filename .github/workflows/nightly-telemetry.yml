@@ -92,11 +92,11 @@ jobs:
         working-directory: src-tauri
         run: ../.github/scripts/with-memory-cap.sh cargo clippy --all-targets -- -D warnings
 
-      # One build for the two suites below.
+      # One build for the suites and the benchmark cell below.
       - name: Compile the unit tests
         timeout-minutes: 40
         working-directory: src-tauri
-        run: ../.github/scripts/with-memory-cap.sh cargo test --lib --no-run
+        run: ../.github/scripts/with-memory-cap.sh cargo test --lib --test telemetry_nightly --no-run
 
       - name: DAG telemetry suites (deterministic, no WAN)
         working-directory: ./src-tauri

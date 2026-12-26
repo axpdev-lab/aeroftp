@@ -118,7 +118,10 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
     const [saveError, setSaveError] = useState<string | null>(null);
     // A save already sent goes on after a close, and pair edits not yet saved would be lost by one: the backdrop
     // is inert in both cases and the X asks first (Discussion #1527).
-    const pairsChanged = !loading && JSON.stringify(pairs) !== JSON.stringify(persistedPairs);
+    // The date of the last sync is the backend's: a late reply can carry an
+    // older one, which is no edit.
+    const edited = (list: CloudPathPair[]) => JSON.stringify(list.map(pair => ({ ...pair, last_sync: null })));
+    const pairsChanged = !loading && edited(pairs) !== edited(persistedPairs);
     // Add, remove, toggle and the legacy import persist on their own, without
     // Save: they count as busy too, so a stray click cannot close the editor
     // before their result or error shows (Discussion #1527).

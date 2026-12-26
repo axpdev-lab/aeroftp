@@ -1115,7 +1115,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         mocks.invoke.mockImplementation(async (command: string) => {
             if (command === 'get_cloud_config') return { enabled: true, server_profile: 'nas', local_folder: '/local', remote_folder: '/remote', exclude_patterns: [], excluded_folders: [] };
             if (command === 'get_cloud_status') return { type: 'idle' };
-            return command === 'get_cloud_pairs_config' ? { pairs } : [];
+            return command === 'get_cloud_pairs_config' ? { pairs: pairs.map(pair => ({ enabled: true, ...pair as object })) } : [];
         });
     };
 
@@ -1178,25 +1178,25 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.textContent).not.toContain('refused in a');
     });
 
-    it('keeps what Sync Now left out of the main folder while other folders sync as pairs', async () => {
-        await mountSynced([{ id: 'a', server_profile: 'nas', local_path: '/other', remote_path: '/a' }]);
-        const mainScope = [null, 'nas', '/local', '/remote'];
-        const answer = mocks.invoke.getMockImplementation()!;
-        let left: Record<string, unknown> = leftOut('of-main');
-        mocks.invoke.mockImplementation(async (command: string) => {
-            // The command syncs the main folder, whatever the pairs are.
-            if (command === 'trigger_cloud_sync') endCycleOf(mainScope, left);
-            return answer(command);
-        });
-        const syncNow = () => React.act(async () => [...host.querySelectorAll('button')].find(button => button.textContent?.includes('cloud.syncNow'))!.click());
-        await syncNow();
-        expect(mocks.invoke).toHaveBeenCalledWith('trigger_cloud_sync');
-        expect(host.textContent).toContain('of-main');
+    // Sync Now syncs the pairs as the background does: with pairs, the main
+    // configuration has no cycle left to settle what it reported.
+    it.each(['conflicts', 'left for later', 'errors'])('shows nothing of a pair that is off, the one imported from the main configuration included: %s', async (what) => {
+        const pairs = [
+            { id: 'main', enabled: true, server_profile: 'nas', local_path: '/local', remote_path: '/remote' },
+            { id: 'a', enabled: true, server_profile: 'nas', local_path: '/other', remote_path: '/a' },
+        ];
+        await mountSynced(pairs);
+        await cycleOf([null, 'nas', '/local', '/remote'], what === 'conflicts' ? { conflicts: 1, conflict_paths: ['of-main'] }
+            : what === 'errors' ? { errors: ['of-main: refused'] } : leftOut('of-main'));
+        await cycleOf([null, 'nas', '/other', '/a']);
         expect(icon()).not.toContain('status-idle');
-        left = {};
-        await syncNow();
-        expect(host.textContent).not.toContain('of-main');
+        pairs[0].enabled = false;
+        await React.act(async () => mocks.closePairsEditor!());
         expect(icon()).toContain('status-idle');
+        expect(host.textContent).not.toContain('of-main');
+        pairs[0].enabled = true;
+        await React.act(async () => mocks.closePairsEditor!());
+        expect(icon(), 'turned on again before a cycle').not.toContain('status-idle');
     });
 
     it('drops what the main folder reported once it is another folder', async () => {
