@@ -144,6 +144,49 @@ describe('the queue of an account', () => {
     });
 });
 
+describe('the panel of the queue', () => {
+    /** Closed by itself, five seconds after the last transfer ended. */
+    async function hidden(account: number | null) {
+        vi.useFakeTimers();
+        try {
+            await change(() => queue.setAccount(account));
+            await change(() => queue.completeTransfer(queue.addItem('done', '/done', 1, 'upload')));
+            await act(async () => { vi.advanceTimersByTime(5000); });
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(queue.isVisible, 'setup: it closed').toBe(false);
+    }
+    const row = (account?: number) => ({ filename: 'new', path: '/n', size: 1, type: 'upload' as const, options: { account } });
+
+    it('stays closed for the rows of an account that is not in the window', async () => {
+        await hidden(BRUNO);
+        await change(() => { queue.addItem('of Anna', '/a', 1, 'upload', { account: ANNA }); queue.addItems([row(ANNA)]); queue.addItems([]); });
+        expect(queue.isVisible).toBe(false);
+        await change(() => { queue.addItems([row(ANNA), row(BRUNO)]); });
+        expect(queue.isVisible).toBe(true);
+        await change(() => queue.toggle());
+        await change(() => { queue.addItem('of Bruno', '/b', 1, 'upload'); });
+        expect(queue.isVisible, 'closed by the user').toBe(false);
+    });
+
+    it('opens for the rows restored for the account that comes in, and for no other', async () => {
+        await hidden(ANNA);
+        await change(() => queue.setAccount(undefined));
+        await change(() => { queue.addItem('restored', '/r', 1, 'upload', { restored: true, account: BRUNO }); });
+        expect(queue.isVisible, 'nobody is in the window yet').toBe(false);
+        await change(() => queue.setAccount(ANNA));
+        expect(queue.isVisible).toBe(false);
+        await change(() => queue.setAccount(BRUNO));
+        expect(queue.isVisible, 'its rows are not new any more').toBe(false);
+
+        await change(() => queue.setAccount(undefined));
+        await change(() => { queue.addItem('restored', '/r', 1, 'upload', { restored: true, account: ANNA }); });
+        await change(() => queue.setAccount(ANNA));
+        expect(queue.isVisible).toBe(true);
+    });
+});
+
 describe('a folder still running when another account comes in', () => {
     const emit = (event_type: string, transfer_id: string, filename: string, path?: string, more: object = {}) => act(async () => {
         listeners.get('transfer_event')!({ payload: { event_type, transfer_id, filename, path, direction: 'download', ...more } });
@@ -611,6 +654,33 @@ describe('App', () => {
             await Promise.all([late, next]);
         });
         expect(queue.account).toBe(BRUNO);
+    });
+
+    it('restores the account that an import put in the place of another with its id', async () => {
+        const { show, answers, restored, hydrated, answer, load } = await loader();
+        await load(answer(ANNA, ['before']));
+        await change(() => { queue.addItem('of who is gone', '/g', 1, 'upload', { id: 'gone' }); queue.startTransfer('gone'); });
+        // Not read yet: nothing of the other one shows, nor is it saved for it.
+        await load(answer(ANNA, [], { created: 101, problem: 'busy' }));
+        expect([shown(), [...hydrated]]).toEqual([[], []]);
+        await load(answer(ANNA, ['after'], { created: 101 }));
+        expect(restored).toEqual([[['before'], ANNA], [['after'], ANNA]]);
+        expect([...hydrated], 'the next save names the new one').toEqual([[ANNA, 101]]);
+        expect(shown()).toEqual([]);
+        expect(status('gone'), 'it goes on unseen').toBe('transferring');
+        await load(answer(ANNA, ['after'], { created: 101 }));
+        expect(restored, 'once').toHaveLength(2);
+
+        // An answer from before the import, after one from after it.
+        await act(async () => {
+            const both = [show(), show()];
+            const [before, after] = answers.slice(-2);
+            after.resolve(answer(ANNA, [], { created: 101 }));
+            before.resolve(answer(ANNA, ['before']));
+            await Promise.all(both);
+        });
+        expect([...hydrated]).toEqual([[ANNA, 101]]);
+        expect(restored).toHaveLength(2);
     });
 
     it('goes on for new work when the journal cannot be read, and never writes it', async () => {

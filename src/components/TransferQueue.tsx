@@ -845,6 +845,9 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
 // Hook for managing transfer queue
 let transferId = 0;
 
+/** No account has this id: they count from 1. */
+const ACCOUNT_GONE = -1;
+
 export const useTransferQueue = () => {
     const [items, setItemsState] = useState<TransferItem[]>([]);
     const itemsRef = useRef<TransferItem[]>([]);
@@ -872,11 +875,27 @@ export const useTransferQueue = () => {
         isMine(item) || (accountRef.current === undefined && item.account === lastAccountRef.current);
     const visibleItems = useMemo(() => items.filter(item => item.account === account), [items, account]);
 
+    const [isVisible, setIsVisible] = useState(true);
+    const userDismissedRef = useRef(false);
+    // The accounts that got rows while the one in the window was not known.
+    const newRowsForRef = useRef(new Set<number | null | undefined>());
+    /** New rows open the panel, unless the user closed it: those of the account
+     *  in the window, or of the one that comes in next. */
+    const showNewRows = (owners: (number | null | undefined)[]) => {
+        if (owners.includes(accountRef.current)) {
+            if (!userDismissedRef.current) setIsVisible(true);
+        } else if (accountRef.current === undefined) {
+            owners.forEach(owner => newRowsForRef.current.add(owner));
+        }
+    };
+
     const setAccount = useCallback((next: number | null | undefined) => {
         accountRef.current = next;
         rowAccountRef.current = next;
         setAccountState(next);
         if (next === undefined) return;
+        if (newRowsForRef.current.has(next) && !userDismissedRef.current) setIsVisible(true);
+        newRowsForRef.current.clear();
         lastAccountRef.current = next;
         // Queued before the first account was known: they are its own.
         setItems(prev => prev.some(item => item.account === undefined)
@@ -890,6 +909,12 @@ export const useTransferQueue = () => {
         setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
     }, [setItems]);
 
+    /** Another account has this id now, as after an import: the rows of the one
+     *  that is gone go on unseen, as those of any account not in the window. */
+    const retireRows = useCallback((gone: number) => {
+        setItems(prev => prev.map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
+    }, [setItems]);
+
     // Nor does a batch that started before the first account add rows of nobody.
     const withAccount = (options?: AddItemOptions): AddItemOptions =>
         ({ ...options, account: options?.account ?? rowAccountRef.current });
@@ -900,9 +925,7 @@ export const useTransferQueue = () => {
         return prev.map(item => changed.get(item.id) ?? item);
     };
 
-    const [isVisible, setIsVisible] = useState(true);
     const autoHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const userDismissedRef = useRef(false);
 
     // Track active count for efficient allCompleted check (avoids .every() on 4000+ items)
     const activeCountRef = useRef(0);
@@ -950,20 +973,17 @@ export const useTransferQueue = () => {
         options?: AddItemOptions,
     ): string => {
         const id = options?.id ?? `transfer-${++transferId}`;
-        setItems(prev => addItemHelper(prev, id, filename, path, size, type, withAccount(options)));
-        // Only auto-show if user hasn't explicitly closed the panel
-        if (!userDismissedRef.current) {
-            setIsVisible(true);
-        }
+        const owned = withAccount(options);
+        setItems(prev => addItemHelper(prev, id, filename, path, size, type, owned));
+        showNewRows([owned.account]);
         return id;
     };
 
     const addItems = (newItems: NewQueueItem[]): string[] => {
         const ids = newItems.map(item => item.options?.id ?? `transfer-${++transferId}`);
-        setItems(prev => addItemsHelper(prev, newItems.map((item, index) => ({ ...item, id: ids[index], options: withAccount(item.options) }))));
-        if (!userDismissedRef.current && newItems.length > 0) {
-            setIsVisible(true);
-        }
+        const owned = newItems.map((item, index) => ({ ...item, id: ids[index], options: withAccount(item.options) }));
+        setItems(prev => addItemsHelper(prev, owned));
+        showNewRows(owned.map(item => item.options.account));
         return ids;
     };
 
@@ -1150,6 +1170,7 @@ export const useTransferQueue = () => {
         account,
         setAccount,
         adoptLocalRows,
+        retireRows,
         /** The account a transfer that starts now is for. Read when asked, not
          *  when this object was made. */
         get rowAccount() { return rowAccountRef.current; },
