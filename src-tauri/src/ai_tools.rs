@@ -2232,7 +2232,8 @@ pub(crate) async fn create_temp_provider_expecting(
         if let Err(e) = provider.connect().await {
             // It signs in on its own, but the profile can have a password too.
             let saved = scope.read_profile(&server.id, &format!("server_{}", server.id));
-            let secrets = Vec::from_iter(saved.ok().flatten());
+            let mut secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile);
+            secrets.extend(saved.ok().flatten());
             let clean = crate::providers::redact_secret_values(&e.to_string(), &secrets);
             return Err(format!("Connection to '{}' failed: {clean}", server.name));
         }

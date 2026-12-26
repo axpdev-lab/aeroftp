@@ -2364,8 +2364,17 @@ pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
 
 /// `text` without the credentials a pattern can find, and without each of
 /// `secrets` of at least four characters, in its exact or percent-encoded
-/// spelling. Shorter values stay so words are not cut apart.
+/// spelling. A shorter one can be in ordinary words, and marking them would show
+/// it: a text that has it as a word of its own is not shown.
 pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
+    if holds_a_short_secret(text, secrets) {
+        // What a caller, or `ai::safe_tool_error`, tells apart.
+        return if crate::ai::sign_in_refused(text) {
+            format!("Authentication failed: {SHORT_SECRET_IN_ERROR}")
+        } else {
+            SHORT_SECRET_IN_ERROR.to_string()
+        };
+    }
     let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
         secrets
             .iter()
@@ -2383,6 +2392,44 @@ pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
     };
     let labelled = crate::ai::sanitize_around(text, known);
     redact_values(&labelled, &values, "[REDACTED]")
+}
+
+/// Shown in place of an error that has a short password in it.
+const SHORT_SECRET_IN_ERROR: &str = "the error text is not shown because it may contain the saved password. Only one of 4 or more characters can be cut out of it.";
+
+/// Whether one of `secrets` of fewer than four characters stands in `text` on its
+/// own, in any spelling: inside a longer word nobody can tell it from the word.
+fn holds_a_short_secret(text: &str, secrets: &[String]) -> bool {
+    let short: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() < 4)
+            .cloned()
+            .collect(),
+    );
+    let spellings = match spellings_of(&short) {
+        Some(Ok(spellings)) => spellings,
+        Some(Err(_)) => return true,
+        None => return false,
+    };
+    let joined = |left: Option<char>, right: Option<char>| {
+        left.is_some_and(char::is_alphanumeric) && right.is_some_and(char::is_alphanumeric)
+    };
+    let mut from = 0;
+    while let Some(found) = spellings.find_at(text, from) {
+        let word = found.as_str();
+        let before = joined(
+            text[..found.start()].chars().next_back(),
+            word.chars().next(),
+        );
+        let after = joined(word.chars().next_back(), text[found.end()..].chars().next());
+        if !before && !after {
+            return true;
+        }
+        // The next one can begin inside this one.
+        from = found.start() + word.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// The error of a connection as [`sanitize_api_error`] shows it, without the
@@ -10206,13 +10253,37 @@ mod connect_secret_tests {
         );
     }
 
+    /// CodeRabbit on #1794: a password of up to three characters stayed in the
+    /// error. Its letters in other words are no sign of it.
     #[test]
-    fn a_secret_shorter_than_four_characters_is_left_alone() {
-        let secrets = vec!["a".to_string(), "abc".to_string(), "abcd".to_string()];
-        assert_eq!(
-            redact_secret_values("421 a abc abcd", &secrets),
-            "421 a abc [REDACTED]"
-        );
+    fn an_error_with_a_short_password_in_it_is_not_shown() {
+        let shown = |text: &str, secret: &str| {
+            let secrets = [secret.to_string(), "fixture-pw-9911".to_string()];
+            let clean = redact_secret_values(text, &secrets);
+            assert_eq!(sanitize_connect_error(text, &secrets), clean, "{text}");
+            clean
+        };
+        for (text, secret) in [
+            ("421 go away abc", "abc"),
+            ("421 abc: go away", "abc"),
+            ("421 abcabc and 'abc'", "abc"),
+            ("421 go away a%2Fb", "a/b"),
+            ("421 go away xa-a-a", "a-a"),
+            ("421 go away p$$", "$$"),
+        ] {
+            assert_eq!(shown(text, secret), SHORT_SECRET_IN_ERROR, "{text}");
+        }
+        let refused = shown("Authentication failed: 530 no abc", "abc");
+        assert!(!refused.contains("abc") && !refused.contains("530"));
+        assert!(crate::ai::safe_tool_error(&refused).contains("refused the sign-in"));
+        for (text, secret) in [
+            ("421 abcd is no word of it", "abc"),
+            ("421 go away", ""),
+            ("421 ABC", "abc"),
+        ] {
+            assert_eq!(shown(text, secret), text, "{secret}");
+        }
+        assert_eq!(shown("421 abcfixture-pw-9911", "abc"), "421 abc[REDACTED]");
     }
 
     /// Greptile and CodeRabbit on #1794: a secret that is part of a label took

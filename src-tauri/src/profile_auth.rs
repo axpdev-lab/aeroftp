@@ -260,6 +260,48 @@ fn client_region(scope: &AuthScope<'_>, profile: &Value, config: &Value) -> Stri
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "us".into())
 }
+/// The `token:secret` pair of a 4shared profile.
+fn fourshared_token(scope: &AuthScope<'_>, id: &str) -> Result<Option<String>, String> {
+    match scope.read(&crate::providers::oauth2::oauth_token_key("fourshared", id))? {
+        Some(raw) => Ok(Some(raw)),
+        None => crate::bridge_commands::resolve_profile_oauth_token_for(
+            scope.store,
+            "fourshared",
+            id,
+            scope.user_id,
+        ),
+    }
+}
+/// What a provider of [`provider_for_profile`] signs in with and what the vault
+/// holds for that, to keep it out of the error of its connection: a server can
+/// repeat it with no label a pattern would find.
+pub(crate) fn saved_sign_in_secrets(scope: &AuthScope<'_>, profile: &Value) -> Vec<String> {
+    let id = field(profile, "id");
+    let Some(kind) = ProviderType::from_lowercase(field(profile, "protocol")) else {
+        return Vec::new();
+    };
+    let config = scope.config(id).unwrap_or_default();
+    let mut secrets = Vec::new();
+    if let Some(provider) = oauth_kind(kind) {
+        let raw = scope.read(&oauth_key(provider, id)).ok().flatten();
+        let tokens = raw.and_then(|raw| serde_json::from_str::<oauth2::StoredTokens>(&raw).ok());
+        if let Some(tokens) = tokens {
+            secrets.push(tokens.access_token);
+            secrets.extend(tokens.refresh_token);
+        }
+    } else if kind == ProviderType::FourShared {
+        if let Ok(Some(raw)) = fourshared_token(scope, id) {
+            secrets.extend(raw.splitn(2, ':').map(str::to_string));
+        }
+    } else if kind == ProviderType::GitHub {
+        secrets.extend(github_device_token(scope, id, &config).ok().flatten());
+    } else {
+        return secrets;
+    }
+    secrets.push(client_settings(scope, profile, &config).1);
+    secrets.retain(|secret| !secret.is_empty());
+    secrets
+}
 fn github_device_token(
     scope: &AuthScope<'_>,
     id: &str,
@@ -930,16 +972,8 @@ async fn provider_at(
     }
     if kind == ProviderType::FourShared {
         let client = client_settings(scope, profile, &config);
-        let raw = match scope.read(&crate::providers::oauth2::oauth_token_key("fourshared", id))? {
-            Some(raw) => Some(raw),
-            None => crate::bridge_commands::resolve_profile_oauth_token_for(
-                scope.store,
-                "fourshared",
-                id,
-                scope.user_id,
-            )?,
-        }
-        .ok_or("4shared authorization missing; use profile-auth configure, begin and finish")?;
+        let raw = fourshared_token(scope, id)?
+            .ok_or("4shared authorization missing; use profile-auth configure, begin and finish")?;
         let (token, secret) = raw
             .split_once(':')
             .filter(|(a, b)| !a.is_empty() && !b.is_empty())

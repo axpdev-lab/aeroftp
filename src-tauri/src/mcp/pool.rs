@@ -1230,7 +1230,8 @@ async fn create_provider_from_vault_with_reader(
     };
     if let Some(provider) = crate::profile_auth::provider_for_profile(&scope, matched).await? {
         if let Some(slot) = connect_secrets.as_deref_mut() {
-            *slot = vec![password];
+            *slot = crate::profile_auth::saved_sign_in_secrets(&scope, matched);
+            slot.push(password);
         }
         let deadline = crate::profile_auth::connection_deadline(&scope, matched)?;
         return Ok((
