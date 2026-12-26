@@ -11404,8 +11404,8 @@ async fn copy_local_file(
     .await
 }
 
-/// [`copy_local_file_with`] of a file a comparison saw first: one saved since
-/// then is kept, and the page is told so.
+/// The body of `copy_local_file`, with the flag a Stop raises. A file that a
+/// comparison saw first and that was saved since is kept, and the page is told so.
 async fn copy_local_file_unless_changed(
     cancel: Arc<AtomicBool>,
     from: String,
@@ -11438,7 +11438,8 @@ async fn copy_local_file_unless_changed(
     })
 }
 
-/// The body of `copy_local_file`, with the flag a Stop raises.
+/// The same copy for a file no comparison saw.
+#[cfg(test)]
 async fn copy_local_file_with(
     cancel: Arc<AtomicBool>,
     from: String,
