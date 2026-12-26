@@ -20,6 +20,7 @@ import { loadSavedServerProfiles } from '../utils/serverProfileStore';
 import { pickFile } from '../utils/pickPath';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { useInFlight } from '../hooks/useInFlight';
+import { useTauriListener } from '../hooks/useTauriListener';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 
 const MAX_CLOUD_PAIRS = 32;
@@ -186,6 +187,19 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
         })();
         return () => { opening.current += 1; };
     }, [isOpen]);
+
+    // A sync that ends while the list is open dates its pair. Only the date is
+    // taken in, in the draft and in the list it was read as.
+    useTauriListener('cloud_sync_complete', async () => {
+        const asked = opening.current;
+        const stored = await invoke<CloudPairsConfig>('get_cloud_pairs_config').catch(() => null);
+        if (asked !== opening.current) return;
+        const dated = (list: CloudPathPair[]) => list.map(pair => ({
+            ...pair, last_sync: stored?.pairs.find(now => now.id === pair.id)?.last_sync ?? pair.last_sync,
+        }));
+        setPairs(dated);
+        setPersistedPairs(dated);
+    }, [], { enabled: isOpen });
 
     const handleAdd = async () => {
         // After a failed load an add that also failed would leave a local-only

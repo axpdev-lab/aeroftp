@@ -236,6 +236,18 @@ pub fn archive_local(
     stamp: &str,
     rel: &str,
 ) -> std::io::Result<Option<PathBuf>> {
+    archive_local_with(root, dir, stamp, rel, |from, to| std::fs::rename(from, to))
+}
+
+/// Use the same backup naming and collision rules when the original has to
+/// stay in place until the download can be compared with it.
+pub(crate) fn archive_local_with(
+    root: &Path,
+    dir: &BackupDir,
+    stamp: &str,
+    rel: &str,
+    save: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<PathBuf>> {
     let rel = rel.trim_start_matches("./").trim_start_matches('/');
     let source = root.join(rel);
     match std::fs::symlink_metadata(&source) {
@@ -259,7 +271,7 @@ pub fn archive_local(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(&source, &target)?;
+    save(&source, &target)?;
     Ok(Some(target))
 }
 

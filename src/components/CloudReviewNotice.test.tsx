@@ -6,8 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { CloudReviewNotice } from './CloudReviewNotice';
 import en from '../i18n/locales/en.json';
 
-vi.mock('../i18n', () => ({ useTranslation: () => (_key: string, args: { count: number }) =>
-    en.translations.cloud.untrackedDestinationFiles.replace('{count}', String(args.count)) }));
+vi.mock('../i18n', () => ({ useTranslation: () => (_key: string, args?: { count: number }) =>
+    en.translations.cloud.untrackedDestinationFiles.replace('{count}', String(args?.count)) }));
 
 describe('preserved AeroCloud destination files', () => {
     it('names all preserved files, counts only decisions, and explains the confirming route', () => {
@@ -30,6 +30,14 @@ describe('preserved AeroCloud destination files', () => {
         const html = renderToStaticMarkup(<CloudReviewNotice entries={[]} errors={['Blocked 20 deletes while conflicts remain']} />);
         expect(html).toContain('role="alert"');
         expect(html).toContain('Blocked 20 deletes while conflicts remain');
+    });
+
+    it('names a file left for a later cycle with its reason, once if it is an error too', () => {
+        const later = (path: string) => ({ path, reason: 'Changed during the download; kept for the next cycle', is_dir: false, deferred: true });
+        const html = renderToStaticMarkup(<CloudReviewNotice entries={[later('a.txt'), later('b.txt')]} errors={[`b.txt: ${later('b.txt').reason}`]} />);
+        expect(html).toContain('a.txt: Changed during the download');
+        expect(html.split('b.txt: Changed during the download')).toHaveLength(2);
+        expect(html).toContain('role="status"');
     });
 
     it('leaves old and ordinary results without a warning', () => {

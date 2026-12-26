@@ -2111,6 +2111,32 @@ impl SftpProvider {
             .map(crate::delta_sync_rsync::DeltaSessionKey::as_str)
     }
 
+    /// Why an upload over `path` must not go by delta, `None` when it may. Rsync
+    /// puts a new file in the place of a link, where an ordinary upload writes
+    /// through it, into the file it leads to. So a link is refused, and so is
+    /// a path whose own type LSTAT does not give. One that is not there yet has
+    /// nothing to replace.
+    pub(crate) async fn delta_upload_obstacle(&mut self, path: &str) -> Option<&'static str> {
+        const UNKNOWN: &str = "cannot tell whether the destination is a link";
+        let Ok(sftp) = self.get_sftp() else {
+            return Some(UNKNOWN);
+        };
+        let full_path = self.normalize_path(path);
+        match until_sftp_ends(&sftp.ended, sftp.symlink_metadata(&full_path)).await {
+            Ok(meta) => match meta.permissions.map_or(0, |perms| perms & 0o170000) {
+                0o120000 => Some("the destination is a link"),
+                0 => Some(UNKNOWN),
+                _ => None,
+            },
+            Err(e) => {
+                match classify_sftp_stat_failure(sftp, &full_path, e, "Failed to stat").await {
+                    ProviderError::NotFound(_) => None,
+                    _ => Some(UNKNOWN),
+                }
+            }
+        }
+    }
+
     /// Build a [`DeltaTransport`](crate::delta_transport::DeltaTransport) ready to
     /// run against this provider's SSH session, or `None` if this provider is not
     /// currently eligible for delta sync.
@@ -3519,18 +3545,19 @@ impl StorageProvider for SftpProvider {
                     {
                         remote_entry.link_target = Some(target);
                     }
-                    // Follow the symlink to determine the real type (file vs directory)
-                    // metadata() follows symlinks, unlike symlink_metadata()
+                    // Type, size and date are the target's, read as `stat`
+                    // reads them: metadata() follows the link. The link's own
+                    // date here made a synced file look changed as soon as
+                    // `stat` was asked. A target that cannot be read leaves
+                    // what the link says of itself.
                     if let Ok(target_meta) =
                         until_sftp_ends(&sftp.ended, sftp.metadata(&entry_path)).await
                     {
-                        if let Some(target_perms) = target_meta.permissions {
-                            remote_entry.is_dir = (target_perms & 0o170000) == 0o040000;
-                        }
-                        // Update size from target if available
-                        if let Some(target_size) = target_meta.size {
-                            remote_entry.size = target_size;
-                        }
+                        let target =
+                            Self::metadata_to_entry(name.clone(), entry_path.clone(), &target_meta);
+                        remote_entry.is_dir = target.is_dir;
+                        remote_entry.size = target.size;
+                        remote_entry.modified = target.modified;
                     }
                 }
 
@@ -9277,6 +9304,8 @@ mod tests {
         /// the calls, or the server contradicts itself (U1).
         Directory,
         Fifo,
+        /// Nothing at the path.
+        Missing,
     }
 
     /// An SFTP server whose STAT finds a regular file (as it does through a
@@ -9314,6 +9343,7 @@ mod tests {
                 LstatAnswer::Refused => {
                     return Err(russh_sftp::protocol::StatusCode::PermissionDenied)
                 }
+                LstatAnswer::Missing => return Err(russh_sftp::protocol::StatusCode::NoSuchFile),
                 LstatAnswer::Typeless => Some(0o644),
                 LstatAnswer::Regular => Some(0o100644),
                 LstatAnswer::Symlink => Some(0o120777),
@@ -9342,6 +9372,158 @@ mod tests {
         }
     }
 
+    /// An SFTP server whose root holds one link, `/link`, dated
+    /// [`LINK_MTIME`]. STAT answers `target`, the file it leads to, or, with
+    /// `None`, that there is none.
+    struct DatedLinkServer {
+        target: Option<russh_sftp::protocol::FileAttributes>,
+        listed: bool,
+    }
+
+    const LINK_MTIME: u32 = 1_759_900_000;
+
+    impl DatedLinkServer {
+        fn link() -> russh_sftp::protocol::FileAttributes {
+            russh_sftp::protocol::FileAttributes {
+                size: Some(6),
+                permissions: Some(0o120777),
+                atime: Some(LINK_MTIME),
+                mtime: Some(LINK_MTIME),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl russh_sftp::server::Handler for DatedLinkServer {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            self.listed = false;
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            if std::mem::replace(&mut self.listed, true) {
+                return Err(russh_sftp::protocol::StatusCode::Eof);
+            }
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::new("link", Self::link())],
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            Ok(GoingAwayServer::ok(id))
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let attrs = self
+                .target
+                .clone()
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            Ok(russh_sftp::protocol::Attrs {
+                id,
+                attrs: Self::link(),
+            })
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy("target")],
+            })
+        }
+    }
+
+    /// The same path has the same size and date in a listing and in `stat`,
+    /// a link to a file included: AeroCloud records the listing's date and
+    /// asks `stat` later, and with the link's own date in the first it sent
+    /// files nobody had changed back to the server. A target the server gives
+    /// no date for has none in either; only a link that leads nowhere lists
+    /// with its own.
+    #[tokio::test]
+    async fn a_link_to_a_file_has_one_size_and_date_in_list_and_stat() {
+        const TARGET_MTIME: u32 = 1_759_400_000;
+        let file = |mtime: Option<u32>| russh_sftp::protocol::FileAttributes {
+            size: Some(12_345),
+            permissions: Some(0o100644),
+            atime: mtime,
+            mtime,
+            ..Default::default()
+        };
+        let date = |mtime: u32| {
+            SftpProvider::metadata_to_entry(String::new(), String::new(), &file(Some(mtime)))
+                .modified
+        };
+        for (target, size, modified) in [
+            (Some(file(Some(TARGET_MTIME))), 12_345, date(TARGET_MTIME)),
+            (Some(file(None)), 12_345, None),
+            (None, 6, date(LINK_MTIME)),
+        ] {
+            let leads_somewhere = target.is_some();
+            let (client, server) = tokio::io::duplex(1 << 16);
+            russh_sftp::server::run(
+                server,
+                DatedLinkServer {
+                    target,
+                    listed: false,
+                },
+            )
+            .await;
+            let mut provider = provider_without_a_session();
+            provider.sftp = Some(SftpChannel::open(client).await.expect("sftp init"));
+            let listed = provider.list("/").await.expect("list");
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].is_symlink && !listed[0].is_dir);
+            assert_eq!(
+                (listed[0].size, listed[0].modified.clone()),
+                (size, modified)
+            );
+            if leads_somewhere {
+                let read = provider.stat("/link").await.expect("stat");
+                assert_eq!(
+                    (listed[0].size, &listed[0].modified),
+                    (read.size, &read.modified)
+                );
+            }
+        }
+    }
+
     /// T2: a backup receipt is a regular file only when LSTAT says so. A
     /// refused or type-less LSTAT leaves the entry's own type unknown (the
     /// name may be a link STAT followed), and the receipt is refused; a link
@@ -9367,6 +9549,63 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(receipt, accepted, "{answer:?}");
+        }
+    }
+
+    /// Rsync puts a new file in the place of a link, so an upload goes by delta
+    /// only where LSTAT says there is none: a regular file, or nothing yet. A
+    /// file delta refuses for its size costs no LSTAT.
+    #[tokio::test]
+    async fn an_upload_over_a_link_does_not_go_by_delta() {
+        use crate::rsync_over_ssh::{RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
+
+        struct CountingBatch(usize);
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaBatch for CountingBatch {
+            async fn upload(&mut self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+                self.0 += 1;
+                Err(RsyncError::RemoteNotAvailable)
+            }
+            async fn download(&mut self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+            fn cancel(&self) {}
+            async fn finalize(
+                self: Box<Self>,
+            ) -> Result<crate::delta_transport::BatchStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = local_file(&dir, DEFAULT_MIN_FILE_SIZE as usize);
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"small").unwrap();
+        for (answer, by_delta) in [
+            (LstatAnswer::Symlink, false),
+            (LstatAnswer::Refused, false),
+            (LstatAnswer::Typeless, false),
+            (LstatAnswer::Regular, true),
+            (LstatAnswer::Missing, true),
+        ] {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            russh_sftp::server::run(server, LinkStatServer(answer)).await;
+            let mut provider = provider_without_a_session();
+            provider.sftp = Some(SftpChannel::open(client).await.expect("sftp init"));
+            for (local, tried) in [(Path::new(&big), by_delta), (small.as_path(), true)] {
+                let mut batch = CountingBatch(0);
+                let result = crate::delta_sync_rsync::try_delta_upload_with_batch(
+                    &mut provider,
+                    &mut batch,
+                    local,
+                    "/dest.bin",
+                )
+                .await;
+                let label = format!("{answer:?} {}", local.display());
+                assert_eq!(batch.0, usize::from(tried), "{label}");
+                assert!(!result.used_delta && result.hard_error.is_none(), "{label}");
+                assert!(result.fallback_reason.is_some(), "{label}");
+            }
         }
     }
 

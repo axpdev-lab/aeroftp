@@ -1419,45 +1419,29 @@ impl StorageProvider for DetachedProvider {
     }
 }
 
-/// Write decrypted plaintext atomically: stage to a sibling `.aerotmp` file then
-/// rename over the target, so an interrupted decrypt never leaves a partial or
-/// 0-byte plaintext file.
+/// Write decrypted plaintext atomically: stage to a temporary next to the
+/// target then rename over it, so an interrupted decrypt never leaves a partial
+/// or 0-byte plaintext file.
 async fn write_plaintext_atomic(output_path: &str, plaintext: &[u8]) -> Result<(), ProviderError> {
     crate::filesystem::validate_path(output_path).map_err(ProviderError::InvalidPath)?;
     if let Some(parent) = std::path::Path::new(output_path).parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let tmp = crate::util::temp_name::sibling(std::path::Path::new(output_path), ".aerotmp");
-    // The temporary's name is predictable, and `fs::write` follows a link
-    // standing there, writing the plaintext to the link's target
-    // (deep-scan 36). Whatever is at the name is removed (a link without
-    // following it) and the file is created new, which refuses a link.
-    match tokio::fs::remove_file(&tmp).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(ProviderError::IoError(e)),
-    }
-    let written = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, plaintext).await?;
-        file.sync_all().await
-    }
-    .await;
-    if let Err(e) = written {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(ProviderError::IoError(e));
-    }
-    let published =
-        crate::providers::seen_local::publish_off_runtime(&tmp, std::path::Path::new(output_path))
-            .await;
-    if let Err(e) = published {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(ProviderError::IoError(e));
-    }
+    // Not `<target>.aerotmp`: with a local folder that can be the file this
+    // plaintext was read from. Nothing is at a name of its own, and the file is
+    // created new, which refuses a link (deep-scan 36).
+    let target = std::path::Path::new(output_path);
+    let tmp = crate::util::temp_name::unshared_beside(target)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .await?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, plaintext).await?;
+    file.sync_all().await?;
+    // Windows does not rename an open file.
+    drop(file.into_std().await);
+    crate::providers::seen_local::publish_off_runtime(&tmp, target).await?;
     Ok(())
 }
 
@@ -5009,8 +4993,8 @@ pub(crate) mod tests {
         CredentialStore::clear_cache();
     }
 
-    /// Deep-scan 36: a link at the plaintext's temporary name is not
-    /// followed: its target keeps its content.
+    /// Deep-scan 36: a link at `<file>.aerotmp` is not followed: its target
+    /// keeps its content.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_plaintext_temporary_never_follows_a_link() {
@@ -5025,6 +5009,37 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         assert_eq!(std::fs::read(&out).unwrap(), b"decrypted");
+        assert!(tmp.is_symlink(), "the link is not a leftover of ours");
+    }
+
+    /// With a local folder, a file outside the encrypted part is read as it is:
+    /// a copy of `report.aerotmp` to `report` next to it removed the source,
+    /// which has the name the temporary had.
+    #[tokio::test]
+    async fn the_plaintext_never_clears_a_file_with_a_staging_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("report.aerotmp");
+        std::fs::write(&source, b"the only copy").unwrap();
+        let out = dir.path().join("report");
+        std::fs::write(&out, b"old").unwrap();
+        super::write_plaintext_atomic(out.to_str().unwrap(), b"the only copy")
+            .await
+            .unwrap();
+        assert!(source.exists(), "the copy removed its source");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the only copy");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// A plaintext that cannot take its place leaves nothing in clear behind.
+    #[tokio::test]
+    async fn a_refused_plaintext_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report");
+        std::fs::create_dir(&out).unwrap();
+        super::write_plaintext_atomic(out.to_str().unwrap(), b"decrypted")
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     use super::*;

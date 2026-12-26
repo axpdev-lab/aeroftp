@@ -3873,16 +3873,18 @@ impl WebDavProvider {
             })?
             .to_string();
 
-        let info_res = self
-            .client
-            .get(format!("{}/users/info.json/{}", api, session_id))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(send_error)?
-            .json::<serde_json::Value>()
-            .await
-            .map_http_err(body_read_error);
+        let info_res = async {
+            self.client
+                .get(format!("{}/users/info.json/{}", api, session_id))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(send_error)?
+                .json::<serde_json::Value>()
+                .await
+                .map_http_err(body_read_error)
+        }
+        .await;
 
         // Best-effort logout regardless of the users/info outcome: never
         // leak a session because the quota call failed.
@@ -9270,6 +9272,7 @@ fn failed_quota_props(xml: &str) -> [Option<StatusCode>; 2] {
             },
             Ok(Event::Empty(ref e)) => name(&mut named, &local_name(e.name().as_ref())),
             Ok(Event::Text(ref e)) if in_status => status.push_str(e.as_ref()),
+            Ok(Event::CData(ref e)) if in_status => status.push_str(e.as_ref()),
             Ok(Event::GeneralRef(ref e)) if in_status => {
                 if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
                     status.push_str(&ch);
@@ -9473,6 +9476,40 @@ mod tests {
         }
     }
 
+    /// The session opened for the figures is closed also when they are refused.
+    #[tokio::test]
+    async fn an_opendrive_session_is_closed_when_its_figures_fail() {
+        for code in [200, 401, 503] {
+            let closed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = closed.clone();
+            let app =
+                axum::Router::new().fallback(axum::routing::any(move |uri: axum::http::Uri| {
+                    let (status, body) = match uri.path() {
+                        "/session/login.json" => (200, r#"{"SessionID":"S"}"#),
+                        "/users/info.json/S" => (code, r#"{"MaxStorage":"10","StorageUsed":"5"}"#),
+                        "/session/logout.json" => {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (200, "{}")
+                        }
+                        _ => (404, ""),
+                    };
+                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                    async move { (status, body) }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let provider = WebDavProvider::new(test_config(&api)).unwrap();
+            let read = provider.opendrive_storage_via_api(&api).await;
+            assert_eq!(read.is_ok(), code == 200, "{code}: {read:?}");
+            assert_eq!(
+                closed.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{code}: the session is left open"
+            );
+        }
+    }
+
     /// A 207 carries the status of each property inside: a quota property the
     /// server failed to read is not one it does not have.
     #[tokio::test]
@@ -9494,6 +9531,7 @@ mod tests {
             (EMPTY, "503 Service Unavailable"),
             // The same status with a digit written as a character reference.
             (EMPTY, "50&#51; Service Unavailable"),
+            (EMPTY, "<![CDATA[500 Internal Server Error]]>"),
             // The figure of a failed property is not read either.
             (USED, "500 Internal Server Error"),
         ] {

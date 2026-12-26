@@ -19,11 +19,17 @@
 //!   docker exec aeroftp-sftp-probe sh -c 'mkdir -p /workdir/probe/realdir && \
 //!       ln -sfn realdir /workdir/probe/linkdir && chown -R testuser /workdir/probe'
 //!   cargo test --test live_sftp_symlink_contract -- --ignored --nocapture
-use ftp_client_gui_lib::providers::{ProviderConfig, ProviderFactory, ProviderType};
+//!
+//! The delta test needs two more names in the fixture:
+//!
+//!   docker exec -u testuser aeroftp-sftp-probe sh -c 'cd /workdir/probe && \
+//!       touch delta-target.bin delta-file.bin && ln -sfn delta-target.bin delta-link.bin'
+use ftp_client_gui_lib::providers::{
+    ProviderConfig, ProviderFactory, ProviderType, StorageProvider,
+};
 
-#[tokio::test]
-#[ignore = "live: needs the sftp-rsync fixture on :2225 with /workdir/probe/linkdir -> realdir"]
-async fn a_symlink_to_a_directory_reports_both_is_dir_and_is_symlink() {
+/// The fixture, connected.
+async fn fixture() -> Box<dyn StorageProvider> {
     let key = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/sftp-rsync/ssh_key"
@@ -41,9 +47,63 @@ async fn a_symlink_to_a_directory_reports_both_is_dir_and_is_symlink() {
         initial_path: Some("/".to_string()),
         extra,
     };
+    let mut provider = ProviderFactory::create(&cfg).expect("provider");
+    provider.connect().await.expect("connect to the fixture");
+    provider
+}
 
-    let mut p = ProviderFactory::create(&cfg).expect("provider");
-    p.connect().await.expect("connect to the fixture");
+/// An upload over a link writes into the file it leads to and leaves the link,
+/// while one over a file still goes by delta: the single upload and the batch.
+#[tokio::test]
+#[ignore = "live: needs the sftp-rsync fixture on :2225 with delta-link.bin -> delta-target.bin"]
+async fn a_delta_upload_leaves_a_link_in_its_place() {
+    use ftp_client_gui_lib::delta_sync_rsync::{
+        open_delta_batch, try_delta_transfer, try_delta_upload_with_batch, SyncDirection,
+    };
+
+    let mut p = fixture().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local = dir.path().join("local.bin");
+    let local_text = local.to_string_lossy().into_owned();
+    for (name, goes_by_delta) in [("delta-link.bin", false), ("delta-file.bin", true)] {
+        let remote = format!("/workdir/probe/{name}");
+        for (round, batched) in [(1u8, false), (2, true)] {
+            std::fs::write(&local, vec![round; 2 * 1024 * 1024]).expect("local file");
+            let result = if batched {
+                let batch = open_delta_batch(p.as_mut()).await.expect("batch login");
+                let mut batch = batch.expect("a session reusing batch");
+                let result =
+                    try_delta_upload_with_batch(p.as_mut(), batch.as_mut(), &local, &remote).await;
+                batch.finalize().await.expect("finalize");
+                result
+            } else {
+                try_delta_transfer(p.as_mut(), SyncDirection::Upload, &local, &remote)
+                    .await
+                    .expect("delta is available")
+            };
+            let label = format!("{name} batched={batched}: {:?}", result.fallback_reason);
+            assert_eq!(result.used_delta, goes_by_delta, "{label}");
+            if !result.used_delta {
+                p.upload(&local_text, &remote, None).await.expect("upload");
+            }
+            let entry = p.stat(&remote).await.expect("stat");
+            assert_eq!(entry.is_symlink, !goes_by_delta, "{label}");
+            let written = if goes_by_delta {
+                remote.as_str()
+            } else {
+                "/workdir/probe/delta-target.bin"
+            };
+            let bytes = p.download_to_bytes(written).await.expect("read back");
+            assert_eq!(bytes.len(), 2 * 1024 * 1024, "{label}");
+            assert!(bytes.iter().all(|byte| *byte == round), "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "live: needs the sftp-rsync fixture on :2225 with /workdir/probe/linkdir -> realdir"]
+async fn a_symlink_to_a_directory_reports_both_is_dir_and_is_symlink() {
+    let mut p = fixture().await;
     let entries = p.list("/workdir/probe").await.expect("list");
 
     let link = entries

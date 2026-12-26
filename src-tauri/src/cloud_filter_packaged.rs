@@ -12,7 +12,7 @@
 #![cfg(windows)]
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -35,17 +35,17 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfConvertToPlaceholder, CfDisconnectSyncRoot, CfExecute,
-    CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus, CfRevertPlaceholder, CfSetInSyncState,
-    CfSetPinState, CfUnregisterSyncRoot, CfUpdateSyncProviderStatus, CF_CALLBACK_INFO,
-    CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_NONE,
-    CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY, CF_CONNECT_FLAG_NONE, CF_CONVERT_FLAGS,
-    CF_IN_SYNC_STATE, CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
-    CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE,
-    CF_PIN_STATE, CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED,
-    CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_NONE,
-    CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD,
-    CF_SYNC_ROOT_STANDARD_INFO,
+    CfGetPlaceholderStateFromAttributeTag, CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus,
+    CfRevertPlaceholder, CfSetInSyncState, CfSetPinState, CfUnregisterSyncRoot,
+    CfUpdateSyncProviderStatus, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
+    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_NONE, CF_CONVERT_FLAGS, CF_IN_SYNC_STATE, CF_IN_SYNC_STATE_IN_SYNC,
+    CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1,
+    CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_PIN_STATE, CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_PINNED,
+    CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_STATE_IN_SYNC, CF_REVERT_FLAG_NONE,
+    CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE,
+    CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
@@ -71,7 +71,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, canonical_packaged_root_key, classify_packaged_root,
+    build_desktop_ini, canonical_packaged_root_key, certifiable_entries, classify_packaged_root,
     combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
     convert_placeholder_flags, decide_packaged_unregister_candidate, dehydrate_refusal_ntstatus,
     desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, filetime_ticks_to_unix_nanos,
@@ -79,18 +79,18 @@ use crate::cloud_filter_packaged_policy::{
     load_packaged_root_exclusions_strict, normalize_windows_file_attributes, packaged_profile_hash,
     packaged_sync_root_id, packaged_sync_root_policies, packaged_tree_path_disposition,
     packaged_tree_sync_disposition, pin_reset_hr_is_benign, placeholder_identity_bytes,
-    provider_status_for_badge_state, provider_status_indicates_crash, revert_hr_disposition,
+    provider_status_indicates_crash, relative_path_under_root, revert_hr_disposition,
     root_icon_resource, run_transactional_replace, should_disconnect_connection_for_stale_epoch,
     should_disconnect_connection_for_stop, should_revert_entry_on_restore,
     should_skip_tree_entry_for_restore, should_skip_tree_entry_for_sync,
-    startup_recovery_action_with_config_health, visit_items_with_exclusion, ConvertDisposition,
-    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
-    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
-    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
-    WINDOWS_TICK_EPOCH_OFFSET_SECS,
+    startup_recovery_action_with_config_health, visit_items_with_exclusion,
+    with_the_folders_around, ConvertDisposition, PackagedExclusionRuleSet,
+    PackagedRootExclusionResolution, PackagedRootOwnership, PackagedSyncScopeSnapshot,
+    PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision, RevertDisposition,
+    RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps,
+    VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED, WINDOWS_TICK_EPOCH_OFFSET_SECS,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -1644,7 +1644,8 @@ fn set_file_attributes(path: &Path, attributes: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn current_user_sid() -> Result<String, String> {
+/// The user this process runs as, as the text of a SID.
+pub(crate) fn current_user_sid() -> Result<String, String> {
     // SAFETY: raw is a live out-parameter and GetCurrentProcess returns the
     // current process pseudo-handle, which is valid for OpenProcessToken.
     let token = unsafe {
@@ -1825,7 +1826,8 @@ pub(crate) fn assert_no_cloud_program_on_the_disk_of(folder: &Path) {
     assert_eq!(
         answer.map_err(|e| e.code()),
         Err(HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)),
-        "setup: no cloud program on the disk of {folder:?}"
+        "setup: no cloud program, and no test before this one, registered a folder \
+         on the disk of {folder:?} since Windows started"
     );
 }
 
@@ -2148,30 +2150,6 @@ fn collect_tree_entries(
     Ok(entries)
 }
 
-fn relative_path_under_root(root: &Path, path: &Path) -> Option<String> {
-    if let Ok(rel) = path.strip_prefix(root) {
-        return Some(rel.to_string_lossy().into_owned());
-    }
-    let root_comps: Vec<String> = root
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let path_comps: Vec<_> = path.components().collect();
-    if path_comps.len() < root_comps.len() {
-        return None;
-    }
-    for (r, p) in root_comps.iter().zip(path_comps.iter()) {
-        if p.as_os_str().to_string_lossy().to_ascii_lowercase() != *r {
-            return None;
-        }
-    }
-    let mut rel = PathBuf::new();
-    for p in &path_comps[root_comps.len()..] {
-        rel.push(p.as_os_str());
-    }
-    Some(rel.to_string_lossy().into_owned())
-}
-
 fn relative_identity_path(root: &Path, path: &Path) -> String {
     relative_path_under_root(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
@@ -2211,6 +2189,20 @@ fn convert_to_placeholder(
             }
         },
     }
+}
+
+/// Whether `path` itself, never what a link names, is a placeholder marked as
+/// in sync. Not being able to see the mark is an error, not "not marked".
+fn is_marked_in_sync(path: &Path) -> Result<bool, String> {
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
+    let attributes = file_attributes(path)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return Ok(false);
+    }
+    let tag = reparse_tag(path)?;
+    // SAFETY: a pure computation on two values.
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, tag) };
+    Ok(state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0)
 }
 
 fn set_in_sync_state(path: &Path, state: CF_IN_SYNC_STATE) -> Result<(), String> {
@@ -3472,11 +3464,8 @@ pub fn register_and_connect_root_for_epoch(
         Ok(count) => count,
         Err(e) => {
             if let Some(connection) = active_connection_for_root(path, &sync_root_id) {
-                let _ = publish_root_status(
-                    connection.connection_key,
-                    path,
-                    provider_status_for_badge_state(SyncBadgeState::Error),
-                );
+                let _ = set_in_sync_state(path, CF_IN_SYNC_STATE_NOT_IN_SYNC);
+                let _ = publish_root_status(connection.connection_key, path, PROVIDER_STATUS_IDLE);
             }
             return Err(format!("packaged placeholder conversion incomplete: {e}"));
         }
@@ -3573,13 +3562,23 @@ fn apply_verified_entries(
 /// Marks `item` as not in sync when it is part of the sync scope of `root`.
 /// `Ok(false)` leaves an excluded, foreign or skipped item alone.
 fn mark_item_pending(root: &Path, item: &Path, root_file_id: i64) -> Result<bool, String> {
+    let filter = CombinedSyncTreeFilter::load(root, None)?;
+    mark_item_pending_in(root, item, root_file_id, &filter)
+}
+
+/// [`mark_item_pending`] with the rules of the sync scope already read.
+fn mark_item_pending_in(
+    root: &Path,
+    item: &Path,
+    root_file_id: i64,
+    filter: &CombinedSyncTreeFilter,
+) -> Result<bool, String> {
     if !ancestors_within_sync_root_are_safe(root, item, root_file_id)? {
         return Ok(false);
     }
     let Some(entry) = classify_tree_entry(root, item, root_file_id, TreeWalkMode::Sync)? else {
         return Ok(false);
     };
-    let filter = CombinedSyncTreeFilter::load(root, None)?;
     if !matches!(
         filter.path_disposition(root, item, entry.is_dir),
         PackagedTreeSyncDisposition::Include
@@ -3588,6 +3587,55 @@ fn mark_item_pending(root: &Path, item: &Path, root_file_id: i64) -> Result<bool
     }
     set_in_sync_state(item, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
     Ok(true)
+}
+
+/// Takes the synced mark off each item a scan of `root` left out and off every
+/// folder around it, below the root: a scan before it may have certified them.
+/// What is not on this disk is passed over, and so is what carries no synced
+/// mark: this runs at every publication, and a mark written again could be a
+/// change the watcher answers with another cycle. A failure only costs the
+/// icon: it is counted and logged. Returns how many marks it took off.
+fn mark_left_out_pending(
+    root: &Path,
+    root_file_id: i64,
+    items: &BTreeSet<PathBuf>,
+    filter: &CombinedSyncTreeFilter,
+    stopped: impl Fn() -> bool,
+) -> usize {
+    let (mut marked, mut failed) = (0usize, 0usize);
+    for item in items {
+        if stopped() {
+            break;
+        }
+        // A name Windows does not accept is not on this disk either.
+        let gone = std::fs::symlink_metadata(item).is_err_and(|e| {
+            use std::io::ErrorKind::{InvalidFilename, NotFound};
+            matches!(e.kind(), NotFound | InvalidFilename)
+        });
+        if gone {
+            continue;
+        }
+        let unmarked = is_marked_in_sync(item).and_then(|in_sync| {
+            Ok(in_sync && mark_item_pending_in(root, item, root_file_id, filter)?)
+        });
+        match unmarked {
+            Ok(true) => {
+                marked += 1;
+                notify_explorer(item);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if failed < 5 {
+                    warn!("Could not mark an item left out as pending: {e}");
+                }
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        warn!("{failed} item(s) left out of {root:?} may keep the synced mark");
+    }
+    marked
 }
 
 /// Marks a synced directory and its root as not in sync.
@@ -3665,11 +3713,7 @@ pub fn update_packaged_directory_state_for_publication(
                         let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
                             Ok(filter) => filter,
                             Err(e) => {
-                                let _ = publish_root_status(
-                                    connection.connection_key,
-                                    &root,
-                                    provider_status_for_badge_state(SyncBadgeState::Error),
-                                );
+                                let _ = set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC);
                                 notify_explorer(&root);
                                 return Err(e);
                             }
@@ -3679,7 +3723,7 @@ pub fn update_packaged_directory_state_for_publication(
                             publish_root_status(
                                 connection.connection_key,
                                 &root,
-                                provider_status_for_badge_state(SyncBadgeState::New),
+                                PROVIDER_STATUS_IDLE,
                             )?;
                             notify_explorer(&root);
                             return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
@@ -3699,7 +3743,7 @@ pub fn update_packaged_directory_state_for_publication(
                             publish_root_status(
                                 connection.connection_key,
                                 &root,
-                                provider_status_for_badge_state(SyncBadgeState::New),
+                                PROVIDER_STATUS_IDLE,
                             )?;
                             notify_explorer(&root);
                             return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
@@ -3712,7 +3756,7 @@ pub fn update_packaged_directory_state_for_publication(
                         publish_root_status(
                             connection.connection_key,
                             &root,
-                            provider_status_for_badge_state(SyncBadgeState::Synced),
+                            PROVIDER_STATUS_IDLE,
                         )?;
                         notify_explorer_item_and_parents(dir, &root);
                         if root != dir {
@@ -3720,41 +3764,44 @@ pub fn update_packaged_directory_state_for_publication(
                         }
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
-                    RootBadgeOutcome::Pending => {
-                        if !scope.verified_entries.is_empty() {
-                            let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
-                            if !filter.fail_closed {
-                                let _ = apply_verified_entries(
-                                    &root,
-                                    root_identity.1,
-                                    &scope.verified_entries,
-                                    &filter,
-                                    stopped,
-                                );
-                            }
+                    RootBadgeOutcome::Pending
+                    | RootBadgeOutcome::Conflict
+                    | RootBadgeOutcome::Error => {
+                        // The root first: it is not synced also when the rules
+                        // for what is in it cannot be read.
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                        publish_root_status(
+                            connection.connection_key,
+                            &root,
+                            PROVIDER_STATUS_IDLE,
+                        )?;
+                        notify_explorer(&root);
+
+                        // What the scans left out, and what a pair still has in
+                        // conflict or in error.
+                        let mut left_out = crate::sync_badge::left_out_but_links();
+                        left_out.extend(crate::cloud_open_items::open_paths(
+                            &crate::saved_enabled_cloud_configs(),
+                        ));
+                        let left_out = with_the_folders_around(&root, &left_out);
+                        let verified =
+                            certifiable_entries(&root, &scope.verified_entries, &left_out);
+                        if verified.is_empty() && left_out.is_empty() {
+                            return Ok(PackagedBadgeCommitOutcome::Applied);
                         }
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                        publish_root_status(
-                            connection.connection_key,
-                            &root,
-                            provider_status_for_badge_state(SyncBadgeState::New),
-                        )?;
-                        notify_explorer(&root);
-                        Ok(PackagedBadgeCommitOutcome::Applied)
-                    }
-                    RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
-                        let effective = if scope.root_outcome == RootBadgeOutcome::Conflict {
-                            SyncBadgeState::Conflict
-                        } else {
-                            SyncBadgeState::Error
+                        let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
+                            Ok(filter) => filter,
+                            Err(e) if verified.is_empty() => {
+                                warn!("What was left out of {root:?} keeps its mark: {e}");
+                                return Ok(PackagedBadgeCommitOutcome::Applied);
+                            }
+                            Err(e) => return Err(e),
                         };
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                        publish_root_status(
-                            connection.connection_key,
-                            &root,
-                            provider_status_for_badge_state(effective),
-                        )?;
-                        notify_explorer(&root);
+                        if !filter.fail_closed {
+                            let id = root_identity.1;
+                            let _ = apply_verified_entries(&root, id, &verified, &filter, stopped);
+                            mark_left_out_pending(&root, id, &left_out, &filter, stopped);
+                        }
                         Ok(PackagedBadgeCommitOutcome::Applied)
                     }
                     RootBadgeOutcome::Unchanged => Ok(PackagedBadgeCommitOutcome::Applied),
@@ -3770,11 +3817,7 @@ pub fn update_packaged_directory_state_for_publication(
                         dir
                     );
                     set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                    publish_root_status(
-                        connection.connection_key,
-                        &root,
-                        provider_status_for_badge_state(SyncBadgeState::New),
-                    )?;
+                    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
                     notify_explorer(&root);
                     Ok(PackagedBadgeCommitOutcome::NeedsReconciliation)
                 }
@@ -3783,11 +3826,7 @@ pub fn update_packaged_directory_state_for_publication(
                 | SyncBadgeState::Conflict
                 | SyncBadgeState::New => {
                     let marked = mark_directory_pending(&root, dir, root_identity.1);
-                    publish_root_status(
-                        connection.connection_key,
-                        &root,
-                        provider_status_for_badge_state(publication.state),
-                    )?;
+                    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
                     if marked? {
                         notify_explorer_item_and_parents(dir, &root);
                     }
@@ -3832,11 +3871,7 @@ pub fn set_packaged_file_state(
         None => path_dir_identity(&root)?,
     };
     let marked = mark_item_pending(&root, path, root_identity.1);
-    publish_root_status(
-        connection.connection_key,
-        &root,
-        provider_status_for_badge_state(state),
-    )?;
+    publish_root_status(connection.connection_key, &root, PROVIDER_STATUS_IDLE)?;
     if marked? {
         notify_explorer_item_and_parents(path, &root);
     }
@@ -3987,6 +4022,19 @@ fn clear_leftover_pin(path: &Path) -> Result<Option<(bool, bool)>, String> {
     Ok(Some((pinned, attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)))
 }
 
+/// Why a folder that is no root of ours keeps all it has: it is in a root of
+/// another program, or Windows could not say whether it is.
+fn why_to_leave(root: Result<Option<SyncRootStandardInfo>, String>) -> Option<String> {
+    match root {
+        Ok(None) => None,
+        Ok(Some(info)) => Some(format!(
+            "it belongs to a sync root of {:?}",
+            info.provider_name
+        )),
+        Err(e) => Some(e),
+    }
+}
+
 /// Clears the Pinned bits a former AeroFTP root left on `folder` when its
 /// registration went away without a restore (an uninstall while paused): with
 /// no root, `CfSetPinState` answers that these are no cloud files. Only that
@@ -3996,19 +4044,9 @@ fn clear_leftover_pin(path: &Path) -> Result<Option<(bool, bool)>, String> {
 /// folder, so an item that fails is counted and logged and never fails the
 /// caller.
 fn clear_leftover_pins(folder: &Path) {
-    match query_sync_root_by_path(folder) {
-        Ok(None) => {}
-        Ok(Some(info)) => {
-            warn!(
-                "Leaving Pinned attributes in {folder:?}: it belongs to a sync root of {:?}",
-                info.provider_name
-            );
-            return;
-        }
-        Err(e) => {
-            warn!("Leaving Pinned attributes in {folder:?}: {e}");
-            return;
-        }
+    if let Some(reason) = why_to_leave(query_sync_root_by_path(folder)) {
+        warn!("Leaving Pinned attributes in {folder:?}: {reason}");
+        return;
     }
     if let Err(e) = ExposedPlaceholders::on_this_thread() {
         warn!("Leaving Pinned attributes in {folder:?}: {e}");
@@ -4064,7 +4102,8 @@ fn clear_leftover_pins(folder: &Path) {
 /// attempt, the Pinned attributes it left are cleared and any leftover
 /// AeroFTP-owned `desktop.ini` is still cleaned up, with its errors propagated
 /// so a retry cannot silently leave residues behind. A folder that is now in a
-/// sync root of another program keeps all it has, our icon file too.
+/// sync root of another program, or for which Windows cannot tell, keeps all it
+/// has, our icon file too.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -4075,11 +4114,8 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     }
     let removed_root = unregister_packaged_if_owned_inner(path)?;
     if !removed_root && path.is_dir() {
-        if let Ok(Some(info)) = query_sync_root_by_path(path) {
-            warn!(
-                "Leaving {path:?} as it is: it belongs to a sync root of {:?}",
-                info.provider_name
-            );
+        if let Some(reason) = why_to_leave(query_sync_root_by_path(path)) {
+            warn!("Leaving {path:?} as it is: {reason}");
             return Ok(());
         }
         clear_leftover_pins(path);
@@ -4317,12 +4353,31 @@ pub fn heal_and_check_crash_on_startup(
 mod windows_tests {
     use super::*;
     use windows::Win32::Storage::CloudFilters::{
-        CfGetPlaceholderStateFromAttributeTag, CfRegisterSyncRoot, CF_HYDRATION_POLICY,
-        CF_HYDRATION_POLICY_FULL, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_PLACEHOLDER_STATE_IN_SYNC,
-        CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
-        CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+        CfRegisterSyncRoot, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
+        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+        CF_SYNC_REGISTRATION,
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+    /// The icon file and the read-only mark went away from a folder whose owner
+    /// Windows had not told.
+    #[test]
+    fn a_folder_windows_cannot_tell_about_keeps_what_it_has() {
+        let theirs = SyncRootStandardInfo {
+            root_file_id: 1,
+            provider_name: "Theirs".into(),
+            provider_version: String::new(),
+            identity: Vec::new(),
+            provider_status: 0,
+        };
+        assert!(why_to_leave(Ok(Some(theirs))).is_some_and(|reason| reason.contains("Theirs")));
+        assert_eq!(
+            why_to_leave(Err("no answer".into())),
+            Some("no answer".into())
+        );
+        assert_eq!(why_to_leave(Ok(None)), None);
+    }
 
     /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
     /// `ARCHIVE` bit is NOT set must normalize `0` to `FILE_ATTRIBUTE_NORMAL`
@@ -5147,13 +5202,7 @@ mod windows_tests {
     }
 
     fn is_marked_in_sync(path: &Path) -> bool {
-        let _exposed = exposed();
-        let attributes = file_attributes(path).unwrap();
-        let tag = reparse_tag(path).unwrap_or(0);
-        // SAFETY: a pure computation on two values.
-        let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, tag) };
-        println!("{path:?}: attributes {attributes:#010x} tag {tag:#010x} state {state:?}");
-        state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0
+        super::is_marked_in_sync(path).unwrap()
     }
 
     /// On a real sync root, a verified file and a verified folder end up in
@@ -5205,6 +5254,216 @@ mod windows_tests {
             std::fs::read(root.join("edited.txt")).unwrap(),
             b"EDITED.txt"
         );
+    }
+
+    /// On a real sync root, a folder that was in sync is no longer so once an
+    /// item in it is left out, at any depth, and neither is the item; what is
+    /// next to them stays in sync, and an item that is not on this disk holds
+    /// nothing up.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_folder_around_an_item_left_out_is_no_longer_in_sync() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("album/deep")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let files = ["album/deep/twice.txt", "album/deep/one.txt"];
+        for name in files {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let _registered = LiveSyncRoot::register(root);
+        let root_id = path_dir_identity(root).unwrap().1;
+        let rules = PackagedExclusionRuleSet {
+            excluded_folders: Vec::new(),
+            exclude_patterns: Vec::new(),
+        };
+        let filter = CombinedSyncTreeFilter {
+            filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
+            fail_closed: false,
+        };
+        let folders = ["album", "album/deep", "other"];
+        for name in folders.into_iter().chain(files) {
+            let entry = VerifiedLocalEntry {
+                relative_path: name.to_string(),
+                is_dir: folders.contains(&name),
+                proof: capture_local_proof(&root.join(name)).unwrap(),
+            };
+            let certified = certify_single_verified_entry(root, root_id, &entry, &filter);
+            assert_eq!(certified, Ok(Some(root.join(name))));
+        }
+        for name in folders.into_iter().chain(files) {
+            assert!(is_marked_in_sync(&root.join(name)), "setup: {name}");
+        }
+
+        let left_out = [
+            root.join("album/deep/twice.txt"),
+            root.join("other-gone/only-on-the-server.txt"),
+            root.join("Sync aborted?"),
+            PathBuf::from(r"C:\elsewhere\twice.txt"),
+        ];
+        let left_out = with_the_folders_around(root, &left_out);
+        // The second time there is no mark left to take off: nothing is written.
+        for taken_off in [3, 0] {
+            let marked = mark_left_out_pending(root, root_id, &left_out, &filter, || false);
+            assert_eq!(marked, taken_off);
+            for (name, in_sync) in [
+                ("album", false),
+                ("album/deep", false),
+                ("album/deep/twice.txt", false),
+                ("album/deep/one.txt", true),
+                ("other", true),
+            ] {
+                assert_eq!(is_marked_in_sync(&root.join(name)), in_sync, "{name}");
+            }
+        }
+    }
+
+    /// On a connected root, a cycle that ended with a conflict or an error
+    /// still marks the files it verified and takes the mark off what was left
+    /// out, as one with work left does. A folder that holds a file in conflict
+    /// or in error gets no mark, though it was verified, until the file is
+    /// closed. When the rules cannot be read, only the root is told: it is not
+    /// synced.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_conflict_or_an_error_does_not_hold_back_the_other_marks() {
+        use crate::cloud_service::baseline_tests::{aerocloud_config, with_isolated_index};
+        struct Cleanup<'a>(&'a Path);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                crate::sync_badge::set_left_out(None, self.0, std::iter::empty());
+                if let Err(e) = disable_and_unregister_packaged_root(self.0) {
+                    eprintln!("cleanup: {e}");
+                }
+            }
+        }
+        with_isolated_index(async {
+            let dir = live_cloud_files_dir();
+            let root = dir.path();
+            for folder in ["album", "both", "refused"] {
+                std::fs::create_dir(root.join(folder)).unwrap();
+            }
+            for name in [
+                "verified.txt",
+                "album/twice.txt",
+                "both/c.txt",
+                "refused/e.txt",
+            ] {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+            let config = aerocloud_config(root, "/r", "live");
+            crate::cloud_config::save_cloud_config(&config).unwrap();
+            let ended_with = |errors: &[&str], conflicts: &[&str]| {
+                let result = crate::cloud_service::SyncOperationResult {
+                    uploaded: 0,
+                    downloaded: 0,
+                    deleted: 0,
+                    skipped: 0,
+                    skipped_details: Vec::new(),
+                    conflicts: conflicts.len() as u32,
+                    errors: errors.iter().map(|e| e.to_string()).collect(),
+                    duration_secs: 0,
+                    file_details: Vec::new(),
+                };
+                let conflicts = conflicts.iter().map(|c| c.to_string()).collect();
+                let paths = HashSet::from(["refused/e.txt"]);
+                crate::cloud_open_items::record(
+                    &config,
+                    &result,
+                    &paths,
+                    &[],
+                    conflicts,
+                    true,
+                    true,
+                );
+            };
+            ended_with(&["refused/e.txt: permission denied"], &["both/c.txt"]);
+            let epoch = Some(crate::sync_badge::current_packaged_stop_epoch_barrier() + 1);
+            let _cleanup = Cleanup(root);
+            register_and_connect_root_for_epoch(root, None, "live marks", epoch, || true).unwrap();
+            crate::sync_badge::set_left_out(None, root, ["album/twice.txt"].into_iter());
+
+            let publish = |root_outcome, state| {
+                let verified = ["verified.txt", "both", "refused"].map(|name| {
+                    let path = root.join(name);
+                    VerifiedLocalEntry {
+                        relative_path: name.to_string(),
+                        is_dir: path.is_dir(),
+                        proof: capture_local_proof(&path).unwrap(),
+                    }
+                });
+                let scope = PackagedSyncScopeSnapshot {
+                    rule_sets: vec![PackagedExclusionRuleSet {
+                        excluded_folders: Vec::new(),
+                        exclude_patterns: Vec::new(),
+                    }],
+                    aeroignore_snapshots: Vec::new(),
+                    verified_entries: verified.to_vec(),
+                    root_outcome,
+                };
+                let publication =
+                    crate::sync_badge::store_packaged_publication(root, state, epoch, Some(scope))
+                        .expect("setup: published");
+                update_packaged_directory_state_for_publication(root, &publication)
+            };
+            let marks = || {
+                ["verified.txt", "album", "album/twice.txt"]
+                    .map(|name| is_marked_in_sync(&root.join(name)))
+            };
+            // The mark of the root, which is what Explorer shows of it.
+            let root_in_sync = || is_marked_in_sync(root);
+            // The folder and the file in conflict, the folder and the file in error.
+            let open = || {
+                ["both", "both/c.txt", "refused", "refused/e.txt"]
+                    .map(|name| is_marked_in_sync(&root.join(name)))
+            };
+            let before = |marks: [(&str, CF_IN_SYNC_STATE); 5]| {
+                for (name, state) in marks {
+                    set_in_sync_state(&root.join(name), state).unwrap();
+                }
+            };
+            for (outcome, state) in [
+                (RootBadgeOutcome::Pending, SyncBadgeState::New),
+                (RootBadgeOutcome::Conflict, SyncBadgeState::Conflict),
+                (RootBadgeOutcome::Error, SyncBadgeState::Error),
+            ] {
+                before([
+                    ("verified.txt", CF_IN_SYNC_STATE_NOT_IN_SYNC),
+                    ("album", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("album/twice.txt", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("both/c.txt", CF_IN_SYNC_STATE_IN_SYNC),
+                    ("refused", CF_IN_SYNC_STATE_IN_SYNC),
+                ]);
+                assert_eq!(marks(), [false, true, true], "setup: {outcome:?}");
+                set_in_sync_state(root, CF_IN_SYNC_STATE_IN_SYNC).unwrap();
+                assert!(root_in_sync(), "setup: {outcome:?}: the root");
+                let published = publish(outcome, state);
+                assert_eq!(published, Ok(PackagedBadgeCommitOutcome::Applied));
+                assert_eq!(marks(), [true, false, false], "{outcome:?}");
+                assert_eq!(open(), [false; 4], "{outcome:?}");
+                assert!(!root_in_sync(), "{outcome:?}: the root");
+            }
+
+            // Closed by a full cycle: the folders get the mark again.
+            ended_with(&[], &[]);
+            publish(RootBadgeOutcome::Error, SyncBadgeState::Error).unwrap();
+            assert_eq!(open(), [true, false, true, false], "closed");
+
+            // The rules cannot be read, also at the end of a cycle that synced all.
+            let pairs = crate::cloud_pairs::get_pairs_path();
+            std::fs::write(&pairs, b"{ cut").unwrap();
+            for (outcome, state) in [
+                (RootBadgeOutcome::Pending, SyncBadgeState::New),
+                (RootBadgeOutcome::Conflict, SyncBadgeState::Conflict),
+                (RootBadgeOutcome::Synced, SyncBadgeState::Synced),
+            ] {
+                set_in_sync_state(root, CF_IN_SYNC_STATE_IN_SYNC).unwrap();
+                assert!(root_in_sync(), "setup: {outcome:?}: no rules");
+                assert!(publish(outcome, state).is_err(), "{outcome:?}: no rules");
+                assert!(!root_in_sync(), "{outcome:?}: no rules");
+            }
+            std::fs::remove_file(&pairs).unwrap();
+        });
     }
 
     /// On a real sync root, what the rules leave out carries Windows' excluded

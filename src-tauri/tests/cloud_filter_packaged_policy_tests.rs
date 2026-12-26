@@ -8,15 +8,6 @@
 //!
 //! The library crate is named `ftp_client_gui_lib` (the `[lib]` name in
 //! `src-tauri/Cargo.toml`; the package name `aeroftp` is not the import path).
-//!
-//! Known gap, by construction: `provider_status_for_badge_state` takes
-//! `crate::sync_badge::SyncBadgeState`, but `mod sync_badge;` is private in
-//! `src/lib.rs` and nothing re-exports `SyncBadgeState`, so an integration
-//! test cannot name or construct the argument type and cannot call that
-//! function. The six-variant mapping is pinned today by the in-crate unit
-//! test `badge_states_map_to_provider_statuses` in
-//! `cloud_filter_packaged_policy.rs`; changing the declaration to
-//! `pub mod sync_badge;` would let this file pin it from outside as well.
 
 use ftp_client_gui_lib::cloud_filter_packaged_policy::{
     build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions,

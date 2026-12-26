@@ -14,9 +14,10 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
 7. The heaviest Linux builds (coverage in cli-smoke.yml, linux-validate in
-   build.yml, check and lane3 in aerorsync-protocol.yml, check in
-   proton-native.yml, integration in delta-sync-integration.yml) run under
-   with-memory-cap.sh, the clippy of the two check jobs included. Coverage
+   build.yml, check, lane3 and deflate-oracle in aerorsync-protocol.yml, check
+   in proton-native.yml, integration in delta-sync-integration.yml,
+   listing-timeout in ftp-mlsd.yml, telemetry in nightly-telemetry.yml) run
+   under with-memory-cap.sh, the clippy of three of them included. Coverage
    keeps the guard's floor on available memory, and every job but
    linux-validate keeps its 12G of extra swap.
 
@@ -1378,9 +1379,10 @@ class TestMemoryCapPolicy(unittest.TestCase):
     CAP = "../.github/scripts/with-memory-cap.sh "
     # Per workflow and job: the capped steps with their commands, the last one
     # building the tests; its RUSTFLAGS; the start of the command of each step
-    # that runs what it built; the steps that build other test binaries. A job
-    # whose steps have their own budget has it here in minutes; the others stop
-    # at the job deadline.
+    # that runs what it built; the scripts that run it out of this file's sight,
+    # with the command of their step; the steps that build other test binaries. A
+    # job whose steps have their own budget has it here in minutes; the others
+    # stop at the job deadline.
     CAPPED_JOBS = {
         ("aerorsync-protocol.yml", "check"): {
             "capped": {
@@ -1401,6 +1403,44 @@ class TestMemoryCapPolicy(unittest.TestCase):
                 "Run the real-rsync lane (checksum matrix, upload + download)":
                     "cargo test --features aerorsync --lib aerorsync::live_tests -- ",
             },
+        },
+        ("aerorsync-protocol.yml", "deflate-oracle"): {
+            "capped": {
+                "Compile the oracle and the live tests": [
+                    DEADLINE + CAP + "cargo test --features aerorsync --lib --no-run",
+                ],
+            },
+            "runs": {
+                "Native delta against rsync 3.1.3 (no negotiated strings)":
+                    "cargo test --features aerorsync --lib \"aerorsync::live_tests::$t\" -- ",
+            },
+            "scripts": {
+                "Capture and verify rsync 3.1.3 zlibx tokens": (
+                    "../../../../scripts/before-job-deadline.sh ./run_deflate_rsync_capture.sh",
+                    "src-tauri/src/aerorsync/capture/run_deflate_rsync_capture.sh",
+                    "cargo test --features aerorsync --lib rsync_3_1_3_deflate_byte_oracle_matches_real_wire_decoder -- ",
+                ),
+            },
+        },
+        ("ftp-mlsd.yml", "listing-timeout"): {
+            "capped": {"Compile the listing test": [CAP + "cargo test --lib --no-run"]},
+            "minutes": 40,
+            "runs": {
+                "The session must not survive a timed-out listing":
+                    "cargo test --lib providers::ftp::live_listing_timeout -- ",
+            },
+        },
+        ("nightly-telemetry.yml", "telemetry"): {
+            "capped": {
+                "Clippy (deny warnings)": [CAP + "cargo clippy --all-targets -- -D warnings"],
+                "Compile the unit tests": [CAP + "cargo test --lib --no-run"],
+            },
+            "minutes": 40,
+            "runs": {
+                "DAG telemetry suites (deterministic, no WAN)": "cargo test --lib transfer_dag -- ",
+                "Process resource sampler suite": "cargo test --lib proc_stats -- ",
+            },
+            "other_tests": ["Local telemetry benchmark cell (emits JSON)"],
         },
         ("proton-native.yml", "check"): {
             "capped": {
@@ -1487,6 +1527,14 @@ class TestMemoryCapPolicy(unittest.TestCase):
             self.assertEqual(step["run"].count("cargo test"), 1)
             start = command if minutes else self.DEADLINE + command
             self.assertTrue(any(c.startswith(start) for c in shell_commands(step["run"])), f"{step_name}: {start}")
+        for step_name, (command, script, test) in spec.get("scripts", {}).items():
+            step = find_parsed_step(steps, step_name, source)
+            self.assertEqual(shell_commands(step["run"]), [command])
+            self.assertLess(steps.index(find_parsed_step(steps, build, source)), steps.index(step))
+            self.assertNotIn("RUSTFLAGS", step.get("env", {}))
+            builds = [c for c in shell_commands((REPO_ROOT / script).read_text(encoding="utf-8")) if "cargo " in c]
+            self.assertEqual(len(builds), 1, f"{script}: {builds}")
+            self.assertIn(" " + test, " " + builds[0])
 
     def assert_each_change_is_rejected(self, check, text, changes):
         check(text)
@@ -1612,6 +1660,8 @@ class TestMemoryCapPolicy(unittest.TestCase):
                 if spec.get("flags"):
                     line = f"          RUSTFLAGS: '{spec['flags']}'\n"
                     changes[f"no flag in: {run_name}"] = (rest, rest.replace(line, "", 1))
+            for run_name, (command, _, _) in spec.get("scripts", {}).items():
+                changes[f"no deadline: {run_name}"] = (command, command.split(" ", 1)[1])
             if spec.get("flags"):
                 changes["build without the flag"] = (
                     whole, whole.replace(f"        env:\n          RUSTFLAGS: '{spec['flags']}'\n", ""))

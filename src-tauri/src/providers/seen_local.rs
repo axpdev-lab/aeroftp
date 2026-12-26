@@ -7,6 +7,13 @@
 //! before its file takes the name. When the place holds another file than the one
 //! seen, that file stays, the download fails and the next comparison decides.
 //!
+//! A two-way sync that takes the copy of the server only because it is the newer
+//! one states that too ([`Compared::taken_as_newer`]). An upload that was cut leaves
+//! the first part of the file on the server, dated now: the next comparison read
+//! it as the newer copy, and it replaced the whole file. With that statement
+//! [`Publication`] looks at the finished download as well, and keeps the local
+//! file when the download is only its beginning.
+//!
 //! A statement counts until its owner drops it, and no sooner than the rename that
 //! was already asked for by then ([`Publication`]). A rename that failed leaves it
 //! as it was, so the retry is asked the same question. After one that ran, every
@@ -25,20 +32,22 @@
 //! the `rsync` program of the system) asks only before it starts, nothing is asked
 //! in the instant between the question and the rename, and a file of the same size
 //! written over the downloaded one in the instant its writer closes it passes for
-//! that one.
+//! that one. The first kind has no finished file to look at either, so in place
+//! (`--inplace`) a cut upload still replaces the file. In a compressed folder the
+//! content itself shows the cut, and `compress_overlay_provider` refuses it.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
 /// The text of a refusal. It holds none of the words a retry looks for.
-pub const CHANGED: &str =
-    "the local file is not the one the comparison saw, so it was kept and nothing replaced it";
+pub const CHANGED: &str = "the local file was kept: it is not the one the comparison saw, or the server copy is only its beginning";
 
 /// The state of a destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +72,9 @@ pub struct SeenLocalParam {
     /// See [`Compared`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found_as: Option<String>,
+    /// See [`Compared::taken_as_newer`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_newer: bool,
 }
 
 impl From<SeenLocalParam> for Compared {
@@ -77,6 +89,7 @@ impl From<SeenLocalParam> for Compared {
         Compared {
             seen,
             found_as: param.found_as,
+            server_newer: param.server_newer,
         }
     }
 }
@@ -90,6 +103,7 @@ pub struct Compared {
     seen: SeenLocal,
     /// The other spelling, relative to the folder that was compared.
     found_as: Option<String>,
+    server_newer: bool,
 }
 
 impl From<SeenLocal> for Compared {
@@ -97,11 +111,19 @@ impl From<SeenLocal> for Compared {
         Compared {
             seen,
             found_as: None,
+            server_newer: false,
         }
     }
 }
 
 impl Compared {
+    /// `newer`: the server's copy was taken only because it is the newer one, in a
+    /// sync that goes both ways. Not when the user said that the server wins.
+    pub fn taken_as_newer(mut self, newer: bool) -> Self {
+        self.server_newer = newer;
+        self
+    }
+
     fn at(&self, path: &Path) -> SeenLocal {
         let elsewhere = self.found_as.as_deref().is_some_and(|name| {
             !respelled(path, name)
@@ -263,6 +285,7 @@ impl<'a> ScannedLocals<'a> {
         Compared {
             seen: SeenLocal::from_scan(other.and_then(|name| self.exact.get(name).copied())),
             found_as: other.map(str::to_string),
+            server_newer: false,
         }
     }
 }
@@ -270,6 +293,9 @@ impl<'a> ScannedLocals<'a> {
 struct Entry {
     owner: u64,
     seen: SeenLocal,
+    /// See [`Compared::taken_as_newer`]. It is about the file that was compared,
+    /// so it ends when a download replaces that one or writes on it.
+    server_newer: bool,
     refused: bool,
     /// A download has opened the file itself to write in it.
     written: bool,
@@ -327,11 +353,13 @@ pub fn expect(path: &Path, seen: impl Into<Compared>) -> Expectation {
     #[cfg(feature = "aerorsync")]
     crate::aerorsync::streaming_writer::set_publish_gate(gate);
     let path = key(path);
-    let seen = seen.into().at(&path);
+    let compared = seen.into();
+    let (seen, server_newer) = (compared.at(&path), compared.server_newer);
     let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
     register().entry(path.clone()).or_default().push(Entry {
         owner,
         seen,
+        server_newer,
         refused: false,
         written: false,
         arrived: false,
@@ -398,6 +426,47 @@ fn check_for(path: &Path, owners: &[u64]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the file at `written` is shorter than the one at `path` and equal to
+/// its first bytes, none included: what a cut upload of `path` leaves. A file
+/// that cannot be read counts as one, since nothing shows that it is not. An
+/// empty place, or something that is not a file, has nothing to compare.
+pub(crate) fn is_only_its_beginning(written: &Path, path: &Path) -> bool {
+    let compared = || -> std::io::Result<bool> {
+        let whole = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // A link the server sent is not the content of a file.
+        let part = std::fs::symlink_metadata(written)?;
+        if !whole.is_file() || !part.is_file() || part.len() >= whole.len() {
+            return Ok(false);
+        }
+        let mut part = std::fs::File::open(written)?;
+        let mut whole = std::fs::File::open(path)?;
+        let (mut left, mut right) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+        loop {
+            let read = match part.read(&mut left) {
+                Ok(0) => return Ok(true),
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            whole.read_exact(&mut right[..read])?;
+            if left[..read] != right[..read] {
+                return Ok(false);
+            }
+        }
+    };
+    compared().unwrap_or_else(|error| {
+        log::warn!(
+            "[seen-local] {}: not compared with its download: {error}",
+            path.display()
+        );
+        true
+    })
+}
+
 /// For a step that takes away the file at `path` (a delete, a move to the backup
 /// folder) and knows itself what the comparison `seen` there: nothing is stated.
 pub(crate) fn unchanged(path: &Path, seen: Compared) -> std::io::Result<()> {
@@ -453,6 +522,24 @@ impl Publication {
         self.replace(written, || std::fs::rename(written, &self.path), close)
     }
 
+    /// Refuses the finished download at `written` when a statement took it for the
+    /// newer copy and it is only the beginning of the file it would replace.
+    fn not_a_cut_copy(&self, written: &Path, key: &Path) -> std::io::Result<()> {
+        let asks = |entry: &Entry| {
+            entry.server_newer && (!entry.over || self.owners.contains(&entry.owner))
+        };
+        let asked = register()
+            .get(key)
+            .is_some_and(|entries| entries.iter().any(asks));
+        if !asked || !is_only_its_beginning(written, &self.path) {
+            return Ok(());
+        }
+        for entry in register().get_mut(key).into_iter().flatten() {
+            entry.refused |= asks(entry);
+        }
+        Err(refuse(&self.path))
+    }
+
     /// The question, then `act`, which moves `written` to the name. From then on
     /// every statement there is about that file. It is read here, not where a
     /// later step finds it: by then the user may have saved another. Then `close`:
@@ -464,6 +551,9 @@ impl Publication {
         close: impl FnOnce(),
     ) -> std::io::Result<()> {
         let key = key(&self.path);
+        self.not_a_cut_copy(written, &key)?;
+        // Asked last: the reading above leaves time to save the file.
+        check_for(&self.path, &self.owners)?;
         if !register().contains_key(&key) {
             act()?;
             close();
@@ -508,6 +598,7 @@ impl Drop for Publication {
 impl Entry {
     fn arrives(&mut self, seen: SeenLocal) {
         self.seen = seen;
+        self.server_newer = false;
         self.arrived = true;
         self.refused = false;
         self.written = false;
@@ -684,6 +775,7 @@ pub fn written_in_place(path: &Path) {
     for entry in register().get_mut(&key(path)).into_iter().flatten() {
         entry.written = true;
         entry.arrived = false;
+        entry.server_newer = false;
     }
 }
 
@@ -1161,6 +1253,7 @@ mod tests {
         let seen = |size, found_as: Option<&str>| Compared {
             seen: SeenLocal::from_scan(Some((size, date))),
             found_as: found_as.map(str::to_string),
+            server_newer: false,
         };
         for (path, expected) in [
             ("Docs/Foo.txt", seen(1, None)),
@@ -1214,6 +1307,7 @@ mod tests {
             size: Some(3),
             modified_ms: Some(DAY_MS),
             found_as: Some("Docs/Foo.txt".to_string()),
+            server_newer: false,
         }
         .into();
         assert_eq!(scanned.at("Docs/foo.txt"), from_the_page);
@@ -1237,6 +1331,7 @@ mod tests {
             let compared = Compared {
                 seen: file(3, DAY_MS),
                 found_as: Some(odd.to_string()),
+                server_newer: false,
             };
             assert_eq!(
                 compared.at(Path::new("/x/foo.txt")),
@@ -1618,6 +1713,97 @@ mod tests {
             unchanged(&path, file(3, DAY_MS).into()).is_ok(),
             "already gone"
         );
+    }
+
+    /// A download taken only because the server's copy is the newer one.
+    fn newer(seen: SeenLocal) -> Compared {
+        Compared::from(seen).taken_as_newer(true)
+    }
+
+    /// A cut upload leaves the first part of the file on the server, dated now.
+    /// Taken as the newer copy it is refused every time it comes down, empty or
+    /// not; a shorter file with other content is a change made there.
+    #[test]
+    fn the_beginning_of_the_local_file_never_replaces_it_as_the_newer_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let new = dir.path().join("a.bin.part");
+        // More than one block of the comparison.
+        let whole: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        write_dated(&path, &whole, DAY_MS);
+        let seen = file(whole.len() as u64, DAY_MS);
+        for cut in [0, 1, 256 * 1024, 400_000, whole.len() - 1] {
+            std::fs::write(&new, &whole[..cut]).unwrap();
+            let held = expect(&path, newer(seen));
+            for time in ["first", "next"] {
+                let refused = publish(&new, &path).expect_err("the partial took its place");
+                assert_eq!(refused.to_string(), CHANGED, "{cut} bytes, {time} time");
+            }
+            assert!(was_refused(&path), "{cut} bytes: another attempt would run");
+            assert!(std::fs::read(&path).unwrap() == whole, "{cut} bytes");
+            drop(held);
+            let _held = expect(&path, seen);
+            publish(&new, &path).expect("asked for");
+            assert_eq!(std::fs::read(&path).unwrap().len(), cut, "asked for");
+            write_dated(&path, &whole, DAY_MS);
+        }
+
+        let mut other = whole[..400_000].to_vec();
+        other[399_999] ^= 1;
+        let mut longer = whole.clone();
+        longer.push(0);
+        for (case, bytes) in [("shorter", &other), ("same", &whole), ("longer", &longer)] {
+            std::fs::write(&new, bytes).unwrap();
+            let _held = expect(&path, newer(seen));
+            assert!(publish(&new, &path).is_ok(), "{case}: not a cut upload");
+            // What a repair writes over the download is not asked about again.
+            std::fs::write(&new, &bytes[..1]).unwrap();
+            assert!(publish(&new, &path).is_ok(), "{case}: its repair");
+            write_dated(&path, &whole, DAY_MS);
+        }
+        let _held = expect(&path, newer(seen));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&new, b"").unwrap();
+        assert!(publish(&new, &path).is_ok(), "nothing to lose");
+    }
+
+    #[test]
+    fn a_download_that_cannot_be_compared_does_not_replace_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"abc", DAY_MS);
+        let _held = expect(&path, newer(file(3, DAY_MS)));
+        let refused = publish(&dir.path().join("missing"), &path).unwrap_err();
+        assert_eq!(refused.to_string(), CHANGED);
+        assert!(was_refused(&path));
+    }
+
+    /// The writers of the downloads, each through its own end.
+    #[tokio::test]
+    async fn the_writers_keep_the_file_their_download_only_begins() {
+        use crate::providers::atomic_write::AtomicFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write_dated(&path, b"the whole file", DAY_MS);
+        let _held = expect(&path, newer(file(14, DAY_MS)));
+        let mut writer = AtomicFile::new(path.to_str().unwrap()).await.unwrap();
+        writer.write_all(b"the whole").await.unwrap();
+        let kept = writer.commit().await.unwrap_err();
+        assert_eq!(kept.to_string(), CHANGED);
+        #[cfg(feature = "aerorsync")]
+        {
+            use crate::aerorsync::streaming_writer::{write_atomic_chunked, StreamingAtomicWriter};
+            use tokio::io::AsyncWriteExt;
+            let mut writer = StreamingAtomicWriter::new(&path).await.unwrap();
+            writer.write_all(b"the whole").await.unwrap();
+            let kept = writer.finalize(None, None, None, None, false).await;
+            assert!(format!("{:?}", kept.unwrap_err()).contains(CHANGED));
+            let kept = write_atomic_chunked(&path, b"the whole", 1024, None, None, None).await;
+            assert!(format!("{:?}", kept.unwrap_err()).contains(CHANGED));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"the whole file");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 1, "a temporary was left");
     }
 
     #[test]

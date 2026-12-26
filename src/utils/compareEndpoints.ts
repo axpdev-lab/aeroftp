@@ -46,6 +46,8 @@ export interface CompareInputEntry {
 
 export interface CompareResultEntry {
     baselineKey?: string;
+    /** The sync index holds both sides from an earlier sync, so a newer side is the only one that changed since. */
+    previouslySynced?: boolean;
     recoveryFenceTokens?: string[];
     leftRelativePath?: string;
     rightRelativePath?: string;

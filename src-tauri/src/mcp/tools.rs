@@ -116,7 +116,7 @@ pub fn tool_definitions() -> Vec<McpToolDef> {
                 "local_dir": { "type": "string", "description": "Local directory to compare" },
                 "remote_dir": { "type": "string", "description": "Remote directory to compare" },
                 "one_way": { "type": "boolean", "description": "Skip remote-only entries (default: false)" },
-                "checksum": { "type": "boolean", "description": "Compute SHA-256 locally and request server-side checksum when supported (default: false). Falls back to size-only comparison when unsupported." },
+                "checksum": { "type": "boolean", "description": "Compute SHA-256 locally and request server-side checksum when supported (default: false). A file without a SHA-256 on both sides falls back to size-only comparison; `checksum_unverifiable` in the result, present when checksum=true, counts the files matched that way, whose content was not verified." },
                 "exclude": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -211,14 +211,14 @@ pub fn tool_definitions() -> Vec<McpToolDef> {
         },
         McpToolDef {
             name: "aeroftp_edit",
-            description: "Find-and-replace on a remote UTF-8 text file without downloading it locally. Replaces all occurrences by default, or only the first when `first=true`. Returns the number of replacements and bytes before/after. If no match is found, the file is NOT re-uploaded (no-op). Rejects binary files, files larger than 10 MB, and directories. On a server that cannot replace a file in one step the edit is refused and nothing is written. Where that server's replace sets the previous file aside (MEGA through the native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV), `allow_non_atomic` true accepts it: the previous file is set aside, the new one is moved into its place, and the old one is then deleted.",
+            description: "Find-and-replace on a remote UTF-8 text file without downloading it locally. Replaces all occurrences by default, or only the first when `first=true`. Returns the number of replacements and bytes before/after. If no match is found, the file is NOT re-uploaded (no-op). Rejects binary files, files larger than 10 MB, and directories. On a server that cannot replace a file in one step the edit is refused and nothing is written. Where that server's replace sets the previous file aside (MEGA through the native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV), `allow_non_atomic` true accepts it: the previous file is set aside, the new one is moved into its place, and the old one is then deleted.",
             input_schema: json!({ "type": "object", "properties": {
                 "server": { "type": "string", "description": "Server name or ID" },
                 "path": { "type": "string", "description": "Remote file path (UTF-8 text)" },
                 "find": { "type": "string", "description": "Literal string to search for (not a regex)" },
                 "replace": { "type": "string", "description": "Replacement string" },
                 "first": { "type": "boolean", "description": "Replace only the first occurrence (default: false: replace all)" },
-                "allow_non_atomic": { "type": "boolean", "description": "Only for a server whose replace sets the previous file aside (MEGA through the native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV): when true, the previous file is set aside, the new one is moved into its place, and the old one is then deleted, with a short moment with no file. Default: false, which refuses the edit there and writes nothing. Any other server that cannot replace a file in one step refuses the edit either way." }
+                "allow_non_atomic": { "type": "boolean", "description": "Only for a server whose replace sets the previous file aside (MEGA through the native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV): when true, the previous file is set aside, the new one is moved into its place, and the old one is then deleted, with a short moment with no file. Default: false, which refuses the edit there and writes nothing. Any other server that cannot replace a file in one step refuses the edit either way." }
             }, "required": ["server", "path", "find", "replace"] }),
             category: RateCategory::Mutative,
         },
@@ -1418,7 +1418,7 @@ pub async fn execute_tool(
                         );
                     }
                     let diff = compare_trees(&locals, &remotes, one_way);
-                    let payload = if summary_only {
+                    let mut payload = if summary_only {
                         // Skip the per-entry arrays entirely. Agents call
                         // check_tree on large scopes (thousands of files) just
                         // to get the drift counters; the arrays push the
@@ -1537,6 +1537,10 @@ pub async fn execute_tool(
                         }
                         payload
                     };
+                    if checksum {
+                        payload["checksum_unverifiable"] =
+                            diff.checksum_unverifiable_count().into();
+                    }
                     // Release the provider lock and pool Arc BEFORE invalidate
                     // so the pool sees `strong_count == 1` and actually closes
                     // the underlying socket on the detached disconnect.
@@ -4284,6 +4288,11 @@ mod tests {
                 "description must name `{needle}`; was: {desc}"
             );
         }
+        let checksum = &t.input_schema["properties"]["checksum"]["description"];
+        assert!(
+            checksum.to_string().contains("checksum_unverifiable"),
+            "the size-only fallback of a checksum check must name its key; was: {checksum}"
+        );
     }
 
     /// A tree with many symbolic links must not turn the `sync_tree` result into

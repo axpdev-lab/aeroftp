@@ -1204,6 +1204,48 @@ async fn a_file_changed_on_both_sides_is_a_conflict_not_an_upload() {
     assert_eq!(saved.files["doc.txt"].size, 2, "the baseline stays");
 }
 
+/// The panel keeps the conflicts of each pair from what the event names: the
+/// files, whether the cycle went through the whole pair, and the pair in the
+/// form `pairOfScope` and `isScopeOf` read in `CloudPanel.tsx`.
+#[tokio::test]
+async fn the_event_of_a_cycle_names_its_conflicts_and_its_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let config = CloudConfig {
+        server_profile: "nas".to_string(),
+        ..pair(root.path())
+    };
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "doc.txt", b"v1");
+    synced(&mut index, &remote, root.path(), "fine.txt", b"v1");
+    std::fs::write(root.path().join("doc.txt"), b"local edit").unwrap();
+    std::fs::write(root.path().join("fine.txt"), b"local edit").unwrap();
+    remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let plan = work(prep(&config, &index, &["doc.txt", "fine.txt"]));
+    let (run, _) = svc
+        .execute_incremental(&mut remote, plan, None)
+        .await
+        .expect("the pass runs");
+    let (result, _) = done(run);
+    assert_eq!((result.conflicts, result.uploaded), (1, 1));
+
+    let quick = svc.cycle_payload(&config, &result, false, false, &[]).await;
+    assert_eq!(quick["conflict_paths"], serde_json::json!(["doc.txt"]));
+    assert_eq!(quick["conflicts_complete"], false);
+    assert_eq!(quick["file_details"][0]["path"], "fine.txt");
+    let scope: serde_json::Value =
+        serde_json::from_str(quick["review_scope"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        scope,
+        serde_json::json!([null, "nas", root.path(), "/remote"])
+    );
+    let full = svc.cycle_payload(&config, &result, true, true, &[]).await;
+    assert_eq!(full["conflicts_complete"], true);
+}
+
 #[tokio::test]
 async fn one_way_update_incremental_bulk_keeps_newer_files_and_propagates_deletes() {
     for bulk in [false, true] {
@@ -3888,6 +3930,7 @@ async fn a_new_twin_of_a_mapped_implicit_parent_waits_for_the_full_scan() {
     .await;
     let (result, _) = done(run);
     assert_eq!(result.skipped, 1);
+    assert!(result.skipped_details[0].deferred);
     assert_eq!(result.uploaded, 0);
     assert_eq!(
         remote.state().files["/remote/café/new.txt"].0,
@@ -8078,5 +8121,143 @@ fn a_chosen_folder_that_ends_with_a_slash_names_the_same_objects() {
             assert_eq!(state.downloads.len(), 2, "{chosen}: nothing comes again");
             assert_eq!(state.uploads, [inner], "{chosen}");
         }
+    });
+}
+
+/// The panel reads the open conflicts from here after a restart: a full cycle
+/// records the one it leaves, and the next one that no longer finds it takes
+/// the file away.
+#[test]
+fn a_conflict_left_open_is_recorded_until_a_full_cycle_no_longer_finds_it() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            setup_id: Some("one".to_string()),
+            ..pair(root.path())
+        };
+        let doc = root.path().join("doc.txt");
+        let mut remote = MemRemote::new();
+        remote.put("/remote/doc.txt", b"v1", SYNCED_AT);
+        for (step, conflicts) in [("synced", 0), ("changed on both sides", 1), ("settled", 0)] {
+            if conflicts == 1 {
+                std::fs::write(&doc, b"local edit").unwrap();
+                set_mtime(&doc, SYNCED_AT + 300);
+                remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+            } else if step == "settled" {
+                std::fs::write(&doc, b"remote edit!").unwrap();
+                set_mtime(&doc, SYNCED_AT + 500);
+            }
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let result = svc.perform_full_sync_with_provider(&mut remote).await;
+            let result = result.unwrap();
+            assert!(result.errors.is_empty(), "{step}: {:?}", result.errors);
+            assert_eq!(result.conflicts, conflicts, "{step}");
+            let open = crate::cloud_open_items::load(&config).conflicts;
+            let expected: &[&str] = if conflicts == 1 { &["doc.txt"] } else { &[] };
+            assert!(open.iter().eq(expected), "{step}: {open:?}");
+            // This pair's file alone: tests that run meanwhile write theirs here.
+            let file = crate::cloud_open_items::file_of(&config).unwrap();
+            assert_eq!(file.exists(), conflicts == 1, "{step}: its file");
+        }
+    });
+}
+
+/// A conflict settled by hand moves nothing: the quick pass that reads the file
+/// and finds it the same on both sides, or gone from both, closes it. One it
+/// finds different, or cannot read, stays open, and so does its error.
+#[test]
+fn a_quick_pass_closes_a_conflict_only_when_it_reads_the_two_sides_the_same() {
+    with_isolated_index(async {
+        for gone in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = pair(root.path());
+            let doc = root.path().join("doc.txt");
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            synced(&mut index, &remote, root.path(), "doc.txt", b"v1");
+            synced(&mut index, &remote, root.path(), "other.txt", b"v1");
+            remote.put("/remote/doc.txt", b"remote edit!", SYNCED_AT + 500);
+            let write = |bytes: &[u8], at: i64| {
+                std::fs::write(&doc, bytes).unwrap();
+                set_mtime(&doc, SYNCED_AT + at);
+            };
+            let open = || crate::cloud_open_items::load(&config);
+            let conflicts = || open().conflicts.into_iter().collect::<Vec<_>>();
+
+            for (bytes, at) in [(&b"local edit"[..], 300), (&b"another edit"[..], 400)] {
+                write(bytes, at);
+                let plan = work(prep(&config, &index, &["doc.txt"]));
+                let (run, _) = execute(&config, plan, &mut remote, None).await;
+                assert_eq!(done(run).0.conflicts, 1);
+                assert_eq!(conflicts(), ["doc.txt"], "still different");
+            }
+
+            if gone {
+                std::fs::remove_file(&doc).unwrap();
+                remote.state().files.remove("/remote/doc.txt");
+            } else {
+                write(b"remote edit!", 500);
+            }
+            let unreadable = "/remote/doc.txt".to_string();
+            remote.state().unreadable.insert(unreadable.clone());
+            let plan = work(prep(&config, &index, &["doc.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            assert_eq!(done(run).1.len(), 1);
+            assert_eq!(conflicts(), ["doc.txt"], "not read");
+            assert_eq!(open().errors.len(), 1);
+
+            remote.state().unreadable.remove(&unreadable);
+            std::fs::write(root.path().join("other.txt"), b"edited").unwrap();
+            let plan = work(prep(&config, &index, &["other.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            assert_eq!(done(run).0.uploaded, 1);
+            assert_eq!(conflicts(), ["doc.txt"], "a pass on another file");
+
+            let plan = work(prep(&config, &index, &["doc.txt"]));
+            let (run, _) = execute(&config, plan, &mut remote, None).await;
+            let (result, _) = done(run);
+            assert_eq!(
+                (result.conflicts, result.uploaded, result.downloaded),
+                (0, 0, 0)
+            );
+            assert_eq!(open(), Default::default(), "gone: {gone}");
+        }
+    });
+}
+
+/// The same for a file no baseline knows: the compare does not even say that
+/// it has to learn it.
+#[test]
+fn a_conflict_without_a_baseline_closes_when_the_two_sides_are_the_same() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        let mut remote = MemRemote::new();
+        let index = empty_index(&config);
+        remote.put("/remote/new.txt", b"same", SYNCED_AT);
+        let new = root.path().join("new.txt");
+        std::fs::write(&new, b"same").unwrap();
+        set_mtime(&new, SYNCED_AT);
+        let nothing = SyncOperationResult {
+            uploaded: 0,
+            downloaded: 0,
+            deleted: 0,
+            skipped: 0,
+            skipped_details: Vec::new(),
+            conflicts: 1,
+            errors: Vec::new(),
+            duration_secs: 0,
+            file_details: Vec::new(),
+        };
+        let left = vec!["new.txt".to_string()];
+        let paths = HashSet::from(["new.txt"]);
+        crate::cloud_open_items::record(&config, &nothing, &paths, &[], left, false, false);
+        assert_eq!(crate::cloud_open_items::load(&config).conflicts.len(), 1);
+
+        let plan = work(prep(&config, &index, &["new.txt"]));
+        let (run, _) = execute(&config, plan, &mut remote, None).await;
+        assert_eq!(done(run).0.conflicts, 0);
+        assert_eq!(crate::cloud_open_items::load(&config), Default::default());
     });
 }

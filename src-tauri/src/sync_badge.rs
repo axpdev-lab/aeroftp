@@ -438,6 +438,17 @@ impl SyncStateTracker {
         });
     }
 
+    /// What the last full scans left out, links on this computer aside: those
+    /// are excluded, not waiting to be synced.
+    #[cfg(any(windows, test))]
+    fn left_out_but_links(&self) -> Vec<PathBuf> {
+        let left_out = self.left_out.values().flat_map(|left| &left.paths);
+        left_out
+            .filter(|(_, is_link)| !**is_link)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     /// Clear all tracked states
     fn clear_all(&mut self) {
         self.left_out.clear();
@@ -1235,6 +1246,13 @@ pub(crate) fn status_for_test(path: &Path) -> &'static str {
     tracker.status_of(path)
 }
 
+/// See [`SyncStateTracker::left_out_but_links`].
+#[cfg(windows)]
+pub(crate) fn left_out_but_links() -> Vec<PathBuf> {
+    let tracker = BADGE_TRACKER.read().unwrap_or_else(|p| p.into_inner());
+    tracker.left_out_but_links()
+}
+
 /// The folder pairs were saved as `pairs`: see
 /// [`SyncStateTracker::keep_left_out_of`].
 pub(crate) fn keep_left_out_of(pairs: &[crate::cloud_pairs::CloudPathPair]) {
@@ -1910,6 +1928,26 @@ mod tests {
         assert_eq!(tracker.status_of(&album), "NOP", "no pairs: the main one");
         tracker.keep_left_out_of(&[pair("one")]);
         assert_eq!(tracker.status_of(&album), "OK", "pairs sync in its place");
+    }
+
+    /// A link on this computer is excluded, not waiting to be synced: Explorer
+    /// takes the synced mark only off the other items left out.
+    #[test]
+    fn a_link_is_not_among_what_is_left_to_mark() {
+        let root = PathBuf::from("/cloud");
+        let mut tracker = SyncStateTracker::new();
+        tracker.set_left_out(
+            None,
+            &root,
+            HashMap::from([
+                (root.join("album/link"), true),
+                (root.join("papers/twice.txt"), false),
+            ]),
+        );
+        assert_eq!(
+            tracker.left_out_but_links(),
+            [root.join("papers/twice.txt")]
+        );
     }
 
     /// A pair that is off, and moved to another folder, never scans the old

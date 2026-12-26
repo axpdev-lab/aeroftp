@@ -160,10 +160,46 @@ interface SyncResult {
     review_scope?: string;
     review_inventory_complete?: boolean;
     conflicts: number;
+    /** The files `conflicts` counts, in an event that names its pair. */
+    conflict_paths?: string[];
+    /** The cycle went through the whole pair: no other file of it is a conflict. */
+    conflicts_complete?: boolean;
     errors: string[];
     duration_secs: number;
     file_details?: { path: string; direction: string; size: number }[];
+    /** Files a quick pass read and found the same on both sides, or gone from both. */
+    settled_paths?: string[];
 }
+
+/** What the cycles of a pair left open, the errors by file and kind (`cloud_open_items` in Rust). */
+type OpenItems = { conflicts: string[]; errors: Record<string, string> };
+
+type PairTarget = { profile: string; local: string; remote: string };
+
+/**
+ * The pair a `review_scope` (`completion_payload` in Rust) is about, without
+ * the profile id it starts with: only Sync Now carries one, and the background
+ * cycles of the same folders must settle what it found.
+ */
+const pairOfScope = (scope: string) => scope.replace(/^\[(?:null|"(?:[^"\\]|\\.)*"),/, '[');
+
+/**
+ * Whether `scope`, as `pairOfScope` gives it, is of one of `pairs`. The cycle
+ * of a pair saved with a `~/docs` or a `docs` folder, which are both under the
+ * login folder, names the one it opened, `/home/u/docs`.
+ */
+const isScopeOf = (scope: string, pairs: PairTarget[]): boolean => {
+    let named: unknown;
+    try { named = JSON.parse(scope); } catch { return true; }
+    if (!Array.isArray(named)) return true;
+    const [profile, local, remote] = named;
+    const opened = (folder: string): boolean => {
+        const below = folder.replace(/^(~|\.)(?=\/|$)/u, '').replace(/^\/+|\/+$/gu, '');
+        return !folder.startsWith('/') && String(remote).replace(/\/+$/u, '').endsWith(below && `/${below}`);
+    };
+    return pairs.some(pair => pair.profile === profile && pair.local === local
+        && (pair.remote === remote || opened(pair.remote)));
+};
 
 interface CloudPanelProps {
     isOpen: boolean;
@@ -178,7 +214,7 @@ const CloudDashboard: React.FC<{
     status: CloudSyncStatus;
     /** Paused, with the transfers of the running cycle still ending. */
     stopping?: boolean;
-    /** The last scan left something out: no green check, nor "Synced". */
+    /** Something was left out, for later or with an error: no green check, nor "Synced". */
     leftOut?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
@@ -379,30 +415,6 @@ const CloudDashboard: React.FC<{
     );
 };
 
-/**
- * Whether `scope`, the `review_scope` of a cycle (its profile and folders, see
- * `CloudService::completion_payload`), is of one of `setups`. The cycle of a
- * setup saved with a `~/docs` or a `docs` folder, which are both under the login
- * folder, names the one it opened, `/home/u/docs`.
- * The profile id tells two setups apart only where both have one.
- */
-const isScopeOf = (
-    scope: string,
-    setups: { server_profile_id?: string | null; server_profile: string; local_folder: string; remote_folder: string }[],
-): boolean => {
-    let named: unknown;
-    try { named = JSON.parse(scope); } catch { return true; }
-    if (!Array.isArray(named)) return true;
-    const [profileId, profile, local, remote] = named;
-    const opened = (folder: string): boolean => {
-        const below = folder.replace(/^(~|\.)(?=\/|$)/u, '').replace(/^\/+|\/+$/gu, '');
-        return !folder.startsWith('/') && String(remote).replace(/\/+$/u, '').endsWith(below && `/${below}`);
-    };
-    return setups.some(setup => (!setup.server_profile_id || !profileId || setup.server_profile_id === profileId)
-        && setup.server_profile === profile && setup.local_folder === local
-        && (setup.remote_folder === remote || opened(setup.remote_folder)));
-};
-
 // Main CloudPanel Component
 export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenServers }) => {
     const t = useTranslation();
@@ -423,7 +435,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
     const [reviewByScope, setReviewByScope] = useState<Record<string, CloudSkippedEntry[]>>({});
     const reviewFiles = Object.values(reviewByScope).flat();
-    const [errorsByScope, setErrorsByScope] = useState<Record<string, string[]>>({});
+    const [eventErrors, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
     // No cycle of a pair that is gone, or of the setup before, clears what its
     // last one reported.
@@ -432,13 +444,44 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             Object.fromEntries(Object.entries(previous).filter(([scope]) => keep(scope)));
         setReviewByScope(kept);
         setErrorsByScope(kept);
+        setConflictsByScope(kept);
     };
     // Why the last Resume or Disable was refused, with the name of the action.
     // Not the status, which the next cycle replaces and which would hide
     // Resume while paused.
     const [lifecycleError, setLifecycleError] = useState<string | null>(null);
+    // The files left as conflicts, by pair. A cycle says only what it met: a
+    // quick pass on other files, or the cycle of another pair, ends `idle`.
+    const [eventConflicts, setConflictsByScope] = useState<Record<string, string[]>>({});
+    // The events are lost when the app restarts: what they left open is read
+    // again from its file. An error there has only its kind, so the one an
+    // event gave for the same file is shown in its place.
+    const [storedItems, setStoredItems] = useState<[string, OpenItems][]>([]);
+    const conflictsByScope = { ...eventConflicts };
+    const errorsByScope = { ...eventErrors };
+    for (const [name, items] of storedItems) {
+        const scope = pairOfScope(name);
+        const errors = eventErrors[scope] ?? [];
+        conflictsByScope[scope] = [...new Set([...(eventConflicts[scope] ?? []), ...items.conflicts])];
+        errorsByScope[scope] = [...errors, ...Object.entries(items.errors)
+            .filter(([path]) => !errors.some(error => error.startsWith(`${path}: `)))
+            .map(([path, kind]) => `${path}: ${t(`syncPanel.errorKind.${kind}`)}`)];
+    }
     const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     const [hasCloudPairs, setHasCloudPairs] = useState<boolean | null>(null);
+    // The pairs that are on, `null` while they are not known.
+    const [pairsOn, setPairsOn] = useState<PairTarget[] | null>(null);
+    // A pair removed, turned off or given another folder has no cycle left to
+    // settle its conflicts and errors.
+    const ofPairsOn = <T,>(byScope: Record<string, T[]>): T[] => Object.entries(byScope)
+        .filter(([scope]) => !config || pairsOn === null
+            || isScopeOf(scope, [{ profile: config.server_profile, local: config.local_folder, remote: config.remote_folder }, ...pairsOn]))
+        .flatMap(([, entries]) => entries);
+    const openConflicts = ofPairsOn(conflictsByScope).length;
+    const openErrors = ofPairsOn(errorsByScope).length > 0 || workerErrors.length > 0;
+    const shownStatus: CloudSyncStatus = openConflicts > 0 && (status.type === 'idle' || status.type === 'has_conflicts')
+        ? { type: 'has_conflicts', count: Math.max(status.count ?? 0, openConflicts) }
+        : status;
     // The configuration as it was when the settings view opened. A click
     // outside the settings closes the whole panel, so while edits are not
     // saved it does nothing (Discussion #1527); the X and Cancel of the
@@ -575,20 +618,27 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         const result = event.payload;
         // Only a complete, successful inventory can retire a pair's warnings.
         // Aggregated worker events carry no scope and must not duplicate them.
+        // A quick pass that moved a file, or read it and found it the same on
+        // both sides, has settled what was left of it: a wait for a later
+        // cycle, a conflict, an error.
+        const done = new Set([...(result.file_details ?? []).map(file => file.path), ...(result.settled_paths ?? [])]);
         if (result.review_scope !== undefined) {
-            const scope = result.review_scope;
+            const scope = pairOfScope(result.review_scope);
+            setConflictsByScope(previous => ({ ...previous, [scope]: [...new Set([
+                ...(result.conflicts_complete ? [] : (previous[scope] ?? []).filter(path => !done.has(path))),
+                ...(result.conflict_paths ?? []),
+            ])] }));
             setReviewByScope(previous => {
-                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out);
-                const kept = result.review_inventory_complete ? [] : (previous[scope] ?? []);
+                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out || entry.deferred);
+                const kept = result.review_inventory_complete ? []
+                    : (previous[scope] ?? []).filter(entry => !entry.deferred || !done.has(entry.path));
                 const byPath = new Map(kept.map(entry => [entry.path, entry]));
                 incoming.forEach(entry => byPath.set(entry.path, entry));
                 return { ...previous, [scope]: [...byPath.values()] };
             });
-        }
-        if (result.review_scope !== undefined) {
-            const scope = result.review_scope;
+            const settled = (error: string) => [...done].some(path => error.startsWith(`${path}: `));
             setErrorsByScope(previous => ({ ...previous, [scope]: result.review_inventory_complete
-                ? result.errors : [...new Set([...(previous[scope] ?? []), ...result.errors])] }));
+                ? result.errors : [...new Set([...(previous[scope] ?? []).filter(error => !settled(error)), ...result.errors])] }));
         } else {
             setWorkerErrors(result.errors);
         }
@@ -695,14 +745,13 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (disowned()) return;
             setHasCloudPairs(pairs ? pairs.pairs.length > 0 : null);
             if (pairs) {
+                const targets = pairs.pairs.map(pair => ({ on: pair.enabled, profile: pair.server_profile, local: pair.local_path, remote: pair.remote_path }));
+                setPairsOn(targets.filter(pair => pair.on));
                 // With pairs the background syncs them, and Sync Now still
                 // syncs the configuration.
-                const setups = [cfg, ...pairs.pairs.map(pair => ({
-                    server_profile_id: pair.server_profile_id, server_profile: pair.server_profile,
-                    local_folder: pair.local_path, remote_folder: pair.remote_path,
-                }))];
-                keepScopes(scope => isScopeOf(scope, setups));
-            }
+                const setup = { profile: cfg.server_profile, local: cfg.local_folder, remote: cfg.remote_folder };
+                keepScopes(scope => isScopeOf(scope, [setup, ...targets]));
+            } else setPairsOn(null);
 
             if (cfg.enabled) {
                 const sts = await invoke<CloudSyncStatus>('get_cloud_status');
@@ -713,6 +762,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 setStatus(prev => refresh && sameAccount && sts.type === 'idle'
                     && (prev.type === 'has_conflicts' || prev.type === 'error' || prev.type === 'syncing') ? prev : sts);
             }
+            const stored = await invoke<[string, OpenItems][]>('get_cloud_open_items').catch(() => []);
+            if (disowned()) return;
+            setStoredItems(stored);
         } catch (error) {
             console.error('Failed to load cloud config:', error);
         } finally {
@@ -1253,8 +1305,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
                 <CloudDashboard
                     config={config}
-                    status={status}
-                    leftOut={reviewFiles.some(entry => entry.left_out)}
+                    status={shownStatus}
+                    leftOut={openErrors || reviewFiles.some(entry => entry.left_out || entry.deferred)}
                     stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}
