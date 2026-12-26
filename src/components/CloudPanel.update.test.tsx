@@ -903,13 +903,14 @@ describe('AeroCloud Update settings and cycle reporting', () => {
     });
 
     /** A cycle of the setup `of`, named as the backend names it. */
-    const cycleOf = (of: unknown[], more: Record<string, unknown> = {}) => React.act(async () => {
+    const endCycleOf = (of: unknown[], more: Record<string, unknown> = {}) => {
         mocks.listeners.get('cloud_sync_complete')!({ payload: {
             errors: [], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
             review_scope: JSON.stringify(of), review_inventory_complete: true, ...more,
         } });
         mocks.listeners.get('cloud_status_change')!({ payload: { type: 'idle' } });
-    });
+    };
+    const cycleOf = (of: unknown[], more: Record<string, unknown> = {}) => React.act(async () => endCycleOf(of, more));
     const leftOut = (path: string) => ({ skipped_details: [{ path, is_dir: false, reason: '', left_out: true }] });
     const icon = () => host.querySelector('.status-indicator')!.className;
     const mountSynced = async (pairs: unknown[]) => {
@@ -960,16 +961,32 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.textContent!.includes('refused in a')).toBe(kept);
     });
 
-    it('drops what the main folder reported once pairs sync in its place', async () => {
-        const pairs: unknown[] = [];
-        await mountSynced(pairs);
+    it('keeps what Sync Now left out of the main folder while other folders sync as pairs', async () => {
+        await mountSynced([{ id: 'a', server_profile: 'nas', local_path: '/other', remote_path: '/a' }]);
         const mainScope = [null, 'nas', '/local', '/remote'];
-        await cycleOf(mainScope, leftOut('of-main'));
-        await cycleOf(mainScope, { ...leftOut('of-main'), review_inventory_complete: false });
-        expect(host.textContent, 'still the setup that syncs').toContain('of-main');
-        pairs.push({ id: 'a', server_profile: 'nas', local_path: '/other', remote_path: '/a' });
-        await React.act(async () => mocks.closePairsEditor!());
+        const answer = mocks.invoke.getMockImplementation()!;
+        let left: Record<string, unknown> = leftOut('of-main');
+        mocks.invoke.mockImplementation(async (command: string) => {
+            // The command syncs the main folder, whatever the pairs are.
+            if (command === 'trigger_cloud_sync') endCycleOf(mainScope, left);
+            return answer(command);
+        });
+        const syncNow = () => React.act(async () => [...host.querySelectorAll('button')].find(button => button.textContent?.includes('cloud.syncNow'))!.click());
+        await syncNow();
+        expect(mocks.invoke).toHaveBeenCalledWith('trigger_cloud_sync');
+        expect(host.textContent).toContain('of-main');
+        expect(icon()).not.toContain('status-idle');
+        left = {};
+        await syncNow();
         expect(host.textContent).not.toContain('of-main');
+        expect(icon()).toContain('status-idle');
+    });
+
+    it('drops what the main folder reported once it is another folder', async () => {
+        await mountSynced([{ id: 'a', server_profile: 'nas', local_path: '/other', remote_path: '/a' }]);
+        await cycleOf([null, 'nas', '/local', '/before'], leftOut('of-the-old-main'));
+        await cycleOf([null, 'nas', '/other', '/a']);
+        expect(host.textContent).not.toContain('of-the-old-main');
     });
 
     it('keeps the settings view mounted while the post-sync refresh is in flight', async () => {

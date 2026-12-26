@@ -691,11 +691,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (disowned()) return;
             setHasCloudPairs(pairs ? pairs.pairs.length > 0 : null);
             if (pairs) {
-                // The configuration syncs only while there are no pairs.
-                const setups = pairs.pairs.length === 0 ? [cfg] : pairs.pairs.map(pair => ({
+                // With pairs the background syncs them, and Sync Now still
+                // syncs the configuration.
+                const setups = [cfg, ...pairs.pairs.map(pair => ({
                     server_profile_id: pair.server_profile_id, server_profile: pair.server_profile,
                     local_folder: pair.local_path, remote_folder: pair.remote_path,
-                }));
+                }))];
                 keepScopes(scope => isScopeOf(scope, setups));
             }
 
