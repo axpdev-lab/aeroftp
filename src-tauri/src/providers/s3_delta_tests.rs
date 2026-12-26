@@ -17,6 +17,8 @@ struct Fault {
     copy_status: Option<u16>,
     copy_code: Option<&'static str>,
     complete_code: Option<&'static str>,
+    /// The status of the answer that carries `complete_code`, 200 by default.
+    complete_status: Option<u16>,
     stale: bool,
     archived: bool,
     /// Append to the local file while the first plain PUT is in flight, so
@@ -163,7 +165,7 @@ async fn mock() -> Mock {
                     state.complete_started.notify_one();
                     wait.await;
                 }
-                if let Some(code) = fault.complete_code { return xml_error(200,code); }
+                if let Some(code) = fault.complete_code { return xml_error(fault.complete_status.unwrap_or(200),code); }
                 if fault.late_complete {
                     return axum::response::Response::builder().status(504)
                         .body(axum::body::Body::from("<html>late</html>")).unwrap();
@@ -1293,6 +1295,58 @@ async fn assert_delta_refuses_the_saved_row(
         heads_before,
         "a marked key is refused before HEAD"
     );
+}
+
+/// The server refuses the end of a queued upload for good while another
+/// process holds the baseline store, so the delete of the row waits. The queue
+/// and the session know of the refusal during that wait, not after it: a Stop
+/// there is a cancellation.
+#[tokio::test]
+async fn s3_adapter_a_refused_end_is_known_while_the_baseline_delete_waits() {
+    let mock = mock().await;
+    {
+        let mut fault = mock.seen.fault.lock().unwrap();
+        fault.hold_first_complete = true;
+        fault.complete_code = Some("InvalidPart");
+        fault.complete_status = Some(400);
+    }
+    let mut provider = mock.provider.clone();
+    let store = provider.baseline_test_path.clone().unwrap();
+    let queue = Arc::new(AtomicBool::new(false));
+    provider.set_finish_dispatch_signal(Some(Arc::clone(&queue)));
+    let mark = Arc::clone(&provider.finish_in_flight);
+    let handle = provider
+        .begin_multipart_upload("/object", 4, None, None)
+        .await
+        .unwrap();
+    let part = provider
+        .upload_part(&handle, 1, b"data".to_vec())
+        .await
+        .unwrap();
+    let mut end = std::pin::pin!(provider.complete_multipart_upload(handle, vec![part]));
+    tokio::select! {
+        biased;
+        _ = mock.seen.complete_started.notified() => {}
+        ended = &mut end => panic!("over before the end was asked: {ended:?}"),
+    }
+    assert!(queue.load(Ordering::SeqCst) && mark.load(Ordering::SeqCst));
+    // The delete before the end is done. The one after it finds this writer.
+    let writer = rusqlite::Connection::open(store).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    mock.seen.complete_release.notify_one();
+    let known = async {
+        while queue.load(Ordering::SeqCst) || mark.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = known => {}
+        ended = &mut end => panic!("known only after the baseline delete: {ended:?}"),
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+    let ended = end.await.unwrap_err();
+    assert!(!crate::providers::was_applied(&ended), "{ended}");
 }
 
 /// The second delete can fail after a streaming upload has saved its row.
