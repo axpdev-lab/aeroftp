@@ -129,7 +129,7 @@ type EveryCatalogProtocolHasAGlyph = AssertNever<Exclude<CatalogProtocol, Connec
 // generic REST API at a glance. The shape comes from the shared
 // `connectionMethodIcons` map (#347), the same glyph a method carries in the
 // Quick Connect tabs and the My Servers table, tinted here via `currentColor`.
-function ProtocolBadge({ p, paid, onSelect }: { p: CatalogProtocolRef; paid: boolean; onSelect: (openInBackground?: boolean) => void }) {
+function ProtocolBadge({ p, paid, hint, onSelect }: { p: CatalogProtocolRef; paid: boolean; hint: string; onSelect: (openInBackground?: boolean) => void }) {
     return (
         <button
             type="button"
@@ -138,7 +138,7 @@ function ProtocolBadge({ p, paid, onSelect }: { p: CatalogProtocolRef; paid: boo
             // the row so the row's own launch doesn't also fire.
             onAuxClick={(e) => { if (e.button === 1) { e.stopPropagation(); e.preventDefault(); onSelect(true); } }}
             onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
-            title={p.note}
+            title={p.note ? `${hint} (${p.note})` : hint}
             className={`inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded font-medium transition-colors ${
                 paid
                     ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-900/60'
@@ -352,7 +352,7 @@ export function CatalogTable({ companies, category, onSelectProvider, getHealth,
                             {free.length === 0
                                 ? <span className="text-gray-300 dark:text-gray-600">-</span>
                                 : free.map((p, i) => (
-                                    <ProtocolBadge key={`${p.label}-${i}`} p={p} paid={false}
+                                    <ProtocolBadge key={`${p.label}-${i}`} p={p} paid={false} hint={t('introHub.list.connectHint', { company: c.company })}
                                         onSelect={(bg) => onSelectProvider(p.protocol, p.providerId, bg)} />
                                 ))}
                         </div>
@@ -367,7 +367,7 @@ export function CatalogTable({ companies, category, onSelectProvider, getHealth,
                             {paid.length === 0
                                 ? <span className="text-gray-300 dark:text-gray-600">-</span>
                                 : paid.map((p, i) => (
-                                    <ProtocolBadge key={`${p.label}-${i}`} p={p} paid
+                                    <ProtocolBadge key={`${p.label}-${i}`} p={p} paid hint={t('introHub.list.connectHint', { company: c.company })}
                                         onSelect={(bg) => onSelectProvider(p.protocol, p.providerId, bg)} />
                                 ))}
                         </div>
@@ -447,7 +447,6 @@ export function CatalogTable({ companies, category, onSelectProvider, getHealth,
                                         onClick={primary ? () => onSelectProvider(primary.protocol, primary.providerId) : undefined}
                                         {...(primary ? middleClickOpen(() => onSelectProvider(primary.protocol, primary.providerId, true)) : {})}
                                         className="border-b border-gray-100 dark:border-gray-700/30 hover:bg-blue-50/40 dark:hover:bg-blue-900/10 transition-colors cursor-pointer"
-                                        title={t('introHub.list.connectHint', { company: c.company })}
                                     >
                                         {orderedVisibleColumns.map((col) => renderBodyCell(col, c))}
                                     </tr>
