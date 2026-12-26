@@ -152,6 +152,7 @@ describe('a folder still running when another account comes in', () => {
         listeners.get('transfer_batch_started')!({ payload: { batch_id, display_name: '2 files', direction: 'download', total: 2 } });
     });
     let hook: ReturnType<typeof useTransferEvents>;
+    let listedAt = 0;
 
     beforeEach(async () => {
         const quiet = { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null };
@@ -159,13 +160,15 @@ describe('a folder still running when another account comes in', () => {
             queue = useTransferQueue();
             hook = useTransferEvents({
                 t: (key: string) => key, activityLog: { updateEntry: () => told.push('log') }, humanLog: { logStart: () => told.push('log'), logRaw: () => told.push('log') },
-                transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => told.push('refresh'),
+                transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => { listedAt = Date.now(); told.push('refresh'); },
+                remoteRefreshStartedAt: () => listedAt,
                 loadLocalFiles: () => told.push('refresh'), currentLocalPath: '/home/a', currentRemotePath: '/a',
                 onTransferStart: () => told.push('open'),
             } as unknown as Parameters<typeof useTransferEvents>[0]);
             return null;
         };
         told.length = 0;
+        listedAt = 0;
         await act(async () => root.render(createElement(Window)));
         await change(() => queue.setAccount(ANNA));
     });
@@ -382,6 +385,60 @@ describe('a folder still running when another account comes in', () => {
             told.length = 0;
             await later();
             expect(told).toEqual([]);
+        });
+
+        const upload = async (...events: string[]) => {
+            for (const event of events) await emit(event, 'ul-1', 'up', undefined, { direction: 'upload' });
+        };
+        const refreshes = async (account: number | null) => {
+            told.length = 0;
+            await change(() => queue.setAccount(account));
+            await later();
+            return told.filter(what => what === 'refresh').length;
+        };
+
+        it('refreshes the lists once when the same account comes back from a lock', async () => {
+            await upload('start');
+            for (const id of ['dl-1', 'dl-2']) await emit('start', id, id);
+            await change(() => queue.setAccount(undefined));
+            await upload('complete');
+            for (const id of ['dl-1', 'dl-2']) await emit('complete', id, id);
+            expect(await refreshes(ANNA), 'one local, one remote').toBe(2);
+            await change(() => queue.setAccount(undefined));
+            expect(await refreshes(ANNA), 'nothing ended in this one').toBe(0);
+
+            await emit('start', 'dl-3', 'last');
+            await change(() => queue.setAccount(undefined));
+            await emit('complete', 'dl-3', 'last');
+            expect(await refreshes(BRUNO), 'of another account').toBe(0);
+            await emit('start', 'dl-4', 'of Bruno');
+            await change(() => queue.setAccount(ANNA));
+            await change(() => queue.setAccount(undefined));
+            await emit('complete', 'dl-4', 'of Bruno');
+            expect(await refreshes(ANNA), 'what Bruno left running ended').toBe(0);
+        });
+
+        it('still does after a lock the refresh that was due before it, and only then', async () => {
+            await upload('start', 'complete');
+            await change(() => queue.setAccount(undefined));
+            await later();
+            expect(await refreshes(ANNA)).toBe(1);
+            await change(() => queue.setAccount(undefined));
+            expect(await refreshes(ANNA), 'it was done').toBe(0);
+
+            await upload('start', 'complete');
+            await change(() => queue.setAccount(undefined));
+            expect(await refreshes(BRUNO)).toBe(0);
+            await change(() => queue.setAccount(undefined));
+            expect(await refreshes(BRUNO), 'nor later').toBe(0);
+        });
+
+        it('refreshes for the first account what ended while it was being created', async () => {
+            await change(() => queue.setAccount(null));
+            await emit('start', 'dl-1', 'of nobody');
+            await change(() => queue.setAccount(undefined));
+            await emit('complete', 'dl-1', 'of nobody');
+            expect(await refreshes(ANNA)).toBe(1);
         });
 
         it('is not for the next account when a transfer of the one before ends', async () => {

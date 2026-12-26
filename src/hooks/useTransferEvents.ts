@@ -221,6 +221,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   const pendingLogAccounts = useRef<Map<string, number | null | undefined>>(new Map());
   // The account the card, its timers and the deferred refresh are for.
   const cardAccount = useRef(options.transferQueue.rowAccount);
+  // While the account is not known: the last one that was, and which lists to
+  // refresh when it comes back.
+  const awayFrom = useRef<{ account: number | null; remote: boolean; local: boolean } | null>(null);
+  const remoteRefreshAskedAt = useRef(0);
   // transfer_id -> logId of the failure line finalized for that transfer when
   // its invoke rejected before its `start` arrived (invoke-reject-before-start
   // race). Keyed by transfer ID so a same-named other transfer cannot
@@ -280,6 +284,11 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     optRef.current.onBatchProgress?.(null);
   }, []);
 
+  const refreshRemoteSoon = useCallback(() => {
+    remoteRefreshAskedAt.current = Date.now();
+    remoteRefreshAfterUpload.current.schedule();
+  }, []);
+
   /** When another account is in the window, drop what was shown or scheduled
    *  for the one before: its card, the timers and the refresh. True when it
    *  did, so a timer that fires right then does nothing else. */
@@ -294,6 +303,18 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       for (const accounts of [transferAccounts.current, endedTransferAccounts.current, pendingLogAccounts.current]) {
         for (const [id, account] of accounts) if (account === undefined || account === null) accounts.set(id, now);
       }
+    }
+    const away = awayFrom.current;
+    awayFrom.current = now !== undefined || before === undefined ? null : {
+      account: before, local: false,
+      remote: remoteRefreshAskedAt.current > (optRef.current.remoteRefreshStartedAt?.() ?? 0),
+    };
+    remoteRefreshAskedAt.current = 0;
+    // Back on the same account, or on the first one, which takes over what the
+    // window did without any. Another one is owed nothing.
+    if (away && (away.account === now || away.account === null)) {
+      if (away.remote) refreshRemoteSoon();
+      if (away.local) optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
     }
     if (before === undefined) return false;
     const waiting = [...pendingFileLogIds.current.values()].flat();
@@ -312,7 +333,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     optRef.current.setActiveTransfer(null);
     dispatchTransferToast(null);
     return true;
-  }, [resetToastLanes]);
+  }, [refreshRemoteSoon, resetToastLanes]);
   // Also with no event to come: the card must not stay for the next account.
   useLayoutEffect(() => { followWindowAccount(); });
 
@@ -735,8 +756,14 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       followWindowAccount();
       const live = optRef.current;
       const row = settleOwner(event.payload);
-      quiet = accountOfTransfer(event.payload.transfer_id) !== live.transferQueue.rowAccount;
+      const owner = accountOfTransfer(event.payload.transfer_id);
+      quiet = owner !== live.transferQueue.rowAccount;
       if (quiet) optRef.current = quietOptions(live);
+      const away = awayFrom.current;
+      if (quiet && away && away.account === owner) {
+        optRef.current.loadRemoteFiles = () => { away.remote = true; };
+        optRef.current.loadLocalFiles = () => { away.local = true; };
+      }
       try {
         onTransferEvent(event, row);
       } finally {
@@ -1429,7 +1456,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         );
 
         if (data.direction === 'upload') {
-          if (!quiet) remoteRefreshAfterUpload.current.schedule();
+          if (quiet) optRef.current.loadRemoteFiles();
+          else refreshRemoteSoon();
         } else if (data.direction === 'download') optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
 
         // Keep the storage "used" figure live after a transfer. `total` is a
