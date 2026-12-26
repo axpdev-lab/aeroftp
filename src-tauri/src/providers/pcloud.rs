@@ -512,6 +512,35 @@ impl PCloudProvider {
         .with_profile_id(&self.profile_id)
     }
 
+    /// The account of the token, asked of the host of the current region.
+    async fn user_info(&self) -> Result<serde_json::Value, ProviderError> {
+        let url = format!("{}/userinfo", self.api_base());
+        let auth = self.auth_header().await?;
+        let resp = self.get_with_retry(&url, &auth).await?;
+
+        if !resp.status().is_success() {
+            return Err(ProviderError::AuthenticationFailed(
+                "pCloud authentication failed".to_string(),
+            ));
+        }
+
+        // pCloud returns HTTP 200 even for errors: must check JSON result field
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
+
+        if let Some(result) = body["result"].as_i64() {
+            if result != 0 {
+                let error_msg = body["error"].as_str().unwrap_or("Authentication failed");
+                return Err(ProviderError::AuthenticationFailed(sanitize_api_error(
+                    error_msg,
+                )));
+            }
+        }
+        Ok(body)
+    }
+
     /// Production region base, or the test-only local fixture base when set.
     fn api_base(&self) -> &str {
         #[cfg(test)]
@@ -1152,31 +1181,27 @@ impl StorageProvider for PCloudProvider {
         self.connected = false;
         self.account_id = None;
         self.account_email = None;
-        let url = format!("{}/userinfo", self.api_base());
-        let auth = self.auth_header().await?;
-        let resp = self.get_with_retry(&url, &auth).await?;
-
-        if !resp.status().is_success() {
-            return Err(ProviderError::AuthenticationFailed(
-                "pCloud authentication failed".to_string(),
-            ));
-        }
-
-        // pCloud returns HTTP 200 even for errors: must check JSON result field
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
-
-        if let Some(result) = body["result"].as_i64() {
-            if result != 0 {
-                let error_msg = body["error"].as_str().unwrap_or("Authentication failed");
-                return Err(ProviderError::AuthenticationFailed(sanitize_api_error(
-                    error_msg,
-                )));
+        let body = match self.user_info().await {
+            // A token works on the host that issued it alone, and the region
+            // of one stored or exported before it was kept with the token may
+            // be another account's. The other host knows its own tokens.
+            Err(refused @ ProviderError::AuthenticationFailed(_)) => {
+                let other = if self.config.region == "eu" {
+                    "us"
+                } else {
+                    "eu"
+                };
+                let known = std::mem::replace(&mut self.config.region, other.to_string());
+                match self.user_info().await {
+                    Ok(body) => body,
+                    Err(_) => {
+                        self.config.region = known;
+                        return Err(refused);
+                    }
+                }
             }
-        }
-
+            answer => answer?,
+        };
         self.apply_user_response(&body);
 
         self.connected = true;
@@ -2830,6 +2855,60 @@ mod tests {
             1,
             "a GET RPC can commit a create too"
         );
+    }
+
+    /// A backup from before the region was kept with the token can name the
+    /// host of another account. The token connects on the one that knows it,
+    /// and one that neither knows keeps the first answer.
+    #[tokio::test]
+    async fn a_token_refused_by_the_host_of_its_region_is_tried_on_the_other() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        const REFUSED: &str = r#"{"result":2094,"error":"first"}"#;
+        const OTHER: &str = r#"{"result":2094,"error":"second"}"#;
+        const KNOWN: &str = r#"{"result":0,"userid":7,"email":"a@example.test"}"#;
+        for (region, answers, expected, calls) in [
+            ("eu", [REFUSED, KNOWN], Ok("us"), 2),
+            ("us", [REFUSED, KNOWN], Ok("eu"), 2),
+            ("eu", [KNOWN, OTHER], Ok("eu"), 1),
+            ("eu", [REFUSED, OTHER], Err("eu"), 2),
+        ] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let asked = seen.clone();
+            let app = axum::Router::new().route(
+                "/userinfo",
+                axum::routing::get(move || {
+                    let answer = answers[asked.fetch_add(1, Ordering::SeqCst).min(1)];
+                    async move { answer }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut p = PCloudProvider::new(PCloudConfig::new("client-id", "secret", region));
+            p.api_base_override = Some(format!("http://{addr}"));
+            p.test_access_token = Some("token".into());
+            let outcome = p.connect().await;
+            server.abort();
+            assert_eq!(seen.load(Ordering::SeqCst), calls, "{region}: {outcome:?}");
+            match expected {
+                Ok(host) => {
+                    outcome.unwrap();
+                    assert_eq!(p.config.region, host);
+                    assert_eq!(p.account_id, Some(7));
+                }
+                Err(host) => {
+                    assert!(
+                        matches!(&outcome, Err(ProviderError::AuthenticationFailed(e)) if e.contains("first")),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(p.config.region, host);
+                    assert!(!p.is_connected());
+                }
+            }
+        }
     }
 
     fn test_provider() -> PCloudProvider {
