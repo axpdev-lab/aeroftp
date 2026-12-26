@@ -8046,7 +8046,7 @@ const App: React.FC = () => {
   // Transfer Queue footer bar climbs on real bytes (folder queue items enqueue
   // lazily on file_start, so an item-count wave pegs the bar near 100%). #364.
   const [activeBatchSnapshot, setActiveBatchSnapshot] = useState<BatchProgressSnapshot | null>(null);
-  const { pendingFileLogIds, pendingFileTargetPaths, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
+  const { retireTransfers, pendingFileLogIds, pendingFileTargetPaths, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
     t, activityLog, humanLog, transferQueue, notify,
     toastErrorOnly: (title, message) => notify.errorToastOnly(title, message),
     setActiveTransfer, loadRemoteFiles, loadLocalFiles, currentLocalPath,
@@ -13511,6 +13511,7 @@ const App: React.FC = () => {
         if (load === queueLoadRef.current && queue.account !== null && hydrated.has(queue.account) && hydrated.get(queue.account) !== queue.created) {
           hydrated.delete(queue.account);
           transferQueue.retireRows(queue.account);
+          retireTransfers(queue.account);
         }
         // Back on an account seen in this session: its rows are still here. An
         // answer from before the first account comes too late after one of it.

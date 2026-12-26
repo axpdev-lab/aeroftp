@@ -16,7 +16,7 @@ import { noteServerCopyLogOwner } from '../utils/serverCopySource';
 import type { TransferToastLane, TransferToastState } from '../components/Transfer';
 import type { ActivityLogContextValue } from './useActivityLog';
 import type { useHumanizedLog } from './useHumanizedLog';
-import type { useTransferQueue } from '../components/TransferQueue';
+import { ACCOUNT_GONE, type useTransferQueue } from '../components/TransferQueue';
 
 export const TRANSFER_EVENT_BRIDGE = 'aeroftp-transfer-event';
 export const TRANSFER_BATCH_FINISHED_EVENT = 'aeroftp-transfer-batch-finished';
@@ -1738,5 +1738,14 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     return () => { ids.forEach(id => completionHolds.current.delete(id)); };
   }, []);
 
-  return { pendingFileLogIds, pendingFileTargetPaths, pendingDeleteLogIds, registerFileBatchRows, holdFileCompletions, singleFileTransferIds, completedTransferIds, transferIdToQueueId };
+  /** Another account has this id now, as after an import: the files that come
+   *  late to a transfer of the one that is gone are not of the new one. */
+  const retireTransfers = useCallback((gone: number) => {
+    followWindowAccount();
+    for (const accounts of [transferAccounts.current, endedTransferAccounts.current, pendingLogAccounts.current]) {
+      for (const [id, account] of accounts) if (account === gone) accounts.set(id, ACCOUNT_GONE);
+    }
+  }, [followWindowAccount]);
+
+  return { retireTransfers, pendingFileLogIds, pendingFileTargetPaths, pendingDeleteLogIds, registerFileBatchRows, holdFileCompletions, singleFileTransferIds, completedTransferIds, transferIdToQueueId };
 }

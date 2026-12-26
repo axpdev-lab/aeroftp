@@ -846,7 +846,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
 let transferId = 0;
 
 /** No account has this id: they count from 1. */
-const ACCOUNT_GONE = -1;
+export const ACCOUNT_GONE = -1;
 
 export const useTransferQueue = () => {
     const [items, setItemsState] = useState<TransferItem[]>([]);
@@ -870,23 +870,23 @@ export const useTransferQueue = () => {
     const lastAccountRef = useRef<number | null | undefined>(undefined);
     const isMine = (item: TransferItem) => item.account === accountRef.current;
     /** Whether Stop acts on the row. While the account is read again, as after
-     *  an unlock, what it left running still stops. */
+     *  an unlock, what it left running still stops. What an account that is gone
+     *  left running stops from any window: nobody comes back to do it. */
     const isStoppable = (item: TransferItem) =>
-        isMine(item) || (accountRef.current === undefined && item.account === lastAccountRef.current);
+        isMine(item) || item.account === ACCOUNT_GONE || (accountRef.current === undefined && item.account === lastAccountRef.current);
     const visibleItems = useMemo(() => items.filter(item => item.account === account), [items, account]);
 
     const [isVisible, setIsVisible] = useState(true);
     const userDismissedRef = useRef(false);
-    // The accounts that got rows while the one in the window was not known.
+    // The accounts that got rows while they were not in the window.
     const newRowsForRef = useRef(new Set<number | null | undefined>());
     /** New rows open the panel, unless the user closed it: those of the account
-     *  in the window, or of the one that comes in next. */
+     *  in the window now, those of another one when it comes in. */
     const showNewRows = (owners: (number | null | undefined)[]) => {
         if (owners.includes(accountRef.current)) {
             if (!userDismissedRef.current) setIsVisible(true);
-        } else if (accountRef.current === undefined) {
-            owners.forEach(owner => newRowsForRef.current.add(owner));
         }
+        for (const owner of owners) if (owner !== accountRef.current) newRowsForRef.current.add(owner);
     };
 
     const setAccount = useCallback((next: number | null | undefined) => {
@@ -894,8 +894,7 @@ export const useTransferQueue = () => {
         rowAccountRef.current = next;
         setAccountState(next);
         if (next === undefined) return;
-        if (newRowsForRef.current.has(next) && !userDismissedRef.current) setIsVisible(true);
-        newRowsForRef.current.clear();
+        if (newRowsForRef.current.delete(next) && !userDismissedRef.current) setIsVisible(true);
         lastAccountRef.current = next;
         // Queued before the first account was known: they are its own.
         setItems(prev => prev.some(item => item.account === undefined)
@@ -909,10 +908,14 @@ export const useTransferQueue = () => {
         setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
     }, [setItems]);
 
-    /** Another account has this id now, as after an import: the rows of the one
-     *  that is gone go on unseen, as those of any account not in the window. */
+    /** Another account has this id now, as after an import: what the one that is
+     *  gone has running goes on unseen, and its other rows go, which nobody could
+     *  start or discard any more. */
     const retireRows = useCallback((gone: number) => {
-        setItems(prev => prev.map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
+        newRowsForRef.current.delete(gone);
+        setItems(prev => prev
+            .filter(item => item.account !== gone || isInterruptibleTransfer(item))
+            .map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
     }, [setItems]);
 
     // Nor does a batch that started before the first account add rows of nobody.
