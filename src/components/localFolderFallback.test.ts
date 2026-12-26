@@ -230,6 +230,29 @@ describe('the local folder of a new tab on Windows', () => {
     expect(panel.folder()).toBe('\\\\server\\homes');
   });
 
+  it('records no local folder when even the share never opened', async () => {
+    system.home = async () => '\\\\server\\homes\\me';
+    const panel = await start({ rememberLastFolder: true }, []);
+    await expect(panel.api.connect('E:\\gone')).resolves.toBe('');
+    expect(panel.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it('skips the local refresh of a reconnect if no local folder ever opened', async () => {
+    const source = section('      // Also refresh local files for this session', '      // A newer switch or connect');
+    const { code } = await transformWithOxc(`async function refreshLocal() { ${source} }`, 'local-switch.ts');
+    const invoke = vi.fn(async () => []);
+    const scope = {
+      invoke, showHiddenFiles: false, connectScope: { step: (f: () => unknown) => f(), assert: vi.fn() },
+      setLocalFiles: vi.fn(), setCurrentLocalPath: vi.fn(), targetSession: { localPath: '' }, logger: { warn: vi.fn() },
+    };
+    const refreshLocal = new Function(...Object.keys(scope), `${code}; return refreshLocal;`)(...Object.values(scope));
+    await refreshLocal();
+    expect(invoke).not.toHaveBeenCalled();
+    scope.targetSession.localPath = HOME;
+    await refreshLocal();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_local_files', { path: HOME, showHidden: false });
+  });
+
   it('opens the share when a home folder on a server cannot be listed', async () => {
     system.home = async () => '\\\\server\\homes\\me';
     const panel = await start({}, ['\\\\server\\homes']);

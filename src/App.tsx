@@ -11086,16 +11086,18 @@ const App: React.FC = () => {
       // Also refresh local files for this session's local path. The remote
       // session is up by now: a local folder that is gone or unreadable must
       // not send the tab back to cached through the reconnect's catch.
-      try {
-        const localFilesData: LocalFile[] = await connectScope.step(() => invoke('get_local_files', {
-          path: targetSession.localPath,
-          showHidden: showHiddenFiles
-        }));
-        setLocalFiles(localFilesData);
-        setCurrentLocalPath(targetSession.localPath);
-      } catch (localError) {
-        connectScope.assert();
-        logger.warn('[switchSession] local folder refresh failed after the reconnect', localError);
+      if (targetSession.localPath) {
+        try {
+          const localFilesData: LocalFile[] = await connectScope.step(() => invoke('get_local_files', {
+            path: targetSession.localPath,
+            showHidden: showHiddenFiles
+          }));
+          setLocalFiles(localFilesData);
+          setCurrentLocalPath(targetSession.localPath);
+        } catch (localError) {
+          connectScope.assert();
+          logger.warn('[switchSession] local folder refresh failed after the reconnect', localError);
+        }
       }
       // A newer switch or connect that took the workspace meanwhile owns the
       // active tab: this one did not end on its target.
@@ -12646,7 +12648,7 @@ const App: React.FC = () => {
   const safeChangeLocalDirectory = async (path: string): Promise<string> => {
     const before = loadLocalNavigationRef.current;
     const home = await homeDir().catch(() => systemRoot());
-    if (loadLocalNavigationRef.current !== before) return currentLocalPathRef.current || home;
+    if (loadLocalNavigationRef.current !== before) return currentLocalPathRef.current;
     // A folder of another system is not tried: its error says nothing useful.
     const folder = localFolderHere(path, home);
     // A listing another one replaced did not fail: the user opened a folder
@@ -12669,7 +12671,7 @@ const App: React.FC = () => {
       settleLocalFolder(folder);
       return folder;
     }
-    if (replaced) return currentLocalPathRef.current || home;
+    if (replaced) return currentLocalPathRef.current;
     // Path doesn't exist: fallback to home directory
     if (await open(home)) {
       humanLog.logNavigate(home, false);
@@ -12678,7 +12680,7 @@ const App: React.FC = () => {
         notify.error(t('common.error'), `Local path not found: ${path}. Navigated to ${home}`);
       return home;
     }
-    if (replaced) return currentLocalPathRef.current || home;
+    if (replaced) return currentLocalPathRef.current;
     // Last resort: root
     const root = localRootOf(home);
     if (await loadLocalFiles(root)) {
@@ -12686,7 +12688,7 @@ const App: React.FC = () => {
       return root;
     }
     // Nothing opened: the panel still shows the folder it had.
-    return currentLocalPathRef.current || root;
+    return currentLocalPathRef.current;
   };
 
   // Handle sync nav dialog actions
