@@ -6375,7 +6375,9 @@
             "keepEditing": "Pokračovat v úpravách",
             "discardAndClose": "Zahodit a zavřít",
             "busyBodyKeepsRunning": "Operace stále probíhá. Bude pokračovat i po zavření tohoto okna a její výsledek se zde nezobrazí. Přesto zavřít?",
-            "closeAnyway": "Přesto zavřít"
+            "closeAnyway": "Přesto zavřít",
+            "dirtyBodySave": "Máte neuložené změny. Uložit je před zavřením?",
+            "dirtyBodySaveBlocked": "Tyto změny zatím nelze uložit: ve formuláři něco chybí nebo není platné. Zahodit a zavřít?"
         },
         "modalView": {
             "listView": "Zobrazení seznamu",

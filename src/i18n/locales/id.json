@@ -6375,7 +6375,9 @@
             "keepEditing": "Lanjut menyunting",
             "discardAndClose": "Buang dan tutup",
             "busyBodyKeepsRunning": "Sebuah operasi masih berjalan. Operasi ini tetap berlanjut setelah jendela ini ditutup, dan hasilnya tidak ditampilkan di sini. Tutup saja?",
-            "closeAnyway": "Tutup saja"
+            "closeAnyway": "Tutup saja",
+            "dirtyBodySave": "Anda punya perubahan yang belum disimpan. Simpan sebelum menutup?",
+            "dirtyBodySaveBlocked": "Perubahan ini belum dapat disimpan: ada isian formulir yang kurang atau tidak valid. Buang dan tutup?"
         },
         "modalView": {
             "listView": "Tampilan daftar",

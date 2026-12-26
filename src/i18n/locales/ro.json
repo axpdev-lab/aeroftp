@@ -6375,7 +6375,9 @@
             "keepEditing": "Continuați editarea",
             "discardAndClose": "Renunțați și închideți",
             "busyBodyKeepsRunning": "O operațiune este încă în curs. Continuă după închiderea acestei ferestre, iar rezultatul ei nu este afișat aici. Închideți oricum?",
-            "closeAnyway": "Închideți oricum"
+            "closeAnyway": "Închideți oricum",
+            "dirtyBodySave": "Aveți modificări nesalvate. Le salvați înainte de închidere?",
+            "dirtyBodySaveBlocked": "Aceste modificări nu pot fi salvate încă: ceva din formular lipsește sau nu este valid. Renunțați la ele și închideți?"
         },
         "modalView": {
             "listView": "Vizualizare listă",

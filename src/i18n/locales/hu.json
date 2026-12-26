@@ -6375,7 +6375,9 @@
             "keepEditing": "Szerkesztés folytatása",
             "discardAndClose": "Elvetés és bezárás",
             "busyBodyKeepsRunning": "Egy művelet még folyamatban van. Az ablak bezárása után is tovább fut, az eredménye pedig nem jelenik meg itt. Mégis bezárja?",
-            "closeAnyway": "Bezárás mégis"
+            "closeAnyway": "Bezárás mégis",
+            "dirtyBodySave": "Nem mentett változásai vannak. Menti őket bezárás előtt?",
+            "dirtyBodySaveBlocked": "Ezek a változások még nem menthetők: az űrlapon valami hiányzik vagy érvénytelen. Elveti és bezárja?"
         },
         "modalView": {
             "listView": "Listanézet",

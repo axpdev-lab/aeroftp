@@ -6375,7 +6375,9 @@
             "keepEditing": "Tęsti redagavimą",
             "discardAndClose": "Atmesti ir uždaryti",
             "busyBodyKeepsRunning": "Operacija vis dar vykdoma. Ji tęsis uždarius šį langą, o jos rezultatas čia nebus rodomas. Vis tiek uždaryti?",
-            "closeAnyway": "Vis tiek uždaryti"
+            "closeAnyway": "Vis tiek uždaryti",
+            "dirtyBodySave": "Turite neįrašytų pakeitimų. Įrašyti juos prieš uždarant?",
+            "dirtyBodySaveBlocked": "Šių pakeitimų dar negalima įrašyti: formoje kažko trūksta arba kažkas netinkama. Atmesti ir uždaryti?"
         },
         "modalView": {
             "listView": "Sąrašo rodinys",

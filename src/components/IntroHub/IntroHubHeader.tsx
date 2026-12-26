@@ -23,8 +23,7 @@ interface IntroHubHeaderProps {
     onTabChange: (tab: string) => void;
     onCommandPalette: () => void;
     formTabs: FormTab[];
-    onCloseFormTab: (tabId: string) => void;
-    onCloseAllFormTabs?: () => void;
+    onCloseFormTabs: (tabIds: string[]) => void;
     /** Drag-to-reorder the form tabs (Ehud #347). Called with the reordered
      *  array after a drop. When omitted the tabs are not draggable. */
     onReorderFormTabs?: (tabs: FormTab[]) => void;
@@ -60,8 +59,7 @@ export function IntroHubHeader({
     onTabChange,
     onCommandPalette,
     formTabs,
-    onCloseFormTab,
-    onCloseAllFormTabs,
+    onCloseFormTabs,
     onReorderFormTabs,
     hasExistingSessions,
     sessionCount = 0,
@@ -189,13 +187,13 @@ export function IntroHubHeader({
                             // Middle click closes the tab (Ehud #274), on the ✖ and
                             // anywhere else on the chip: the counterpart of the
                             // middle-click-opens-in-background gesture on Discover.
-                            {...middleClickClose(() => onCloseFormTab(ft.id))}
+                            {...middleClickClose(() => onCloseFormTabs([ft.id]))}
                             onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, tabId: ft.id }); }}
                         >
                             <span className="shrink-0"><FormTabIcon tab={ft} /></span>
                             <span className="truncate text-xs font-medium">{ft.label}</span>
                             <button
-                                onClick={(e) => { e.stopPropagation(); onCloseFormTab(ft.id); }}
+                                onClick={(e) => { e.stopPropagation(); onCloseFormTabs([ft.id]); }}
                                 className="p-0.5 rounded hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors opacity-60 group-hover:opacity-100"
                                 title={t('common.close')}
                             >
@@ -276,7 +274,7 @@ export function IntroHubHeader({
                 >
                     <button
                         className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300"
-                        onClick={() => { onCloseFormTab(ctxMenu.tabId); setCtxMenu(null); }}
+                        onClick={() => { onCloseFormTabs([ctxMenu.tabId]); setCtxMenu(null); }}
                     >
                         {t('common.close')}
                     </button>
@@ -285,7 +283,7 @@ export function IntroHubHeader({
                             <button
                                 className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300"
                                 onClick={() => {
-                                    formTabs.filter(ft => ft.id !== ctxMenu.tabId).forEach(ft => onCloseFormTab(ft.id));
+                                    onCloseFormTabs(formTabs.filter(ft => ft.id !== ctxMenu.tabId).map(ft => ft.id));
                                     setCtxMenu(null);
                                 }}
                             >
@@ -294,7 +292,7 @@ export function IntroHubHeader({
                             <div className="my-1 border-t border-gray-100 dark:border-gray-700" />
                             <button
                                 className="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-red-500 dark:text-red-400"
-                                onClick={() => { onCloseAllFormTabs?.(); setCtxMenu(null); }}
+                                onClick={() => { onCloseFormTabs(formTabs.map(ft => ft.id)); setCtxMenu(null); }}
                             >
                                 {t('ui.session.closeAll')}
                             </button>

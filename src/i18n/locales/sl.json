@@ -6375,7 +6375,9 @@
             "keepEditing": "Nadaljuj urejanje",
             "discardAndClose": "Zavrzi in zapri",
             "busyBodyKeepsRunning": "Operacija še poteka. Nadaljevala se bo po zaprtju tega okna, njen rezultat pa tu ne bo prikazan. Vseeno zapreti?",
-            "closeAnyway": "Vseeno zapri"
+            "closeAnyway": "Vseeno zapri",
+            "dirtyBodySave": "Imate neshranjene spremembe. Jih želite shraniti pred zapiranjem?",
+            "dirtyBodySaveBlocked": "Teh sprememb še ni mogoče shraniti: v obrazcu nekaj manjka ali ni veljavno. Zavreči in zapreti?"
         },
         "modalView": {
             "listView": "Seznamski pogled",

@@ -6394,7 +6394,9 @@
             "keepEditing": "Editatzen jarraitu",
             "discardAndClose": "Baztertu eta itxi",
             "busyBodyKeepsRunning": "Eragiketa bat abian dago. Leiho hau itxi ondoren ere jarraituko du, eta bere emaitza ez da hemen erakutsiko. Itxi hala ere?",
-            "closeAnyway": "Itxi hala ere"
+            "closeAnyway": "Itxi hala ere",
+            "dirtyBodySave": "Gorde gabeko aldaketak dituzu. Itxi aurretik gorde?",
+            "dirtyBodySaveBlocked": "Aldaketa hauek ezin dira oraindik gorde: inprimakian zerbait falta da edo ez da baliozkoa. Baztertu eta itxi?"
         },
         "modalView": {
             "listView": "Zerrenda ikuspegia",

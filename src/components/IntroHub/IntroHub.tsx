@@ -1,5 +1,5 @@
 import { ConnectScope, type ProfileConnectOutcome, type RegisterProfileConnector } from '../../gui/connectScope';
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ConnectionParams, ServerProfile } from '../../types';
 import type { BackendMark, ConnectReceipt } from '../../utils/backendMark';
 import { IntroHubHeader, FormTab } from './IntroHubHeader';
@@ -10,6 +10,8 @@ import { DiscoverPanel } from './DiscoverPanel';
 import { PortableIsolationBanner } from './PortableIsolationBanner';
 // CommandPalette removed: search is redundant with filter chips
 import { ConnectionScreen } from '../ConnectionScreen';
+import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
+import { useFormTabClose } from './useFormTabClose';
 import { ExportImportDialog } from '../ExportImportDialog';
 import { getTotalServiceCount } from './discoverData';
 import { getProviderById } from '../../providers';
@@ -328,11 +330,11 @@ export function IntroHub(props: IntroHubProps) {
         });
     }, []);
 
-    // Close all form tabs
-    const handleCloseAllFormTabs = useCallback(() => {
-        setFormTabs([]);
-        setActiveTab('my-servers');
-    }, []);
+    // Every close the user asks for goes through here: a tab with unsaved
+    // changes is asked about first. A save or a connect closes its tab itself.
+    const formTabIds = useMemo(() => formTabs.map(ft => ft.id), [formTabs]);
+    const tabClose = useFormTabClose({ tabIds: formTabIds, close: handleCloseFormTab, activate: setActiveTab });
+    const requestCloseFormTabs = tabClose.requestClose;
 
     // Drag-to-reorder form tabs (Ehud #347). The header's FormTab type does
     // not carry connectionParams, so map the reordered ids back onto the
@@ -419,13 +421,13 @@ export function IntroHub(props: IntroHubProps) {
                 if (isEditable) return;
                 if (formTabs.some(ft => ft.id === activeTab)) {
                     e.preventDefault();
-                    handleCloseFormTab(activeTab);
+                    requestCloseFormTabs([activeTab]);
                 }
             }
         };
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
-    }, [handleTabChange, handleCommandPalette, handleNewConnection, formTabs, activeTab, handleCloseFormTab]);
+    }, [handleTabChange, handleCommandPalette, handleNewConnection, formTabs, activeTab, requestCloseFormTabs]);
 
     return (
         <div className="w-full relative z-10 flex flex-col h-full bg-slate-50/50 dark:bg-gray-800/40 backdrop-blur-md rounded-lg border border-gray-200/50 dark:border-gray-700/50 shadow-2xl overflow-hidden">
@@ -435,8 +437,7 @@ export function IntroHub(props: IntroHubProps) {
                 onTabChange={handleTabChange}
                 onCommandPalette={handleCommandPalette}
                 formTabs={formTabs}
-                onCloseFormTab={handleCloseFormTab}
-                onCloseAllFormTabs={handleCloseAllFormTabs}
+                onCloseFormTabs={requestCloseFormTabs}
                 onReorderFormTabs={handleReorderFormTabs}
                 hasExistingSessions={hasExistingSessions}
                 sessionCount={sessionCount}
@@ -504,12 +505,21 @@ export function IntroHub(props: IntroHubProps) {
                     must retain local form state (name, icon, Crypt choices and
                     revealed fields), as well as the params stored above. */}
                 {formTabs.map(formTab => (
-                    <div key={formTab.id} data-form-tab-id={formTab.id} hidden={activeTab !== formTab.id} className={activeTab === formTab.id ? 'flex-1 flex flex-col' : 'hidden'}>
+                    <div
+                        key={formTab.id}
+                        data-form-tab-id={formTab.id}
+                        hidden={activeTab !== formTab.id}
+                        className={activeTab === formTab.id ? 'flex-1 flex flex-col' : 'hidden'}
+                        onPointerDownCapture={() => tabClose.interact(formTab.id)}
+                        onKeyDownCapture={() => tabClose.interact(formTab.id)}
+                        onInputCapture={() => tabClose.interact(formTab.id)}
+                    >
                         <ConnectionScreen
                             connectionParams={formTab.connectionParams}
                             quickConnectDirs={formTab.quickConnectDirs}
                             loading={loading}
                             active={activeTab === formTab.id}
+                            draft={tabClose.draftOf(formTab.id)}
                             onConnectionParamsChange={(params) => updateFormTabParams(formTab.id, params)}
                             onQuickConnectDirsChange={(dirs) => updateFormTabDirs(formTab.id, dirs)}
                             onTabLabelChange={(name) => updateFormTabLabel(formTab.id, name)}
@@ -537,6 +547,17 @@ export function IntroHub(props: IntroHubProps) {
                     </div>
                 ))}
             </div>
+
+            {tabClose.asking && (
+                <GuardedCloseConfirm
+                    key={tabClose.asking}
+                    kind="dirty"
+                    saveState={tabClose.saveState}
+                    onSave={tabClose.save}
+                    onKeep={tabClose.keep}
+                    onConfirm={tabClose.discard}
+                />
+            )}
 
             {/* Export/Import Dialog */}
             {showExportImport && (

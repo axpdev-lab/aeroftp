@@ -6394,7 +6394,9 @@
             "keepEditing": "Halda áfram að breyta",
             "discardAndClose": "Henda og loka",
             "busyBodyKeepsRunning": "Aðgerð er enn í gangi. Hún heldur áfram eftir að glugganum er lokað og niðurstaðan birtist ekki hér. Loka samt?",
-            "closeAnyway": "Loka samt"
+            "closeAnyway": "Loka samt",
+            "dirtyBodySave": "Þú ert með óvistaðar breytingar. Vista þær áður en lokað er?",
+            "dirtyBodySaveBlocked": "Ekki er hægt að vista þessar breytingar enn: eitthvað vantar í eyðublaðið eða er ógilt. Henda og loka?"
         },
         "modalView": {
             "listView": "Listasýn",

@@ -6375,7 +6375,9 @@
             "keepEditing": "Pokračovať v úpravách",
             "discardAndClose": "Zahodiť a zavrieť",
             "busyBodyKeepsRunning": "Operácia stále prebieha. Bude pokračovať aj po zavretí tohto okna a jej výsledok sa tu nezobrazí. Napriek tomu zavrieť?",
-            "closeAnyway": "Napriek tomu zavrieť"
+            "closeAnyway": "Napriek tomu zavrieť",
+            "dirtyBodySave": "Máte neuložené zmeny. Uložiť ich pred zatvorením?",
+            "dirtyBodySaveBlocked": "Tieto zmeny zatiaľ nemožno uložiť: vo formulári niečo chýba alebo nie je platné. Zahodiť a zavrieť?"
         },
         "modalView": {
             "listView": "Zobrazenie zoznamu",

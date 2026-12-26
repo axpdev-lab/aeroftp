@@ -6394,7 +6394,9 @@
             "keepEditing": "Continuar a editar",
             "discardAndClose": "Descartar e pechar",
             "busyBodyKeepsRunning": "Hai unha operación en curso. Continúa despois de pechar esta xanela e o seu resultado non se mostra aquí. Pechar igualmente?",
-            "closeAnyway": "Pechar igualmente"
+            "closeAnyway": "Pechar igualmente",
+            "dirtyBodySave": "Tes cambios sen gardar. Gardalos antes de pechar?",
+            "dirtyBodySaveBlocked": "Estes cambios aínda non se poden gardar: falta algo no formulario ou non é válido. Descartalos e pechar?"
         },
         "modalView": {
             "listView": "Vista de lista",

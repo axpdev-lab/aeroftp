@@ -6375,7 +6375,9 @@
             "keepEditing": "Tiếp tục chỉnh sửa",
             "discardAndClose": "Bỏ và đóng",
             "busyBodyKeepsRunning": "Một thao tác vẫn đang chạy. Thao tác này sẽ tiếp tục sau khi đóng cửa sổ này, và kết quả sẽ không hiển thị ở đây. Vẫn đóng?",
-            "closeAnyway": "Vẫn đóng"
+            "closeAnyway": "Vẫn đóng",
+            "dirtyBodySave": "Bạn có thay đổi chưa lưu. Lưu trước khi đóng?",
+            "dirtyBodySaveBlocked": "Chưa thể lưu các thay đổi này: biểu mẫu còn thiếu hoặc có mục không hợp lệ. Bỏ và đóng?"
         },
         "modalView": {
             "listView": "Xem danh sách",

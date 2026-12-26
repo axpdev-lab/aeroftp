@@ -6375,7 +6375,9 @@
             "keepEditing": "Continuar editando",
             "discardAndClose": "Descartar e fechar",
             "busyBodyKeepsRunning": "Há uma operação em curso. Continua depois de fechar esta janela e o seu resultado não é mostrado aqui. Fechar mesmo assim?",
-            "closeAnyway": "Fechar mesmo assim"
+            "closeAnyway": "Fechar mesmo assim",
+            "dirtyBodySave": "Você tem alterações não salvas. Salvar antes de fechar?",
+            "dirtyBodySaveBlocked": "Estas alterações ainda não podem ser salvas: falta algo no formulário ou algo não é válido. Descartar e fechar?"
         },
         "modalView": {
             "listView": "Visualização de lista",

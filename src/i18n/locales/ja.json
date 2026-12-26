@@ -6375,7 +6375,9 @@
             "keepEditing": "編集を続ける",
             "discardAndClose": "破棄して閉じる",
             "busyBodyKeepsRunning": "操作がまだ実行中です。このウィンドウを閉じても処理は続行され、結果はここには表示されません。それでも閉じますか？",
-            "closeAnyway": "それでも閉じる"
+            "closeAnyway": "それでも閉じる",
+            "dirtyBodySave": "未保存の変更があります。閉じる前に保存しますか？",
+            "dirtyBodySaveBlocked": "この変更はまだ保存できません。フォームに未入力または無効な項目があります。破棄して閉じますか？"
         },
         "modalView": {
             "listView": "リスト表示",

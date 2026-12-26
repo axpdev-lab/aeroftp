@@ -6394,7 +6394,9 @@
             "keepEditing": "Fortsett redigering",
             "discardAndClose": "Forkast og lukk",
             "busyBodyKeepsRunning": "En operasjon pågår fortsatt. Den fortsetter etter at dette vinduet er lukket, og resultatet vises ikke her. Lukk likevel?",
-            "closeAnyway": "Lukk likevel"
+            "closeAnyway": "Lukk likevel",
+            "dirtyBodySave": "Du har ulagrede endringer. Vil du lagre dem før du lukker?",
+            "dirtyBodySaveBlocked": "Endringene kan ikke lagres ennå: noe i skjemaet mangler eller er ugyldig. Forkast og lukk?"
         },
         "modalView": {
             "listView": "Listevisning",

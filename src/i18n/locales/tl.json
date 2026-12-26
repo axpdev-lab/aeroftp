@@ -6394,7 +6394,9 @@
             "keepEditing": "Magpatuloy sa pag-edit",
             "discardAndClose": "Itapon at isara",
             "busyBodyKeepsRunning": "May operasyong tumatakbo pa. Magpapatuloy ito pagkatapos isara ang window na ito, at hindi ipapakita rito ang resulta nito. Isara pa rin?",
-            "closeAnyway": "Isara pa rin"
+            "closeAnyway": "Isara pa rin",
+            "dirtyBodySave": "May hindi naka-save na mga pagbabago. I-save bago isara?",
+            "dirtyBodySaveBlocked": "Hindi pa mase-save ang mga pagbabagong ito: may kulang o hindi wasto sa form. Itapon at isara?"
         },
         "modalView": {
             "listView": "Tingnan bilang listahan",

@@ -547,6 +547,7 @@ export function AeroShareHandshakeBody({
                       {t('common.cancel')}
                     </button>
                     <button
+                      data-form-save
                       onClick={submitReceive}
                       disabled={recvPhase === 'working'}
                       className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm bg-violet-600 text-white rounded-lg hover:bg-violet-700 transition-colors disabled:opacity-60"

@@ -6375,7 +6375,9 @@
             "keepEditing": "继续编辑",
             "discardAndClose": "放弃并关闭",
             "busyBodyKeepsRunning": "操作仍在进行。关闭此窗口后它会继续运行，其结果不会在此处显示。仍要关闭吗？",
-            "closeAnyway": "仍然关闭"
+            "closeAnyway": "仍然关闭",
+            "dirtyBodySave": "您有未保存的更改。关闭前要保存吗？",
+            "dirtyBodySaveBlocked": "这些更改暂时无法保存：表单中有内容缺失或无效。放弃并关闭？"
         },
         "modalView": {
             "listView": "列表视图",

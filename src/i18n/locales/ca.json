@@ -6394,7 +6394,9 @@
             "keepEditing": "Continua editant",
             "discardAndClose": "Descarta i tanca",
             "busyBodyKeepsRunning": "Hi ha una operació en curs. Continuarà després de tancar aquesta finestra i el resultat no es mostrarà aquí. Tancar igualment?",
-            "closeAnyway": "Tanca igualment"
+            "closeAnyway": "Tanca igualment",
+            "dirtyBodySave": "Té canvis sense desar. Vol desar-los abans de tancar?",
+            "dirtyBodySaveBlocked": "Aquests canvis encara no es poden desar: al formulari hi falta alguna cosa o no és vàlida. Descartar-los i tancar?"
         },
         "modalView": {
             "listView": "Vista de llista",

@@ -6375,7 +6375,9 @@
             "keepEditing": "Weiter bearbeiten",
             "discardAndClose": "Verwerfen und schließen",
             "busyBodyKeepsRunning": "Ein Vorgang läuft noch. Er läuft nach dem Schließen dieses Fensters weiter, und sein Ergebnis wird hier nicht angezeigt. Trotzdem schließen?",
-            "closeAnyway": "Trotzdem schließen"
+            "closeAnyway": "Trotzdem schließen",
+            "dirtyBodySave": "Es gibt nicht gespeicherte Änderungen. Vor dem Schließen speichern?",
+            "dirtyBodySaveBlocked": "Diese Änderungen können noch nicht gespeichert werden: Im Formular fehlt etwas oder ist ungültig. Verwerfen und schließen?"
         },
         "modalView": {
             "listView": "Listenansicht",

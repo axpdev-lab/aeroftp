@@ -6375,7 +6375,9 @@
             "keepEditing": "Jatka muokkausta",
             "discardAndClose": "Hylkää ja sulje",
             "busyBodyKeepsRunning": "Toiminto on yhä käynnissä. Se jatkuu, kun tämä ikkuna on suljettu, eikä sen tulosta näytetä täällä. Suljetaanko silti?",
-            "closeAnyway": "Sulje silti"
+            "closeAnyway": "Sulje silti",
+            "dirtyBodySave": "Sinulla on tallentamattomia muutoksia. Tallennetaanko ne ennen sulkemista?",
+            "dirtyBodySaveBlocked": "Näitä muutoksia ei voi vielä tallentaa: lomakkeesta puuttuu jotain tai jokin ei kelpaa. Hylätäänkö ja suljetaan?"
         },
         "modalView": {
             "listView": "Luettelonäkymä",

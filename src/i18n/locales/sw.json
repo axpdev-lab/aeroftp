@@ -6375,7 +6375,9 @@
             "keepEditing": "Endelea kuhariri",
             "discardAndClose": "Tupa na funga",
             "busyBodyKeepsRunning": "Operesheni bado inaendelea. Itaendelea baada ya dirisha hili kufungwa, na matokeo yake hayataonyeshwa hapa. Funga hata hivyo?",
-            "closeAnyway": "Funga hata hivyo"
+            "closeAnyway": "Funga hata hivyo",
+            "dirtyBodySave": "Una mabadiliko ambayo hayajahifadhiwa. Uyahifadhi kabla ya kufunga?",
+            "dirtyBodySaveBlocked": "Mabadiliko haya bado hayawezi kuhifadhiwa: kuna kitu kinachokosekana au kisicho sahihi kwenye fomu. Tupa na funga?"
         },
         "modalView": {
             "listView": "Mwonekano wa orodha",

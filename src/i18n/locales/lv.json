@@ -6375,7 +6375,9 @@
             "keepEditing": "Turpināt rediģēšanu",
             "discardAndClose": "Atmest un aizvērt",
             "busyBodyKeepsRunning": "Darbība joprojām notiek. Tā turpināsies pēc šī loga aizvēršanas, un tās rezultāts šeit netiks rādīts. Tomēr aizvērt?",
-            "closeAnyway": "Tomēr aizvērt"
+            "closeAnyway": "Tomēr aizvērt",
+            "dirtyBodySave": "Tev ir nesaglabātas izmaiņas. Saglabāt tās pirms aizvēršanas?",
+            "dirtyBodySaveBlocked": "Šīs izmaiņas vēl nevar saglabāt: veidlapā kaut kā trūkst vai kaut kas nav derīgs. Atmest un aizvērt?"
         },
         "modalView": {
             "listView": "Saraksta skats",

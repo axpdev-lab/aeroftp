@@ -6375,7 +6375,9 @@
             "keepEditing": "Düzenlemeye devam et",
             "discardAndClose": "At ve kapat",
             "busyBodyKeepsRunning": "Bir işlem hâlâ sürüyor. Bu pencere kapandıktan sonra da devam eder ve sonucu burada gösterilmez. Yine de kapatılsın mı?",
-            "closeAnyway": "Yine de kapat"
+            "closeAnyway": "Yine de kapat",
+            "dirtyBodySave": "Kaydedilmemiş değişiklikleriniz var. Kapatmadan önce kaydedilsin mi?",
+            "dirtyBodySaveBlocked": "Bu değişiklikler henüz kaydedilemiyor: formda eksik veya geçersiz bir şey var. Atıp kapat?"
         },
         "modalView": {
             "listView": "Liste görünümü",

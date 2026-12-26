@@ -6394,7 +6394,9 @@
             "keepEditing": "Parhau i olygu",
             "discardAndClose": "Taflu a chau",
             "busyBodyKeepsRunning": "Mae gweithrediad yn dal i redeg. Mae'n parhau ar ôl i'r ffenestr hon gau, ac nid yw'r canlyniad yn cael ei ddangos yma. Cau beth bynnag?",
-            "closeAnyway": "Cau beth bynnag"
+            "closeAnyway": "Cau beth bynnag",
+            "dirtyBodySave": "Mae gennych newidiadau heb eu cadw. Eu cadw cyn cau?",
+            "dirtyBodySaveBlocked": "Ni ellir cadw'r newidiadau hyn eto: mae rhywbeth yn y ffurflen ar goll neu'n annilys. Eu taflu a chau?"
         },
         "modalView": {
             "listView": "Golwg rhestr",

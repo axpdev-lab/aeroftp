@@ -6375,7 +6375,9 @@
             "keepEditing": "Verder bewerken",
             "discardAndClose": "Verwerpen en sluiten",
             "busyBodyKeepsRunning": "Er loopt nog een bewerking. Die gaat door nadat dit venster is gesloten en het resultaat wordt hier niet getoond. Toch sluiten?",
-            "closeAnyway": "Toch sluiten"
+            "closeAnyway": "Toch sluiten",
+            "dirtyBodySave": "U hebt niet-opgeslagen wijzigingen. Opslaan voordat u sluit?",
+            "dirtyBodySaveBlocked": "Deze wijzigingen kunnen nog niet worden opgeslagen: er ontbreekt iets in het formulier of iets is ongeldig. Verwerpen en sluiten?"
         },
         "modalView": {
             "listView": "Lijstweergave",

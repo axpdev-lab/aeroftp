@@ -6375,7 +6375,9 @@
             "keepEditing": "Kontynuuj edycję",
             "discardAndClose": "Odrzuć i zamknij",
             "busyBodyKeepsRunning": "Operacja wciąż trwa. Będzie trwać po zamknięciu tego okna, a jej wynik nie zostanie tu pokazany. Zamknąć mimo to?",
-            "closeAnyway": "Zamknij mimo to"
+            "closeAnyway": "Zamknij mimo to",
+            "dirtyBodySave": "Masz niezapisane zmiany. Zapisać je przed zamknięciem?",
+            "dirtyBodySaveBlocked": "Tych zmian nie można jeszcze zapisać: w formularzu czegoś brakuje lub coś jest nieprawidłowe. Odrzucić i zamknąć?"
         },
         "modalView": {
             "listView": "Widok listy",

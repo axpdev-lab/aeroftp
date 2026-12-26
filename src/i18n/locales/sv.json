@@ -6375,7 +6375,9 @@
             "keepEditing": "Fortsätt redigera",
             "discardAndClose": "Kasta och stäng",
             "busyBodyKeepsRunning": "En åtgärd pågår fortfarande. Den fortsätter när det här fönstret har stängts, och resultatet visas inte här. Stäng ändå?",
-            "closeAnyway": "Stäng ändå"
+            "closeAnyway": "Stäng ändå",
+            "dirtyBodySave": "Du har osparade ändringar. Vill du spara dem innan du stänger?",
+            "dirtyBodySaveBlocked": "Ändringarna kan inte sparas ännu: något i formuläret saknas eller är ogiltigt. Kasta och stäng?"
         },
         "modalView": {
             "listView": "Listvy",

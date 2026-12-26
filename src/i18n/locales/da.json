@@ -6375,7 +6375,9 @@
             "keepEditing": "Fortsæt redigering",
             "discardAndClose": "Kassér og luk",
             "busyBodyKeepsRunning": "En handling kører stadig. Den fortsætter, når dette vindue er lukket, og resultatet vises ikke her. Luk alligevel?",
-            "closeAnyway": "Luk alligevel"
+            "closeAnyway": "Luk alligevel",
+            "dirtyBodySave": "Du har ugemte ændringer. Vil du gemme dem, før du lukker?",
+            "dirtyBodySaveBlocked": "Ændringerne kan ikke gemmes endnu: noget i formularen mangler eller er ugyldigt. Kassér og luk?"
         },
         "modalView": {
             "listView": "Listevisning",

@@ -6375,7 +6375,9 @@
             "keepEditing": "Teruskan menyunting",
             "discardAndClose": "Buang dan tutup",
             "busyBodyKeepsRunning": "Operasi masih berjalan. Ia akan terus berjalan selepas tetingkap ini ditutup, dan hasilnya tidak dipaparkan di sini. Tutup juga?",
-            "closeAnyway": "Tutup juga"
+            "closeAnyway": "Tutup juga",
+            "dirtyBodySave": "Anda mempunyai perubahan belum disimpan. Simpan sebelum menutup?",
+            "dirtyBodySaveBlocked": "Perubahan ini belum boleh disimpan: ada sesuatu dalam borang yang tiada atau tidak sah. Buang dan tutup?"
         },
         "modalView": {
             "listView": "Paparan senarai",

@@ -6375,7 +6375,9 @@
             "keepEditing": "Continuer l'édition",
             "discardAndClose": "Abandonner et fermer",
             "busyBodyKeepsRunning": "Une opération est en cours. Elle se poursuit après la fermeture de cette fenêtre et son résultat n'est pas affiché ici. Fermer quand même ?",
-            "closeAnyway": "Fermer quand même"
+            "closeAnyway": "Fermer quand même",
+            "dirtyBodySave": "Vous avez des modifications non enregistrées. Les enregistrer avant de fermer ?",
+            "dirtyBodySaveBlocked": "Ces modifications ne peuvent pas encore être enregistrées : un élément du formulaire est manquant ou non valide. Les abandonner et fermer ?"
         },
         "modalView": {
             "listView": "Vue liste",
