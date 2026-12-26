@@ -947,6 +947,19 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.querySelector('.status-text')!.textContent).toContain('cloud.synced');
     });
 
+    it.each([
+        ['the same id', 'p1', 'p1', true],
+        ['a cycle without one', null, 'p1', true],
+        ['a pair without one', 'p1', null, true],
+        ['another id', 'p1', 'p2', false],
+    ])('tells the pair of a warning by its profile id only where both have one: %s', async (_case, reported, saved, kept) => {
+        await mountSynced([{ id: 'a', server_profile: 'nas', server_profile_id: saved, local_path: '/same', remote_path: '/a' }]);
+        await cycleOf([reported, 'nas', '/same', '/a'], { ...leftOut('of-a'), errors: ['refused in a'] });
+        await React.act(async () => mocks.closePairsEditor!());
+        expect(host.textContent!.includes('of-a')).toBe(kept);
+        expect(host.textContent!.includes('refused in a')).toBe(kept);
+    });
+
     it('drops what the main folder reported once pairs sync in its place', async () => {
         const pairs: unknown[] = [];
         await mountSynced(pairs);

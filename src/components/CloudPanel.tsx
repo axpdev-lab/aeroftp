@@ -383,6 +383,7 @@ const CloudDashboard: React.FC<{
  * Whether `scope`, the `review_scope` of a cycle (its profile and folders, see
  * `CloudService::completion_payload`), is of one of `setups`. The cycle of a
  * setup saved with a `~/docs` folder names the one it opened, `/home/u/docs`.
+ * The profile id tells two setups apart only where both have one.
  */
 const isScopeOf = (
     scope: string,
@@ -392,7 +393,7 @@ const isScopeOf = (
     try { named = JSON.parse(scope); } catch { return true; }
     if (!Array.isArray(named)) return true;
     const [profileId, profile, local, remote] = named;
-    return setups.some(setup => (setup.server_profile_id ?? null) === profileId
+    return setups.some(setup => (!setup.server_profile_id || !profileId || setup.server_profile_id === profileId)
         && setup.server_profile === profile && setup.local_folder === local
         && (setup.remote_folder === remote || (setup.remote_folder.startsWith('~')
             && String(remote).endsWith(setup.remote_folder.slice(1).replace(/\/+$/u, '')))));
@@ -691,7 +692,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (pairs) {
                 // The configuration syncs only while there are no pairs.
                 const setups = pairs.pairs.length === 0 ? [cfg] : pairs.pairs.map(pair => ({
-                    server_profile: pair.server_profile, local_folder: pair.local_path, remote_folder: pair.remote_path,
+                    server_profile_id: pair.server_profile_id, server_profile: pair.server_profile,
+                    local_folder: pair.local_path, remote_folder: pair.remote_path,
                 }));
                 keepScopes(scope => isScopeOf(scope, setups));
             }
