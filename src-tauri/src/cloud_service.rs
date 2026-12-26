@@ -9094,8 +9094,9 @@ pub(crate) mod baseline_tests {
     /// remote (`café`) sits under a remote stage folder named in the remote
     /// spelling. The cleanup asked the remote boundaries in the local
     /// spelling, missed it, and a clean save dropped the entry. It now asks
-    /// them in the remote spelling the baseline recorded; without that
-    /// record the key is read in its own spelling, and is forgotten.
+    /// them in the remote spelling the baseline recorded, and in every
+    /// Unicode form when none is recorded. A key under another folder is
+    /// still forgotten.
     #[test]
     fn a_remote_stage_bounds_a_baseline_key_spelled_differently_on_the_remote() {
         let root = tempfile::tempdir().unwrap();
@@ -9103,17 +9104,21 @@ pub(crate) mod baseline_tests {
             local_folder: root.path().into(),
             ..Default::default()
         };
-        let key = "cafe\u{301}/.aeroftp-fallback-dl-x/photo.jpg";
         let mut boundaries = crate::sync_core::ScanBoundaries::default();
         boundaries.unseen(
             "caf\u{e9}/.aeroftp-fallback-dl-x",
             "download_stage",
             Some(true),
         );
-        for recorded in [true, false] {
+        for (folder, recorded, kept) in [
+            ("cafe\u{301}", true, true),
+            ("cafe\u{301}", false, true),
+            ("cafe", false, false),
+        ] {
+            let key = format!("{folder}/.aeroftp-fallback-dl-x/photo.jpg");
             let mut index = SyncIndex::new(root.path().display().to_string(), "/remote".into());
             index.files.insert(
-                key.into(),
+                key.clone(),
                 SyncIndexEntry {
                     size: 5,
                     modified: None,
@@ -9123,7 +9128,7 @@ pub(crate) mod baseline_tests {
             );
             if recorded {
                 index.remote_spellings.insert(
-                    key.into(),
+                    key.clone(),
                     "caf\u{e9}/.aeroftp-fallback-dl-x/photo.jpg".into(),
                 );
             }
@@ -9136,14 +9141,8 @@ pub(crate) mod baseline_tests {
                 &boundaries,
             )
             .unwrap();
-            if recorded {
-                assert!(
-                    gone.is_empty(),
-                    "the remote stage keeps the entry: {gone:?}"
-                );
-            } else {
-                assert_eq!(gone, vec![key.to_string()], "the control");
-            }
+            let forgotten = if kept { Vec::new() } else { vec![key] };
+            assert_eq!(gone, forgotten, "{folder}, recorded: {recorded}");
         }
     }
 
