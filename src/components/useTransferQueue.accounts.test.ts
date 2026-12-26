@@ -268,6 +268,7 @@ describe('App', () => {
     /** `showAccountQueue` of App over a backend that answers when told to. */
     async function loader() {
         const answers: { resolve: (queue: unknown) => void; reject: (error: string) => void }[] = [];
+        const later: { run: () => void; wait: number }[] = [];
         const restored: [string[], number | null][] = [];
         const notify = { error: vi.fn() };
         const hydrated = new Map<number | null, number | null>();
@@ -276,13 +277,13 @@ describe('App', () => {
             transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
             invoke: () => new Promise((resolve, reject) => answers.push({ resolve, reject })), journalHydratedRef: { current: hydrated },
             restoreJournalEntries: (entries: string[], account: number | null) => restored.push([entries, account]),
-            notify, logger: { warn: vi.fn() }, windowLocked: false,
+            notify, logger: { warn: vi.fn() }, windowLocked: false, setTimeout: (run: () => void, wait: number) => later.push({ run, wait }),
             t: (key: string, params?: { count: string }) => params ? `${key} ${params.count}` : key,
         });
         const answer = (account: number | null, entries: string[] = [], over = {}) =>
             ({ account, created: account && account * 100, entries, local: 0, refused: 0, problem: null, ...over });
         const load = async (queueOf: unknown) => act(async () => { const done = show(); answers.pop()!.resolve(queueOf); await done; });
-        return { show, answers, restored, notify, hydrated, answer, load };
+        return { show, answers, later, restored, notify, hydrated, answer, load };
     }
 
     it('restores each account once, and shows no answer that came after another switch', async () => {
@@ -325,6 +326,42 @@ describe('App', () => {
         await load(answer(BRUNO, ['bruno']));
         expect(restored, 'read at last').toEqual([[['bruno'], BRUNO]]);
         expect(shown()).toEqual(['of Bruno', 'new']);
+    });
+
+    it('reads a journal that failed again by itself, and stops at a lock or after a minute', async () => {
+        const { show, answers, later, restored, notify, answer } = await loader();
+        const settle = async (how: (last: (typeof answers)[number]) => void) => act(async () => { how(answers.pop()!); await Promise.resolve(); });
+        void show();
+        await settle(last => last.reject('database is locked'));
+        later.shift()!.run();
+        await settle(last => last.resolve(answer(ANNA, [], { problem: 'STORE_NOT_READY' })));
+        expect(queue.account).toBe(ANNA);
+        later.shift()!.run();
+        await settle(last => last.resolve(answer(ANNA, ['anna'])));
+        expect(restored).toEqual([[['anna'], ANNA]]);
+        expect(notify.error, 'told once').toHaveBeenCalledOnce();
+        expect(later).toEqual([]);
+
+        void show();
+        await settle(last => last.reject('USER_LOCKED'));
+        expect(later, 'its unlock asks').toEqual([]);
+
+        void show();
+        const waits: number[] = [];
+        await settle(last => last.reject('disk'));
+        while (later.length > 0) {
+            const { run, wait } = later.shift()!;
+            waits.push(wait);
+            run();
+            await settle(last => last.reject('disk'));
+        }
+        expect(waits).toEqual([1000, 2000, 4000, 8000, 16000, 32000]);
+
+        void show();
+        await settle(last => last.reject('disk'));
+        void show();
+        later.shift()!.run();
+        expect(answers, 'another load took over').toHaveLength(1);
     });
 
     it('takes the queue of a window without accounts into the first one, once', async () => {

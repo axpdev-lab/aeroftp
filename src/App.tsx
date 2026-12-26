@@ -13476,40 +13476,46 @@ const App: React.FC = () => {
   // journal holds from an earlier session. Does NOT auto-start or
   // auto-reconnect; items land pending + restored. No earlier row shows until
   // the backend says which account this is; new transfers go on meanwhile, and
-  // also when the journal cannot be read, which is then never written.
+  // also when the journal cannot be read, which is then never written. That is
+  // told once, and the journal read again for a minute: a busy database would
+  // else hide the earlier rows until the next unlock.
   const queueLoadRef = React.useRef(0);
   const showAccountQueue = useLatestCallback(async () => {
     const load = ++queueLoadRef.current;
     transferQueue.setAccount(undefined);
-    const tell = (problem: string) => {
+    const failed = (problem: string, wait: number) => {
       logger.warn('[TQ-7b] failed to load transfer queue journal', problem);
       // Behind a lock screen its unlock asks again.
       if (load !== queueLoadRef.current || windowLocked || problem.includes('USER_LOCKED')) return;
-      notify.error(t('transfer.restoredQueueTitle'), problem);
+      if (wait === 1000) notify.error(t('transfer.restoredQueueTitle'), problem);
+      if (wait <= 32_000) setTimeout(() => { if (load === queueLoadRef.current) void read(wait * 2); }, wait);
     };
-    try {
-      const queue = await invoke<RestoredQueueDto>('load_transfer_queue_journal_cmd');
-      // Also of an answer another load overtook: the backend counts the refused
-      // ones, and hands over the rows of nobody, only once.
-      if (queue.refused > 0) {
-        notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
+    const read = async (wait: number) => {
+      try {
+        const queue = await invoke<RestoredQueueDto>('load_transfer_queue_journal_cmd');
+        // Also of an answer another load overtook: the backend counts the refused
+        // ones, and hands over the rows of nobody, only once.
+        if (queue.refused > 0) {
+          notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
+        }
+        const hydrated = journalHydratedRef.current;
+        // Back on an account seen in this session: its rows are still here. An
+        // answer from before the first account comes too late after one of it.
+        const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);
+        if (queue.problem === null && !known) {
+          // Queued in this window before the first account: they become its own.
+          const shown = queue.account !== null && hydrated.delete(null) ? queue.local : 0;
+          if (queue.account !== null) transferQueue.adoptLocalRows(queue.account);
+          hydrated.set(queue.account, queue.created);
+          restoreJournalEntries(queue.entries.slice(0, queue.entries.length - shown), queue.account);
+        }
+        if (load === queueLoadRef.current) transferQueue.setAccount(queue.account);
+        if (queue.problem !== null) failed(queue.problem, wait);
+      } catch (e) {
+        failed(String(e), wait);
       }
-      const hydrated = journalHydratedRef.current;
-      // Back on an account seen in this session: its rows are still here. An
-      // answer from before the first account comes too late after one of it.
-      const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);
-      if (queue.problem === null && !known) {
-        // Queued in this window before the first account: they become its own.
-        const shown = queue.account !== null && hydrated.delete(null) ? queue.local : 0;
-        if (queue.account !== null) transferQueue.adoptLocalRows(queue.account);
-        hydrated.set(queue.account, queue.created);
-        restoreJournalEntries(queue.entries.slice(0, queue.entries.length - shown), queue.account);
-      }
-      if (load === queueLoadRef.current) transferQueue.setAccount(queue.account);
-      if (queue.problem !== null) tell(queue.problem);
-    } catch (e) {
-      tell(String(e));
-    }
+    };
+    await read(1000);
   });
   React.useEffect(() => {
     if (vaultBootComplete && !isAppLocked && accountLockState === 'ready') void showAccountQueue();
