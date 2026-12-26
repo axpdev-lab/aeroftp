@@ -155,6 +155,21 @@ describe('the queue of an account', () => {
         expect(shown()).toEqual(['late', 'later']);
     });
 
+    it('gives it to her also when her journal was read only at a second try, and to nobody once she is gone', async () => {
+        await change(() => queue.setAccount(null));
+        await change(() => queue.setAccount(ANNA));
+        await change(() => queue.adoptLocalRows(ANNA));
+        await change(() => queue.setAccount(BRUNO));
+        await change(() => { queue.addItem('late', '/l', 1, 'upload', { account: null }); });
+        expect(shown()).toEqual([]);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['late']);
+        // An import put another account in the place of hers, with the same id.
+        await change(() => queue.retireRows(ANNA));
+        await change(() => { queue.addItem('later', '/m', 1, 'upload', { account: null }); });
+        expect(shown()).toEqual([]);
+    });
+
     it('takes the rows queued before the first account was known', async () => {
         await change(() => { queue.addItems([{ filename: 'early', path: '/e', size: 1, type: 'upload' }]); });
         expect(shown()).toEqual(['early']);
@@ -883,6 +898,9 @@ describe('App', () => {
         const twice = entry('transfer-7', 'twice');
         const hers = [entry('transfer-1', 'hers'), entry('transfer-2', 'twice')];
         await load(answer(null));
+        // Same paths on two servers of a quick connect are two transfers.
+        early.server = { label: 'a', target: 'of a' };
+        hers.push({ ...early, id: 'transfer-3', server: { label: 'b', target: 'of b' } });
         await change(() => {
             for (const row of [early, twice]) descriptors.set(queue.addItem(row.filename, row.local_path, 1, 'upload'), row);
         });
@@ -898,6 +916,13 @@ describe('App', () => {
         expect(restored[1]).toEqual([hers, ANNA]);
         expect(restored).toHaveLength(2);
         expect([...hydrated]).toEqual([[ANNA, 100]]);
+    });
+
+    it('keeps an entry of the account when the window has a new row of the same transfer', async () => {
+        const row = { direction: 'upload', local_path: '/l/a', remote_path: '/r/a', profile_id: 'p1' } as TransferQueueJournalEntryDto;
+        const local = { ...row, local_path: '/l/b' };
+        // The answer says which entries the window has: the new row is not among them yet.
+        expect(entriesNotShown([row, local], 1, [local, row])).toEqual([row]);
     });
 
     it('writes each row to the journal of its own account', async () => {

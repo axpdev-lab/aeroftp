@@ -22950,6 +22950,20 @@ async fn cmd_tui(cli: &mut Cli, format: OutputFormat) -> i32 {
     }
 }
 
+/// The total the summary counts. A manual one is not a storage where the provider
+/// reads its own quota and nothing was read yet: the app does not count it either.
+fn profile_summary_total(p: &serde_json::Value) -> Option<u64> {
+    let text = |key: &str| p.get(key).and_then(|v| v.as_str());
+    let read = profile_effective_used(p).is_some() || profile_api_total(p).is_some_and(|t| t > 0);
+    let own_quota = ftp_client_gui_lib::storage_dedup::serves_own_quota(
+        text("protocol").unwrap_or("ftp"),
+        text("providerId"),
+        text("host").unwrap_or(""),
+        p.get("options"),
+    );
+    profile_effective_total(p).filter(|_| read || !own_quota)
+}
+
 /// Build `ProfileView` borrows from the in-memory profile JSON. The lifetime
 /// is tied to the input vector: the caller keeps it alive for as long as the
 /// views are needed.
@@ -22966,7 +22980,7 @@ fn build_profile_views(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect()
@@ -23386,7 +23400,7 @@ fn render_profiles_text(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect();
@@ -94176,6 +94190,31 @@ mod tests {
         // Zero manual override is treated as unset.
         let zero = json!({ "options": { "manualTotalBytes": 0 } });
         assert_eq!(profile_effective_total(&zero), None);
+    }
+
+    /// CodeRabbit on #1796: a manual total left on a profile whose provider reads
+    /// its own quota was counted as a storage before any reading. One set with
+    /// `--manual-total` still wins in the row and, after a reading, in the summary.
+    #[test]
+    fn a_manual_total_alone_is_not_a_storage_where_the_provider_has_its_quota() {
+        let profile = |protocol: &str, quota: serde_json::Value| {
+            json!({
+                "id": "a", "protocol": protocol, "username": "ada", "lastQuota": quota,
+                "options": { "manualTotalBytes": 1000 }
+            })
+        };
+        let counted = |p: serde_json::Value| {
+            assert_eq!(profile_effective_total(&p), Some(1000), "the row");
+            let summary = ftp_client_gui_lib::storage_dedup::aggregate(&build_profile_views(&[p]));
+            (summary.total_total, summary.deduped_quota_count)
+        };
+        assert_eq!(counted(profile("googledrive", json!(null))), (0, 0));
+        let read = json!({ "used": 10, "total": 5000 });
+        assert_eq!(counted(profile("googledrive", read)), (1000, 1));
+        // The server left the used space out.
+        let total_only = json!({ "total": 5000 });
+        assert_eq!(counted(profile("googledrive", total_only)), (1000, 1));
+        assert_eq!(counted(profile("sftp", json!(null))), (1000, 1));
     }
 
     #[test]

@@ -73,22 +73,24 @@ export interface RestoredQueueDto {
  * The entries a window does not show yet, once the rows it queued before the
  * first account (`shown`) are of that account. The last `local` entries are
  * those rows. Only one answer says so, and another can overtake it: each row
- * therefore takes out the entry of its own transfer too.
+ * then takes out the last entry of its own transfer.
  */
 export function entriesNotShown(
     entries: TransferQueueJournalEntryDto[],
     local: number,
     shown: JournalDescriptorFields[],
 ): TransferQueueJournalEntryDto[] {
+    if (local > 0) return entries.slice(0, entries.length - local);
     const rows = [...shown];
     const kept: TransferQueueJournalEntryDto[] = [];
     for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i];
         // Not the id: a row restored in this window has another one.
         const row = rows.findIndex(r => r.direction === entry.direction && r.local_path === entry.local_path
-            && r.remote_path === entry.remote_path && r.profile_id === entry.profile_id);
+            && r.remote_path === entry.remote_path && r.profile_id === entry.profile_id
+            && r.server?.target === entry.server?.target);
         if (row >= 0) rows.splice(row, 1);
-        else if (i < entries.length - local) kept.unshift(entry);
+        else kept.unshift(entry);
     }
     return kept;
 }

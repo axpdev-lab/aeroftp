@@ -897,6 +897,7 @@ export const useTransferQueue = () => {
         setAccountState(next);
         if (next === undefined) return;
         if (next === null) adoptedByRef.current = undefined;
+        else if (lastAccountRef.current === null) adoptedByRef.current = next;
         if (newRowsForRef.current.delete(next) && !userDismissedRef.current) setIsVisible(true);
         lastAccountRef.current = next;
         // Queued before the first account was known: they are its own.
@@ -921,6 +922,7 @@ export const useTransferQueue = () => {
      *  start or discard any more. */
     const retireRows = useCallback((gone: number) => {
         newRowsForRef.current.delete(gone);
+        if (adoptedByRef.current === gone) adoptedByRef.current = ACCOUNT_GONE;
         setItems(prev => prev
             .filter(item => item.account !== gone || isInterruptibleTransfer(item))
             .map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
