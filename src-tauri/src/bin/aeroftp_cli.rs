@@ -41993,6 +41993,12 @@ fn local_names_a_pattern(local: &str, cli: &Cli) -> bool {
     if !is_name_pattern(&name) {
         return false;
     }
+    // A literal link whose target went away must not turn a single upload
+    // into an upload of its neighbours. Let the single-file path report it.
+    #[cfg(unix)]
+    if path.is_symlink() && std::fs::metadata(path).is_err() {
+        return false;
+    }
     if !path.is_file() {
         return true;
     }
@@ -117922,6 +117928,20 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let code = put_on_fake(&state, &dir.path().join("a?[a].txt"), "/root/saved.txt");
         assert_eq!(code, 0);
         assert_eq!(remote_names(&state), ["/root/saved.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_of_a_dangling_literal_link_does_not_send_other_files() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("a?.txt");
+        std::os::unix::fs::symlink("gone", &link).unwrap();
+        std::fs::write(dir.path().join("ab.txt"), b"private").unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &link, "/root");
+        assert!(remote_names(&state).is_empty());
+        assert_ne!(code, 0);
     }
 
     #[cfg(unix)]

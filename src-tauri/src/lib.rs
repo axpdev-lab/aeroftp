@@ -28956,8 +28956,30 @@ async fn sync_backup_remote_move(
     .to_string())
 }
 
+fn is_a_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// The backup of a file that has to stay at `from`: a second name for it, which
+/// takes no space however often a sync refuses the download. A download takes the
+/// place by a rename, so the backup keeps what was there. A disk without hard
+/// links gets a copy.
+fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to).or_else(|_| copy_with_its_date(from, to))
+}
+
+fn copy_with_its_date(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let modified = std::fs::metadata(from)?.modified()?;
+    copy_file_cancellable(from, to, &AtomicBool::new(false), LocalPublish::NoReplace).map_err(
+        |e| std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e)),
+    )?;
+    let copy = std::fs::File::options().write(true).open(to)?;
+    copy.set_modified(modified)
+}
+
 /// Move `<root>/<rel>` into the backup folder on the local disk before the
-/// sync overwrites or deletes it. `None` when there was nothing to keep.
+/// sync overwrites or deletes it. `None` when there was nothing to keep. A file
+/// the server's copy replaces only for being newer stays where it is as well.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn sync_backup_archive_local(
@@ -29001,6 +29023,30 @@ async fn sync_backup_archive_local_inner(
                 .map_err(|e| format!("Backup of {} failed: {}", rel, e))
         };
         match seen_local {
+            // The finished download is compared with the file it would replace
+            // (`Publication::not_a_cut_copy`): moved away first, the beginning a
+            // cut upload left would pass for a new file. A link keeps moving.
+            Some(seen) if seen.server_newer && is_a_regular_file(&root.join(&rel)) => {
+                let file = root.join(&rel);
+                let seen = providers::seen_local::Compared::from(seen);
+                let changed = |_| {
+                    sync::ipc_error_render(
+                        "sync_backup_archive_local",
+                        &sync::IpcError::Marker(providers::seen_local::MARKER),
+                    )
+                };
+                providers::seen_local::unchanged(&file, seen.clone()).map_err(changed)?;
+                let kept = sync_backup::archive_local_with(root, &dir, &stamp, &rel, keep_in_place)
+                    .map_err(|e| format!("Backup of {rel} failed: {e}"))?;
+                if let Err(error) = providers::seen_local::unchanged(&file, seen) {
+                    // Of a file saved meanwhile, which stays where it is.
+                    if let Some(kept) = &kept {
+                        let _ = std::fs::remove_file(kept);
+                    }
+                    return Err(changed(error));
+                }
+                Ok(kept)
+            }
             Some(seen) => archive_the_file_seen(&root.join(&rel), &rel, seen.into(), archive),
             None => archive(),
         }
@@ -51081,6 +51127,68 @@ mod sync_backup_archive_local_tests {
             )
             .await;
             assert!(outcome.is_err(), "{root:?} was accepted: {outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_versioned_backup_keeps_the_original_for_the_cut_upload_check() {
+        use crate::providers::seen_local::{expect, is_refusal, publish, SeenLocalParam};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        let staged = root.path().join("part");
+        std::fs::write(&file, b"abcdef").unwrap();
+        let seen = SeenLocalParam {
+            size: Some(6),
+            server_newer: true,
+            ..Default::default()
+        };
+        let kept = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".to_string(),
+            "20260925T070000Z".to_string(),
+            "a.txt".to_string(),
+            Some(seen.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let of = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
+            assert_eq!(
+                of(std::path::Path::new(&kept)),
+                of(&file),
+                "it takes no space"
+            );
+        }
+        let _held = expect(&file, seen);
+        std::fs::write(&staged, b"abc").unwrap();
+        assert!(publish(&staged, &file).as_ref().is_err_and(is_refusal));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcdef");
+        std::fs::write(&staged, b"xyz").unwrap();
+        publish(&staged, &file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"xyz");
+        assert_eq!(std::fs::read(kept).unwrap(), b"abcdef");
+    }
+
+    /// The disk may have no hard links (FAT): the copy has the date of the file,
+    /// and never takes the place of an earlier backup.
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_date() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let writable = std::fs::File::options().write(true).open(&file).unwrap();
+        writable.set_modified(date).unwrap();
+        for save in [super::keep_in_place, super::copy_with_its_date] {
+            save(&file, &kept).unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+            assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), date);
+            assert!(save(&file, &kept).is_err(), "an earlier backup is replaced");
+            std::fs::remove_file(&kept).unwrap();
         }
     }
 
