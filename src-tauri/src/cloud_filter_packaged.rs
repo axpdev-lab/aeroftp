@@ -1644,7 +1644,8 @@ fn set_file_attributes(path: &Path, attributes: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn current_user_sid() -> Result<String, String> {
+/// The user this process runs as, as the text of a SID.
+pub(crate) fn current_user_sid() -> Result<String, String> {
     // SAFETY: raw is a live out-parameter and GetCurrentProcess returns the
     // current process pseudo-handle, which is valid for OpenProcessToken.
     let token = unsafe {
