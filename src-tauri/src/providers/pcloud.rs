@@ -453,7 +453,14 @@ pub struct PCloudProvider {
 impl PCloudProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
-    pub fn new(config: PCloudConfig) -> Self {
+    pub fn new(mut config: PCloudConfig) -> Self {
+        // Keep the host, token and receipt on the same spelling. A profile
+        // can say "EU", which the export reads as Europe but api_base does not.
+        config.region = if config.region.trim().eq_ignore_ascii_case("eu") {
+            "eu".to_string()
+        } else {
+            "us".to_string()
+        };
         let client = reqwest::Client::builder()
             .user_agent(crate::providers::AEROFTP_USER_AGENT)
             .connect_timeout(crate::providers::http_limits::limit(
@@ -2895,6 +2902,20 @@ mod tests {
             1,
             "a GET RPC can commit a create too"
         );
+    }
+
+    #[test]
+    fn a_pcloud_region_names_the_same_host_for_the_connection_and_export() {
+        for (hint, region, host) in [
+            ("EU", "eu", "https://eapi.pcloud.com"),
+            (" eu ", "eu", "https://eapi.pcloud.com"),
+            ("us", "us", "https://api.pcloud.com"),
+            ("unknown", "us", "https://api.pcloud.com"),
+        ] {
+            let p = PCloudProvider::new(PCloudConfig::new("app", "secret", hint));
+            assert_eq!(p.config.api_base(), host, "{hint}");
+            assert_eq!(p.region(), region, "{hint}");
+        }
     }
 
     /// A backup from before the region was kept with the token can name the
