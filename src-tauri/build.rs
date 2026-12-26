@@ -25,6 +25,7 @@ const DEPENDENCY_CATEGORIES: &[(&str, &[&str])] = &[
             "log",
             "notify",
             "notify-debouncer-full",
+            "png",
             "portable-pty",
             "regex",
             "semver",
