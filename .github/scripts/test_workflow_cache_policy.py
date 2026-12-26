@@ -13,9 +13,10 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
 5. Windows workflows purge transient whisper-rs-sys build artifacts before
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
-7. The two heaviest Linux builds (coverage in cli-smoke.yml, linux-validate in
-   build.yml) run under with-memory-cap.sh, and coverage keeps the guard's
-   floor on available memory and its 12G of extra swap.
+7. The heaviest Linux builds (coverage in cli-smoke.yml, linux-validate in
+   build.yml, check and lane3 in aerorsync-protocol.yml) run under
+   with-memory-cap.sh. Coverage keeps the guard's floor on available memory,
+   and coverage, check and lane3 keep their 12G of extra swap.
 
 Read as text, except the memory cap tests, which read their steps by parsed
 YAML key, and the publish-series test, which reads the Linux matrix
@@ -1350,6 +1351,7 @@ class TestMemoryCapPolicy(unittest.TestCase):
     """
 
     ADD_SWAP = {"name": "Add swap", "uses": "./.github/actions/add-swap"}
+    ADD_SWAP_12G = {**ADD_SWAP, "with": {"size": "12G"}}
     # The runs after the build use what it compiled. Any other command has to be
     # added here on purpose, so a build outside the cap cannot slip in.
     COVERAGE_COMMANDS = [
@@ -1369,6 +1371,19 @@ class TestMemoryCapPolicy(unittest.TestCase):
     LINUX_VALIDATE_BUILD = [
         "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test --locked --no-run --jobs 1",
     ]
+    # The deadline is outside the cap: it stops the build and the cap together.
+    AERORSYNC_BUILD = [
+        "../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh"
+        " cargo test --features aerorsync --lib --no-run",
+    ]
+    # Per job: the build step, its RUSTFLAGS, and the steps that run what it built.
+    AERORSYNC_JOBS = {
+        "check": ("Compile the test suite", None, ["Mock + unit test suite"]),
+        "lane3": ("Compile the live tests", "--cfg ci_lane3", [
+            "Run lane 3 live tests (bulk + streaming)",
+            "Run the real-rsync lane (checksum matrix, upload + download)",
+        ]),
+    }
 
     def read(self, workflow):
         return (WORKFLOWS_DIR / workflow).read_text(encoding="utf-8")
@@ -1389,7 +1404,7 @@ class TestMemoryCapPolicy(unittest.TestCase):
 
     def check_coverage(self, text):
         settings, commands = self.build_step(
-            text, "cli-smoke.yml", "coverage", "Generate coverage", {**self.ADD_SWAP, "with": {"size": "12G"}}
+            text, "cli-smoke.yml", "coverage", "Generate coverage", self.ADD_SWAP_12G
         )
         self.assertEqual(settings, {"name": "Generate coverage", "working-directory": "src-tauri", "shell": "bash"})
         self.assertEqual(commands, self.COVERAGE_COMMANDS)
@@ -1401,6 +1416,25 @@ class TestMemoryCapPolicy(unittest.TestCase):
         )
         self.assertEqual(settings, {"name": "Compile all Rust tests", "working-directory": "src-tauri"})
         self.assertEqual(commands, self.LINUX_VALIDATE_BUILD)
+
+    def check_aerorsync(self, text, job):
+        source = "aerorsync-protocol.yml"
+        name, flags, runs = self.AERORSYNC_JOBS[job]
+        settings, commands = self.build_step(text, source, job, name, self.ADD_SWAP_12G)
+        env = {"env": {"RUSTFLAGS": flags}} if flags else {}
+        self.assertEqual(settings, {"name": name, "working-directory": "src-tauri", **env})
+        self.assertEqual(commands, self.AERORSYNC_BUILD)
+        steps = load_parsed_yaml(text, source)["jobs"][job]["steps"]
+        build = steps.index(find_parsed_step(steps, name, source))
+        # A test step before the build, or with other flags or features, makes
+        # cargo build the lib outside the cap.
+        tests = [step for step in steps if "cargo test" in step.get("run", "")]
+        self.assertEqual([step["name"] for step in tests], [name, *runs])
+        for step in tests[1:]:
+            self.assertLess(build, steps.index(step))
+            self.assertEqual(step.get("env", {}).get("RUSTFLAGS"), flags)
+            self.assertEqual(step["run"].count("cargo test"), 1)
+            self.assertIn("cargo test --features aerorsync --lib ", step["run"])
 
     def assert_each_change_is_rejected(self, check, text, changes):
         check(text)
@@ -1474,6 +1508,46 @@ class TestMemoryCapPolicy(unittest.TestCase):
         self.assertEqual(swap_last.count(swap), 1)
         with self.assertRaises(AssertionError):
             self.check_linux_validate(swap_last)
+
+    def test_aerorsync_jobs_build_their_tests_under_the_cap_with_swap(self):
+        text = self.read("aerorsync-protocol.yml")
+        command = self.AERORSYNC_BUILD[0]
+        swap = "        uses: ./.github/actions/add-swap\n        with:\n          size: 12G\n"
+        for job, (name, flags, runs) in self.AERORSYNC_JOBS.items():
+            # Both jobs have these lines: each case changes the text of one.
+            start = text.index(f"\n  {job}:\n")
+            end = text.find("\n  # ----", start)
+            head, body, tail = text[:start], text[start:end], text[end:]
+            step = f"      - name: {name}\n"
+            whole = body[body.index(step):body.index(command) + len(command) + 1]
+            env = whole[whole.index("        env:\n"):whole.index("        run:")] if flags else ""
+            changes = {
+                "no cap": (command, command.replace("../.github/scripts/with-memory-cap.sh ", "")),
+                "no deadline": (command, command.replace("../scripts/before-job-deadline.sh ", "")),
+                "other features than the tests": (command, command.replace("--features aerorsync ", "")),
+                "cap of another size": (whole, whole.replace(env, "").replace(
+                    "        run:", (env or "        env:\n") + "          MEMORY_CAP: 15G\n        run:")),
+                "build step switched off": (step, step + "        if: false\n"),
+                "build step allowed to fail": (step, step + "        continue-on-error: true\n"),
+                "no build step": (whole, ""),
+                "build step at the end": (body, body.replace(whole, "").rstrip("\n") + "\n" + whole),
+                "swap of the default size": (swap, swap.split("        with:")[0]),
+                "swap switched off": (swap, swap + "        if: false\n"),
+                "swap allowed to fail": (swap, swap + "        continue-on-error: true\n"),
+                "no swap": ("      - name: Add swap\n" + swap, ""),
+                "a test step that builds other features": (
+                    "cargo test --features aerorsync --lib aerorsync", "cargo test --lib aerorsync"),
+            }
+            if flags:
+                line = f"          RUSTFLAGS: '{flags}'\n"
+                changes["build without the flag"] = (whole, whole.replace(env, ""))
+                for run in runs:
+                    at = body.index(f"      - name: {run}\n")
+                    rest = body[at:]
+                    changes[f"no flag in: {run}"] = (rest, rest.replace(line, "", 1))
+            with self.subTest(job):
+                self.assert_each_change_is_rejected(
+                    lambda changed: self.check_aerorsync(head + changed + tail, job), body, changes)
 
 
 class TestAppImageDependencyResolver(unittest.TestCase):

@@ -37,6 +37,7 @@ on:
       - '.github/workflows/aerorsync-protocol.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
       # The test steps run through these: a change to one alone must run
       # them.
       - 'scripts/before-job-deadline.sh'
@@ -54,6 +55,7 @@ on:
       - '.github/workflows/aerorsync-protocol.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
       # The test steps run through these: a change to one alone must run
       # them.
       - 'scripts/before-job-deadline.sh'
@@ -109,8 +111,12 @@ jobs:
       - name: Deadline helper tests
         run: scripts/before-job-deadline.test.sh
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G, as coverage: the build below is capped, and
+      # what does not fit under the cap goes to swap.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -165,6 +171,16 @@ jobs:
       - name: cargo clippy (strict, -D warnings)
         working-directory: src-tauri
         run: cargo clippy --lib --features aerorsync --all-targets -- -D warnings
+      # The whole lib in test profile needs more than the runner's 16 GB, also
+      # at one job at a time (linux-validate, 2026-12-26: 12 GB of cap plus 5.7
+      # to 8.3 GB of swap). From 2026-12-19 to 26, 13 of these jobs went silent
+      # in the test step, which did this build, and were cancelled 10 minutes
+      # past their cap with no log: memory is the likely cause, not a proven
+      # one. Under the cap only the build swaps, and one that outgrows cap and
+      # swap fails here with its cause.
+      - name: Compile the test suite
+        working-directory: src-tauri
+        run: ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo test --features aerorsync --lib --no-run
       # `aerorsync` is a substring filter over the whole lib, which is the shape
       # that prints "test result: ok" and exits 0 when it matches nothing: rename
       # the module and this step passes having compiled the crate and run no
@@ -345,17 +361,20 @@ jobs:
         with:
           persist-credentials: false
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G, as coverage: the build below is capped, and
+      # what does not fit under the cap goes to swap.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.97.1
       # Restore-only member of `linux-dev` (see delta-sync-integration.yml):
-      # it costs no quota. The first test step builds with RUSTFLAGS='--cfg
-      # ci_lane3' and recompiles everything whatever is restored; the
-      # real-rsync step builds without it, with `check`'s features, and is the
-      # one the restored dependencies serve.
+      # it costs no quota. The one build of this job sets RUSTFLAGS='--cfg
+      # ci_lane3', which recompiles every dependency whatever is restored: the
+      # cache only saves the downloads.
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         # Blank only for rust-cache: RUST_BACKTRACE changes no artefact but would
@@ -462,6 +481,17 @@ jobs:
           done
           echo "::error::real-rsync harness failed to open port 2224"
           exit 1
+      # One build for the two test steps below, under the memory cap and the
+      # deadline, as in `check` (from 2026-12-19 to 23 ten of these jobs went
+      # silent in a test step too). The steps used to build the lib twice, with
+      # the flag and without: 8 to 13 minutes for a flag that changes test code
+      # only. Both must keep the RUSTFLAGS of this step, or cargo builds again,
+      # uncapped.
+      - name: Compile the live tests
+        working-directory: src-tauri
+        env:
+          RUSTFLAGS: '--cfg ci_lane3'
+        run: ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo test --features aerorsync --lib --no-run
       - name: Run lane 3 live tests (bulk + streaming)
         # Stopped before the job's cap, as the mock suite in the check job.
         working-directory: src-tauri
@@ -536,6 +566,7 @@ jobs:
         # Stopped before the job's cap, as the mock suite in the check job.
         working-directory: src-tauri
         env:
+          RUSTFLAGS: '--cfg ci_lane3'
           RSNP_TEST_REAL_REQUIRED: '1'
           RSNP_TEST_REAL_SSH_KEY: ${{ github.workspace }}/src-tauri/src/aerorsync/capture/keys/id_ed25519
           RSNP_TEST_REAL_HOST: 127.0.0.1
