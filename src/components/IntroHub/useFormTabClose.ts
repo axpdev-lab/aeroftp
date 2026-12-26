@@ -23,6 +23,9 @@ interface Options {
 const saveButton = (id: string): HTMLButtonElement | null =>
     document.querySelector<HTMLButtonElement>(`[data-form-tab-id="${id}"] button[data-form-save]`);
 
+/** A save under way closes the tab itself, or gives the form back. */
+const isSaving = (id: string): boolean => !!document.querySelector(`[data-form-tab-id="${id}"] [inert]`);
+
 /**
  * Closes form tabs, asking first for each one with unsaved changes. Saving goes
  * through the form's own Save button, so it applies the same checks: a save that
@@ -48,7 +51,9 @@ export function useFormTabClose({ tabIds, close, activate }: Options) {
         for (const id of draftsRef.current.keys()) if (!tabIds.includes(id)) draftsRef.current.delete(id);
     }, [tabIds]);
 
-    const requestClose = useCallback((ids: readonly string[]) => {
+    const requestClose = useCallback((asked: readonly string[]) => {
+        const ids = asked.filter((id) => !isSaving(id));
+        if (ids.length === 0) return;
         const unsaved = ids.filter((id) => draftOf(id).isDirty());
         for (const id of ids) if (!unsaved.includes(id)) close(id);
         setSaving(false);

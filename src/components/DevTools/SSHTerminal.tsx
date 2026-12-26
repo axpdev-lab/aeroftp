@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
-import { announceCommandFailure, receiveSshShellRequests, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
+import { announceCommandFailure, receiveSshShellRequests, receiveTerminalCommands, type ShellTarget, type TerminalRequest } from './terminalCommands';
 import { TERMINAL_REPLIES, UnsentLine } from './unsentLine';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
@@ -472,7 +472,7 @@ export interface SshConnectionInfo {
 
 /** The same user of the same server with the same key. A server can give each
  *  key other rights, so another key is another shell. */
-const sameLogin = (a: SshConnectionInfo | null | undefined, b: SshConnectionInfo | null | undefined): boolean => !!a && !!b
+const sameLogin = (a: ShellTarget | null | undefined, b: ShellTarget | null | undefined): boolean => !!a && !!b
     && a.host === b.host && a.port === b.port && a.username === b.username
     && (a.privateKeyPath ?? '') === (b.privateKeyPath ?? '');
 
@@ -1309,8 +1309,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
 
     // The SSH button of the main toolbar: the shell already open on this
     // server, or a new one.
-    useEffect(() => receiveSshShellRequests(() => {
-        if (!sshConnection) return;
+    useEffect(() => receiveSshShellRequests((asked) => {
+        if (!sshConnection || !sameLogin(asked, sshConnection)) return;
         const here = tabs.filter(({ type, connection }) => type === 'ssh' && sameLogin(connection, sshConnection));
         const tab = here.find(({ isConnected, isConnecting }) => isConnected || isConnecting) ?? here[0];
         if (!tab) {

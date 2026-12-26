@@ -504,10 +504,19 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const isFilenDesktopBridge = isFilenDesktopBridgeProvider(activeProviderId);
     const isFilenDesktopS3 = activeProviderId === 'filen-desktop-s3';
     const filenRejectedCharacters = isFilenDesktopS3 ? FILEN_S3_REJECTED_CHARACTERS : FILEN_BRIDGE_REJECTED_CHARACTERS;
-    const filenBridgeCredentialIssue = isFilenDesktopBridge
+    const filenUsernameIssue = isFilenDesktopBridge
         ? filenBridgeCredentialError(connectionParams.username, isFilenDesktopS3 ? FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS : undefined)
-            || filenBridgeCredentialError(connectionParams.password, filenRejectedCharacters)
         : null;
+    const filenPasswordIssue = isFilenDesktopBridge
+        ? filenBridgeCredentialError(connectionParams.password, filenRejectedCharacters)
+        : null;
+    const filenBridgeCredentialIssue = filenUsernameIssue || filenPasswordIssue;
+    const filenCredentialRules = (issue: string | null, rejected: string) => (
+        <p className={`mt-1.5 text-xs ${issue ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'}`}>
+            {issue ? `${t('connection.filenBridgeCredentialRejected')} ` : ''}
+            {t('connection.filenBridgeCredentialRules', { max: FILEN_BRIDGE_MAX_LENGTH, rejected })}
+        </p>
+    );
     // Resolve the provider currently targeted by the form so we can warn when
     // it is flagged stable:false. The dev-only protocol grid hides these, but
     // the Add Service list view leaks them into production (#308); swift with no
@@ -1873,14 +1882,19 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
     // While a save runs, the form takes no key and no click: it writes the
     // values it started with, and what was typed meanwhile would be lost. The
-    // questions a save asks are drawn outside of it.
+    // questions a save asks are drawn outside of it. One save at a time: a
+    // second one, which `inert` does not stop when the click is ours, does nothing.
     const formBodyRef = useRef<HTMLDivElement>(null);
-    const whileSaving = async <T,>(save: () => Promise<T>): Promise<T> => {
+    const savingRef = useRef(false);
+    const whileSaving = async <T,>(save: () => Promise<T>): Promise<T | undefined> => {
+        if (savingRef.current) return undefined;
+        savingRef.current = true;
         const body = formBodyRef.current;
         body?.setAttribute('inert', '');
         try {
             return await save();
         } finally {
+            savingRef.current = false;
             body?.removeAttribute('inert');
         }
     };
@@ -6699,6 +6713,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             ) : !isFilenDesktopBridge && usernameField?.helpText && (
                                                 <p className="text-xs text-gray-500 mt-1">{presetText(usernameField.helpText)}</p>
                                             )}
+                                            {/* The S3 server takes fewer characters in the access key than in the secret. */}
+                                            {isFilenDesktopS3 && filenCredentialRules(filenUsernameIssue, FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)}
                                         </div>
                                         )}
                                         {/* Password: not applicable to an AeroShare friend (peer carries
@@ -6732,13 +6748,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             ) : !isFilenDesktopBridge && passwordField?.helpText && (
                                                 <p className="text-xs text-gray-500 mt-1">{presetText(passwordField.helpText)}</p>
                                             )}
-                                            {isFilenDesktopBridge && (
-                                                <p className={`mt-1.5 text-xs ${filenBridgeCredentialIssue ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'}`}>
-                                                    {filenBridgeCredentialIssue
-                                                        ? t('connection.filenBridgeCredentialRejected')
-                                                        : t('connection.filenBridgeCredentialRules', { max: FILEN_BRIDGE_MAX_LENGTH, rejected: filenRejectedCharacters })}
-                                                </p>
-                                            )}
+                                            {isFilenDesktopBridge && filenCredentialRules(isFilenDesktopS3 ? filenPasswordIssue : filenBridgeCredentialIssue, filenRejectedCharacters)}
                                         </div>
                                         )}
 

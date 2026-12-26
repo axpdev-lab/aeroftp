@@ -5655,11 +5655,18 @@ const App: React.FC = () => {
   // command palette that lists it.
   const canSendSiteCommand = siteCommandAvailable(isConnected, liveConnectionParams.protocol);
   const canOpenSshShell = isConnected && isSshProtocol(liveConnectionParams.protocol);
+  const sshLogin = useMemo(() => canOpenSshShell ? {
+    host: serverHost(liveConnectionParams.server),
+    port: liveConnectionParams.port || 22,
+    username: liveConnectionParams.username,
+    privateKeyPath: liveConnectionParams.options?.private_key_path,
+  } : null, [canOpenSshShell, liveConnectionParams]);
   const openSshShell = useCallback(() => {
+    if (!sshLogin) return;
     setDevToolsOpen(true);
     window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
-    requestSshShell();
-  }, []);
+    requestSshShell(sshLogin);
+  }, [sshLogin]);
   // One at a time: async commands run as separate tasks, and an older value that
   // lands last would stay in force against the setting on screen.
   const downloadContentCheckSent = useRef<Promise<unknown>>(Promise.resolve());
@@ -26282,12 +26289,9 @@ const App: React.FC = () => {
           serverUser={shownConnectionUsername(liveConnectionParams)}
           activeFilePanel={activePanel}
           isCloudConnection={isCloudActive}
-          sshConnection={isConnected && isSshProtocol(liveConnectionParams.protocol) ? {
-            host: serverHost(liveConnectionParams.server),
-            port: liveConnectionParams.port || 22,
-            username: liveConnectionParams.username,
+          sshConnection={sshLogin ? {
+            ...sshLogin,
             password: liveConnectionParams.password || undefined,
-            privateKeyPath: liveConnectionParams.options?.private_key_path,
             keyPassphrase: liveConnectionParams.options?.key_passphrase,
           } : null}
           onCheckHostKey={checkSftpHostKey}

@@ -241,13 +241,13 @@ export function AeroShareHandshakeBody({
     || localFolder !== (editConnection?.localFolder ?? defaultLocalPath ?? '')
     || customIcon !== editConnection?.customIconUrl
   );
-  const shareFormDirty = sharePhase !== 'done' && (
+  const shareFormDirty = showTabs && sharePhase !== 'done' && (
     shareFolder !== (prefillShareFolder ?? '')
     || !recipientPickerClean
     || recipientAfid !== (prefillAfid ?? '')
     || recipientAlias !== (prefillAlias ?? '')
     || driveName !== ''
-    || customIcon !== editConnection?.customIconUrl
+    || customIcon !== undefined
   );
   const closeGuard: GuardKind | null = recvPhase === 'working' || sharePhase === 'working'
     ? 'busy'

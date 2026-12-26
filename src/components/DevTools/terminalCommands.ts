@@ -32,21 +32,30 @@ export function announceCommandFailure(detail: CommandFailure): void {
  *  room never opens, and a command must not run by surprise much later. */
 export const TERMINAL_OPEN_LIMIT_MS = 3000;
 
-let openShell: (() => void) | null = null;
-let shellAskedAt = 0;
+/** The login a shell was asked for. */
+export interface ShellTarget {
+    host: string;
+    port: number;
+    username: string;
+    privateKeyPath?: string;
+}
 
-/** Open the SSH shell of the connected server, now or as the column opens. */
-export function requestSshShell(): void {
-    if (openShell) openShell();
-    else shellAskedAt = Date.now();
+let openShell: ((target: ShellTarget) => void) | null = null;
+let shellAsked: { target: ShellTarget; at: number } | null = null;
+
+/** Open the SSH shell of `target`, the connected server, now or as the column
+ *  opens. The column may open on another server: the receiver must compare. */
+export function requestSshShell(target: ShellTarget): void {
+    if (openShell) openShell(target);
+    else shellAsked = { target, at: Date.now() };
 }
 
 /** Receive the requests, one already waiting first. Returns the way to stop. */
-export function receiveSshShellRequests(next: () => void): () => void {
+export function receiveSshShellRequests(next: (target: ShellTarget) => void): () => void {
     openShell = next;
-    const waited = Date.now() - shellAskedAt < TERMINAL_OPEN_LIMIT_MS;
-    shellAskedAt = 0;
-    if (waited) next();
+    const waiting = shellAsked;
+    shellAsked = null;
+    if (waiting && Date.now() - waiting.at < TERMINAL_OPEN_LIMIT_MS) next(waiting.target);
     return () => {
         if (openShell === next) openShell = null;
     };

@@ -732,6 +732,15 @@ describe('IntroHub form drafts across tab switches', () => {
         await answer('common.save');
         await settle();
         expect(closed()).toBe(true);
+        // Closing the tab again asks nothing, and a second save does not start.
+        const saves = () => mocks.invoke.mock.calls.filter(([command]) => command === 'user_partitions_save_active_server_profiles').length;
+        const started = saves();
+        await closeTab('Renamed');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        await act(async () => form.querySelector<HTMLButtonElement>('button[data-form-save]')!.click());
+        await settle();
+        expect(saves()).toBe(started);
+        expect(closed()).toBe(true);
         // A save that fails gives the form back, with what was typed.
         await act(async () => write('refused'));
         await settle();
@@ -946,6 +955,17 @@ describe('a preset text names the controls its form renders', () => {
             port.dispatchEvent(new Event('input', { bubbles: true }));
         });
         expect(handedUp?.port).toBe(1901);
+    });
+
+    it('shows what the Filen S3 server refuses in the access key and in the secret', async () => {
+        mocks.t = ((key: string, values?: { rejected?: string }) => values?.rejected ? `[${key}] ${values.rejected}` : `[${key}]`) as typeof mocks.t;
+        await renderPreset(PROVIDERS.find(provider => provider.id === 'filen-desktop-s3')!);
+        const rules = [...container.querySelectorAll('p')].map(p => p.textContent!).filter(text => text.startsWith(label('connection.filenBridgeCredentialRules')));
+        expect(rules).toHaveLength(2);
+        for (const symbol of '/+=') {
+            expect(rules[0]).toContain(symbol);
+            expect(rules[1]).not.toContain(symbol);
+        }
     });
 
     it('asks for the Filen S3 bucket with the Fetch button the form shows', async () => {
