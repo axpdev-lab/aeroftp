@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP SSH bidez, SFTPrik ez duten zerbitzarientzat.",
             "scpOnlyNote": "Erabili SCP SFTPrik gabeko zerbitzarietarako soilik, adibidez OpenWrt bideratzaileetarako.",
             "allowScpFallback": "Baimendu SCP ordezko gisa",
-            "allowScpFallbackHint": "Zerbitzariak SFTPrik ez badu, SCP bidez jarraitzen du konexio berean, WinSCPk egiten duen bezala.",
+            "allowScpFallbackHint": "Zerbitzariak SFTPrik ez badu, SCP bidez jarraitzen du konexio berean.",
             "discoverScp": "Fitxategiak kopiatzea SSH bidez SFTPrik gabeko zerbitzarietarako",
             "discoverTigris": "Tigris: mundu osoan banatutako S3-rekin bateragarria den biltegiratzea, datu-irteeren kosturik gabe (5 GB doan)",
             "trustPasvAddress": "Erabili zerbitzariak emandako helbide pasiboa",

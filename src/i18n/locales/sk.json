@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP cez SSH pre servery bez SFTP.",
             "scpOnlyNote": "SCP používajte len pre servery bez SFTP, napríklad routery s OpenWrt.",
             "allowScpFallback": "Povoliť záložné SCP",
-            "allowScpFallbackHint": "Ak server nemá SFTP, pripojenie pokračuje cez SCP, ako to robí WinSCP.",
+            "allowScpFallbackHint": "Ak server nemá SFTP, pripojenie pokračuje cez SCP.",
             "discoverScp": "Kopírovanie súborov cez SSH pre servery bez SFTP",
             "discoverTigris": "Tigris: globálne distribuované úložisko kompatibilné s S3, bez poplatkov za odchádzajúce dáta (5 GB zadarmo)",
             "trustPasvAddress": "Použiť pasívnu adresu zadanú serverom",

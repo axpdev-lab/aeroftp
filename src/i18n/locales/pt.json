@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP sobre SSH, para servidores sem SFTP.",
             "scpOnlyNote": "Use SCP apenas para servidores sem SFTP, por exemplo roteadores OpenWrt.",
             "allowScpFallback": "Permitir SCP como alternativa",
-            "allowScpFallbackHint": "Se o servidor não tiver SFTP, a conexão continua por SCP, como faz o WinSCP.",
+            "allowScpFallbackHint": "Se o servidor não tiver SFTP, a conexão continua por SCP.",
             "discoverScp": "Cópia de arquivos via SSH para servidores sem SFTP",
             "discoverTigris": "Tigris: armazenamento distribuído globalmente compatível com S3, sem taxas de saída de dados (5 GB grátis)",
             "trustPasvAddress": "Usar o endereço passivo indicado pelo servidor",

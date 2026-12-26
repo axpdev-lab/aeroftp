@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP prek SSH, za strežnike brez SFTP.",
             "scpOnlyNote": "SCP uporabljajte samo za strežnike brez SFTP, na primer usmerjevalnike OpenWrt.",
             "allowScpFallback": "Dovoli nadomestni SCP",
-            "allowScpFallbackHint": "Če strežnik nima SFTP, se povezava nadaljuje prek SCP, kot to počne WinSCP.",
+            "allowScpFallbackHint": "Če strežnik nima SFTP, se povezava nadaljuje prek SCP.",
             "discoverScp": "Kopiranje datotek prek SSH za strežnike brez SFTP",
             "discoverTigris": "Tigris: globalno porazdeljeno shranjevanje, združljivo s S3, brez stroškov izhodnega prenosa (5 GB brezplačno)",
             "trustPasvAddress": "Uporabi pasivni naslov, ki ga poda strežnik",

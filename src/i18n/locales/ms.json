@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP melalui SSH, untuk pelayan tanpa SFTP.",
             "scpOnlyNote": "Gunakan SCP hanya untuk pelayan tanpa SFTP, contohnya penghala OpenWrt.",
             "allowScpFallback": "Benarkan SCP sebagai sandaran",
-            "allowScpFallbackHint": "Jika pelayan tiada SFTP, sambungan diteruskan melalui SCP, seperti yang dilakukan WinSCP.",
+            "allowScpFallbackHint": "Jika pelayan tiada SFTP, sambungan diteruskan melalui SCP.",
             "discoverScp": "Salinan fail melalui SSH untuk pelayan tanpa SFTP",
             "discoverTigris": "Tigris: storan teragih secara global yang serasi dengan S3, tanpa yuran egress (5 GB percuma)",
             "trustPasvAddress": "Gunakan alamat pasif yang diberikan pelayan",

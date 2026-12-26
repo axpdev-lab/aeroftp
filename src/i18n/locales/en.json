@@ -3367,7 +3367,7 @@
             "scpTooltip": "SCP over SSH, for servers that have no SFTP.",
             "scpOnlyNote": "Use SCP only for servers without SFTP, for example OpenWrt routers.",
             "allowScpFallback": "Allow SCP fallback",
-            "allowScpFallbackHint": "If the server has no SFTP, continue over SCP on the same connection, as WinSCP does.",
+            "allowScpFallbackHint": "If the server has no SFTP, continue over SCP on the same connection.",
             "swiftDesc": "OpenStack Swift Object Storage",
             "swiftTooltip": "OpenStack Swift - compatible with Blomp, OVH, Rackspace cloud storage",
             "sshAuth": "SSH Authentication (Optional)",

@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP ผ่าน SSH สำหรับเซิร์ฟเวอร์ที่ไม่มี SFTP",
             "scpOnlyNote": "ใช้ SCP เฉพาะกับเซิร์ฟเวอร์ที่ไม่มี SFTP เท่านั้น เช่น เราเตอร์ OpenWrt",
             "allowScpFallback": "อนุญาตให้สลับไปใช้ SCP",
-            "allowScpFallbackHint": "หากเซิร์ฟเวอร์ไม่มี SFTP จะใช้ SCP ต่อบนการเชื่อมต่อเดิม เหมือนที่ WinSCP ทำ",
+            "allowScpFallbackHint": "หากเซิร์ฟเวอร์ไม่มี SFTP จะใช้ SCP ต่อบนการเชื่อมต่อเดิม",
             "discoverScp": "คัดลอกไฟล์ผ่าน SSH สำหรับเซิร์ฟเวอร์ที่ไม่มี SFTP",
             "discoverTigris": "Tigris: พื้นที่เก็บข้อมูลแบบกระจายทั่วโลกที่เข้ากันได้กับ S3 ไม่มีค่าธรรมเนียมข้อมูลขาออก (ฟรี 5 GB)",
             "trustPasvAddress": "ใช้ที่อยู่ passive ที่เซิร์ฟเวอร์ระบุ",

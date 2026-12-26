@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP преко SSH-а, за сервере без SFTP-а.",
             "scpOnlyNote": "Користите SCP само за сервере без SFTP-а, на пример OpenWrt рутере.",
             "allowScpFallback": "Дозволи SCP као резерву",
-            "allowScpFallbackHint": "Ако сервер нема SFTP, веза се наставља преко SCP-а, као што то ради WinSCP.",
+            "allowScpFallbackHint": "Ако сервер нема SFTP, веза се наставља преко SCP-а.",
             "discoverScp": "Копирање датотека преко SSH-а за сервере без SFTP-а",
             "discoverTigris": "Tigris: глобално дистрибуирано S3-компатибилно складиште, без накнада за одлазни саобраћај (5 GB бесплатно)",
             "trustPasvAddress": "Користи пасивну адресу коју наведе сервер",

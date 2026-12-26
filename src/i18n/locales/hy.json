@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP SSH-ով, SFTP չունեցող սերվերների համար։",
             "scpOnlyNote": "Օգտագործեք SCP միայն SFTP չունեցող սերվերների համար, օրինակ՝ OpenWrt երթուղիչների։",
             "allowScpFallback": "Թույլատրել SCP-ի պահուստային տարբերակը",
-            "allowScpFallbackHint": "Եթե սերվերը SFTP չունի, կապը շարունակվում է SCP-ով, ինչպես անում է WinSCP-ն։",
+            "allowScpFallbackHint": "Եթե սերվերը SFTP չունի, կապը շարունակվում է SCP-ով։",
             "discoverScp": "Ֆայլերի պատճենում SSH-ով SFTP չունեցող սերվերների համար",
             "discoverTigris": "Tigris: գլոբալ բաշխված S3-համատեղելի պահոց, առանց ելքային տրաֆիկի վճարների (5 GB անվճար)",
             "trustPasvAddress": "Օգտագործել սերվերի տված պասիվ հասցեն",

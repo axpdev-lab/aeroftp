@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP via SSH, voor servers zonder SFTP.",
             "scpOnlyNote": "Gebruik SCP alleen voor servers zonder SFTP, bijvoorbeeld OpenWrt-routers.",
             "allowScpFallback": "SCP als terugvaloptie toestaan",
-            "allowScpFallbackHint": "Als de server geen SFTP heeft, gaat de verbinding verder via SCP, zoals WinSCP doet.",
+            "allowScpFallbackHint": "Als de server geen SFTP heeft, gaat de verbinding verder via SCP.",
             "discoverScp": "Bestanden kopiëren via SSH voor servers zonder SFTP",
             "discoverTigris": "Tigris: wereldwijd gedistribueerde S3-compatibele opslag, geen egress-kosten (5 GB gratis)",
             "trustPasvAddress": "Het door de server opgegeven passieve adres gebruiken",

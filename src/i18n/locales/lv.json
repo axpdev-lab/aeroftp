@@ -2296,7 +2296,7 @@
             "scpTooltip": "SCP caur SSH serveriem bez SFTP.",
             "scpOnlyNote": "Izmantojiet SCP tikai serveriem bez SFTP, piemēram, OpenWrt maršrutētājiem.",
             "allowScpFallback": "Atļaut SCP rezerves režīmu",
-            "allowScpFallbackHint": "Ja serverim nav SFTP, savienojums turpinās ar SCP, kā to dara WinSCP.",
+            "allowScpFallbackHint": "Ja serverim nav SFTP, savienojums turpinās ar SCP.",
             "discoverScp": "Failu kopēšana caur SSH serveriem bez SFTP",
             "discoverTigris": "Tigris: globāli izkliedēta ar S3 saderīga krātuve, bez maksas par izejošo datplūsmu (5 GB bez maksas)",
             "trustPasvAddress": "Izmantot servera norādīto pasīvo adresi",
