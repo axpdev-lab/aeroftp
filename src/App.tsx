@@ -2998,6 +2998,8 @@ const App: React.FC = () => {
     activeConnectTokenRef.current = token;
     connectCancelledRef.current = false;
     if (stillConnectingTimerRef.current) clearTimeout(stillConnectingTimerRef.current);
+    // A dialog still open is of the attempt this one replaces, and says what that one waits for.
+    setStillConnecting(false);
     stillConnectingTimerRef.current = setTimeout(() => {
       // Only show the modal if this very attempt is still the live one.
       if (activeConnectTokenRef.current === token) setStillConnecting(true);

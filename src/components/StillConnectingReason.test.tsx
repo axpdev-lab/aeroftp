@@ -99,6 +99,33 @@ describe('the connects that tell what they wait for', () => {
     expect(connectWaitFor('token-7')).toBeNull();
   });
 
+  it('an attempt that replaces another one closes its dialog', async () => {
+    const from = APP.indexOf('  const beginConnectAttempt = useCallback(');
+    const source = APP.slice(from, APP.indexOf('  }, []);', from));
+    const { code } = await transformWithOxc(`${source}  }, []);\nreturn beginConnectAttempt;`, 'begin.ts');
+    let open = false;
+    let tokens = 0;
+    const given: Record<string, unknown> = {
+      useCallback: <F,>(f: F) => f, makeConnectToken: () => `token-${++tokens}`,
+      activeConnectTokenRef: { current: null }, connectCancelledRef: { current: false },
+      stillConnectingTimerRef: { current: null }, STILL_CONNECTING_DELAY_MS: 8000,
+      setStillConnecting: (value: boolean) => { open = value; },
+    };
+    vi.useFakeTimers();
+    try {
+      const begin = new Function(...Object.keys(given), code)(...Object.values(given)) as () => string;
+      begin();
+      vi.advanceTimersByTime(8000);
+      expect(open).toBe(true);
+      begin();
+      expect(open).toBe(false);
+      vi.advanceTimersByTime(8000);
+      expect(open).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('every browser sign-in inside a connect attempt names its attempt', () => {
     const logins = (source: string) => source.match(/countedOAuthLogin\([^\n]+_full_auth'[^\n]+/g) ?? [];
     const panel = logins(PANEL);
