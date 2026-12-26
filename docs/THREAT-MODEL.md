@@ -1,9 +1,9 @@
 # AeroFTP Threat Model
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-25_
 >
-> Documentation reference: AeroFTP v4.2.9
-> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test)
+> Documentation reference: AeroFTP v4.2.9, plus the v4.3.0 change to T-07
+> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 (source inspection of the v4.3.0 change to T-07 only)
 > Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
 > Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
@@ -144,7 +144,7 @@ working.
 | T-04 | Plugin tampering | Modified plugin script between install and execution | SHA-256 hash at install, verified before every execution. Env isolation | Plugin scripts have full shell access within user context |
 | T-05 | Sync journal tampering | Modified journal to skip/repeat files | HMAC-SHA512 journal integrity verification | Journal file writable by same user |
 | T-06 | Download file replacement | Interrupted download leaves partial file | Default downloads stage through `.aerotmp` and rename on completion; CLI `--inplace` writes directly to the final path | Temp file visible during transfer; interrupted `--inplace` downloads can leave the final file partial |
-| T-07 | Local file replaced during a multipart upload | A file swapped mid-upload for another of the same size and time | Every part is read from the file observed at the start; a swapped file is never committed. On providers that flag a finish as sent, a finish that may already have reached the server is reported as unconfirmed, never aborted or retried blindly (v4.2.9) | A change made before the upload starts is uploaded as the source. A rewrite in place that keeps both size and modification time is not detected, so parts may mix bytes of two versions. A resumed upload whose checkpoint was written by an earlier version, before checkpoints recorded the file identity, takes the current file's identity on resume, so a swap to a file of the same size and time across that upgrade is not detected either. On S3 a Complete reply lost after the request was sent is reported as a network failure, not as an unconfirmed finish: the batch path then attempts to abort the multipart upload, although the upload may already exist on the server |
+| T-07 | Local file replaced during a multipart upload | A file swapped mid-upload for another of the same size and time | Every part is read from the file observed at the start; a swapped file is never committed. On providers that flag a finish as sent, a finish that may already have reached the server is reported as unconfirmed, never aborted or retried blindly (v4.2.9). On S3 a finish without a usable answer is settled by reading the object, and is reported the same way when that does not show it (v4.3.0) | A change made before the upload starts is uploaded as the source. A rewrite in place that keeps both size and modification time is not detected, so parts may mix bytes of two versions. A resumed upload whose checkpoint was written by an earlier version, before checkpoints recorded the file identity, takes the current file's identity on resume, so a swap to a file of the same size and time across that upgrade is not detected either. On S3 the parts of an unconfirmed finish are not aborted, so they can stay in the bucket until a lifecycle rule or the user removes them |
 | T-08 | Command injection through an exported script | A profile name, host or path crafted to break out of an lftp, restic or Duplicacy export | Exports quote every value; SSH config imports validate jump hosts, ports and `Include` (v4.2.9) | A user who edits the exported script by hand takes over its quoting |
 
 ### R - Repudiation
@@ -317,4 +317,4 @@ AeroFTP's full audit history (every release round: auditors, methodology, grades
 
 ---
 
-*This threat model covers AeroFTP v4.2.9, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*
+*This threat model covers AeroFTP v4.2.9 and the v4.3.0 change to T-07, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*

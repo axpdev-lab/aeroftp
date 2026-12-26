@@ -2191,6 +2191,8 @@ where
 /// [`try_http_concurrent_range_download`].
 pub(crate) fn range_read_error(e: reqwest::Error) -> ProviderError {
     super::http_send_error(e, |e| {
+        // The URL can be a presigned one, which is a credential.
+        let e = e.without_url();
         if e.is_body() || e.is_request() || e.is_connect() {
             ProviderError::NetworkError(e.to_string())
         } else if connection_ended_under(&e) {

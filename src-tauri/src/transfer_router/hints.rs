@@ -85,6 +85,7 @@ pub fn from_provider_type(
         | ProviderType::ImageKit
         | ProviderType::Uploadcare
         | ProviderType::Cloudinary
+        | ProviderType::Dosya
         // Synthetic local mount; never routed through the transfer router.
         | ProviderType::AeroVaultMount
         // AeroShare peer drive: reads come from the LOCAL replica folder, so

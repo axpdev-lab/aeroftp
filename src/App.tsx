@@ -391,8 +391,10 @@ import { NextcloudTrashManager } from './components/NextcloudTrashManager';
 import { OpenDriveTrashManager } from './components/OpenDriveTrashManager';
 import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
+import { dosyaWorkspace, withDosyaWorkspace } from './utils/storageDedup';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
+import { DosyaTrashManager } from './components/DosyaTrashManager';
 import { AzureTrashManager } from './components/AzureTrashManager';
 import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
@@ -1701,6 +1703,7 @@ const App: React.FC = () => {
   const [showPCloudTrash, setShowPCloudTrash] = useState(false);
   const [showS3Trash, setShowS3Trash] = useState(false);
   const [showKDriveTrash, setShowKDriveTrash] = useState(false);
+  const [showDosyaTrash, setShowDosyaTrash] = useState(false);
   const [showAzureTrash, setShowAzureTrash] = useState(false);
   const [showNextcloudTrash, setShowNextcloudTrash] = useState(false);
   // The session and the backend connection generation the Nextcloud trash was
@@ -1710,6 +1713,26 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
+  // Same session and backend connection generation binding for the Dosya trash.
+  const [dosyaTrashOwner, setDosyaTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
+  const dosyaTrashOpenSeqRef = useRef(0);
+  // A trash window lists and empties the connection it was opened on. It goes
+  // when that one is no longer on screen: its Empty button would act on the
+  // trash of the account that took over. Ctrl+L, a link, a dropped connection
+  // or a lock change it without a click outside the window.
+  const trashWindowOpen = showZohoTrash || showJottaTrash || showMegaTrash || showGDriveTrash || showBoxTrash
+    || showDropboxTrash || showOneDriveTrash || showFileLuTrash || showKoofrTrash || showInternxtTrash
+    || showB2Hidden || showOpenDriveTrash || showYandexTrash || showPCloudTrash || showS3Trash
+    || showKDriveTrash || showDosyaTrash || showAzureTrash || showNextcloudTrash;
+  useEffect(() => {
+    [setShowZohoTrash, setShowJottaTrash, setShowMegaTrash, setShowGDriveTrash, setShowBoxTrash,
+      setShowDropboxTrash, setShowOneDriveTrash, setShowFileLuTrash, setShowKoofrTrash, setShowInternxtTrash,
+      setShowB2Hidden, setShowOpenDriveTrash, setShowYandexTrash, setShowPCloudTrash, setShowS3Trash,
+      setShowKDriveTrash, setShowDosyaTrash, setShowAzureTrash, setShowNextcloudTrash].forEach(show => show(false));
+    // An open still waiting for its generation was asked for the window just closed.
+    nextcloudTrashOpenSeqRef.current += 1;
+    dosyaTrashOpenSeqRef.current += 1;
+  }, [activeSessionId, cloudConnectionOwner, isConnected, isAppLocked, accountLockState]);
   const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
@@ -3570,8 +3593,9 @@ const App: React.FC = () => {
     return applyPanelSelection(target, names, mode);
   };
 
-  // Keyboard Shortcuts
-  useKeyboardShortcuts({
+  // Keyboard Shortcuts. Off under a trash window, which can leave the focus on
+  // the panel behind it: Delete or F2 would act on the files it covers.
+  useKeyboardShortcuts(trashWindowOpen ? {} : {
     'F1': () => setShowShortcutsDialog(v => !v),
     'Ctrl+,': () => setShowSettingsPanel(true),
     'Ctrl+Shift+P': () => setShowCommandPalette(v => !v),
@@ -8306,9 +8330,9 @@ const App: React.FC = () => {
   });
 
   // --- Connection step logging helpers ---
-  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab'];
+  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab', 'dosya'];
   // Providers that support server-side copy (for context menu)
-  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk'];
+  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk', 'dosya'];
 
   const getProviderHostFallback = (protocol?: string, username?: string): string => {
     switch (protocol) {
@@ -8340,6 +8364,8 @@ const App: React.FC = () => {
         return 'api.imagekit.io';
       case 'uploadcare':
         return 'api.uploadcare.com';
+      case 'dosya':
+        return 'api.dosya.dev';
       case 'github':
         return 'api.github.com';
       default:
@@ -8382,6 +8408,20 @@ const App: React.FC = () => {
         server: params.server || 'api.uploadcare.com',
         port: params.port || 443,
         providerId: params.providerId || 'uploadcare',
+      };
+    }
+    if (protocol === 'dosya') {
+      // The API host is fixed: the key is the password, the user a placeholder.
+      // The connect sends `bucket`, so a workspace saved under another key
+      // (by the CLI or a launch URL) goes there.
+      const workspace = dosyaWorkspace(params.options);
+      return {
+        ...params,
+        ...(workspace && { options: withDosyaWorkspace(params.options, workspace) }),
+        server: 'api.dosya.dev',
+        port: 443,
+        username: params.username || 'api-key',
+        providerId: params.providerId || 'dosya',
       };
     }
     if (protocol === 'koofr') {
@@ -9865,6 +9905,8 @@ const App: React.FC = () => {
             ? 'ImageKit'
           : protocol === 'uploadcare'
             ? 'Uploadcare'
+          : protocol === 'dosya'
+            ? `Dosya ${effectiveParams.options?.bucket || ''}`.trim()
           : protocol === 'koofr'
             ? `Koofr ${effectiveParams.username}`
           : protocol === 'opendrive'
@@ -11584,7 +11626,7 @@ const App: React.FC = () => {
             password: cloudPasswordStaysInRust ? '' : cloudPassword,
             use_saved_credential: cloudPasswordStaysInRust,
             initial_path: cloudConfig.remote_folder || null,
-            bucket: cloudServer.options?.bucket,
+            bucket: protocol === 'dosya' ? dosyaWorkspace(cloudServer.options) : cloudServer.options?.bucket,
             region: cloudS3Location.signingRegion,
             endpoint: cloudS3Location.endpoint,
             path_style: cloudServer.options?.pathStyle,
@@ -18794,7 +18836,7 @@ const App: React.FC = () => {
       {
         label: t('contextMenu.properties'), icon: <Info size={14} />, action: () => openRemoteProperties('general')
       },
-      { actionId: 'delete', label: ['zohoworkdrive', 'opendrive', 'jottacloud'].includes(currentProtocol || '') ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive'].includes(currentProtocol || '') },
+      { actionId: 'delete', label: ['zohoworkdrive', 'opendrive', 'jottacloud', 'dosya'].includes(currentProtocol || '') ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive', 'dosya'].includes(currentProtocol || '') },
       // Jottacloud: Delete now does soft-delete (Trash mountpoint) via the trait,
       // so the separate "Move to Trash" item was a second button doing exactly
       // the same call; the entry above carries the honest label instead (#397).
@@ -19244,6 +19286,7 @@ const App: React.FC = () => {
               case 'webdav': return 'Nextcloud';
               case 'kdrive': return 'kDrive';
               case 'drime': return 'Drime';
+              case 'dosya': return 'Dosya';
               case 'azure': return 'Azure Blob';
               case 's3': return 'S3';
               default: return currentProtocol?.toUpperCase() || 'Provider';
@@ -21619,7 +21662,7 @@ const App: React.FC = () => {
     // drives them. Everything else (confirm/input/host-key/2FA/overwrite/
     // vault/locked overlay) still blocks agent control.
     blocked: !!confirmDialog || !!inputDialog || hostKeyDialog.visible || !!twoFactorPrompt?.open ||
-      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools,
+      overwriteDialog.isOpen || !!showVaultPanel || !!lockedOverlayProfile || showCyberTools || trashWindowOpen,
     view: showSettingsPanel || showVaultPanel ? 'other' : showConnectionScreen ? 'servers' : 'files',
     connected: isConnected,
     activeSessionId,
@@ -23307,6 +23350,14 @@ const App: React.FC = () => {
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
         )}
+        {showDosyaTrash && dosyaTrashOwner && dosyaTrashOwner.sessionId === activeSessionId && (
+          <DosyaTrashManager
+            key={dosyaTrashOwner.generation}
+            generation={dosyaTrashOwner.generation}
+            onClose={() => setShowDosyaTrash(false)}
+            onRefreshFiles={() => loadRemoteFiles(undefined, true)}
+          />
+        )}
         {showAzureTrash && (
           <AzureTrashManager
             onClose={() => setShowAzureTrash(false)}
@@ -23690,6 +23741,8 @@ const App: React.FC = () => {
                         ? 'ImageKit'
                       : normalizedParams.protocol === 'uploadcare'
                         ? 'Uploadcare'
+                      : normalizedParams.protocol === 'dosya'
+                        ? `Dosya ${normalizedParams.options?.bucket || ''}`.trim()
                         : normalizedParams.protocol === 'koofr'
                           ? `Koofr ${normalizedParams.username}`
                         : normalizedParams.protocol === 'opendrive'
@@ -24639,6 +24692,28 @@ const App: React.FC = () => {
                         opendrive: () => setShowOpenDriveTrash(true),
                         yandexdisk: () => setShowYandexTrash(true),
                         kdrive: () => setShowKDriveTrash(true),
+                        dosya: async () => {
+                          // The backend connection this panel lists from; the
+                          // trash commands refuse once another one holds the slot.
+                          // Read only while the backend serves this tab: during a
+                          // switch back it still holds the other connection.
+                          const notServing = () => notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          if (!backendServesLiveTab()) { notServing(); return; }
+                          const target = snapshotQueuedTarget();
+                          const sessionId = activeSessionId;
+                          const seq = ++dosyaTrashOpenSeqRef.current;
+                          let generation: number;
+                          try {
+                            generation = await invoke<number>('provider_connection_generation');
+                          } catch (e) {
+                            if (seq === dosyaTrashOpenSeqRef.current) notify.error(t('common.failed'), String(e));
+                            return;
+                          }
+                          if (seq !== dosyaTrashOpenSeqRef.current) return;
+                          if (queuedTargetProblem(target)) { notServing(); return; }
+                          setDosyaTrashOwner({ sessionId, generation });
+                          setShowDosyaTrash(true);
+                        },
                         // pcloud: disabled: pCloud refuses its trash endpoints to OAuth
                         // access tokens. Verified live against a real account: listfolder
                         // returns result 0 while trash_list returns result 1000 "Log in
@@ -24697,7 +24772,11 @@ const App: React.FC = () => {
                       }
                       return handler ? (
                         <button
-                          onClick={handler}
+                          onClick={() => {
+                            // During a switch the backend still holds the other connection.
+                            if (backendServesLiveTab()) handler();
+                            else notify.error(t('common.failed'), t('toast.remoteTargetChanged'));
+                          }}
                           className="flex-shrink-0 p-1.5 rounded text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
                           title={t('contextMenu.viewTrash')}
                         >

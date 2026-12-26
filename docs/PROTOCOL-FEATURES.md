@@ -6,8 +6,8 @@
 > **Note**: AeroFTP organizes integrations on three tiers:
 >
 > 1. **8 transport protocols** (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) - native wire-level support;
-> 2. **26 native provider integrations** with dedicated OAuth2 / API key / SDK code paths (Google Drive, Dropbox, OneDrive, MEGA, Proton Drive, Box, pCloud, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, Jottacloud, FileLu, Yandex Disk, OpenDrive, 4shared, Drime, Backblaze B2, GitHub, GitLab, Immich, ImageKit, Uploadcare, Cloudinary, Twake Drive);
-> 3. **64 pre-configured presets** in the Discover catalog, generated into [`PROVIDER-INVENTORY.json`](PROVIDER-INVENTORY.json): S3-compatible (Amazon S3, Google Cloud Storage, Cloudflare R2, Backblaze B2 S3, Wasabi, DigitalOcean Spaces, IDrive e2, Filebase, Tigris, Fastly Object Storage, Coritan Object Storage, Dosya, STRG, Telnyx Cloud Storage, Edge Storage, Altare U3, Scaleway Object Storage, Neon Object Storage, MEGA S4, FileLu S5, Filen Desktop S3, Storj, S3Drive, Quotaless, MinIO, Oracle Cloud, Alibaba OSS, Tencent COS, Yandex Object Storage, IBM Cloud Object Storage), WebDAV-compatible (Nextcloud, TAB.DIGITAL, Felicloud, Murena Workspace, Seafile, InfiniCLOUD, CloudMe, DriveHQ, Jianguoyun, Mail.ru Cloud, GMX, mail.com, Dosya WebDAV, Koofr WebDAV, FileLu WebDAV, Yandex Disk WebDAV, OpenDrive WebDAV, pCloud WebDAV, 4shared WebDAV, Quotaless WebDAV, MEGAcmd WebDAV, Filen Desktop WebDAV, Puter, LifetimeCloud), FTP, FTPS and SFTP (Hetzner Storage Box, Dosya SFTP, SourceForge, FileLu FTP, FileLu FTPS), MEGA, Blomp (Swift) and the media services (Cloudinary, ImageKit, Uploadcare).
+> 2. **27 native provider integrations** with dedicated OAuth2 / API key / SDK code paths (Google Drive, Dropbox, OneDrive, MEGA, Proton Drive, Box, pCloud, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, Jottacloud, FileLu, Yandex Disk, OpenDrive, 4shared, Drime, Backblaze B2, GitHub, GitLab, Immich, ImageKit, Uploadcare, Cloudinary, Twake Drive, Dosya);
+> 3. **65 pre-configured presets** in the Discover catalog, generated into [`PROVIDER-INVENTORY.json`](PROVIDER-INVENTORY.json): S3-compatible (Amazon S3, Google Cloud Storage, Cloudflare R2, Backblaze B2 S3, Wasabi, DigitalOcean Spaces, IDrive e2, Filebase, Tigris, Fastly Object Storage, Coritan Object Storage, Dosya, STRG, Telnyx Cloud Storage, Edge Storage, Altare U3, Scaleway Object Storage, Neon Object Storage, MEGA S4, FileLu S5, Filen Desktop S3, Storj, S3Drive, Quotaless, MinIO, Oracle Cloud, Alibaba OSS, Tencent COS, Yandex Object Storage, IBM Cloud Object Storage), WebDAV-compatible (Nextcloud, TAB.DIGITAL, Felicloud, Murena Workspace, Seafile, InfiniCLOUD, CloudMe, DriveHQ, Jianguoyun, Mail.ru Cloud, GMX, mail.com, Dosya WebDAV, Koofr WebDAV, FileLu WebDAV, Yandex Disk WebDAV, OpenDrive WebDAV, pCloud WebDAV, 4shared WebDAV, Quotaless WebDAV, MEGAcmd WebDAV, Filen Desktop WebDAV, Puter, LifetimeCloud), FTP, FTPS and SFTP (Hetzner Storage Box, Dosya SFTP, SourceForge, FileLu FTP, FileLu FTPS), MEGA, Dosya (native API), Blomp (Swift) and the media services (Cloudinary, ImageKit, Uploadcare).
 >
 > The feature matrix tables below cover the core production set. SCP capabilities and server requirements are detailed in the dedicated section below. GitHub, GitLab, Immich, ImageKit, Uploadcare, and Cloudinary have repository / media-specific semantics and are documented inline in their dedicated sections.
 
@@ -152,6 +152,7 @@ WinSCP sessions map as WinSCP defines them: 0 is SCP, 1 is SFTP with the fallbac
 | **kDrive** | HTTPS | API Token (Bearer) | Universal Vault | TLS Certificate |
 | **Koofr** | HTTPS | OAuth2 PKCE | Universal Vault | TLS + CSRF State |
 | **FileLu** | HTTPS | API Key | Universal Vault | TLS Certificate |
+| **Dosya** | HTTPS | API Key (Bearer) | Universal Vault | TLS Certificate; the presigned download is fetched without the key |
 | **Yandex Disk** | HTTPS | OAuth2 Token | Universal Vault | TLS Certificate |
 | **OpenDrive** | HTTPS | Session (Username/Password) | Universal Vault | TLS Certificate |
 | **Jottacloud** | HTTPS | Bearer Token (auto-refresh 60s pre-expiry) | Universal Vault | TLS Certificate |
@@ -343,6 +344,7 @@ A backend's own scheme keeps its own name. Dropbox's `content_hash` is a SHA-256
 | Jottacloud | - |  |
 | Drime | - |  |
 | FileLu | MD5 |  |
+| Dosya | SHA-256 | Dosya stores the SHA-256 only for files uploaded in one request (up to 50 MiB). A file uploaded in parts has no digest, and none is offered for it. |
 | 4shared | - |  |
 | OpenDrive | - |  |
 | Google Photos | - |  |
@@ -382,6 +384,7 @@ The sync engine never uses these digests: `supports_checksum()` stays false for 
 | **kDrive** | Native | Paid | Paid | view/edit | Password and expiry require paid Infomaniak plan |
 | **Jottacloud** | Native | - | - | - | Basic share only (API limitation) |
 | **Drime** | Native | Yes | Yes | view/edit | Full advanced options |
+| **Dosya** | Native | Yes (8+ characters) | Yes | - | Files and folders; the links of a path can be listed and revoked |
 | **Koofr** | Native | - | - | - | Basic share link |
 | **FileLu** | Native | - | - | - | Makes file public, returns share URL |
 | **Yandex Disk** | Native | - | - | - | Publish/unpublish via REST API |
@@ -827,6 +830,18 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 - Also available as WebDAV preset for standard protocol access
 - API: `https://app.koofr.net/api/v2/`
 
+### Dosya (native API)
+
+- Cloud storage with 5 GB free and no card; the same account is also reachable over S3, WebDAV and SFTP presets
+- Auth: API key (`dos_...`, Profile > API keys on dosya.dev) sent as a Bearer token. A key anchored at a folder works only over WebDAV or S3
+- Workspace: the one the profile names, else the only one the key reaches; a key that reaches several asks for one and lists them
+- Uploads: up to 50 MiB in one request with its SHA-256 and the source modification time; larger files in the parts the server chooses, part 1 first. Empty files are refused (the API stores none)
+- Downloads follow the presigned link without the API key, with `Range` for a resume
+- Delete moves to the trash (`trash_only=1`); a permanent delete purges the item where it is (`permanent=1`). An item of the trash is purged by a `DELETE` without a flag, which Dosya applies only to what is still in the trash: an item restored meanwhile is not purged: Dosya puts it in the trash again and AeroFTP tries to restore it. If Dosya refuses, the item stays in the trash and the error says so. If the answer to that restore is lost, or is a server error (5xx), the item may be back in its place or still in the trash: the error says that the outcome is not confirmed, so look in both. The same holds when the answer to the purge itself is lost: the item may be deleted, still in the trash, or back in its place if it was restored meanwhile, so look in both before trying again. A folder is not restored while the folder that held it is still in the trash, because Dosya would put it in the root: restore that one first. The purge of a folder also deletes for good what was trashed from inside it earlier, which the trash lists as separate items, selected or not. A large folder purge runs in passes until the server reports it complete, for at most 1,000 passes: past that it ends with an error, and part of the folder may already be purged
+- Trash (list, restore, purge, empty), file versions (list, download, restore), share links (expiry, password), server-side copy, search and quota
+- Profiles import from and export to rclone's `dosya` backend (`api_key` in clear, `workspace_id`). A remote with a custom `api_url` is refused: only the standard `https://api.dosya.dev` imports
+- API: `https://api.dosya.dev/api`
+
 ### FileLu (v2.7.0)
 
 - Privacy-focused cloud storage with 20 GB free
@@ -866,7 +881,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 
 ### AI Tool Support by Protocol
 
-The remote-facing tools route through the `StorageProvider` trait, with capability-dependent behavior across the 8 transport protocols and 26 native provider integrations. Features such as quota, checksum, server-side copy, versions and trash depend on the selected provider and wrapper. Local-only tools (file management, search, archives, clipboard, shell) act on the local filesystem.
+The remote-facing tools route through the `StorageProvider` trait, with capability-dependent behavior across the 8 transport protocols and 27 native provider integrations. Features such as quota, checksum, server-side copy, versions and trash depend on the selected provider and wrapper. Local-only tools (file management, search, archives, clipboard, shell) act on the local filesystem.
 
 **Remote tools (protocol-routed)**
 

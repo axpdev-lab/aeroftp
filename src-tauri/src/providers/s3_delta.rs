@@ -57,6 +57,8 @@ impl S3DeltaError {
             Self::Provider(
                 ProviderError::AuthenticationFailed(_) | ProviderError::PermissionDenied(_),
             ) => true,
+            // The object may be made: a whole upload would send it again.
+            Self::Provider(error) => super::was_applied(error),
             Self::Response { status, code, .. } => {
                 matches!(status, 401 | 403)
                     || matches!(
@@ -233,6 +235,11 @@ mod tests {
         assert!(matches!(
             classify_delta_failure(&ProviderError::Timeout.into()),
             DeltaFailureDecision::Fallback(_)
+        ));
+        // An unconfirmed end is told, not followed by a whole upload.
+        assert!(matches!(
+            classify_delta_failure(&super::super::applied_unconfirmed("x".into()).into()),
+            DeltaFailureDecision::Hard
         ));
     }
     #[test]

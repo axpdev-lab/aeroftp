@@ -2633,6 +2633,7 @@ fn fixed_api_host(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::ImageKit => "api.imagekit.io",
         ProviderType::Uploadcare => "api.uploadcare.com",
         ProviderType::Cloudinary => "api.cloudinary.com",
+        ProviderType::Dosya => crate::providers::dosya::DOSYA_API_HOST,
         _ => return None,
     })
 }
@@ -2730,6 +2731,7 @@ impl ProviderConnectionParams {
             "imagekit" | "image_kit" => ProviderType::ImageKit,
             "uploadcare" | "upload_care" => ProviderType::Uploadcare,
             "cloudinary" => ProviderType::Cloudinary,
+            "dosya" => ProviderType::Dosya,
             "b2" | "backblaze" | "backblazeb2" => ProviderType::Backblaze,
             "peer" | "aeroshare" => ProviderType::Peer,
             other => return Err(format!("Unknown protocol: {}", other)),
@@ -2908,6 +2910,19 @@ impl ProviderConnectionParams {
                 })
                 .ok_or_else(|| "Cloudinary requires the cloud name".to_string())?;
             extra.insert("cloud_name".to_string(), cloud_name);
+        }
+
+        // Dosya: the form keeps the optional workspace id in the bucket
+        // field (the workspace is the S3 bucket of the same account).
+        if provider_type == ProviderType::Dosya {
+            if let Some(workspace) = self
+                .bucket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra.insert("workspace_id".to_string(), workspace.to_string());
+            }
         }
 
         if provider_type == ProviderType::WebDav && self.anonymous.unwrap_or(false) {
@@ -19719,6 +19734,103 @@ pub async fn kdrive_empty_trash(state: State<'_, ProviderState>) -> Result<(), S
     kdrive.empty_trash().await.map_err(|e| e.to_string())
 }
 
+// ============ Dosya Trash Commands ============
+
+/// The connected Dosya provider, behind any overlay.
+fn dosya_provider(
+    provider: &mut Box<dyn crate::providers::StorageProvider>,
+) -> Result<&mut crate::providers::dosya::DosyaProvider, String> {
+    if provider.provider_type() != ProviderType::Dosya {
+        return Err("Only available for Dosya".into());
+    }
+    crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+        .as_any_mut()
+        .downcast_mut::<crate::providers::dosya::DosyaProvider>()
+        .ok_or_else(|| "Failed to access Dosya provider".to_string())
+}
+
+/// What the Dosya trash refusals name as read.
+const DOSYA_TRASH_OPENED: &str = "the trash was opened";
+
+async fn dosya_list_trash_of(
+    state: &ProviderState,
+    generation: u64,
+) -> Result<Vec<crate::providers::RemoteEntry>, String> {
+    let mut guard = state
+        .lock_connection_of_generation(generation, DOSYA_TRASH_OPENED)
+        .await?;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    let mut entries = dosya_provider(provider)?
+        .list_trash()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::crypt_overlay_provider::decode_overlay_trash_names(&mut **provider, &mut entries);
+    Ok(entries)
+}
+
+async fn dosya_restore_from_trash_of(
+    state: &ProviderState,
+    id: &str,
+    is_folder: bool,
+    generation: u64,
+) -> Result<(), String> {
+    let mut guard = state
+        .lock_connection_of_generation(generation, DOSYA_TRASH_OPENED)
+        .await?;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .restore_from_trash(id, is_folder)
+        .await
+        .map_err(|e| crate::providers::dosya::restore_error_text(&e))
+}
+
+async fn dosya_empty_trash_of(
+    state: &ProviderState,
+    items: &[crate::providers::dosya::DosyaTrashItem],
+    generation: u64,
+) -> Result<u64, String> {
+    let mut guard = state
+        .lock_connection_of_generation(generation, DOSYA_TRASH_OPENED)
+        .await?;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .purge_trash_items(items)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// List what was deleted in the Dosya workspace (the trash roots). Each
+/// entry carries its `id` and its `kind` (`file` or `folder`) in metadata.
+#[tauri::command]
+pub async fn dosya_list_trash(
+    state: State<'_, ProviderState>,
+    generation: u64,
+) -> Result<Vec<crate::providers::RemoteEntry>, String> {
+    dosya_list_trash_of(&state, generation).await
+}
+
+/// Put one trashed Dosya item back where it was.
+#[tauri::command]
+pub async fn dosya_restore_from_trash(
+    state: State<'_, ProviderState>,
+    id: String,
+    is_folder: bool,
+    generation: u64,
+) -> Result<(), String> {
+    dosya_restore_from_trash_of(&state, &id, is_folder, generation).await
+}
+
+/// Purge the items of the Dosya trash the window showed, one by one, and
+/// nothing trashed since. Returns how many.
+#[tauri::command]
+pub async fn dosya_empty_trash(
+    state: State<'_, ProviderState>,
+    items: Vec<crate::providers::dosya::DosyaTrashItem>,
+    generation: u64,
+) -> Result<u64, String> {
+    dosya_empty_trash_of(&state, &items, generation).await
+}
+
 // ─── Backblaze B2 native: hide / restore / permanent-delete ────────────────
 //
 // `delete()` on B2 native creates a hide marker: the file is invisible in
@@ -35183,7 +35295,7 @@ mod closed_overlay_folder_tests {
         let looked_at = "
             azure_list_deleted_blobs azure_undelete_blob b2_permanent_delete
             b2_restore_hidden box_delete_comment box_list_trash box_permanent_delete
-            box_remove_collaboration box_restore_from_trash box_unlock_folder
+            box_remove_collaboration box_restore_from_trash box_unlock_folder dosya_provider
             dropbox_account_type dropbox_permanent_delete dropbox_restore_from_trash
             filelu_list_deleted filelu_permanent_delete filelu_restore_file
             filen_get_auth_version filen_notes_archive filen_notes_change_type
@@ -40849,6 +40961,75 @@ mod fourshared_attempt_key_tests {
             "load_fourshared_tokens",
         ] {
             assert!(!provider.contains(reread), "{reread}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dosya_trash_binding_tests {
+    use super::*;
+
+    /// The Dosya trash commands act only on the connection the trash window was
+    /// opened on, mirroring Nextcloud: any stale generation is refused with
+    /// CONNECTION_CHANGED_MARKER before reaching the provider, while the live
+    /// generation passes the gate.
+    #[tokio::test]
+    async fn dosya_trash_commands_act_only_on_the_connection_they_were_opened_on() {
+        let provider =
+            crate::providers::dosya::DosyaProvider::new(crate::providers::dosya::DosyaConfig {
+                api_key: secrecy::SecretString::from("dos_test".to_string()),
+                workspace_id: Some("ws_1".to_string()),
+                initial_path: None,
+            });
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(provider));
+        let live = 0;
+        let stale = live + 1;
+        let items = vec![crate::providers::dosya::DosyaTrashItem {
+            id: "file_1".to_string(),
+            is_folder: false,
+            name: Some("report.pdf".to_string()),
+        }];
+        let refusals = [
+            dosya_list_trash_of(&state, stale).await.map(|_| ()),
+            dosya_restore_from_trash_of(&state, "file_1", false, stale).await,
+            dosya_empty_trash_of(&state, &items, stale)
+                .await
+                .map(|_| ()),
+        ];
+        for outcome in &refusals {
+            assert!(
+                matches!(outcome, Err(e) if e.starts_with(CONNECTION_CHANGED_MARKER)),
+                "{outcome:?}"
+            );
+        }
+        // Control: the live generation passes the generation gate and reaches
+        // DosyaProvider (which answers NotConnected because connected is false,
+        // without making any network request).
+        let live_outcomes = [
+            dosya_list_trash_of(&state, live).await.map(|_| ()),
+            dosya_restore_from_trash_of(&state, "file_1", false, live).await,
+            dosya_empty_trash_of(&state, &items, live).await.map(|_| ()),
+        ];
+        for outcome in &live_outcomes {
+            assert!(
+                matches!(outcome, Err(e) if !e.starts_with(CONNECTION_CHANGED_MARKER)),
+                "{outcome:?}"
+            );
+        }
+        // Once the connection generation advances, the previously live
+        // generation is refused on every command.
+        state.connection_generation.fetch_add(1, Ordering::SeqCst);
+        let after_bump = [
+            dosya_list_trash_of(&state, live).await.map(|_| ()),
+            dosya_restore_from_trash_of(&state, "file_1", false, live).await,
+            dosya_empty_trash_of(&state, &items, live).await.map(|_| ()),
+        ];
+        for outcome in &after_bump {
+            assert!(
+                matches!(outcome, Err(e) if e.starts_with(CONNECTION_CHANGED_MARKER)),
+                "{outcome:?}"
+            );
         }
     }
 }

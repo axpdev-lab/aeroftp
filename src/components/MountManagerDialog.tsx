@@ -103,6 +103,7 @@ const PROTOCOL_COLORS: Record<string, string> = {
     googlephotos: 'from-amber-500 to-amber-400',
     immich: 'from-indigo-500 to-purple-400',
     twake: 'from-sky-500 to-indigo-400',
+    dosya: 'from-green-600 to-emerald-400',
 };
 
 const MountProfileIcon: React.FC<{ profile: ServerProfile }> = ({ profile }) => {

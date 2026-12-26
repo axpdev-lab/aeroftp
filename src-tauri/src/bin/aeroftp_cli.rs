@@ -253,7 +253,7 @@ fn supported_url_schemes() -> Vec<&'static str> {
     name = "aeroftp",
     about = "AeroFTP CLI - Multi-protocol file transfer client",
     version,
-    long_about = "Direct URL schemes: FTP, FTPS, SFTP, WebDAV(S), S3, MEGA, Azure, Filen, Internxt, Jottacloud, FileLu, Koofr, OpenDrive, Yandex Disk, GitHub.\nA folder of this machine works as a remote wherever a URL does: /abs/path, ./rel/path or file:///abs/path.\nSaved profiles additionally cover Google Drive, Dropbox, OneDrive, Box, pCloud, Zoho WorkDrive, 4shared, Drime, and Twake Drive.\n\nConnect via saved profiles (--profile) or URL (protocol://user@host:port/path).\n\nAI agents: use --machine (recommended) or --format json.\n  'aeroftp --machine --profile NAME ls /path --json'   → pure data on stdout\n  'aeroftp agent-info --json'                        → capability discovery\n  'aeroftp agent-bootstrap --json'                   → canonical workflows",
+    long_about = "Direct URL schemes: FTP, FTPS, SFTP, WebDAV(S), S3, MEGA, Azure, Filen, Internxt, Jottacloud, FileLu, Koofr, OpenDrive, Yandex Disk, GitHub, Dosya.\nA folder of this machine works as a remote wherever a URL does: /abs/path, ./rel/path or file:///abs/path.\nSaved profiles additionally cover Google Drive, Dropbox, OneDrive, Box, pCloud, Zoho WorkDrive, 4shared, Drime, and Twake Drive.\n\nConnect via saved profiles (--profile) or URL (protocol://user@host:port/path).\n\nAI agents: use --machine (recommended) or --format json.\n  'aeroftp --machine --profile NAME ls /path --json'   → pure data on stdout\n  'aeroftp agent-info --json'                        → capability discovery\n  'aeroftp agent-bootstrap --json'                   → canonical workflows",
     after_help = "EXAMPLES (profiles - no credentials needed):\n  aeroftp-cli profiles                                      List saved servers\n  aeroftp-cli ls --profile \"My Server\" /var/www/ -l          List files\n  aeroftp-cli put --profile \"Production\" ./app.js /www/      Upload file\n  aeroftp-cli get --profile \"NAS\" /backups/db.sql ./         Download file\n  aeroftp-cli sync --profile \"Staging\" ./build/ /www/ --dry-run\n  aeroftp-cli --machine --profile \"My Server\" ls /path --json   (recommended for agents)\n  aeroftp-cli agent-bootstrap --json                         AI quick-start playbook\n  aeroftp-cli agent-info --json                              AI capability discovery\n\nEXAMPLES (URL mode):\n  aeroftp-cli connect sftp://user@myserver.com\n  aeroftp-cli ls sftp://user@myserver.com /var/www/ -l\n  aeroftp-cli get sftp://user@host \"/data/*.csv\"\n  aeroftp-cli cat sftp://user@host /config.ini | grep DB_HOST\n  aeroftp-cli batch deploy.aeroftp-script\n\nEXAMPLES (a local folder as the remote):\n  aeroftp-cli serve webdav /srv/share                       Share a folder over WebDAV\n  aeroftp-cli ls file:///srv/share /docs -l\n\nEXIT CODES:\n  0  Success                    5  Invalid config/usage\n  1  Connection/network error   6  Authentication failed\n  2  Not found                  7  Not supported\n  3  Permission denied          8  Stopped at a limit, nothing failed\n  4  Transfer failed/partial    9  Already exists / directory not empty\n 10  Server or parse error     11  Local I/O error\n 99  Unknown error            130  Interrupted (SIGINT)\n\nEXIT CODE 8 MEANS ONE THING: the run stopped at a limit and NOTHING failed.\nThe run did what it could inside the limit it was given, and the decision is\nwhether to raise it. WHICH limit depends on the command: for most it is a\ntimeout, and for sync it is the --max-transfer budget, because there a\ntimeout that fails a transfer is a failure and reports 4 instead. With --json\na reached budget is named by an over_budget count of the files it left\nbehind; a timeout has no such field."
 )]
 struct Cli {
@@ -2177,7 +2177,7 @@ enum Commands {
         #[arg(long)]
         first: bool,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// set it aside, move the new one into its place, then delete the old
         /// one. There is a short moment with no file. Without this flag such a server refuses
         /// the edit and nothing is written; any other server that cannot
@@ -2761,8 +2761,8 @@ enum Commands {
     },
     /// Server-side trash / recycle bin: list, restore, or permanently delete.
     ///
-    /// A `rm` against a provider with a recycle bin (Nextcloud, FileLu, and the
-    /// other trash-capable backends) moves the file to the server's trash, where
+    /// A `rm` against a provider with a recycle bin (Nextcloud, FileLu, Dosya
+    /// and the other trash-capable backends) moves the file to the server's trash, where
     /// it can still be restored; whether it still counts against the quota
     /// depends on the provider. These commands list, restore or permanently
     /// delete what is there, like the GUI trash managers.
@@ -3668,10 +3668,11 @@ enum Commands {
     ///
     /// For providers that expose multiple transport surfaces against the
     /// same account (Koofr API/WebDAV, OpenDrive API/WebDAV, Filen
-    /// API/Local-WebDAV/Local-S3, FileLu API/WebDAV/S3/FTP), creates a
-    /// new profile in the target mode and INSERTS IT RIGHT AFTER the
-    /// source. The source profile is preserved. Mode label values:
-    /// `api` (native REST), `webdav`, `s3`, `ftp` (FileLu only).
+    /// API/Local-WebDAV/Local-S3, FileLu API/WebDAV/S3/FTP, Dosya
+    /// API/S3/WebDAV/SFTP), creates a new profile in the target mode and
+    /// INSERTS IT RIGHT AFTER the source. The source profile is preserved.
+    /// Mode label values: `api` (native REST), `webdav`, `s3`, `ftp`
+    /// (FileLu only), `sftp` (Dosya only).
     ///
     /// Proton Drive takes `native` (AeroFTP's client) or `cli` (the official
     /// `proton-drive` CLI). The copy's initial folder is translated between
@@ -3683,20 +3684,19 @@ enum Commands {
         #[arg(value_name = "SELECTOR")]
         selector: String,
         /// Target mode within the same provider group: `api`, `webdav`,
-        /// `s3`, `ftp`; `native` or `cli` for Proton Drive.
+        /// `s3`, `ftp`, `sftp`; `native` or `cli` for Proton Drive.
         #[arg(long, value_name = "MODE")]
         mode: String,
         /// Optional display name for the new profile.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Override the username for the new profile (use when modes
-        /// expect different credential shapes, e.g. FileLu API key vs
-        /// WebDAV user).
+        /// The username of the new profile. Without it the source's is kept
+        /// only when the two modes share credentials (Koofr, OpenDrive).
         #[arg(long, value_name = "USERNAME")]
         username: Option<String>,
-        /// Override the stored password / token for the new profile. When
-        /// omitted, the source's credential is cloned (works only when
-        /// the two modes share credentials, e.g. Koofr/OpenDrive).
+        /// The password / token of the new profile. When omitted, the
+        /// source's credential is cloned if the two modes share one (Koofr,
+        /// OpenDrive); the other modes start without one.
         /// Inline values land in argv/shell history; prefer --password-env or
         /// --password-stdin.
         #[arg(long, value_name = "PASSWORD")]
@@ -3727,19 +3727,21 @@ enum Commands {
         #[arg(value_name = "SELECTOR")]
         selector: String,
         /// Target mode within the same provider group: `api`, `webdav`,
-        /// `s3`, `ftp`; `native` or `cli` for Proton Drive.
+        /// `s3`, `ftp`, `sftp`; `native` or `cli` for Proton Drive.
         #[arg(long, value_name = "MODE")]
         mode: String,
         /// Optional display name for the converted profile. Defaults to
         /// the source's name.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Override the username for the converted profile.
+        /// The username of the converted profile. Without it the source's is
+        /// kept only when the two modes share credentials (Koofr, OpenDrive).
         #[arg(long, value_name = "USERNAME")]
         username: Option<String>,
-        /// Override the stored password / token for the converted profile. When
-        /// omitted, the source's credential is cloned. Inline values land in
-        /// argv/shell history; prefer --password-env or --password-stdin.
+        /// The password / token of the converted profile. When omitted, the
+        /// source's credential is cloned if the two modes share one (Koofr,
+        /// OpenDrive); for the other modes it is required. Inline values land
+        /// in argv/shell history; prefer --password-env or --password-stdin.
         #[arg(long, value_name = "PASSWORD")]
         password: Option<String>,
         /// Read the password/token from this environment variable instead of
@@ -5874,7 +5876,7 @@ enum CryptCommands {
         #[arg(long)]
         keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5925,7 +5927,7 @@ enum CryptCommands {
         #[arg(long)]
         new_keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5954,7 +5956,7 @@ enum CryptCommands {
         #[arg(long)]
         keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5962,6 +5964,9 @@ enum CryptCommands {
         /// server refuses and nothing is written. A copy of the old marker
         /// that cannot be deleted afterwards is an error: it still opens with
         /// the revoked slot.
+        /// A copy that the server keeps in its trash (Dosya, for one)
+        /// or among the file versions is not reached: it too still opens with
+        /// the revoked slot until it is purged there.
         #[arg(long)]
         allow_non_atomic: bool,
     },
@@ -5990,7 +5995,7 @@ enum CryptCommands {
         #[arg(long)]
         new_keyfile: Option<String>,
         /// On a server whose replace sets the previous file aside (MEGA
-        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, WebDAV):
+        /// native API, Filen, FileLu, Dropbox, Koofr, Drime, kDrive, Dosya, WebDAV):
         /// replace the marker anyway. The current marker is renamed aside, the
         /// new one moves into its place, then the old one is deleted: for that
         /// moment the vault has no marker, and a cut-off run leaves it under a
@@ -5998,6 +6003,9 @@ enum CryptCommands {
         /// server refuses and nothing is written. A copy of the old marker
         /// that cannot be deleted afterwards is an error: it still opens with
         /// the old factor.
+        /// A copy that the server keeps in its trash (Dosya, for one)
+        /// or among the file versions is not reached: it too still opens with
+        /// the old factor until it is purged there.
         #[arg(long)]
         allow_non_atomic: bool,
     },
@@ -15117,6 +15125,28 @@ fn read_server_cred(
     }
 }
 
+/// Like [`read_server_cred`] but tells a failed read from an absent secret:
+/// `Ok(None)` is absent, `Err` is a read that failed.
+fn read_server_cred_checked(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    uid: Option<i64>,
+    credential_id: &str,
+) -> Result<Option<String>, String> {
+    match uid {
+        Some(uid) => ftp_client_gui_lib::user_partitions::cli_read_credential_with_fallback(
+            store,
+            uid,
+            credential_id,
+        )
+        .map(|value| value.map(|secret| secret.to_string())),
+        None => match store.get(credential_id) {
+            Ok(value) => Ok(Some(value)),
+            Err(ftp_client_gui_lib::credential_store::CredentialError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        },
+    }
+}
+
 /// Dual-write a `server_<id>` secret (vault + the user's partition when `uid` is
 /// known), returning the authoritative vault error. Use at sites that surface a
 /// hard error on a failed credential write.
@@ -15209,6 +15239,26 @@ fn dual_store_server_cred(
     secret: &str,
 ) {
     let _ = dual_store_server_cred_checked(store, uid, credential_id, secret);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot failure of the next mode-switch credential store: a test makes
+    /// the replacement credential write fail to check the rollback.
+    static FAIL_NEXT_MODE_CRED_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn store_mode_credential_checked(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    uid: Option<i64>,
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_NEXT_MODE_CRED_STORE.with(|flag| flag.replace(false)) {
+        return Err("injected credential store failure".to_string());
+    }
+    dual_store_server_cred_checked(store, uid, credential_id, secret)
 }
 
 /// Dual-delete a profile secret: the vault entry and, when `uid` is known,
@@ -25611,7 +25661,9 @@ fn interactive_profiles_loop(
             eprintln!();
             eprintln!("  Selectors are space-separated; use double quotes for names with spaces.");
             eprintln!("  Example: c \"My Cloud Drive\" 7 box     d 4 box 10 7 mega     f mybox");
-            eprintln!("  Mode switch: s 3 (then prompts for mode label: api, webdav, s3, ftp)");
+            eprintln!(
+                "  Mode switch: s 3 (then prompts for mode label: api, webdav, s3, ftp, sftp)"
+            );
             continue;
         }
 
@@ -26486,10 +26538,9 @@ fn interactive_profiles_loop(
                 //   's' = save-as-new in different mode (source preserved)
                 //   'v' = conVert (source REPLACED in slot)
                 // Single-target only (mode switch is per-profile). The mode
-                // label is collected via a follow-up prompt; --name /
-                // --username / --password overrides live only in the
-                // non-interactive subcommand for safety (interactive
-                // shouldn't silently capture secrets).
+                // label is collected via a follow-up prompt, and so is the
+                // login a convert cannot go without. --name and the login of
+                // a save-as-new live only in the non-interactive subcommand.
                 let replace = action == 'v';
                 if targets.len() != 1 {
                     eprintln!(
@@ -26505,7 +26556,7 @@ fn interactive_profiles_loop(
                     .unwrap_or("?")
                     .to_string();
                 eprint!(
-                    "{} '{}' to which mode? (api, webdav, s3, ftp; empty to abort): ",
+                    "{} '{}' to which mode? (api, webdav, s3, ftp, sftp; empty to abort): ",
                     if replace {
                         "Convert"
                     } else {
@@ -26523,6 +26574,28 @@ fn interactive_profiles_loop(
                 if mode_input.is_empty() {
                     eprintln!("Empty mode: aborted.");
                     continue;
+                }
+                // A convert deletes the old credential, so where the modes do
+                // not share one it needs the new one, asked before the yes.
+                let mut new_login = None;
+                if replace && convert_needs_new_login(&profile) {
+                    let user = match section_prompt_line(
+                        "Username or access key of the new mode (blank to set later): ",
+                    ) {
+                        Ok(Some(line)) => line.trim().to_string(),
+                        _ => {
+                            eprintln!("NO profile changed.");
+                            continue;
+                        }
+                    };
+                    let secret =
+                        rpassword::prompt_password("Password or key of the new mode (hidden): ")
+                            .unwrap_or_default();
+                    if secret.is_empty() {
+                        eprintln!("Empty password: NO profile changed.");
+                        continue;
+                    }
+                    new_login = Some((user, secret));
                 }
                 if replace {
                     eprint!(
@@ -26546,8 +26619,11 @@ fn interactive_profiles_loop(
                     &name,
                     &mode_input,
                     None,
-                    None,
-                    None,
+                    new_login
+                        .as_ref()
+                        .map(|(user, _)| user.as_str())
+                        .filter(|user| !user.is_empty()),
+                    new_login.as_ref().map(|(_, secret)| secret.as_str()),
                     replace,
                 ) {
                     Ok((_source_id, new_id, source_name, mode)) => {
@@ -29398,6 +29474,8 @@ fn interactive_new_profile(
 /// from at most one of --password / --password-env / --password-stdin. Inline
 /// --password is honoured but warned about (it lands in argv/shell history).
 /// Returns `Ok(None)` when no source is given (the source credential is cloned).
+/// An empty value from any source (empty `--password ""`, empty variable, EOF
+/// or blank line on stdin) is refused with exit code 5.
 fn resolve_mode_password(
     inline: Option<&str>,
     password_env: Option<&str>,
@@ -29415,7 +29493,15 @@ fn resolve_mode_password(
     }
     if let Some(var) = password_env {
         return match std::env::var(var) {
-            Ok(v) => Ok(Some(v)),
+            Ok(v) => {
+                match check_mode_password_nonempty(&v, &format!("environment variable '{var}'")) {
+                    Ok(()) => Ok(Some(v)),
+                    Err(message) => {
+                        print_error(format, &message, 5);
+                        Err(5)
+                    }
+                }
+            }
             Err(_) => {
                 print_error(
                     format,
@@ -29432,15 +29518,35 @@ fn resolve_mode_password(
             print_error(format, "failed to read password from stdin", 5);
             return Err(5);
         }
-        return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()));
+        let password = line.trim_end_matches(['\r', '\n']).to_string();
+        if let Err(message) =
+            check_mode_password_nonempty(&password, "password from --password-stdin")
+        {
+            print_error(format, &message, 5);
+            return Err(5);
+        }
+        return Ok(Some(password));
     }
     if let Some(p) = inline {
+        if let Err(message) = check_mode_password_nonempty(p, "--password") {
+            print_error(format, &message, 5);
+            return Err(5);
+        }
         eprintln!(
             "Warning: --password was passed inline and may be recorded in shell history and process listings. Prefer --password-env or --password-stdin."
         );
         return Ok(Some(p.to_string()));
     }
     Ok(None)
+}
+
+/// Pure non-empty check for a mode replacement password, testable without stdin.
+fn check_mode_password_nonempty(value: &str, source: &str) -> Result<(), String> {
+    if value.is_empty() {
+        Err(format!("{source} must not be empty"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Copy every per-profile secret of `source_id` onto `new_id` for the account
@@ -30125,6 +30231,40 @@ const MODE_GROUPS: &[ModeGroupRow] = &[
         preset_port: Some(443),
         shared_credentials: true,
     },
+    // Dosya (a native profile may be saved with or without its providerId).
+    // The API key, the S3 key pair and the logins of WebDAV and SFTP differ.
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "dosya",
+        provider_id: None,
+        preset_host: Some("api.dosya.dev"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "s3",
+        provider_id: Some("dosya-s3"),
+        preset_host: Some("https://api.dosya.dev/s3"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "webdav",
+        provider_id: Some("dosya-webdav"),
+        preset_host: Some("https://api.dosya.dev/webdav/"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "sftp",
+        provider_id: Some("dosya-sftp"),
+        preset_host: Some("sftp.dosya.dev"),
+        preset_port: Some(2222),
+        shared_credentials: false,
+    },
 ];
 
 /// Look up the `MODE_GROUPS` row for one (group, protocol, provider_id) triple.
@@ -30169,12 +30309,13 @@ fn apply_mode_endpoint_preset(
 }
 
 /// Short mode label per row: `api` for native modes, otherwise the
-/// protocol value verbatim (`webdav`, `s3`, `ftp`).
+/// protocol value verbatim (`webdav`, `s3`, `ftp`, `sftp`).
 fn mode_label_for_row(row: &ModeGroupRow) -> &'static str {
     match row.protocol {
         "webdav" => "webdav",
         "s3" => "s3",
         "ftp" => "ftp",
+        "sftp" => "sftp",
         _ => "api",
     }
 }
@@ -30208,7 +30349,15 @@ fn mode_group_shares_credentials(group_id: &str) -> bool {
         .any(|row| row.group_id == group_id && row.shared_credentials)
 }
 
-/// Resolve a short mode label (`api`, `webdav`, `s3`, `ftp`) into the
+/// Whether converting `profile` to another mode needs a credential of its own
+/// (see [`mode_group_shares_credentials`]).
+fn convert_needs_new_login(profile: &serde_json::Value) -> bool {
+    let field = |name: &str| profile.get(name).and_then(|v| v.as_str());
+    find_mode_group_of(field("protocol").unwrap_or_default(), field("providerId"))
+        .is_some_and(|group| !mode_group_shares_credentials(group))
+}
+
+/// Resolve a short mode label (`api`, `webdav`, `s3`, `ftp`, `sftp`) into the
 /// target row inside the named group. Returns (protocol, provider_id).
 fn resolve_target_mode_in_group(
     group_id: &str,
@@ -30255,10 +30404,185 @@ fn scrub_options_for_mode(opts: &mut serde_json::Map<String, serde_json::Value>)
         // FileLu API
         "filen_api_key",
         "two_factor_code",
+        // Dosya API
+        "workspace_id",
+        "workspace",
     ];
     for k in MODE_SPECIFIC_KEYS {
         opts.remove(*k);
     }
+}
+
+/// What a profile of a group whose modes sign in differently carries into
+/// `target_protocol`: not the source's user name, which there is an access
+/// key, a login or a placeholder of another mode. `username` is the one given
+/// for the new mode, if any.
+fn reset_identity_for_mode(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    target_protocol: &str,
+    username: Option<&str>,
+) {
+    let user = username.unwrap_or(match target_protocol {
+        // The key is the password there, and the user a fixed placeholder.
+        "dosya" | "filelu" => "api-key",
+        _ => "",
+    });
+    map.insert("username".into(), serde_json::Value::String(user.into()));
+}
+
+/// A workspace id or name that fits `<workspace>` in
+/// `https://api.dosya.dev/webdav/<workspace>/All/` as one URL path segment.
+fn dosya_webdav_workspace_segment(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// The workspace named by a Dosya WebDAV address of the exact shape
+/// `https://api.dosya.dev/webdav/<workspace>/All/` (trailing slash optional).
+fn dosya_workspace_from_webdav_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.host_str()?.eq_ignore_ascii_case("api.dosya.dev")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let workspace = match segments.as_slice() {
+        ["webdav", ws, "All"] | ["webdav", ws, "All", ""] => *ws,
+        _ => return None,
+    };
+    dosya_webdav_workspace_segment(workspace)
+}
+
+/// The address a Dosya WebDAV profile opens: its host, followed by the
+/// `basePath` an rclone import saves apart, unless the host already holds a
+/// path (the rule of the WebDAV connect).
+fn dosya_webdav_address(profile: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let host = profile.get("host")?.as_str()?.trim();
+    let address = if host.contains("://") {
+        host.to_string()
+    } else {
+        format!("https://{host}")
+    };
+    let has_path =
+        url::Url::parse(&address).is_ok_and(|url| !url.path().trim_matches('/').is_empty());
+    let base = profile
+        .get("options")
+        .and_then(|options| options.get("base_path").or_else(|| options.get("basePath")))
+        .and_then(|base| base.as_str())
+        .map(|base| base.trim_start_matches('/'));
+    Some(match base {
+        Some(base) if !has_path => format!("{}/{base}", address.trim_end_matches('/')),
+        _ => address,
+    })
+}
+
+/// The workspace id another mode takes from a Dosya WebDAV profile that opens
+/// `address` in the folder `start`. `None` when it names no workspace at all.
+/// WebDAV also accepts the name of a workspace, which the other modes do not:
+/// that, or an address of another shape, is an error, since a profile left
+/// without its workspace opens the only one its new key reaches.
+fn dosya_workspace_from_webdav(
+    address: &str,
+    start: Option<&str>,
+) -> Result<Option<String>, String> {
+    let is_id = |workspace: &String| {
+        workspace.strip_prefix("ws_").is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    };
+    if let Some(id) = dosya_workspace_from_webdav_url(address).filter(is_id) {
+        return Ok(Some(id));
+    }
+    let names_none = url::Url::parse(address)
+        .is_ok_and(|url| matches!(url.path().trim_matches('/'), "" | "webdav" | "webdav/mount"))
+        && start.unwrap_or_default().trim_matches('/').is_empty();
+    if names_none {
+        return Ok(None);
+    }
+    Err("The address of this Dosya WebDAV profile does not give the id of its workspace, which the other mode needs (a workspace name is not enough). Nothing was changed: set the address to https://api.dosya.dev/webdav/<workspace id>/All/, with the ws_... id shown under Integrations on dosya.dev, and try again".to_string())
+}
+
+/// Move what names the place of a Dosya profile to `target_protocol`, and
+/// scrub the rest of the old mode's options. `source_address` is what
+/// [`dosya_webdav_address`] read before `apply_mode_endpoint_preset` rewrote
+/// `host`: a Dosya WebDAV profile keeps its workspace there, and S3 and the
+/// native API take its id ([`dosya_workspace_from_webdav`], whose error stops
+/// the switch). The workspace of the native
+/// API is the bucket of S3 and the `<workspace>` segment of the WebDAV address
+/// (`https://api.dosya.dev/webdav/<workspace>/All/`). A start folder is kept
+/// only between S3 and native API, since the paths of WebDAV and SFTP start
+/// elsewhere. Returns whether the new mode has the workspace it needs (S3 and
+/// WebDAV cannot go without one).
+fn carry_dosya_place(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    source_protocol: &str,
+    target_protocol: &str,
+    source_address: Option<&str>,
+) -> Result<bool, String> {
+    let in_workspace = |protocol: &str| matches!(protocol, "dosya" | "s3");
+    let mut workspace: Option<String> = map
+        .get("options")
+        .and_then(|options| options.as_object())
+        .and_then(|options| {
+            ["workspace_id", "workspace", "bucket"]
+                .iter()
+                .filter_map(|key| options.get(*key)?.as_str())
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+        })
+        .map(str::to_string);
+    // A Dosya WebDAV profile keeps its workspace in its URL, not in options.
+    if workspace.is_none() && source_protocol == "webdav" && in_workspace(target_protocol) {
+        if let Some(address) = source_address {
+            let start = map.get("initialPath").and_then(|v| v.as_str());
+            workspace = dosya_workspace_from_webdav(address, start)?;
+        }
+    }
+    if let Some(options) = map
+        .entry("options")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+    {
+        scrub_options_for_mode(options);
+        if let Some(workspace) = workspace.clone().filter(|_| in_workspace(target_protocol)) {
+            options.insert("bucket".into(), serde_json::Value::String(workspace));
+        }
+    }
+    let url_workspace = workspace
+        .as_deref()
+        .and_then(dosya_webdav_workspace_segment);
+    if let Some(workspace) = url_workspace
+        .as_deref()
+        .filter(|_| target_protocol == "webdav")
+    {
+        map.insert(
+            "host".into(),
+            serde_json::Value::String(format!("https://api.dosya.dev/webdav/{workspace}/All/")),
+        );
+    }
+    if !(in_workspace(source_protocol) && in_workspace(target_protocol)) {
+        map.remove("initialPath");
+    }
+    Ok(match target_protocol {
+        "s3" => workspace.is_some(),
+        "webdav" => url_workspace.is_some(),
+        _ => true,
+    })
 }
 
 /// Inner core for `profile-duplicate-mode` and `profile-convert-mode`.
@@ -30280,9 +30604,18 @@ fn duplicate_or_convert_mode_in_vault(
     password: Option<&str>,
     replace_in_slot: bool,
 ) -> Result<(String, String, String, String), (String, i32)> {
+    // Callers other than resolve_mode_password (tests, TUI) get the same refusal.
+    if password == Some("") {
+        return Err((
+            "The replacement password must not be empty (check --password, --password-env or --password-stdin)"
+                .to_string(),
+            5,
+        ));
+    }
     // One account for the list change and the secrets that follow it.
     let target = profile_target(cli, store).map_err(|e| (unreadable_profiles(&e), 5))?;
-    let ((source_id, new_id, source_name), _, _) = update_profiles_of(
+    let mut original_profile = serde_json::Value::Null;
+    let ((source_id, new_id, source_name, shared_credentials), _, _) = update_profiles_of(
         cli,
         store,
         &target,
@@ -30291,6 +30624,7 @@ fn duplicate_or_convert_mode_in_vault(
             let source_idx = resolve_profile_selector(profiles, selector)
                 .map_err(|e| (format!("Profile lookup failed: {}", e), 2))?;
             let source = profiles[source_idx].clone();
+            original_profile = source.clone();
             let source_id = source
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -30314,7 +30648,7 @@ fn duplicate_or_convert_mode_in_vault(
             let group = find_mode_group_of(&source_protocol, source_provider_id.as_deref())
         .ok_or_else(|| (
             format!(
-                "Profile '{}' (protocol={}) is not part of a multi-mode provider group. Supported groups: koofr, opendrive, filen, filelu, proton (modes native, cli).",
+                "Profile '{}' (protocol={}) is not part of a multi-mode provider group. Supported groups: koofr, opendrive, filen, filelu, dosya, proton (modes native, cli).",
                 source_name, source_protocol
             ),
             7,
@@ -30337,9 +30671,12 @@ fn duplicate_or_convert_mode_in_vault(
                     )
                 })?;
             // Same mode: refuse so we don't silently create a confusing duplicate.
-            if target_protocol == source_protocol
-                && target_provider_id.map(|s| s.to_string()) == source_provider_id
-            {
+            // A native profile saved with its own id is the row that names none.
+            let source_row =
+                find_mode_group_row_of(&source_protocol, source_provider_id.as_deref());
+            if source_row.is_some_and(|row| {
+                row.protocol == target_protocol && row.provider_id == target_provider_id
+            }) {
                 return Err((
             format!(
                 "Source profile is already in mode '{}'. Use `profile-duplicate` for a same-mode copy.",
@@ -30347,6 +30684,18 @@ fn duplicate_or_convert_mode_in_vault(
             ),
             5,
         ));
+            }
+
+            let shared_credentials = mode_group_shares_credentials(group);
+            // The convert deletes the source's secret, and a key is often
+            // shown once: it is not thrown away for a profile without one.
+            if replace_in_slot && !shared_credentials && password.is_none() {
+                return Err((
+                    format!(
+                        "Mode '{mode_label}' of {group} does not sign in with the credential of '{source_name}': give its own with --password-stdin or --password-env, or keep both profiles with `profile-duplicate-mode`."
+                    ),
+                    5,
+                ));
             }
 
             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -30399,6 +30748,7 @@ fn duplicate_or_convert_mode_in_vault(
                 // because the Koofr DAV surface only answers under `/dav/Koofr`. The
                 // GUI got this right through its preset registry; the CLI had no
                 // endpoint table at all (issue #277 B4 triage).
+                let source_address = dosya_webdav_address(map);
                 if !apply_mode_endpoint_preset(map, group, target_protocol, target_provider_id)
                     && !cli.quiet
                 {
@@ -30407,7 +30757,9 @@ fn duplicate_or_convert_mode_in_vault(
                 mode_label
             );
                 }
-                if let Some(u) = username {
+                if !shared_credentials {
+                    reset_identity_for_mode(map, target_protocol, username);
+                } else if let Some(u) = username {
                     map.insert("username".into(), serde_json::Value::String(u.to_string()));
                 }
                 map.remove("lastConnected");
@@ -30415,10 +30767,29 @@ fn duplicate_or_convert_mode_in_vault(
                 // account/storage, so the cached usage + capacity stay valid until the
                 // next refresh (issue #215).
                 // Scrub mode-specific options so the new profile starts clean.
-                let opts_entry = map
+                if group == "dosya" {
+                    let ready = carry_dosya_place(
+                        map,
+                        &source_protocol,
+                        target_protocol,
+                        source_address.as_deref(),
+                    )
+                    .map_err(|e| (e, 5))?;
+                    if !ready && !cli.quiet {
+                        if target_protocol == "webdav" {
+                            eprintln!(
+                                "warning: the WebDAV mode of Dosya needs its workspace in the address (https://api.dosya.dev/webdav/<workspace id>/All/); set the workspace on the new profile before connecting"
+                            );
+                        } else {
+                            eprintln!(
+                                "warning: the S3 mode of Dosya needs the workspace id as its bucket; set it on the new profile before connecting"
+                            );
+                        }
+                    }
+                } else if let serde_json::Value::Object(opt_map) = map
                     .entry("options")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                if let serde_json::Value::Object(opt_map) = opts_entry {
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                {
                     scrub_options_for_mode(opt_map);
                 }
             }
@@ -30430,22 +30801,90 @@ fn duplicate_or_convert_mode_in_vault(
                 // Insert immediately after the source for visual grouping.
                 profiles.insert(source_idx + 1, copy);
             }
-            Ok((source_id, new_id, source_name))
+            Ok((source_id, new_id, source_name, shared_credentials))
         },
     )?;
 
     // Credential handling: explicit override wins; otherwise clone the
-    // source's credential best-effort (works for same-credentials groups
-    // like Koofr/OpenDrive; user must provide --password for the others).
+    // source's credential best-effort, only in a group whose modes share one
+    // (Koofr, OpenDrive). In the others it is the secret of another mode.
     // MUV-3: same scoped user, dual-write.
     #[cfg(test)]
     run_after_profile_target();
     let scoped_uid = Some(target.id);
+    let new_key = format!("server_{}", new_id);
+    let source_key = format!("server_{}", source_id);
+    // A failed secret step leaves the source credential in place and puts the
+    // list back. Credentials are never written inside update_profiles_of's
+    // closure, which can hold the profile store lock.
+    let fail_credential = |error: String| -> (String, i32) {
+        let restored = update_profiles_of(
+            cli,
+            store,
+            &target,
+            |e| (e, 5),
+            |profiles| -> Result<(), (String, i32)> {
+                if replace_in_slot {
+                    if let Some(entry) = profiles
+                        .iter_mut()
+                        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(new_id.as_str()))
+                    {
+                        *entry = original_profile.clone();
+                    }
+                } else {
+                    profiles
+                        .retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(new_id.as_str()));
+                }
+                Ok(())
+            },
+        );
+        if restored.is_ok() {
+            // A write that failed half way can have left the new key.
+            let _ = dual_delete_server_cred(store, scoped_uid, &new_key);
+        }
+        match restored {
+            Ok(_) => (
+                format!(
+                    "{error}. The profile list was rolled back; the original profile and its source credential were left unchanged"
+                ),
+                5,
+            ),
+            Err((rollback_error, _)) => (
+                format!(
+                    "{error}. Rolling the profile list back failed: {rollback_error}. Profile {new_id} is still in the profile list and the source credential of '{source_id}' is still in the vault"
+                ),
+                5,
+            ),
+        }
+    };
+
     if let Some(pwd) = password {
-        dual_store_server_cred(store, scoped_uid, &format!("server_{}", new_id), pwd);
+        if let Err(error) = store_mode_credential_checked(store, scoped_uid, &new_key, pwd) {
+            return Err(fail_credential(format!(
+                "Failed to store the credential of profile {new_id}: {error}"
+            )));
+        }
+    } else if !shared_credentials {
+        if !cli.quiet {
+            eprintln!(
+                "warning: mode '{mode_label}' has credentials of its own, so none were copied; set them on the new profile before connecting"
+            );
+        }
     } else if !source_id.is_empty() {
-        if let Some(cred) = read_server_cred(store, scoped_uid, &format!("server_{}", source_id)) {
-            dual_store_server_cred(store, scoped_uid, &format!("server_{}", new_id), &cred);
+        let source_cred = match read_server_cred_checked(store, scoped_uid, &source_key) {
+            Ok(cred) => cred,
+            Err(error) => {
+                return Err(fail_credential(format!(
+                    "Failed to read the source credential of '{source_id}': {error}"
+                )));
+            }
+        };
+        if let Some(cred) = source_cred {
+            if let Err(error) = store_mode_credential_checked(store, scoped_uid, &new_key, &cred) {
+                return Err(fail_credential(format!(
+                    "Failed to copy the credential onto profile {new_id}: {error}"
+                )));
+            }
         }
     }
 
@@ -32321,6 +32760,7 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
         "fourshared",
         "immich",
         "twake",
+        "dosya",
         "github",
         "gitlab",
         "local",
@@ -32382,6 +32822,7 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
         "swift",
         "immich",
         "twake",
+        "dosya",
         "github",
         "gitlab",
         "local",
@@ -32509,7 +32950,7 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
             "mega", "filen", "internxt", "kdrive", "koofr",
             "jottacloud", "filelu", "opendrive", "yandexdisk", "azure",
             "github", "gitlab", "googledrive", "dropbox", "onedrive", "box",
-            "pcloud", "zohoworkdrive", "fourshared", "drime", "swift", "twake", "local"
+            "pcloud", "zohoworkdrive", "fourshared", "drime", "swift", "twake", "dosya", "local"
         ],
         // A folder of this machine works wherever a URL does.
         "local_remote_forms": ["/abs/path", "./rel/path", "file:///abs/path"],
@@ -33861,6 +34302,10 @@ fn profile_config_resolution(
         if host.trim().is_empty() {
             host = "api.uploadcare.com".to_string();
         }
+    }
+
+    if provider_type == ProviderType::Dosya && host.trim().is_empty() {
+        host = ftp_client_gui_lib::providers::dosya::DOSYA_API_HOST.to_string();
     }
 
     if provider_type == ProviderType::Cloudinary {
@@ -42072,6 +42517,8 @@ async fn cmd_put(
         match planned {
             Err(e) => (provider, Err(e)),
             Ok(plan) => {
+                // The mark read after a stop is of this upload, not of one before.
+                provider.forget_finish();
                 let (provider, res) = match plan.action {
                     UploadAction::Resume { offset, proof } => {
                         let res = run_until_interrupted(
@@ -57894,6 +58341,87 @@ fn as_filelu(
         .downcast_mut::<ftp_client_gui_lib::providers::filelu::FileLuProvider>()
 }
 
+/// [`as_webdav`] for the native Dosya provider, whose trash the GUI's Dosya
+/// trash manager reads too.
+fn as_dosya(
+    provider: &mut Box<dyn StorageProvider>,
+) -> Option<&mut ftp_client_gui_lib::providers::dosya::DosyaProvider> {
+    ftp_client_gui_lib::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+        .as_any_mut()
+        .downcast_mut::<ftp_client_gui_lib::providers::dosya::DosyaProvider>()
+}
+
+/// Whether the Dosya trash root `id` is a folder, read from the trash itself:
+/// the API routes files and folders apart, and `trash list` shows only the id.
+/// `None` when `id` is not in the trash (restored or purged since).
+async fn dosya_trash_kind(
+    dosya: &mut ftp_client_gui_lib::providers::dosya::DosyaProvider,
+    id: &str,
+) -> Result<Option<bool>, String> {
+    let items = dosya.list_trash().await.map_err(|e| e.to_string())?;
+    Ok(items
+        .iter()
+        .find(|i| i.metadata.get("id").map(String::as_str) == Some(id))
+        .map(|i| i.metadata.get("kind").map(String::as_str) == Some("folder")))
+}
+
+/// `trash list` on Dosya: prints each trash root (id, kind, size, name), or the
+/// rows as JSON. Returns the exit code: 0, or 5 when the trash cannot be read.
+async fn cmd_trash_list_dosya(
+    dosya: &mut ftp_client_gui_lib::providers::dosya::DosyaProvider,
+    format: OutputFormat,
+) -> i32 {
+    match dosya.list_trash().await {
+        Ok(items) => {
+            let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+            if matches!(format, OutputFormat::Json) {
+                let rows: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": i.metadata.get("id"),
+                            "kind": i.metadata.get("kind"),
+                            "name": i.name,
+                            "size": if i.is_dir { None } else { Some(i.size) },
+                            "modified": i.modified,
+                            "deleted": i.metadata.get("deleted_at"),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({ "items": rows, "count": rows.len(), "total_bytes": total })
+                );
+            } else if items.is_empty() {
+                println!("Trash is empty");
+            } else {
+                for i in &items {
+                    // Provider strings reach the terminal: sanitized here only,
+                    // the JSON above keeps them as Dosya sent them.
+                    let size = if i.is_dir {
+                        "-".to_string()
+                    } else {
+                        format_size(i.size)
+                    };
+                    println!(
+                        "{:<38}  {:<6}  {:>10}  {}",
+                        sanitize_filename(i.metadata.get("id").map(String::as_str).unwrap_or("-")),
+                        if i.is_dir { "folder" } else { "file" },
+                        size,
+                        sanitize_filename(&i.name)
+                    );
+                }
+                println!("\n{} item(s), {} in files", items.len(), format_size(total));
+            }
+            0
+        }
+        Err(e) => {
+            print_error(format, &format!("trash list failed: {}", e), 5);
+            5
+        }
+    }
+}
+
 /// A FileLu trash row's deletion time: the UTC instant when FileLu gave one,
 /// else its age.
 fn filelu_deleted_label(entry: &ftp_client_gui_lib::providers::filelu::DeletedFileEntry) -> String {
@@ -57992,7 +58520,7 @@ async fn cmd_trash_empty_filelu(
 }
 
 const TRASH_UNSUPPORTED: &str =
-    "this backend has no server-side trash reachable from the CLI (Nextcloud WebDAV and FileLu only today)";
+    "this backend has no server-side trash reachable from the CLI (Nextcloud WebDAV, FileLu and Dosya; for an S3 bucket with versioning see `versions trash`)";
 
 /// These two are deliberately synchronous and touch no network: the checkpoint
 /// store is a local directory, and the whole point of the escape is that it
@@ -58152,8 +58680,8 @@ fn cmd_checkpoints_forget(
     }
 }
 
-/// `trash list`: connects and lists the server-side trash of FileLu or
-/// Nextcloud. Returns the exit code: 0, 4 for a backend without a trash the
+/// `trash list`: connects and lists the server-side trash of FileLu, Dosya
+/// or Nextcloud. Returns the exit code: 0, 4 for a backend without a trash the
 /// CLI reaches, 5 when the listing fails.
 async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -58162,6 +58690,9 @@ async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     };
     if let Some(fl) = as_filelu(&mut provider) {
         return cmd_trash_list_filelu(fl, format).await;
+    }
+    if let Some(dosya) = as_dosya(&mut provider) {
+        return cmd_trash_list_dosya(dosya, format).await;
     }
     let Some(dav) = as_webdav(&mut provider) else {
         print_error(format, TRASH_UNSUPPORTED, 4);
@@ -58204,7 +58735,7 @@ async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
 }
 
 /// `trash empty`: refuses without `--force` (exit 2), then permanently deletes
-/// every item of the FileLu or Nextcloud trash. Returns the exit code: 0, 4 for
+/// every item of the FileLu, Dosya or Nextcloud trash. Returns the exit code: 0, 4 for
 /// a backend without a trash the CLI reaches, 5 when the trash is left not
 /// empty.
 async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat) -> i32 {
@@ -58222,6 +58753,28 @@ async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat
     };
     if let Some(fl) = as_filelu(&mut provider) {
         return cmd_trash_empty_filelu(fl, format).await;
+    }
+    if let Some(dosya) = as_dosya(&mut provider) {
+        // One purge per trash root (the API has none in bulk): a stop part
+        // way leaves the rest listed, so the message points there.
+        return match dosya.empty_trash().await {
+            Ok(n) => {
+                if matches!(format, OutputFormat::Json) {
+                    println!("{}", serde_json::json!({ "emptied": true, "items": n }));
+                } else {
+                    println!("Trash emptied: {} item(s)", n);
+                }
+                0
+            }
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!("empty trash stopped: {e}; run `trash list` to see what is left"),
+                    5,
+                );
+                5
+            }
+        };
     }
     let Some(dav) = as_webdav(&mut provider) else {
         print_error(format, TRASH_UNSUPPORTED, 4);
@@ -58255,8 +58808,8 @@ async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat
     }
 }
 
-/// `trash restore`: puts the item `id` (a FileLu file code or a Nextcloud
-/// trash id, as `trash list` shows it) back where it was. Returns the exit
+/// `trash restore`: puts the item `id` (a FileLu file code, a Dosya id or a
+/// Nextcloud trash id, as `trash list` shows it) back where it was. Returns the exit
 /// code: 0, 4 for a backend without a trash the CLI reaches, 5 on failure.
 async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -58265,6 +58818,17 @@ async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat)
     };
     let restored = if let Some(fl) = as_filelu(&mut provider) {
         fl.restore_deleted_file(id).await.map_err(|e| e.to_string())
+    } else if let Some(dosya) = as_dosya(&mut provider) {
+        match dosya_trash_kind(dosya, id).await {
+            Ok(Some(is_folder)) => dosya
+                .restore_from_trash(id, is_folder)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(None) => Err(format!(
+                "'{id}' is not in the Dosya trash: run `trash list` for the ids"
+            )),
+            Err(e) => Err(e),
+        }
     } else if let Some(dav) = as_webdav(&mut provider) {
         dav.nextcloud_restore_trash(id)
             .await
@@ -58289,8 +58853,8 @@ async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat)
     }
 }
 
-/// `trash delete`: permanently deletes the item `id` (a FileLu file code or a
-/// Nextcloud trash id) from the trash. Returns the exit code: 0, 4 for a
+/// `trash delete`: permanently deletes the item `id` (a FileLu file code, a
+/// Dosya id or a Nextcloud trash id) from the trash. Returns the exit code: 0, 4 for a
 /// backend without a trash the CLI reaches, 5 on failure.
 async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -58301,6 +58865,17 @@ async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) 
         fl.permanent_delete_file(id)
             .await
             .map_err(|e| e.to_string())
+    } else if let Some(dosya) = as_dosya(&mut provider) {
+        match dosya_trash_kind(dosya, id).await {
+            Ok(Some(is_folder)) => dosya
+                .permanently_delete_trash(id, is_folder)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(None) => Err(format!(
+                "'{id}' is not in the Dosya trash: run `trash list` for the ids"
+            )),
+            Err(e) => Err(e),
+        }
     } else if let Some(dav) = as_webdav(&mut provider) {
         dav.nextcloud_delete_trash_item(id)
             .await
@@ -79661,7 +80236,10 @@ async fn execute_cross_profile_plan(
                 Err(e) => {
                     last_error = e.to_string();
                     let code = provider_error_to_exit_code(&e);
-                    if !is_retryable_exit(code) || attempt == max_attempts {
+                    // The destination may already have the file: another copy
+                    // would be written over it.
+                    let settled = ftp_client_gui_lib::providers::was_applied(&e);
+                    if settled || !is_retryable_exit(code) || attempt == max_attempts {
                         if !quiet {
                             eprintln!("FAILED: {}", e);
                         }
@@ -91097,6 +91675,200 @@ mod tests {
         );
     }
 
+    /// The modes of Dosya sign in with four different credentials: a mode
+    /// switch carries the workspace, never the user name of the other mode.
+    #[test]
+    fn a_dosya_mode_switch_carries_the_workspace_and_no_identity() {
+        let native = json!({
+            "protocol": "dosya", "providerId": "dosya", "username": "api-key",
+            "initialPath": "/docs",
+            "options": { "workspace_id": "ws_1", "manualTotalBytes": 42 }
+        });
+        let switched = |source: &serde_json::Value, target: &str, username: Option<&str>| {
+            let mut map = source.as_object().unwrap().clone();
+            let from = source["protocol"].as_str().unwrap().to_string();
+            let address = dosya_webdav_address(&map);
+            reset_identity_for_mode(&mut map, target, username);
+            let ready = carry_dosya_place(&mut map, &from, target, address.as_deref()).unwrap();
+            (serde_json::Value::Object(map), ready)
+        };
+        let (s3, ready) = switched(&native, "s3", Some("AKIA1"));
+        assert!(ready);
+        assert_eq!(s3["username"], json!("AKIA1"));
+        assert_eq!(s3["initialPath"], json!("/docs"));
+        assert_eq!(
+            s3["options"],
+            json!({ "bucket": "ws_1", "manualTotalBytes": 42 })
+        );
+        let mut s3 = s3;
+        s3["protocol"] = json!("s3");
+        let (back, _) = switched(&s3, "dosya", None);
+        assert_eq!(back["username"], json!("api-key"), "not the access key");
+        assert_eq!(back["options"]["bucket"], json!("ws_1"));
+        for target in ["webdav", "sftp"] {
+            let (other, ready) = switched(&s3, target, None);
+            assert!(ready);
+            assert_eq!(other["username"], json!(""), "{target}");
+            assert_eq!(other["options"], json!({ "manualTotalBytes": 42 }));
+            assert!(other.get("initialPath").is_none(), "{target}");
+        }
+        let sftp = json!({ "protocol": "sftp", "username": "me@example.com" });
+        let (_, ready) = switched(&sftp, "s3", None);
+        assert!(!ready, "an S3 profile without its bucket is told");
+    }
+
+    /// Dosya WebDAV must open on `/webdav/<workspace>/All/`, never the bare
+    /// `/webdav/` root: a missing or invalid workspace warns (ready=false)
+    /// and leaves the base preset address, and a WebDAV profile's workspace
+    /// comes back out of its URL for S3 and native API.
+    #[test]
+    fn a_dosya_webdav_mode_switch_writes_and_reads_the_workspace_url() {
+        let switch = |source: &serde_json::Value, target: &str| {
+            let mut map = source.as_object().unwrap().clone();
+            let from = source["protocol"].as_str().unwrap().to_string();
+            let address = dosya_webdav_address(&map);
+            let (_, pid) = resolve_target_mode_in_group(
+                "dosya",
+                match target {
+                    "dosya" => "api",
+                    other => other,
+                },
+            )
+            .unwrap();
+            assert!(apply_mode_endpoint_preset(&mut map, "dosya", target, pid));
+            carry_dosya_place(&mut map, &from, target, address.as_deref())
+                .map(|ready| (serde_json::Value::Object(map), ready))
+        };
+
+        let native = json!({
+            "protocol": "dosya", "providerId": "dosya", "username": "api-key",
+            "options": { "workspace_id": "ws_1" }
+        });
+        let (webdav, ready) = switch(&native, "webdav").unwrap();
+        assert!(ready);
+        assert_eq!(
+            webdav["host"],
+            json!("https://api.dosya.dev/webdav/ws_1/All/")
+        );
+        assert_eq!(webdav["port"], json!(443));
+
+        for missing in [
+            json!({ "protocol": "dosya", "options": {} }),
+            json!({ "protocol": "dosya", "options": { "workspace_id": "bad/id" } }),
+            json!({ "protocol": "dosya", "options": { "workspace_id": "bad id" } }),
+        ] {
+            let (webdav, ready) = switch(&missing, "webdav").unwrap();
+            assert!(!ready, "missing or invalid workspace is not marked ready");
+            assert_eq!(webdav["host"], json!("https://api.dosya.dev/webdav/"));
+        }
+
+        let dav = json!({
+            "protocol": "webdav", "providerId": "dosya-webdav",
+            "host": "https://api.dosya.dev/webdav/ws_back/All/", "username": "a@b.c"
+        });
+        for (target, label) in [("dosya", "api"), ("s3", "s3")] {
+            let (back, ready) = switch(&dav, target).unwrap();
+            assert!(ready, "{label}: {back}");
+            assert_eq!(back["options"]["bucket"], json!("ws_back"), "{label}");
+            if target == "s3" {
+                assert_eq!(back["host"], json!("https://api.dosya.dev/s3"));
+            }
+        }
+
+        // An rclone import saves the path of the address apart, as `basePath`.
+        let imported = json!({
+            "protocol": "webdav", "providerId": "dosya-webdav", "host": "api.dosya.dev",
+            "options": { "basePath": "/webdav/ws_1/All/", "webdavScheme": "https" }
+        });
+        for target in ["dosya", "s3"] {
+            let (back, ready) = switch(&imported, target).unwrap();
+            assert!(ready, "{target}");
+            assert_eq!(
+                back["options"]["bucket"],
+                json!("ws_1"),
+                "the imported profile lost its workspace: {target}"
+            );
+        }
+
+        // What names a workspace without its id stops the switch; an address
+        // that names none leaves it to the user, as before.
+        for (host, start, stops) in [
+            ("https://api.dosya.dev/webdav/Main/All/", "", true),
+            ("https://api.dosya.dev/webdav/ws_/All/", "", true),
+            ("https://api.dosya.dev/webdav/ws_back/other/", "", true),
+            ("https://api.dosya.dev/webdav/", "/ws_back/All", true),
+            ("https://api.dosya.dev/webdav/", "/", false),
+            ("api.dosya.dev", "", false),
+        ] {
+            let named = json!({
+                "protocol": "webdav", "providerId": "dosya-webdav",
+                "host": host, "initialPath": start
+            });
+            for target in ["dosya", "s3"] {
+                assert_eq!(
+                    switch(&named, target).is_err(),
+                    stops,
+                    "{host} in '{start}' to {target}"
+                );
+            }
+            // SFTP opens on the list of workspaces and needs none.
+            assert!(switch(&named, "sftp").is_ok(), "{host} to sftp");
+        }
+    }
+
+    #[test]
+    fn a_mode_password_must_not_be_empty_from_any_source() {
+        assert!(check_mode_password_nonempty("", "--password").is_err());
+        assert!(check_mode_password_nonempty("", "environment variable 'X'").is_err());
+        assert!(check_mode_password_nonempty("dos_key", "--password").is_ok());
+        assert_eq!(
+            resolve_mode_password(Some(""), None, false, OutputFormat::Text),
+            Err(5)
+        );
+        assert_eq!(
+            resolve_mode_password(None, None, false, OutputFormat::Text),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn the_dosya_modes_are_one_group_with_their_own_endpoints() {
+        for provider_id in [None, Some("dosya")] {
+            assert_eq!(find_mode_group_of("dosya", provider_id), Some("dosya"));
+        }
+        assert!(!mode_group_shares_credentials("dosya"));
+        // Bam D16: the interactive convert asks for the login of the new mode
+        // only where the modes do not share one.
+        for (protocol, provider_id, asks) in [
+            ("dosya", None, true),
+            ("webdav", Some("dosya-webdav"), true),
+            ("filelu", Some("filelu"), true),
+            ("koofr", Some("koofr"), false),
+            ("s3", Some("wasabi"), false),
+        ] {
+            let profile = serde_json::json!({ "protocol": protocol, "providerId": provider_id });
+            assert_eq!(convert_needs_new_login(&profile), asks, "{protocol}");
+        }
+        for (label, provider_id, host, port) in [
+            ("api", None, "api.dosya.dev", 443),
+            ("s3", Some("dosya-s3"), "https://api.dosya.dev/s3", 443),
+            (
+                "webdav",
+                Some("dosya-webdav"),
+                "https://api.dosya.dev/webdav/",
+                443,
+            ),
+            ("sftp", Some("dosya-sftp"), "sftp.dosya.dev", 2222),
+        ] {
+            let (protocol, id) = resolve_target_mode_in_group("dosya", label).unwrap();
+            assert_eq!(id, provider_id, "{label}");
+            let mut map = serde_json::Map::new();
+            assert!(apply_mode_endpoint_preset(&mut map, "dosya", protocol, id));
+            assert_eq!(map["host"], json!(host));
+            assert_eq!(map["port"], json!(port));
+        }
+    }
+
     #[test]
     fn mode_group_rows_cover_every_resolvable_mode() {
         // Every row `resolve_target_mode_in_group` can return must be findable
@@ -102466,6 +103238,228 @@ mod tests {
         }
         assert_child_finishes_with_open_stdin(
             "tests::a_mode_convert_stays_on_the_account_it_began_with",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// The `dos_` key of a native Dosya profile is not the S3 secret: a
+    /// duplicate starts without a credential, a convert that would delete the
+    /// key asks for the new one first.
+    #[test]
+    fn a_dosya_mode_switch_never_copies_or_loses_the_key() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DOSYA_MODE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "dosya-api", "name": "d", "protocol": "dosya", "providerId": "dosya",
+                    "host": "api.dosya.dev", "username": "api-key",
+                    "options": { "bucket": "ws_1" }
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let secret = |key: &str| {
+                    ftp_client_gui_lib::user_partitions::cli_read_credential_with_fallback(
+                        &store, owner, key,
+                    )
+                    .unwrap()
+                    .as_deref()
+                    .map(|secret| secret.as_str().to_string())
+                };
+                let switch = |mode: &str, password: Option<&str>, replace: bool| {
+                    duplicate_or_convert_mode_in_vault(
+                        &cli,
+                        &store,
+                        "dosya-api",
+                        mode,
+                        None,
+                        None,
+                        password,
+                        replace,
+                    )
+                };
+                let (_, copy, _, _) = switch("s3", None, false).unwrap();
+                assert_eq!(secret(&format!("server_{copy}")), None);
+                let listed =
+                    ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(
+                        &store, owner,
+                    )
+                    .unwrap();
+                let copied = listed.iter().find(|p| p["id"] == copy.as_str()).unwrap();
+                assert_eq!(copied["providerId"], "dosya-s3");
+                assert_eq!(copied["username"], "", "the placeholder is no access key");
+                assert_eq!(copied["options"]["bucket"], "ws_1");
+                assert_eq!(switch("s3", None, true).unwrap_err().1, 5);
+                assert_eq!(switch("api", None, false).unwrap_err().1, 5, "same mode");
+                assert_eq!(secret("server_dosya-api").as_deref(), Some("owner-secret"));
+                let (_, new_id, _, _) = switch("s3", Some("s3-secret"), true).unwrap();
+                assert_eq!(
+                    secret(&format!("server_{new_id}")).as_deref(),
+                    Some("s3-secret")
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_dosya_mode_switch_never_copies_or_loses_the_key",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// A Dosya WebDAV address that names its workspace by name has no id to
+    /// give: the convert and the duplicate stop with the profile, its
+    /// credential and the list as they were.
+    #[test]
+    fn a_dosya_switch_from_a_workspace_name_changes_nothing() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DOSYA_WORKSPACE_NAME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "dosya-dav", "name": "d", "protocol": "webdav",
+                    "providerId": "dosya-webdav", "username": "me@example.com",
+                    "host": "https://api.dosya.dev/webdav/Main/All/"
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let before = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                for (mode, replace) in [("api", true), ("s3", true), ("api", false)] {
+                    let result = duplicate_or_convert_mode_in_vault(
+                        &cli,
+                        &store,
+                        "dosya-dav",
+                        mode,
+                        None,
+                        None,
+                        Some("new-secret"),
+                        replace,
+                    );
+                    let (msg, code) = result.expect_err("a workspace name must stop the switch");
+                    assert_eq!(code, 5, "{msg}");
+                    assert!(msg.contains("<workspace id>"), "{msg}");
+                    let listed = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                    assert_eq!(listed, before, "{mode}: the profile list changed");
+                    let key =
+                        up::cli_read_credential_with_fallback(&store, owner, "server_dosya-dav")
+                            .unwrap()
+                            .map(|value| value.to_string());
+                    assert_eq!(key.as_deref(), Some("owner-secret"), "{mode}");
+                }
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_dosya_switch_from_a_workspace_name_changes_nothing",
+            &[(CHILD, "1")],
+        );
+    }
+
+    #[test]
+    fn a_mode_convert_with_failed_key_store_restores_source_and_keeps_key() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CONVERT_STORE_FAIL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "dosya-api", "name": "d", "protocol": "dosya", "providerId": "dosya",
+                    "host": "api.dosya.dev", "username": "api-key",
+                    "options": { "bucket": "ws_1" }
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let before = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                favs_blob_put(&store, r#"["dosya-api"]"#).unwrap();
+                let favs_before = favs_blob_get(&store);
+                super::FAIL_NEXT_MODE_CRED_STORE.with(|flag| flag.set(true));
+                let (msg, code) = duplicate_or_convert_mode_in_vault(
+                    &cli,
+                    &store,
+                    "dosya-api",
+                    "s3",
+                    None,
+                    None,
+                    Some("s3-secret"),
+                    true,
+                )
+                .expect_err("a failed replacement credential write must fail the convert");
+                assert_eq!(code, 5, "{msg}");
+                assert!(
+                    msg.contains("rolled back") && msg.contains("source credential"),
+                    "{msg}"
+                );
+                let listed = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                assert_eq!(listed, before, "the source profile is back in its slot");
+                let key = up::cli_read_credential_with_fallback(&store, owner, "server_dosya-api")
+                    .unwrap()
+                    .map(|value| value.to_string());
+                assert_eq!(key.as_deref(), Some("owner-secret"));
+                assert_eq!(
+                    favs_blob_get(&store),
+                    favs_before,
+                    "favourites did not change"
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_mode_convert_with_failed_key_store_restores_source_and_keeps_key",
+            &[(CHILD, "1")],
+        );
+    }
+
+    #[test]
+    fn a_mode_duplicate_with_failed_key_copy_removes_the_copy() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DUPLICATE_STORE_FAIL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "koofr-api", "name": "k", "protocol": "koofr", "host": "app.koofr.net"
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let before = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                favs_blob_put(&store, r#"["koofr-api"]"#).unwrap();
+                let favs_before = favs_blob_get(&store);
+                super::FAIL_NEXT_MODE_CRED_STORE.with(|flag| flag.set(true));
+                let (msg, code) = duplicate_or_convert_mode_in_vault(
+                    &cli,
+                    &store,
+                    "koofr-api",
+                    "webdav",
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .expect_err("a failed credential copy must fail the duplicate");
+                assert_eq!(code, 5, "{msg}");
+                let listed = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                assert_eq!(
+                    listed, before,
+                    "the incomplete copy was removed from the list"
+                );
+                let key = up::cli_read_credential_with_fallback(&store, owner, "server_koofr-api")
+                    .unwrap()
+                    .map(|value| value.to_string());
+                assert_eq!(key.as_deref(), Some("owner-secret"));
+                assert_eq!(
+                    favs_blob_get(&store),
+                    favs_before,
+                    "favourites did not change"
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_mode_duplicate_with_failed_key_copy_removes_the_copy",
             &[(CHILD, "1")],
         );
     }
@@ -118990,6 +119984,101 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             read.sort();
             assert_eq!(read, shape.file_paths(), "{case}: each file read once");
             assert_eq!(code, if shape.refused > 0 { 4 } else { 0 }, "{case}");
+        }
+    }
+
+    /// FileLu answers the name of a folder with its zero-byte marker, so
+    /// `rm --dry-run` planned one empty file for a folder that held files.
+    /// It plans what the folder holds, and says `-r` is needed without it.
+    #[tokio::test]
+    async fn an_rm_dry_run_of_a_filelu_folder_plans_what_it_holds() {
+        use axum::{
+            body::Body,
+            http::{Method, Request, Response},
+            Router,
+        };
+        use ftp_client_gui_lib::providers::{s3::S3Provider, S3Config};
+        for content_type in ["application/x-directory", "application/octet-stream"] {
+            let app = Router::new().fallback(move |req: Request<Body>| async move {
+                let path = req.uri().path().trim_end_matches('/').to_string();
+                let listing = req.uri().query().is_some_and(|q| q.contains("prefix="));
+                let reply = |status: u16, body: &str| {
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .header("content-length", body.len())
+                        .header("etag", "\"d41d8cd98f00b204e9800998ecf8427e\"")
+                        .body(Body::from(body.to_string()))
+                        .unwrap()
+                };
+                match *req.method() {
+                    Method::HEAD if path == "/filelu/bucket/docs" => reply(200, ""),
+                    Method::GET if listing => reply(
+                        200,
+                        "<ListBucketResult><Contents><Key>docs/a.txt</Key><Size>7</Size>\
+                         </Contents></ListBucketResult>",
+                    ),
+                    _ => reply(404, ""),
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The provider knows FileLu by its endpoint.
+            let endpoint = format!("http://{}/filelu", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut s3 = S3Provider::new(S3Config {
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                access_key_id: "synthetic".into(),
+                secret_access_key: secrecy::SecretString::from("synthetic".to_string()),
+                session_token: None,
+                role_arn: None,
+                role_external_id: None,
+                role_session_name: None,
+                role_duration_seconds: None,
+                role_mfa_serial: None,
+                role_mfa_token_code: None,
+                bucket: "bucket".into(),
+                prefix: None,
+                path_style: true,
+                storage_class: None,
+                sse_mode: None,
+                sse_kms_key_id: None,
+                verify_cert: true,
+                allow_cleartext_endpoint: false,
+                skip_dir_markers: false,
+                filen_desktop_bridge: false,
+            })
+            .unwrap();
+            s3.set_no_check_bucket(true);
+            s3.connect().await.unwrap();
+            let mut provider: Box<dyn StorageProvider> = Box::new(s3);
+            let filter = RmFilter {
+                predicate: None,
+                files_from: None,
+                root: "/docs".to_string(),
+            };
+            let planned = build_rm_dry_run_plan(&mut provider, "/docs", true, &filter).await;
+            let alone = build_rm_dry_run_plan(&mut provider, "/docs", false, &filter).await;
+            server.abort();
+            let Ok(DryRunOutcome::Plan { entries, truncated }) = planned else {
+                panic!("{content_type}: no plan");
+            };
+            assert!(!truncated, "{content_type}");
+            let entries: Vec<(&str, u64, bool)> = entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.size, e.is_dir))
+                .collect();
+            assert_eq!(
+                entries,
+                [("/docs/a.txt", 7, false), ("/docs", 0, true)],
+                "{content_type}"
+            );
+            assert!(
+                matches!(alone, Ok(DryRunOutcome::NeedsRecursive { children: 1 })),
+                "{content_type}"
+            );
         }
     }
 

@@ -80,7 +80,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
@@ -150,6 +150,25 @@ impl PartProgress {
 /// The connected-provider handle shared between the GUI command state and the
 /// spawned DAG node tasks. `Option` because a session may be disconnected.
 pub type SharedProvider = Arc<Mutex<Option<Box<dyn StorageProvider>>>>;
+
+/// The provider while one whole-file upload uses it. The finish mark is the
+/// provider's, and the next upload on the connection changes it: on the way
+/// out, a cancel that drops the upload included, it is copied to
+/// `finish_sent` before the lock opens.
+struct WholeUpload<'a> {
+    provider: tokio::sync::MutexGuard<'a, Option<Box<dyn StorageProvider>>>,
+    finish_sent: &'a AtomicBool,
+}
+
+impl Drop for WholeUpload<'_> {
+    fn drop(&mut self) {
+        let sent = self
+            .provider
+            .as_ref()
+            .is_some_and(|p| p.finish_was_in_flight());
+        self.finish_sent.store(sent, Ordering::SeqCst);
+    }
+}
 
 /// The small synchronous bridge between the durable journal and the async DAG
 /// runner. It never schedules work or owns provider permits; it merely makes a
@@ -1445,6 +1464,14 @@ fn cancelled_transfer_error() -> ProviderError {
     ProviderError::TransferFailed("Transfer cancelled by user".to_string())
 }
 
+/// The error of an upload stopped after its finish was sent.
+fn stopped_while_finishing() -> ProviderError {
+    crate::providers::applied_unconfirmed(
+        "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+            .to_string(),
+    )
+}
+
 /// Finish was sent and the answer does not say whether the file is stored.
 /// A user Stop during the wait is that case: the request may already have
 /// been accepted.
@@ -1585,6 +1612,10 @@ pub async fn execute_single_file_dag_with(
     // The executor only surfaces a stringified `DagExecutionError`; the typed
     // provider error is stashed here so the caller keeps exact error semantics.
     let first_error: Arc<StdMutex<Option<ProviderError>>> = Arc::new(StdMutex::new(None));
+    // Whether the provider was asked to upload the file whole, so that its
+    // finish mark speaks of this upload.
+    let whole_upload_started = Arc::new(AtomicBool::new(false));
+    let whole_upload_finish_sent = Arc::new(AtomicBool::new(false));
     // DAG-P2-07: byte totals the transfer nodes attest at their success
     // points, folded into the metrics snapshot by SingleFileMetricsObserver
     // below. `bytes_total` is the logical (user-visible) total;
@@ -1753,6 +1784,8 @@ pub async fn execute_single_file_dag_with(
         let modified = modified.clone();
         let progress_slot = Arc::clone(&progress_slot);
         let first_error = Arc::clone(&first_error);
+        let whole_upload_started = Arc::clone(&whole_upload_started);
+        let whole_upload_finish_sent = Arc::clone(&whole_upload_finish_sent);
         let report_size = Arc::clone(&report_size);
         let carried_time = Arc::new(std::sync::Mutex::new(None::<String>));
         let multipart_state = multipart_state.clone();
@@ -1769,6 +1802,8 @@ pub async fn execute_single_file_dag_with(
             let modified = modified.clone();
             let progress_slot = Arc::clone(&progress_slot);
             let first_error = Arc::clone(&first_error);
+            let whole_upload_started = Arc::clone(&whole_upload_started);
+            let whole_upload_finish_sent = Arc::clone(&whole_upload_finish_sent);
             let report_size = Arc::clone(&report_size);
             let carried_time = Arc::clone(&carried_time);
             let multipart_state = multipart_state.clone();
@@ -1829,14 +1864,19 @@ pub async fn execute_single_file_dag_with(
                     }
                     TransferNodeKind::UploadFile => {
                         let cb = progress_slot.lock().expect("progress slot poisoned").take();
-                        let mut guard = provider.lock().await;
-                        let Some(p) = guard.as_mut() else {
+                        let mut upload = WholeUpload {
+                            provider: provider.lock().await,
+                            finish_sent: &whole_upload_finish_sent,
+                        };
+                        let Some(p) = upload.provider.as_mut() else {
                             return record_failure(
                                 &first_error,
                                 ProviderError::NotConnected,
                                 FailureScope::File,
                             );
                         };
+                        p.forget_finish();
+                        whole_upload_started.store(true, Ordering::SeqCst);
                         let ul = crate::providers::commit_message::with(
                             commit_message.as_deref(),
                             p.upload(&local, &remote, cb),
@@ -1850,6 +1890,14 @@ pub async fn execute_single_file_dag_with(
                                 r = ul => r,
                             },
                             None => ul.await,
+                        };
+                        let stopped = cancel_token.as_ref().is_some_and(|t| t.is_cancelled());
+                        let res = match res {
+                            Err(e) if crate::providers::was_applied(&e) => Err(e),
+                            Err(_) if stopped && p.finish_was_in_flight() => {
+                                Err(stopped_while_finishing())
+                            }
+                            res => res,
                         };
                         match res {
                             Ok(()) => {
@@ -2260,10 +2308,7 @@ pub async fn execute_single_file_dag_with(
                                             && unknown
                                             && !crate::providers::was_applied(&error)
                                         {
-                                            crate::providers::applied_unconfirmed(
-                                                "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
-                                                    .to_string(),
-                                            )
+                                            stopped_while_finishing()
                                         } else {
                                             error
                                         };
@@ -2396,6 +2441,16 @@ pub async fn execute_single_file_dag_with(
                 .expect("first-error slot poisoned")
                 .take();
             if outcome.is_err() {
+                // The graph cancel drops the upload node before it can say that
+                // its finish was already sent: the node leaves that behind as
+                // it lets the provider go, which the lock waits for. Not the
+                // provider's own mark, which another upload may have raised.
+                if failure.is_none() && whole_upload_started.load(Ordering::SeqCst) {
+                    drop(provider.lock().await);
+                    if whole_upload_finish_sent.load(Ordering::SeqCst) {
+                        failure = Some(stopped_while_finishing());
+                    }
+                }
                 if let Some(checkpoint) = durable_checkpoint.as_ref() {
                     // A transfer that will not be resumed aborts its session instead,
                     // and drops the record only once the provider confirmed the abort:
@@ -2429,10 +2484,7 @@ pub async fn execute_single_file_dag_with(
                     // A commit that already landed is not an unknown finish.
                     // The marker stays; it is not cleared to change the message.
                     if finish_started && outcome_is_unknown && !committed {
-                        failure = Some(crate::providers::applied_unconfirmed(
-                            "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
-                                .to_string(),
-                        ));
+                        failure = Some(stopped_while_finishing());
                     }
                     if finish_started || drop_multipart_checkpoint(aborted, failure.as_ref()) {
                         if let Err(error) = checkpoint.remove() {
@@ -3009,6 +3061,120 @@ mod tests {
             "the old handle was restored"
         );
         assert!(!*aborted.lock().unwrap());
+    }
+
+    /// The same Stop when the provider uploads the file whole and splits it
+    /// itself. A Stop while the file is still prepared, as an overlay does, is
+    /// a plain cancel, whatever the upload before it left behind.
+    #[tokio::test]
+    async fn a_stop_while_a_whole_upload_ends_is_unconfirmed() {
+        for finishing in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local = dir.path().join("source.bin");
+            std::fs::write(&local, b"0123456789").expect("write source");
+            let token = CancellationToken::new();
+            let mut mock = SlowMockProvider::new(
+                Arc::new(StdMutex::new(false)),
+                Arc::new(StdMutex::new(false)),
+            );
+            mock.cancel_during_upload = Some((token.clone(), finishing));
+            mock.finish_in_flight = true;
+            let built = TransferDagBuilder::shaped_file(
+                TransferDirection::Upload,
+                &TransferCapabilities::default(),
+                10,
+            );
+            let stopped = execute_single_file_dag(
+                &built,
+                Arc::new(Mutex::new(Some(
+                    Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+                ))),
+                "/remote.bin".to_string(),
+                local.to_string_lossy().to_string(),
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(10)),
+                10,
+                Some(token),
+                test_checkpoint_store(dir.path()),
+            )
+            .await
+            .expect_err("stopped");
+            assert_eq!(
+                crate::providers::was_applied(&stopped),
+                finishing,
+                "stopped while finishing: {finishing}: {stopped}"
+            );
+        }
+    }
+
+    /// The mark of a sent finish is one for the whole connection. An upload
+    /// stopped before its own finish is a plain cancel, also when the next
+    /// upload has raised the mark before the stop is reported.
+    #[tokio::test]
+    async fn a_stopped_upload_does_not_report_the_finish_of_the_next_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789").expect("write source");
+        let token = CancellationToken::new();
+        let uploading = Arc::new(tokio::sync::Notify::new());
+        let queued = Arc::new(tokio::sync::Notify::new());
+        let mut mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        );
+        mock.cancel_during_upload = Some((token.clone(), false));
+        mock.cancel_once_queued = Some((Arc::clone(&uploading), Arc::clone(&queued)));
+        let shared: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let next = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move {
+                uploading.notified().await;
+                let turn = shared.lock();
+                tokio::pin!(turn);
+                assert!(futures_util::poll!(turn.as_mut()).is_pending());
+                queued.notify_one();
+                let mut marked = SlowMockProvider::new(
+                    Arc::new(StdMutex::new(false)),
+                    Arc::new(StdMutex::new(false)),
+                );
+                marked.finish_in_flight = true;
+                *turn.await = Some(Box::new(marked) as Box<dyn crate::providers::StorageProvider>);
+            }
+        });
+        let built = TransferDagBuilder::shaped_file(
+            TransferDirection::Upload,
+            &TransferCapabilities::default(),
+            10,
+        );
+        let stopped = execute_single_file_dag(
+            &built,
+            Arc::clone(&shared),
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(10)),
+            10,
+            Some(token),
+            test_checkpoint_store(dir.path()),
+        )
+        .await
+        .expect_err("stopped");
+        next.await.expect("the next upload");
+        assert!(
+            shared
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|p| p.finish_was_in_flight()),
+            "the next upload raised the mark"
+        );
+        assert!(!crate::providers::was_applied(&stopped), "{stopped}");
     }
 
     /// Stop after finish has started must not cancel the session and must not
@@ -4987,6 +5153,13 @@ mod tests {
         /// before it returns, so "the cancel lands while a part is in flight"
         /// is a fact of the call order rather than a wall-clock race.
         cancel_during_part: Option<CancellationToken>,
+        /// Cancelled from inside `upload`, which then never returns, and
+        /// whether its own finish has been sent.
+        cancel_during_upload: Option<(CancellationToken, bool)>,
+        /// That cancel says that the upload runs, and waits until another
+        /// transfer is in the queue for the provider.
+        cancel_once_queued: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        finish_in_flight: bool,
         /// How many times this provider opened a session. A resumed handle
         /// must not increment it.
         begin_calls: Arc<AtomicU64>,
@@ -5014,6 +5187,9 @@ mod tests {
                 multipart_part_started: Arc::new(AtomicU64::new(0)),
                 multipart_failing_parts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
                 cancel_during_part: None,
+                cancel_during_upload: None,
+                cancel_once_queued: None,
+                finish_in_flight: false,
                 begin_calls: Arc::new(AtomicU64::new(0)),
                 complete_error: None,
                 complete_calls: Arc::new(AtomicU64::new(0)),
@@ -5141,6 +5317,15 @@ mod tests {
             _remote: &str,
             cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            if let Some((token, finishing)) = &self.cancel_during_upload {
+                self.finish_in_flight |= *finishing;
+                if let Some((uploading, queued)) = &self.cancel_once_queued {
+                    uploading.notify_one();
+                    queued.notified().await;
+                }
+                token.cancel();
+                std::future::pending::<()>().await;
+            }
             for i in 0..30u64 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 if let Some(cb) = &cb {
@@ -5149,6 +5334,12 @@ mod tests {
             }
             *self.upload_completed.lock().unwrap() = true;
             Ok(())
+        }
+        fn finish_was_in_flight(&self) -> bool {
+            self.finish_in_flight
+        }
+        fn forget_finish(&mut self) {
+            self.finish_in_flight = false;
         }
         async fn begin_multipart_upload(
             &mut self,

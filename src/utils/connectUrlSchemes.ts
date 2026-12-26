@@ -57,6 +57,7 @@ export const URL_SCHEME_SUGGESTIONS: UrlSchemeSuggestion[] = [
     { scheme: 'uploadcare', label: 'Uploadcare', template: accountTemplate('uploadcare') },
     { scheme: 'backblaze', label: 'Backblaze B2', template: accountTemplate('backblaze'), aliases: ['b2'] },
     { scheme: 'cloudinary', label: 'Cloudinary', template: accountTemplate('cloudinary') },
+    { scheme: 'dosya', label: 'Dosya', template: 'dosya:///{path}?workspace={workspace}' },
     { scheme: 'yandexdisk', label: 'Yandex Disk', template: accountTemplate('yandexdisk'), signIn: true },
     { scheme: 'googledrive', label: 'Google Drive', template: accountTemplate('googledrive'), signIn: true, aliases: ['gdrive', 'drive'] },
     { scheme: 'dropbox', label: 'Dropbox', template: accountTemplate('dropbox'), signIn: true },

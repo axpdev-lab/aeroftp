@@ -91,6 +91,8 @@ pub enum ProviderType {
     /// Free tier: 25 monthly credits (1 credit = 1 GB storage OR 1 GB bandwidth
     /// OR 1000 transformations).
     Cloudinary,
+    /// Dosya (native REST API, `dos_` API key auth, one workspace per profile)
+    Dosya,
     /// Synthetic, in-process provider over an UNLOCKED vault (Cryptomator or
     /// `.aerovault`), used only by AeroMount Deliverable B to surface a decrypted
     /// vault as a read-only filesystem. Never created through the provider
@@ -149,6 +151,7 @@ impl fmt::Display for ProviderType {
             ProviderType::Uploadcare => write!(f, "Uploadcare"),
             ProviderType::Backblaze => write!(f, "Backblaze B2"),
             ProviderType::Cloudinary => write!(f, "Cloudinary"),
+            ProviderType::Dosya => write!(f, "Dosya"),
             ProviderType::AeroVaultMount => write!(f, "AeroMount (unlocked vault)"),
             ProviderType::Peer => write!(f, "AeroShare"),
             ProviderType::Mtp => write!(f, "MTP"),
@@ -208,6 +211,7 @@ impl ProviderType {
             ProviderType::Uploadcare |
             ProviderType::Backblaze |
             ProviderType::Cloudinary |
+            ProviderType::Dosya |
             ProviderType::Peer // E2EE per-drive content key + sealed capabilities
         )
     }
@@ -282,6 +286,7 @@ impl ProviderType {
             | ProviderType::Uploadcare
             | ProviderType::Backblaze
             | ProviderType::Cloudinary
+            | ProviderType::Dosya
             | ProviderType::Mega
             | ProviderType::Filen
             | ProviderType::Internxt => "REST API",

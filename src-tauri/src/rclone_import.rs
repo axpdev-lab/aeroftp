@@ -828,6 +828,7 @@ pub(crate) const RCLONE_BRIDGE_BACKENDS: &[RcloneBridgeBackend] = &[
     backend("cloudinary", "Cloudinary"),
     backend("imagekit", "ImageKit"),
     backend("protondrive", "Proton Drive"),
+    backend("dosya", "Dosya"),
     RcloneBridgeBackend {
         rclone_type: "gphotos",
         label: None,
@@ -1051,6 +1052,7 @@ const RCLONE_CONSUMED_KEYS: &[(&str, &[&str])] = &[
     ),
     ("imagekit", &["endpoint", "private_key", "public_key"]),
     ("protondrive", &["username"]),
+    ("dosya", &["api_key", "api_url", "workspace_id"]),
     ("filelu", &["port"]),
     ("alias", &["remote"]),
     (
@@ -1189,6 +1191,26 @@ fn kdrive_names_survive_rclone_encoding(path: &str) -> bool {
 /// the default encoding rewrites, or any path under a remote that sets its
 /// own `encoding`, whose rules AeroFTP does not apply.
 fn kdrive_folder_rclone_names_alike(base: Option<&RcloneRemote>, path: &str) -> Result<(), String> {
+    rclone_folder_names_alike(
+        base,
+        path,
+        kdrive_names_survive_rclone_encoding,
+        "kdrive remote sets its own encoding, so AeroFTP cannot tell which kDrive folder the path names",
+        "kdrive folder has a name rclone's encoding writes another way (a space at one end, '.', '..', a backslash, a name not in Unicode NFC, or a control or encoding character), so AeroFTP cannot tell which kDrive folder it names",
+    )
+}
+
+/// Shared folder-path check for rclone remotes whose names AeroFTP compares
+/// literally: the workspace/drive root carries nothing, a remote's own
+/// `encoding` override is refused, and otherwise `names_ok` decides whether
+/// every folder name survives the default encoding.
+fn rclone_folder_names_alike(
+    base: Option<&RcloneRemote>,
+    path: &str,
+    names_ok: fn(&str) -> bool,
+    custom_encoding_reason: &str,
+    renamed_folder_reason: &str,
+) -> Result<(), String> {
     if path.trim_matches('/').is_empty() {
         return Ok(());
     }
@@ -1196,18 +1218,60 @@ fn kdrive_folder_rclone_names_alike(base: Option<&RcloneRemote>, path: &str) -> 
         .and_then(|remote| remote.get("encoding"))
         .is_some_and(|encoding| !encoding.trim().is_empty())
     {
-        return Err(
-            "kdrive remote sets its own encoding, so AeroFTP cannot tell which kDrive folder the path names"
-                .to_string(),
-        );
+        return Err(custom_encoding_reason.to_string());
     }
-    if !kdrive_names_survive_rclone_encoding(path) {
-        return Err(
-            "kdrive folder has a name rclone's encoding writes another way (a space at one end, '.', '..', a backslash, a name not in Unicode NFC, or a control or encoding character), so AeroFTP cannot tell which kDrive folder it names"
-                .to_string(),
-        );
+    if !names_ok(path) {
+        return Err(renamed_folder_reason.to_string());
     }
     Ok(())
+}
+
+/// Whether rclone's dosya backend, with its default encoding (`Display`
+/// (which is `Standard`: NUL, Slash, Ctl, Del, Dot), `BackSlash`,
+/// `SingleQuote`, `DoubleQuote`, `LtGt`, `Ctl`, `LeftSpace`, `RightSpace`,
+/// `InvalidUtf8`), names every folder of `path` as Dosya does. A space at
+/// either end, `.`, `..`, a backslash, a quote, `<` or `>` is written with
+/// another character on the wire, and control pictures, `QuoteRune` and the
+/// fullwidth counterparts get quoted or decoded. Dosya's backend does not
+/// normalize NFC, so non-NFC names that hold none of these pass.
+fn dosya_names_survive_rclone_encoding(path: &str) -> bool {
+    path.split('/').filter(|name| !name.is_empty()).all(|name| {
+        name != "."
+            && name != ".."
+            && !name.starts_with(' ')
+            && !name.ends_with(' ')
+            && !name.chars().any(|c| {
+                c.is_control()
+                    || ('\u{2400}'..='\u{2421}').contains(&c)
+                    || matches!(
+                        c,
+                        '\u{201B}'
+                            | '\u{FF02}'
+                            | '\u{FF07}'
+                            | '\u{FF0E}'
+                            | '\u{FF0F}'
+                            | '\u{FF1C}'
+                            | '\u{FF1E}'
+                            | '\u{FF3C}'
+                            | '\u{FFFD}'
+                            | '\\'
+                            | '\''
+                            | '"'
+                            | '<'
+                            | '>'
+                    )
+            })
+    })
+}
+
+fn dosya_folder_rclone_names_alike(base: Option<&RcloneRemote>, path: &str) -> Result<(), String> {
+    rclone_folder_names_alike(
+        base,
+        path,
+        dosya_names_survive_rclone_encoding,
+        "dosya remote sets its own encoding, so AeroFTP cannot tell which Dosya folder the path names",
+        "dosya folder has a name rclone's encoding writes another way (a space at one end, '.', '..', a backslash, or a quote, angle bracket, control or encoding character), so AeroFTP cannot tell which Dosya folder it names",
+    )
 }
 
 /// Whether an rclone kDrive `endpoint` is the default
@@ -2259,6 +2323,46 @@ fn map_remote(
             })
         }
 
+        // ---- Dosya ----
+        // `api_key` is the dos_ key AeroFTP sends as a Bearer token: rclone
+        // marks it Sensitive, not IsPassword, so it is read as written. The
+        // workspace goes where the connection form keeps it (`bucket`); an
+        // empty one means "the only workspace the key reaches" on both sides.
+        "dosya" => {
+            let api_key = get_plain_secret("api_key")
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| "dosya remote has no api_key".to_string())?;
+            if get_str("api_url")
+                .map(|u| u.trim().trim_end_matches('/'))
+                .is_some_and(|u| !u.is_empty() && u != "https://api.dosya.dev")
+            {
+                return Err(
+                    "dosya remote sets a custom api_url; AeroFTP calls api.dosya.dev only"
+                        .to_string(),
+                );
+            }
+            let workspace = get_str("workspace_id")
+                .map(str::trim)
+                .filter(|w| !w.is_empty());
+            Ok(MappedProfile {
+                protocol: "dosya".to_string(),
+                provider_id: Some("dosya".to_string()),
+                host: crate::providers::dosya::DOSYA_API_HOST.to_string(),
+                port: 443,
+                // The key is the password; the GUI asks every profile for a
+                // user, so the API profiles carry a fixed placeholder.
+                username: "api-key".to_string(),
+                password: Some(api_key),
+                options: workspace.map(|w| serde_json::json!({ "bucket": w })),
+                initial_path: None,
+                oauth_token: None,
+                jotta_refresh: None,
+                proton_session: None,
+                credential_warning: None,
+            })
+        }
+
         // ---- ImageKit ----
         // The URL endpoint becomes the profile's "URL Endpoint ID", which takes
         // the whole URL. The public key AeroFTP does not use is kept, so the
@@ -2656,6 +2760,8 @@ fn apply_rclone_start_folder(
     }
     if mapped.protocol == "kdrive" {
         kdrive_folder_rclone_names_alike(base, rel)?;
+    } else if mapped.protocol == "dosya" {
+        dosya_folder_rclone_names_alike(base, rel)?;
     }
     let options = mapped
         .options
@@ -2842,13 +2948,13 @@ fn map_crypt_remote(
             mapped.initial_path = Some("~".to_string());
         }
     } else if crypt_subpath.is_some() {
-        if mapped.protocol == "kdrive" {
-            kdrive_folder_rclone_names_alike(
-                Some(base_remote),
-                crypt_subpath.as_deref().unwrap_or(""),
-            )
-            .map_err(|e| format!("crypt remote wraps '{base_remote_name}': {e}"))?;
+        let folder = crypt_subpath.as_deref().unwrap_or("");
+        match mapped.protocol.as_str() {
+            "kdrive" => kdrive_folder_rclone_names_alike(Some(base_remote), folder),
+            "dosya" => dosya_folder_rclone_names_alike(Some(base_remote), folder),
+            _ => Ok(()),
         }
+        .map_err(|e| format!("crypt remote wraps '{base_remote_name}': {e}"))?;
         mapped.initial_path = crypt_subpath;
     }
 
@@ -3443,6 +3549,19 @@ pub struct TemplateEngineOutput {
     pub total_blocks: usize,
     pub source_label: String,
     pub capped: bool,
+}
+
+/// The workspace a native Dosya profile names, under any key a surface saves
+/// it with (`bucket` from the form and the rclone import, `workspace_id` or
+/// `workspace` from the CLI options and launch URLs).
+fn dosya_workspace_option(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(str::trim)
+        .find(|w| !w.is_empty())
+        .map(str::to_string)
 }
 
 /// Secret keys read through obscured password decoding for each backend type.
@@ -5655,6 +5774,7 @@ const CLEAR_SECRET_BACKENDS: &[&str] = &[
     "imagekit",
     "cloudinary",
     "drime",
+    "dosya",
 ];
 
 /// The backends whose section carries the profile's user name (`user`,
@@ -7246,6 +7366,19 @@ pub fn export_rclone(
                     body.push_str(&format!("api_secret = {}\n", ini_value(pw)));
                 }
             }
+            "dosya" => {
+                // The dos_ key in clear (rclone reads `api_key` as written),
+                // and the workspace when the profile names one; without it
+                // rclone adopts the only workspace the key reaches, as
+                // AeroFTP does.
+                body.push_str("type = dosya\n");
+                if let Some(pw) = password.filter(|p| !p.is_empty()) {
+                    body.push_str(&format!("api_key = {}\n", ini_value(pw)));
+                }
+                if let Some(workspace) = dosya_workspace_option(options) {
+                    body.push_str(&format!("workspace_id = {}\n", ini_value(&workspace)));
+                }
+            }
             "imagekit" => {
                 body.push_str("type = imagekit\n");
                 body.push_str(&format!(
@@ -7272,12 +7405,16 @@ pub fn export_rclone(
             }
         }
 
-        // A path-rooted profile (sftp/ftp/webdav/kdrive) that starts in a
+        // A path-rooted profile (sftp/ftp/webdav/kdrive/dosya) that starts in a
         // sub-folder: rclone has no "start here" key for these backends, so
         // the folder is carried as an `alias` remote, exactly like a pinned
         // S3 bucket. The alias name is generated, so it yields to every real
-        // profile name; for kDrive it opens the folder under the drive root.
-        if matches!(proto, "sftp" | "ftp" | "ftps" | "webdav" | "kdrive") {
+        // profile name; for kDrive and Dosya it opens under the drive or
+        // workspace root.
+        if matches!(
+            proto,
+            "sftp" | "ftp" | "ftps" | "webdav" | "kdrive" | "dosya"
+        ) {
             // `/` is the root only for sftp, whose remote opens the login
             // folder; ftp and webdav remotes already open at `/`.
             if let Some(path) = options
@@ -7348,6 +7485,16 @@ pub fn export_rclone(
                     outcome.warn(
                         &server.name,
                         "start folder not exported: rclone's kdrive encoding writes one of its folder names another way (a space at one end, '.', '..', a backslash, a name not in Unicode NFC, or a control or encoding character), so the remote opens at the drive root",
+                    );
+                    crypt_folder = Some(alias_path);
+                } else if proto == "dosya" && !dosya_names_survive_rclone_encoding(&alias_path) {
+                    notes.push_str(&format!(
+                        "# start-folder alias for '{}' omitted: rclone's dosya encoding writes one of its folder names another way, so the alias would open another folder\n",
+                        server.name.replace(['\n', '\r'], " "),
+                    ));
+                    outcome.warn(
+                        &server.name,
+                        "start folder not exported: rclone's dosya encoding writes one of its folder names another way (a space at one end, '.', '..', a backslash, or a quote, angle bracket, control or encoding character), so the remote opens at the workspace root",
                     );
                     crypt_folder = Some(alias_path);
                 } else {
@@ -7499,32 +7646,38 @@ pub fn export_rclone(
             }
         });
         let crypt_options = scoped_crypt_options.as_ref().or(options);
-        // rclone's kdrive encoding would wrap another folder than the
-        // overlay's: the overlay is not written.
-        let kdrive_crypt_target = crypt_options
-            .filter(|_| proto == "kdrive")
-            .filter(|o| o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true))
-            .map(|o| {
-                crypt_export_remote_target(
-                    &crypt_base,
-                    &remote_name,
-                    crypt_root,
-                    crypt_folder.as_deref(),
-                    o,
-                )
-            })
-            .filter(|remote| {
-                !kdrive_names_survive_rclone_encoding(remote.split_once(':').map_or("", |(_, p)| p))
-            });
+        // rclone's encoding of kDrive or Dosya names would wrap another folder
+        // than the overlay's: the overlay is not written.
+        type NamesSurvive = fn(&str) -> bool;
+        let renamed_by_rclone: Option<(&str, NamesSurvive)> = match proto {
+            "kdrive" => Some(("kDrive", kdrive_names_survive_rclone_encoding)),
+            "dosya" => Some(("Dosya", dosya_names_survive_rclone_encoding)),
+            _ => None,
+        };
+        let renamed_crypt_target = renamed_by_rclone.and_then(|(service, names_ok)| {
+            crypt_options
+                .filter(|o| o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true))
+                .map(|o| {
+                    crypt_export_remote_target(
+                        &crypt_base,
+                        &remote_name,
+                        crypt_root,
+                        crypt_folder.as_deref(),
+                        o,
+                    )
+                })
+                .filter(|remote| !names_ok(remote.split_once(':').map_or("", |(_, p)| p)))
+                .map(|remote| (service, remote))
+        });
         let crypt_enabled = crypt_options
             .is_some_and(|o| o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true));
-        let crypt = match kdrive_crypt_target {
+        let crypt = match renamed_crypt_target {
             _ if crypt_enabled && crypt_broken => CryptSection::Refused(
                 "its folder holds a line break, which rclone's config cannot hold, so it would wrap another folder"
                     .to_string(),
             ),
-            Some(remote) => CryptSection::Refused(format!(
-                "it would wrap '{remote}', a kDrive folder whose name rclone's kdrive encoding writes another way"
+            Some((service, remote)) => CryptSection::Refused(format!(
+                "it would wrap '{remote}', a {service} folder whose name rclone's {proto} encoding writes another way"
             )),
             None => append_crypt_remote_section(
                 &mut crypt_section,
@@ -12740,6 +12893,182 @@ token = {\"access_token\":\"eyJhbGciOi.x.y\",\"token_type\":\"Bearer\",\"expiry\
         }
     }
 
+    /// rclone's `dosya` backend keeps `api_key` in clear (`Sensitive`, not
+    /// `IsPassword`): an import that revealed it or an export that obscured
+    /// it would hand over a key every call refuses. The workspace travels as
+    /// `workspace_id`, a custom `api_url` is refused, and a remote without a
+    /// workspace stays without one (the provider then adopts the only one).
+    #[test]
+    fn a_native_dosya_remote_round_trips_its_key_in_clear_and_its_workspace() {
+        // A key that also decodes as an obscured value, so a reveal would
+        // change it.
+        let key = "jux3pFx5rDYgmXi0rjy5CWhBCyCRMiJMswW7zVQl";
+        assert!(matches!(reveal_obscured(key), Ok(ref r) if !r.is_empty()));
+        let conf = format!(
+            "[ds]\ntype = dosya\napi_key = {key}\nworkspace_id = ws_team\n\n\
+             [ds-only]\ntype = dosya\napi_key = dos_plain\n\n\
+             [ds-elsewhere]\ntype = dosya\napi_key = dos_x\napi_url = https://staging.example.test/api\n"
+        );
+        let path = tmp_write(
+            &conf,
+            &format!("aeroftp-test-import-dosya-{}.conf", std::process::id()),
+        );
+        let result = import_rclone(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let server = |name: &str| result.servers.iter().find(|s| s.name == name);
+
+        let ds = server("ds").expect("ds imported");
+        assert_eq!(ds.protocol.as_deref(), Some("dosya"));
+        assert_eq!(ds.host, "api.dosya.dev");
+        assert_eq!(ds.port, 443);
+        assert_eq!(ds.username, "api-key");
+        assert_eq!(ds.credential.as_deref(), Some(key));
+        assert_eq!(ds.options, Some(serde_json::json!({ "bucket": "ws_team" })));
+        let only = server("ds-only").expect("ds-only imported");
+        assert_eq!(only.credential.as_deref(), Some("dos_plain"));
+        assert_eq!(only.options, None);
+        assert!(
+            server("ds-elsewhere").is_none(),
+            "a custom api_url must not import as a profile for api.dosya.dev"
+        );
+
+        let servers = vec![api_key_server(
+            "ds",
+            "dosya",
+            "api.dosya.dev",
+            "api-key",
+            ds.options.clone(),
+        )];
+        let passwords: HashMap<String, String> = [("ds".to_string(), key.to_string())].into();
+        let tmp = std::env::temp_dir().join(format!(
+            "aeroftp-test-export-dosya-{}.conf",
+            std::process::id()
+        ));
+        let outcome = export_rclone(&servers, &passwords, &tmp).expect("should export");
+        let written = std::fs::read_to_string(&tmp).expect("read conf");
+        std::fs::remove_file(&tmp).ok();
+        assert_eq!(outcome.exported, 1, "{written}");
+        let section = format!("[ds]\ntype = dosya\napi_key = {key}\nworkspace_id = ws_team\n");
+        assert!(
+            written.contains(&section),
+            "missing:\n{section}\nin:\n{written}"
+        );
+    }
+
+    /// A Dosya start folder is exported as `<name>-path` relative to the
+    /// workspace root and folded back into `/docs` on import; a profile with
+    /// no start folder exports and imports without one.
+    #[test]
+    fn a_native_dosya_start_folder_round_trips_through_rclone_alias() {
+        for (initial, tag) in [(Some("/docs"), "ds-rt-docs"), (None, "ds-rt-root")] {
+            let mut options = Some(serde_json::json!({ "bucket": "ws_team" }));
+            crate::bridge_commands::inject_rclone_path_export_options(
+                &mut options,
+                "dosya",
+                initial,
+            );
+            let servers = vec![api_key_server(
+                "ds",
+                "dosya",
+                "api.dosya.dev",
+                "api-key",
+                options,
+            )];
+            let (outcome, conf) = export_with_passwords(&servers, &[("ds", "dos_plain")], tag);
+            if initial.is_some() {
+                assert_eq!(outcome.exported, 2, "{conf}");
+                assert!(conf.contains("remote = ds:docs\n"), "{conf}");
+            } else {
+                assert_eq!(outcome.exported, 1, "{conf}");
+                assert!(!conf.contains("type = alias"), "{conf}");
+            }
+            assert!(outcome.warnings.is_empty(), "{tag}: {:?}", outcome.warnings);
+            let result = import_text(&conf, tag);
+            assert_eq!(
+                result.servers.len(),
+                1,
+                "{tag}: alias folds into its base profile: {conf}"
+            );
+            let ds = imported(&result, "ds");
+            assert_eq!(ds.protocol.as_deref(), Some("dosya"));
+            assert_eq!(ds.initial_path.as_deref(), initial, "{tag}");
+            assert_eq!(ds.credential.as_deref(), Some("dos_plain"));
+            assert_eq!(
+                ds.options
+                    .as_ref()
+                    .and_then(|o| o.get("bucket"))
+                    .and_then(|b| b.as_str()),
+                Some("ws_team"),
+                "{tag}"
+            );
+        }
+    }
+
+    /// `team<archive>` or a single quote in a Dosya alias path is written by
+    /// rclone's default encoding as `＜`/`＇` on the server, so the alias is
+    /// refused instead of opening another folder; ordinary names import, and
+    /// a custom `encoding` on the base remote refuses the path too.
+    #[test]
+    fn dosya_alias_into_a_folder_rclone_renames_is_refused() {
+        let base = "[ds]\ntype = dosya\napi_key = dos_plain\nworkspace_id = ws_team\n";
+        let conf = format!(
+            "{base}\n[angle]\ntype = alias\nremote = ds:team<archive>\n\n\
+             [quote]\ntype = alias\nremote = ds:team'archive\n\n\
+             [plain]\ntype = alias\nremote = ds:team/docs\n\n\
+             [ds-enc]\ntype = dosya\napi_key = dos_plain\nencoding = Slash\n\n\
+             [custom-enc]\ntype = alias\nremote = ds-enc:team/docs\n"
+        );
+        let result = import_text(&conf, "dosya-alias-encoding");
+        for refused in ["angle", "quote", "custom-enc"] {
+            assert!(
+                skip_reason(&result, refused).contains("encoding"),
+                "{refused}: {:?}",
+                result.skipped
+            );
+        }
+        let plain = imported(&result, "plain");
+        assert_eq!(plain.initial_path.as_deref(), Some("/team/docs"));
+        assert_eq!(plain.protocol.as_deref(), Some("dosya"));
+        assert_eq!(
+            plain
+                .options
+                .as_ref()
+                .and_then(|o| o.get("bucket"))
+                .and_then(|b| b.as_str()),
+            Some("ws_team")
+        );
+    }
+
+    /// Exporting a Dosya start folder rclone's default encoding renames leaves
+    /// the start folder out with a warning instead of writing an alias that
+    /// opens a different folder; a normal start folder exports cleanly.
+    #[test]
+    fn dosya_start_folder_rclone_would_rename_is_reported_not_aliased() {
+        let mut options = Some(serde_json::json!({ "bucket": "ws_team" }));
+        crate::bridge_commands::inject_rclone_path_export_options(
+            &mut options,
+            "dosya",
+            Some("/team<archive>"),
+        );
+        let servers = vec![api_key_server(
+            "ds",
+            "dosya",
+            "api.dosya.dev",
+            "api-key",
+            options,
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("ds", "dos_plain")], "ds-angle-export");
+        assert_eq!(outcome.exported, 1, "{conf}");
+        assert!(!conf.contains("type = alias"), "{conf}");
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].reason.contains("dosya encoding"),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
     /// Written by the real rclone binary (`rclone config create`, v1.75.1),
     /// which stores all three backends' keys plain. The keys decode as
     /// obscured values, so a reveal anywhere on this path would change them.
@@ -13532,6 +13861,53 @@ private_key = k
             "{:?}",
             result.skipped
         );
+    }
+
+    /// The same for Dosya, whose encoding also writes quotes and angle
+    /// brackets another way. An overlay over a plain name goes both ways.
+    #[test]
+    fn dosya_crypt_over_a_folder_rclone_renames_is_refused_both_ways() {
+        for (folder, kept) in [("team's vault", false), ("vault", true)] {
+            let options = serde_json::json!({
+                "bucket": "ws_team",
+                "rcloneCryptEnabled": true,
+                "rcloneCryptOverlayScope": format!("/{folder}"),
+                "rcloneCryptPassword": "synthetic-crypt-secret",
+            });
+            let servers = vec![api_key_server(
+                "ds",
+                "dosya",
+                "api.dosya.dev",
+                "api-key",
+                Some(options),
+            )];
+            let (outcome, conf) =
+                export_with_passwords(&servers, &[("ds", "dos_plain")], "ds-crypt");
+            assert_eq!(conf.contains("type = crypt"), kept, "{folder}: {conf}");
+            assert_eq!(
+                outcome
+                    .skipped
+                    .iter()
+                    .any(|s| s.name == "ds" && s.reason.contains("dosya encoding")),
+                !kept,
+                "{folder}: {:?}",
+                outcome.skipped
+            );
+            let conf = format!(
+                "[ds]\ntype = dosya\napi_key = dos_plain\nworkspace_id = ws_team\n\n\
+                 [sec]\ntype = crypt\nremote = ds:{folder}\n"
+            );
+            let result = import_text(&conf, "ds-crypt-import");
+            assert_eq!(
+                result.servers.iter().any(|s| s.name == "sec"),
+                kept,
+                "{folder}: {:?}",
+                result.skipped
+            );
+            if !kept {
+                assert!(skip_reason(&result, "sec").contains("encoding"));
+            }
+        }
     }
 
     /// A start folder travels as a generated `<name>-path` alias over the
@@ -18969,6 +19345,13 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                 ))
                 .ok()
                 .map(|c| c.bucket),
+                // The form keeps the workspace in `bucket`.
+                "dosya" => crate::providers::dosya::DosyaConfig::from_provider_config(&config(
+                    ProviderType::Dosya,
+                    "bucket",
+                ))
+                .ok()
+                .and_then(|c| c.workspace_id),
                 _ => None,
             }
         };

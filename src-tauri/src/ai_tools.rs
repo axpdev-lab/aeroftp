@@ -2175,6 +2175,7 @@ pub(crate) fn agent_provider_type(protocol: &str) -> Option<crate::providers::Pr
         "opendrive" => ProviderType::OpenDrive,
         "yandexdisk" => ProviderType::YandexDisk,
         "twake" => ProviderType::Twake,
+        "dosya" => ProviderType::Dosya,
         _ => return None,
     })
 }

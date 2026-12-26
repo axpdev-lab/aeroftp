@@ -379,7 +379,20 @@ const NATIVE_API_PROTOCOLS: &[&str] = &[
     "jottacloud",
     "github",
     "gitlab",
+    "dosya",
 ];
+
+/// The workspace a native Dosya profile reads: `workspace_id` or `workspace`
+/// (CLI options, launch URLs), or `bucket` (the connection form and the rclone
+/// import). Workspace ids are global (`ws_...`).
+fn dosya_workspace(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(|w| w.trim().to_ascii_lowercase())
+        .find(|w| !w.is_empty())
+}
 
 /// True when `proto` is a provider's native REST API protocol (Koofr, kDrive,
 /// MEGA, Filen, …) rather than a generic transport (webdav / s3 / ftp / sftp) or
@@ -914,6 +927,20 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     if proto == "aerocloud" {
         // AeroCloud profiles always represent a single logical drive per id.
         return format!("aerocloud:{}", profile.id);
+    }
+
+    // Native Dosya signs in with a dos_ API key alone: the profile holds no
+    // user, and the key is in the vault, out of a profile's reach. The
+    // workspace is what the quota belongs to, so two profiles on one
+    // workspace (two keys of it) are one drive; with none saved the key
+    // picks the only workspace it reaches, which a profile cannot tell, so
+    // it stays its own. Not the email family of WebDAV and SFTP: a native
+    // profile has no email to join it on.
+    if proto == "dosya" {
+        return match dosya_workspace(profile.options) {
+            Some(workspace) => format!("api:dosya:{workspace}"),
+            None => format!("id:{}", profile.id),
+        };
     }
 
     if NATIVE_API_PROTOCOLS.contains(&proto) {
@@ -3042,6 +3069,40 @@ mod tests {
                 options: None,
             };
             assert_eq!(dedup_key(&view), case["key"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The same cases as `storageDedup.test.ts`: two keys of one workspace are
+    /// one drive, wherever the profile keeps the workspace, and a profile that
+    /// names none joins no other.
+    #[test]
+    fn native_dosya_profiles_key_by_their_workspace() {
+        for (options, key) in [
+            (
+                serde_json::json!({ "workspace_id": "WS_1", "bucket": "ws_old" }),
+                "api:dosya:ws_1",
+            ),
+            (
+                serde_json::json!({ "workspace": " ws_1 " }),
+                "api:dosya:ws_1",
+            ),
+            (serde_json::json!({ "bucket": "ws_1" }), "api:dosya:ws_1"),
+            (serde_json::json!({ "bucket": "ws_2" }), "api:dosya:ws_2"),
+            (serde_json::json!({ "bucket": "  " }), "id:p1"),
+            (serde_json::Value::Null, "id:p1"),
+        ] {
+            let mut view = p(
+                "p1",
+                "dosya",
+                Some("dosya"),
+                "api.dosya.dev",
+                443,
+                "api-key",
+                None,
+                None,
+            );
+            view.options = Some(&options);
+            assert_eq!(dedup_key(&view), key, "{options}");
         }
     }
 }
