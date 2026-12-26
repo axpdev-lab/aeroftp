@@ -7,7 +7,7 @@
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::AppHandle;
@@ -602,6 +602,31 @@ pub async fn ai_chat_stream(
     ai_chat_stream_with_sink(&sink, request, &stream_id).await
 }
 
+/// Holds back an answer whose calls could not go back with their results: once
+/// they have run, the next request would be refused and the results lost.
+struct TurnGate<'a> {
+    sink: &'a dyn EventSink,
+    request: &'a AIRequest,
+    refused: Mutex<Option<String>>,
+}
+
+impl EventSink for TurnGate<'_> {
+    fn emit_stream_chunk(&self, stream_id: &str, chunk: &StreamChunk) {
+        match crate::ai_native::fits_history(self.request, chunk.native_turn.as_ref()) {
+            Ok(()) => self.sink.emit_stream_chunk(stream_id, chunk),
+            Err(error) => *self.refused.lock().unwrap() = Some(error.to_string()),
+        }
+    }
+
+    fn emit_tool_progress(&self, progress: &crate::ai_core::ToolProgress) {
+        self.sink.emit_tool_progress(progress);
+    }
+
+    fn emit_app_control(&self, event_name: &str, payload: &serde_json::Value) {
+        self.sink.emit_app_control(event_name, payload);
+    }
+}
+
 /// Backend-agnostic streaming: works with any EventSink (GUI or CLI).
 pub async fn ai_chat_stream_with_sink(
     sink: &dyn EventSink,
@@ -630,6 +655,13 @@ pub async fn ai_chat_stream_with_sink(
     request.thinking_budget = request.thinking_budget.map(|v| v.clamp(0, 128_000));
 
     let client = &*AI_STREAM_CLIENT;
+    let out = sink;
+    let gate = TurnGate {
+        sink,
+        request: &request,
+        refused: Mutex::new(None),
+    };
+    let sink = &gate;
 
     let result = if crate::ai_native::modern_anthropic(&request)
         || crate::ai_native::modern_chat(&request)
@@ -657,12 +689,13 @@ pub async fn ai_chat_stream_with_sink(
     // Deregister stream
     drop(registration);
 
-    match result {
+    let refused = gate.refused.lock().unwrap().take();
+    match result.and_then(|()| refused.map_or(Ok(()), |error| Err(error.into()))) {
         Ok(()) => Ok(()),
         Err(e) => {
             // The provider's words can repeat the key.
             let safe_msg = provider_error_text(&e.to_string(), request.api_key.as_deref(), 2000);
-            sink.emit_stream_chunk(
+            out.emit_stream_chunk(
                 stream_id,
                 &StreamChunk {
                     native_turn: None,
@@ -861,75 +894,204 @@ fn finished_calls<'a>(
         .map(Some)
 }
 
-/// Whether a piece without a place starts another call than `kept`: it has an id
-/// and a name of its own, and `kept` has all its arguments. The id alone does
-/// not say it, because a server can give every piece of one call another; nor
-/// does the same name again with nothing else, which can be the last piece.
-fn starts_another_call(kept: &PartialToolCall, piece: &serde_json::Value) -> bool {
-    let id = piece["id"].as_str().unwrap_or_default();
-    let name = piece["function"]["name"].as_str().unwrap_or_default();
-    if id.is_empty() || name.is_empty() || kept.id.is_empty() || id == kept.id {
-        return false;
-    }
-    let sent = crate::ai_native::arguments_text(name, "", &piece["function"]["arguments"]);
-    if name == kept.name && sent.is_ok_and(|text| text.trim().is_empty()) {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Map<_, serde_json::Value>>(&kept.arguments)
-        .is_ok_and(|fields| !fields.is_empty())
-}
+/// The pieces of the tool calls of a Chat Completions stream, one list for each
+/// delta. They are put together once the reply is over: a piece without a place
+/// can be told only by what comes after it.
+type CallPieces = Vec<Vec<serde_json::Value>>;
 
-/// Writes in each piece without a place the place of its call: the one it has in
-/// the piece, unless another call is there already. `moved` keeps the places
-/// given instead, for the pieces that follow.
-fn place_calls(
-    calls: &BTreeMap<u64, PartialToolCall>,
-    moved: &mut BTreeMap<u64, u64>,
-    parsed: &mut serde_json::Value,
-) {
-    let pieces = parsed
-        .pointer_mut("/choices/0/delta/tool_calls")
-        .and_then(serde_json::Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for (position, piece) in (0..).zip(pieces) {
-        if piece["index"].is_u64() || crate::ai_native::empty_call(piece) {
-            continue;
-        }
-        let mut place = moved.get(&position).copied().unwrap_or(position);
-        let taken = match calls.get(&place) {
-            Some(kept) => starts_another_call(kept, piece),
-            // After a call that was given a place, in the order they come.
-            None => !moved.is_empty(),
-        };
-        if taken {
-            let known = calls
-                .iter()
-                .find(|(_, call)| !call.id.is_empty() && piece["id"] == call.id.as_str());
-            // Past the places servers write, so none is taken twice.
-            let last = calls.keys().chain(moved.values()).max().copied();
-            place = match known {
-                Some((place, _)) => *place,
-                None => last.unwrap_or(0).max(u32::MAX.into()).saturating_add(1),
-            };
-            moved.insert(position, place);
-        }
-        if let Some(fields) = piece.as_object_mut() {
-            fields.insert("index".into(), place.into());
-        }
+/// Sets the pieces of `parsed` aside.
+fn keep_pieces(pieces: &mut CallPieces, parsed: &mut serde_json::Value) {
+    let calls = parsed.pointer_mut("/choices/0/delta/tool_calls");
+    if let Some(calls) = calls.and_then(serde_json::Value::as_array_mut) {
+        pieces.push(std::mem::take(calls));
     }
 }
 
-/// Adds a piece of a Chat Completions reply to the calls it belongs to. A reply
-/// the user stopped runs none, so what is wrong in its calls is no error.
-fn add_calls(
-    calls: &mut BTreeMap<u64, PartialToolCall>,
-    delta: &serde_json::Value,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
+/// A call as [`place_calls`] finds it out, piece by piece.
+#[derive(Default)]
+struct FoundCall {
+    name: String,
+    arguments: String,
+    /// Every id its pieces had.
+    ids: Vec<String>,
+}
+
+/// Writes in every piece the place of its call, when a server left out any.
+///
+/// An id is the id of one call, unless the server shows that it gives one to
+/// every piece: none comes back, and one is on a piece that is no call alone.
+/// What can be read as one call and as two is an error, so nothing runs.
+fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
+    use crate::ai_native::{arguments_text, empty_call, whole_arguments};
+    let id_of = |piece: &serde_json::Value| piece["id"].as_str().unwrap_or_default().to_owned();
+    let name_of = |piece: &serde_json::Value| {
+        let name = piece["function"]["name"].as_str();
+        name.unwrap_or_default().to_owned()
+    };
+    // What cannot be read is an error later, in `add_calls`.
+    let text_of = |piece: &serde_json::Value| {
+        let sent = &piece["function"]["arguments"];
+        let text = arguments_text("", "", sent).unwrap_or_else(|_| sent.to_string());
+        Some(text).filter(|text| !text.trim().is_empty())
+    };
+    let whole = |text: &str| whole_arguments("a tool", text).is_ok();
+
+    let said = || deltas.iter().flatten().filter(|piece| !empty_call(piece));
+    let (placed, unplaced): (Vec<_>, Vec<_>) = said().partition(|piece| piece["index"].is_u64());
+    if unplaced.is_empty() {
         return Ok(());
     }
+    let ids = |pieces: &[&serde_json::Value]| {
+        let ids = pieces.iter().map(|piece| id_of(piece));
+        ids.filter(|id| !id.is_empty()).collect::<BTreeSet<_>>()
+    };
+    let (placed_ids, unplaced_ids) = (ids(&placed), ids(&unplaced));
+    // A server can leave out the place when it is zero.
+    let leaves_out_zero = !placed.is_empty()
+        && placed.iter().all(|piece| piece["index"] != 0)
+        && unplaced_ids.len() <= 1
+        && unplaced_ids.is_disjoint(&placed_ids);
+    if leaves_out_zero {
+        let pieces = deltas.iter_mut().flatten();
+        for piece in pieces.filter(|piece| !empty_call(piece) && !piece["index"].is_u64()) {
+            piece["index"] = 0.into();
+        }
+        return Ok(());
+    }
+    // Every id but the first piece's own is on its own piece when it changes
+    // with each, and then no piece is without one.
+    let returns = {
+        let mut seen = BTreeSet::new();
+        let every = said().map(id_of).filter(|id| !id.is_empty());
+        every.fold(false, |back, id| !seen.insert(id) || back)
+            || unplaced
+                .iter()
+                .skip(1)
+                .any(|piece| id_of(piece).is_empty() && text_of(piece).is_some())
+    };
+    let changes = !returns
+        && unplaced.iter().any(|piece| {
+            !id_of(piece).is_empty()
+                && (name_of(piece).is_empty() || text_of(piece).is_some_and(|text| !whole(&text)))
+        });
+
+    let mut calls: Vec<FoundCall> = Vec::new();
+    let mut by_index = BTreeMap::new();
+    // The calls of the last delta, by their position in it.
+    let mut last: Vec<Option<usize>> = Vec::new();
+    for delta in deltas.iter_mut() {
+        let (pieces, known) = (delta.len(), calls.len());
+        let mut here = Vec::with_capacity(pieces);
+        for (position, piece) in delta.iter_mut().enumerate() {
+            // The call this position goes on with, unless more than one could be.
+            let next = if last.len() == pieces {
+                last[position]
+            } else if known == pieces {
+                Some(position)
+            } else if last.len() < pieces {
+                last.get(position).copied().flatten()
+            } else {
+                None
+            };
+            if empty_call(piece) {
+                here.push(next);
+                continue;
+            }
+            let unclear = last.len() > pieces && known != pieces;
+            let (id, name, text) = (id_of(piece), name_of(piece), text_of(piece));
+            let undecided = || {
+                let tool = if name.is_empty() { "a tool" } else { &name };
+                Err(format!(
+                    "The calls to {tool} cannot be told apart, so none was run."
+                ))
+            };
+            let same_id = calls
+                .iter()
+                .position(|call| !id.is_empty() && call.ids.contains(&id));
+            let place = if let Some(index) = piece["index"].as_u64() {
+                let taken = |place: &usize| by_index.values().any(|used| used == place);
+                let place = same_id.or(by_index.get(&index).copied()).or_else(|| {
+                    let place = usize::try_from(index).ok()?;
+                    Some(place).filter(|place| *place < calls.len() && !taken(place))
+                });
+                by_index.insert(index, place.unwrap_or(calls.len()));
+                place
+            } else if same_id.is_some() {
+                same_id
+            } else if id.is_empty() || name.is_empty() {
+                // Nothing says that it is another call.
+                if unclear && (text.is_some() || !name.is_empty()) {
+                    return undecided();
+                }
+                next.or(if unclear { last[position] } else { None })
+            } else {
+                let near = if unclear {
+                    last.iter().flatten().copied().collect()
+                } else {
+                    Vec::from_iter(next)
+                };
+                let same_tool = |place: &usize| {
+                    let call: &FoundCall = &calls[*place];
+                    call.name.is_empty() || call.name == name
+                };
+                let same: Vec<usize> = near.into_iter().filter(same_tool).collect();
+                let filled = |place: &usize| !calls[*place].arguments.is_empty();
+                match same[..] {
+                    [] => None,
+                    [one] if calls[one].ids.is_empty() => Some(one),
+                    _ if returns => None,
+                    [one] if changes => {
+                        let over = text.is_some() && filled(&one) && whole(&calls[one].arguments);
+                        Some(one).filter(|_| !over)
+                    }
+                    _ if !changes && text.is_some() && same.iter().all(filled) => None,
+                    _ => return undecided(),
+                }
+            };
+            let place = place.unwrap_or(calls.len());
+            if place == calls.len() {
+                calls.push(FoundCall::default());
+            }
+            let call = &mut calls[place];
+            if !id.is_empty() {
+                call.ids.push(id);
+            }
+            if !name.is_empty() {
+                call.name = name;
+            }
+            call.arguments += &text.unwrap_or_default();
+            piece["index"] = place.into();
+            here.push(Some(place));
+        }
+        last = here;
+    }
+    Ok(())
+}
+
+/// The calls of a reply that is over, and `turn` with their pieces. A reply the
+/// user stopped runs none, so what is wrong in its calls is no error.
+fn joined_calls(
+    pieces: &mut CallPieces,
+    turn: &mut crate::ai_native::ChatTurn,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<AIToolCall>>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    place_calls(pieces)?;
+    let mut calls = BTreeMap::new();
+    for delta in pieces.iter() {
+        turn.add_calls(delta);
+        add_calls(&mut calls, delta)?;
+    }
+    finished_calls(calls.values(), cancel)
+}
+
+/// Adds the pieces of a delta to the calls they belong to.
+fn add_calls(
+    calls: &mut BTreeMap<u64, PartialToolCall>,
+    delta: &[serde_json::Value],
+) -> Result<(), String> {
     for (place, piece) in crate::ai_native::call_places(delta) {
         let call = calls.entry(place).or_default();
         // Another id is another call, also when its arguments are the same.
@@ -1159,8 +1321,7 @@ async fn stream_openai(
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
-    let mut accumulated_tool_calls = BTreeMap::new();
-    let mut moved_calls = BTreeMap::new();
+    let mut pieces = CallPieces::new();
     let mut done_emitted = false;
     let mut ended = false;
     let mut had_reasoning = false;
@@ -1216,7 +1377,7 @@ async fn stream_openai(
                             },
                         );
                     }
-                    let mut tool_calls = finished_calls(accumulated_tool_calls.values(), cancel)?;
+                    let mut tool_calls = joined_calls(&mut pieces, &mut turn, cancel)?;
                     sink.emit_stream_chunk(
                         stream_id,
                         &StreamChunk {
@@ -1241,13 +1402,8 @@ async fn stream_openai(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
-                    place_calls(&accumulated_tool_calls, &mut moved_calls, &mut parsed);
+                    keep_pieces(&mut pieces, &mut parsed);
                     turn.add_delta(&parsed["choices"][0]["delta"]);
-                    add_calls(
-                        &mut accumulated_tool_calls,
-                        &parsed["choices"][0]["delta"],
-                        cancel,
-                    )?;
                     // Extract usage from the final chunk (requires stream_options.include_usage)
                     if let Some(usage) = parsed.get("usage") {
                         if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
@@ -1317,13 +1473,8 @@ async fn stream_openai(
         } else if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
-                place_calls(&accumulated_tool_calls, &mut moved_calls, &mut parsed);
+                keep_pieces(&mut pieces, &mut parsed);
                 turn.add_delta(&parsed["choices"][0]["delta"]);
-                add_calls(
-                    &mut accumulated_tool_calls,
-                    &parsed["choices"][0]["delta"],
-                    cancel,
-                )?;
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         sink.emit_stream_chunk(
@@ -1369,7 +1520,7 @@ async fn stream_openai(
                 },
             );
         }
-        let mut tool_calls = finished_calls(accumulated_tool_calls.values(), cancel)?;
+        let mut tool_calls = joined_calls(&mut pieces, &mut turn, cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
@@ -1509,6 +1660,7 @@ async fn stream_anthropic(
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
     let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+    let mut opened_with = serde_json::Value::Null;
     let mut current_tool_index: Option<usize> = None;
     let mut input_tokens: Option<u32> = None;
     let mut output_tokens: Option<u32> = None;
@@ -1561,6 +1713,7 @@ async fn stream_anthropic(
                     match event_type {
                         "content_block_start" => {
                             let block = &event["content_block"];
+                            opened_with = block["input"].clone();
                             match block["type"].as_str() {
                                 Some("tool_use") => {
                                     tool_calls.push(PartialToolCall {
@@ -1667,7 +1820,13 @@ async fn stream_anthropic(
                                 );
                                 is_thinking = false;
                             }
-                            current_tool_index = None;
+                            // A server can write them whole where the call opens.
+                            let call = current_tool_index.take().map(|at| &mut tool_calls[at]);
+                            if let Some(call) = call.filter(|call| call.arguments.trim().is_empty())
+                            {
+                                call.arguments =
+                                    crate::ai_native::arguments_text(&call.name, "", &opened_with)?;
+                            }
                         }
                         "message_delta" => {
                             ended |= says_finished(&event["delta"]["stop_reason"]);

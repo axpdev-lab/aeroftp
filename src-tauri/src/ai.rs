@@ -1123,13 +1123,20 @@ mod openai_compat {
             )));
         }
 
-        let openai_response: OpenAIResponse = serde_json::from_str(&body).map_err(|e| {
+        let unreadable = |e: serde_json::Error| {
             AIError::InvalidResponse(format!(
                 "JSON parse error: {}: body: {}",
                 e,
                 provider_error_text(&body, request.api_key.as_deref(), 200)
             ))
-        })?;
+        };
+        let mut whole: serde_json::Value = serde_json::from_str(&body).map_err(unreadable)?;
+        // A call that says nothing lacks the fields the others must have.
+        let calls = whole.pointer_mut("/choices/0/message/tool_calls");
+        if let Some(calls) = calls.and_then(serde_json::Value::as_array_mut) {
+            calls.retain(|call| !crate::ai_native::empty_call(call));
+        }
+        let openai_response = OpenAIResponse::deserialize(&whole).map_err(unreadable)?;
 
         if let Some(error) = openai_response.error {
             return Err(AIError::Api(error.message));
@@ -1141,17 +1148,13 @@ mod openai_compat {
             .ok_or_else(|| AIError::InvalidResponse("No choices in response".to_string()))?;
 
         // Parse native tool calls if present
-        let whole: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        let whole = &whole["choices"][0]["message"];
         let mut tool_calls = choice
             .message
             .tool_calls
             .map(|calls| {
                 calls
                     .into_iter()
-                    .zip(whole["tool_calls"].as_array().into_iter().flatten())
-                    .filter(|(_, call)| !crate::ai_native::empty_call(call))
-                    .map(|(call, _)| {
+                    .map(|call| {
                         let (name, sent) = (call.function.name, call.function.arguments);
                         let raw = crate::ai_native::arguments_text(&name, "", &sent)?;
                         crate::ai_native::whole_arguments(&name, &raw).map(|arguments| AIToolCall {
@@ -1165,7 +1168,7 @@ mod openai_compat {
             .transpose()
             .map_err(AIError::InvalidResponse)?;
         let mut turn = crate::ai_native::ChatTurn::default();
-        turn.add_whole(whole);
+        turn.add_whole(&whole["choices"][0]["message"]);
 
         Ok(AIResponse {
             native_turn: turn.finish(request, tool_calls.as_mut()),
@@ -1342,6 +1345,10 @@ mod anthropic {
             .await?;
 
         let mut whole: serde_json::Value = response.json().await?;
+        let blocks = whole["content"].as_array_mut().into_iter().flatten();
+        for block in blocks.filter(|block| block["type"] == "tool_use") {
+            crate::ai_native::claude_input(block, "").map_err(AIError::InvalidResponse)?;
+        }
         let anthropic_response = AnthropicResponse::deserialize(&whole)
             .map_err(|e| AIError::InvalidResponse(format!("JSON parse error: {e}")))?;
 
@@ -1569,6 +1576,12 @@ pub async fn call_ai(request: AIRequest) -> Result<AIResponse, AIError> {
 }
 
 async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
+    let answer = call_adapter(&mut request).await?;
+    crate::ai_native::fits_history(&request, answer.native_turn.as_ref())?;
+    Ok(answer)
+}
+
+async fn call_adapter(request: &mut AIRequest) -> Result<AIResponse, AIError> {
     // Clamp top_p to [0.0, 1.0], top_k to [1, 500], and thinking_budget to [0, 128000]
     request.top_p = request.top_p.map(|v| v.clamp(0.0, 1.0));
     request.top_k = request.top_k.map(|v| v.clamp(1, 500));
@@ -1576,21 +1589,21 @@ async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
 
     validate_provider_endpoint(&request.provider_type, &request.base_url)?;
     request.base_url = provider_base_url(&request.provider_type, &request.base_url);
-    crate::ai_native::validate_history(&request)?;
+    crate::ai_native::validate_history(request)?;
     let client = &*AI_REPLY_CLIENT;
-    if crate::ai_native::modern_anthropic(&request) || crate::ai_native::modern_chat(&request) {
-        return crate::ai_native::call(client, &request).await;
+    if crate::ai_native::modern_anthropic(request) || crate::ai_native::modern_chat(request) {
+        return crate::ai_native::call(client, request).await;
     }
 
     match request.provider_type {
-        AIProviderType::Google => gemini::call(client, &request).await,
-        AIProviderType::Anthropic => anthropic::call(client, &request).await,
+        AIProviderType::Google => gemini::call(client, request).await,
+        AIProviderType::Anthropic => anthropic::call(client, request).await,
         AIProviderType::OpenAI if request.use_responses_api.unwrap_or(false) => {
-            crate::openai_responses::call(client, &request).await
+            crate::openai_responses::call(client, request).await
         }
-        AIProviderType::Ollama => crate::ai_ollama::call(client, &request).await,
+        AIProviderType::Ollama => crate::ai_ollama::call(client, request).await,
         // OpenAI-compatible providers: OpenAI, xAI, OpenRouter, Kimi, Qwen, DeepSeek, Custom
-        _ => openai_compat::call(client, &request, "/chat/completions").await,
+        _ => openai_compat::call(client, request, "/chat/completions").await,
     }
 }
 

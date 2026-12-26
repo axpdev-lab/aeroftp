@@ -138,6 +138,26 @@ pub(crate) fn replay<'a>(request: &AIRequest, turn: &'a NativeTurn) -> Result<&'
     Ok(&turn.payload)
 }
 
+/// The most the native turns of a history can weigh together.
+const HISTORY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// An error when `turn` could not go back with the turns before it: its calls
+/// must not run, because their results could not be sent.
+pub(crate) fn fits_history(request: &AIRequest, turn: Option<&NativeTurn>) -> Result<(), AIError> {
+    let Some(turn) = turn else { return Ok(()) };
+    let before = request
+        .messages
+        .iter()
+        .filter_map(|m| m.native_turn.as_ref());
+    let weight = |turn: &NativeTurn| turn.payload.to_string().len();
+    if before.map(weight).sum::<usize>() + weight(turn) > HISTORY_LIMIT {
+        return Err(invalid(
+            "The answers of this turn are over 16 MiB together and could not be sent back, so the last calls were not run",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
     let mut size = 0;
     let mut pending = std::collections::BTreeSet::new();
@@ -196,7 +216,7 @@ pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
                 }
             }
             size += payload.to_string().len();
-            if size > 16 * 1024 * 1024 {
+            if size > HISTORY_LIMIT {
                 return Err(invalid("Native foreground history exceeds 16 MiB"));
             }
         } else if native_seen {
@@ -686,14 +706,10 @@ pub(crate) struct ChatTurn {
     calls: std::collections::BTreeMap<u64, Value>,
 }
 
-/// The calls in a piece of a stream, each with its place among all of them: the
-/// one it says, else the one it has in the piece.
-pub(crate) fn call_places(delta: &Value) -> impl Iterator<Item = (u64, &Value)> {
-    let calls = delta["tool_calls"].as_array().into_iter().flatten();
-    (0..)
-        .zip(calls)
-        .map(|(position, call)| (call["index"].as_u64().unwrap_or(position), call))
-        .filter(|(_, call)| !empty_call(call))
+/// The pieces of a delta that say something, each with the place of its call.
+pub(crate) fn call_places(delta: &[Value]) -> impl Iterator<Item = (u64, &Value)> {
+    let said = delta.iter().filter(|call| !empty_call(call));
+    said.filter_map(|call| Some((call["index"].as_u64()?, call)))
 }
 
 /// Whether a call, or a piece of one, says nothing but its place.
@@ -713,9 +729,14 @@ fn join_detail(details: &mut Vec<Value>, piece: &Value) {
         Some("reasoning.summary") => "summary",
         _ => return details.push(piece.clone()),
     };
+    // Two blocks can follow each other: another id or index is another block.
+    let differs = |last: &Value, field: &str| {
+        !last[field].is_null() && !piece[field].is_null() && last[field] != piece[field]
+    };
     let open = |last: &&mut Value| {
         let signature = last["signature"].as_str().unwrap_or_default();
-        last["type"] == piece["type"] && signature.is_empty()
+        let another = differs(last, "id") || differs(last, "index");
+        last["type"] == piece["type"] && signature.is_empty() && !another
     };
     let Some(last) = details.last_mut().filter(open) else {
         return details.push(piece.clone());
@@ -754,6 +775,11 @@ impl ChatTurn {
         for piece in details.into_iter().flatten() {
             join_detail(&mut self.details, piece);
         }
+    }
+
+    /// The pieces of the calls of a delta, which [`add_delta`](Self::add_delta)
+    /// leaves out: their places are known once the reply is over.
+    pub(crate) fn add_calls(&mut self, delta: &[Value]) {
         call_places(delta).for_each(|(place, call)| self.add_call(place, call));
     }
 
@@ -900,6 +926,19 @@ pub(crate) fn gemini_turn(
     let ids: Vec<Value> = calls.iter().map(|call| json!({"id":call.id})).collect();
     let turn = capture(request, json!({"parts":parts,"tool_calls":ids}));
     (Some(calls), turn)
+}
+
+/// Writes the arguments of a call of Claude as the object its tool runs with:
+/// those `streamed`, else those of the block.
+pub(crate) fn claude_input(block: &mut Value, streamed: &str) -> Result<(), String> {
+    let tool = tool_name(block);
+    let input = if streamed.trim().is_empty() {
+        arguments_text(&tool, "", &block["input"])?
+    } else {
+        streamed.to_owned()
+    };
+    block["input"] = whole_arguments(&tool, &input)?;
+    Ok(())
 }
 
 /// The answer of an older Claude model, which `ai` and `ai_stream` read on their
@@ -1373,14 +1412,12 @@ impl StreamState {
                     if !self.open_blocks.remove(&index) {
                         return Err("Content block stopped without start".into());
                     }
-                    if let Some(input) = self.partial_json.remove(&index) {
-                        let block = self.blocks.get_mut(&index).ok_or("Missing tool block")?;
-                        // A call without arguments streams one empty delta.
-                        match tool_arguments(&input) {
-                            Some(arguments) => block["input"] = arguments,
-                            // Why they are not whole comes later, in the stop reason.
-                            None => self.cut_tool = Some(tool_name(block)),
-                        }
+                    let input = self.partial_json.remove(&index).unwrap_or_default();
+                    let block = self.blocks.get_mut(&index).ok_or("Missing tool block")?;
+                    // What goes back is what the tool runs with. Why it is not
+                    // whole comes later, in the stop reason.
+                    if block["type"] == "tool_use" && claude_input(block, &input).is_err() {
+                        self.cut_tool = Some(tool_name(block));
                     }
                 }
                 "message_delta" => {
