@@ -2581,21 +2581,36 @@ fn install_autostart_platform(
     start_now: bool,
 ) -> Result<(), String> {
     let slot = unique_autostart_slot_key(&cfg.id);
-    let path = unit_path_for_slot(&slot);
+    install_systemd_unit(
+        &unit_path_for_slot(&slot),
+        &format!("aeroftp-mount-{slot}.service"),
+        &render_systemd_unit(cli, cfg),
+        start_now,
+        run_systemctl,
+    )
+}
+
+/// Write `unit` to `path` and enable it; `systemctl` runs the command.
+#[cfg(target_os = "linux")]
+fn install_systemd_unit(
+    path: &Path,
+    unit_name: &str,
+    unit: &str,
+    start_now: bool,
+    systemctl: impl Fn(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
     let first = !path.exists();
-    let unit = render_systemd_unit(cli, cfg);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create systemd-user dir: {}", e))?;
     }
-    std::fs::write(&path, unit).map_err(|e| format!("Cannot write systemd unit: {}", e))?;
+    std::fs::write(path, unit).map_err(|e| format!("Cannot write systemd unit: {}", e))?;
 
-    let unit_name = format!("aeroftp-mount-{}.service", slot);
-    let enabled = run_systemctl(&["--user", "daemon-reload"])
-        .and_then(|()| run_systemctl(&systemd_args("enable", &unit_name, start_now)));
+    let enabled = systemctl(&["--user", "daemon-reload"])
+        .and_then(|()| systemctl(&systemd_args("enable", unit_name, start_now)));
     if enabled.is_err() && first {
         // The caller is told that there is no login entry: leave none.
-        let _ = uninstall_autostart_slot_platform(&slot, start_now);
+        let _ = remove_systemd_unit(path, unit_name, start_now, systemctl);
     }
     enabled
 }
@@ -2615,13 +2630,26 @@ fn systemd_args<'a>(verb: &'a str, unit_name: &'a str, now: bool) -> Vec<&'a str
 /// Remove the entry in `slot`; `stop` also stops the mount it started.
 #[cfg(target_os = "linux")]
 fn uninstall_autostart_slot_platform(slot: &str, stop: bool) -> Result<(), String> {
-    let unit_name = format!("aeroftp-mount-{}.service", slot);
-    let _ = run_systemctl(&systemd_args("disable", &unit_name, stop));
-    let path = unit_path_for_slot(slot);
+    remove_systemd_unit(
+        &unit_path_for_slot(slot),
+        &format!("aeroftp-mount-{slot}.service"),
+        stop,
+        run_systemctl,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn remove_systemd_unit(
+    path: &Path,
+    unit_name: &str,
+    stop: bool,
+    systemctl: impl Fn(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    let _ = systemctl(&systemd_args("disable", unit_name, stop));
     if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Cannot remove systemd unit: {}", e))?;
+        std::fs::remove_file(path).map_err(|e| format!("Cannot remove systemd unit: {}", e))?;
     }
-    let _ = run_systemctl(&["--user", "daemon-reload"]);
+    let _ = systemctl(&["--user", "daemon-reload"]);
     Ok(())
 }
 
@@ -2857,6 +2885,32 @@ fn uninstall_autostart_slot_platform(_slot: &str, _stop: bool) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An install that systemd refuses leaves no login entry that was not there,
+    /// and leaves one that was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_login_entry_is_removed_only_when_it_is_new() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("user").join("mount.service");
+        for refused in ["daemon-reload", "enable"] {
+            let systemctl = |args: &[&str]| match args.contains(&refused) {
+                true => Err(format!("{refused} refused")),
+                false => Ok(()),
+            };
+            let install =
+                |unit: &str| install_systemd_unit(&path, "mount.service", unit, true, systemctl);
+            assert_eq!(install("new"), Err(format!("{refused} refused")));
+            assert!(!path.exists(), "{refused}: a login entry is left");
+
+            std::fs::write(&path, "old").unwrap();
+            assert!(install("changed").is_err());
+            assert!(path.exists(), "{refused}: the entry of before is gone");
+            std::fs::remove_file(&path).unwrap();
+        }
+        install_systemd_unit(&path, "mount.service", "new", true, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
 
     /// The pids `request_mount_sigterm` asks to signal, recorded instead of sent.
     #[cfg(unix)]

@@ -28597,13 +28597,25 @@ fn get_cloud_pairs_config_blocking() -> Result<cloud_pairs::CloudPairsConfig, St
 /// the pair as the event of a cycle names it, and its items.
 #[tauri::command]
 async fn get_cloud_open_items() -> Result<Vec<(String, cloud_open_items::OpenItems)>, String> {
-    let of_pair = |config: &cloud_config::CloudConfig| {
-        let scope = cloud_service::CloudService::review_scope(config);
-        (scope, cloud_open_items::load(config))
-    };
-    tokio::task::spawn_blocking(move || enabled_cloud_configs().iter().map(of_pair).collect())
+    tokio::task::spawn_blocking(cloud_open_items_of_this_account)
         .await
         .map_err(|err| format!("get_cloud_open_items task failed: {err}"))
+}
+
+/// The body of `get_cloud_open_items`. A pair that waits for another account is
+/// left out: its file names are not for this one.
+fn cloud_open_items_of_this_account() -> Vec<(String, cloud_open_items::OpenItems)> {
+    let mut configs = enabled_cloud_configs();
+    if let Some(store) = credential_store::CredentialStore::from_cache() {
+        configs.retain(|config| !cloud_account::waits(&store, config));
+    }
+    configs
+        .iter()
+        .map(|config| {
+            let scope = cloud_service::CloudService::review_scope(config);
+            (scope, cloud_open_items::load(config))
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -36661,8 +36673,18 @@ mod background_sync_quit_guard_tests {
             };
 
             // The waiting pair is the last of the list, then the first.
-            save_pairs(vec![one.clone(), two]);
+            save_pairs(vec![one.clone(), two.clone()]);
+            let shown = || -> Vec<String> {
+                let items = cloud_open_items_of_this_account();
+                items.into_iter().map(|(scope, _)| scope).collect()
+            };
+            let scope = |pair: &cloud_pairs::CloudPathPair| {
+                cloud_service::CloudService::review_scope(&pair.to_cloud_config())
+            };
+            bench.activate(bench.second);
+            assert_eq!(shown(), [scope(&two)], "the panel of the second account");
             bench.activate(bench.first);
+            assert_eq!(shown(), [scope(&one)], "the panel of the first account");
             let ended = sync_now(None).await.expect("the pair of the first account");
             assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");
             assert_eq!(sent(&bench.first_server), ["one.txt"]);
