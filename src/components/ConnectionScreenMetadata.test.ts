@@ -3263,9 +3263,12 @@ describe('The quota refresh an upload schedules', () => {
         it('ignores a leftover manual total where the provider serves its own quota', async () => {
             expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' })).last).toBeNull();
         });
-        it('shows nothing after any other failure', async () => {
+        it('shows what is known after any other failure, and starts no scan', async () => {
             const lost = new Error('Failed to get storage info: Connection failed: reset');
-            expect(await connect({ manualTotalBytes: 100, autoScanUsedOnConnect: true }, { lastQuota: cached }, lost)).toMatchObject({ last: null, scans: 0 });
+            const options = { manualTotalBytes: 100, autoScanUsedOnConnect: true };
+            expect(await connect(options, { lastQuota: cached }, lost)).toMatchObject({ last: { used: 40, total: 100, free: 60 }, scans: 0 });
+            expect(await connect(options, {}, lost)).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+            expect(await connect({}, {}, lost)).toMatchObject({ last: null, scans: 0 });
         });
     });
 

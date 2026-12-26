@@ -4251,6 +4251,19 @@ const App: React.FC = () => {
     // update: an automatic scan would increment this ref and become current
     // again, reading the new provider and persisting its data under the old ID.
 
+    // The read gave no figure, for whatever reason: the connection then behaves
+    // as a backend without a quota, with the cached figure and the manual cap
+    // below, instead of an empty bar.
+    let usageUnavailable = false;
+    // The server's own answer that it has no quota (WebDAV without the
+    // properties), which is saved in place of an earlier API figure.
+    let notReported = false;
+    // The server refuses the question, and will the next time too. A figure
+    // saved earlier stays; without one the answer is saved, so the card stops
+    // asking to connect. Any other failure (offline, timeout, expired session)
+    // saves nothing.
+    let refused = false;
+
     // InfiniCloud: use REST API for quota (more accurate than WebDAV PROPFIND)
     // The tab's params carry the enriched options (infinicloudNode) right
     // after connect, before the session state is updated by React.
@@ -4278,24 +4291,15 @@ const App: React.FC = () => {
         void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
           { used: quota.used, total: quota.total, usedSource: 'api' },
           server => profileHoldsAccount(server, liveCp));
+        return;
       } catch (e) {
         console.warn('[StorageQuota] InfiniCloud quota failed:', e);
-        if (version === quotaVersionRef.current) setStorageQuota(null);
+        usageUnavailable = true;
       }
-      return;
     }
 
-    const asksBackendForUsage = !!protocol
+    const asksBackendForUsage = !usageUnavailable && !!protocol
       && (connectionSupportsStorageQuota(protocol as ProviderType, opts) || s3PresetReportsUsage(protocol, pid));
-    // A server may not report usage although its protocol can (WebDAV without
-    // the quota properties), and an S3 preset may refuse it (a key that cannot
-    // read the stats, a gateway without the extension): that connection then
-    // behaves as a backend without a quota, with the cached scan, the manual
-    // cap and the opt-in first scan below, instead of an empty bar.
-    let usageUnavailable = false;
-    // The server's own answer that it has no quota, which is saved. Any other
-    // failure (offline, timeout, expired session) changes nothing saved.
-    let notReported = false;
     if (asksBackendForUsage) {
       try {
         const info = await invoke<{ used: number; total: number; free: number; versioningBytes?: number }>('provider_storage_info');
@@ -4383,16 +4387,10 @@ const App: React.FC = () => {
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
-        notReported = String(e).includes('Operation not supported');
-        // A 403 is no such answer, so nothing is saved, but a server that
-        // refuses this account may do so for ever: the saved figure, the scan
-        // and the manual total are still shown.
-        const refused = String(e).includes('Permission denied');
-        if (notReported || refused || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
-          usageUnavailable = true;
-        } else if (version === quotaVersionRef.current) {
-          setStorageQuota(null);
-        }
+        const reason = String(e);
+        refused = reason.includes('Quota request refused') || reason.includes('Permission denied');
+        notReported = !refused && reason.includes('Operation not supported');
+        usageUnavailable = true;
       }
     }
     if (!asksBackendForUsage || usageUnavailable) {
@@ -4412,9 +4410,9 @@ const App: React.FC = () => {
         // opt-in (review on #1712).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.owns ? owner.profile : undefined;
-        if (notReported) {
+        if (notReported || refused) {
           void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
-            'unsupported', server => profileHoldsAccount(server, liveCp));
+            'unsupported', server => profileHoldsAccount(server, liveCp) && (notReported || !server.lastQuota));
         }
         // An unsaved connection has no cache; its cap and opt-in are the form's.
         {
@@ -4452,7 +4450,9 @@ const App: React.FC = () => {
             }
             seeded = true;
           }
-          if (autoScan && !hasScanBaseline) {
+          // After a read that failed for a moment the next one may give the
+          // figure: no long walk starts for it.
+          if (autoScan && !hasScanBaseline && (!usageUnavailable || notReported || refused)) {
             // The user explicitly opted in. Seed the manual cap first (when
             // present), then start the recursive walk so FTP/S3/WebDAV cards
             // get their first real `used` value on this connection.

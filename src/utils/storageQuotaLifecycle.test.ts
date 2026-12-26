@@ -65,6 +65,8 @@ function fixture(mode: Mode, options: {
   storageInfoFails?: boolean;
   /** The message `provider_storage_info` rejects with instead of the default one. */
   storageInfoError?: string;
+  /** `infinicloud_quota` rejects. */
+  infinicloudFails?: boolean;
   /** The manual total saved on the profile. */
   manualTotalBytes?: number;
   /** Whether the profile opted in to the first scan (default true). */
@@ -110,9 +112,10 @@ function fixture(mode: Mode, options: {
     if (command === 'provider_scan_used') scanArgs.push(args);
     if (command === 'provider_storage_info') {
       if (options.storageInfoError) throw options.storageInfoError;
-      if (options.storageInfoFails) throw new Error('not supported');
+      if (options.storageInfoFails) throw 'Failed to get storage info: Permission denied: HTTP 403';
       return mode === 'usable quota' ? { used: 5, total: 100, free: 95 } : { used: 0, total: 0, free: 0 };
     }
+    if (command === 'infinicloud_quota' && options.infinicloudFails) throw 'InfiniCloud quota: HTTP 503';
     if (command === 'infinicloud_quota') return { used: 5, total: 100, available: 95 };
     if (command === 'provider_scan_used') return options.scan ? options.scan() : completeScan;
     throw new Error(`Unexpected command: ${command}`);
@@ -589,7 +592,8 @@ describe('App usage on request that is not available', () => {
   });
 
   it('still clears the bar when a provider that is not such a preset fails', async () => {
-    const f = fixture('usable quota', { holdFirstProfileRead: false, storageInfoFails: true });
+    const f = fixture('usable quota', { holdFirstProfileRead: false,
+      storageInfoError: 'Failed to get storage info: Server error: Quota request failed: HTTP 503 Service Unavailable' });
     f.quota.current = { used: 5, total: 100, free: 95 };
     await f.runtime.fetchQuota('webdav');
     expect(f.quota.current).toBeNull();
@@ -806,7 +810,14 @@ describe('App quota: the answer of the server', () => {
     const f = fixture(mode, { holdFirstProfileRead: false, autoScan: false, ...options });
     await f.runtime.fetchQuota('webdav');
     await settle();
-    return { shown: f.quota.current, saved: f.persist.mock.calls.map(([id, answer]) => [id, answer]) };
+    const [profile] = await f.profiles();
+    const calls = f.persist.mock.calls as Array<[string, unknown, ((server: unknown) => boolean)?]>;
+    return {
+      shown: f.quota.current,
+      // Written only if the profile stored at that moment still allows it.
+      saved: calls.filter(([, , allows]) => !allows || allows(profile)).map(([id, answer]) => [id, answer]),
+      scanned: f.commands.some(c => c.command === 'provider_scan_used'),
+    };
   };
   // Refused with "not supported", or answered with neither used nor total.
   const ways: Array<[string, Mode, string | undefined]> = [
@@ -815,7 +826,7 @@ describe('App quota: the answer of the server', () => {
   ];
   it.each(ways)('%s is saved, and an earlier API figure is not shown again', async (_way, mode, storageInfoError) => {
     expect(await read(mode, { storageInfoError, lastQuota: api }))
-      .toEqual({ shown: null, saved: [['A', 'unsupported']] });
+      .toEqual({ shown: null, saved: [['A', 'unsupported']], scanned: false });
   });
   it.each(ways)('after %s a scan and a manual total are still shown', async (_way, mode, storageInfoError) => {
     const scanned = await read(mode, { storageInfoError, lastQuota: scan });
@@ -825,23 +836,39 @@ describe('App quota: the answer of the server', () => {
     const cap = await read(mode, { storageInfoError, lastQuota: api, manualTotalBytes: 1000 });
     expect(cap.shown).toMatchObject({ used: 0, total: 1000 });
   });
-  it.each([
+  const REFUSED = 'Failed to get storage info: Operation not supported: Quota request refused: HTTP 403 Forbidden';
+  const DENIED = 'Failed to get storage info: Permission denied: HTTP 403';
+  const failures = [
     'Failed to get storage info: Authentication failed: Invalid credentials',
     'Failed to get storage info: Server error: Quota request failed: HTTP 503 Service Unavailable',
     'Storage metadata request timed out after 30s',
-  ])('a failure saves nothing: %s', async storageInfoError => {
-    expect((await read('usable quota', { storageInfoError, lastQuota: api })).saved).toEqual([]);
+  ];
+  it.each([...failures, REFUSED, DENIED])('what is known stays saved and shown after: %s', async storageInfoError => {
+    const reported = await read('usable quota', { storageInfoError, lastQuota: api });
+    expect(reported).toMatchObject({ saved: [], shown: { used: 0, total: 42_949_672_960 } });
+    const scanned = await read('usable quota', { storageInfoError, lastQuota: scan, manualTotalBytes: 1000 });
+    expect(scanned).toMatchObject({ saved: [], shown: { used: 700, total: 1000 } });
+    const cap = await read('usable quota', { storageInfoError, manualTotalBytes: 1000 });
+    expect(cap.shown).toMatchObject({ used: 0, total: 1000 });
   });
-  it('a read refused with 403 saves nothing and still shows what is known', async () => {
-    const storageInfoError = 'Failed to get storage info: Permission denied: Quota request failed: HTTP 403 Forbidden';
-    const shown = async (extra: Parameters<typeof fixture>[1]) => {
-      const answer = await read('usable quota', { storageInfoError, ...extra });
-      expect(answer.saved).toEqual([]);
-      return answer.shown;
-    };
-    expect(await shown({ lastQuota: api })).toMatchObject({ used: 0, total: 42_949_672_960 });
-    expect(await shown({ lastQuota: scan, manualTotalBytes: 1000 })).toMatchObject({ used: 700, total: 1000 });
-    expect(await shown({ manualTotalBytes: 1000 })).toMatchObject({ used: 0, total: 1000 });
+  // Without it the card goes on asking to connect once, after every connect.
+  it.each([REFUSED, DENIED])('a profile without a figure remembers a lasting refusal: %s', async storageInfoError => {
+    expect((await read('usable quota', { storageInfoError })).saved).toEqual([['A', 'unsupported']]);
+  });
+  it.each(failures)('a profile without a figure remembers no passing failure: %s', async storageInfoError => {
+    expect((await read('usable quota', { storageInfoError })).saved).toEqual([]);
+  });
+  it('the opted-in first scan starts after a lasting refusal, not after a passing failure', async () => {
+    for (const storageInfoError of [NONE, REFUSED, DENIED]) {
+      expect((await read('usable quota', { storageInfoError, autoScan: true })).scanned, storageInfoError).toBe(true);
+    }
+    for (const storageInfoError of failures) {
+      expect((await read('usable quota', { storageInfoError, autoScan: true })).scanned, storageInfoError).toBe(false);
+    }
+  });
+  it('a failed InfiniCloud read shows what is known and saves nothing', async () => {
+    const answer = await read('InfiniCloud', { infinicloudFails: true, lastQuota: api, autoScan: true });
+    expect(answer).toMatchObject({ saved: [], scanned: false, shown: { used: 0, total: 42_949_672_960 } });
   });
   it('a figure is saved as one', async () => {
     expect((await read('usable quota', {})).saved)
