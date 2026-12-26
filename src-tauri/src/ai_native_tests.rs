@@ -1016,6 +1016,27 @@ fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
     );
 }
 
+/// CodeRabbit on #1794: each key found was compared with each place of the key, so
+/// a long answer that repeats it held the app for minutes.
+#[test]
+fn a_key_repeated_many_times_is_cut_out_at_once() {
+    let line = "x-api-key: plainFake0fake refused\n";
+    let start = std::time::Instant::now();
+    let clean =
+        crate::ai::provider_error_text(&line.repeat(40_000), Some("plainFake0fake"), usize::MAX);
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+    assert_eq!(clean, "[REDACTED] refused\n".repeat(40_000));
+    // Places that overlap, and one that reaches over two of the matches.
+    let clean = crate::ai::sanitize_around("x-api-key: ab cd x-api-key: ef gh", |text| {
+        let at = |word: &str| text.find(word);
+        match (at("ab"), at("gh")) {
+            (Some(from), Some(to)) => vec![from + 3..to, from..from + 4, to..to + 2],
+            _ => Vec::new(),
+        }
+    });
+    assert_eq!(clean, "[REDACTED]gh");
+}
+
 /// The key goes after the credentials that a label names: it can be in the label.
 #[test]
 fn a_key_that_is_in_a_label_does_not_keep_what_the_label_names() {

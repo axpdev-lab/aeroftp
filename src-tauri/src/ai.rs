@@ -110,14 +110,33 @@ pub(crate) fn sanitize_around(
 
     let mut result = msg.to_string();
     for (re, replacement) in RULES.iter() {
-        let places = known(&result);
+        // In order and apart, so that a match is compared only with those near it:
+        // a provider can repeat a key thousands of times.
+        let mut found = known(&result);
+        found.sort_unstable_by_key(|place| (place.start, place.end));
+        let mut places: Vec<std::ops::Range<usize>> = Vec::with_capacity(found.len());
+        for place in found {
+            match places.last_mut() {
+                Some(last) if place.start < last.end => last.end = last.end.max(place.end),
+                _ => places.push(place),
+            }
+        }
+        let mut near = 0;
         let (mut clean, mut done) = (String::new(), 0);
         for found in re.captures_iter(&result) {
-            let mut taken = found.get(0).expect("a match has a whole").range();
-            for place in &places {
-                if place.start < taken.end && taken.start < place.end {
-                    taken = taken.start.min(place.start)..taken.end.max(place.end);
-                }
+            let whole = found.get(0).expect("a match has a whole").range();
+            let mut taken = whole.clone();
+            while places
+                .get(near)
+                .is_some_and(|place| place.end <= whole.start)
+            {
+                near += 1;
+            }
+            for place in places[near..]
+                .iter()
+                .take_while(|place| place.start < whole.end)
+            {
+                taken = taken.start.min(place.start)..taken.end.max(place.end);
             }
             // In what the match before it took.
             if taken.start >= done {
@@ -188,7 +207,7 @@ fn leading_http_status(error: &str) -> Option<reqwest::StatusCode> {
 /// password (`530 Login incorrect: hunter2`), where no pattern can tell it from
 /// the rest. The app asks the same in `signInRefused`
 /// (`src/components/DevTools/aiChatToolOutcome.ts`): change both.
-fn sign_in_refused(reason: &str) -> bool {
+pub(crate) fn sign_in_refused(reason: &str) -> bool {
     static REFUSALS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
         regex::RegexSet::new([
             r"(?i)(?:authentication|log-?in|sign-?in) (?:failed|incorrect|rejected|refused)|AuthenticationFailed",
