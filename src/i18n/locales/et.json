@@ -2800,9 +2800,9 @@
                 "addModel": "Lisa mudel",
                 "editModel": "Muuda mudelit",
                 "modelName": "Mudeli nimi (API)",
-                "modelNamePlaceholder": "nt gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "nt gpt-..., claude-..., gemini-...",
                 "displayName": "Kuvanimi",
-                "displayNamePlaceholder": "nt GPT-4 Turbo",
+                "displayNamePlaceholder": "nt Claude",
                 "maxTokens": "Maks tokenid",
                 "capabilities": "Võimekused",
                 "streaming": "Voogedastus",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Kohandatud süsteemiviip",
                 "downloadModel": "Laadi mudel alla",
                 "fetchModelsFilter": "Filtreeri mudeleid...",
+                "fetchModelsShowUnfit": "Kuva ka mudelid, mis AeroAgentile ei sobi ({count})",
                 "hideKey": "Peida",
                 "knownModelHint": "Tuntud mudel - spetsifikatsioonid automaatselt täidetud",
                 "macroParameters": "Parameetrid",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Kompaktne mudel: hoia juhised lühikesed. Sobib kõige paremini kitsastele ülesannetele, mitte pikkadele tekstidele.",
                 "familyHintGemma": "Google'i stiilis juhiste vorming. Hea kokkuvõtete ja analüüsi tegemisel.",
                 "familyHintStarcoder": "Keskendub koodi lõpetamisele. Parimate tulemuste saamiseks anna faili kontekst ja impordid.",
-                "maxResponseOrder": "Mudelile määratud piirang on esikohal, seejärel see väärtus. Kui te pole mudelile piirangut määranud ja see väärtus on 4096, kasutavad Claude ja Gemini mudeli maksimumi, kuni 32000 tokenit, kuid ainult otseühenduses Anthropicu ja Google'iga."
+                "maxResponseOrder": "Mudelile määratud piirang on esikohal, seejärel see väärtus. Kui te pole kumbagi määranud, kasutavad Claude ja Gemini mudeli maksimumi, kuni 32000 tokenit, kuid ainult otseühenduses Anthropicu ja Google'iga ning ainult siis, kui AeroFTP teab seda maksimumi. Vastasel juhul rakendub see väärtus. Ükski vastus ei ületa mudeli maksimumi, kui AeroFTP seda teab."
             },
             "copy": "Kopeeri",
             "attachImage": "Lisa pilt",
@@ -3038,7 +3039,8 @@
                 "title": "Voogedastuse aegumine",
                 "description": "Maksimaalne aeg voogedastuse vastuse ootamiseks enne aegumist.",
                 "seconds": "sekundit",
-                "hint": "Suurendage seda väärtust laiendatud mõtlemise eelarvete kasutamisel (50K+ tokenit). Vahemik: 30-600 sekundit."
+                "hint": "Suurendage seda väärtust laiendatud mõtlemise eelarvete kasutamisel (50K+ tokenit). Vahemik: 30-600 sekundit.",
+                "ollama": "Kuni te seda väärtust ei muuda, on Ollamal aega 600 sekundit: protsessoril töötaval mudelil võib esimese sõnani kuluda minuteid."
             },
             "analyzeThisImage": "Analüüsi seda pilti",
             "error": {

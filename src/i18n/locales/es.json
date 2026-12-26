@@ -2800,9 +2800,9 @@
                 "addModel": "Agregar modelo",
                 "editModel": "Editar modelo",
                 "modelName": "Nombre del modelo (API)",
-                "modelNamePlaceholder": "ej., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "ej., gpt-..., claude-..., gemini-...",
                 "displayName": "Nombre visible",
-                "displayNamePlaceholder": "ej., GPT-4 Turbo",
+                "displayNamePlaceholder": "ej., Claude",
                 "maxTokens": "Tokens máximos",
                 "capabilities": "Capacidades",
                 "streaming": "Streaming",
@@ -2883,6 +2883,7 @@
                 "customSystemPrompt": "Prompt de sistema personalizado",
                 "downloadModel": "Descargar modelo",
                 "fetchModelsFilter": "Filtrar modelos...",
+                "fetchModelsShowUnfit": "Mostrar también los modelos no aptos para AeroAgent ({count})",
                 "hideKey": "Ocultar",
                 "knownModelHint": "Modelo conocido - especificaciones autocompletadas",
                 "macroParameters": "Parámetros",
@@ -2939,7 +2940,7 @@
                 "familyHintPhi": "Modelo compacto: mantén las instrucciones concisas. Ideal para tareas concretas, no para textos largos.",
                 "familyHintGemma": "Formato de instrucciones al estilo de Google. Bueno en resúmenes y análisis.",
                 "familyHintStarcoder": "Centrado en completar código. Proporciona el contexto del archivo y las importaciones para obtener mejores resultados.",
-                "maxResponseOrder": "Un límite que establezca en el modelo tiene prioridad, y después este valor. Si no ha establecido un límite en el modelo y este valor es 4096, Claude y Gemini usan el máximo del modelo, hasta 32000 tokens, pero solo cuando la conexión es directa con Anthropic y Google."
+                "maxResponseOrder": "Un límite que establezca en el modelo tiene prioridad, y después este valor. Si no ha establecido ninguno de los dos, Claude y Gemini usan el máximo del modelo, hasta 32000 tokens, pero solo cuando la conexión es directa con Anthropic y Google y solo si AeroFTP conoce ese máximo. En caso contrario, se aplica este valor. Ninguna respuesta supera el máximo del modelo, cuando AeroFTP lo conoce."
             },
             "copy": "Copiar",
             "attachImage": "Adjuntar imagen",
@@ -3038,7 +3039,8 @@
                 "title": "Tiempo de espera de streaming",
                 "description": "Tiempo máximo de espera para una respuesta en streaming antes de expirar.",
                 "seconds": "segundos",
-                "hint": "Aumenta este valor al usar presupuestos de razonamiento extendidos (50K+ tokens). Rango: 30-600 segundos."
+                "hint": "Aumenta este valor al usar presupuestos de razonamiento extendidos (50K+ tokens). Rango: 30-600 segundos.",
+                "ollama": "Mientras no cambie este valor, Ollama dispone de 600 segundos: un modelo en la CPU puede tardar minutos antes de la primera palabra."
             },
             "analyzeThisImage": "Analizar esta imagen",
             "error": {

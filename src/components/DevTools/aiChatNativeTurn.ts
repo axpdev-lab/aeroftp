@@ -60,6 +60,9 @@ function lastAssistantIndex(history: History): number {
  * test, and to the registry's `fixedSamplingParameters` by a vitest.
  */
 export const ANTHROPIC_NATIVE_MODELS: readonly string[] = [
+    'claude-fable-5-2',
+    'claude-opus-5-6',
+    'claude-sonnet-5-6',
     'claude-fable-5-1',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
@@ -78,6 +81,15 @@ export function requiresNativeTurn(request: Record<string, unknown>): boolean {
         || (request.provider_type === 'kimi' && request.model === 'kimi-k3')
         || (request.provider_type === 'xai' && request.model === 'grok-4.7')
         || (request.provider_type === 'openai' && ['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'].includes(String(request.model)));
+}
+
+/**
+ * Whether a call the model wrote out as text may run. Once the history holds a
+ * structured turn, a result has to answer one of its calls, and a call found
+ * in the text is none of them.
+ */
+export function acceptsTextToolCalls(request: Record<string, unknown>, history: History): boolean {
+    return !requiresNativeTurn(request) && !hasStructuredTurn(history);
 }
 
 export function appendToolResult(history: History, id: string, content: string): void {

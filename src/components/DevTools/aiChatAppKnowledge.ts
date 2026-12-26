@@ -264,31 +264,34 @@ Other Plan controls: direction, speed mode, verification after each transfer, ca
             'budget', 'detect', 'pull model', 'configure ai', 'setup ai',
             'kimi', 'moonshot', 'qwen', 'deepseek',
         ],
-        compact: 'AI Settings: 10 providers (OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Qwen, DeepSeek, Custom). Configure API keys, add models, set temperature/tokens in Settings > AI.',
+        compact: 'AI Settings: 26 providers (OpenAI, Anthropic, Gemini, xAI, OpenRouter, Ollama, Kimi, Alibaba Model Studio, DeepSeek, Mistral, Groq, Z.AI, NVIDIA NIM, Amazon Bedrock, Custom and more). Configure API keys, add models, set temperature/tokens in Settings > AI.',
         full: `AI provider and model configuration (Settings icon in AeroAgent header → AI Settings):
 
-**6 tabs**: Providers, Models, Advanced, System Prompt, Plugins, Macros
+**7 tabs**: Providers, Models, Advanced, MCP Servers, Plugins, System Prompt, Macros
 
 **Providers tab**: Configure API credentials:
-- **OpenAI**: API key from platform.openai.com. Models: GPT-4o, GPT-4o-mini, o3, etc.
-- **Anthropic**: API key from console.anthropic.com. Models: Claude Sonnet 4.5, Claude Opus 4.6, etc.
-- **Google Gemini**: API key from ai.google.dev. Models: Gemini 2.5 Flash, Gemini 2.5 Pro, etc.
-- **xAI**: API key from x.ai. Models: Grok-4, Grok-3, etc.
-- **OpenRouter**: API key from openrouter.ai. Access 100+ models from all providers through one key.
+- **OpenAI**: API key from platform.openai.com.
+- **Anthropic**: API key from console.anthropic.com.
+- **Google Gemini**: API key from ai.google.dev.
+- **xAI**: API key from x.ai.
+- **OpenRouter**: API key from openrouter.ai. Models from many providers through one key.
 - **Ollama**: Local AI. Set base URL (default: http://localhost:11434). Click "Detect" to auto-discover installed models. "Pull Model" to download new ones.
 - **Kimi** (Moonshot AI): API key from platform.moonshot.cn. Chinese LLM provider.
-- **Qwen** (Alibaba): API key from dashscope-intl.aliyuncs.com. Models: Qwen-Max, Qwen-Turbo, etc.
-- **DeepSeek**: API key from platform.deepseek.com. Models: DeepSeek-V3, DeepSeek-R1, etc.
+- **Qwen** (Alibaba): API key from dashscope-intl.aliyuncs.com.
+- **DeepSeek**: API key from platform.deepseek.com.
+- **Neon AI Gateway**: Token with the ai_gateway:invoke scope from the Neon Console (project Settings > Credentials). The base URL is different for every branch: copy it from AI Gateway > any model > Get started. Needs prepaid Neon credits.
 - **Custom**: Any OpenAI-compatible endpoint. Set base URL + API key.
+
+**Models**: The available models come from the provider: save the API key, then use the Models button on the provider to fetch its current list and pick from it. Amazon Bedrock at a bedrock-runtime address has no list and no Models button: add the model by its id in the Models tab, with Add Custom Model. Never quote model names from memory, they change often.
 
 **Models tab**: Add/remove models per provider. Set context window size. Enable vision support.
 
-**Advanced tab**: Temperature (0-2), max tokens, thinking budget (5 presets: Off/Light/Balanced/Deep/Maximum + custom slider for reasoning models like o3, Claude, Gemini).
+**Advanced tab**: Temperature (0-2), max tokens, thinking budget (5 presets: Off/Light/Balanced/Deep/Maximum + custom slider for models that support reasoning).
 
 **System Prompt tab**: Toggle and edit the system prompt. Full textarea editor.
 **Plugins tab**: Manage AeroAgent plugins (shell-based extensions with JSON manifest).
 **Macros tab**: View and manage composite tool macros with template variables.
-**Cost budget**: Set per-provider monthly spending limits. AeroAgent tracks cumulative cost and warns when approaching the limit.`,
+**Token counts**: AeroAgent shows the exact input, output and cache tokens the provider reports. It does not estimate costs and has no spending budget: check prices and limits in the provider's own console.`,
     },
 
     // 9: AI Agent Usage
