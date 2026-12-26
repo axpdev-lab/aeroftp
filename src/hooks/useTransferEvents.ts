@@ -110,7 +110,12 @@ const quietOptions = (options: UseTransferEventsOptions): UseTransferEventsOptio
     maxChannels: options.maxChannels,
     currentLocalPath: options.currentLocalPath,
     currentRemotePath: options.currentRemotePath,
-    activityLog: silent(options.activityLog),
+    // While the account is read again, as after an unlock, the line of a
+    // transfer that ends then still gets its outcome. It names nothing new, and
+    // the lines go away when another account comes in.
+    activityLog: options.transferQueue.rowAccount === undefined
+      ? { ...silent(options.activityLog), updateEntry: (id: string, updates: Parameters<ActivityLogContextValue['updateEntry']>[1]) => options.activityLog.updateEntry(id, updates) }
+      : silent(options.activityLog),
     humanLog: silent(options.humanLog),
     notify: silent(options.notify),
     setActiveTransfer: nothing,
@@ -283,13 +288,14 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     const before = cardAccount.current;
     if (now === before) return false;
     cardAccount.current = now;
-    if (before === undefined) {
-      // What started before the first account was known is its own.
-      for (const accounts of [transferAccounts.current, endedTransferAccounts.current]) {
-        for (const [id, account] of accounts) if (account === undefined) accounts.set(id, now);
+    if (now !== undefined) {
+      // What started before the account was known is its own, and so is what
+      // nobody started before the first account was created.
+      for (const accounts of [transferAccounts.current, endedTransferAccounts.current, pendingLogAccounts.current]) {
+        for (const [id, account] of accounts) if (account === undefined || account === null) accounts.set(id, now);
       }
-      return false;
     }
+    if (before === undefined) return false;
     const waiting = [...pendingFileLogIds.current.values()].flat();
     pendingLogAccounts.current = new Map(waiting.map(logId =>
       [logId, pendingLogAccounts.current.has(logId) ? pendingLogAccounts.current.get(logId) : before]));

@@ -194,6 +194,39 @@ describe('a folder still running when another account comes in', () => {
         expect(told).toContain('log');
     });
 
+    it('goes on being told to the first account, created while it runs', async () => {
+        await change(() => queue.setAccount(null));
+        let folder = '';
+        await change(() => { folder = queue.addItem('photos', '/a/photos', 0, 'download'); });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await reach('dl-folder-1', 1, 1);
+        await change(() => queue.setAccount(undefined));
+        await change(() => { queue.adoptLocalRows(ANNA); queue.setAccount(ANNA); });
+        told.length = 0;
+        await reach('dl-folder-1', 2, 2);
+        expect(shown()).toEqual(['photos', 'f1', 'f2']);
+        expect(told).toContain('log');
+        await emit('complete', 'dl-folder-1', 'photos', '/a/photos');
+        expect(status(folder)).toBe('completed');
+
+        // It is hers from then on, not of whoever is in the window.
+        await emit('start', 'dl-folder-2', 'photos', '/a/photos');
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        await reach('dl-folder-1', 3, 3);
+        await reach('dl-folder-2', 1, 1);
+        expect([told, shown()]).toEqual([[], []]);
+    });
+
+    it('writes its outcome in the log line it has when it ends while the account is read again', async () => {
+        await change(() => { queue.addItem('photos', '/a/photos', 0, 'download'); });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await change(() => queue.setAccount(undefined));
+        told.length = 0;
+        await emit('complete', 'dl-folder-1', 'photos', '/a/photos');
+        expect(new Set(told), 'no card, notice or refresh').toEqual(new Set(['log']));
+    });
+
     it('keeps every file it reaches for the account that started it, also on a retry', async () => {
         let folder = '';
         await change(() => { folder = queue.addItem('photos', '/a/photos', 0, 'download'); });
