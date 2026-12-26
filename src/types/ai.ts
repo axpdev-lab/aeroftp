@@ -3,7 +3,7 @@
 
 // AI Provider and Model Types for AeroFTP AI Agent
 
-export type AIProviderType = 'openai' | 'anthropic' | 'google' | 'xai' | 'openrouter' | 'ollama' | 'custom' | 'kimi' | 'qwen' | 'deepseek' | 'mistral' | 'groq' | 'perplexity' | 'cohere' | 'together' | 'ai21' | 'cerebras' | 'sambanova' | 'fireworks' | 'nvidia' | 'zai' | 'hyperbolic' | 'novita' | 'yi' | 'kilo' | 'bedrock';
+export type AIProviderType = 'openai' | 'anthropic' | 'google' | 'xai' | 'openrouter' | 'ollama' | 'custom' | 'kimi' | 'qwen' | 'deepseek' | 'mistral' | 'groq' | 'perplexity' | 'cohere' | 'together' | 'ai21' | 'cerebras' | 'sambanova' | 'fireworks' | 'nvidia' | 'zai' | 'hyperbolic' | 'novita' | 'yi' | 'kilo' | 'neon' | 'bedrock';
 
 export interface AIProvider {
     id: string;
@@ -23,7 +23,9 @@ export interface AIModel {
     name: string;
     displayName: string;
     maxTokens: number;
+    maxTokensChosen?: boolean;         // The user wrote maxTokens: it counts even where it equals a value the app fills in
     maxContextTokens?: number;         // Input context window size (distinct from maxTokens output limit)
+    maxContextTokensChosen?: boolean;  // The user wrote maxContextTokens, as above
     supportsStreaming: boolean;
     supportsTools: boolean;
     supportsVision: boolean;
@@ -86,6 +88,7 @@ export interface AISettings {
     advancedSettings: {
         temperature: number;        // 0.0 - 2.0
         maxTokens: number;          // Max response length
+        maxTokensChosen?: boolean;  // The user wrote it: it counts even where it is the starting value
         topP?: number;              // Top-P nucleus sampling (0.0-1.0)
         topK?: number;              // Top-K sampling (1-100)
         conversationStyle: 'precise' | 'balanced' | 'creative';
@@ -259,7 +262,7 @@ export const PROVIDER_PRESETS: Omit<AIProvider, 'id' | 'apiKey' | 'createdAt' | 
     {
         name: 'Hyperbolic',
         type: 'hyperbolic',
-        baseUrl: 'https://api.hyperbolic.xyz/v1',
+        baseUrl: 'https://api.hyperbolic.ai/inference/v1',
         isEnabled: false,
         isDefault: false,
     },
@@ -271,16 +274,17 @@ export const PROVIDER_PRESETS: Omit<AIProvider, 'id' | 'apiKey' | 'createdAt' | 
         isDefault: false,
     },
     {
-        name: 'Yi (01.AI)',
-        type: 'yi',
-        baseUrl: 'https://api.lingyiwanwu.com/v1',
+        name: 'Kilo (Gateway)',
+        type: 'kilo',
+        baseUrl: 'https://api.kilo.ai/api/gateway',
         isEnabled: false,
         isDefault: false,
     },
     {
-        name: 'Kilo (Gateway)',
-        type: 'kilo',
-        baseUrl: 'https://api.kilo.ai/api/gateway',
+        // One address per Neon branch: the user pastes it from the console.
+        name: 'Neon AI Gateway',
+        type: 'neon',
+        baseUrl: '',
         isEnabled: false,
         isDefault: false,
     },
@@ -320,6 +324,7 @@ export const DEFAULT_MODELS: Record<AIProviderType, Omit<AIModel, 'id' | 'provid
     novita: [],
     yi: [],
     kilo: [],
+    neon: [],
     custom: [],
 };
 

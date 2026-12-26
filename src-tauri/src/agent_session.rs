@@ -907,10 +907,11 @@ pub fn quota_block_unsupported(protocol: &str) -> Value {
     })
 }
 
+/// `reason` can hold the words of the server, and a model reads them.
 pub fn quota_block_unavailable(reason: &str) -> Value {
     json!({
         "status": "unavailable",
-        "reason": reason,
+        "reason": crate::ai::safe_tool_error(reason),
     })
 }
 
@@ -922,10 +923,11 @@ pub fn connect_block_ok(session_token: &str, elapsed_ms: u128) -> Value {
     })
 }
 
+/// `message` can hold the words of the server, and a model reads them.
 pub fn connect_block_error(message: &str) -> Value {
     json!({
         "status": "error",
-        "message": message,
+        "message": crate::ai::safe_tool_error(message),
     })
 }
 
@@ -1145,11 +1147,7 @@ pub async fn build_agent_connect_payload_with(query: &str, no_scp_fallback: bool
             let quota = match provider.storage_info().await {
                 Ok(info) => quota_block_ok(info.used, info.total, info.free),
                 Err(ProviderError::NotSupported(_)) => quota_block_unsupported(&profile.protocol),
-                // MCP-02: scrub token-bearing provider error strings before they
-                // reach the model context, matching the MCP/AI-stream surface.
-                Err(e) => {
-                    quota_block_unavailable(&crate::ai::sanitize_error_message(&e.to_string()))
-                }
+                Err(e) => quota_block_unavailable(&e.to_string()),
             };
             (connect, quota)
         }
@@ -1571,6 +1569,22 @@ mod tests {
         assert_eq!(quota_block_ok(1, 100, 99)["status"], "ok");
         assert_eq!(quota_block_unsupported("ftp")["status"], "unsupported");
         assert_eq!(quota_block_unavailable("x")["status"], "unavailable");
+    }
+
+    #[test]
+    fn a_refused_sign_in_leaves_the_words_of_the_server_out_of_the_blocks() {
+        let refused = "Connection failed: 530 Login incorrect: FIXTUREWORD";
+        for block in [
+            connect_block_error(refused),
+            quota_block_unavailable(refused),
+        ] {
+            let said = block.to_string();
+            assert!(said.contains("refused the sign-in"), "{said}");
+            assert!(!said.contains("FIXTUREWORD"), "{said}");
+        }
+        let other = "Connection failed: no route to host";
+        assert_eq!(connect_block_error(other)["message"], other);
+        assert_eq!(quota_block_unavailable(other)["reason"], other);
     }
 
     #[test]

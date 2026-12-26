@@ -2799,9 +2799,9 @@
                 "addModel": "Modell hozzáadása",
                 "editModel": "Modell szerkesztése",
                 "modelName": "Modell neve (API)",
-                "modelNamePlaceholder": "pl. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "pl. gpt-..., claude-..., gemini-...",
                 "displayName": "Megjelenítési név",
-                "displayNamePlaceholder": "pl. GPT-4 Turbo",
+                "displayNamePlaceholder": "pl. Claude",
                 "maxTokens": "Maximális tokenek",
                 "capabilities": "Képességek",
                 "streaming": "Streamelés",
@@ -2882,6 +2882,7 @@
                 "customSystemPrompt": "Egyéni rendszerprompt",
                 "downloadModel": "Modell letöltése",
                 "fetchModelsFilter": "Modellek szűrése...",
+                "fetchModelsShowUnfit": "Az AeroAgenthez nem alkalmas modellek megjelenítése is ({count})",
                 "hideKey": "Elrejtés",
                 "knownModelHint": "Ismert modell - specifikációk automatikusan kitöltve",
                 "macroParameters": "Paraméterek",
@@ -2938,7 +2939,7 @@
                 "familyHintPhi": "Kompakt modell: az utasítások legyenek tömörek. Célzott feladatokra a legjobb, hosszú szövegekre nem.",
                 "familyHintGemma": "Google-stílusú utasításformátum. Jó az összefoglalásban és az elemzésben.",
                 "familyHintStarcoder": "Kódkiegészítésre összpontosít. A legjobb eredményért adja meg a fájl kontextusát és az importokat.",
-                "maxResponseOrder": "A modellnél megadott korlát élvez elsőbbséget, utána ez az érték következik. Ha a modellnél nem adott meg korlátot, és ez az érték 4096, a Claude és a Gemini a modell maximumát használja, legfeljebb 32000 tokent, de csak az Anthropic és a Google közvetlen elérésekor."
+                "maxResponseOrder": "A modellnél megadott korlát élvez elsőbbséget, utána ez az érték következik. Ha egyiket sem adta meg, a Claude és a Gemini a modell maximumát használja, legfeljebb 32000 tokent, de csak az Anthropic és a Google közvetlen elérésekor, és csak ha AeroFTP ismeri ezt a maximumot. Ellenkező esetben ez az érték érvényes. Egyetlen válasz sem lépi túl a modell maximumát, ha AeroFTP ismeri azt."
             },
             "copy": "Másolás",
             "attachImage": "Kép csatolása",
@@ -3037,7 +3038,8 @@
                 "title": "Streamelés időkorlát",
                 "description": "Maximális várakozási idő a streamelés válaszára.",
                 "seconds": "másodperc",
-                "hint": "Növelje ezt az értéket kiterjesztett gondolkodási költségvetések (50K+ token) használatakor. Tartomány: 30-600 mp."
+                "hint": "Növelje ezt az értéket kiterjesztett gondolkodási költségvetések (50K+ token) használatakor. Tartomány: 30-600 mp.",
+                "ollama": "Amíg nem módosítja ezt az értéket, az Ollama 600 másodpercet kap: a processzoron futó modellnek percekbe telhet az első szó."
             },
             "analyzeThisImage": "Kép elemzése",
             "error": {

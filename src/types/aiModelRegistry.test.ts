@@ -34,7 +34,7 @@ const baseModel = (overrides: Partial<AIModel> = {}): AIModel => ({
 
 describe('current provider model profiles', () => {
     it('keeps the registry review date parseable and current for this lane', () => {
-        expect(MODEL_REGISTRY_REVIEWED_AT).toBe('2026-10-08');
+        expect(MODEL_REGISTRY_REVIEWED_AT).toBe('2026-12-25');
         const reviewedAt = Date.parse(`${MODEL_REGISTRY_REVIEWED_AT}T00:00:00Z`);
         expect(Number.isNaN(reviewedAt)).toBe(false);
         // Fixtures validate provenance, not the machine clock or a future expiry.
@@ -301,7 +301,7 @@ describe('provider contracts and implemented adapter support', () => {
         expect(spec.metadataReviewedAt).toBe('2026-09-26');
     });
 
-    it.each(['claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5'])('preserves the modern Anthropic constraints for %s', name => {
+    it.each(['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5'])('preserves the modern Anthropic constraints for %s', name => {
         expect(MODEL_REGISTRY[name].nativeCapabilities).toMatchObject({
             adaptiveThinking: true,
             thinkingAlwaysOn: true,

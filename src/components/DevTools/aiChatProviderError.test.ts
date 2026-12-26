@@ -28,6 +28,20 @@ describe('the hint of a provider error', () => {
         expect(hint(error)).toBe('ai.errorNetwork');
     });
 
+    it('points at the setting, not at the connection, when the time limit of a reply runs out', () => {
+        expect(hint('Error: Stream timeout after 30s')).toBe('ai.streamingTimeout.title: ai.streamingTimeout.hint');
+        expect(hint('Error: connection timeout')).toBe('ai.errorNetwork');
+    });
+
+    it.each([
+        ['Error: Stream timeout after 30s', 'Stream timeout after 30s'],
+        ['Error: Error: no such model', 'no such model'],
+        ['TypeError: failed', 'TypeError: failed'],
+        ['Error: HTTP 400 - {"error":{"message":"Error: bad field"}}', '400: bad field'],
+    ])('says "Error" once: %s', (error, said) => {
+        expect(formatProviderError(error, key => key).split('\n\n')[0]).toBe(`**Error**: ${said}`);
+    });
+
     it.each([
         'This model does not support tools',
         'tools are not supported by this model',

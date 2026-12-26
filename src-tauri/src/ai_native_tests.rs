@@ -239,6 +239,59 @@ fn anthropic_parallel_results_follow_unchanged_thinking_and_tool_blocks() {
     }
 }
 
+/// Claude ties its thinking to the tools it was produced with and refuses it
+/// under another list, and `tool_search` adds tools in the middle of a turn.
+/// The request asks for that thinking to be left out instead of refused.
+#[tokio::test]
+async fn anthropic_thinking_sent_back_does_not_block_a_turn_that_loads_tools() {
+    let mut req = request("anthropic", "claude-opus-5-6");
+    req.api_key = Some("fixture".into());
+    let client = reqwest::Client::new();
+    let beta = |req: &AIRequest, body: &Value| {
+        let sent = post(&client, req, body).unwrap().build().unwrap();
+        sent.headers()
+            .get("anthropic-beta")
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+
+    // Nothing to check in a request that sends no thinking back.
+    let body = anthropic_body(&req, true).unwrap();
+    assert!(body["thinking"].get("block_binding").is_none());
+    assert_eq!(beta(&req, &body), None);
+
+    for kind in ["thinking", "redacted_thinking"] {
+        let mut req = req.clone();
+        let payload = json!([
+            {"type":kind,"thinking":"","signature":"signed","data":"opaque"},
+            {"type":"tool_use","id":"a","name":"inspect","input":{}}
+        ]);
+        req.messages.push(assistant(&req, payload.clone()));
+        req.messages.push(result("a", "loaded"));
+        for stream in [false, true] {
+            let body = anthropic_body(&req, stream).unwrap();
+            assert_eq!(body["messages"][1]["content"], payload);
+            assert_eq!(
+                body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+                "drop_block"
+            );
+            // The setting without its header is refused.
+            assert_eq!(
+                beta(&req, &body).as_deref(),
+                Some("thinking-binding-controls-2026-08-01")
+            );
+        }
+        // A model that does not tie its thinking gets the request it got before.
+        let mut older = request("anthropic", "claude-opus-5");
+        older.api_key = Some("fixture".into());
+        older.messages.push(assistant(&older, payload.clone()));
+        older.messages.push(result("a", "loaded"));
+        let body = anthropic_body(&older, true).unwrap();
+        assert_eq!(body["messages"][1]["content"], payload);
+        assert!(body["thinking"].get("block_binding").is_none());
+        assert_eq!(beta(&older, &body), None);
+    }
+}
+
 #[test]
 fn responses_replay_two_turns_including_encrypted_reasoning_and_phase() {
     let mut req = request("openai", "gpt-6-astra");
@@ -790,7 +843,7 @@ async fn one_shot_server(
             received.extend_from_slice(&chunk[..n]);
         }
         let request_body =
-            serde_json::from_slice(&received[header_end..header_end + length]).unwrap();
+            serde_json::from_slice(&received[header_end..header_end + length]).unwrap_or_default();
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
@@ -919,6 +972,21 @@ async fn openrouter_native_requests_carry_attribution_headers() {
     assert!(head.contains("x-title: aeroftp"), "{head}");
 }
 
+/// The app sends `ollama` as the key of a local server, and a server of one's
+/// own takes anything: cutting that out would break words and the HTTP status.
+#[test]
+fn a_made_up_key_does_not_spoil_the_error() {
+    let clean = |text: &str, key| crate::ai::provider_error_text(text, Some(key), 500);
+    let pull = "HTTP 401: pull from registry.ollama.ai refused";
+    for key in ["ollama", "1", "x", " 401 ", "1234567"] {
+        assert_eq!(clean(pull, key), pull, "{key}");
+    }
+    assert_eq!(
+        clean("HTTP 401: bad key 12345678", "12345678"),
+        "HTTP 401: bad key [REDACTED]"
+    );
+}
+
 #[test]
 fn provider_error_text_is_scrubbed_before_it_is_cut() {
     // A key that straddles the 500-byte cut must not leave its prefix behind.
@@ -929,7 +997,7 @@ fn provider_error_text_is_scrubbed_before_it_is_cut() {
     ] {
         for offset in 470..500 {
             let body = format!("{} {key} rejected", "x".repeat(offset));
-            let detail = error_detail(&body);
+            let detail = error_detail(&body, None);
             assert!(detail.len() <= 500, "{offset}: {} bytes", detail.len());
             assert!(
                 !detail.contains("proj-ab") && !detail.contains("nvapi-ab"),
@@ -937,6 +1005,72 @@ fn provider_error_text_is_scrubbed_before_it_is_cut() {
                 &detail[detail.len().saturating_sub(40)..]
             );
         }
+    }
+}
+
+/// Whatever a provider repeats of the request, the key stays out of the error:
+/// one no pattern knows, one written another way, one across the cut.
+#[tokio::test]
+async fn a_provider_that_repeats_the_key_does_not_put_it_in_the_error() {
+    let neon = concat!("nt_live_", "Fake0fake_Fake1fake_Fake2fake");
+    let google = concat!("AI", "zaFake0fake_Fake1fake_Fake2fake");
+    for (kind, key, said) in [
+        ("custom", "plainFake0fake", "plainFake0fake".to_string()),
+        (
+            "custom",
+            "Fake/0fake+1fake=",
+            r"Fake\/0fake+1fake=".to_string(),
+        ),
+        (
+            "custom",
+            "Fake/0fake+1fake=",
+            "Fake%2F0fake%2B1fake%3D".to_string(),
+        ),
+        ("google", google, google.to_string()),
+        ("custom", neon, format!("{}{neon}", "x".repeat(185))),
+        (
+            "custom",
+            "plainFake0fake",
+            format!("{}plainFake0fake", "x".repeat(490)),
+        ),
+    ] {
+        let clean = |error: &str| {
+            let error = error.to_ascii_lowercase();
+            assert!(error.contains("401"), "{kind}: {error}");
+            assert!(!error.contains("fake"), "{kind}: {error}");
+        };
+        let mut reply = format!("401: no such key {said} here");
+        if kind == "google" {
+            reply = json!({"error": {"message": reply}}).to_string();
+        }
+        let html = "text/html";
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply.clone()).await;
+        let mut req = request(kind, "m");
+        let listed =
+            crate::ai::list_model_entries(&req.provider_type, &base, Some(key.into())).await;
+        server.await.unwrap();
+        clean(&listed.unwrap_err().to_string());
+
+        req.api_key = Some(key.into());
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply.clone()).await;
+        req.base_url = base;
+        clean(
+            &crate::ai::call_ai(req.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+        );
+        server.await.unwrap();
+
+        let (base, server) = one_shot_server("401 Unauthorized", html, reply).await;
+        req.base_url = base;
+        let sink = Sink::default();
+        let failed = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "echoed-key")
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        clean(&failed);
+        clean(&sink.0.lock().unwrap().last().unwrap().content);
     }
 }
 
@@ -1065,6 +1199,9 @@ fn anthropic_models_that_refuse_sampling_take_the_native_contract() {
         "claude-haiku-5-5",
         "claude-opus-5-5",
         "claude-fable-5-1",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-fable-5-2",
     ] {
         assert!(modern_anthropic(&request("anthropic", model)), "{model}");
         assert_eq!(
@@ -1101,4 +1238,181 @@ fn the_webview_and_the_backend_agree_on_the_native_anthropic_models() {
     let backend: std::collections::BTreeSet<&str> =
         ANTHROPIC_NATIVE_MODELS.iter().copied().collect();
     assert_eq!(webview, backend);
+}
+
+/// One finished round in the neutral form the agent loop keeps: a call, its
+/// result, then a second call answered through `tool_results`.
+fn round(provider: &str, model: &str) -> AIRequest {
+    let mut req = request(provider, model);
+    for (role, extra) in [
+        (
+            "assistant",
+            json!({"tool_calls_echo":[
+                {"id":"a","name":"inspect","arguments":"{\"path\":\"/x\"}"},
+                {"id":"b","name":"measure","arguments":"{}"}]}),
+        ),
+        ("tool", json!({"content":"first","tool_call_id":"a"})),
+    ] {
+        let mut message = json!({"role":role,"content":""});
+        for (key, value) in extra.as_object().unwrap() {
+            message[key] = value.clone();
+        }
+        req.messages.push(serde_json::from_value(message).unwrap());
+    }
+    req.tool_results =
+        Some(serde_json::from_value(json!([{"tool_call_id":"b","content":"second"}])).unwrap());
+    req
+}
+
+#[test]
+fn every_dialect_pairs_a_tool_result_with_its_call() {
+    let chat = chat_messages(&round("mistral", "m")).unwrap();
+    assert_eq!(
+        chat[1]["tool_calls"][0],
+        json!({"id":"a","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"/x\"}"}})
+    );
+    assert_eq!(
+        chat[2..],
+        [
+            json!({"role":"tool","content":"first","tool_call_id":"a"}),
+            json!({"role":"tool","content":"second","tool_call_id":"b"})
+        ]
+    );
+
+    let anthropic = anthropic_messages(&round("anthropic", "claude-sonnet-4-6")).unwrap();
+    assert_eq!(
+        anthropic[1]["content"][0],
+        json!({"type":"tool_use","id":"a","name":"inspect","input":{"path":"/x"}})
+    );
+    assert!(anthropic.iter().all(|m| m["role"] != "tool"));
+
+    let gemini = gemini_contents(&round("google", "g")).unwrap();
+    assert_eq!(
+        gemini[1..],
+        [
+            json!({"role":"model","parts":[
+                {"functionCall":{"name":"inspect","args":{"path":"/x"}}},
+                {"functionCall":{"name":"measure","args":{}}}]}),
+            // Both results in one content: Gemini counts them against the calls.
+            json!({"role":"user","parts":[
+                {"functionResponse":{"name":"inspect","response":{"result":"first"}}},
+                {"functionResponse":{"name":"measure","response":{"result":"second"}}}]})
+        ]
+    );
+
+    let ollama = ollama_messages(&round("ollama", "m")).unwrap();
+    assert_eq!(
+        ollama[1..],
+        [
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"inspect","arguments":{"path":"/x"}}},
+                {"function":{"name":"measure","arguments":{}}}]}),
+            json!({"role":"tool","tool_name":"inspect","content":"first"}),
+            json!({"role":"tool","tool_name":"measure","content":"second"})
+        ]
+    );
+}
+
+/// Tools of one level run side by side: three reads of three files finish in
+/// any order, and without an id only the position says which answer is whose.
+#[test]
+fn results_go_back_in_the_order_of_their_calls() {
+    let mut req = request("google", "g");
+    let turn = json!([
+        {"functionCall":{"name":"read","args":{"path":"/a"}}},
+        {"functionCall":{"name":"read","args":{"path":"/b"}}}]);
+    let (calls, native) = gemini_turn(&req, turn.as_array().unwrap().clone());
+    let calls = calls.unwrap();
+    let mut message = assistant(&req, json!(null));
+    message.native_turn = native;
+    message.tool_calls_echo = Some(
+        calls
+            .iter()
+            .map(|call| {
+                let echo =
+                    json!({"id":call.id,"name":call.name,"arguments":call.arguments.to_string()});
+                serde_json::from_value(echo).unwrap()
+            })
+            .collect(),
+    );
+    req.messages.extend([
+        message,
+        result(&calls[1].id, "B"),
+        result(&calls[0].id, "A"),
+    ]);
+    let gemini = gemini_contents(&req).unwrap();
+    assert_eq!(
+        gemini[2]["parts"],
+        json!([
+            {"functionResponse":{"name":"read","response":{"result":"A"}}},
+            {"functionResponse":{"name":"read","response":{"result":"B"}}}])
+    );
+    let ollama = ollama_messages(&req).unwrap();
+    assert_eq!(
+        (&ollama[2]["content"], &ollama[3]["content"]),
+        (&json!("A"), &json!("B"))
+    );
+}
+
+#[test]
+fn gemini_gets_its_signature_back_and_never_its_thoughts() {
+    let mut req = request("google", "g");
+    let signed = json!({"functionCall":{"id":"own","name":"inspect"},"thoughtSignature":"opaque"});
+    let unsigned = json!({"functionCall":{"name":"measure","args":{"n":1}}});
+    let (calls, turn) = gemini_turn(
+        &req,
+        vec![
+            json!({"text":"private","thought":true}),
+            signed.clone(),
+            unsigned.clone(),
+        ],
+    );
+    let calls = calls.unwrap();
+    // The first call has no arguments; the second no id of Gemini's.
+    assert_eq!(
+        (calls[0].id.as_str(), &calls[0].arguments),
+        ("own", &json!({}))
+    );
+    assert_eq!(calls[1].id, "gemini_measure_2");
+    let mut message = assistant(&req, json!(null));
+    message.native_turn = turn;
+    message.tool_calls_echo = Some(
+        serde_json::from_value(json!([
+            {"id":"own","name":"inspect","arguments":"{}"},
+            {"id":"gemini_measure_2","name":"measure","arguments":"{\"n\":1}"}]))
+        .unwrap(),
+    );
+    req.messages.extend([
+        message,
+        result("own", "one"),
+        result("gemini_measure_2", "two"),
+    ]);
+    validate_history(&req).unwrap();
+    let contents = gemini_contents(&req).unwrap();
+    assert_eq!(
+        contents[1],
+        json!({"role":"model","parts":[signed, unsigned]})
+    );
+    assert_eq!(
+        contents[2]["parts"],
+        json!([
+            {"functionResponse":{"id":"own","name":"inspect","response":{"result":"one"}}},
+            {"functionResponse":{"name":"measure","response":{"result":"two"}}}])
+    );
+}
+
+#[test]
+fn a_gemini_answer_without_calls_carries_no_native_state() {
+    let (calls, turn) = gemini_turn(&request("google", "g"), vec![json!({"text":"done"})]);
+    assert!(calls.is_none() && turn.is_none());
+}
+
+/// Single precision turned 0.3 into 0.30000001192092896 on the wire. A model
+/// that accepts one value only then refused it without naming the field, and
+/// the request never went out again without it.
+#[test]
+fn sampling_values_go_out_as_the_user_wrote_them() {
+    let body = chat_body(&request("nvidia", "m"), true).unwrap();
+    assert_eq!(body["temperature"].to_string(), "0.3");
+    assert_eq!(body["top_p"].to_string(), "0.4");
 }
