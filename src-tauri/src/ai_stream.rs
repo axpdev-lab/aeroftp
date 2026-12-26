@@ -1168,7 +1168,7 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                     _ if returns => None,
                     [one] if changes => {
                         let over = text.is_some() && filled(&one) && whole(&calls[one].arguments);
-                        Some(one).filter(|_| !over)
+                        (!over).then_some(one)
                     }
                     _ if !changes && text.is_some() && same.iter().all(filled) => None,
                     _ => return undecided(),
