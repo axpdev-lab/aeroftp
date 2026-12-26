@@ -12451,6 +12451,9 @@ const App: React.FC = () => {
     setLocalListLoading(true);
     let success = false;
     try {
+      // A first explicit navigation also owns an empty panel. Automatic
+      // startup listings leave it available to the connecting profile.
+      if (path && !currentLocalPathRef.current) loadLocalNavigationRef.current++;
       success = await loadLocalFiles(path);
     } finally {
       setLocalListLoading(false);

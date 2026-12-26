@@ -317,6 +317,23 @@ describe('the local folder of a new tab on Windows', () => {
     expect(asked).toEqual(early ? ['G:\\Music'] : ['D:\\Work', 'G:\\Music']);
   });
 
+  it.each([true, false])('keeps the first folder the user opens over a connection (waiting for home: %s)', async early => {
+    const shown = { current: '' };
+    const chosen = 'G:\\Photos';
+    const server = 'D:\\Work';
+    const panel = loader(shown, async path => {
+      if (!early && path === server && !shown.current) {
+        await Promise.resolve();
+        await panel.navigate(chosen);
+      }
+    }, async () => {
+      if (early) await panel.navigate(chosen);
+      return HOME;
+    });
+    await expect(panel.connect(server)).resolves.toBe(chosen);
+    expect(shown.current).toBe(chosen);
+  });
+
   it('leaves the panels where the user went while a download ran', async () => {
     const [Old, New] = ['F:\\Old', 'F:\\New'];
     const [loadLocalFiles, loadLocalFiles2] = [vi.fn(async () => true), vi.fn(async () => true)];
