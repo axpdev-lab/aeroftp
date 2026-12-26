@@ -14351,13 +14351,13 @@ const App: React.FC = () => {
       setDeltaEligibilityPrompt(null);
       return;
     }
-    if (leaveRunning) {
-      transferQueue.stopPending();
-      return;
-    }
     // If batch is paused by circuit breaker, resolve the pause promise
     if (batchResumeResolverRef.current) {
       batchResumeResolverRef.current('cancel');
+    }
+    if (leaveRunning) {
+      transferQueue.stopPending();
+      return;
     }
     // The runner has already returned during completion refresh. A native
     // cancellation could arrive after cleanup releases the latch and cancel

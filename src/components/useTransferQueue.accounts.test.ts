@@ -625,13 +625,13 @@ describe('App', () => {
     });
 
     /** App's Stop, over the queue of the two accounts. */
-    async function stop(activeTransfer: object | null = null) {
+    async function stop(activeTransfer: object | null = null, paused: ((answer: string) => void) | null = null) {
         const calls: string[] = [];
         const ref = <T,>(current: T) => ({ current });
         const flags = { batchCancelledRef: ref(false), cancelLevelRef: ref(0), stopCountRef: ref(0) };
         const press = await compile(block('  const cancelTransfer = async () =>', '  // Circuit breaker: attempt reconnection'), 'cancelTransfer', {
             ...flags, stopAllCountRef: ref(0), syncPreflightPendingRef: ref(null), syncRefreshAbortRef: ref(null), loadLocalWaitersRef: ref(new Set()),
-            remoteSyncRunningRef: ref(false), batchOperationPendingRef: ref(null), activeTransferRef: ref(activeTransfer), batchResumeResolverRef: ref(null),
+            remoteSyncRunningRef: ref(false), batchOperationPendingRef: ref(null), activeTransferRef: ref(activeTransfer), batchResumeResolverRef: ref(paused),
             syncCancelPendingRef: ref(null), setSyncPreflightPending: vi.fn(), setDeltaEligibilityPrompt: vi.fn(), setIsBatchPaused: vi.fn(),
             setBatchPauseReason: vi.fn(), setSyncCancelling: vi.fn(), setActiveTransfer: vi.fn(), dispatchTransferToast: vi.fn(),
             transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
@@ -670,6 +670,15 @@ describe('App', () => {
         await hers.press();
         expect(hers.calls).toEqual(['stop_starting_transfers', 'cancel_transfer']);
         expect(status(ids.running)).toBe('error');
+    });
+
+    it('ends the paused batch of the window also while a transfer of another account runs', async () => {
+        await brunoAfterAnna();
+        const paused = vi.fn();
+        const { calls, press } = await stop(null, paused);
+        await press();
+        expect(paused.mock.calls).toEqual([['cancel']]);
+        expect(calls).toEqual([]);
     });
 
     it('stops a transfer of the window that has no row', async () => {
