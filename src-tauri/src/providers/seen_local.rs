@@ -463,7 +463,6 @@ impl Publication {
         act: impl FnOnce() -> std::io::Result<()>,
         close: impl FnOnce(),
     ) -> std::io::Result<()> {
-        check_for(&self.path, &self.owners)?;
         let key = key(&self.path);
         if !register().contains_key(&key) {
             act()?;
@@ -471,6 +470,7 @@ impl Publication {
             return Ok(());
         }
         let finished = Finished::open(written);
+        check_for(&self.path, &self.owners)?;
         act()?;
         let published = finished.state();
         for entry in register().get_mut(&key).into_iter().flatten() {
@@ -522,6 +522,8 @@ struct Finished {
 
 impl Finished {
     fn open(written: &Path) -> Self {
+        #[cfg(test)]
+        published_hook::run(published_hook::At::Opening, written);
         // Not a link: it can lead to something that does not open.
         let is_file = std::fs::symlink_metadata(written).is_ok_and(|meta| meta.is_file());
         Self {
@@ -574,6 +576,7 @@ pub(crate) mod published_hook {
     /// as a part of the close.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum At {
+        Opening,
         Published,
         Closing,
     }
@@ -1277,6 +1280,25 @@ mod tests {
         assert!(check(&missing).is_ok(), "still absent");
         std::fs::write(&missing, b"new").unwrap();
         assert!(check(&missing).is_err(), "the created file was replaced");
+    }
+
+    #[test]
+    fn a_save_while_opening_the_finished_download_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report");
+        let temp = dir.path().join("part");
+        std::fs::write(&temp, b"download").unwrap();
+        let _held = expect(&path, SeenLocal::Absent);
+        let saved = path.clone();
+        published_hook::set(published_hook::At::Opening, &temp, move || {
+            std::fs::write(saved, b"my edit").unwrap();
+        });
+        let result = publish(&temp, &path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"my edit");
+        assert!(result.as_ref().is_err_and(is_refusal));
+        std::fs::remove_file(&path).unwrap();
+        publish(&temp, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"download");
     }
 
     /// A rename that failed has replaced nothing: the retry is asked about the
