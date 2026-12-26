@@ -4,9 +4,9 @@
 
 import { act, createElement as h, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SSHTerminal } from './SSHTerminal';
-import { sendTerminalCommand } from './terminalCommands';
+import { requestSshShell, sendTerminalCommand } from './terminalCommands';
 
 const backend = vi.hoisted(() => ({
     translate: (key: string, params?: Record<string, string>) => [key, ...Object.values(params ?? {})].join(' '),
@@ -127,7 +127,6 @@ const openSshShell = async () => {
     const sshConnection = { host: 'example.test', port: 22, username: 'user' };
     await act(async () => root.render(h(SSHTerminal, { sshConnection })));
     await click('button:has(svg.lucide-globe)');
-    await click('button[title="devtools.terminalPanel.start"]');
 };
 
 it('reports ready only once both listeners are registered and the screen is cleared', async () => {
@@ -190,7 +189,6 @@ it('opens no session for a tab closed while its host key is checked', async () =
     const sshConnection = { host: 'example.test', port: 22, username: 'user' };
     await act(async () => root.render(h(SSHTerminal, { sshConnection, onCheckHostKey })));
     await click('button:has(svg.lucide-globe)');
-    await click('button[title="devtools.terminalPanel.start"]');
     await act(async () => root.render(null));
     await act(async () => accept(true));
     expect(backend.steps).toEqual([]);
@@ -198,12 +196,54 @@ it('opens no session for a tab closed while its host key is checked', async () =
 
 it('starts an SSH tab only on the server it was opened for', async () => {
     const at = (host: string) => ({ host, port: 22, username: 'user' });
+    backend.refuse = true;
     await act(async () => root.render(h(SSHTerminal, { sshConnection: at('one.test') })));
     await click('button:has(svg.lucide-globe)');
     await act(async () => root.render(h(SSHTerminal, { sshConnection: at('two.test') })));
     await click('button[title="devtools.terminalPanel.start"]');
-    expect(backend.hosts).toEqual(['one.test']);
+    expect(backend.hosts).toEqual(['one.test', 'one.test']);
     expect(backend.spawns).toBe(0);
+});
+
+describe('the SSH button of the toolbar', () => {
+    const at = (host: string) => h(SSHTerminal, { sshConnection: { host, port: 22, username: 'user' } });
+    const ask = () => act(async () => requestSshShell());
+
+    it('opens a shell and signs in, also as the column opens', async () => {
+        requestSshShell();
+        await act(async () => root.render(at('one.test')));
+        expect(backend.hosts).toEqual(['one.test']);
+        // The column closed and opened again: asked once, opened once.
+        await act(async () => root.render(null));
+        await act(async () => root.render(at('one.test')));
+        expect(backend.hosts).toEqual(['one.test']);
+    });
+
+    it('goes back to the shell open on this server, and tries again one that was refused', async () => {
+        backend.refuse = true;
+        await act(async () => root.render(at('one.test')));
+        await ask();
+        backend.refuse = false;
+        await ask();
+        expect(backend.hosts).toEqual(['one.test', 'one.test']);
+        await ask();
+        expect(backend.hosts).toHaveLength(2);
+        await act(async () => root.render(at('two.test')));
+        await ask();
+        expect(backend.hosts).toEqual(['one.test', 'one.test', 'two.test']);
+    });
+
+    it('opens nothing on a server without SSH, nor long after it was asked', async () => {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await ask();
+        await act(async () => root.render(null));
+        vi.useFakeTimers({ toFake: ['Date'] });
+        requestSshShell();
+        vi.setSystemTime(Date.now() + 5000);
+        await act(async () => root.render(at('one.test')));
+        vi.useRealTimers();
+        expect(backend.hosts).toEqual([]);
+    });
 });
 
 const runCommand = async (detail: { command: string; insertOnly?: boolean; local?: boolean }) => {
@@ -224,7 +264,6 @@ it.each([[false, 'uname\n'], [true, 'uname']])('runs a command in the tab in vie
         let opened = () => {};
         backend.opening = new Promise(resolve => { opened = resolve; });
         await click('button:has(svg.lucide-globe)');
-        await click('button[title="devtools.terminalPanel.start"]');
         await runCommand({ command: 'uname', insertOnly });
         await settle();
         expect(written()).toEqual([]);

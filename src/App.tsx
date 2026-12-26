@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { sendTerminalCommand } from './components/DevTools/terminalCommands';
+import { requestSshShell, sendTerminalCommand } from './components/DevTools/terminalCommands';
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
 import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
@@ -9,7 +9,7 @@ import { runOwnedConnectionCleanup } from './gui/connectionCleanup';
 import { buildGeneralProjection, type AiSettingsProjection } from './gui/settingsSchema';
 import { createSettingsHandlers } from './gui/settingsHandlers';
 import { createToolsHandlers } from './gui/toolsHandlers';
-import type { ToolsControl, RegisterToolsControl } from './gui/toolsWorkspace';
+import { toolsPanelCapacity, type ToolsControl, type RegisterToolsControl } from './gui/toolsWorkspace';
 import type { GuiToolsProjection } from './gui/toolsSchema';
 import { bindSettingsScope } from './gui/settingsScope';
 import {
@@ -5654,6 +5654,14 @@ const App: React.FC = () => {
   // offered on a connected FTP/FTPS session only. Computed here, ahead of the
   // command palette that lists it.
   const canSendSiteCommand = siteCommandAvailable(isConnected, liveConnectionParams.protocol);
+  const canOpenSshShell = isConnected && isSshProtocol(liveConnectionParams.protocol);
+  const openSshShell = useCallback(() => {
+    setDevToolsOpen(true);
+    // Next to the other tools, or alone where there is room for one.
+    const show = toolsPanelCapacity(window.innerWidth) > 1 ? 'devtools-panel-ensure' : 'devtools-panel-solo';
+    window.dispatchEvent(new CustomEvent(show, { detail: 'terminal' }));
+    requestSshShell();
+  }, []);
   // One at a time: async commands run as separate tasks, and an older value that
   // lands last would stay in force against the setting on screen.
   const downloadContentCheckSent = useRef<Promise<unknown>>(Promise.resolve());
@@ -6791,6 +6799,7 @@ const App: React.FC = () => {
     // File
     { id: 'file-newfolder', label: t('contextMenu.newFolder'), category: 'file' as CommandCategory, icon: <FolderPlus size={14} />, action: () => createFolder(activePanel === 'remote'), keywords: ['create', 'directory', 'mkdir'] },
     { id: 'file-refresh', label: t('contextMenu.refresh'), category: 'file' as CommandCategory, icon: <RefreshCw size={14} />, action: () => { if (activePanel === 'remote') loadRemoteFiles(); else loadLocalFiles(currentLocalPath); }, keywords: ['reload'] },
+    ...(canOpenSshShell ? [{ id: 'connection-ssh-shell', label: t('devtools.terminalPanel.sshShellTo', { host: serverHost(liveConnectionParams.server) }), category: 'navigation' as CommandCategory, icon: <Terminal size={14} />, action: openSshShell, keywords: ['ssh', 'shell', 'terminal', 'console'] }] : []),
     ...(canSendSiteCommand ? [{ id: 'connection-site-command', label: t('menu.siteCommand'), category: 'navigation' as CommandCategory, icon: <Terminal size={14} />, action: () => setShowSiteCommand(true), keywords: ['site', 'ftp', 'raw', 'quote', 'command', 'glftpd'] }] : []),
     // AI
     { id: 'ai-agent', label: 'AeroAgent', category: 'ai' as CommandCategory, icon: <Bot size={14} />, action: () => window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'agent' })), keywords: ['chat', 'assistant', 'ai'] },
@@ -6810,7 +6819,7 @@ const App: React.FC = () => {
       action: () => window.dispatchEvent(new CustomEvent('aerovault-overlay-toggle')),
       keywords: ['vault', 'aerovault', 'overlay', 'crypt', 'lock', 'unlock', 'encrypt'],
     },
-  ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, loadLocalFiles]);
+  ], [t, activePanel, currentLocalPath, aeroVaultOverlaySession, canSendSiteCommand, canOpenSshShell, openSshShell, liveConnectionParams.server, loadLocalFiles]);
 
   // The local panels that show `dirs` (one folder, or each folder a batch
   // wrote to), each reloaded once however many of them it shows. A download
@@ -24841,6 +24850,16 @@ const App: React.FC = () => {
                         <Zap size={16} />
                         {effectiveTransferSpeedLabel}
                       </button>
+                      {canOpenSshShell && (
+                        <button
+                          onClick={openSshShell}
+                          className="px-3 py-1.5 rounded-lg text-sm flex items-center gap-1.5 transition-colors bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500"
+                          title={t('devtools.terminalPanel.sshShellTo', { host: serverHost(liveConnectionParams.server) })}
+                        >
+                          <Terminal size={16} />
+                          SSH
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
