@@ -762,8 +762,9 @@ fn trash_id_refusal(id: &str, is_folder: bool) -> Option<String> {
 }
 
 /// How much later than asked a share link may expire and still count as the
-/// expiry asked: the server may round to its own unit, never by a day.
-const SHARE_EXPIRY_SLACK_SECS: i64 = 86_400;
+/// expiry asked: `expires_at` is in seconds, so only its rounding, to the
+/// minute at most.
+const SHARE_EXPIRY_SLACK_SECS: i64 = 60;
 
 /// Why the expiry a share link came back with is not the one asked at
 /// `asked_at` for `until` (Unix seconds), if it is not. Earlier is fine (a
@@ -7264,6 +7265,7 @@ mod tests {
         for returned in [
             serde_json::Value::Null,
             serde_json::json!(now + 10 * 86_400),
+            serde_json::json!(now + 86_400),
             serde_json::json!(1),
             serde_json::json!((now + 3600) * 1000),
         ] {
