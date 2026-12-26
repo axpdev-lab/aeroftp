@@ -28793,7 +28793,7 @@ async fn sync_backup_archive_local_inner(
 fn archive_the_file_seen(
     file: &std::path::Path,
     rel: &str,
-    seen: providers::seen_local::SeenLocal,
+    seen: providers::seen_local::Compared,
     archive: impl FnOnce() -> Result<Option<std::path::PathBuf>, String>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     let changed = || {
@@ -50287,7 +50287,7 @@ mod sync_backup_archive_local_tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("inside"), b"kept").unwrap();
         let seen = crate::providers::seen_local::SeenLocal::now(&folder);
-        assert!(crate::providers::seen_local::unchanged(&folder, seen).is_ok());
+        assert!(crate::providers::seen_local::unchanged(&folder, seen.into()).is_ok());
         let crate::providers::seen_local::SeenLocal::File { size, modified_ms } = seen else {
             panic!("setup: the folder was not read");
         };
@@ -50300,6 +50300,7 @@ mod sync_backup_archive_local_tests {
             Some(crate::providers::seen_local::SeenLocalParam {
                 size: Some(size),
                 modified_ms,
+                ..Default::default()
             }),
         )
         .await;
@@ -50319,7 +50320,7 @@ mod sync_backup_archive_local_tests {
         let file = root.join("a.txt");
         std::fs::write(&file, b"compared").unwrap();
         let seen = crate::providers::seen_local::SeenLocal::now(&file);
-        super::archive_the_file_seen(&file, "a.txt", seen, || {
+        super::archive_the_file_seen(&file, "a.txt", seen.into(), || {
             before(&file);
             let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
             let kept = crate::sync_backup::archive_local(root, &dir, "stamp", "a.txt");
@@ -50407,7 +50408,7 @@ mod sync_backup_archive_local_tests {
             let link = root.path().join("link");
             let seen = crate::providers::seen_local::SeenLocal::now(&link);
             let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
-            let kept = super::archive_the_file_seen(&link, "link", seen, || {
+            let kept = super::archive_the_file_seen(&link, "link", seen.into(), || {
                 Ok(crate::sync_backup::archive_local(root.path(), &dir, "links", "link").unwrap())
             })
             .unwrap()
