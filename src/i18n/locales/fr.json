@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP peut restaurer les versions récupérables des fichiers. Restaurez les dossiers depuis Fichiers supprimés sur dropbox.com. Un point d’interrogation signifie que Dropbox n’a pas identifié le type d’élément.",
             "openWithDefaultApp": "Ouvrir avec l'application par défaut",
             "extractHereUncheckedConfirm": "Les noms à l'intérieur de {name} ne peuvent pas être lus avant l'extraction, donc AeroFTP ne peut pas vérifier ce que « Extraire ici » écraserait dans ce dossier. « Extraire dans un dossier » n'écrase jamais rien.",
-            "dosyaTrashTitle": "Corbeille Dosya"
+            "dosyaTrashTitle": "Corbeille Dosya",
+            "trashFolderTakesEarlier": "La suppression d'un dossier supprime aussi les éléments précédemment déplacés de ce dossier vers la corbeille, même s'ils ne sont pas sélectionnés."
         },
         "transfer": {
             "transferring": "Transfert en cours...",

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP može vratiti verzije datoteka koje je moguće oporaviti. Mape vratite iz odjeljka Izbrisane datoteke na dropbox.com. Upitnik znači da Dropbox nije prepoznao vrstu stavke.",
             "openWithDefaultApp": "Otvori zadanom aplikacijom",
             "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje.",
-            "dosyaTrashTitle": "Dosya smeće"
+            "dosyaTrashTitle": "Dosya smeće",
+            "trashFolderTakesEarlier": "Brisanjem mape brišu se i stavke koje su ranije iz nje premještene u smeće, čak i ako nisu odabrane."
         },
         "transfer": {
             "transferring": "Prijenos...",

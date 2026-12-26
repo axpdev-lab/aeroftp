@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP は復元可能なファイルのバージョンを復元できます。フォルダーは dropbox.com の「削除したファイル」から復元してください。疑問符は、Dropbox が項目の種類を識別できなかったことを示します。",
             "openWithDefaultApp": "既定のアプリで開く",
             "extractHereUncheckedConfirm": "{name} 内のファイル名は展開前に読み取れないため、AeroFTP は「ここに展開」がこのフォルダ内の何を上書きするか確認できません。「フォルダに展開」は何も上書きしません。",
-            "dosyaTrashTitle": "Dosya ゴミ箱"
+            "dosyaTrashTitle": "Dosya ゴミ箱",
+            "trashFolderTakesEarlier": "フォルダを削除すると、以前にそのフォルダ内からゴミ箱に移動した項目も、選択していない場合でも削除されます。"
         },
         "transfer": {
             "transferring": "転送中...",

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP, kurtarılabilir dosya sürümlerini geri yükleyebilir. Klasörleri dropbox.com üzerindeki Silinen dosyalar bölümünden geri yükleyin. Soru işareti, Dropbox'ın öğe türünü belirleyemediği anlamına gelir.",
             "openWithDefaultApp": "Varsayılan uygulamayla aç",
             "extractHereUncheckedConfirm": "{name} içindeki adlar çıkarmadan önce okunamaz, bu yüzden AeroFTP “Buraya Çıkar” seçeneğinin bu klasörde neyin üzerine yazacağını denetleyemez. “Klasöre Çıkar” hiçbir zaman üzerine yazmaz.",
-            "dosyaTrashTitle": "Dosya Çöp Kutusu"
+            "dosyaTrashTitle": "Dosya Çöp Kutusu",
+            "trashFolderTakesEarlier": "Bir klasör silindiğinde, daha önce içinden çöp kutusuna taşınmış öğeler de seçili olmasalar bile silinir."
         },
         "transfer": {
             "transferring": "Aktarılıyor...",

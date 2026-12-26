@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP inaweza kurejesha matoleo ya faili yanayoweza kurejeshwa. Rejesha folda kutoka sehemu ya Faili zilizofutwa kwenye dropbox.com. Alama ya kuuliza inamaanisha kuwa Dropbox haikutambua aina ya kipengee.",
             "openWithDefaultApp": "Fungua kwa programu chaguomsingi",
             "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe.",
-            "dosyaTrashTitle": "Tupio la Dosya"
+            "dosyaTrashTitle": "Tupio la Dosya",
+            "trashFolderTakesEarlier": "Kufuta folda pia hufuta vipengele vilivyohamishwa awali kutoka ndani yake kwenda kwenye takataka, hata kama havijachaguliwa."
         },
         "transfer": {
             "transferring": "Inahamisha...",

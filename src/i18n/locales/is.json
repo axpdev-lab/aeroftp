@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP getur endurheimt endurheimtanlegar útgáfur skráa. Endurheimtu möppur úr Eyddum skrám á dropbox.com. Spurningarmerki þýðir að Dropbox hefur ekki greint gerð atriðisins.",
             "openWithDefaultApp": "Opna með sjálfgefnu forriti",
             "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt.",
-            "dosyaTrashTitle": "Dosya rusl"
+            "dosyaTrashTitle": "Dosya rusl",
+            "trashFolderTakesEarlier": "Þegar möppu er eytt er einnig eytt þeim atriðum sem áður voru færð úr henni í ruslið, jafnvel þótt þau séu ekki valin."
         },
         "transfer": {
             "transferring": "Flytur...",

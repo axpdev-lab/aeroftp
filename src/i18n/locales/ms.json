@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP boleh memulihkan versi fail yang masih boleh dipulihkan. Pulihkan folder daripada Fail dipadam di dropbox.com. Tanda soal bermaksud Dropbox tidak mengenal pasti jenis item.",
             "openWithDefaultApp": "Buka dengan apl lalai",
             "extractHereUncheckedConfirm": "Nama di dalam {name} tidak boleh dibaca sebelum pengekstrakan, jadi AeroFTP tidak dapat menyemak apa yang akan ditulis ganti oleh “Ekstrak Di Sini” dalam folder ini. “Ekstrak ke Folder” tidak pernah menulis ganti apa-apa.",
-            "dosyaTrashTitle": "Tong Sampah Dosya"
+            "dosyaTrashTitle": "Tong Sampah Dosya",
+            "trashFolderTakesEarlier": "Memadam folder turut memadam item yang sebelum ini dialihkan dari dalam folder itu ke tong sampah, walaupun item tersebut tidak dipilih."
         },
         "transfer": {
             "transferring": "Memindahkan...",

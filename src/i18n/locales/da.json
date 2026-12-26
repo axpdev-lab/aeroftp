@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan gendanne filversioner, der kan gendannes. Gendan mapper fra Slettede filer på dropbox.com. Et spørgsmålstegn betyder, at Dropbox ikke har identificeret elementtypen.",
             "openWithDefaultApp": "Åbn med standardapp",
             "extractHereUncheckedConfirm": "Navnene i {name} kan ikke læses før udpakning, så AeroFTP kan ikke kontrollere, hvad „Udpak her“ ville overskrive i denne mappe. „Udpak til mappe“ overskriver aldrig noget.",
-            "dosyaTrashTitle": "Dosya papirkurv"
+            "dosyaTrashTitle": "Dosya papirkurv",
+            "trashFolderTakesEarlier": "Når du sletter en mappe, slettes også de elementer, der tidligere er flyttet fra den til papirkurven, selvom de ikke er valgt."
         },
         "transfer": {
             "transferring": "Overfører...",

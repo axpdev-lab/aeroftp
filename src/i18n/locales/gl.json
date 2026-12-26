@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP pode restaurar versións recuperables de ficheiros. Restaura os cartafoles desde Ficheiros eliminados en dropbox.com. Un signo de interrogación indica que Dropbox non identificou o tipo de elemento.",
             "openWithDefaultApp": "Abrir coa aplicación predeterminada",
             "extractHereUncheckedConfirm": "Os nomes dentro de {name} non se poden ler antes de extraer, así que AeroFTP non pode comprobar o que sobrescribiría «Extraer aquí» neste cartafol. «Extraer nun cartafol» nunca sobrescribe.",
-            "dosyaTrashTitle": "Papeleira de Dosya"
+            "dosyaTrashTitle": "Papeleira de Dosya",
+            "trashFolderTakesEarlier": "Ao eliminar un cartafol tamén se eliminan os elementos que antes se moveran ao lixo desde o seu interior, aínda que non estean seleccionados."
         },
         "transfer": {
             "transferring": "Transferindo...",
