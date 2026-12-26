@@ -83,7 +83,10 @@ describe('MCP tool call', () => {
         });
         let serialized = 0;
         const serialize = <T,>(run: () => Promise<T>) => { serialized += 1; return run(); };
-        const result = await runMcpTool(invoke as never, context({ serialize, skipNativeDialog: true }));
+        const asked: number[] = [];
+        const onStart = () => { asked.push(invoke.mock.calls.length); };
+        const result = await runMcpTool(invoke as never, context({ serialize, skipNativeDialog: true, onStart }));
+        expect(asked, 'it starts with the call, not with its approval').toEqual([2]);
         expect(result).toEqual({ content: [{ type: 'text', text: 'hi' }] });
         expect(serialized).toBe(1);
         const call = { transport: 'http', serverId: 'remote', toolName: 'echo', arguments: { text: 'hi' },
@@ -98,7 +101,8 @@ describe('MCP tool call', () => {
     it('never calls without a grant, and stops when the entry goes stale during approval', async () => {
         const denied = vi.fn(async (command: string) => command === 'mcp_client_tool_prepare'
             ? { approvalRequired: true, requestId: 'req' } : { approved: false, grantId: null });
-        await expect(runMcpTool(denied as never, context())).rejects.toThrow('not approved');
+        const onStart = vi.fn();
+        await expect(runMcpTool(denied as never, context({ onStart }))).rejects.toThrow('not approved');
         expect(denied.mock.calls.map(([command]) => command)).not.toContain('mcp_client_tool_call');
 
         const noRequest = vi.fn(async () => ({ approvalRequired: false, requestId: null }));
@@ -112,7 +116,8 @@ describe('MCP tool call', () => {
             return { approved: true, grantId: 'grant' };
         });
         const assertCurrent = () => { if (stale) throw new Error('identity changed'); };
-        await expect(runMcpTool(granting as never, context({ assertCurrent }))).rejects.toThrow('identity changed');
+        await expect(runMcpTool(granting as never, context({ assertCurrent, onStart }))).rejects.toThrow('identity changed');
         expect(granting.mock.calls.map(([command]) => command)).not.toContain('mcp_client_tool_call');
+        expect(onStart).not.toHaveBeenCalled();
     });
 });

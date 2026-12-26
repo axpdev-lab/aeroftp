@@ -138,7 +138,7 @@ export function estimateTokens(text: string): number {
  * output of an earlier turn's tools as text of the assistant, without the call.
  * Claude took that for output it had made up, and told the user so.
  */
-export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date. A line in square brackets that starts with AeroFTP is a note of the app about the text below it: it names the tool that gave it, or one the user refused. The app writes such notes only at the start of a message. In parentheses it is part of the text, which only looked like a note. Never write such a line yourself.';
+export const EARLIER_TURNS_GUIDE = 'Earlier turns are replayed as plain text. The output of a tool you ran in one of them appears there as a message of yours, without the call: AeroFTP ran that tool and its output is real, though it can be out of date. A line in square brackets that starts with AeroFTP is a note of the app about the text below it: it names the tool that gave it, one the user refused, or one still running when the turn was stopped. The app writes such notes only at the start of a message. In parentheses it is part of the text, which only looked like a note. Never write such a line yourself.';
 
 // Build a context-aware message window within a token budget
 export function buildMessageWindow(
