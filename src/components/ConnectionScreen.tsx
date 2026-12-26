@@ -145,6 +145,8 @@ interface ConnectionScreenProps {
 
 // --- FourSharedConnect: OAuth 1.0 authentication for 4shared ---
 interface FourSharedConnectProps {
+    /** Whether a consumer key or secret was typed and is not stored yet. */
+    onFieldsEdited?: (edited: boolean) => void;
     rightColumn: React.ReactNode;
     onConnected: (displayName: string) => void | Promise<void>;
     /** The sign-in cannot start: it would swap the backend for a connect the form then refuses. */
@@ -156,7 +158,7 @@ interface FourSharedConnectProps {
     tokenProfileId: string;
 }
 
-const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onConnected, disabled, tokenProfileId }) => {
+const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onConnected, disabled, tokenProfileId, onFieldsEdited }) => {
     const t = useTranslation();
     const [hasExistingTokens, setHasExistingTokens] = useState(false);
     const [isChecking, setIsChecking] = useState(true);
@@ -166,6 +168,10 @@ const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onCo
     const [consumerKey, setConsumerKey] = useState('');
     const [consumerSecret, setConsumerSecret] = useState('');
     const credentialEdits = useRef({ key: false, secret: false });
+    const [stored, setStored] = useState({ key: '', secret: '' });
+    const edited = consumerKey !== stored.key || consumerSecret !== stored.secret;
+    useEffect(() => { onFieldsEdited?.(edited); }, [edited, onFieldsEdited]);
+    useEffect(() => () => onFieldsEdited?.(false), [onFieldsEdited]);
     const [wantsNewAccount, setWantsNewAccount] = useState(false);
     const [showSecret, setShowSecret] = useState(false);
     const ProviderLogo = PROVIDER_LOGOS.fourshared;
@@ -186,6 +192,7 @@ const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onCo
                 if (cancelled) return;
                 setHasExistingTokens(tokens.status === 'fulfilled' && !!tokens.value);
                 if (credentials.status === 'fulfilled') {
+                    setStored({ key: credentials.value.consumerKey, secret: credentials.value.consumerSecret });
                     if (!credentialEdits.current.key) setConsumerKey(credentials.value.consumerKey);
                     if (!credentialEdits.current.secret) setConsumerSecret(credentials.value.consumerSecret);
                 } else {
@@ -224,6 +231,7 @@ const FourSharedConnect: React.FC<FourSharedConnectProps> = ({ rightColumn, onCo
         try {
             // One call: an import or another window must not see half of the pair.
             await invoke('store_oauth_app', { provider: 'fourshared', clientId: consumerKey, clientSecret: consumerSecret });
+            setStored({ key: consumerKey, secret: consumerSecret });
             await countedOAuthLogin(oauthLoginKey('fourshared', tokenProfileId), () => invoke<string>('fourshared_full_auth', { params: { consumer_key: consumerKey, consumer_secret: consumerSecret, profile_id: tokenProfileId } }));
             setHasExistingTokens(true);
             setWantsNewAccount(false);
@@ -764,6 +772,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const [gitHubPemLoading, setGitHubPemLoading] = useState(false);
     const [gitHubPemInVault, setGitHubPemInVault] = useState(false);
     const [gitHubAppFieldsLocked, setGitHubAppFieldsLocked] = useState(false);
+    const [gitHubAppIdsLoading, setGitHubAppIdsLoading] = useState(false);
 
     // Auto-populate App ID + Installation ID from vault when switching to App (.pem) mode
     useEffect(() => {
@@ -786,6 +795,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 })
                 .catch(() => { if (!cancelled) { setGitHubPemInVault(false); setGitHubAppFieldsLocked(false); } });
         } else {
+            setGitHubAppIdsLoading(true);
             invoke('github_get_app_credentials')
                 .then((result) => {
                     if (cancelled) return;
@@ -811,7 +821,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                         setGitHubAppFieldsLocked(false);
                     }
                 })
-                .catch(() => { if (!cancelled) { setGitHubPemInVault(false); setGitHubAppFieldsLocked(false); } });
+                .catch(() => { if (!cancelled) { setGitHubPemInVault(false); setGitHubAppFieldsLocked(false); } })
+                .finally(() => setGitHubAppIdsLoading(false));
         }
         return () => { cancelled = true; };
     }, [connectionParams.options?.githubAuthMode]);
@@ -859,11 +870,17 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 aeroCryptEnabled, aeroCryptKind, aeroCryptPassword, aeroCryptSalt, aeroCryptPasswordForm, aeroCryptSaltForm,
                 aeroCryptWithHeader, aeroCryptDefaultSalt, aeroCryptFilenameEnc, aeroCryptDirNameEnc, overlaysRemotePath,
             },
-        }, { settled: !editHydrating && !mtpDetecting, editing: !!editingProfileId });
+        }, { settled: !editHydrating && !mtpDetecting && !gitHubAppIdsLoading, editing: !!editingProfileId });
     });
 
     // The AeroShare body keeps its own fields and tells whether they changed.
-    const reportOwnFields = useCallback((guard: GuardKind | null) => draft?.setOwnFieldsChanged(guard !== null), [draft]);
+    const reportOwnFields = useCallback((guard: GuardKind | null) => draft?.setOwnFields(guard), [draft]);
+    // So does a sign-in panel: only the sign-in stores its fields, not Save.
+    const [signInEdited, setSignInEdited] = useState(false);
+    const reportSignInFields = useCallback((edited: boolean) => {
+        setSignInEdited(edited);
+        reportOwnFields(edited ? 'dirty' : null);
+    }, [reportOwnFields]);
 
     // IntroHub: auto-enter edit mode when editingProfile prop is provided
     useEffect(() => {
@@ -1854,6 +1871,23 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         );
     };
 
+    // While a save runs, the form takes no key and no click: it writes the
+    // values it started with, and what was typed meanwhile would be lost. The
+    // questions a save asks are drawn outside of it.
+    const formBodyRef = useRef<HTMLDivElement>(null);
+    const whileSaving = async <T,>(save: () => Promise<T>): Promise<T> => {
+        const body = formBodyRef.current;
+        body?.setAttribute('inert', '');
+        try {
+            return await save();
+        } finally {
+            body?.removeAttribute('inert');
+        }
+    };
+
+    // The main action button saves a profile; otherwise it only connects.
+    const savesProfile = !!editingProfileId || saveConnection;
+
     // Handle the main action button
     const handleConnectAndSave = async () => {
         // #215 follow-up: a local-bridge mode whose helper app is confidently
@@ -1867,7 +1901,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
         if (editingProfileId) {
             // Edit mode: save changes and reset form
-            if (!(await saveToServers())) return;
+            if (!(await whileSaving(saveToServers))) return;
             endEditSession();
             setConnectionName('');
             setSaveConnection(false);
@@ -1882,7 +1916,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             onFormSaved?.();
         } else if (saveConnection) {
             // Save mode: only save, user connects from saved servers list
-            if (!(await saveToServers())) return;
+            if (!(await whileSaving(saveToServers))) return;
             setConnectionName('');
             setSaveConnection(false);
             setPersistModeCredentials(false);
@@ -3182,7 +3216,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                     <X size={20} />
                 </button>
                 <button
-                    onClick={handleSaveAsNew}
+                    onClick={() => whileSaving(handleSaveAsNew)}
                     disabled={loading || remotePathEscapesOverlay || overlaySaveBlocked}
                     className="flex-1 min-w-[140px] py-3 px-4 rounded-lg font-medium text-white bg-green-600 hover:bg-green-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                     title={t('connection.saveAsNewProfileTitle')}
@@ -3191,7 +3225,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                     <span className="truncate">{t('connection.saveAsNewProfile')}</span>
                 </button>
                 <button
-                    onClick={handleConvertMode}
+                    onClick={() => whileSaving(handleConvertMode)}
                     disabled={loading || remotePathEscapesOverlay || overlaySaveBlocked || convertMissingPassword}
                     className="flex-1 min-w-[140px] py-3 px-4 rounded-lg font-medium text-white bg-orange-600 hover:bg-orange-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                     title={t('connection.convertReplacesOriginal')}
@@ -3879,7 +3913,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             </button>
                         )}
                         {showCancelSaveAsNew && editingProfileId && (
-                            <button onClick={handleSaveAsNew} disabled={remotePathEscapesOverlay || overlaySaveBlocked} className="px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-medium rounded-lg transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed" title={t('connection.saveAsNew')}>
+                            <button onClick={() => whileSaving(handleSaveAsNew)} disabled={remotePathEscapesOverlay || overlaySaveBlocked} className="px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-medium rounded-lg transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed" title={t('connection.saveAsNew')}>
                                 <Copy size={18} />
                             </button>
                         )}
@@ -3889,7 +3923,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             </button>
                         )}
                         <button
-                            data-form-save
+                            data-form-save={savesProfile && !signInEdited ? true : undefined}
                             onClick={saveOverride || handleConnectAndSave}
                             disabled={saveOverride ? (loading || btnDisabled) : (loading || btnDisabled || overlaySaveBlocked || remotePathEscapesOverlay)}
                             className={`${(showCancelSaveAsNew || cancelOverride) ? 'flex-1' : 'w-full'} py-3 rounded-lg font-medium text-white cursor-pointer active:scale-[0.98] transition-all flex items-center justify-center gap-2 shadow-[0_1px_3px_rgba(0,0,0,0.08)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.3)] disabled:opacity-50 ${loading ? 'bg-gray-400 !cursor-not-allowed' : buttonColorClass}`}
@@ -4025,7 +4059,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     return (
         <>
         <CopyableFormFields enabled={active && !!editingProfileId} className={`w-full mx-auto relative z-10 ${cardMaxW}`}>
-            <div>
+            <div ref={formBodyRef}>
                 {/* Quick Connect */}
                 <div className="min-w-0 w-full overflow-hidden bg-white dark:bg-gray-800 rounded-lg border border-gray-100 dark:border-gray-700/50 shadow-[0_1px_3px_rgba(0,0,0,0.08)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.3)] p-6">
                     {/* Header: title and the "Connect to X" subtitle */}
@@ -4272,6 +4306,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             </div>
                         ) : isFourSharedProvider(protocol) ? (
                             <FourSharedConnect
+                                onFieldsEdited={reportSignInFields}
                                 tokenProfileId={fourSharedTokenProfileId}
                                 disabled={remotePathEscapesOverlay || overlaySaveBlocked}
                                 rightColumn={renderRightColumn(
@@ -4280,7 +4315,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             disabled: !oauthEditHasChanges() || remotePathEscapesOverlay || overlaySaveBlocked,
                                             buttonColorClass: 'bg-green-600 hover:bg-green-700',
                                             hideSaveButton: false,
-                                            saveOverride: handleOAuthMetadataSave,
+                                            saveOverride: () => whileSaving(handleOAuthMetadataSave),
                                             cancelOverride: handleCancelEditAndClose,
                                             buttonText: (<><Save size={18} /> {t('common.save')}</>),
                                         }
@@ -4347,6 +4382,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                             />
                         ) : isOAuthProvider(protocol) ? (
                             <OAuthConnect
+                                onFieldsEdited={reportSignInFields}
                                 disabled={remotePathEscapesOverlay || overlaySaveBlocked}
                                 provider={protocol as 'googledrive' | 'googlephotos' | 'dropbox' | 'onedrive' | 'box' | 'pcloud' | 'zohoworkdrive' | 'yandexdisk'}
                                 initialLocalPath={quickConnectDirs.localDir}
@@ -4357,7 +4393,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             disabled: !oauthEditHasChanges() || remotePathEscapesOverlay || overlaySaveBlocked,
                                             buttonColorClass: 'bg-green-600 hover:bg-green-700',
                                             hideSaveButton: false,
-                                            saveOverride: handleOAuthMetadataSave,
+                                            saveOverride: () => whileSaving(handleOAuthMetadataSave),
                                             cancelOverride: handleCancelEditAndClose,
                                             buttonText: (<><Save size={18} /> {t('common.save')}</>),
                                         }
@@ -4478,7 +4514,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         localFolder: connectionParams.options?.peerLocalFolder ?? editingProfile?.options?.peerLocalFolder ?? '',
                                         customIconUrl: customIconForSave ?? editingProfile?.customIconUrl,
                                     }}
-                                    onSaveEdit={savePeerEditedProfile}
+                                    onSaveEdit={(values) => whileSaving(() => savePeerEditedProfile(values))}
                                     onCloseGuardChange={reportOwnFields}
                                     onClose={() => { onFormSaved?.(); }}
                                 />
@@ -5391,7 +5427,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
                                         <div className="pt-3">
                                             <button
-                                                data-form-save
+                                                data-form-save={savesProfile ? true : undefined}
                                                 onClick={handleConnectAndSave}
                                                 disabled={loading || !connectionParams.server || (!connectionParams.password && !gitHubPemInVault && connectionParams.options?.githubAuthMode !== 'authorize')}
                                                 className={`w-full py-3.5 rounded-lg font-medium text-white cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.08)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.3)] active:scale-[0.98] transition-all flex items-center justify-center gap-2
@@ -6244,7 +6280,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         {/* Connect Button */}
                                         <div className="pt-2">
                                             <button
-                                                data-form-save
+                                                data-form-save={savesProfile ? true : undefined}
                                                 onClick={handleConnectAndSave}
                                                 disabled={loading || bridgeSaveBlocked || !connectionParams.server || !connectionParams.password}
                                                 className={`w-full py-3.5 rounded-lg font-medium text-white cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.08)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.3)] active:scale-[0.98] transition-all flex items-center justify-center gap-2

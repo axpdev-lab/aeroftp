@@ -359,6 +359,14 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         }
     }, [appTheme]);
 
+    // The text of an editor lives in its column: with unsaved changes, a
+    // column turned off is hidden and not removed.
+    const [editorDirty, setEditorDirty] = useState(false);
+    const handleEditorDirty = useCallback((dirty: boolean) => {
+        setEditorDirty(dirty);
+        onDirtyChange?.(dirty);
+    }, [onDirtyChange]);
+
     // Panel visibility state
     const [panels, setPanels] = useState<PanelVisibility>({
         editor: true,
@@ -738,17 +746,18 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                         {dropInfoToast.message}
                     </div>
                 )}
-                {visiblePanels.length === 0 ? (
+                {visiblePanels.length === 0 && (
                     <div className={`flex-1 flex items-center justify-center ${theme.text} text-sm`}>
                         <Columns3 size={24} className="mr-2 opacity-50" />
                         {t('devtools.noPanelsActive')}
                     </div>
-                ) : (
+                )}
+                {(visiblePanels.length > 0 || editorDirty) && (
                     <>
-                        {visiblePanels.includes('editor') && (
+                        {(visiblePanels.includes('editor') || editorDirty) && (
                             <div
                                 data-testid={TID.toolsPanel} data-tool="editor"
-                                className="flex flex-col overflow-hidden"
+                                className={`flex flex-col overflow-hidden ${visiblePanels.includes('editor') ? '' : 'hidden'}`}
                                 style={{ width: getPanelWidth('editor') }}
                                 onDragEnter={(e) => {
                                     if (!canDropInEditor(e.dataTransfer)) return;
@@ -792,7 +801,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                                         }}
                                         className="h-full"
                                         theme={editorTheme}
-                                        onDirtyChange={onDirtyChange}
+                                        onDirtyChange={handleEditorDirty}
                                         editingLocked={editingLocked}
                                         isEditingLocked={isEditingLocked}
                                         onAskAgent={(code, fileName) => {

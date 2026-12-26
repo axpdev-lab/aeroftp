@@ -217,18 +217,23 @@ fn stage_image(
     Ok(staged)
 }
 
-/// Encodes a PNG small enough that a crop does not outgrow its original: the
-/// `image` crate compresses for speed by default and never writes a palette
-/// (#1800). Photos, screenshots and pictures of few colors each want another
-/// encoding, so the smallest is kept.
+/// Encodes a PNG in the ways a photo, a screenshot and a picture of few colors
+/// each want, and keeps the smallest. The `image` crate compresses for speed by
+/// default and never writes a palette, so a crop could outgrow its original
+/// (#1800); a better encoder than these three can still have made a smaller one.
 ///
 /// A small picture is compressed as far as it goes: on a very regular one the
 /// default level gives up much, and an original that did not would be smaller
 /// than its crop. On a large photo that takes ten seconds and gains 3%.
+///
+/// A huge picture is encoded once: each way holds a result of its own, which
+/// can be as large as the pixels.
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
     const SMALL: u64 = 1_000_000;
+    const HUGE: u64 = 50_000_000;
     let (width, height) = img.dimensions();
-    let thorough = if u64::from(width) * u64::from(height) <= SMALL {
+    let pixels = u64::from(width) * u64::from(height);
+    let thorough = if pixels <= SMALL {
         CompressionType::Best
     } else {
         CompressionType::Default
@@ -239,6 +244,9 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         Ok::<_, String>(out)
     };
+    if pixels > HUGE {
+        return encode(thorough, PngFilter::Adaptive);
+    }
     let (adaptive, plain) = std::thread::scope(|scope| {
         let adaptive = scope.spawn(|| encode(thorough, PngFilter::Adaptive));
         let plain = encode(CompressionType::Default, PngFilter::NoFilter);

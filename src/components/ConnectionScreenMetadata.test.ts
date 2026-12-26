@@ -695,6 +695,69 @@ describe('IntroHub form drafts across tab switches', () => {
         expect(form.isConnected).toBe(false);
         expect(profiles.map(profile => profile.name)).toEqual(['Renamed', 'Second']);
     });
+
+    it('does not ask about the GitHub App IDs that the form reads by itself', async () => {
+        let read = (_: unknown) => {};
+        const answered = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string, args?: unknown) =>
+            command === 'github_get_app_credentials' ? new Promise(resolve => { read = resolve; }) : answered(command, args));
+        await openHub({ protocol: 'github', password: undefined, options: { githubAuthMode: 'app' } });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        await act(async () => { form.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        await act(async () => { read({ app_id: '1', installation_id: '2' }); await new Promise(resolve => setTimeout(resolve, 20)); });
+        await closeTab('First');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(form.isConnected).toBe(false);
+    });
+
+    it('takes no change to a form while its save runs', async () => {
+        await openHub();
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        const name = [...form.querySelectorAll('input')].find(input => input.value === 'First')!;
+        await type(name, 'Renamed');
+        let write = (_: 'ok' | 'refused') => {};
+        const answered = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+            if (command === 'user_partitions_save_active_server_profiles') {
+                await new Promise<void>((resolve, reject) => { write = how => how === 'ok' ? resolve() : reject(new Error('refused')); });
+            }
+            return answered(command, args);
+        });
+        const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        const closed = () => !!name.closest('[inert]');
+        await closeTab('Renamed');
+        await answer('common.save');
+        await settle();
+        expect(closed()).toBe(true);
+        // A save that fails gives the form back, with what was typed.
+        await act(async () => write('refused'));
+        await settle();
+        expect(closed()).toBe(false);
+        expect(name.value).toBe('Renamed');
+        await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent === 'common.ok')?.click());
+        await closeTab('Renamed');
+        await answer('common.save');
+        await settle();
+        await act(async () => write('ok'));
+        await settle();
+        expect(form.isConnected).toBe(false);
+        expect(profiles[0].name).toBe('Renamed');
+    });
+
+    it('asks about a 4shared key that was typed, and offers no Save, which would not store it', async () => {
+        await openHub({ protocol: 'fourshared', password: undefined, hasStoredCredential: true });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        await type(form.querySelector<HTMLInputElement>('input[placeholder="connection.fourshared.enterConsumerKey"]')!, 'typed-key');
+        await closeTab('First');
+        expect(form.isConnected).toBe(true);
+        const choices = [...container.querySelectorAll('[role="alertdialog"] button')].map(element => element.textContent);
+        expect(choices).toEqual(['modalGuard.keepEditing', 'modalGuard.discardAndClose']);
+    });
 });
 
 describe('Puter WebDAV credential guidance and Advanced Server override', () => {

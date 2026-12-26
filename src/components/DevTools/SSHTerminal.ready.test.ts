@@ -233,6 +233,18 @@ describe('the SSH button of the toolbar', () => {
         expect(backend.hosts).toEqual(['one.test', 'one.test', 'two.test']);
     });
 
+    it('opens a shell of its own for another key of the same user', async () => {
+        const as = (privateKeyPath?: string) => h(SSHTerminal, { sshConnection: { host: 'one.test', port: 22, username: 'user', privateKeyPath } });
+        await act(async () => root.render(as('/keys/backup')));
+        await ask();
+        await act(async () => root.render(as('/keys/admin')));
+        await ask();
+        expect(backend.hosts).toHaveLength(2);
+        await act(async () => root.render(as('/keys/backup')));
+        await ask();
+        expect(backend.hosts).toHaveLength(2);
+    });
+
     it('opens nothing on a server without SSH, nor long after it was asked', async () => {
         await act(async () => root.render(h(SSHTerminal, {})));
         await ask();

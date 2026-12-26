@@ -9,7 +9,7 @@ import { runOwnedConnectionCleanup } from './gui/connectionCleanup';
 import { buildGeneralProjection, type AiSettingsProjection } from './gui/settingsSchema';
 import { createSettingsHandlers } from './gui/settingsHandlers';
 import { createToolsHandlers } from './gui/toolsHandlers';
-import { toolsPanelCapacity, type ToolsControl, type RegisterToolsControl } from './gui/toolsWorkspace';
+import { type ToolsControl, type RegisterToolsControl } from './gui/toolsWorkspace';
 import type { GuiToolsProjection } from './gui/toolsSchema';
 import { bindSettingsScope } from './gui/settingsScope';
 import {
@@ -5657,9 +5657,7 @@ const App: React.FC = () => {
   const canOpenSshShell = isConnected && isSshProtocol(liveConnectionParams.protocol);
   const openSshShell = useCallback(() => {
     setDevToolsOpen(true);
-    // Next to the other tools, or alone where there is room for one.
-    const show = toolsPanelCapacity(window.innerWidth) > 1 ? 'devtools-panel-ensure' : 'devtools-panel-solo';
-    window.dispatchEvent(new CustomEvent(show, { detail: 'terminal' }));
+    window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
     requestSshShell();
   }, []);
   // One at a time: async commands run as separate tasks, and an older value that

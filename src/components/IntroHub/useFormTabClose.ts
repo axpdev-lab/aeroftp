@@ -2,11 +2,13 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { GuardKind } from '../../hooks/useGuardedClose';
 import { FormDraft } from './formDraft';
 
 /** `ready`: the form's Save can be pressed. `blocked`: it is there but refuses
  *  the form as it is. `none`: this form has no plain Save (a sign-in, a mode
- *  change that asks between a copy and a conversion). */
+ *  change that asks between a copy and a conversion, a form that connects
+ *  without saving). */
 export type FormSaveState = 'ready' | 'blocked' | 'none';
 
 interface Options {
@@ -85,7 +87,9 @@ export function useFormTabClose({ tabIds, close, activate }: Options) {
 
     const asking = currentOpen && !saving ? current : undefined;
     const button = asking === undefined ? null : saveButton(asking);
+    // An operation under way in the form goes on after the tab is closed.
+    const kind: GuardKind = (asking === undefined ? null : draftOf(asking).guard()) ?? 'dirty';
     const saveState: FormSaveState = !button ? 'none' : button.disabled ? 'blocked' : 'ready';
 
-    return { requestClose, draftOf, interact, asking, saveState, keep, discard, save };
+    return { requestClose, draftOf, interact, asking, kind, saveState, keep, discard, save };
 }

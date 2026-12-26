@@ -511,6 +511,7 @@ export function IntroHub(props: IntroHubProps) {
                         hidden={activeTab !== formTab.id}
                         className={activeTab === formTab.id ? 'flex-1 flex flex-col' : 'hidden'}
                         onPointerDownCapture={() => tabClose.interact(formTab.id)}
+                        onClickCapture={() => tabClose.interact(formTab.id)}
                         onKeyDownCapture={() => tabClose.interact(formTab.id)}
                         onInputCapture={() => tabClose.interact(formTab.id)}
                     >
@@ -551,7 +552,8 @@ export function IntroHub(props: IntroHubProps) {
             {tabClose.asking && (
                 <GuardedCloseConfirm
                     key={tabClose.asking}
-                    kind="dirty"
+                    kind={tabClose.kind}
+                    canAbort={false}
                     saveState={tabClose.saveState}
                     onSave={tabClose.save}
                     onKeep={tabClose.keep}

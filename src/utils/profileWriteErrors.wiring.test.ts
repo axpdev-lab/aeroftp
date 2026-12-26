@@ -59,6 +59,7 @@ function fixture(fail: 'read' | 'write' | 'none' = 'write') {
         modeChanged: true, targetModeLabel: 'Native', originalEditMode: { protocol: 'webdav' },
         customIconForSave: undefined, faviconForSave: undefined, editHydratedPasswordRef: { current: '' },
         modeCredentialSnapshotsRef: { current: { ftp: 'fixture' } }, bridgeSaveBlocked: false,
+        whileSaving: (save: () => Promise<unknown>) => save(),
         loadSavedServerProfiles: read, loadSavedServerProfilesStrict: read, storeSavedServerProfiles: store, revertConvertedProfile, accountChangeGeneration: () => 0,
         readSavedServerProfilesForWrite: async () => ({ profiles: await read(), userId: 7, revision: 'r7' }),
         tryStoreCredential: vi.fn(async () => true), stashFilenApiKey: vi.fn(async () => false),

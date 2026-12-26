@@ -470,6 +470,12 @@ export interface SshConnectionInfo {
     keyPassphrase?: string;
 }
 
+/** The same user of the same server with the same key. A server can give each
+ *  key other rights, so another key is another shell. */
+const sameLogin = (a: SshConnectionInfo | null | undefined, b: SshConnectionInfo | null | undefined): boolean => !!a && !!b
+    && a.host === b.host && a.port === b.port && a.username === b.username
+    && (a.privateKeyPath ?? '') === (b.privateKeyPath ?? '');
+
 interface SSHTerminalProps {
     className?: string;
     localPath?: string;
@@ -959,10 +965,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             if (tab.type === 'ssh') {
                 // The server the tab was opened for, with its present
                 // credentials when the panel is still on it.
-                const connection = [sshConnection, tab.connection].find(c => c
-                    && c.host === tab.connection?.host
-                    && c.port === tab.connection.port
-                    && c.username === tab.connection.username);
+                const connection = [sshConnection, tab.connection].find(c => sameLogin(c, tab.connection));
                 if (!connection) throw new Error('SSH connection not available');
                 // SEC-P1-06: TOFU host key check before SSH shell open
                 if (onCheckHostKey) {
@@ -1308,10 +1311,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // server, or a new one.
     useEffect(() => receiveSshShellRequests(() => {
         if (!sshConnection) return;
-        const here = tabs.filter(({ type, connection }) => type === 'ssh'
-            && connection?.host === sshConnection.host
-            && connection.port === sshConnection.port
-            && connection.username === sshConnection.username);
+        const here = tabs.filter(({ type, connection }) => type === 'ssh' && sameLogin(connection, sshConnection));
         const tab = here.find(({ isConnected, isConnecting }) => isConnected || isConnecting) ?? here[0];
         if (!tab) {
             addSshTab();

@@ -38,6 +38,8 @@ interface OAuthConnectProps {
   onConnectionNameChange?: (name: string) => void;
   isEditing?: boolean;
   rightColumn?: React.ReactNode;
+  /** Whether the client ID, its secret or the region differ from the stored ones. */
+  onFieldsEdited?: (edited: boolean) => void;
 }
 
 const providerMap: Record<OAuthUiProvider, OAuthProvider> = {
@@ -104,6 +106,7 @@ export const OAuthConnect: React.FC<OAuthConnectProps> = ({
   onSaveConnectionChange,
   isEditing = false,
   rightColumn,
+  onFieldsEdited,
 }) => {
   const { t } = useI18n();
   const { isAuthenticating, error, startAuth, connect } = useOAuth2();
@@ -116,6 +119,10 @@ export const OAuthConnect: React.FC<OAuthConnectProps> = ({
   const [zohoRegion, setZohoRegion] = useState('us');
   const [wantToSave, setWantToSave] = useState(saveConnection);
   const [redirectUri, setRedirectUri] = useState('');
+  const [stored, setStored] = useState({ clientId: '', clientSecret: '', region: 'us' });
+  const edited = clientId !== stored.clientId || clientSecret !== stored.clientSecret || zohoRegion !== stored.region;
+  useEffect(() => { onFieldsEdited?.(edited); }, [edited, onFieldsEdited]);
+  useEffect(() => () => onFieldsEdited?.(false), [onFieldsEdited]);
   const { copied: copiedUri, copy: copyRedirectUri } = useClipboardCopy();
 
   const oauthProvider = providerMap[provider];
@@ -141,11 +148,13 @@ export const OAuthConnect: React.FC<OAuthConnectProps> = ({
     credentialEdits.current = { clientId: false, clientSecret: false, region: false };
     setClientId('');
     setClientSecret('');
+    setStored((now) => ({ ...now, clientId: '', clientSecret: '' }));
     setCredentialError(null);
     const load = async () => {
       try {
         const credentials = await loadOAuthClientCredentials(provider);
         if (cancelled) return;
+        setStored((now) => ({ ...now, clientId: credentials.clientId, clientSecret: credentials.clientSecret }));
         if (!credentialEdits.current.clientId) setClientId(credentials.clientId);
         if (!credentialEdits.current.clientSecret) setClientSecret(credentials.clientSecret);
       } catch (reason) {
@@ -154,7 +163,9 @@ export const OAuthConnect: React.FC<OAuthConnectProps> = ({
       if (isZoho) {
         try {
           const region = await getCredentialWithRetry(`oauth_${provider}_region`);
-          if (!cancelled && !credentialEdits.current.region && region) setZohoRegion(region);
+          if (cancelled || !region) return;
+          setStored((now) => ({ ...now, region }));
+          if (!credentialEdits.current.region) setZohoRegion(region);
         } catch { /* Keep US default. */ }
       }
     };
@@ -182,6 +193,7 @@ export const OAuthConnect: React.FC<OAuthConnectProps> = ({
         clientSecret,
         ...(isZoho ? { region: zohoRegion } : {}),
       });
+      setStored({ clientId, clientSecret, region: zohoRegion });
     } catch (reason) {
       setAppSaveError(String(reason));
       return;

@@ -42,7 +42,7 @@ function Hub({ saves }: { saves: Record<string, Save> }) {
                 </div>
             ))}
             {api.asking && (
-                <GuardedCloseConfirm key={api.asking} kind="dirty" saveState={api.saveState} onSave={api.save} onKeep={api.keep} onConfirm={api.discard} />
+                <GuardedCloseConfirm key={api.asking} kind={api.kind} canAbort={false} saveState={api.saveState} onSave={api.save} onKeep={api.keep} onConfirm={api.discard} />
             )}
         </>
     );
@@ -62,7 +62,7 @@ afterEach(async () => {
 
 const mount = async (saves: Record<string, Save>, dirty: string[]) => {
     await act(async () => root.render(<Hub saves={saves} />));
-    for (const id of dirty) api.draftOf(id).setOwnFieldsChanged(true);
+    for (const id of dirty) api.draftOf(id).setOwnFields('dirty');
 };
 const open = () => [...host.querySelectorAll('[data-form-tab-id]')].map((el) => el.getAttribute('data-form-tab-id'));
 const dialog = () => host.querySelector('[role="alertdialog"]');
@@ -130,6 +130,15 @@ describe('closing connection form tabs', () => {
         expect(labels()).toEqual([texts.keepEditing, texts.discardAndClose]);
     });
 
+    it('says that an operation under way goes on, and offers no Save', async () => {
+        await mount({ a: 'none' }, []);
+        api.draftOf('a').setOwnFields('busy');
+        await close('a');
+        expect(open()).toEqual(['a']);
+        expect(dialog()!.textContent).toContain(texts.busyBodyKeepsRunning);
+        expect(labels()).not.toContain('Save');
+    });
+
     it('asks about each unsaved tab in turn when all are closed', async () => {
         await mount({ a: 'ok', b: 'ok', c: 'ok' }, ['a', 'c']);
         await close('a', 'b', 'c');
@@ -151,6 +160,6 @@ describe('closing connection form tabs', () => {
         // Every button that runs the form's save can be found by the dialog.
         const saves = screenSource.match(/onClick=\{(?:saveOverride \|\| )?handleConnectAndSave\}/g) ?? [];
         expect(saves).toHaveLength(3);
-        expect(screenSource.match(/data-form-save\n\s+onClick=\{(?:saveOverride \|\| )?handleConnectAndSave\}/g)).toHaveLength(saves.length);
+        expect(screenSource.match(/data-form-save=\{savesProfile[^}]*\}\n\s+onClick=\{(?:saveOverride \|\| )?handleConnectAndSave\}/g)).toHaveLength(saves.length);
     });
 });

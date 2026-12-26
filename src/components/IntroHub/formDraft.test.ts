@@ -6,14 +6,18 @@ import { FormDraft } from './formDraft';
 
 const EDIT = { settled: true, editing: true };
 const NEW = { settled: true, editing: false };
+const LOADING = { settled: false, editing: true };
+/** What the form reads by itself arrives in a later task than the press. */
+const later = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe('FormDraft', () => {
-    it('does not take what the form fills in by itself for a change', () => {
+    it('does not take what the form fills in by itself for a change', async () => {
         const draft = new FormDraft();
         draft.update({ protocol: 'sftp', loaded: { password: '' } }, { settled: false, editing: true });
         // A click while the stored password is still being read. It arrives
         // with the end of the reading, or just before it.
         draft.interact();
+        await later();
         draft.update({ protocol: 'sftp', loaded: { password: 'stored' } }, EDIT);
         expect(draft.isDirty()).toBe(false);
         draft.update({ protocol: 'sftp', loaded: { password: 'typed' } }, EDIT);
@@ -27,6 +31,49 @@ describe('FormDraft', () => {
         draft.update({ protocol: 'sftp', name: 'NAS 2', loaded: {} }, { settled: false, editing: true });
         draft.update({ protocol: 'sftp', name: 'NAS 2', loaded: { password: 'stored' } }, EDIT);
         expect(draft.isDirty()).toBe(true);
+    });
+
+    it('keeps a change to a loaded value made while another is still being read', async () => {
+        const draft = new FormDraft();
+        const stored = { password: 'stored', options: { region: 'eu' }, aeroCryptKeyfilePath: '' };
+        draft.update({ protocol: 's3', loaded: stored }, LOADING);
+        draft.interact();
+        draft.update({ protocol: 's3', loaded: { ...stored, options: { region: 'us' } } }, LOADING);
+        await later();
+        // The path of the key file arrives, then the reading ends.
+        const read = { ...stored, options: { region: 'us' }, aeroCryptKeyfilePath: '/key' };
+        draft.update({ protocol: 's3', loaded: read }, LOADING);
+        draft.update({ protocol: 's3', loaded: read }, EDIT);
+        expect(draft.isDirty()).toBe(true);
+        draft.interact();
+        draft.update({ protocol: 's3', loaded: { ...read, options: { region: 'eu' } } }, EDIT);
+        expect(draft.isDirty()).toBe(false);
+    });
+
+    it('keeps a password typed before a second scan for devices', async () => {
+        const draft = new FormDraft();
+        draft.update({ protocol: 'mtp', loaded: { password: '' } }, EDIT);
+        draft.interact();
+        draft.update({ protocol: 'mtp', loaded: { password: 'typed' } }, EDIT);
+        await later();
+        draft.update({ protocol: 'mtp', loaded: { password: 'typed' } }, LOADING);
+        draft.update({ protocol: 'mtp', loaded: { password: 'typed', mtpFingerprint: 'phone' } }, EDIT);
+        expect(draft.isDirty()).toBe(true);
+    });
+
+    it('forgets a change of another mode that was undone there', () => {
+        const draft = new FormDraft();
+        const show = (protocol: string, password: string) => draft.update({ protocol, loaded: { password }, persistModeCredentials: true }, EDIT);
+        show('filen', 'one');
+        draft.interact();
+        show('s3', 'two');
+        show('s3', 'three');
+        show('filen', 'one');
+        expect(draft.isDirty()).toBe(true);
+        show('s3', 'three');
+        show('s3', 'two');
+        show('filen', 'one');
+        expect(draft.isDirty()).toBe(false);
     });
 
     it('remembers a change made in another mode of the same provider, when a save writes it', () => {
@@ -89,9 +136,11 @@ describe('FormDraft', () => {
     it('follows a part that keeps its own fields', () => {
         const draft = new FormDraft();
         draft.update({ protocol: 'peer' }, EDIT);
-        draft.setOwnFieldsChanged(true);
-        expect(draft.isDirty()).toBe(true);
-        draft.setOwnFieldsChanged(false);
-        expect(draft.isDirty()).toBe(false);
+        draft.setOwnFields('dirty');
+        expect(draft.guard()).toBe('dirty');
+        draft.setOwnFields('busy');
+        expect(draft.guard()).toBe('busy');
+        draft.setOwnFields(null);
+        expect(draft.guard()).toBeNull();
     });
 });

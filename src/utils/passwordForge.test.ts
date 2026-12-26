@@ -29,7 +29,8 @@ describe('passwordForge', () => {
         for (const symbol of '!@#$%^&*()[]{}<>?~') {
             expect(filenBridgeCredentialError(`Key${symbol}23`, FILEN_S3_REJECTED_CHARACTERS)).toBe('rejected');
         }
-        expect(filenBridgeCredentialError('Secret+Key=23', FILEN_S3_REJECTED_CHARACTERS)).toBeNull();
+        expect(filenBridgeCredentialError('Secret/+Key=23', FILEN_S3_REJECTED_CHARACTERS)).toBeNull();
+        expect(filenBridgeCredentialError('Access/Key23', FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBe('rejected');
         expect(filenBridgeCredentialError('Access+Key=23', FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBe('rejected');
         expect(filenBridgeCredentialError('AccessKey23', FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBeNull();
     });
