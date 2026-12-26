@@ -1010,13 +1010,19 @@ struct FoundCall {
     together: bool,
 }
 
+fn not_told_apart(tool: &str) -> String {
+    let tool = if tool.is_empty() { "a tool" } else { tool };
+    format!("The calls to {tool} cannot be told apart, so none was run.")
+}
+
 /// Writes in every piece the place of its call, when a server left out any.
 ///
 /// An id is the id of one call, unless the server shows that it gives one to
 /// every piece: none comes back, and one is on a piece that is no call alone.
+/// Or it gives one to every call: two places it says, or two tools, are two.
 /// What can be read as one call and as two is an error, so nothing runs.
 fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
-    use crate::ai_native::{arguments_text, empty_call, whole_arguments};
+    use crate::ai_native::{arguments_text, empty_call, repeats_arguments, whole_arguments};
     let id_of = |piece: &serde_json::Value| piece["id"].as_str().unwrap_or_default().to_owned();
     let name_of = |piece: &serde_json::Value| {
         let name = piece["function"]["name"].as_str();
@@ -1100,35 +1106,75 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
             }
             let unclear = last.len() > pieces && known != pieces;
             let (id, name, text) = (id_of(piece), name_of(piece), text_of(piece));
-            let undecided = || {
-                let tool = if name.is_empty() { "a tool" } else { &name };
-                Err(format!(
-                    "The calls to {tool} cannot be told apart, so none was run."
-                ))
-            };
+            let undecided = || Err(not_told_apart(&name));
             // Two whole calls in one delta are two, also when a server gives
             // every call the same id. One whose fields are all in the second is
             // the same said again, however it is written, or is not whole.
             let stands = !name.is_empty() && text.as_deref().is_some_and(&whole);
             let another = |place: usize| {
-                let before = &calls[place];
-                let renamed = !before.name.is_empty() && before.name != name;
-                let differs = renamed || !contained(&before.arguments, &text);
+                let differs = !contained(&calls[place].arguments, &text);
                 stands && here.contains(&Some(place)) && differs
             };
-            // With one id for every call, the tool says which of them goes on.
-            let own = |call: &FoundCall| !id.is_empty() && call.ids.contains(&id);
-            let same_id = calls
-                .iter()
-                .position(|call| own(call) && !name.is_empty() && call.name == name)
-                .or_else(|| calls.iter().position(own))
-                .filter(|place| !another(*place));
-            let place = if let Some(index) = piece["index"].as_u64() {
-                let taken = |place: &usize| by_index.values().any(|used| used == place);
-                let place = same_id.or(by_index.get(&index).copied()).or_else(|| {
-                    let place = usize::try_from(index).ok()?;
-                    Some(place).filter(|place| *place < calls.len() && !taken(place))
-                });
+            // A place the server says is of one call, and a call has one place.
+            let index = piece["index"].as_u64();
+            let elsewhere = |place: usize| {
+                let mut said = by_index.iter().filter(|(_, used)| **used == place);
+                index.is_some_and(|index| said.any(|(at, _)| *at != index))
+            };
+            let own: Vec<usize> = (0..calls.len())
+                .filter(|place| {
+                    let call = &calls[*place];
+                    let same_tool = name.is_empty() || call.name.is_empty() || call.name == name;
+                    let same_id = !id.is_empty() && call.ids.contains(&id);
+                    same_id && same_tool && !another(*place) && !elsewhere(*place)
+                })
+                .collect();
+            let bound = index.and_then(|index| by_index.get(&index).copied());
+            // One not said yet can be that of a call that came without any.
+            let guess = index
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|place| *place < calls.len())
+                .filter(|place| by_index.values().all(|used| used != place));
+            let same_id = match own[..] {
+                _ if bound.is_some_and(|place| own.contains(&place)) => bound,
+                [] => None,
+                [one] => Some(one),
+                [first, ..] if text.is_none() => Some(first),
+                // The id says nothing here. With a name it can only be one said
+                // again, when all are over. Without one it is of the call it goes
+                // on with, unless it could be one said again too.
+                _ => {
+                    let said = &piece["function"]["arguments"];
+                    let again = |place: &usize| repeats_arguments(&calls[*place].arguments, said);
+                    let over = |place: &usize| {
+                        let before = &calls[*place].arguments;
+                        !before.is_empty() && whole(before)
+                    };
+                    let found = if name.is_empty() {
+                        let on = if index.is_some() { guess } else { next };
+                        on.filter(|place| own.contains(place))
+                    } else {
+                        own.iter().copied().find(|place| again(place))
+                    };
+                    let repeated = own.iter().any(again);
+                    if found.is_none() || (repeated && !own.iter().all(over)) {
+                        return undecided();
+                    }
+                    found
+                }
+            };
+            // The piece would put its name on the call of another tool.
+            let renames = |place: usize| {
+                let call = &calls[place];
+                let other = !name.is_empty() && !call.name.is_empty() && call.name != name;
+                other && !call.ids.is_empty()
+            };
+            let place = if let Some(index) = index {
+                let said = same_id.or(bound);
+                if said.is_none() && guess.is_some_and(renames) {
+                    return undecided();
+                }
+                let place = said.or(guess);
                 by_index.insert(index, place.unwrap_or(calls.len()));
                 place
             } else if same_id.is_some() {
@@ -1138,7 +1184,16 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 if unclear && (text.is_some() || !name.is_empty()) {
                     return undecided();
                 }
-                next.or(if unclear { last[position] } else { None })
+                let place = next.or(if unclear { last[position] } else { None });
+                if place.is_some_and(renames) {
+                    let named = calls.iter().position(|call| call.name == name);
+                    if text.is_some() || named.is_none() {
+                        return undecided();
+                    }
+                    named
+                } else {
+                    place
+                }
             } else {
                 let near = if unclear {
                     last.iter().flatten().copied().collect()
@@ -1185,7 +1240,9 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
             if !name.is_empty() {
                 call.name = name;
             }
-            call.arguments += &text.unwrap_or_default();
+            if !repeats_arguments(&call.arguments, &piece["function"]["arguments"]) {
+                call.arguments += &text.unwrap_or_default();
+            }
             piece["index"] = place.into();
             here.push(Some(place));
         }
@@ -1197,7 +1254,18 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
         }
         last = here;
     }
-    Ok(())
+    // With one id for both, two calls against the order of their places were
+    // told apart too late to know which came first.
+    let places = || by_index.values().map(|place| (*place, &calls[*place]));
+    let turned = places()
+        .zip(places().skip(1))
+        .find(|((first, call), (second, after))| {
+            first > second && call.ids.iter().any(|id| after.ids.contains(id))
+        });
+    match turned {
+        Some(((_, call), _)) => Err(not_told_apart(&call.name)),
+        None => Ok(()),
+    }
 }
 
 /// The calls of a reply that is over, and `turn` with their pieces. A reply the

@@ -2271,6 +2271,45 @@ async fn pieces_without_a_place_find_their_call_by_id() {
             ],
             vec![("one", &of_x)],
         ),
+        // A place without an id is of the call that said it before.
+        (
+            vec![
+                json!([placed(0, one.clone())]),
+                json!([placed(1, two.clone())]),
+                json!([placed(1, bare(y))]),
+                json!([rest("one", x)]),
+            ],
+            both.clone(),
+        ),
+        // Nor does a name without an id go to the call of another tool.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([{"function":{"name":"inspect","arguments":""}}]),
+                json!([rest("two", y)]),
+            ],
+            two_y.clone(),
+        ),
+        // The id comes before a place not said yet.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([placed(0, piece("two", "other", y))]),
+            ],
+            two_y.clone(),
+        ),
+        // With an id each, they stay in the order they came.
+        (
+            vec![
+                json!([one]),
+                json!([two]),
+                json!([placed(0, rest("two", y))]),
+                json!([placed(1, rest("one", x))]),
+            ],
+            both.clone(),
+        ),
         // A server can leave out the place that is zero.
         (
             vec![
@@ -2369,6 +2408,10 @@ async fn pieces_without_a_place_find_their_call_by_id() {
         // A piece with nothing but the id is not a call of its own.
         (
             vec![json!([{"id":"0"}, piece("0", "inspect", x)])],
+            vec![("0", &of_x)],
+        ),
+        (
+            vec![json!([piece("0", "inspect", x), {"id":"0"}])],
             vec![("0", &of_x)],
         ),
         // Nor is one without a name.
@@ -2549,6 +2592,150 @@ async fn pieces_without_a_place_find_their_call_by_id() {
         let reply = deltas(&[json!([piece("0", "inspect", first), longer])]);
         let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
         assert!(error.contains("not run"), "{reply}: {error}");
+    }
+
+    // One id for every call, and only some of them say their place. Two places are
+    // two calls and two tools are two calls, whatever comes later under that id.
+    let (list, other) = (
+        |arguments: &str| piece("0", "inspect", arguments),
+        |arguments: &str| piece("0", "other", arguments),
+    );
+    let empty_and_x = [json!([placed(0, list(""))]), json!([placed(1, list(x))])];
+    let x_and_y = [json!([placed(0, list(x))]), json!([placed(1, list(y))])];
+    let opened = [json!([placed(0, list(""))]), json!([placed(1, list(""))])];
+    for (first, later, want) in [
+        (
+            &empty_and_x[..],
+            vec![json!([list("")])],
+            [("inspect", &none), ("inspect", &of_x)],
+        ),
+        (
+            &x_and_y[..],
+            vec![json!([list("")])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        // Said again, one by one or together.
+        (
+            &x_and_y[..],
+            vec![json!([list(y)]), json!([list(x)])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([list(x), list(y)])],
+            vec![json!([list(x), list(y)])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([list(x), list(y)])],
+            vec![json!([placed(1, list(y))]), json!([placed(0, list(x))])],
+            [("inspect", &of_x), ("inspect", &of_y)],
+        ),
+        // The place goes on with its call, before the first call with that id.
+        (
+            &opened[..],
+            vec![json!([list("")]), json!([placed(1, list(y))])],
+            [("inspect", &none), ("inspect", &of_y)],
+        ),
+        (
+            &[json!([placed(0, list(""))]), json!([other("")])],
+            vec![
+                json!([placed(0, rest("0", x))]),
+                json!([placed(1, other(y))]),
+            ],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list("")]), json!([other("")])],
+            vec![
+                json!([placed(0, rest("0", x))]),
+                json!([placed(1, rest("0", y))]),
+            ],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        // Another tool, with a place on one of the two or on neither.
+        (
+            &[json!([list(x)])],
+            vec![json!([placed(1, other(y))])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list("")])],
+            vec![json!([placed(1, other(y))])],
+            [("inspect", &none), ("other", &of_y)],
+        ),
+        (
+            &[json!([placed(1, list(x))])],
+            vec![json!([other(y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        (
+            &[json!([list(x)])],
+            vec![json!([other(y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+        // Without a name, a piece is of the call it comes after or under.
+        (
+            &[json!([list("")])],
+            vec![json!([placed(1, other(""))]), json!([rest("0", y)])],
+            [("inspect", &none), ("other", &of_y)],
+        ),
+        (
+            &[json!([list(""), other("")])],
+            vec![json!([rest("0", x), rest("0", y)])],
+            [("inspect", &of_x), ("other", &of_y)],
+        ),
+    ] {
+        let reply = deltas(&[first, &later[..]].concat());
+        let (calls, message) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, want, "{reply}");
+        // Each goes back with an id of its own.
+        assert_ne!(calls[0].id, calls[1].id, "{reply}");
+        for (call, back) in calls.iter().zip(message["tool_calls"].as_array().unwrap()) {
+            assert_eq!(back["id"], json!(call.id), "{reply}");
+        }
+    }
+    // A piece that could be of either, or a call of its own: none runs.
+    let half = "{\"path\":";
+    let tool =
+        |name: &str, arguments: &str| json!({"function":{"name":name,"arguments":arguments}});
+    let two_open = [json!([placed(0, one.clone())]), json!([two])];
+    for (first, later) in [
+        (&empty_and_x[..], list(x)),
+        (&empty_and_x[..], list(y)),
+        (&x_and_y[..], list("{\"path\":\"/z\"}")),
+        (&x_and_y[..], list(half)),
+        (&[json!([list(""), other("")])], rest("0", y)),
+        (&[json!([list("")])], placed(0, other(y))),
+        // The arguments of a call that is over, after another opened empty.
+        (
+            &[json!([placed(1, other(y))]), json!([list("")])],
+            rest("0", y),
+        ),
+        // Or again those of the call it comes after, with another still empty.
+        (
+            &[
+                json!([placed(0, list(""))]),
+                json!([other("")]),
+                json!([placed(1, bare(y))]),
+            ],
+            rest("0", y),
+        ),
+        // The first was taken for the second, which would run before it.
+        (
+            &[json!([list("")]), json!([placed(1, list(y))])],
+            placed(0, list(x)),
+        ),
+        // A tool of another call, or of none, for one that has an id.
+        (&two_open[..], tool("inspect", x)),
+        (&two_open[..], tool("last", "")),
+    ] {
+        let reply = deltas(&[first, &[json!([later])]].concat());
+        let error = chat_turn(true, reply.clone()).await.expect_err(&reply);
+        assert!(error.contains("none was run"), "{reply}: {error}");
     }
 
     // One id again in another piece of the stream goes on with its call.
