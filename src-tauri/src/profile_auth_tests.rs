@@ -2658,8 +2658,9 @@ fn the_error_of_a_connection_has_none_of_the_tokens_it_signs_in_with() {
             .is_empty());
 
         // A sign-in kept without a profile, which the first connection moves.
-        let store_as =
-            |key, value| users::store_credential_for_user_dual(store, user.id, key, value).unwrap();
+        let store_as = |key: &str, value: &str| {
+            users::store_credential_for_user_dual(store, user.id, key, value).unwrap()
+        };
         store_as("oauth_dropbox", &tokens.to_string());
         let dropbox = json!({"id":"mine","name":"synthetic","protocol":"dropbox","host":""});
         let secrets = saved_sign_in_secrets(&scope(user.id), &dropbox).unwrap();
