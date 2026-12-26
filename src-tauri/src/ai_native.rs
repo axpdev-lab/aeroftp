@@ -191,11 +191,15 @@ pub(crate) fn fits_history(
         .filter_map(|m| m.native_turn.as_ref());
     let weight = |turn: &NativeTurn| turn.payload.to_string().len();
     if before.map(weight).sum::<usize>() + weight(turn) > HISTORY_LIMIT {
-        return Err(invalid(
-            "The answers of this turn are over 16 MiB together and could not be sent back, so the last calls were not run",
-        ));
+        return Err(too_heavy());
     }
     Ok(())
+}
+
+fn too_heavy() -> AIError {
+    invalid(
+        "The answers of this turn are over 16 MiB together and could not be sent back, so the last calls were not run",
+    )
 }
 
 pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
@@ -1379,6 +1383,15 @@ impl StreamState {
             .flatten()
     }
 
+    /// An error when the stream was too heavy to keep its turn and has `calls`:
+    /// [`fits_history`] cannot weigh a turn that is not there.
+    pub(crate) fn holds_calls(&self, calls: Option<&Vec<AIToolCall>>) -> Result<(), AIError> {
+        if self.bytes > HISTORY_LIMIT && calls.is_some_and(|calls| !calls.is_empty()) {
+            return Err(too_heavy());
+        }
+        Ok(())
+    }
+
     /// Returns display text and summarized thinking; opaque state stays private.
     pub(crate) fn ingest(
         &mut self,
@@ -1386,7 +1399,7 @@ impl StreamState {
         anthropic: bool,
     ) -> Result<(String, String), String> {
         self.bytes += event.to_string().len();
-        if self.bytes > 16 * 1024 * 1024 {
+        if self.bytes > HISTORY_LIMIT {
             return Err("Native stream exceeds 16 MiB".into());
         }
         if !event["error"].is_null() || event["type"] == "error" {

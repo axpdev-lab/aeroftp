@@ -2622,6 +2622,70 @@ async fn an_answer_too_heavy_to_go_back_runs_nothing() {
     }
 }
 
+/// An older Claude keeps its turn beside its calls. Over the limit the turn was
+/// dropped and the calls ran, though their results could not follow it.
+#[tokio::test]
+async fn an_older_claude_too_heavy_to_go_back_runs_nothing() {
+    // A line of a stream can hold no more than a mebibyte here.
+    let event = |event: Value| format!("data: {event}\n\n");
+    let start = |index: u64, block: Value| {
+        event(json!({"type":"content_block_start","index":index,"content_block":block}))
+    };
+    let stop = |index: u64| event(json!({"type":"content_block_stop","index":index}));
+    let piece = event(json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"thinking_delta","thinking":"s".repeat(500_000)}}));
+    let call = json!({"type":"tool_use","id":"one","name":"inspect","input":{"path":"/x"}});
+    let answer = json!({"type":"text","text":"done"});
+    // The last event can be missing: the calls are then read at the end.
+    for (pieces, block, reason, stopped, runs) in [
+        (34, &call, "tool_use", true, false),
+        (34, &call, "tool_use", false, false),
+        (30, &call, "tool_use", true, true),
+        (30, &call, "tool_use", false, true),
+        (34, &answer, "end_turn", true, true),
+        (34, &answer, "end_turn", false, true),
+    ] {
+        let reply = start(
+            0,
+            json!({"type":"thinking","thinking":"","signature":"signed"}),
+        ) + &piece.repeat(pieces)
+            + &stop(0)
+            + &start(1, block.clone())
+            + &stop(1)
+            + &event(json!({"type":"message_delta","delta":{"stop_reason":reason}}))
+            + &event(json!({"type":"message_stop"})).repeat(usize::from(stopped));
+        let mut req = request("anthropic", "claude-haiku-4-5");
+        assert!(!modern_anthropic(&req), "setup: read by the older reader");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "text/event-stream", reply).await;
+        req.base_url = base;
+        let sink = Sink::default();
+        let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "heavy-claude").await;
+        server.await.unwrap();
+        let sent = sink.0.lock().unwrap();
+        let last = sent.last().unwrap();
+        let calls = sent.iter().filter(|chunk| chunk.tool_calls.is_some());
+        let what = format!("{pieces} pieces, {reason}, stopped: {stopped}");
+        assert_eq!(
+            calls.count(),
+            usize::from(runs && reason == "tool_use"),
+            "{what}"
+        );
+        if runs {
+            assert_eq!(ended, Ok(()), "{what}");
+            assert_eq!(
+                last.native_turn.is_some(),
+                stopped && reason == "tool_use",
+                "{what}"
+            );
+        } else {
+            let error = ended.expect_err(&what);
+            assert!(error.contains("were not run"), "{what}: {error}");
+            assert!(last.done && last.content.contains("were not run"), "{what}");
+        }
+    }
+}
+
 /// The last answer of a turn calls nothing, so it does not go back: it was
 /// refused for calls it did not have.
 #[tokio::test]

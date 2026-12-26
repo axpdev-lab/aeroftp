@@ -1994,6 +1994,7 @@ async fn stream_anthropic(
                         }
                         "message_stop" => {
                             let tc = finished_calls(&tool_calls, cut, cancel)?;
+                            turn.holds_calls(tc.as_ref())?;
                             sink.emit_stream_chunk(
                                 stream_id,
                                 &StreamChunk {
@@ -2079,6 +2080,7 @@ async fn stream_anthropic(
             );
         }
         let tc = finished_calls(&tool_calls, cut, cancel)?;
+        turn.holds_calls(tc.as_ref())?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
