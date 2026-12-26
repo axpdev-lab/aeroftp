@@ -304,6 +304,20 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
     });
 
+    it('keeps the advice while the overlay is on without a kind: nothing is saved for it', async () => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {},
+            protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' } as ServerProfile];
+        await renderEditor();
+        const advised = () => (container.textContent ?? '').includes('statusBar.filesInClear');
+        await act(async () => button('aerocryptProfile.overlaysSection').click());
+        const enable = [...container.querySelectorAll('label')].find(l => l.textContent?.includes('aerocryptProfile.enable'))!;
+        await act(async () => enable.click());
+        expect(container.textContent).toContain('aerocryptProfile.chooseKind');
+        expect(advised()).toBe(true);
+        await act(async () => button('aerocryptProfile.kindNative').click());
+        expect(advised()).toBe(false);
+    });
+
     it.each<ProviderType>(['fourshared', 'swift'])('%s hydrates the actual profile name beside its icon in the right column', async protocol => {
         await openEditor(protocol);
         const columns = container.querySelector('[class~="md:grid-cols-2"]')!;

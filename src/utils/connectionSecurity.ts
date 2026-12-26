@@ -132,7 +132,7 @@ const allowsCleartextStorage = (source: DestinationSource): boolean =>
  * server cards and the connection form. Undefined when there is nothing to
  * say: an unknown protocol, or one with no network connection.
  * Files in clear come with the advice to turn on a crypt overlay, unless
- * `overlayOn` says that the connection has one.
+ * `overlayOn` says that one encrypts them, in the folder that is open.
  */
 export function connectionSecurity(source: DestinationSource, overlayOn = false): ConnectionSecurity | undefined {
     const written = source.protocol?.trim().toLowerCase();

@@ -39,8 +39,8 @@ const titles = () => [...host.querySelectorAll('[title]')].map(e => e.getAttribu
 // The prop as App passes it, evaluated: the bar must get the live connection.
 const from = app.indexOf('security={') + 'security={'.length;
 const { code } = await transformWithOxc(`const result = ${app.slice(from, app.indexOf('}\n', from))};`, 'security-prop.ts');
-const securityProp = (liveConnectionParams: unknown, isConnected = true, overlayVaultLit = false) =>
-    new Function('isConnected', 'liveConnectionParams', 'overlayVaultLit', 'connectionSecurity', `${code}\nreturn result;`)(isConnected, liveConnectionParams, overlayVaultLit, connectionSecurity);
+const securityProp = (liveConnectionParams: unknown, isConnected = true, overlayVaultLit = false, overlayInScope = overlayVaultLit) =>
+    new Function('isConnected', 'liveConnectionParams', 'overlayVaultLit', 'overlayInScope', 'connectionSecurity', `${code}\nreturn result;`)(isConnected, liveConnectionParams, overlayVaultLit, overlayInScope, connectionSecurity);
 
 describe('the status bar', () => {
     const bar = (security: unknown) => render(h(StatusBar, { isConnected: true, security } as unknown as ComponentProps<typeof StatusBar>));
@@ -67,6 +67,9 @@ describe('the status bar', () => {
         await bar(securityProp(blomp, true, true));
         expect(titles()).toContain('settings.importSecurityCleartextStorage');
         expect(titles()).not.toContain('statusBar.filesInClear');
+        // Outside the folder of the overlay the files are in clear again.
+        await bar(securityProp(blomp, true, true, false));
+        expect(titles()).toContain('statusBar.filesInClear');
     });
 
     it('claims nothing before a connection', () => {
@@ -98,6 +101,15 @@ describe('the shield on a server card', () => {
         expect(icons().filter(name => name !== 'shield-check')).toEqual(warns && icon ? [icon] : []);
         const badge = host.querySelector('[role="img"]');
         expect(badge?.className.includes('bg-red-100') ?? false).toBe(says === 'insecure');
+    });
+    it('advises an overlay until the profile has one', async () => {
+        const blomp = { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' } as const;
+        expect(await shield(blomp)).toContain('statusBar.filesInClear');
+        const overlay = (aeroCryptOverlay: object) => ({ ...blomp, aeroCryptOverlay } as Partial<ServerProfile>);
+        expect(await shield(overlay({ enabled: false, kind: 'aerocrypt' }))).toContain('statusBar.filesInClear');
+        // The badge of the overlay takes the place of the one of the transport.
+        expect(await shield(overlay({ enabled: true, kind: 'aerocrypt' }))).toEqual([]);
+        expect(host.textContent).toContain('introHub.cryptBadge.aerocrypt');
     });
     it('puts no shield on an encrypted server of another protocol', async () => {
         expect(await shield({ protocol: 'webdav', host: 'https://dav.example.test' })).toEqual([]);
