@@ -214,10 +214,10 @@ const isJsxProse = (text: string) => !isClassList(text) && !isCode(text) && !isM
 
 /** Text JSX renders as it is, by file. Each entry must still match a hit. */
 const JSX_NEUTRAL: Record<string, string[]> = {
-    // S3 storage-class badges, the PRO tier badge and GitHub product names.
+    // S3 storage-class badges, the PRO tier badge, GitHub product names and the protocol on the shell button.
     'src/App.tsx': [
         'IA', '1Z-IA', 'Glacier', 'Glacier IR', 'Deep', 'IT', 'RR', 'PRO', 'GitHub Pages', 'GitHub Actions',
-        'Zoho Writer', 'Zoho Sheet', 'Zoho Show', '[mega-df]', 'Writer', 'Sheet', 'Show', '(AES-256)',
+        'Zoho Writer', 'Zoho Sheet', 'Zoho Show', '[mega-df]', 'Writer', 'Sheet', 'Show', '(AES-256)', 'SSH',
     ],
     // Log source and test runner tags.
     'src/components/DebugPanel.tsx': ['RUST', 'JS', 'js'],
