@@ -81,21 +81,24 @@ const sourceSha256 = (
 const samePlace = (path: string): string => path.normalize('NFC').toLowerCase().normalize('NFC');
 
 /**
- * Finds the row whose file on `side` is where `e` is about to be written. With no file of that
+ * Says what the compare saw on `side` where `e` is about to be written. With no file of that
  * name there it is the one spelled in another way (`Foo.txt` here, `foo.txt` on the server): on
- * Windows and on a Mac they are one place, and "no file" refused the download in every run.
+ * Windows and on a Mac they are one place, and "no file" refused the download in every run. On a
+ * disk that tells them apart nothing was there, and only the disk knows: `foundAs` lets the
+ * native side ask it. `compared` is every row of the compare, not only those to copy.
  */
-const destinationFinder = (plan: PresetPlan) => {
+const destinationFinder = (compared: CompareResultEntry[]) => {
     const rows: Partial<Record<'left' | 'right', Map<string, CompareResultEntry | null>>> = {};
     const fileOn = (e: CompareResultEntry, side: 'left' | 'right'): boolean => side === 'left'
         ? typeof e.leftSize === 'number' && e.leftIsDir !== true
         : typeof e.rightSize === 'number' && e.rightIsDir !== true;
-    return (e: CompareResultEntry, side: 'left' | 'right'): CompareResultEntry => {
-        if (typeof (side === 'left' ? e.leftSize : e.rightSize) === 'number') return e;
+    return (e: CompareResultEntry, side: 'left' | 'right'): Pick<SyncRunFile, 'seenDestination'> => {
+        const own = seenAt(e, side);
+        if (own.seenDestination?.size !== null) return own;
         let there = rows[side];
         if (!there) {
             there = new Map();
-            for (const row of plan.bucketPlans.flatMap(bucket => bucket.entries)) {
+            for (const row of compared) {
                 if (!fileOn(row, side)) continue;
                 const place = samePlace(sidePath(row, side));
                 // Two files here: the disk tells them apart.
@@ -103,7 +106,9 @@ const destinationFinder = (plan: PresetPlan) => {
             }
             rows[side] = there;
         }
-        return there.get(samePlace(sidePath(e, side))) ?? e;
+        const other = there.get(samePlace(sidePath(e, side)));
+        const seen = other && seenAt(other, side).seenDestination;
+        return seen ? { seenDestination: { ...seen, foundAs: sidePath(other, side) } } : own;
     };
 };
 
@@ -127,7 +132,7 @@ export const buildRemoteSyncInput = (
     // Right is remote iff left is local; left is remote otherwise.
     const rightIsRemote = leftIsLocal;
     const leftIsRemote = !leftIsLocal;
-    const destinationOf = destinationFinder(plan);
+    const seenWhereWritten = destinationFinder(plan.bucketPlans.flatMap(bucket => bucket.entries));
 
     const pushCopy = (
         entry: CompareResultEntry,
@@ -155,7 +160,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: overwrites,
-            ...seenAt(destinationOf(entry, destSide), destSide),
+            ...seenWhereWritten(entry, destSide),
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });
@@ -278,11 +283,14 @@ export const buildRemoteSyncInput = (
  * @param entries     The `only-<side>` + `newer-<side>` rows to copy.
  * @param sourceSide  Which compare side is the copy source.
  * @param leftIsLocal true for the `local-remote` pair kind.
+ * @param compared    Every row of the compare. A copied row and the file spelled in another
+ *                    way at its destination are two rows, and the other one is not in `entries`.
  */
 export const buildMirrorSyncInput = (
     entries: CompareResultEntry[],
     sourceSide: 'left' | 'right',
     leftIsLocal: boolean,
+    compared: CompareResultEntry[] = entries,
 ): RemoteSyncInput => {
     const files: SyncRunFile[] = [];
     const dirs: SyncRunDirs = { remote: [], local: [] };
@@ -290,11 +298,13 @@ export const buildMirrorSyncInput = (
     // Right is remote iff left is local. The destination is the side
     // opposite the source.
     const destIsRemote = sourceSide === 'left' ? leftIsLocal : !leftIsLocal;
+    const destSide = sourceSide === 'left' ? 'right' : 'left';
+    const seenWhereWritten = destinationFinder(compared);
 
     for (const entry of entries) {
         if (entry.nameMatchBlocked) continue;
         const meta = sourceSide === 'left' ? leftMeta(entry) : rightMeta(entry);
-        const path = sidePath(entry, sourceSide === 'left' ? 'right' : 'left');
+        const path = sidePath(entry, destSide);
         if (meta.isDir) {
             (destIsRemote ? dirs.remote : dirs.local).push(path);
             continue;
@@ -309,7 +319,7 @@ export const buildMirrorSyncInput = (
             mtime: meta.mtime,
             // `newer-*` rows overwrite an existing destination copy.
             overwritesExisting: entry.bucket === 'newer-left' || entry.bucket === 'newer-right',
-            ...seenAt(entry, sourceSide === 'left' ? 'right' : 'left'),
+            ...seenWhereWritten(entry, destSide),
             isDir: false,
         });
     }

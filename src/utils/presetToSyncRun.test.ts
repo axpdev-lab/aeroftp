@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './presetToSyncRun';
 import { adaptFileComparisons } from './recursiveCompare';
 import { derivePresetPlan } from './syncPresets';
-import type { CompareResultEntry } from './compareEndpoints';
+import { compareEntries, type CompareResultEntry } from './compareEndpoints';
 import type { BucketAction, BucketPlan, PresetPlan } from './syncPresets';
 import type { FileComparison, FileInfo } from '../types';
 
@@ -404,10 +404,31 @@ describe('buildRemoteSyncInput: what the compare saw where a file is written', (
         const { files } = buildRemoteSyncInput(plan, true);
         const none = { size: null, modifiedMs: null };
         expect(files.map((f) => [f.relativePath, f.seenDestination])).toEqual([
-            ['docs/foo.txt', { size: 10, modifiedMs: 1000 }],
-            ['Caffe\u0300.txt', { size: 11, modifiedMs: 1100 }],
+            // Under which name, for the disk to say whether that is the same place.
+            ['docs/foo.txt', { size: 10, modifiedMs: 1000, foundAs: 'Docs/Foo.txt' }],
+            ['Caffe\u0300.txt', { size: 11, modifiedMs: 1100, foundAs: 'caff\u00e8.txt' }],
             ['TWO.txt', none],
             ['name', none],
         ]);
+    });
+
+    // The compare pairs names by NFC, not by case: `Foo.txt` and `foo.txt` are two rows, and
+    // Mirror is handed only the one to copy.
+    it('Mirror takes the file spelled in another way too, from the rows it is not handed', () => {
+        const at = (size: number, mtimeMs: number) => ({ size, mtimeMs, isDir: false });
+        const result = compareEntries(
+            [{ name: 'Foo.txt', ...at(10, 1000) }, { name: 'both.txt', ...at(4, 900000) }],
+            [{ name: 'foo.txt', ...at(5, 2000) }, { name: 'both.txt', ...at(6, 1000) }, { name: 'new.txt', ...at(7, 3000) }],
+        );
+        const toCopy = [...result.buckets['only-right'], ...result.buckets['newer-right']];
+        expect(toCopy.map((row) => row.name).sort(), 'setup: Foo.txt is another row').toEqual(['foo.txt', 'new.txt']);
+        const saw = (compared?: CompareResultEntry[]) => Object.fromEntries(
+            buildMirrorSyncInput(toCopy, 'right', true, compared).files.map((f) => [f.relativePath, f.seenDestination]),
+        );
+        const none = { size: null, modifiedMs: null };
+        expect(saw(result.entries)).toEqual({ 'foo.txt': { size: 10, modifiedMs: 1000, foundAs: 'Foo.txt' }, 'new.txt': none });
+        // What each row says of its own destination stays as it was.
+        const older = buildMirrorSyncInput(result.buckets['newer-left'], 'left', false, result.entries).files;
+        expect(older.map((f) => [f.relativePath, f.seenDestination])).toEqual([['both.txt', { size: 6, modifiedMs: 1000 }]]);
     });
 });

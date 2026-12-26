@@ -15715,7 +15715,7 @@ const App: React.FC = () => {
     // case (via the `isLocalLocal` mode) instead of the flat name-staging
     // dance, which could not address files inside subdirectories.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'local_to_remote',
         verifyPolicy: 'size_only',
@@ -15731,7 +15731,7 @@ const App: React.FC = () => {
     // runner so nested files land in the right subdirs.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'left', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the left side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'local_to_remote' : 'remote_to_local',
@@ -15760,7 +15760,7 @@ const App: React.FC = () => {
     // GAP-10 — local-local mirror flowing the other way: source = the right
     // panel, destination = the left.
     if (context.pairKind === 'local-local') {
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', true, context.compareResult?.entries ?? entries);
       runLocalLocalSync(files, dirs, {
         direction: 'remote_to_local',
         verifyPolicy: 'size_only',
@@ -15775,7 +15775,7 @@ const App: React.FC = () => {
     // visual right side, destination = the left side.
     if (context.pairKind === 'local-remote' || context.pairKind === 'remote-local') {
       const leftIsLocal = context.pairKind === 'local-remote';
-      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal);
+      const { files, dirs } = buildMirrorSyncInput(entries, 'right', leftIsLocal, context.compareResult?.entries ?? entries);
       // Source is the right side, so the destination is remote iff left is local.
       runConnectedRemoteSync(files, dirs, {
         direction: leftIsLocal ? 'remote_to_local' : 'local_to_remote',

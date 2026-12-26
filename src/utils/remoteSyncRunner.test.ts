@@ -3011,7 +3011,7 @@ describe('the sync actions read the generation at the action (E1)', () => {
             setDeltaEligibilityPrompt: vi.fn(),
             aeroSync: { context: { pairKind: 'local-remote', activeProfileId: 'p1' }, connection: null as unknown },
             setAeroSync: vi.fn(),
-            buildMirrorSyncInput: () => plan({ files: [FILE], dirs: { remote: [], local: [] } }),
+            buildMirrorSyncInput: vi.fn(() => plan({ files: [FILE], dirs: { remote: [], local: [] } })),
             buildRemoteSyncInput: () => plan({ files: [FILE], dirs: { remote: [], local: [] } }),
             filesFromJournal: () => plan([FILE]),
             runLocalLocalSync: vi.fn(),
@@ -3077,6 +3077,23 @@ describe('the sync actions read the generation at the action (E1)', () => {
         await vi.waitFor(() => expect(ctx.setRemoteSyncResult).toHaveBeenCalledWith(
             expect.objectContaining({ localLocal: pairKind === 'local-local', leftOut: ['album/link'] })));
         expect(ctx.runRemoteSync.mock.calls[0][2]).toMatchObject({ leftOut: ['album/link'] });
+    });
+
+    // The file at the destination of a copied row can be another row (`Foo.txt`
+    // for `foo.txt`), which Mirror is not handed.
+    it.each(['local-local', 'local-remote', 'remote-local'])('gives Mirror every row of the comparison (%s)', async (pairKind) => {
+        const s = await station();
+        const context = s.state.context as { pairKind: string; compareResult?: unknown };
+        const row = { relativePath: 'foo.txt' };
+        const entries = [row, { relativePath: 'Foo.txt' }];
+        context.pairKind = pairKind;
+        context.compareResult = { entries };
+        s.actions.handleCompareMirrorLeftToRight([row]);
+        s.actions.handleCompareMirrorRightToLeft([row]);
+        const build = (s.ctx as unknown as { buildMirrorSyncInput: ReturnType<typeof vi.fn> }).buildMirrorSyncInput;
+        const leftIsLocal = pairKind !== 'remote-local';
+        expect(build.mock.calls).toEqual([[[row], 'left', leftIsLocal, entries], [[row], 'right', leftIsLocal, entries]]);
+        await tick();
     });
 
     it('launches nothing when the connection switches while the canary approval waits', async () => {
@@ -3820,13 +3837,16 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
     });
 
     it('writes in the journal only what was seen on this computer', async () => {
-        const seenOf = async (over: Partial<RemoteSyncConfig>) => {
+        const seenOf = async (over: Partial<RemoteSyncConfig>, asSeen: SeenFile = seen) => {
             const { invoke, calls } = makeInvoke();
-            await runRemoteSync([file('a.txt', 'upload', { seenDestination: seen })], noDirs, baseConfig(over), {}, noWaitDeps(invoke));
+            await runRemoteSync([file('a.txt', 'upload', { seenDestination: asSeen })], noDirs, baseConfig(over), {}, noWaitDeps(invoke));
             return lastSavedJournal(calls)!.entries[0].seen_destination;
         };
         expect(await seenOf({})).toBeUndefined();
         expect(await seenOf({ isLocalLocal: true })).toEqual(seen);
+        // Under which name it was found, for a resumed run to ask the disk too.
+        const respelled = { ...seen, foundAs: 'A.txt' };
+        expect(await seenOf({ isLocalLocal: true }, respelled)).toEqual(respelled);
     });
 
     it('compares as the native side does', () => {

@@ -190,6 +190,8 @@ export function readEmptyDirAnswer(answer: unknown): { outcome: 'removed' } | { 
 export interface SeenFile {
     size: number | null;
     modifiedMs: number | null;
+    /** The compare found it spelled this way, relative to the root. Whether that is the same place only the disk knows: the native side asks it. */
+    foundAs?: string;
 }
 
 /** Starts the native error for a local file saved after the compare. */
