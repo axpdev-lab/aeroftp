@@ -41,6 +41,13 @@ pub struct LocalEntry {
     pub sha256: Option<String>,
 }
 
+impl LocalEntry {
+    /// This file as a later step compares it with what is on disk by then.
+    pub(crate) fn seen(&self) -> crate::providers::seen_local::SeenLocal {
+        crate::providers::seen_local::SeenLocal::from_scan(Some((self.size, self.mtime.as_deref())))
+    }
+}
+
 /// A remote file captured by `scan_remote_tree`.
 #[derive(Debug, Clone)]
 pub struct RemoteEntry {
@@ -626,6 +633,46 @@ pub fn unbounded_refusal(side: &str, reason: &str) -> String {
     format!("the {side} scan did not see the whole tree ({reason})")
 }
 
+/// `rel` and every folder above it, the topmost first.
+fn prefixes(rel: &str) -> impl Iterator<Item = &str> {
+    rel.match_indices('/')
+        .map(|(end, _)| end)
+        .chain(std::iter::once(rel.len()))
+        .map(move |end| &rel[..end])
+}
+
+/// The paths of one side that spell a name of `bounded`, which the scan of the
+/// other side recorded, in another Unicode form. A path both sides hold as it is
+/// is a pair of its own, and so is one beside the bounded spelling itself.
+fn other_spellings<'a>(
+    bounded: &HashSet<String>,
+    mut side: impl Iterator<Item = &'a &'a str>,
+    mut other: impl Iterator<Item = &'a &'a str>,
+) -> Vec<String> {
+    use crate::sync::nfc_path;
+    if bounded.is_empty() {
+        return Vec::new();
+    }
+    let forms: HashSet<String> = bounded.iter().map(|path| nfc_path(path)).collect();
+    let spelled = |paths: &mut dyn Iterator<Item = &'a &'a str>| -> HashSet<&'a str> {
+        paths
+            .filter(|path| !path.is_ascii())
+            .flat_map(|path| prefixes(path))
+            .filter(|prefix| forms.contains(&nfc_path(prefix)))
+            .collect()
+    };
+    let (here, there) = (spelled(&mut side), spelled(&mut other));
+    let held: HashSet<String> = here
+        .iter()
+        .filter(|path| bounded.contains(**path))
+        .map(|path| nfc_path(path))
+        .collect();
+    here.into_iter()
+        .filter(|path| !there.contains(path) && !held.contains(&nfc_path(path)))
+        .map(str::to_string)
+        .collect()
+}
+
 impl ScanBound {
     /// Bound a sync by what its two scans did not see: the remote links and
     /// unseen paths, the local unseen paths, and the local links above any path
@@ -637,6 +684,9 @@ impl ScanBound {
     /// the links that would be misread, whichever walker (or watch cycle)
     /// produced the local list. An ancestor whose metadata cannot be read, for a
     /// reason other than absence, is left out the same way.
+    ///
+    /// The two sides can spell one name in two Unicode forms, which the compare
+    /// pairs: a path one side bounds leaves out the other side's spelling too.
     pub fn for_sync<'a>(
         local_root: &str,
         local_paths: impl IntoIterator<Item = &'a str>,
@@ -650,6 +700,15 @@ impl ScanBound {
         } else if let Some(reason) = local.unbounded {
             bound.refusal = Some(unbounded_refusal("local", reason));
         }
+        let named = |scan: &ScanBoundaries| -> HashSet<String> {
+            let links = scan.links.iter().map(|link| &link.rel_path);
+            links
+                .chain(scan.unseen.iter().map(|path| &path.rel_path))
+                .filter(|path| !path.is_ascii())
+                .cloned()
+                .collect()
+        };
+        let (local_named, remote_named) = (named(local), named(&remote));
         for link in remote.links {
             bound.add_link(link);
         }
@@ -661,18 +720,24 @@ impl ScanBound {
             bound.add_unseen(path);
         }
         let local_set: HashSet<&str> = local_paths.into_iter().collect();
+        let remote_set: Vec<&str> = remote_paths.into_iter().collect();
+        for path in other_spellings(&remote_named, local_set.iter(), remote_set.iter())
+            .into_iter()
+            .chain(other_spellings(
+                &local_named,
+                remote_set.iter(),
+                local_set.iter(),
+            ))
+        {
+            bound.insert_path(&path);
+        }
         let root = Path::new(local_root);
         let mut on_disk: HashMap<String, LocalPrefix> = HashMap::new();
-        for rel in remote_paths {
+        for rel in remote_set {
             if local_set.contains(rel) || bound.covers(rel) {
                 continue;
             }
-            let prefix_ends = rel
-                .match_indices('/')
-                .map(|(end, _)| end)
-                .chain(std::iter::once(rel.len()));
-            for end in prefix_ends {
-                let prefix = &rel[..end];
+            for prefix in prefixes(rel) {
                 let state = match on_disk.get(prefix) {
                     Some(state) => *state,
                     None => {
@@ -872,6 +937,13 @@ impl ScanBound {
             .collect();
         paths.sort();
         paths.dedup_by(|a, b| a.0 == b.0);
+        // A folder named by one side can hold a path named by the other.
+        let named: HashSet<String> = paths.iter().map(|(path, _)| path.clone()).collect();
+        paths.retain(|(path, _)| {
+            !path
+                .match_indices('/')
+                .any(|(end, _)| named.contains(&path[..end]))
+        });
         paths
     }
 
@@ -3874,9 +3946,72 @@ pub(crate) mod tests {
             named(bound.left_out(&local)),
             ["both", "locked", "only-local", "remote-link"]
         );
+        // `album-x` sorts between `album` and what `album` holds.
+        let bound = ScanBound::for_sync(
+            "/nonexistent-local-root",
+            std::iter::empty(),
+            std::iter::empty(),
+            &ScanBoundaries::default(),
+            ScanBoundaries {
+                links: ["album/link", "album/deep/link", "album-x", "album2/link"]
+                    .map(link)
+                    .into(),
+                ..ScanBoundaries::default()
+            },
+        );
+        let local = ScanBoundaries {
+            links: vec![link("album")],
+            ..ScanBoundaries::default()
+        };
+        assert_eq!(
+            named(bound.left_out(&local)),
+            ["album", "album-x", "album2/link"],
+            "the remote links under a local one were named again"
+        );
         assert!(ScanBound::default()
             .left_out(&ScanBoundaries::default())
             .is_empty());
+    }
+
+    /// The compare pairs a name the two sides spell in two Unicode forms, so a
+    /// path one side bounds leaves out the other spelling, from either side. Two
+    /// folders that differ only in the form are two pairs, and the one nobody
+    /// bounded is synced.
+    #[test]
+    fn a_bounded_path_leaves_out_the_other_spelling_of_the_other_side() {
+        let (nfc, nfd) = ("caf\u{e9}", "cafe\u{301}");
+        let (nfc_file, nfd_file) = (format!("{nfc}/a.txt"), format!("{nfd}/a.txt"));
+        let bound = |local_links: Vec<SkippedLink>,
+                     remote_links: Vec<SkippedLink>,
+                     locals: &[&str],
+                     remotes: &[&str]| {
+            let of = |links| ScanBoundaries {
+                links,
+                ..ScanBoundaries::default()
+            };
+            ScanBound::for_sync(
+                "/nonexistent-local-root",
+                locals.iter().copied(),
+                remotes.iter().copied(),
+                &of(local_links),
+                of(remote_links),
+            )
+        };
+        let server = bound(vec![], vec![link(nfd)], &[&nfc_file, "b.txt"], &["b.txt"]);
+        assert!(server.covers(&nfc_file), "it reads as deleted there");
+        assert!(!server.covers("b.txt"));
+        let named = server.left_out(&ScanBoundaries::default());
+        assert_eq!(named.len(), 1, "named once, as the server has it");
+        assert_eq!(named[0].0, nfd);
+
+        let here = bound(vec![link(nfc)], vec![], &["b.txt"], &[&nfd_file, "b.txt"]);
+        assert!(here.covers(&nfd_file), "it reads as deleted here");
+        assert!(!here.covers("b.txt"));
+
+        let pair = bound(vec![], vec![link(nfd)], &[&nfc_file], &[&nfc_file]);
+        assert!(!pair.covers(&nfc_file), "both sides hold this spelling");
+        let twins = bound(vec![], vec![link(nfd)], &[&nfc_file, &nfd_file], &[]);
+        assert!(twins.covers(&nfd_file) && !twins.covers(&nfc_file));
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a local download stage
