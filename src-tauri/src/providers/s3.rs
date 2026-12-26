@@ -9774,11 +9774,18 @@ impl StorageProvider for S3Provider {
             StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
             // A refusal says nothing about whether the folder is there.
             status => {
+                let retry_header = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
                 let body = response.text().await.unwrap_or_default();
-                Err(ProviderError::ServerError(format!(
-                    "Open folder failed ({}): {}",
+                Err(ProviderError::ServerError(format_s3_error(
+                    "Open folder failed",
                     status,
-                    self.reply_text(&body)
+                    &body,
+                    retry_header.as_deref(),
+                    &self.sent_secrets(),
                 )))
             }
         }
