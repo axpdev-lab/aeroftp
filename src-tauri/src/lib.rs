@@ -28771,20 +28771,65 @@ async fn sync_backup_archive_local_inner(
         let dir = sync_backup::BackupDir::parse(&dir).map_err(|e| e.to_string())?;
         sync::validate_relative_path(&rel)?;
         let root = std::path::Path::new(&root);
-        if let Some(seen) = seen_local {
-            if providers::seen_local::unchanged(&root.join(&rel), seen.into()).is_err() {
-                return Err(sync::ipc_error_render(
-                    "sync_backup_archive_local",
-                    &sync::IpcError::Marker(providers::seen_local::MARKER),
-                ));
-            }
+        let archive = || {
+            sync_backup::archive_local(root, &dir, &stamp, &rel)
+                .map_err(|e| format!("Backup of {} failed: {}", rel, e))
+        };
+        match seen_local {
+            Some(seen) => archive_the_file_seen(&root.join(&rel), &rel, seen.into(), archive),
+            None => archive(),
         }
-        sync_backup::archive_local(root, &dir, &stamp, &rel)
-            .map(|p| p.map(|p| p.to_string_lossy().to_string()))
-            .map_err(|e| format!("Backup of {} failed: {}", rel, e))
+        .map(|kept| kept.map(|kept| kept.to_string_lossy().to_string()))
     })
     .await
     .unwrap_or_else(|err| Err(format!("sync_backup_archive_local task failed: {err}")))
+}
+
+/// `archive`, which moves `file` to the backup folder, for the file the
+/// comparison `seen` only. A move takes whatever has the name by then, so what
+/// was moved is looked at too: another file, saved after the check, goes back to
+/// its place. It never replaces one that took the place meanwhile: it is then
+/// left in the backup folder, and the error says where.
+fn archive_the_file_seen(
+    file: &std::path::Path,
+    rel: &str,
+    seen: providers::seen_local::SeenLocal,
+    archive: impl FnOnce() -> Result<Option<std::path::PathBuf>, String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let changed = || {
+        sync::ipc_error_render(
+            "sync_backup_archive_local",
+            &sync::IpcError::Marker(providers::seen_local::MARKER),
+        )
+    };
+    // Of the entry itself, which a move leaves as it is: a relative link leads
+    // elsewhere from the backup folder. Read before the check, so that a file
+    // saved between the two is told apart.
+    let entry = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.file_type(), meta.len(), meta.modified().ok()))
+    };
+    let checked = entry(file);
+    // A comparison states what it saw for a file only: a folder there now is not
+    // it, and would be moved whole.
+    if local_delete_walks_into(file) || providers::seen_local::unchanged(file, seen).is_err() {
+        return Err(changed());
+    }
+    let Some(kept) = archive()? else {
+        return Ok(None);
+    };
+    if entry(&kept) == checked {
+        return Ok(Some(kept));
+    }
+    match rename_no_replace(&kept, file) {
+        Ok(()) => Err(changed()),
+        Err(e) => Err(format!(
+            "Backup of {rel} failed: it changed while it was being moved, and what was moved is \
+             now at {}, because it could not be put back: {e}",
+            kept.display()
+        )),
+    }
 }
 
 /// Move `<root>/<rel>` into the backup folder on the remote before the sync
@@ -50231,6 +50276,152 @@ mod sync_backup_archive_local_tests {
         assert_eq!(std::fs::read(moved).unwrap(), b"saved by the user");
         assert!(!file.exists());
         assert_eq!(archive(Some(17)).await, Ok(None), "nothing to keep");
+    }
+
+    /// A folder with the size and the date of the compared file is not that file:
+    /// it stays where it is, with what it holds.
+    #[tokio::test]
+    async fn a_folder_in_the_place_of_the_compared_file_is_not_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("a.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside"), b"kept").unwrap();
+        let seen = crate::providers::seen_local::SeenLocal::now(&folder);
+        assert!(crate::providers::seen_local::unchanged(&folder, seen).is_ok());
+        let crate::providers::seen_local::SeenLocal::File { size, modified_ms } = seen else {
+            panic!("setup: the folder was not read");
+        };
+        let refused = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".to_string(),
+            "20260925T070000Z".to_string(),
+            "a.txt".to_string(),
+            Some(crate::providers::seen_local::SeenLocalParam {
+                size: Some(size),
+                modified_ms,
+            }),
+        )
+        .await;
+        assert!(folder.join("inside").exists(), "moved whole: {refused:?}");
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+        assert!(!root.path().join(".aeroftp-versions").exists());
+    }
+
+    /// `a.txt` holds what the comparison saw; `before` and `after` run on it
+    /// right before and right after it is moved to the backup folder.
+    fn archive_while(
+        root: &std::path::Path,
+        before: impl FnOnce(&std::path::Path),
+        after: impl FnOnce(&std::path::Path),
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"compared").unwrap();
+        let seen = crate::providers::seen_local::SeenLocal::now(&file);
+        super::archive_the_file_seen(&file, "a.txt", seen, || {
+            before(&file);
+            let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
+            let kept = crate::sync_backup::archive_local(root, &dir, "stamp", "a.txt");
+            after(&file);
+            kept.map_err(|e| e.to_string())
+        })
+    }
+
+    /// The move takes whatever has the name by then: what took it after the check
+    /// goes back to its place, and the run is told that the file changed.
+    #[test]
+    fn what_took_the_place_after_the_check_is_put_back() {
+        let saved_at_once = |file: &std::path::Path| {
+            // As long as the one compared, and saved within the same second.
+            let date = std::fs::metadata(file).unwrap().modified().unwrap();
+            std::fs::write(file, b"mine now").unwrap();
+            let open = std::fs::File::options().write(true).open(file).unwrap();
+            open.set_modified(date + std::time::Duration::from_micros(10))
+                .unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        for (saved, save) in [
+            (
+                "saved again",
+                &(|file: &std::path::Path| std::fs::write(file, b"saved again").unwrap())
+                    as &dyn Fn(&std::path::Path),
+            ),
+            ("mine now", &saved_at_once),
+        ] {
+            let refused = archive_while(root.path(), save, |_| ()).unwrap_err();
+            assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+            assert!(!root.path().join(".v/stamp/a.txt").exists());
+        }
+        let a_folder = |file: &std::path::Path| {
+            std::fs::remove_file(file).unwrap();
+            std::fs::create_dir(file).unwrap();
+            std::fs::write(file.join("inside"), b"kept").unwrap();
+        };
+        let refused = archive_while(root.path(), a_folder, |_| ()).unwrap_err();
+        assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+        assert_eq!(std::fs::read(file.join("inside")).unwrap(), b"kept");
+    }
+
+    /// Putting it back never replaces a file born in its place meanwhile: both
+    /// stay, and the error names the one in the backup folder.
+    #[test]
+    fn a_file_born_during_the_move_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let refused = archive_while(
+            root.path(),
+            |file| std::fs::write(file, b"saved again").unwrap(),
+            |file| std::fs::write(file, b"born meanwhile").unwrap(),
+        )
+        .unwrap_err();
+        let kept = root.path().join(".v").join("stamp/a.txt");
+        assert_eq!(
+            std::fs::read(root.path().join("a.txt")).unwrap(),
+            b"born meanwhile"
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"saved again");
+        assert!(!refused.contains("LOCAL_CHANGED"), "{refused}");
+        assert!(
+            refused.contains(".v") && refused.contains("a.txt"),
+            "{refused}"
+        );
+    }
+
+    /// What was compared is moved as before, also a relative link, which from the
+    /// backup folder leads nowhere; a file born during the move stays.
+    #[test]
+    fn the_file_the_comparison_saw_is_moved_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let born = |file: &std::path::Path| std::fs::write(file, b"born meanwhile").unwrap();
+        let kept = archive_while(root.path(), |_| (), born).unwrap().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"compared");
+        assert_eq!(
+            std::fs::read(root.path().join("a.txt")).unwrap(),
+            b"born meanwhile"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.txt", root.path().join("link")).unwrap();
+            let link = root.path().join("link");
+            let seen = crate::providers::seen_local::SeenLocal::now(&link);
+            let dir = crate::sync_backup::BackupDir::parse(".v").unwrap();
+            let kept = super::archive_the_file_seen(&link, "link", seen, || {
+                Ok(crate::sync_backup::archive_local(root.path(), &dir, "links", "link").unwrap())
+            })
+            .unwrap()
+            .unwrap();
+            assert!(
+                !kept.exists(),
+                "setup: the moved link still leads somewhere"
+            );
+            assert_eq!(
+                std::fs::read_link(kept).unwrap(),
+                std::path::Path::new("a.txt")
+            );
+            assert!(std::fs::symlink_metadata(&link).is_err());
+        }
     }
 }
 

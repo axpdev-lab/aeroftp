@@ -1005,7 +1005,7 @@ const runSync = async (
             kept = await archiveOne(side, backup.dir, relativePath, entry.seen_destination ?? undefined);
         } catch (e) {
             if (isLocalChanged(e)) {
-                // Refused before the move: nothing is left half done here.
+                // Refused, and the file is in its place: nothing is left half done here.
                 entry.archive_state = previousReceipt ? 'archived' : null;
                 await saveRequiredCheckpoint();
                 throw e;
