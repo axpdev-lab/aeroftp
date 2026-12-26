@@ -30040,6 +30040,24 @@ fn first_interval_scan_in(
         .min(interval)
 }
 
+/// The scan the first interval of a worker counts from. A manual scan dates
+/// only the configuration, a scheduled one both, so the later date counts. The
+/// schedule keeps its date across a new setup; the configuration starts
+/// without one, and its first scan is due. With several pairs the
+/// configuration is dated by the scan of any one of them, which says nothing
+/// of the others: only the schedule's date is of all.
+fn last_interval_scan(
+    configured: Option<chrono::DateTime<chrono::Utc>>,
+    ticked: Option<chrono::DateTime<chrono::Utc>>,
+    several_pairs: bool,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if several_pairs {
+        configured.and(ticked)
+    } else {
+        configured.map(|configured| ticked.map_or(configured, |ticked| ticked.max(configured)))
+    }
+}
+
 fn build_cloud_sync_status_payload(
     result: &cloud_service::SyncOperationResult,
     preserved_backups: &[(String, String)],
@@ -30479,11 +30497,11 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     // kept the scan away for good.
     let mut legacy_next_scan = {
         let config = cloud_config::load_cloud_config();
-        // The schedule keeps the date of the last tick across a new setup. The
-        // configuration starts without one: its first scan is due.
-        let last_scan = config
-            .last_sync
-            .and(sync_scheduler::load_sync_schedule().last_sync);
+        let last_scan = last_interval_scan(
+            config.last_sync,
+            sync_scheduler::load_sync_schedule().last_sync,
+            cloud_pairs::load_cloud_pairs_config_strict().map_or(true, |list| list.pairs.len() > 1),
+        );
         tokio::time::Instant::now()
             + first_interval_scan_in(
                 last_scan,
@@ -34744,12 +34762,30 @@ mod background_sync_quit_guard_tests {
         assert_eq!(wait(None, short), 30, "never longer than the interval");
     }
 
+    /// One pair that was synced by hand does not put off the scan of the
+    /// others: the date of the configuration is of whichever ran last.
+    #[test]
+    fn the_later_of_the_two_scan_dates_counts_unless_there_are_several_pairs() {
+        let now = chrono::Utc::now();
+        let ago = |hours: i64| Some(now - chrono::Duration::hours(hours));
+        let last = |configured, ticked| last_interval_scan(configured, ticked, false);
+        assert_eq!(last(ago(1), ago(72)), ago(1), "scanned by hand since");
+        assert_eq!(last(ago(72), ago(1)), ago(1), "the tick is later");
+        assert_eq!(last(ago(1), None), ago(1), "never ticked");
+        assert_eq!(last(None, ago(1)), None, "a new setup");
+        assert_eq!(last(None, None), None);
+        assert_eq!(last_interval_scan(ago(1), ago(72), true), ago(72));
+        assert_eq!(last_interval_scan(ago(1), None, true), None);
+        assert_eq!(last_interval_scan(None, ago(1), true), None);
+    }
+
     /// Start a worker with the scheduler and the startup scan off, on a daily
     /// interval, and see it scan `after` its start and not before.
     fn first_interval_scan_runs(
         case: &str,
         configured_ago: Option<i64>,
         ticked_ago: Option<i64>,
+        pairs: &[&str],
         after: Duration,
     ) {
         use cloud_service::baseline_tests::{
@@ -34785,6 +34821,25 @@ mod background_sync_quit_guard_tests {
                 ..Default::default()
             })
             .unwrap();
+            for name in pairs {
+                let local = dir.path().join(name);
+                std::fs::create_dir(&local).unwrap();
+                std::fs::write(local.join("note.txt"), b"note").unwrap();
+                let mut pair = cloud_pairs::new_cloud_path_pair(
+                    name.to_string(),
+                    name.to_string(),
+                    local,
+                    format!("/{name}"),
+                    "nas".into(),
+                );
+                pair.protocol_type = "ftp".into();
+                pair.connection_params = serde_json::json!({});
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    list.pairs.push(pair);
+                    Ok(())
+                })
+                .unwrap();
+            }
 
             tokio::time::pause();
             let stop = reset_background_sync_cancel_token();
@@ -34827,19 +34882,47 @@ mod background_sync_quit_guard_tests {
     #[test]
     fn a_worker_started_after_the_interval_elapsed_scans() {
         let days = Some(3 * 86_400);
-        first_interval_scan_runs("overdue", days, days, Duration::from_secs(60));
+        first_interval_scan_runs("overdue", days, days, &[], Duration::from_secs(60));
     }
 
     #[test]
     fn a_worker_started_within_the_interval_waits_for_its_end() {
         let hour = Some(3_600);
-        first_interval_scan_runs("an hour ago", hour, hour, Duration::from_secs(23 * 3_600));
+        first_interval_scan_runs(
+            "an hour ago",
+            hour,
+            hour,
+            &[],
+            Duration::from_secs(23 * 3_600),
+        );
+    }
+
+    /// Sync Now dates only the configuration.
+    #[test]
+    fn a_worker_started_after_a_scan_by_hand_counts_from_it() {
+        let (hour, days) = (Some(3_600), Some(3 * 86_400));
+        first_interval_scan_runs("by hand", hour, days, &[], Duration::from_secs(23 * 3_600));
+    }
+
+    /// With several pairs that date can be of one of them: the scan of all is
+    /// still due.
+    #[test]
+    fn a_scan_by_hand_of_one_pair_does_not_put_off_the_others() {
+        let (hour, days) = (Some(3_600), Some(3 * 86_400));
+        let pairs = ["first", "second"];
+        first_interval_scan_runs("one of two", hour, days, &pairs, Duration::from_secs(60));
     }
 
     /// A folder set up again: the date of the schedule is of the one before.
     #[test]
     fn a_new_setup_does_not_wait_for_the_interval_of_the_old_one() {
-        first_interval_scan_runs("set up again", None, Some(3_600), Duration::from_secs(60));
+        first_interval_scan_runs(
+            "set up again",
+            None,
+            Some(3_600),
+            &[],
+            Duration::from_secs(60),
+        );
     }
 
     /// AeroCloud stopped while the first of two pairs uploads: the second does
