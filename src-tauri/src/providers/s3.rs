@@ -5967,7 +5967,8 @@ impl S3Provider {
                 let copied: std::collections::HashSet<&String> = to_delete.iter().collect();
                 let left = self
                     .list_keys_with_prefix(&prefix)
-                    .await?
+                    .await
+                    .map_err(|e| self.filelu_source_unread(from, to, &e))?
                     .iter()
                     .filter(|key| copied.contains(key))
                     .count();
@@ -6130,7 +6131,11 @@ impl S3Provider {
             ),
         )
         .await?;
-        if let FileluName::EmptyObject | FileluName::File = self.filelu_name(from).await? {
+        let left = self
+            .filelu_name(from)
+            .await
+            .map_err(|e| self.filelu_source_unread(from, to, &e))?;
+        if let FileluName::EmptyObject | FileluName::File = left {
             let sent = self.sent_secrets();
             return Err(ProviderError::Other(format!(
                 "{} was copied to {}, but it is still there after the server answered that it was \
@@ -9277,6 +9282,20 @@ impl S3Provider {
                 }
             }
         }
+    }
+
+    /// A move whose copies were seen and whose deletes were accepted, when the
+    /// old name could not be read again: only what is left there is unknown,
+    /// and a second move would find nothing to move.
+    fn filelu_source_unread(&self, from: &str, to: &str, e: &ProviderError) -> ProviderError {
+        let sent = self.sent_secrets();
+        super::applied_unconfirmed(format!(
+            "{from} was copied to {to} and the server accepted its deletion, but {from} could not \
+             be read again to check it, so something may still be there: {e}",
+            from = shown_path(from, &sent),
+            to = shown_path(to, &sent),
+            e = listed_key_cause_text(e, &sent)
+        ))
     }
 
     /// Whether the DELETE of `path` that FileLu answered with a success did
@@ -24004,6 +24023,8 @@ mod tests {
         slash_folders: bool,
         /// A delete of this object answers success and leaves it.
         keeps: Option<&'static str>,
+        /// Once something was deleted, every read answers 403.
+        unread_after_delete: bool,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -24031,14 +24052,26 @@ mod tests {
                 .insert(key.to_string(), (content_type.to_string(), data.to_vec()));
         }
         let store = std::sync::Arc::clone(&objects);
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
                 let store = std::sync::Arc::clone(&store);
+                let deleted = std::sync::Arc::clone(&deleted);
                 async move {
                     let (head, body) = req.into_parts();
                     let method = head.method.clone();
                     let url = reqwest::Url::parse(&format!("http://fixture{}", head.uri)).unwrap();
                     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                    if method == Method::DELETE || query.contains_key("delete") {
+                        deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else if double.unread_after_delete
+                        && deleted.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return axum::http::Response::builder()
+                            .status(403)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
                     let named = |path: &str| {
                         let path = urlencoding::decode(path).unwrap().into_owned();
                         let path = path.trim_start_matches('/');
@@ -24784,6 +24817,33 @@ mod tests {
                     server.abort();
                 }
             }
+        }
+    }
+
+    /// The files have moved and the old name cannot be read again: the error
+    /// says so, and nothing sends the move a second time.
+    #[tokio::test]
+    async fn a_filelu_move_that_cannot_be_checked_says_it_was_made() {
+        for (from, to, moved) in [
+            ("/docs", "/moved", "moved/a.txt"),
+            ("/docs/a.txt", "/b.txt", "b.txt"),
+        ] {
+            let (mut provider, objects, server) = spawn_filelu_s3(
+                FileluDouble {
+                    unread_after_delete: true,
+                    ..FileluDouble::default()
+                },
+                &[("docs/a.txt", FILELU_PLAIN, b"a")],
+            )
+            .await;
+            let error = provider.rename(from, to).await.unwrap_err();
+            server.abort();
+            assert!(crate::providers::was_applied(&error), "{from}: {error}");
+            assert!(
+                error.to_string().contains("could not be read again"),
+                "{error}"
+            );
+            assert_eq!(filelu_names(&objects), [moved], "{from}");
         }
     }
 
