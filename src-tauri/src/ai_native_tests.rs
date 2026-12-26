@@ -2504,6 +2504,24 @@ async fn pieces_without_a_place_find_their_call_by_id() {
         assert_ne!(calls[0].id, calls[1].id);
     }
 
+    // What comes later under that one id goes to the call of its tool.
+    let (more, more_y) = (piece("0", "inspect", ""), piece("0", "other", ""));
+    for (first, was, later) in [
+        ("", &none, json!([more_y])),
+        ("", &none, json!([more, more_y])),
+        (x, &of_x, json!([more, more_y])),
+        (x, &of_x, json!([more_y, more])),
+    ] {
+        let opened = json!([piece("0", "inspect", first), piece("0", "other", y)]);
+        let reply = deltas(&[opened, later]);
+        let (calls, _) = chat_turn(true, reply.clone()).await.expect(&reply);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, [("inspect", was), ("other", &of_y)], "{reply}");
+    }
+
     // The first is contained in the second: said again longer, or another call.
     for first in ["{}", x] {
         let longer = piece("0", "inspect", "{\"path\":\"/x\",\"deep\":true}");

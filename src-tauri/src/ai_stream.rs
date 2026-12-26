@@ -1116,9 +1116,12 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 let differs = renamed || !contained(&before.arguments, &text);
                 stands && here.contains(&Some(place)) && differs
             };
+            // With one id for every call, the tool says which of them goes on.
+            let own = |call: &FoundCall| !id.is_empty() && call.ids.contains(&id);
             let same_id = calls
                 .iter()
-                .position(|call| !id.is_empty() && call.ids.contains(&id))
+                .position(|call| own(call) && !name.is_empty() && call.name == name)
+                .or_else(|| calls.iter().position(own))
                 .filter(|place| !another(*place));
             let place = if let Some(index) = piece["index"].as_u64() {
                 let taken = |place: &usize| by_index.values().any(|used| used == place);
