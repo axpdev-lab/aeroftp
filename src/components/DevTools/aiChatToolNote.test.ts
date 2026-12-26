@@ -81,7 +81,7 @@ describe('the history sent to the model', () => {
     });
 
     it('leaves the names of files and folders', () => {
-        const paths = ['/backup/[AeroFTP]-old/report.txt', '[AeroFTP]/a.txt', 'C:\\[aeroftp]\\a', 'notes-[AeroFTP].txt', '/x/[AeroFTP] old/a'];
+        const paths = ['/backup/[AeroFTP-2026]/report.txt', '/backup/[AeroFTP]-old/report.txt', '[AeroFTP]/a.txt', 'C:\\[aeroftp]\\a', 'notes-[AeroFTP].txt', '/x/[AeroFTP] old/a'];
         const text = paths.join('\n');
         expect(texts([said(text, { role: 'user' }), said(text, { toolName: 'local_list' })]))
             .toEqual([text, `[AeroFTP: result of the tool local_list]\n${text}`]);
