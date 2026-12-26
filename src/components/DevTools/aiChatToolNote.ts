@@ -13,9 +13,16 @@ const BLANK = '[\\s\\p{Cf}\\p{Mn}*_`~\\\\]*';
 const NOTE_LIKE = new RegExp(`[[\uFF3B](?=${[...'aeroftp']
     .map(letter => `${BLANK}[${letter}${String.fromCodePoint(letter.codePointAt(0)! + 0xFEE0)}]`).join('')})`, 'giu');
 
+/** `[AeroFTP]` in the name of a file or folder: closed after the word, so it holds
+ *  no note, and with a path or the rest of the name against it. */
+const IN_A_PATH = /(?:(?<=[\w./\\-])\[aeroftp\]|\[aeroftp\](?=[\w./\\-]))/iy;
+
 /** `text` with nothing in it that could pass for a note of the app: the file of a
  *  server can hold a line written like one. */
-const withoutNotes = (text: string): string => text.replace(NOTE_LIKE, '(');
+const withoutNotes = (text: string): string => text.replace(NOTE_LIKE, (bracket, at: number) => {
+    IN_A_PATH.lastIndex = at;
+    return IN_A_PATH.test(text) ? bracket : '(';
+});
 
 /**
  * A message as the history sent to the model has it: with the tool its text came
