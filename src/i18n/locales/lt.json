@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP gali atkurti atkuriamas failų versijas. Aplankus atkurkite dropbox.com skiltyje „Ištrinti failai“. Klaustukas reiškia, kad Dropbox neatpažino elemento tipo.",
             "openWithDefaultApp": "Atidaryti numatytąja programa",
             "extractHereUncheckedConfirm": "Pavadinimų archyve {name} negalima perskaityti prieš išskleidžiant, todėl AeroFTP negali patikrinti, ką „Išskleisti čia“ perrašytų šiame aplanke. „Išskleisti į aplanką“ niekada nieko neperrašo.",
-            "dosyaTrashTitle": "Dosya šiukšliadėžė"
+            "dosyaTrashTitle": "Dosya šiukšliadėžė",
+            "trashFolderTakesEarlier": "Ištrynus aplanką, ištrinami ir elementai, kurie anksčiau iš jo buvo perkelti į šiukšlinę, net jei jie nepasirinkti."
         },
         "transfer": {
             "transferring": "Perduodama...",

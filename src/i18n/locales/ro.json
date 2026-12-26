@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP poate restaura versiunile recuperabile ale fișierelor. Restaurați dosarele din Fișiere șterse pe dropbox.com. Un semn de întrebare înseamnă că Dropbox nu a identificat tipul elementului.",
             "openWithDefaultApp": "Deschideți cu aplicația implicită",
             "extractHereUncheckedConfirm": "Numele din {name} nu pot fi citite înainte de extragere, deci AeroFTP nu poate verifica ce ar suprascrie opțiunea „Extrage aici” în acest dosar. Opțiunea „Extrage în dosar” nu suprascrie niciodată nimic.",
-            "dosyaTrashTitle": "Coș de gunoi Dosya"
+            "dosyaTrashTitle": "Coș de gunoi Dosya",
+            "trashFolderTakesEarlier": "Ștergerea unui dosar șterge și elementele mutate anterior din interiorul lui în coș, chiar dacă acestea nu sunt selectate."
         },
         "transfer": {
             "transferring": "Se transferă...",

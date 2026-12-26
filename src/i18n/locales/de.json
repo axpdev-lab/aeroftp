@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kann wiederherstellbare Dateiversionen wiederherstellen. Stellen Sie Ordner unter „Gelöschte Dateien“ auf dropbox.com wieder her. Ein Fragezeichen bedeutet, dass Dropbox den Elementtyp nicht erkannt hat.",
             "openWithDefaultApp": "Mit Standard-App öffnen",
             "extractHereUncheckedConfirm": "Die Namen in {name} können vor dem Entpacken nicht gelesen werden, daher kann AeroFTP nicht prüfen, was „Hier entpacken“ in diesem Ordner überschreiben würde. „In Ordner entpacken“ überschreibt nie etwas.",
-            "dosyaTrashTitle": "Dosya Papierkorb"
+            "dosyaTrashTitle": "Dosya Papierkorb",
+            "trashFolderTakesEarlier": "Beim Löschen eines Ordners werden auch die Elemente gelöscht, die zuvor aus ihm in den Papierkorb verschoben wurden, selbst wenn sie nicht ausgewählt sind."
         },
         "transfer": {
             "transferring": "Übertragung...",

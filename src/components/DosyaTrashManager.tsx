@@ -430,7 +430,14 @@ export function DosyaTrashManager({ generation, onClose, onRefreshFiles }: Dosya
 
       {pendingDeleteItems && (
         <TrashConfirmDialog
-          message={t('contextMenu.permanentDeleteConfirm', { count: pendingDeleteItems.length })}
+          message={(
+            <>
+              <p>{t('contextMenu.permanentDeleteConfirm', { count: pendingDeleteItems.length })}</p>
+              {pendingDeleteItems.some(item => trashTarget(item).isFolder) && (
+                <p className="mt-2">{t('contextMenu.trashFolderTakesEarlier')}</p>
+              )}
+            </>
+          )}
           confirmLabel={t('contextMenu.permanentDelete')}
           onCancel={() => setPendingDeleteItems(null)}
           onConfirm={confirmPermanentDelete}

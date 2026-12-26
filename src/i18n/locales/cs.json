@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP může obnovit obnovitelné verze souborů. Složky obnovte v části Smazané soubory na dropbox.com. Otazník znamená, že Dropbox nerozpoznal typ položky.",
             "openWithDefaultApp": "Otevřít ve výchozí aplikaci",
             "extractHereUncheckedConfirm": "Názvy souborů uvnitř {name} nelze před rozbalením přečíst, takže AeroFTP nemůže zkontrolovat, co by „Rozbalit zde“ v této složce přepsalo. „Rozbalit do složky“ nikdy nic nepřepisuje.",
-            "dosyaTrashTitle": "Koš Dosya"
+            "dosyaTrashTitle": "Koš Dosya",
+            "trashFolderTakesEarlier": "Smazáním složky se smažou i položky, které z ní byly dříve přesunuty do koše, i když nejsou vybrané."
         },
         "transfer": {
             "transferring": "Přenášení...",

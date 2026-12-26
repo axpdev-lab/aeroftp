@@ -2002,6 +2002,7 @@
             "permanentDelete": "Permanent Delete",
             "permanentDeleteHint": "Permanently deletes only the selected item(s) from Trash. This cannot be undone.",
             "permanentDeleteConfirm": "Permanently delete {count} item(s)? This cannot be undone.",
+            "trashFolderTakesEarlier": "Deleting a folder also deletes what was moved to the trash from inside it earlier, even if it is not selected.",
             "restoreFromTrash": "Restore",
             "trashEmpty": "Trash is empty",
             "trashTitle": "Trash",

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan återställa återställningsbara filversioner. Återställ mappar från Raderade filer på dropbox.com. Ett frågetecken betyder att Dropbox inte har identifierat objekttypen.",
             "openWithDefaultApp": "Öppna med standardapp",
             "extractHereUncheckedConfirm": "Namnen i {name} kan inte läsas före extrahering, så AeroFTP kan inte kontrollera vad ”Extrahera här” skulle skriva över i den här mappen. ”Extrahera till mapp” skriver aldrig över något.",
-            "dosyaTrashTitle": "Dosya papperskorg"
+            "dosyaTrashTitle": "Dosya papperskorg",
+            "trashFolderTakesEarlier": "När du tar bort en mapp tas även de objekt bort som tidigare har flyttats från den till papperskorgen, även om de inte är markerade."
         },
         "transfer": {
             "transferring": "Överför...",

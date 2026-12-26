@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP voi palauttaa palautettavissa olevia tiedostoversioita. Palauta kansiot dropbox.com-sivuston Poistetut tiedostot -osiosta. Kysymysmerkki tarkoittaa, ettei Dropbox tunnistanut kohteen tyyppiä.",
             "openWithDefaultApp": "Avaa oletussovelluksella",
             "extractHereUncheckedConfirm": "Tiedoston {name} sisällä olevia nimiä ei voi lukea ennen purkamista, joten AeroFTP ei voi tarkistaa, mitä ”Pura tähän” ylikirjoittaisi tässä kansiossa. ”Pura kansioon” ei koskaan ylikirjoita mitään.",
-            "dosyaTrashTitle": "Dosya roskakori"
+            "dosyaTrashTitle": "Dosya roskakori",
+            "trashFolderTakesEarlier": "Kansion poistaminen poistaa myös kohteet, jotka on aiemmin siirretty sen sisältä roskakoriin, vaikka niitä ei olisi valittu."
         },
         "transfer": {
             "transferring": "Siirretään...",

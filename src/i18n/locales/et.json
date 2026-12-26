@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP saab taastada taastatavaid failiversioone. Taasta kaustad lehel dropbox.com jaotises Kustutatud failid. Küsimärk tähendab, et Dropbox ei tuvastanud üksuse tüüpi.",
             "openWithDefaultApp": "Ava vaikerakendusega",
             "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle.",
-            "dosyaTrashTitle": "Dosya prügikast"
+            "dosyaTrashTitle": "Dosya prügikast",
+            "trashFolderTakesEarlier": "Kausta kustutamisel kustutatakse ka üksused, mis on sellest varem prügikasti teisaldatud, isegi kui need pole valitud."
         },
         "transfer": {
             "transferring": "Ülekanne...",
