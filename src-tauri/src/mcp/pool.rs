@@ -1056,9 +1056,7 @@ async fn connect_or_scrubbed_error(
     server_query: &str,
 ) -> Result<(), String> {
     connect.await.map_err(|e| {
-        let redacted = crate::providers::redact_secret_values(&e.to_string(), secrets);
-        let sanitized = crate::providers::sanitize_api_error(&redacted);
-        let clean = crate::providers::redact_secret_values(&sanitized, secrets);
+        let clean = crate::providers::sanitize_connect_error(&e.to_string(), secrets);
         format!("Connection to '{}' failed: {}", server_query, clean)
     })
 }

@@ -66,6 +66,18 @@ pub(crate) fn truncate_safe(s: &str, max_bytes: usize) -> &str {
 /// password, so the scheme is not enough): see `authorization_redaction`.
 /// Those rules come first, so `Authorization: Bearer sk-...` is one marker.
 pub fn sanitize_error_message(msg: &str) -> String {
+    sanitize_around(msg, |_| Vec::new())
+}
+
+/// [`sanitize_error_message`] for a text that can hold secrets no pattern can
+/// find, whose places `known` gives. They have to go after this, because one can
+/// be part of a label (`api-key` in `x-api-key: ...`) and without the label the
+/// credential behind it would stay. What a rule takes out grows to the whole of
+/// each secret it touches, so none is left cut in half.
+pub(crate) fn sanitize_around(
+    msg: &str,
+    known: impl Fn(&str) -> Vec<std::ops::Range<usize>>,
+) -> String {
     static RULES: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
         [
             (
@@ -98,7 +110,24 @@ pub fn sanitize_error_message(msg: &str) -> String {
 
     let mut result = msg.to_string();
     for (re, replacement) in RULES.iter() {
-        result = re.replace_all(&result, *replacement).into_owned();
+        let places = known(&result);
+        let (mut clean, mut done) = (String::new(), 0);
+        for found in re.captures_iter(&result) {
+            let mut taken = found.get(0).expect("a match has a whole").range();
+            for place in &places {
+                if place.start < taken.end && taken.start < place.end {
+                    taken = taken.start.min(place.start)..taken.end.max(place.end);
+                }
+            }
+            // In what the match before it took.
+            if taken.start >= done {
+                clean.push_str(&result[done..taken.start]);
+                found.expand(replacement, &mut clean);
+            }
+            done = done.max(taken.end);
+        }
+        clean.push_str(&result[done..]);
+        result = clean;
     }
     result
 }
@@ -107,12 +136,13 @@ pub fn sanitize_error_message(msg: &str) -> String {
 const SHORT_KEY_IN_ERROR: &str = "the error text is not shown because it may contain the API key. Only a key of 8 or more characters can be cut out of it.";
 
 /// The start of a provider's error text, without the key that was sent to it:
-/// some keys have no prefix a pattern could find, and a provider can repeat what
-/// it received. The scrub comes before the cut, because a key cut in half no
-/// longer looks like one. The letters of a key of fewer than eight characters
-/// can be in ordinary words, and marking them would show it: the text that has
-/// them is left out, but for the HTTP status. `ollama` is no key: the app sends
-/// it where none is needed.
+/// some keys have no prefix a pattern could find, and a provider can repeat
+/// what it received. The scrub comes before the cut, because a key cut in half
+/// no longer looks like one, and before the key, which can be in a label it
+/// reads. The letters of a key of fewer than eight characters can be in
+/// ordinary words, and marking them would show it: the text that has them is
+/// left out, but for the HTTP status. `ollama` is no key: the app sends it
+/// where none is needed.
 pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usize) -> String {
     let mut text = text.to_string();
     let key = key.map(str::trim);
@@ -124,6 +154,10 @@ pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usiz
             urlencoding::encode(key).into_owned(),
         ];
         if key.chars().count() >= 8 {
+            text = sanitize_around(&text, |text| {
+                let places = forms.iter().flat_map(|form| text.match_indices(form));
+                places.map(|(at, form)| at..at + form.len()).collect()
+            });
             for form in forms {
                 text = text.replace(&form, "[REDACTED]");
             }

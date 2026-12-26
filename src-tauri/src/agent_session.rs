@@ -2195,6 +2195,91 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// A server can write in its refusal what it was sent. The two connections
+    /// to a saved server of the agents, each on its own path, must not repeat it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_server_that_repeats_the_password_does_not_make_the_agent_repeat_it() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "agent_session::tests::a_server_that_repeats_the_password_does_not_make_the_agent_repeat_it",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let xdg = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+        std::env::set_var("AEROFTP_MASTER_PASSWORD", "synthetic test master");
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 ready\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply = match line.split_once(' ') {
+                        Some(("USER", _)) => "331 password please\r\n".to_string(),
+                        Some(("PASS", sent)) => format!("530 no entry with {sent}\r\n"),
+                        _ => "502 no\r\n".to_string(),
+                    };
+                    if write.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic test master").unwrap();
+        CredentialStore::unlock_with_master("synthetic test master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let mut conn = crate::user_partitions::open_or_init_cli().unwrap();
+        let user = crate::user_partitions::get_active_user(&conn)
+            .unwrap()
+            .expect("first account")
+            .id;
+        let root_key = store.derive_user_partition_wrapping_key();
+        crate::user_partitions::replace_server_profiles_for(
+            &mut conn,
+            &root_key,
+            user,
+            &[json!({"id": "srv-echo", "name": "lab", "protocol": "ftp",
+                "host": "127.0.0.1", "port": port, "username": "u",
+                "options": {"tlsMode": "none"}})],
+        )
+        .unwrap();
+        drop(conn);
+        store.store("server_srv-echo", "FIXTURE-PW-9911").unwrap();
+
+        let profile = lookup_profile_for_user(&store, Some(user), "lab").unwrap();
+        let connected = connect_provider(&profile, Some(user), true).await;
+        let ConnectOutcome::Err(of_session) = connected else {
+            panic!("the fake server refuses the sign-in");
+        };
+        let saved: crate::ai_tools::SavedServerInfo = serde_json::from_value(json!({
+            "id": "srv-echo", "name": "lab", "host": "127.0.0.1", "port": port,
+            "username": "u", "protocol": "ftp"
+        }))
+        .unwrap();
+        let of_tool = crate::ai_tools::create_temp_provider_expecting(&saved, None)
+            .await
+            .err()
+            .expect("the fake server refuses the sign-in");
+        server.abort();
+        for error in [of_session, of_tool] {
+            assert!(error.contains("no entry with [REDACTED]"), "{error}");
+            assert!(!error.contains("FIXTURE-PW-9911"), "{error}");
+        }
+
+        CredentialStore::clear_cache();
+    }
+
     /// A lookup that captured NO active account reads the legacy blob only:
     /// an account activated AFTER the capture must not leak its partition into
     /// the lookup (the captured `None` is mapped to `LEGACY_ONLY_ACCOUNT`, it

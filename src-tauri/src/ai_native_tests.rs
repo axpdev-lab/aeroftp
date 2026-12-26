@@ -1016,6 +1016,23 @@ fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
     );
 }
 
+/// The key goes after the credentials that a label names: it can be in the label.
+#[test]
+fn a_key_that_is_in_a_label_does_not_keep_what_the_label_names() {
+    let clean = crate::ai::provider_error_text(
+        "401 x-fixture-api-key: FIXTURE-TOKEN and authorization: Basic FIXTURE-OTHER",
+        Some("authorization"),
+        500,
+    );
+    assert!(!clean.contains("FIXTURE-OTHER"), "{clean}");
+    let clean = crate::ai::provider_error_text(
+        "401 x-api-key: first-word second-word refused",
+        Some("first-word second-word"),
+        500,
+    );
+    assert!(!clean.contains("word"), "{clean}");
+}
+
 #[test]
 fn provider_error_text_is_scrubbed_before_it_is_cut() {
     // A key that straddles the 500-byte cut must not leave its prefix behind.

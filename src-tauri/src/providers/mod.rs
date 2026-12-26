@@ -2362,8 +2362,9 @@ pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
         .collect()
 }
 
-/// `text` without each of `secrets` of at least four characters, in its exact
-/// or percent-encoded spelling. Shorter values stay so words are not cut apart.
+/// `text` without the credentials a pattern can find, and without each of
+/// `secrets` of at least four characters, in its exact or percent-encoded
+/// spelling. Shorter values stay so words are not cut apart.
 pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
     let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
         secrets
@@ -2372,7 +2373,26 @@ pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
             .cloned()
             .collect(),
     );
-    redact_values(text, &values, "[REDACTED]")
+    let known = |text: &str| match spellings_of(&values) {
+        Some(Ok(spellings)) => spellings
+            .find_iter(text)
+            .map(|found| found.range())
+            .collect(),
+        // `redact_values` then shows nothing of the text.
+        Some(Err(_)) | None => Vec::new(),
+    };
+    let labelled = crate::ai::sanitize_around(text, known);
+    redact_values(&labelled, &values, "[REDACTED]")
+}
+
+/// The error of a connection as [`sanitize_api_error`] shows it, without the
+/// `secrets` of the connection. They go from the whole text: cut to its first
+/// line or to its length, it could end in half of one.
+pub(crate) fn sanitize_connect_error(error: &str, secrets: &[String]) -> String {
+    match fully_unescaped(error) {
+        Some(decoded) => sanitize_plain_error(&redact_secret_values(&decoded, secrets)),
+        None => deeply_escaped_reply(error.len()),
+    }
 }
 
 /// Whether `text` holds any of `values` in any spelling `redact_values`
@@ -2724,20 +2744,20 @@ mod error_body_excerpt_tests {
 /// pipeline without performing a second XML entity decode.
 pub(crate) fn sanitize_plain_error(body: &str) -> String {
     let first_line = body.lines().next().unwrap_or("unknown error");
-    let truncated = if first_line.len() > 200 {
-        let boundary = first_line
-            .char_indices()
-            .take_while(|&(i, _)| i <= 200)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(200);
-        format!("{}...", &first_line[..boundary])
-    } else {
-        first_line.to_string()
-    };
     // Apply the same regex-based sanitization used by the AI pipeline
-    // (covers sk-*, Bearer tokens, x-api-key, Google key= params)
-    crate::ai::sanitize_error_message(&truncated)
+    // (covers sk-*, Bearer tokens, x-api-key, Google key= params), before the
+    // cut: half a key no longer looks like one.
+    let clean = crate::ai::sanitize_error_message(first_line);
+    if clean.len() <= 200 {
+        return clean;
+    }
+    let boundary = clean
+        .char_indices()
+        .take_while(|&(i, _)| i <= 200)
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(200);
+    format!("{}...", &clean[..boundary])
 }
 
 pub fn sanitize_api_error(body: &str) -> String {
@@ -10193,6 +10213,63 @@ mod connect_secret_tests {
             redact_secret_values("421 a abc abcd", &secrets),
             "421 a abc [REDACTED]"
         );
+    }
+
+    /// Greptile and CodeRabbit on #1794: a secret that is part of a label took
+    /// the label apart, and the credential behind it stayed.
+    #[test]
+    fn a_secret_in_a_label_does_not_hide_the_credential_behind_it() {
+        for (secret, text) in [
+            ("api-key", "401 x-api-key: FIXTURE-TOKEN refused"),
+            ("authorization", "401 Authorization: Basic FIXTURE-TOKEN"),
+            ("Bearer", "401 Bearer FIXTURE-TOKEN-0123456789 refused"),
+            ("key=", "GET /list?key=FIXTURE-TOKEN refused"),
+        ] {
+            let secrets = [secret.to_string()];
+            for clean in [
+                redact_secret_values(text, &secrets),
+                sanitize_connect_error(text, &secrets),
+            ] {
+                assert!(!clean.contains("FIXTURE-TOKEN"), "{secret}: {clean}");
+                assert!(clean.contains("[REDACTED]"), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// A rule ends at a space or at `&`, and a password can have both.
+    #[test]
+    fn a_secret_a_rule_would_cut_goes_whole() {
+        for (secret, text) in [
+            (
+                "first second third",
+                "401 x-api-key: first second third refused",
+            ),
+            ("a?key=b&second third", "530 no a?key=b&second third here"),
+            (
+                "first sk-0123456789abcdefghijklm second",
+                "530 first sk-0123456789abcdefghijklm second",
+            ),
+        ] {
+            let clean = redact_secret_values(text, &[secret.to_string()]);
+            for word in ["first", "second", "third"] {
+                assert!(!clean.contains(word), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// The cut to the first line and to its length comes last.
+    #[test]
+    fn a_connection_error_is_cut_after_its_secrets() {
+        let secret = "FIXTURE-first\nFIXTURE-second".to_string();
+        let error = format!("{} {secret} end", "x".repeat(20));
+        let clean = sanitize_connect_error(&error, &[secret]);
+        assert_eq!(clean, format!("{} [REDACTED] end", "x".repeat(20)));
+
+        let long = format!("{} FIXTURE-PASSWORD-0123456789 end", "x".repeat(190));
+        let clean = sanitize_connect_error(&long, &["FIXTURE-PASSWORD-0123456789".to_string()]);
+        assert!(!clean.contains("FIXTURE"), "{clean}");
+        let long = format!("{} sk-0123456789abcdefghijklmnop end", "x".repeat(190));
+        assert!(!sanitize_api_error(&long).contains("sk-"));
     }
 
     #[test]
