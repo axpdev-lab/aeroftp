@@ -4382,7 +4382,11 @@ const App: React.FC = () => {
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
         notReported = String(e).includes('Operation not supported');
-        if (notReported || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
+        // A 403 is no such answer, so nothing is saved, but a server that
+        // refuses this account may do so for ever: the saved figure, the scan
+        // and the manual total are still shown.
+        const refused = String(e).includes('Permission denied');
+        if (notReported || refused || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
           usageUnavailable = true;
         } else if (version === quotaVersionRef.current) {
           setStorageQuota(null);

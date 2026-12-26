@@ -832,6 +832,17 @@ describe('App quota: the answer of the server', () => {
   ])('a failure saves nothing: %s', async storageInfoError => {
     expect((await read('usable quota', { storageInfoError, lastQuota: api })).saved).toEqual([]);
   });
+  it('a read refused with 403 saves nothing and still shows what is known', async () => {
+    const storageInfoError = 'Failed to get storage info: Permission denied: Quota request failed: HTTP 403 Forbidden';
+    const shown = async (extra: Parameters<typeof fixture>[1]) => {
+      const answer = await read('usable quota', { storageInfoError, ...extra });
+      expect(answer.saved).toEqual([]);
+      return answer.shown;
+    };
+    expect(await shown({ lastQuota: api })).toMatchObject({ used: 0, total: 42_949_672_960 });
+    expect(await shown({ lastQuota: scan, manualTotalBytes: 1000 })).toMatchObject({ used: 700, total: 1000 });
+    expect(await shown({ manualTotalBytes: 1000 })).toMatchObject({ used: 0, total: 1000 });
+  });
   it('a figure is saved as one', async () => {
     expect((await read('usable quota', {})).saved)
       .toEqual([['A', expect.objectContaining({ used: 5, total: 100, usedSource: 'api' })]]);
