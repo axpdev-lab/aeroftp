@@ -2214,9 +2214,11 @@ async fn remote_trash(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
 const MAX_QUOTA_SCAN_DEPTH: usize = 100;
 const MAX_QUOTA_SCAN_ENTRIES: usize = 500_000;
 
-/// `total_bytes`, `free_bytes` and `used_percent` are null when the service
-/// reports no limit: a backend spells "unlimited", "unknown" and "not sent"
-/// alike as a total of 0, and an agent read that 0 as a full disk.
+/// `total_bytes` is null when the limit was not determined, and with it
+/// `free_bytes` in the default answer or `used_percent` in a scan (each answer
+/// has only its own). A backend spells "unlimited", "unknown" and "not sent"
+/// alike as a total of 0, and an agent read that 0 as a full disk; a scan goes
+/// on after a quota read that failed. So null does not prove unlimited space.
 async fn storage_quota(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     let server = normalize_server(args)?;
     let scan = args.get("scan").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -8878,6 +8880,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(df.get("free_bytes"), Some(&Value::Null), "{df}");
+
+        // A quota read that fails is an error, and a scan goes on without the
+        // limit: null, as when there is none, and never 0.
+        let refused = test_ctx(Arc::new(FakeBackend::sample()));
+        dispatch_remote_tool(&refused, "aeroftp_storage_quota", &plain)
+            .await
+            .expect_err("a refused read is no answer");
+        let scanned = dispatch_remote_tool(&refused, "aeroftp_storage_quota", &scan)
+            .await
+            .unwrap();
+        assert_eq!(scanned["used_bytes"], 600, "{scanned}");
+        for field in ["total_bytes", "used_percent", "total_source"] {
+            assert_eq!(scanned.get(field), Some(&Value::Null), "{field}");
+        }
+        assert_eq!(scanned.get("free_bytes"), None, "{scanned}");
 
         // A real limit keeps its figures, a full account included.
         let full = dispatch_remote_tool(&ctx(26, 0), "aeroftp_storage_quota", &plain)

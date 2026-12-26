@@ -291,7 +291,7 @@ The MCP server exposes 78 names: 40 primary tools (39 `aeroftp_*` names plus `se
 | `aeroftp_read_file` | ReadOnly | Read a bounded remote text preview; inspect the schema for the current preview and truncation controls |
 | `aeroftp_file_info` | ReadOnly | Stat a remote file or directory (size, mtime, type, hash where supported) |
 | `aeroftp_search_files` | ReadOnly | Search remote tree by name pattern (glob, extension filters) |
-| `aeroftp_storage_quota` | ReadOnly | Storage quota / usage where the protocol exposes it. `total_bytes`, `free_bytes` and `used_percent` are `null` when the service reports no limit |
+| `aeroftp_storage_quota` | ReadOnly | Storage quota / usage where the protocol exposes it. The default answer has `total_bytes` and `free_bytes`, a scan has `total_bytes` and `used_percent`; both are `null` when the limit was not determined, which is no proof of unlimited space |
 | `aeroftp_head` / `aeroftp_tail` | ReadOnly | First / last N lines of a remote text file |
 | `aeroftp_tree` | ReadOnly | Recursive directory tree, depth-capped |
 | `aeroftp_hashsum` | ReadOnly | Compute a remote file hash through the shared read/download path (cap 256 MiB); do not assume a server-side checksum API |
