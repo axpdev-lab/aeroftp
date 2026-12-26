@@ -168,9 +168,12 @@ jobs:
       - name: cargo check --features aerorsync --lib
         working-directory: src-tauri
         run: cargo check --features aerorsync --lib
+      # Under the cap and the deadline too: clippy checks the lib and the lib
+      # test together, which peaked at 16.69 GiB (see proton-native.yml), and
+      # two of these jobs went silent in this step (2026-12-21 and 22).
       - name: cargo clippy (strict, -D warnings)
         working-directory: src-tauri
-        run: cargo clippy --lib --features aerorsync --all-targets -- -D warnings
+        run: ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo clippy --lib --features aerorsync --all-targets -- -D warnings
       # The whole lib in test profile needs more than the runner's 16 GB, also
       # at one job at a time (linux-validate, 2026-12-26: 12 GB of cap plus 5.7
       # to 8.3 GB of swap). From 2026-12-19 to 26, 13 of these jobs went silent
