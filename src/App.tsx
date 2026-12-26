@@ -13487,6 +13487,9 @@ const App: React.FC = () => {
   // told once, and the journal read again for a minute: a busy database would
   // else hide the earlier rows until the next unlock.
   const queueLoadRef = React.useRef(0);
+  // Even a failed journal read names the account that can queue new work.
+  // Only successful reads go into journalHydratedRef, which authorises saves.
+  const queueOwnersRef = React.useRef(new Map<number, number | null>());
   const showAccountQueue = useLatestCallback(async () => {
     const load = ++queueLoadRef.current;
     const tabsBefore = tabsAccountRef.current;
@@ -13510,7 +13513,10 @@ const App: React.FC = () => {
         // An import gave this id to another account: it comes in as after a
         // switch, with nothing of the one that is gone, whose creation time is
         // not saved with any more.
-        if (load === queueLoadRef.current && queue.account !== null && hydrated.has(queue.account) && hydrated.get(queue.account) !== queue.created) {
+        const owners = queueOwnersRef.current;
+        if (queue.account !== null && owners.has(queue.account) && owners.get(queue.account) !== queue.created) {
+          // A late answer from the previous account cannot restore its rows.
+          if (load !== queueLoadRef.current) return;
           hydrated.delete(queue.account);
           transferQueue.retireRows(queue.account);
           retireTransfers(queue.account);
@@ -13518,6 +13524,7 @@ const App: React.FC = () => {
           // is open by now, after reads that failed, is of the new account.
           if (tabsBefore === queue.account) void closeForAccountChange();
         }
+        if (queue.account !== null) owners.set(queue.account, queue.created);
         // Back on an account seen in this session: its rows are still here. An
         // answer from before the first account comes too late after one of it.
         const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);

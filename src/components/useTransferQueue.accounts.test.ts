@@ -729,6 +729,35 @@ describe('App', () => {
         expect(restored).toHaveLength(2);
     });
 
+    it('retires work queued while the previous account journal was unreadable', async () => {
+        const { load, answer, hydrated, closeForAccountChange, retireTransfers } = await loader();
+        await load(answer(ANNA, [], { problem: 'busy' }));
+        await change(() => { queue.addItem('private', '/private', 1, 'upload', { staged: true }); });
+        await load(answer(ANNA, [], { problem: 'busy' }));
+        expect(shown(), 'a retry on the same account keeps its work').toEqual(['private']);
+        expect(hydrated.size).toBe(0);
+        await load(answer(ANNA, [], { created: 101 }));
+        expect(shown()).toEqual([]);
+        expect([...hydrated]).toEqual([[ANNA, 101]]);
+        expect(retireTransfers.mock.calls).toEqual([[ANNA]]);
+        expect(closeForAccountChange).toHaveBeenCalledOnce();
+    });
+
+    it('ignores a stale journal even when the replacement account could not read its own', async () => {
+        const { load, answer, show, answers, restored, hydrated } = await loader();
+        await load(answer(ANNA));
+        await act(async () => {
+            const both = [show(), show()];
+            answers[1].resolve(answer(ANNA, [], { created: 101, problem: 'busy' }));
+            answers[0].resolve(answer(ANNA, ['private']));
+            await Promise.all(both);
+        });
+        expect(restored).toEqual([[[], ANNA]]);
+        expect(hydrated.size).toBe(0);
+        await load(answer(ANNA, ['current'], { created: 101 }));
+        expect(restored).toEqual([[[], ANNA], [['current'], ANNA]]);
+    });
+
     it('does not close the tabs again when the account an import replaced comes back from another one', async () => {
         const { answers, later, show, answer, load, retireTransfers, closeForAccountChange, tabsAccountRef } = await loader();
         await load(answer(ANNA));
