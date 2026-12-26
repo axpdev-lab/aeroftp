@@ -9201,7 +9201,9 @@ fn failed_quota_props(xml: &str) -> [Option<StatusCode>; 2] {
             Ok(Event::Empty(ref e)) => name(&mut named, &local_name(e.name().as_ref())),
             Ok(Event::Text(ref e)) if in_status => status.push_str(e.as_ref()),
             Ok(Event::GeneralRef(ref e)) if in_status => {
-                status.extend(super::xml_text::xml_entity_to_str(e.as_ref()));
+                if let Some(ch) = super::xml_text::xml_entity_to_str(e.as_ref()) {
+                    status.push_str(&ch);
+                }
             }
             Ok(Event::End(ref e)) => match local_name(e.name().as_ref()).as_str() {
                 "status" => in_status = false,
