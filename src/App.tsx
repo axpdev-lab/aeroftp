@@ -12457,9 +12457,13 @@ const App: React.FC = () => {
       localNavGate.leave();
     }
     if (!success) return null; // Don't record failed navigations
-    humanLog.logNavigate(path, false);
-    addRecentPath(path);
-    settleLocalFolder(path);
+    // An unplugged phone sends the panel home. Remember that folder,
+    // without mirroring an involuntary move to the remote panel.
+    const opened = currentLocalPathRef.current;
+    humanLog.logNavigate(opened, false);
+    addRecentPath(opened);
+    settleLocalFolder(opened);
+    if (opened !== path) return opened;
 
     // Navigation Sync: mirror to remote panel if enabled.
     // Plain SFTP asks both inventories and then changes to the destination's
@@ -12666,10 +12670,11 @@ const App: React.FC = () => {
       }
     };
     if (folder && await open(folder)) {
-      humanLog.logNavigate(folder, false);
-      addRecentPath(folder);
-      settleLocalFolder(folder);
-      return folder;
+      const opened = currentLocalPathRef.current;
+      humanLog.logNavigate(opened, false);
+      addRecentPath(opened);
+      settleLocalFolder(opened);
+      return opened;
     }
     if (replaced) return currentLocalPathRef.current;
     // Path doesn't exist: fallback to home directory

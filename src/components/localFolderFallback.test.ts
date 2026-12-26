@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { transformWithOxc } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { isGvfsMtpPath } from '../utils/gvfsMtpMount';
 import { useLatestCallback } from '../hooks/useLatestCallback';
 import { localFolderHere, localRootOf, systemRoot } from '../utils/localStartFolder';
 
@@ -61,20 +62,23 @@ const Panel = new Function('useCallback', 'useEffect', 'useRef', 'homeDir', 'dow
 
 const listing = await transformWithOxc(`${section('  const loadLocalFiles = useCallback(', '\n  const loadLocalFiles2')}
 ${settle}
+${section('  const changeLocalDirectory = useLatestCallback(', '\n  const chooseEndpointLocalFolder =')}
 ${connect}`, 'local-folder-listing.ts');
 /** App's own listing under its own connection, on a system that lists every folder. */
 function loader(currentLocalPathRef: { current: string }, list: (path: string) => Promise<void>, homeDir: () => Promise<string>) {
   const nothing = () => {};
   const scope: Record<string, unknown> = {
+    useLatestCallback: (call: unknown) => call, isSyncNavigation: false,
+    setLocalListLoading: nothing, localNavGate: { enter: () => true, leave: nothing },
     currentLocalPathRef, homeDir, localFolderHere, localRootOf, systemRoot: () => systemRoot('Win32'), useCallback: (call: unknown) => call,
     loadLocalPendingRef: { current: null }, loadLocalCallIdRef: { current: 0 }, loadLocalNavigationRef: { current: 0 }, loadLocalWaitersRef: { current: new Set() },
     invoke: async (_: string, { path }: { path: string }) => { await list(path); return []; }, showHiddenFiles: false, rememberLastFolder: false,
     setLocalFiles: nothing, setCurrentLocalPath: nothing, setSelectedLocalFiles: nothing, setIsTrashView: nothing, updateAppSettings: nothing, addRecentPath: nothing,
-    isGvfsMtpPath: () => false, needsRemovableMediaPlug: () => false, notify: { error: nothing, warning: nothing }, t: (key: string) => key,
+    isGvfsMtpPath, needsRemovableMediaPlug: () => false, notify: { error: nothing, warning: nothing }, t: (key: string) => key,
     activityLog: { log: nothing }, humanLog: { logNavigate: nothing },
   };
-  return new Function(...Object.keys(scope), `${listing.code}; return { load: loadLocalFiles, connect: safeChangeLocalDirectory };`)(...Object.values(scope)) as {
-    load: (path: string) => Promise<boolean>; connect: (path: string) => Promise<string>;
+  return new Function(...Object.keys(scope), `${listing.code}; return { load: loadLocalFiles, connect: safeChangeLocalDirectory, navigate: changeLocalDirectory };`)(...Object.values(scope)) as {
+    navigate: (path: string) => Promise<string | null>; load: (path: string) => Promise<boolean>; connect: (path: string) => Promise<string>;
   };
 }
 
@@ -251,6 +255,17 @@ describe('the local folder of a new tab on Windows', () => {
     scope.targetSession.localPath = HOME;
     await refreshLocal();
     expect(invoke).toHaveBeenCalledExactlyOnceWith('get_local_files', { path: HOME, showHidden: false });
+  });
+
+  it.each(['connect', 'navigate'] as const)('records the folder actually opened when the phone was unplugged (%s)', async action => {
+    const phone = '/run/user/1000/gvfs/mtp:host=phone/DCIM';
+    const shown = { current: '/old' };
+    const panel = loader(shown, async path => {
+      if (path === phone) throw new Error('unplugged');
+    }, async () => '/home/me');
+    const recorded = await panel[action](phone);
+    expect(shown.current).toBe('/home/me');
+    expect(recorded).toBe(shown.current);
   });
 
   it('opens the share when a home folder on a server cannot be listed', async () => {

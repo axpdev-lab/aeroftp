@@ -500,8 +500,10 @@ describe('a local folder AeroAgent opens while Navigation Sync is on', () => {
     type Local = (path: string, opts?: { turn?: { target?: number } }) => Promise<string | null>;
     const setSyncNavDialog = vi.fn();
     const synced = async (server: ReturnType<typeof backend>, protocol: string, invoke: unknown = server.invoke) => {
+        const currentLocalPathRef = { current: '/l' };
         const names = scope(server, { invoke, connectionOwner: '1:1', isConnected: true, isSyncNavigation: true, syncBasePaths: { local: '/l', remote: '/r' },
-            liveConnectionParams: { protocol }, useLatestCallback: (run: unknown) => run, localNavGate: { enter: () => true, leave: () => {} }, loadLocalFiles: async () => true,
+            liveConnectionParams: { protocol }, useLatestCallback: (run: unknown) => run, localNavGate: { enter: () => true, leave: () => {} },
+            currentLocalPathRef, loadLocalFiles: async (path: string) => { currentLocalPathRef.current = path; return true; },
             planProviderSyncMirror: async () => ({ kind: 'legacy' }), setSyncNavDialog, rememberLastFolder: false, isTrashView: false });
         return load<Local>('changeLocalDirectory', { ...names, turnHoldsConnection: await load('turnHoldsConnection', names) });
     };
