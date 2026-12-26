@@ -350,7 +350,7 @@ describe('the local folder of a new tab on Windows', () => {
     expect(loadLocalFiles).toHaveBeenCalledExactlyOnceWith(New);
     expect(loadLocalFiles2).toHaveBeenCalledExactlyOnceWith(New);
     // The reloads after a sync and after a change made by the agent.
-    expect(section('setRemoteSyncResult({ report, localLocal: true });', '} catch')).not.toMatch(/\(currentLocalPath2?\)/);
+    expect(section('setRemoteSyncResult({ report, localLocal: true', '} catch')).not.toMatch(/\(currentLocalPath2?\)/);
     expect(section('onFileMutation={', 'onSaveFile=')).toContain('loadLocalFiles(currentLocalPathRef.current)');
   });
 
