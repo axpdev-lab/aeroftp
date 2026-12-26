@@ -85,9 +85,9 @@ export const GlobalTooltip: React.FC = () => {
                 element.removeAttribute('title');
             }
             clearTimeout(hideTimer.current);
-            // Moving inside the element keeps its tooltip.
-            const visible = tooltipRef.current?.classList.contains('visible');
-            if (currentTarget.current === target && visible) return;
+            // Moving inside the element keeps its tooltip, unless it says something else by now.
+            const tip = tooltipRef.current;
+            if (currentTarget.current === target && tip?.classList.contains('visible') && tip.textContent === muted.current.get(target)) return;
             tooltipRef.current?.classList.remove('visible');
             currentTarget.current = target;
 

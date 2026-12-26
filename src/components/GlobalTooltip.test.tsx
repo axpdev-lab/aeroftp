@@ -59,6 +59,15 @@ describe('GlobalTooltip', () => {
         expect([row.title, icon.title]).toEqual(['Row', 'Icon']);
     });
 
+    it('shows the new title once the pointer moves inside the element', () => {
+        move(null, icon);
+        vi.advanceTimersByTime(500);
+        icon.title = 'Copied';
+        move(icon, glyph);
+        vi.advanceTimersByTime(500);
+        expect(tip()).toBe('Copied');
+    });
+
     it('keeps a title that changed while its tooltip was up', () => {
         move(null, icon);
         row.title = 'Newer row';
