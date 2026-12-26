@@ -640,9 +640,7 @@ impl StorageProvider for DirectoryProvider {
         }
         let total = meta.len();
         let reader = self.open_contained(&vpath, &src).await?;
-        crate::providers::atomic_write::write_from(reader, local_path, total, on_progress)
-            .await
-            .map_err(ProviderError::IoError)
+        crate::providers::atomic_write::write_from(reader, local_path, total, on_progress).await
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -2486,6 +2484,69 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&independent).unwrap(), b"precious");
         assert_eq!(std::fs::read(&source).unwrap(), b"precious");
+    }
+
+    /// A download stages under names next to its destination, and clears what an
+    /// earlier one left there: a source with one of those names is refused before
+    /// anything is touched, by its name and through a link that leads to it. The
+    /// other names of the family are not cleared here, and such a source is copied.
+    #[tokio::test]
+    async fn a_download_never_clears_its_own_source_as_a_leftover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut provider = local(dir.path()).await;
+        let destination = dir.path().join("report");
+        for (suffix, cleared) in [
+            (".aerosrctmp", true),
+            (".aerotmp", true),
+            (".aeroardtmp", false),
+            (".aerosegtmp", false),
+        ] {
+            let source = dir.path().join(format!("report{suffix}"));
+            std::fs::write(&source, b"precious").unwrap();
+            #[allow(unused_mut)]
+            let mut names = vec![format!("/report{suffix}")];
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&source, dir.path().join("alias")).unwrap();
+                names.push("/alias".to_string());
+            }
+            for name in &names {
+                for resumed in [false, true] {
+                    std::fs::write(&destination, b"old").unwrap();
+                    let to = destination.to_str().unwrap();
+                    let result = if resumed {
+                        provider.resume_download(name, to, 3, None).await
+                    } else {
+                        provider.download(name, to, None).await
+                    };
+                    let what = format!("{name}, resumed {resumed}: {result:?}");
+                    assert_eq!(
+                        std::fs::read(&source).ok().as_deref(),
+                        Some(&b"precious"[..]),
+                        "{what}"
+                    );
+                    let refused = matches!(result, Err(ProviderError::InvalidPath(_)));
+                    assert_eq!(refused, cleared, "{what}");
+                    let expected: &[u8] = if cleared { b"old" } else { b"precious" };
+                    assert_eq!(std::fs::read(&destination).unwrap(), expected, "{what}");
+                }
+            }
+            #[cfg(unix)]
+            std::fs::remove_file(dir.path().join("alias")).unwrap();
+            std::fs::remove_file(&source).unwrap();
+        }
+        // A leftover next to the copy of another file goes, as before.
+        std::fs::write(dir.path().join("data.bin"), b"fresh").unwrap();
+        for suffix in [".aerotmp", ".aerosrctmp"] {
+            std::fs::write(dir.path().join(format!("report{suffix}")), b"stale").unwrap();
+        }
+        provider
+            .download("/data.bin", destination.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"fresh");
+        assert!(!dir.path().join("report.aerotmp").exists());
+        assert!(!dir.path().join("report.aerosrctmp").exists());
     }
 
     /// A local folder answers the digest the caller names by reading the

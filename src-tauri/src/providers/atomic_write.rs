@@ -13,6 +13,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::multi_thread::RangeSourceFingerprint;
+use super::types::ProviderError;
 
 /// Global flag: when true, skip .aerotmp and write directly to the final path.
 /// Set via `set_inplace_mode(true)` from the CLI when --inplace is passed.
@@ -3001,14 +3002,17 @@ pub async fn write_whole(final_path: &str, bytes: &[u8]) -> Result<(), std::io::
     atomic.commit().await
 }
 
-/// [`write_whole`] for a body read from `reader`, `total` bytes long: a read
-/// that breaks off half way leaves the user's file as it was too.
+/// [`write_whole`] for a copy of the open file `reader`, `total` bytes long: a
+/// read that breaks off half way leaves the user's file as it was too.
 pub(crate) async fn write_from(
-    mut reader: impl tokio::io::AsyncRead + Send + Unpin,
+    mut reader: fs::File,
     final_path: &str,
     total: u64,
     on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
-) -> Result<(), std::io::Error> {
+) -> Result<(), ProviderError> {
+    if !inplace_active() {
+        refuse_own_source(&reader, Path::new(final_path)).await?;
+    }
     let mut atomic = AtomicFile::new(final_path).await?;
     let mut buf = vec![0u8; 1024 * 1024];
     let mut done: u64 = 0;
@@ -3023,7 +3027,30 @@ pub(crate) async fn write_from(
             cb(done, total);
         }
     }
-    atomic.commit().await
+    Ok(atomic.commit().await?)
+}
+
+/// Refuse to fill `final_path` from a file that has one of the names
+/// [`AtomicFile`] clears next to it, or that such a name leads to: a copy of
+/// `report.aerosrctmp` to `report` took its source for the record of an earlier
+/// part and removed it. The open file is compared, not its path, so a link to it
+/// and another spelling are found too.
+async fn refuse_own_source(source: &fs::File, final_path: &Path) -> Result<(), ProviderError> {
+    let source = source.try_clone().await?.into_std().await;
+    for name in [
+        AtomicFile::temp_path_for(final_path),
+        part_record_path_for(final_path),
+    ] {
+        if is_still_at(&name, &source) {
+            return Err(ProviderError::InvalidPath(format!(
+                "{} is the source itself, and a copy to {} needs that name for its own temporary \
+                 file: choose another name for the copy",
+                name.display(),
+                final_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for AtomicFile {
