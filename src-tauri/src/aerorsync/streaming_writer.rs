@@ -95,16 +95,28 @@ pub type Rename = Box<dyn FnOnce() -> io::Result<()> + Send>;
 pub type Publish = Box<dyn FnOnce(Rename) -> io::Result<()> + Send>;
 /// For the finished file and the name it is about to take.
 type PublishGate = fn(written: &Path, target: &Path) -> Publish;
+/// Told that the writer of the file that took the name `target` has closed it: some
+/// disks give a written file its date only then.
+type Closed = fn(target: &Path);
 
 /// Who runs the rename with which a finished download takes the name of the file
 /// it replaces. This module names no type of the application, so it is a function
 /// set once; with none set, every file is published.
-static PUBLISH_GATE: OnceLock<PublishGate> = OnceLock::new();
+static PUBLISH_GATE: OnceLock<(PublishGate, Closed)> = OnceLock::new();
 
-/// Hand each rename that ends a download from now on to what `gate` answers. The
-/// first one set stays.
-pub fn set_publish_gate(gate: PublishGate) {
-    let _ = PUBLISH_GATE.set(gate);
+/// Hand each rename that ends a download from now on to what `gate` answers, and
+/// tell `closed` of each file its writer closes after that rename. The first ones
+/// set stay.
+pub fn set_publish_gate(gate: PublishGate, closed: Closed) {
+    let _ = PUBLISH_GATE.set((gate, closed));
+}
+
+/// The file published at `target` was closed by its writer, after the rename.
+async fn closed_after_publish(target: &Path) {
+    if let Some((_, closed)) = PUBLISH_GATE.get() {
+        let target = target.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || closed(&target)).await;
+    }
 }
 
 /// The question, `rename` and its outcome as one step, which ends as a whole
@@ -116,7 +128,7 @@ pub(crate) async fn publish_through_gate(
     target: &Path,
     rename: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
-    let publish = PUBLISH_GATE.get().map(|gate| gate(written, target));
+    let publish = PUBLISH_GATE.get().map(|(gate, _)| gate(written, target));
     tokio::task::spawn_blocking(move || match publish {
         Some(publish) => publish(Box::new(rename)),
         None => rename(),
@@ -1100,6 +1112,9 @@ impl StreamingAtomicWriter {
             (Ok(_), _) => file.remove_on_drop = None,
         }
         drop(file);
+        if result.is_ok() {
+            closed_after_publish(&target).await;
+        }
         result
     }
 }

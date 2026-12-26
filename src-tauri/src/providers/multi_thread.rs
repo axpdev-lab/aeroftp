@@ -781,6 +781,7 @@ impl SegmentedTemp {
             ));
         };
         let publication = super::seen_local::Publication::of(final_path);
+        let final_path = final_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             super::atomic_write::hold_in_tests(publication.path());
@@ -788,6 +789,9 @@ impl SegmentedTemp {
                 .and_then(|()| publication.publish(&held.path));
             if renamed.is_err() {
                 held.remove();
+            } else {
+                drop(held);
+                super::seen_local::closed(&final_path);
             }
             renamed
         })

@@ -2959,7 +2959,9 @@ impl AtomicFile {
             self.file.may_publish(&self.temp_path)?;
             rename_off_runtime(&self.temp_path, publication).await?;
             self.committed = true;
+            let published = self.final_path.clone();
             drop(self);
+            super::seen_local::closed_off_runtime(&published).await;
             Ok(())
         })
         .await
@@ -3506,7 +3508,11 @@ impl ResumableFile {
                 published?;
             }
             self.committed = true;
+            let published = (!self.inplace).then(|| self.final_path.clone());
             drop(self);
+            if let Some(published) = published {
+                super::seen_local::closed_off_runtime(&published).await;
+            }
             Ok(())
         })
         .await

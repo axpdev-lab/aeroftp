@@ -12,7 +12,8 @@
 //! as it was, so the retry is asked the same question. After one that ran, every
 //! statement on the place is about the file it put there, as read when it was
 //! published: a repair, or the other download of two, may replace that file and no
-//! later one.
+//! later one. Its date is read once more when the writer has closed it ([`closed`]):
+//! some disks settle it only then.
 //!
 //! A download the user asked for states nothing and replaces the file as always.
 //! The register is one for the process, not a task-local: the last step of a
@@ -25,6 +26,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+use crate::transfer_dag::checkpoint::held_file_id;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,11 +272,16 @@ struct Entry {
     written: bool,
     /// `seen` is the file a download has put there, no longer the compared one.
     arrived: bool,
+    /// The number of that file, when a [`Publication`] put it there.
+    published: Option<FileNumber>,
     /// How many [`Publication`]s rely on this.
     publications: usize,
     /// Its owner has dropped it: it counts only for those publications.
     over: bool,
 }
+
+/// What tells a file from the others, see [`held_file_id`].
+type FileNumber = (u64, u64);
 
 static EXPECTED: LazyLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> = LazyLock::new(Mutex::default);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -320,7 +327,7 @@ fn end(key: &Path, change: impl FnMut(&mut Entry)) {
 /// The download that fills `path` may replace `seen` and nothing else.
 pub fn expect(path: &Path, seen: impl Into<Compared>) -> Expectation {
     #[cfg(feature = "aerorsync")]
-    crate::aerorsync::streaming_writer::set_publish_gate(gate);
+    crate::aerorsync::streaming_writer::set_publish_gate(gate, closed);
     let path = key(path);
     let seen = seen.into().at(&path);
     let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
@@ -330,6 +337,7 @@ pub fn expect(path: &Path, seen: impl Into<Compared>) -> Expectation {
         refused: false,
         written: false,
         arrived: false,
+        published: None,
         publications: 0,
         over: false,
     });
@@ -454,10 +462,14 @@ impl Publication {
         }
         let finished = Finished::open(written);
         act()?;
-        let seen = finished.state();
+        let (seen, number) = finished.state();
         for entry in register().get_mut(&key).into_iter().flatten() {
             entry.arrives(seen);
+            entry.published = number;
         }
+        drop(finished);
+        #[cfg(test)]
+        published_hook::run(&self.path);
         Ok(())
     }
 }
@@ -478,6 +490,7 @@ impl Entry {
     fn arrives(&mut self, seen: SeenLocal) {
         self.seen = seen;
         self.arrived = true;
+        self.published = None;
         self.refused = false;
         self.written = false;
     }
@@ -499,16 +512,17 @@ impl Finished {
         }
     }
 
-    /// The file itself, whatever has its name by now. Its date is read again: a
-    /// network disk can answer with the date of this computer until the rename,
-    /// and with its own from then on.
-    fn state(&self) -> SeenLocal {
+    /// The file itself, whatever has its name by now, and its number. Its date is
+    /// read again: a network disk can answer with the date of this computer until
+    /// the rename, and with its own from then on.
+    fn state(&self) -> (SeenLocal, Option<FileNumber>) {
+        let number = self.file.as_ref().and_then(held_file_id);
         let now = self.file.as_ref().and_then(|file| file.metadata().ok());
         match (now, self.state) {
             (Some(meta), SeenLocal::File { size, .. }) if meta.len() == size => {
-                SeenLocal::of(&meta)
+                (SeenLocal::of(&meta), number)
             }
-            _ => self.state,
+            _ => (self.state, None),
         }
     }
 }
@@ -530,6 +544,74 @@ pub async fn publish_off_runtime(written: &Path, path: &Path) -> std::io::Result
     })
     .await
     .map_err(std::io::Error::other)?
+}
+
+/// The writer whose file was published at `path` has closed it. A disk can give a
+/// written file its date only then (the SMB client of Linux, FAT on Windows): with
+/// the date read at the rename the file would pass for one the user saved since. It
+/// is read again, of that same file only: one saved with a rename has another
+/// number, one written over has as a rule another size.
+pub fn closed(path: &Path) {
+    let key = key(path);
+    let published = |entries: &Vec<Entry>| entries.iter().any(|entry| entry.published.is_some());
+    if !register().get(&key).is_some_and(published) {
+        return;
+    }
+    // Not a link: it can lead to something that does not open.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    // One open file for all: its number and its date are then of the same one.
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let (number, Ok(meta)) = (held_file_id(&file), file.metadata()) else {
+        return;
+    };
+    let now = SeenLocal::of(&meta);
+    for entry in register().get_mut(&key).into_iter().flatten() {
+        let same_size = matches!(entry.seen, SeenLocal::File { size, .. } if size == meta.len());
+        if same_size && number.is_some() && entry.published == number {
+            entry.seen = now;
+        }
+    }
+}
+
+/// [`closed`] for async callers. Where nothing is stated it goes nowhere.
+pub(crate) async fn closed_off_runtime(path: &Path) {
+    if !register().contains_key(&key(path)) {
+        return;
+    }
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || closed(&path)).await;
+}
+
+/// Where a test acts between the rename of a download and the close of the file by
+/// its writer.
+#[cfg(test)]
+pub(crate) mod published_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Act = Box<dyn FnOnce() + Send>;
+    static ACTS: Mutex<Vec<(PathBuf, Act)>> = Mutex::new(Vec::new());
+
+    /// `act` runs once, when a file has taken the name `path`.
+    pub(crate) fn set(path: &Path, act: impl FnOnce() + Send + 'static) {
+        let act: Act = Box::new(act);
+        ACTS.lock().unwrap().push((path.to_path_buf(), act));
+    }
+
+    pub(super) fn run(path: &Path) {
+        let act = {
+            let mut acts = ACTS.lock().unwrap();
+            let at = acts.iter().position(|(held, _)| held == path);
+            at.map(|at| acts.remove(at).1)
+        };
+        if let Some(act) = act {
+            act();
+        }
+    }
 }
 
 /// [`Publication`] for the delta writers, which name no type of this module.
@@ -866,6 +948,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new", "nothing was stated");
+    }
+
+    /// Some disks give a written file its date when its writer closes it, which is
+    /// after the rename: it is still the downloaded one, takes the date of the
+    /// server and may be repaired. A file saved with a rename at that moment, of the
+    /// same size, is the user's.
+    #[tokio::test]
+    async fn a_file_dated_when_its_writer_closes_it_is_still_the_downloaded_one() {
+        use crate::providers::atomic_write::{AtomicFile, ResumableFile};
+        for (way, saved) in (0..4).flat_map(|way| [(way, false), (way, true)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.txt");
+            write_dated(&path, b"compared", DAY_MS);
+            let _held = expect(&path, file(8, DAY_MS));
+            let to = path.clone();
+            published_hook::set(&path, move || {
+                if saved {
+                    let beside = to.with_extension("saved");
+                    write_dated(&beside, b"by a user!", DAY_MS + 9000);
+                    std::fs::rename(&beside, &to).unwrap();
+                } else {
+                    let later = filetime::FileTime::from_unix_time(DAY_MS / 1000 + 9, 0);
+                    filetime::set_file_mtime(&to, later).unwrap();
+                }
+            });
+            match way {
+                0 => {
+                    let mut writer = AtomicFile::new_in(path.to_str().unwrap(), false)
+                        .await
+                        .unwrap();
+                    writer.write_all(b"downloaded").await.unwrap();
+                    writer.commit().await.unwrap();
+                }
+                1 => {
+                    let mut writer = ResumableFile::open_fresh(path.to_str().unwrap())
+                        .await
+                        .unwrap();
+                    writer.write_all(b"downloaded").await.unwrap();
+                    writer.commit().await.unwrap();
+                }
+                2 => {
+                    crate::providers::multi_thread::temp_for_tests(&path, b"downloaded")
+                        .publish(&path)
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    #[cfg(feature = "aerorsync")]
+                    {
+                        use tokio::io::AsyncWriteExt;
+                        let mut writer =
+                            crate::aerorsync::streaming_writer::StreamingAtomicWriter::new(&path)
+                                .await
+                                .unwrap();
+                        writer.write_all(b"downloaded").await.unwrap();
+                        writer
+                            .finalize(None, None, None, None, false)
+                            .await
+                            .unwrap();
+                    }
+                    #[cfg(not(feature = "aerorsync"))]
+                    continue;
+                }
+            }
+            let what = format!("way {way}, saved: {saved}");
+            let server = DAY_MS / 1000 - 3600;
+            assert_eq!(check(&path).is_err(), saved, "{what}: the repair");
+            date(&path, server);
+            let (bytes, dated): (&[u8], _) = if saved {
+                (b"by a user!", DAY_MS + 9000)
+            } else {
+                (b"downloaded", server * 1000)
+            };
+            assert_eq!(SeenLocal::now(&path), file(10, dated), "{what}: the date");
+            assert_eq!(check(&path).is_err(), saved, "{what}: the next attempt");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}");
+        }
     }
 
     const DAY_MS: i64 = 1_780_000_000_000;

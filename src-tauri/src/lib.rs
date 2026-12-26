@@ -17252,6 +17252,38 @@ mod local_link_tests {
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
     }
 
+    /// A damaged download whose date moved when its writer closed it is repaired: it
+    /// was taken for a file the user saved.
+    #[tokio::test]
+    async fn a_download_dated_when_it_is_closed_is_repaired() {
+        use crate::error_correction::aerosync::{
+            generate_sync_sidecar_for_bytes, SyncEcRepairResult,
+        };
+        use crate::providers::seen_local::{expect, published_hook, SeenLocal};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let original: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let hash = Sha256::digest(&original).into();
+        let sidecar = generate_sync_sidecar_for_bytes("a.bin", &original, 20).sidecar_bytes;
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        let _held = expect(&path, SeenLocal::Absent);
+        let to = path.clone();
+        published_hook::set(&path, move || {
+            let later = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 60, 0);
+            filetime::set_file_mtime(&to, later).unwrap();
+        });
+        crate::providers::atomic_write::write_whole(path.to_str().unwrap(), &damaged)
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::repair_unless_saved("a.bin", &hash, &path, &sidecar).unwrap(),
+            SyncEcRepairResult::Repaired { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
     #[tokio::test]
     async fn a_folder_copy_refuses_a_link_at_the_destination() {
         let dir = tempfile::tempdir().unwrap();
