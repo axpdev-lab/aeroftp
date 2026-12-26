@@ -1390,6 +1390,11 @@ mod tests {
         assert!(parse_remote_url("gopher://host/").is_none());
     }
 
+    /// What the webview reads for `dosya:///Documents/?workspace=ws_team`. The
+    /// page test that saves such a link as a profile reads this line
+    /// (`src/utils/launchUrlProfile.test.ts`).
+    const DOSYA_LINK_REQUEST: &str = r#"{"kind":"remoteUrl","path":"dosya:///Documents/?workspace=ws_team","folder":"/Documents/","name":"","isDir":true,"protocol":"dosya","server":"api.dosya.dev","port":443,"initialPath":"/Documents/","options":{"bucket":"ws_team"},"origin":"commandLine"}"#;
+
     #[test]
     fn launch_urls_carry_the_account_fields_in_the_apps_option_spelling() {
         let s3 = parse_remote_url(
@@ -1416,11 +1421,14 @@ mod tests {
 
         // The workspace a link names reaches the connection, for a key that
         // opens several.
-        let dosya = parse_remote_url("dosya:///Documents/?workspace=ws_team").unwrap();
-        assert_eq!(dosya.protocol.as_deref(), Some("dosya"));
+        let mut dosya = parse_remote_url("dosya:///Documents/?workspace=ws_team").unwrap();
+        // A key in the environment of the test run would add its handle.
+        if let Some(options) = dosya.options.as_mut() {
+            options.remove("launchSecret");
+        }
         assert_eq!(
-            dosya.options.expect("the workspace of the link")["bucket"],
-            "ws_team"
+            serde_json::to_value(&dosya).unwrap(),
+            serde_json::from_str::<serde_json::Value>(DOSYA_LINK_REQUEST).unwrap()
         );
 
         let azure =
