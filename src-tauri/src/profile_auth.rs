@@ -285,9 +285,9 @@ pub(crate) fn saved_sign_in_secrets(scope: &AuthScope<'_>, profile: &Value) -> V
     if let Some(provider) = oauth_kind(kind) {
         let raw = scope.read(&oauth_key(provider, id)).ok().flatten();
         let tokens = raw.and_then(|raw| serde_json::from_str::<oauth2::StoredTokens>(&raw).ok());
-        if let Some(tokens) = tokens {
-            secrets.push(tokens.access_token);
-            secrets.extend(tokens.refresh_token);
+        if let Some(mut tokens) = tokens {
+            secrets.push(std::mem::take(&mut tokens.access_token));
+            secrets.extend(tokens.refresh_token.take());
         }
     } else if kind == ProviderType::FourShared {
         if let Ok(Some(raw)) = fourshared_token(scope, id) {
