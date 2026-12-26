@@ -25035,6 +25035,7 @@ mod tests {
                     let query = req.uri().query().unwrap_or("").to_string();
                     requests.lock().unwrap().push(format!("{method} {query}"));
                     let starts = query.starts_with("uploads");
+                    let copies = req.headers().contains_key("x-amz-copy-source");
                     let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
                     let reply = axum::http::Response::builder();
                     let body = match method.as_str() {
@@ -25085,6 +25086,7 @@ mod tests {
                             ""
                         }
                         "PUT" if matches!(ending, Ending::NoPart) => std::future::pending().await,
+                        "PUT" if copies => "<CopyPartResult><ETag>\"copy\"</ETag></CopyPartResult>",
                         _ => "",
                     };
                     reply
@@ -25224,20 +25226,55 @@ mod tests {
     /// A Stop, or a timeout, drops the upload of a file. While its parts are
     /// sent the upload is aborted. Once its end was asked, and while the object
     /// is looked for after a lost answer, the server may be making it: nothing
-    /// is aborted, and the session says so until the next upload.
+    /// is aborted, and the session says so until the next upload. The same for
+    /// a delta, which copies the part of the file that did not change.
     #[tokio::test]
     async fn a_stop_while_an_upload_in_parts_ends_aborts_nothing() {
-        for (ending, reached, aborted) in [
+        const COPIED: u64 = 10 << 20;
+        let endings = [
             (Ending::NoPart, "PUT", true),
             (Ending::Silence, "POST uploadId", false),
             (Ending::Answer(504, "<html>late</html>"), "HEAD", false),
-        ] {
+        ];
+        for (delta, (ending, reached, aborted)) in [false, true]
+            .into_iter()
+            .flat_map(|d| endings.map(|e| (d, e)))
+        {
+            let case = format!("{ending:?}, delta {delta}");
             let (mut provider, aborts, log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let size = if delta { COPIED + 4 } else { 4 };
             let local = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(local.path(), b"data").unwrap();
+            std::fs::write(local.path(), vec![b'd'; size as usize]).unwrap();
+            // A delta reads the time of the file twice, and refuses a change.
+            let written = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+            filetime::set_file_mtime(local.path(), written).unwrap();
             let path = local.path().to_str().unwrap();
-            let upload = provider.upload_multipart_streaming("small", path, 4, None, None);
+            let upload = async {
+                if !delta {
+                    return provider
+                        .upload_multipart_streaming("small", path, size, None, None)
+                        .await;
+                }
+                let grid = crate::providers::s3_delta_plan::S3_PART_MIN;
+                let same = [(0, 0, COPIED)];
+                let sent = provider
+                    .upload_delta_multipart("small", path, size, &same, grid, "old", None, None)
+                    .await?;
+                assert!(sent.is_some(), "setup: no delta was planned");
+                Ok(())
+            };
             stopped_at(upload, &log, reached).await;
+            // One part copied and one sent: the end asked is that of a delta.
+            let parts = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("PUT"))
+                .count();
+            assert!(
+                aborted || parts == if delta { 2 } else { 1 },
+                "{case}: {parts}"
+            );
             // An abort is spawned when the upload is dropped.
             let mut waited = 0;
             while aborts.load(std::sync::atomic::Ordering::SeqCst) == 0 && waited < 100 {
@@ -25247,22 +25284,22 @@ mod tests {
             assert_eq!(
                 aborts.load(std::sync::atomic::Ordering::SeqCst),
                 usize::from(aborted),
-                "{ending:?}: {:?}",
+                "{case}: {:?}",
                 log.lock().unwrap()
             );
-            assert_eq!(provider.finish_was_in_flight(), !aborted, "{ending:?}");
+            assert_eq!(provider.finish_was_in_flight(), !aborted, "{case}");
             assert!(
                 !provider
                     .clone_for_transfer()
                     .unwrap()
                     .finish_was_in_flight(),
-                "{ending:?}: another session has an end of its own"
+                "{case}: another session has an end of its own"
             );
             provider
                 .begin_multipart_upload("/next", 4, None, None)
                 .await
                 .unwrap();
-            assert!(!provider.finish_was_in_flight(), "{ending:?}: next upload");
+            assert!(!provider.finish_was_in_flight(), "{case}: next upload");
         }
     }
 
