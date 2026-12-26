@@ -134,7 +134,10 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                 reply(&mut write, b"226 Listed\r\n").await;
             }
             "DELE" if matches!(script, Script::SilentMfmt) => {
-                commands.lock().unwrap().push(format!("deleted in {folder}"));
+                commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("deleted in {folder}"));
                 reply(&mut write, b"250 Deleted\r\n").await
             }
             "SIZE" => reply(&mut write, format!("213 {size}\r\n").as_bytes()).await,
