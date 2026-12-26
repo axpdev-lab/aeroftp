@@ -9766,11 +9766,21 @@ impl StorageProvider for S3Provider {
         };
         let response = self.s3_request(Method::GET, "", Some(probe), None).await?;
 
-        if response.status() == StatusCode::OK {
-            self.current_prefix = new_prefix;
-            Ok(())
-        } else {
-            Err(ProviderError::NotFound(path.to_string()))
+        match response.status() {
+            StatusCode::OK => {
+                self.current_prefix = new_prefix;
+                Ok(())
+            }
+            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
+            // A refusal says nothing about whether the folder is there.
+            status => {
+                let body = response.text().await.unwrap_or_default();
+                Err(ProviderError::ServerError(format!(
+                    "Open folder failed ({}): {}",
+                    status,
+                    self.reply_text(&body)
+                )))
+            }
         }
     }
 
@@ -13375,6 +13385,47 @@ mod tests {
         assert!(queries[1].contains("prefix=a/b/"), "{queries:?}");
         for query in &queries[2..] {
             assert!(query.contains("prefix=top/"), "{query}");
+        }
+    }
+
+    /// A refused folder is not a missing one: the folder picker of AeroCloud
+    /// showed an empty tree for it, as for a folder the first sync will make.
+    #[tokio::test]
+    async fn a_refused_s3_folder_is_an_error_and_a_missing_one_is_not_found() {
+        for (status, code) in [(403, "AccessDenied"), (404, "NoSuchBucket")] {
+            let app = axum::Router::new().fallback(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    format!("<Error><Code>{code}</Code><Message>refused</Message></Error>"),
+                )
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut p = make_provider(Some(&format!("http://{addr}")));
+            p.connected = true;
+            p.current_prefix = "before".to_string();
+            let opened = p.cd("/cloud").await;
+            let picker = crate::walk_cloud_folder_tree(&mut p, "/cloud", 3, &[]).await;
+            server.abort();
+            assert_eq!(p.current_prefix, "before", "{status}");
+            if status == 404 {
+                assert!(
+                    matches!(&opened, Err(ProviderError::NotFound(_))),
+                    "{opened:?}"
+                );
+                assert_eq!(picker, Ok(Vec::new()));
+            } else {
+                assert!(
+                    matches!(&opened, Err(ProviderError::ServerError(e)) if e.contains("403")),
+                    "{opened:?}"
+                );
+                let shown = picker.unwrap_err();
+                assert!(
+                    shown.starts_with("Cannot open the remote folder /cloud: "),
+                    "{shown}"
+                );
+            }
         }
     }
 

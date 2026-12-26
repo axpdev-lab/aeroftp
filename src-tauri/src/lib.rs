@@ -5234,16 +5234,15 @@ async fn install_windows_update(
 
         // Before any installer, for all three formats: none can replace a CLI
         // that is running.
-        if let Some(exe_dir) = std::env::current_exe()
+        let exe_dir = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        {
-            update_cli_in_use::refuse_while_the_cli_is_in_use(
-                mount_manager::has_mounted_drives(),
-                update_cli_in_use::cli_holders(exe_dir),
-            )
-            .await?;
-        }
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+        update_cli_in_use::refuse_while_the_cli_is_in_use(
+            mount_manager::has_mounted_drives(),
+            exe_dir,
+            update_cli_in_use::cli_holders,
+        )
+        .await?;
 
         info!("Installing Windows update: format={format}, path={downloaded_path}");
 
@@ -39774,7 +39773,10 @@ pub(crate) fn import_secret_writes(
             if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
                 // pCloud: a file written before the region was recorded with
                 // the token carries it beside. It goes into this token, never
-                // where the other accounts read theirs.
+                // where the other accounts read theirs. Whatever the profile
+                // says: a sign-in tries both hosts and that value names the one
+                // that answered, and every connection reads it before the
+                // profile's (`pcloud_connect_region`).
                 let oauth_json = match (&secrets.oauth_region, protocol.as_str()) {
                     (Some(region), "pcloud") => {
                         providers::oauth2::token_json_with_region(oauth_json, region)

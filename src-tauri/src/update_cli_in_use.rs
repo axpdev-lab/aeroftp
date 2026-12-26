@@ -9,6 +9,7 @@
 //! in half and leave a dead drive letter, which only the user can disconnect.
 
 use std::future::Future;
+use std::path::PathBuf;
 
 /// What `install_windows_update` answers when the CLI runs or a drive of this
 /// app is mounted. The frontend shows its own text for it
@@ -18,14 +19,26 @@ pub const UPDATE_CLI_IN_USE: &str = "UPDATE_CLI_IN_USE";
 /// Refuses the update while a drive of this app is mounted or a process holds
 /// the CLI.
 ///
-/// `holders` answers the PIDs that hold it, or `None` when Windows cannot
-/// tell: the update then goes on, since a failed check is no reason to block
-/// it. The app knows its own drives without asking Windows.
-pub async fn refuse_while_the_cli_is_in_use(
+/// `holders` answers the PIDs that hold the CLI of `exe_dir`, or `None` when
+/// Windows cannot tell: the update then goes on, since a failed check is no
+/// reason to block it. An app folder that cannot be told counts the same. The
+/// app knows its own drives without asking Windows, so they are always asked.
+pub async fn refuse_while_the_cli_is_in_use<H>(
     has_drives: impl Future<Output = bool>,
-    holders: impl Future<Output = Option<Vec<u32>>>,
-) -> Result<(), String> {
-    if has_drives.await || holders.await.is_some_and(|pids| !pids.is_empty()) {
+    exe_dir: Option<PathBuf>,
+    holders: impl FnOnce(PathBuf) -> H,
+) -> Result<(), String>
+where
+    H: Future<Output = Option<Vec<u32>>>,
+{
+    if has_drives.await {
+        return Err(UPDATE_CLI_IN_USE.to_string());
+    }
+    let held = match exe_dir {
+        Some(dir) => holders(dir).await,
+        None => None,
+    };
+    if held.is_some_and(|pids| !pids.is_empty()) {
         return Err(UPDATE_CLI_IN_USE.to_string());
     }
     Ok(())
@@ -176,7 +189,21 @@ mod tests {
     use std::future::ready;
 
     async fn check(has_drives: bool, holders: Option<Vec<u32>>) -> Result<(), String> {
-        refuse_while_the_cli_is_in_use(ready(has_drives), ready(holders)).await
+        refuse_while_the_cli_is_in_use(ready(has_drives), Some("app".into()), |_| ready(holders))
+            .await
+    }
+
+    /// The app folder cannot be told: a mounted drive still refuses the
+    /// update, and the check that needs the folder is left out.
+    #[tokio::test]
+    async fn a_mounted_drive_refuses_the_update_of_an_app_in_an_unknown_folder() {
+        for (has_drives, expected) in [(true, Err(UPDATE_CLI_IN_USE.to_string())), (false, Ok(()))]
+        {
+            let answer = refuse_while_the_cli_is_in_use(ready(has_drives), None, |_| async {
+                panic!("no folder to ask about")
+            });
+            assert_eq!(answer.await, expected, "drive mounted: {has_drives}");
+        }
     }
 
     #[tokio::test]

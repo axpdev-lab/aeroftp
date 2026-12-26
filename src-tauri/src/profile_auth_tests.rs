@@ -2770,11 +2770,14 @@ fn a_pcloud_export_and_import_keep_the_region_of_the_token() {
         store.store("oauth_pcloud_region", "us").unwrap();
 
         // The file names the token's region, and a file from before it was
-        // recorded puts the one beside it into the token.
+        // recorded puts the one beside it into the token, also when the
+        // profile names the other: the sign-in may have been answered by the
+        // host the profile does not say.
         let server = crate::profile_export::ServerProfileExport {
             id: "mine".into(),
             name: "pcloud".into(),
             protocol: Some("pcloud".into()),
+            options: Some(json!({"pcloudRegion": "us"})),
             ..Default::default()
         };
         let mut secrets = crate::collect_provider_secrets_for_server(store, &server).unwrap();
