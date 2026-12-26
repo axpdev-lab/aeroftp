@@ -1408,6 +1408,13 @@ impl FtpProvider {
         }
     }
 
+    /// Why a connect did not open its start folder. Only a 550 is about the
+    /// folder: a dropped connection and any other status keep their own kind,
+    /// so neither is told as a missing folder.
+    fn start_folder_refusal(target: &str, err: &FtpError) -> ProviderError {
+        super::start_folder_error(target, Self::classify_cwd_failure("opening", target, err))
+    }
+
     /// Put the working directory back, and report it if that fails.
     ///
     /// The failure used to be discarded with `let _`. A discarded restore is
@@ -2273,7 +2280,7 @@ impl StorageProvider for FtpProvider {
                     stream
                         .cwd(&target)
                         .await
-                        .map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+                        .map_err(|e| Self::start_folder_refusal(&target, &e))?;
                 }
             }
         }
@@ -3141,7 +3148,7 @@ impl StorageProvider for FtpProvider {
         true
     }
 
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         Some(crate::transfer_dag::EndpointIdentity {
             protocol: self.provider_type().to_string(),
             host: format!(
@@ -3309,7 +3316,11 @@ impl StorageProvider for FtpProvider {
             use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
             let mut file = tokio::fs::File::from_std(source);
-            let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+            let local_meta = file.metadata().await.map_err(ProviderError::IoError)?;
+            let total_size = local_meta.len();
+            // As in `upload_single`: the time of the bytes sent, read from the
+            // open file as the resume starts.
+            let local_modified = local_meta.modified().ok();
 
             if offset >= total_size {
                 return Ok(()); // Nothing to upload
@@ -3424,6 +3435,8 @@ impl StorageProvider for FtpProvider {
                      {total_size}: upload it again whole"
                 )));
             }
+            self.preserve_remote_mtime(remote_path, local_modified)
+                .await;
 
             if let Some(progress) = on_progress {
                 progress(total_size, total_size);
@@ -5716,9 +5729,20 @@ impl FtpProvider {
             .await?
             .map_err(Self::transfer_verdict_error)?;
 
-        // Preserve local file's mtime on the remote file via MFMT (draft-somers-ftp-mfxx).
-        // MFMT is a standalone FTP command, NOT a SITE sub-command.
-        // Best practice: FileZilla, WinSCP, lftp all do this after upload.
+        self.preserve_remote_mtime(remote_path, local_modified)
+            .await;
+        Ok(())
+    }
+
+    /// Give the remote file the local one's mtime via MFMT (draft-somers-ftp-mfxx).
+    /// MFMT is a standalone FTP command, NOT a SITE sub-command.
+    /// Best practice: FileZilla, WinSCP, lftp all do this after upload. A
+    /// refusal fails nothing: the bytes are there.
+    async fn preserve_remote_mtime(
+        &mut self,
+        remote_path: &str,
+        local_modified: Option<std::time::SystemTime>,
+    ) {
         if self.mfmt_supported {
             let mfmt_time = local_modified
                 .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
@@ -5732,8 +5756,6 @@ impl FtpProvider {
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Compute a remote file checksum on the server, never by downloading.
@@ -7403,6 +7425,43 @@ mod tests {
             suppaftp::Status::from(code),
             body.as_bytes().to_vec(),
         ))
+    }
+
+    /// DEFECT: a connection dropped while the start folder was being opened was
+    /// told as "Invalid path", so the app said the folder does not exist.
+    /// PATH: the connect's `CWD` to `initial_path`, through its own error map.
+    /// RED WITHOUT THE FIX: both "not about the folder" rows are `InvalidPath`.
+    /// ENVIRONMENT: none, no socket.
+    #[test]
+    fn only_a_550_tells_the_start_folder_as_missing() {
+        let refused = |err: &FtpError| FtpProvider::start_folder_refusal("/gone", err);
+        for body in ["No such file or directory", "Permission denied"] {
+            let err = refused(&cwd_reply(550, body));
+            assert!(
+                matches!(&err, ProviderError::InvalidPath(m)
+                    if m.contains("the start folder '/gone' could not be opened")),
+                "550 {body}: {err:?}"
+            );
+        }
+        let dropped = refused(&FtpError::ConnectionError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        )));
+        assert!(
+            !matches!(
+                dropped,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "dropped: {dropped:?}"
+        );
+        let closing = refused(&cwd_reply(421, "Service not available"));
+        assert!(
+            !matches!(
+                closing,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "421: {closing:?}"
+        );
     }
 
     /// The retry contract of a refused CWD, one row per status.
@@ -12771,7 +12830,7 @@ mod transfer_verdict_tests {
                 initial_path: None,
                 trust_pasv_address: false,
             })
-            .resume_target()
+            .resume_target("/file.bin")
             .expect("FTP can append")
         };
         assert_eq!(target(2021, "ann").host, "files.example:2021");

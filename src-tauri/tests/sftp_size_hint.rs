@@ -623,6 +623,29 @@ impl ReadaheadCloseHarness {
     }
 }
 
+/// A group uploads each file on a worker that has not dialled yet, and asks
+/// what the server holds before it writes: without an answer the record of
+/// that upload proves nothing, and an interruption can never be resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_never_dialled_tells_the_size() {
+    let _home_guard = HOME_GUARD.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    // Guards the real known_hosts.
+    let _home_env = ScopedEnv::set("HOME", home.path());
+    let (port, _) = start_server(HashMap::from([("/file.bin".to_string(), vec![7u8; 4321])])).await;
+    let mut provider = connect(port).await;
+    assert_eq!(
+        provider.size("/file.bin").await.ok(),
+        Some(4321),
+        "setup: the connected session tells it"
+    );
+
+    let mut worker = provider.clone_for_transfer().expect("a worker");
+    assert!(!worker.is_connected(), "setup: the worker dialled already");
+    let told = worker.size("/file.bin").await;
+    assert!(matches!(told, Ok(4321)), "the worker: {told:?}");
+}
+
 /// One test, sequential phases: HOME is process-wide and the detector flag
 /// is reset between phases, so nothing can race itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

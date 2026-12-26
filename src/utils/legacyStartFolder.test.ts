@@ -7,6 +7,7 @@ import endpointCases from '../shared/endpoint-cases.json';
 import s3EndpointCases from '../shared/s3-endpoint-cases.json';
 import type { ServerProfile } from '../types';
 import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { tabConnectFolder } from './tabReopenFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -510,12 +511,13 @@ describe('the GUI connects', () => {
             }
             const targetSession = { connectionParams: JSON.parse(JSON.stringify(connectionParams)), remotePath: '/photos/2026' };
             let connectParams = targetSession.connectionParams;
-            ${block('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath', 'connectParams = providerPayload.effectiveParams;')}
+            const folder = tabConnectFolder(targetSession, protocol, null);
+            ${block('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, folder', 'const openedParams = providerPayload.effectiveParams;')}
             return providerPayload.providerParams;
         `;
         const { code } = await transformWithOxc(body, 'restore-profile.ts');
-        const restore = new Function('kind', 'initialPath', 'opened', `return (async () => { ${code} })()`);
-        expect(await restore(kind, initialPath, opened)).toEqual({
+        const restore = new Function('tabConnectFolder', 'kind', 'initialPath', 'opened', `return (async () => { ${code} })()`);
+        expect(await restore(tabConnectFolder, kind, initialPath, opened)).toEqual({
             profile_start: initialPath ?? '',
             initial_path: '/photos/2026',
         });
@@ -551,9 +553,11 @@ describe('the GUI connects', () => {
         const args = [...appSource.matchAll(/buildProviderParams\(\s*(\w+|\{ \.\.\.\w+, profileStart: [^}]+\}),\s*([^,)]+)/g)].map(m => m[2].trim());
         expect(args.sort()).toEqual([
             'currentRemotePath || null',
+            // The tab switch: the tab's folder, or the profile's start folder
+            // read by the same rule (`tabReopenFolder.ts`).
+            'folder',
             'resolvedRemoteDir',
             'resolvedSavedInitialPath',
-            'targetSession.remotePath || null',
         ]);
         // The third reads, by the same rule, the folder a launch falls back to
         // when its own folder cannot be listed (review 6405880415).
@@ -637,9 +641,9 @@ describe('tab scan capture (review on #1712, M12)', () => {
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         // The provider-api reconnect passes the tab folder as the folder the
         // provider opens, and that folder becomes the reconnect root.
-        expect(sw).toContain('buildProviderParams(connectParams, targetSession.remotePath || null, connectScope)');
+        expect(sw).toContain('buildProviderParams(connectParams, folder, connectScope)');
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
-        expect(sw).toContain("? targetSession.remotePath || '/'");
+        expect(sw).toContain("? folder || '/'");
         // The recapture (kept only on a live slot reuse) is stored on the tab
         // and handed with that tab to the quota read the switch starts.
         const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams)');
@@ -734,7 +738,7 @@ describe('scan capture after an SFTP reconnect', () => {
     });
 
     it('wires the protocol check into the switch reconnect', () => {
-        const sw = appSource.slice(appSource.indexOf('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath'));
+        const sw = appSource.slice(appSource.indexOf('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, folder'));
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
     });
 });

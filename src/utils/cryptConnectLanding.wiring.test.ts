@@ -443,10 +443,10 @@ describe('outside-scope provider landing survives Refresh', () => {
                 // Quick Connect lists through `openFolder`, the one listing its
                 // launch fallback reuses (review 6405880415).
                 const marker = saved
-                    ? "const response = await connectScope.step(() => withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>"
+                    ? "const response = await connectScope.step(() => withRemoteListSpinner(() => startFolderListing("
                     : 'const openFolder = async (folder: string | null';
                 const start = app.indexOf(marker);
-                const end = saved ? app.indexOf('const files = response.files.map', start) : app.indexOf("const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;", start);
+                const end = saved ? app.indexOf('// Said once the folder is open', start) : app.indexOf("const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;", start);
                 if (start < 0 || end < 0) throw new Error('provider landing listing block missing');
                 // Filen list(path) can read a folder without moving its cwd.
                 // Refresh uses path:null and therefore reads that stored cwd.
@@ -462,6 +462,10 @@ describe('outside-scope provider landing survives Refresh', () => {
                     startFolder: '/Parent',
                     connectScope: { step: (op: () => Promise<unknown>) => op() },
                     withRemoteListSpinner: (op: () => Promise<unknown>) => op(),
+                    startFolderListing: (_folder: unknown, _protocol: unknown, listing: Promise<unknown>) => listing,
+                    connectedParams: { protocol: 'filen' },
+                    providerReplacedAt: {},
+                    savedProviderReplacedAt: {},
                     listingReason: () => undefined,
                     logger: { debug: vi.fn() },
                     protocol: 'filen',
@@ -699,6 +703,8 @@ describe('a tab switch and the overlay the tab had', () => {
             setSessions: (update: (tabs: Tab[]) => Tab[]) => { page.tabs = update(page.tabs); }, setCryptOverlayOwner: vi.fn(), setPendingOverlayUnlock: vi.fn(),
             setAeroCryptVaultId: (id: string | null) => { page.aeroCrypt = id; }, setRcloneCryptVaultId: (id: string | null) => { page.rclone = id; },
             setOverlayDecrypting: (on: boolean) => { page.decrypting = on; }, setLockedOverlayProfile: (locked: object | null) => { page.locked = locked; },
+            // The tab's folder is there: a folder that is gone is in tabReopenFolder.test.ts.
+            leftTabFolder: false, openingFolder: '/', enterFolder: (path: string) => invoke('provider_change_dir', { path } as object), isFolderGone: () => false, enterStartInsteadOf: (refusal: unknown) => { throw refusal; },
         }, '').then(() => null, (error: unknown) => String(error));
         return { page, backend, invoke, failed, tab: page.tabs[0], maybeAutoUnlockProfileOverlay };
     }

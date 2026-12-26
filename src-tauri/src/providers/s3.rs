@@ -785,7 +785,7 @@ impl Drop for MultipartAbortGuard {
                 "multipart upload {} for {} was dropped without a Tokio runtime; \
                  its parts stay until the bucket lifecycle rule removes them",
                 upload_id,
-                key
+                provider.in_log(&key)
             ),
         }
     }
@@ -2089,7 +2089,10 @@ impl S3Provider {
         match result {
             Ok(()) => true,
             Err(error) => {
-                warn!("S3 baseline cache invalidate after complete failed: {error}");
+                warn!(
+                    "S3 baseline cache invalidate after complete failed: {}",
+                    self.in_log(&error)
+                );
                 false
             }
         }
@@ -2608,7 +2611,7 @@ impl S3Provider {
         // Also invalidate when an eligible object is replaced with a small one.
         let cache_key = self.delta_baseline_key(key);
         if let Err(error) = store.invalidate(cache_key.clone()).await {
-            warn!("S3 baseline cache unavailable: {error}");
+            warn!("S3 baseline cache unavailable: {}", self.in_log(&error));
             return None;
         }
         self.note_delta_baseline_settled(&cache_key);
@@ -2628,7 +2631,7 @@ impl S3Provider {
                 .await
             {
                 // Cache failure never turns a successful upload into a retry.
-                warn!("S3 baseline cache write failed: {error}");
+                warn!("S3 baseline cache write failed: {}", self.in_log(&error));
             } else {
                 self.note_delta_baseline_settled(&cache_key);
             }
@@ -4130,7 +4133,7 @@ impl S3Provider {
                                     Err(e @ ProviderError::PinRefused(_)) => {
                                         warn!(
                                             "S3: {}; reading the windows again without If-Match",
-                                            e
+                                            self.in_log(&e)
                                         );
                                         let (retry_progress, rest) =
                                             super::multi_thread::share_progress(fallback_progress);
@@ -4163,7 +4166,10 @@ impl S3Provider {
                                         // single stream reads one consistent view,
                                         // reporting through the half of the
                                         // progress callback that stayed here.
-                                        warn!("S3: {}; downloading on a single stream", e);
+                                        warn!(
+                                            "S3: {}; downloading on a single stream",
+                                            self.in_log(&e)
+                                        );
                                         super::multi_thread::report_download_fallback(
                                             "S3 could not read ranges from one confirmed object version",
                                         );
@@ -4190,7 +4196,7 @@ impl S3Provider {
                             }
                             warn!(
                             "S3 multi-thread download disabled: no strong ETag on the HEAD of {}, so ranges cannot be pinned to one version",
-                            key
+                            self.in_log(key)
                         );
                             super::multi_thread::report_download_fallback(
                                 "S3 did not provide a strong ETag to pin the ranges",
@@ -4200,7 +4206,7 @@ impl S3Provider {
                     if !accepts_ranges {
                         warn!(
                             "S3 multi-thread download disabled: server advertised Accept-Ranges: none for {}",
-                            key
+                            self.in_log(key)
                         );
                         if self.planned_download_segments(size) >= 2 {
                             super::multi_thread::report_download_fallback(
@@ -4218,7 +4224,7 @@ impl S3Provider {
                     debug!(
                         "S3 multi-thread HEAD probe returned {} for {}, falling back to single-stream",
                         other.status(),
-                        key
+                        self.in_log(key)
                     );
                     on_progress
                 }
@@ -4226,7 +4232,8 @@ impl S3Provider {
                     super::multi_thread::report_download_fallback("the S3 HEAD probe failed");
                     debug!(
                         "S3 multi-thread HEAD probe failed for {}: {}, falling back to single-stream",
-                        key, e
+                        self.in_log(key),
+                        self.in_log(&e)
                     );
                     on_progress
                 }
@@ -5373,6 +5380,12 @@ impl S3Provider {
         text_without_sent_values(url, &self.sent_secrets(), "the request URL")
     }
 
+    /// A key, a path or an error as a log line shows it: each can repeat this
+    /// session's token, as a folder can be named after it.
+    fn in_log(&self, text: &(impl std::fmt::Display + ?Sized)) -> String {
+        text_without_sent_values(&text.to_string(), &self.sent_secrets(), "a name")
+    }
+
     /// `record_validation` is true for the directory-rename loop, whose
     /// copies are each followed by a delete of the source key.
     async fn server_side_copy_recorded(
@@ -5570,7 +5583,7 @@ impl S3Provider {
         if let Err(rename_failure) = renamed {
             debug!(
                 "[S3] Tigris rename copy failed, trying a plain copy: {}",
-                rename_failure.error
+                self.in_log(&rename_failure.error)
             );
             if let Err(copy_error) = self
                 .copy_prepared_source(from_key, to_key, true, &NoopServerCopyObserver)
@@ -8184,7 +8197,7 @@ impl S3Provider {
         let error = ProviderError::TransferFailed(format!(
             "The server did not confirm that an unfinished multipart upload was aborted ({refused}): its parts may remain in the bucket"
         ));
-        warn!("{error}");
+        warn!("{}", self.in_log(&error));
         Err(error)
     }
 
@@ -8828,7 +8841,7 @@ impl S3Provider {
 
         info!(
             "Delta multipart uploaded {} ({} bytes over the wire, {} parts)",
-            key,
+            self.in_log(key),
             uploaded_wire,
             parts.len()
         );
@@ -10892,7 +10905,7 @@ impl StorageProvider for S3Provider {
         tracing::info!(
             "rmdir_recursive: deleting {} keys under prefix '{}'",
             keys.len(),
-            prefix
+            self.in_log(&prefix)
         );
 
         // DELETE-01: Use S3 batch delete (POST /?delete) for up to 1000 keys per
@@ -11664,7 +11677,10 @@ impl StorageProvider for S3Provider {
             if let Some(store) = self.baseline_store() {
                 let cache_key = self.delta_baseline_key(&handle.remote_path);
                 if let Err(error) = store.invalidate(cache_key.clone()).await {
-                    warn!("S3 baseline cache invalidate failed: {error}");
+                    warn!(
+                        "S3 baseline cache invalidate failed: {}",
+                        self.in_log(&error)
+                    );
                     return Err(ProviderError::IoError(std::io::Error::other(error)));
                 }
                 self.note_delta_baseline_settled(&cache_key);
@@ -12391,7 +12407,7 @@ impl StorageProvider for S3Provider {
         info!(
             "S3 ListObjectVersions: found {} versions for '{}'",
             all_versions.len(),
-            key
+            self.in_log(key)
         );
         super::versions_current_first(
             all_versions,
@@ -12445,7 +12461,9 @@ impl StorageProvider for S3Provider {
 
                 info!(
                     "Downloaded version '{}' of '{}' to '{}'",
-                    version_id, key, local_path
+                    version_id,
+                    self.in_log(key),
+                    self.in_log(local_path)
                 );
                 Ok(())
             }
@@ -12550,7 +12568,11 @@ impl StorageProvider for S3Provider {
                     }
                     None => {}
                 }
-                info!("Restored '{}' to version '{}'", key, version_id);
+                info!(
+                    "Restored '{}' to version '{}'",
+                    self.in_log(key),
+                    version_id
+                );
                 let preflight = selected.map(|p| p.made_current(made));
                 super::confirm_version_restored(self, path, preflight.as_ref()).await
             }
@@ -12607,7 +12629,7 @@ impl StorageProvider for S3Provider {
 
         match response.status() {
             StatusCode::OK | StatusCode::NO_CONTENT => {
-                info!("Purged version '{}' of '{}'", version_id, key);
+                info!("Purged version '{}' of '{}'", version_id, self.in_log(key));
                 Ok(())
             }
             status => {
@@ -12708,7 +12730,7 @@ impl StorageProvider for S3Provider {
         info!(
             "S3 ListObjectVersions: {} entries under prefix '{}' (include_noncurrent={})",
             all_entries.len(),
-            prefix,
+            self.in_log(prefix),
             include_noncurrent
         );
         Ok(all_entries)
@@ -12826,7 +12848,7 @@ impl S3Provider {
                 Err(e) => {
                     tracing::warn!(
                         "S3 batch delete of rename sources got no answer ({}), checking each key",
-                        e
+                        self.in_log(&e)
                     );
                     unsent.extend(chunk.iter().map(|(key, _)| key.clone()));
                 }
@@ -12955,7 +12977,11 @@ impl S3Provider {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                info!("Changed storage class of '{}' to '{}'", key, storage_class);
+                info!(
+                    "Changed storage class of '{}' to '{}'",
+                    self.in_log(key),
+                    storage_class
+                );
                 Ok(())
             }
             status => {
@@ -13032,7 +13058,9 @@ impl S3Provider {
             StatusCode::OK | StatusCode::ACCEPTED => {
                 info!(
                     "Glacier restore initiated for '{}' ({} days, tier={})",
-                    key, days, tier
+                    self.in_log(key),
+                    days,
+                    tier
                 );
                 Ok(())
             }
@@ -13166,7 +13194,7 @@ impl S3Provider {
 
         match response.status() {
             StatusCode::OK | StatusCode::NO_CONTENT => {
-                info!("Set {} tags on '{}'", tags.len(), key);
+                info!("Set {} tags on '{}'", tags.len(), self.in_log(key));
                 Ok(())
             }
             status => {
@@ -19699,6 +19727,24 @@ mod tests {
         provider.config.session_token = Some(secrecy::SecretString::from("docs".to_string()));
         let url = provider.logged_url("http://127.0.0.1/test-bucket/docs/a.txt");
         assert!(url.contains("withheld"), "{url}");
+    }
+
+    /// The value every other log line shows in place of a key, a path or an
+    /// error; `url_text_guard` checks that each line asks for it.
+    #[tokio::test]
+    async fn a_logged_name_or_error_never_shows_a_sent_token() {
+        const TOKEN: &str = "SESSIONabc123token";
+        let (mut provider, _) = folder_bucket_with(&[], &[], FolderBucketQuirks::default()).await;
+        assert_eq!(provider.in_log("docs/a.txt"), "docs/a.txt");
+        provider.config.session_token = Some(secrecy::SecretString::from(TOKEN.to_string()));
+        let key = format!("p-{TOKEN}/a.txt");
+        assert_eq!(provider.in_log(&key), "p-[REDACTED]/a.txt");
+        let error = ProviderError::NetworkError(format!("GET http://127.0.0.1/b/{key} timed out"));
+        let shown = provider.in_log(&error);
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert!(shown.contains("timed out"), "{shown}");
+        provider.config.session_token = Some(secrecy::SecretString::from("docs".to_string()));
+        assert!(provider.in_log("docs/a.txt").contains("withheld"));
     }
 
     /// The same for a folder rename that stops on a listed key.

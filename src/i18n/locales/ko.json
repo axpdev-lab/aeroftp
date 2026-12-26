@@ -375,7 +375,8 @@
             "fieldNotEmail": "여기에 이메일이 아닌 사용자 이름을 입력하세요",
             "fieldAwsAccessKeyId": "AWS access key ID는 AKIA 또는 ASIA로 시작하며 20자입니다",
             "fieldR2AccountId": "Cloudflare 계정 ID는 32자리 16진수입니다",
-            "launchFolderUnavailable": "링크의 폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다."
+            "launchFolderUnavailable": "링크의 폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다.",
+            "tabFolderUnavailable": "폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다."
         },
         "connectUrl": {
             "title": "URL에 연결",

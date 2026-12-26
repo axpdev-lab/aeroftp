@@ -307,11 +307,23 @@ pub enum MultipartFailure {
 /// Observe the local source file for pre-commit verification. A stat failure is
 /// reported as a non-existent source so verification fails closed rather than
 /// silently skipping the check.
-fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
+///
+/// A file the disk only renumbered since `pinned` is reported under the number
+/// it had then.
+fn observe_source(
+    path: &str,
+    pinned: Option<crate::transfer_dag::FileMark>,
+) -> crate::transfer_dag::ObservedSource {
     // One handle for every fact, as at the checkpoint's creation.
     let opened = std::fs::File::open(path).and_then(|file| {
         let meta = file.metadata()?;
-        Ok((meta, crate::transfer_dag::held_file_id(&file)))
+        let seen = held_file_mark(&file);
+        let id = match (pinned, seen) {
+            (Some(pinned), Some(seen)) if pinned.is_still(&seen, path.as_ref()) => pinned.id(),
+            (_, Some(seen)) => seen.id(),
+            (_, None) => return Ok((meta, None)),
+        };
+        Ok((meta, Some(id)))
     });
     match opened {
         Ok((meta, file_id)) => crate::transfer_dag::ObservedSource {
@@ -327,6 +339,12 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
             file_id: None,
         },
     }
+}
+
+fn held_file_mark(file: &std::fs::File) -> Option<crate::transfer_dag::FileMark> {
+    let changed = crate::transfer_dag::held_change_time(file);
+    crate::transfer_dag::held_file_id(file)
+        .map(|id| crate::transfer_dag::FileMark::new(id, changed))
 }
 
 /// Provider ownership accepted by the production copy DAG.
@@ -590,7 +608,7 @@ impl CopyProviderHandle {
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 stoppable(
                     self.server_copy_observer.as_ref(),
-                    provider.upload(local, remote, None),
+                    provider.upload_copy(local, remote, None),
                 )
                 .await
             }
@@ -599,7 +617,7 @@ impl CopyProviderHandle {
                 stop_before_write(self.server_copy_observer.as_ref())?;
                 stoppable(
                     self.server_copy_observer.as_ref(),
-                    provider.upload(local, remote, None),
+                    provider.upload_copy(local, remote, None),
                 )
                 .await
             }
@@ -732,14 +750,18 @@ fn folder_copy_path(path: &str) -> Result<String, ProviderError> {
 /// destination is free: any other `stat` error is returned as it is. On an
 /// object store a folder can exist with no object at its name (`dst/a.txt`
 /// and no `dst/` marker), so after `NotFound` the destination is listed too:
-/// entries mean it exists, an empty listing or `NotFound` means it is free,
-/// any other error is returned. The checks compare the [`folder_copy_path`]
-/// forms; `stat` and `list` get `to` as given.
+/// entries mean it exists, an empty listing or `NotFound` means it is free.
+/// `Ok(Some(refusal))` is a destination `stat` does not find and the server
+/// refuses to list without saying why, as vsftpd does for a folder that is
+/// missing and for one that may not be entered: only
+/// [`create_unlisted_folder`] may write there. Any other error is returned.
+/// The checks compare the [`folder_copy_path`] forms; `stat` and `list` get
+/// `to` as given.
 async fn folder_copy_preflight(
     provider: &CopyProviderHandle,
     from: &str,
     to: &str,
-) -> Result<(), ProviderError> {
+) -> Result<Option<ProviderError>, ProviderError> {
     let from_root = folder_copy_path(from)?;
     let to_root = folder_copy_path(to)?;
     if from_root.trim_matches('/').is_empty() || to_root.trim_matches('/').is_empty() {
@@ -757,14 +779,41 @@ async fn folder_copy_preflight(
             "{to}: copying a folder onto it would merge the two, nothing was copied"
         ))),
         Err(ProviderError::NotFound(_)) => match provider.list(to).await {
-            Ok(entries) if entries.is_empty() => Ok(()),
+            Ok(entries) if entries.is_empty() => Ok(None),
             Ok(_) => Err(ProviderError::AlreadyExists(format!(
                 "{to} holds objects: copying a folder onto it would merge the two, nothing was copied"
             ))),
-            Err(ProviderError::NotFound(_)) => Ok(()),
+            Err(ProviderError::NotFound(_)) => Ok(None),
+            Err(refusal @ ProviderError::InvalidPath(_)) => Ok(Some(refusal)),
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
+    }
+}
+
+/// Creates `to`, which [`folder_copy_preflight`] could not tell from a folder
+/// this account may not see. Only a folder made here and found empty may be
+/// copied into: a refused creation, or a folder that still does not list or
+/// already holds something, ends the copy before its first file.
+async fn create_unlisted_folder(
+    provider: &CopyProviderHandle,
+    to: &str,
+) -> Result<(), ProviderError> {
+    if let Err(error) = provider.mkdir(to).await {
+        return Err(with_partial_copy_note(
+            error,
+            &format!("{to} could not be created, and a folder this account cannot open may already be there"),
+        ));
+    }
+    match provider.list(to).await {
+        Ok(entries) if entries.is_empty() => Ok(()),
+        Ok(_) => Err(ProviderError::AlreadyExists(format!(
+            "{to} already holds files: copying a folder onto it would merge the two"
+        ))),
+        Err(error) => Err(with_partial_copy_note(
+            error,
+            &format!("{to} cannot be opened, and may be a folder that was already there"),
+        )),
     }
 }
 
@@ -923,11 +972,12 @@ pub async fn execute_copy_dag(
         if matches!(stat, Err(ProviderError::NotFound(_)))
             && folder_without_an_object(&provider, &from).await?
         {
-            folder_copy_preflight(&provider, &from, &to).await?;
+            let unlisted = folder_copy_preflight(&provider, &from, &to).await?;
             return copy_folder_by_files(
                 provider,
                 &from,
                 &to,
+                unlisted.is_some(),
                 observer,
                 relay.trigger,
                 relay.node_offset,
@@ -936,9 +986,14 @@ pub async fn execute_copy_dag(
         }
         return relay_file_copy(provider, from, to, observer, relay).await;
     }
-    folder_copy_preflight(&provider, &from, &to).await?;
+    let mut unlisted = folder_copy_preflight(&provider, &from, &to).await?;
     let caps = provider.transfer_capabilities().await?;
     let trigger = if TransferDagBuilder::shaped_copy(&caps).server_side {
+        // A native copy makes the destination itself, and could write into a
+        // folder that is there and not shown.
+        if let Some(refusal) = unlisted.take() {
+            return Err(refusal);
+        }
         // The native copy takes the endpoint's job slot, as a file copy's
         // graph does; the slot is given back before a file-by-file fallback,
         // whose per-file graphs take their own.
@@ -975,7 +1030,16 @@ pub async fn execute_copy_dag(
     } else {
         CopyFallbackTrigger::CapabilityUnavailable
     };
-    copy_folder_by_files(provider, &from, &to, observer, trigger, 0).await
+    copy_folder_by_files(
+        provider,
+        &from,
+        &to,
+        unlisted.is_some(),
+        observer,
+        trigger,
+        0,
+    )
+    .await
 }
 
 /// Whether `from`, which has no object of its own (`stat` said `NotFound`),
@@ -1064,11 +1128,13 @@ fn has_item_id(entry: &RemoteEntry) -> bool {
 /// copy each file through the file DAG, descend into subfolders. A link to a
 /// folder is not followed (`up -> ..` would copy the tree into itself without
 /// end) and is reported in the log; a listed name that is not one path
-/// component stops the copy.
+/// component stops the copy. `unlisted` says that the preflight could not
+/// tell whether `to` is there.
 async fn copy_folder_by_files(
     provider: CopyProviderHandle,
     from: &str,
     to: &str,
+    unlisted: bool,
     observer: Arc<dyn DagObserver>,
     trigger: CopyFallbackTrigger,
     node_base: usize,
@@ -1093,7 +1159,11 @@ async fn copy_folder_by_files(
             // Read before the folder is made: a listing that cannot be copied
             // whole leaves nothing of this folder behind.
             let entries = folder_children(&source_dir, provider.list(&source_dir).await?)?;
-            provider.mkdir(&target_dir).await?;
+            if unlisted && !root_created {
+                create_unlisted_folder(&provider, &target_dir).await?;
+            } else {
+                provider.mkdir(&target_dir).await?;
+            }
             root_created = true;
             for entry in entries {
                 let source = format!("{source_dir}/{}", entry.name);
@@ -1633,6 +1703,8 @@ pub async fn execute_single_file_dag_with(
         (Some(provider.provider_type()), provider.endpoint_identity())
     };
 
+    // The file every part read is pinned to, the one the durable record names.
+    let mut pinned_source: Option<crate::transfer_dag::FileMark> = None;
     // The multipart context is set up once, only when the shape actually fans
     // out into N `UploadPart` nodes. When the transfer core is a single
     // `UploadFile` or `DownloadFile`, the context stays `None` and every
@@ -1659,6 +1731,8 @@ pub async fn execute_single_file_dag_with(
         let source_file = std::fs::File::open(&local_path).map_err(ProviderError::IoError)?;
         let source_meta = source_file.metadata().map_err(ProviderError::IoError)?;
         let source_id = crate::transfer_dag::held_file_id(&source_file);
+        let changed_unix_nanos = crate::transfer_dag::held_change_time(&source_file);
+        pinned_source = held_file_mark(&source_file);
         drop(source_file);
         // Every part read is pinned to this identity: without one the reads
         // cannot be tied to the file observed here, so refuse, as the batch
@@ -1674,6 +1748,7 @@ pub async fn execute_single_file_dag_with(
             size: source_meta.len(),
             modified_unix_nanos: crate::transfer_dag::modified_unix_nanos(&source_meta),
             file_id: source_id,
+            changed_unix_nanos,
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
             provider: format!("{:?}", aimd_provider_type.expect("provider resolved")),
@@ -1733,6 +1808,20 @@ pub async fn execute_single_file_dag_with(
         let opened = store
             .open_or_create(source, destination, checkpoint_layout)
             .map_err(ProviderError::TransferFailed)?;
+        // The source changed since the parts of that session were sent, so
+        // nothing will finish it. Best effort: a refusal leaves what an
+        // upload given up for good leaves, and never stops this one.
+        if let Some(upload_id) = opened.superseded_upload_id {
+            let handle = MultipartHandle {
+                upload_id,
+                remote_path: remote_path.clone(),
+            };
+            let mut guard = provider.lock().await;
+            let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
+            if let Err(e) = provider.abort_multipart_upload(handle).await {
+                tracing::warn!("could not abort the replaced multipart upload: {e}");
+            }
+        }
         let checkpoint = Arc::new(StdMutex::new(DurableMultipartCheckpoint {
             store,
             record: opened.checkpoint,
@@ -1754,16 +1843,6 @@ pub async fn execute_single_file_dag_with(
     } else {
         (None, None)
     };
-    // The identity every part read is pinned to: the one the durable record
-    // holds, which a resumed record also carries (filled in when absent).
-    let pinned_source_id: Option<(u64, u64)> = durable_checkpoint.as_ref().and_then(|checkpoint| {
-        checkpoint
-            .lock()
-            .expect("checkpoint mutex poisoned")
-            .record
-            .source
-            .file_id
-    });
     // A fanned-out upload reports through the parts, not through a transfer
     // node: the callback leaves the slot here, before any node runs.
     let part_progress: Option<Arc<PartProgress>> = multipart_state.as_ref().and_then(|state| {
@@ -2045,7 +2124,7 @@ pub async fn execute_single_file_dag_with(
                                             local.to_string(),
                                             offset,
                                             len,
-                                            pinned_source_id,
+                                            pinned_source,
                                         ),
                                     )
                                     .await
@@ -2068,7 +2147,7 @@ pub async fn execute_single_file_dag_with(
                                         local.to_string(),
                                         offset,
                                         len,
-                                        pinned_source_id,
+                                        pinned_source,
                                     ),
                                 )
                                 .await
@@ -2334,7 +2413,7 @@ pub async fn execute_single_file_dag_with(
                         // fact. A failed check is terminal for this file: it
                         // never reaches commit or visible completion.
                         if let Some(checkpoint) = durable_checkpoint.as_ref() {
-                            let observed = observe_source(&local);
+                            let observed = observe_source(&local, pinned_source);
                             if let Err(error) = checkpoint
                                 .lock()
                                 .expect("checkpoint mutex poisoned")

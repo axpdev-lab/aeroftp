@@ -17,6 +17,7 @@ pub mod endpoint_names;
 pub mod engine_stats;
 pub mod error;
 pub mod executor;
+pub mod file_mark;
 pub mod governor;
 pub mod graph;
 pub mod metrics;
@@ -43,10 +44,10 @@ pub use builder::{
 };
 pub use capabilities::{Capability, TransferCapabilities};
 pub use checkpoint::{
-    held_file_id, local_file_id, modified_unix_nanos, open_file_id, CheckpointDestinationIdentity,
-    CheckpointLayout, CheckpointOpen, CheckpointPartReceipt, CheckpointSourceIdentity,
-    CheckpointStatus, MultipartCheckpoint, ObservedSource, TransferCheckpointStore,
-    CHECKPOINT_SCHEMA_VERSION,
+    held_change_time, held_file_id, local_file_id, modified_unix_nanos, open_file_id,
+    CheckpointDestinationIdentity, CheckpointLayout, CheckpointOpen, CheckpointPartReceipt,
+    CheckpointSourceIdentity, CheckpointStatus, MultipartCheckpoint, ObservedSource,
+    TransferCheckpointStore, CHECKPOINT_SCHEMA_VERSION,
 };
 pub use error::{FailureScope, RetryDirective, TransferError, TransferErrorKind};
 pub use executor::{
@@ -54,6 +55,7 @@ pub use executor::{
     DagExecutionError, DagExecutionSummary, DagNodeRunner, NodeFuture, NodeOutcome,
     DEFAULT_DISPATCH_WINDOW, FAIL_FAST_ABORT_GRACE,
 };
+pub use file_mark::{only_renumbered, open_file_mark, FileMark};
 pub use governor::{
     global as global_governor, init as init_governor, BandwidthBucket, DiskDeviceGovernor,
     DiskDeviceIdentity, DiskDirection, DiskLeaseRequest, DiskOpLease, EndpointGovernor,

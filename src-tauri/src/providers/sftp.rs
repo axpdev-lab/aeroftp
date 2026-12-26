@@ -4476,7 +4476,7 @@ impl StorageProvider for SftpProvider {
         sftp_upload_ceiling(&self.config.host).is_none()
     }
 
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         Some(crate::transfer_dag::EndpointIdentity {
             protocol: "sftp".to_string(),
             host: format!(
@@ -4977,6 +4977,12 @@ impl StorageProvider for SftpProvider {
 
     async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
         in_scp_mode!(self.size(path).await);
+        // A worker of a group has not dialled yet when it is asked what the
+        // server holds before its upload. The question moves no data.
+        if !self.is_connected() && self.connection_spec.is_some() {
+            self.ensure_connected().await?;
+            in_scp_mode!(self.size(path).await);
+        }
         let sftp = self.get_sftp()?;
         let full_path = self.normalize_path(path);
 
@@ -7464,7 +7470,7 @@ mod tests {
                 timeout_secs: 30,
                 trust_unknown_hosts: false,
             })
-            .resume_target()
+            .resume_target("/file.bin")
             .expect("SFTP can append")
         };
         assert_eq!(target(2021, "ann").host, "files.example:2021");

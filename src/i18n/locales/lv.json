@@ -375,7 +375,8 @@
             "fieldNotEmail": "Šeit ievadiet lietotājvārdu, ne e-pastu",
             "fieldAwsAccessKeyId": "AWS piekļuves atslēgas ID sākas ar AKIA vai ASIA un ir 20 rakstzīmes",
             "fieldR2AccountId": "Cloudflare konta ID ir 32 heksadecimālas rakstzīmes",
-            "launchFolderUnavailable": "Saites mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}."
+            "launchFolderUnavailable": "Saites mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}.",
+            "tabFolderUnavailable": "Mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}."
         },
         "connectUrl": {
             "title": "Izveidot savienojumu ar URL",

@@ -1541,6 +1541,27 @@ fn scrub_secrets(provider_config: &mut ProviderConfig) {
     }
 }
 
+/// The remote folder of a config without a saved profile, taken out of the
+/// start folder where the connect would refuse one that does not open: the
+/// first pass creates that folder, so it may not be there yet.
+fn start_folder_to_enter_later(
+    profile: Option<&serde_json::Value>,
+    provider_config: &mut ProviderConfig,
+) -> Option<String> {
+    let refused_when_missing = matches!(
+        provider_config.provider_type,
+        ProviderType::Koofr
+            | ProviderType::DrimeCloud
+            | ProviderType::KDrive
+            | ProviderType::Internxt
+            | ProviderType::FileLu
+    );
+    if profile.is_some() || !refused_when_missing {
+        return None;
+    }
+    provider_config.initial_path.take()
+}
+
 /// Connect a direct-auth provider for AeroCloud.
 ///
 /// The saved profile the config names is the source of the connection: host,
@@ -1568,6 +1589,7 @@ async fn create_via_factory(
         scrub_secrets(&mut provider_config);
         return Err(error);
     }
+    let enter_later = start_folder_to_enter_later(profile.as_ref(), &mut provider_config);
     let mut provider = ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
     // Jottacloud reads and rotates its refresh chain during `connect`, after
@@ -1589,6 +1611,13 @@ async fn create_via_factory(
         .connect()
         .await
         .map_err(|e| format!("Connection failed: {}", e))?;
+    if let Some(folder) = enter_later {
+        // One that does not open yet is probed again, and made, by the pass.
+        if let Err(e) = provider.cd(&folder).await {
+            info!("AeroCloud: the remote folder did not open at connect: {e}");
+        }
+        provider_config.initial_path = Some(folder);
+    }
     // Not every provider starts in `initial_path` (Filen opens at the account
     // root), so the root is entered explicitly, as the CLI does before it wraps
     // a crypt overlay: the overlay unlocks where the provider stands.
@@ -4515,6 +4544,48 @@ mod tests {
             "the root was entered again below itself: {:?}",
             cwds.lock().unwrap()
         );
+    }
+
+    /// A config without a saved profile names a folder the first pass makes,
+    /// so the five providers that refuse a start folder that does not open
+    /// connect without it. A profile's start folder stays in the connect.
+    #[test]
+    fn a_folder_the_first_pass_makes_does_not_refuse_the_connect() {
+        let config = |provider_type| ProviderConfig {
+            name: "p".into(),
+            provider_type,
+            host: String::new(),
+            port: None,
+            username: None,
+            password: None,
+            initial_path: Some("/AeroCloud".into()),
+            extra: HashMap::new(),
+        };
+        let saved = serde_json::json!({ "initialPath": "/AeroCloud" });
+        for provider_type in [
+            ProviderType::Koofr,
+            ProviderType::DrimeCloud,
+            ProviderType::KDrive,
+            ProviderType::Internxt,
+            ProviderType::FileLu,
+        ] {
+            let mut named = config(provider_type);
+            assert_eq!(
+                start_folder_to_enter_later(None, &mut named).as_deref(),
+                Some("/AeroCloud"),
+                "{provider_type:?}"
+            );
+            assert_eq!(named.initial_path, None, "{provider_type:?}");
+            let mut profile = config(provider_type);
+            assert_eq!(
+                start_folder_to_enter_later(Some(&saved), &mut profile),
+                None
+            );
+            assert_eq!(profile.initial_path.as_deref(), Some("/AeroCloud"));
+        }
+        let mut other = config(ProviderType::Sftp);
+        assert_eq!(start_folder_to_enter_later(None, &mut other), None);
+        assert_eq!(other.initial_path.as_deref(), Some("/AeroCloud"));
     }
 
     /// The factory connect enters the root once, through `enter_profile_root`

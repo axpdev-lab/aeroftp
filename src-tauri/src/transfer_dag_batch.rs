@@ -1690,7 +1690,7 @@ where
                 entry.local_path.clone(),
                 offset,
                 len,
-                runtime.source.file_id(),
+                runtime.source.mark(),
             ),
         )
         .await

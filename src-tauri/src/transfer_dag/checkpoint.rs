@@ -60,6 +60,12 @@ pub struct CheckpointSourceIdentity {
     /// same size and modification time still has a different id.
     #[serde(default)]
     pub file_id: Option<(u64, u64)>,
+    /// When the file last changed, content or metadata ([`held_change_time`]).
+    /// A program can put the modification time back after an edit in place,
+    /// not this one. Absent on a record written before this field, and where
+    /// the file system keeps none.
+    #[serde(default)]
+    pub changed_unix_nanos: Option<i128>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +214,54 @@ pub fn held_file_id(file: &fs::File) -> Option<(u64, u64)> {
         let _ = file;
         None
     }
+}
+
+/// When the open file last changed, in nanoseconds from the Unix epoch: the
+/// Unix `ctime`, the Windows `ChangeTime`. An edit in place moves it even when
+/// the modification time is put back. So does a change of the metadata alone
+/// (permissions, a hard link), which cannot be told apart. `None` where the
+/// file system keeps none.
+pub fn held_change_time(file: &fs::File) -> Option<i128> {
+    #[cfg(unix)]
+    {
+        change_time(&file.metadata().ok()?)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+        };
+        /// 100 ns ticks from 1601, the Windows epoch, to 1970.
+        const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: `file` is an open handle valid for this call, and `info` is
+        // a valid mutable FILE_BASIC_INFO of the size given.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+            .ok()?
+        };
+        // FAT keeps no change time and answers 0.
+        (info.ChangeTime != 0).then(|| (i128::from(info.ChangeTime) - UNIX_EPOCH_TICKS) * 100)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// [`held_change_time`] from metadata already read.
+#[cfg(unix)]
+pub(crate) fn change_time(meta: &fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
 }
 
 #[cfg(windows)]
@@ -394,6 +448,10 @@ impl MultipartCheckpoint {
 pub struct CheckpointOpen {
     pub checkpoint: MultipartCheckpoint,
     pub resumed: bool,
+    /// The provider session of the record this one replaced, when nothing can
+    /// finish or resume it any more: its parts stay on the server until it is
+    /// aborted, and no record names it now.
+    pub superseded_upload_id: Option<String>,
 }
 
 /// Filesystem store with a caller-selectable root for deterministic tests.
@@ -510,20 +568,29 @@ impl TransferCheckpointStore {
             return Ok(CheckpointOpen {
                 checkpoint: fresh,
                 resumed: false,
+                superseded_upload_id: None,
             });
         };
         // A finish that was already sent is not a resumable session. The old
         // record is replaced and its provider session is left alone: aborting
         // it could remove a file the finish already stored.
         if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() || loaded.finish_started {
+            let superseded_upload_id = if loaded.status.is_terminal() || loaded.finish_started {
+                None
+            } else {
+                loaded.upload_id
+            };
             self.enforce_cap(&fresh.transfer_key)?;
             self.persist(&fresh)?;
             return Ok(CheckpointOpen {
                 checkpoint: fresh,
                 resumed: false,
+                superseded_upload_id,
             });
         }
-        if loaded.source.file_id.is_none() {
+        // The number the parts are checked against from here on: a record can
+        // hold none, or the one a disk gave the file before.
+        if fresh.source.file_id.is_some() {
             loaded.source.file_id = fresh.source.file_id;
         }
         loaded.attempts = loaded.attempts.saturating_add(1);
@@ -532,6 +599,7 @@ impl TransferCheckpointStore {
         Ok(CheckpointOpen {
             checkpoint: loaded,
             resumed: true,
+            superseded_upload_id: None,
         })
     }
 
@@ -998,7 +1066,14 @@ impl TransferCheckpointStore {
 
 fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
     let file_id_compatible = match (a.source.file_id, b.source.file_id) {
-        (Some(left), Some(right)) => left == right,
+        (Some(left), Some(right)) => {
+            left == right
+                || super::only_renumbered(
+                    Path::new(&b.source.local_path),
+                    a.source.changed_unix_nanos,
+                    b.source.changed_unix_nanos,
+                )
+        }
         _ => true,
     };
     a.transfer_key == b.transfer_key
@@ -1006,13 +1081,20 @@ fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
         && a.source.size == b.source.size
         && a.source.modified_unix_nanos == b.source.modified_unix_nanos
         && file_id_compatible
+        // Equality, so a record written before this field never matches a file
+        // that has one: its parts may be of an older version. Where the file
+        // system keeps no change time both sides are `None`, as before.
+        && a.source.changed_unix_nanos == b.source.changed_unix_nanos
         && a.destination == b.destination
         && a.layout == b.layout
 }
 
 /// Pre-upgrade source key projection: keeps `transfer_key` stable for schema 3
 /// checkpoints written before `file_id` existed. Identity mismatches between
-/// known `file_id`s are still rejected by `same_identity` and `verify_against_source`.
+/// known `file_id`s are still rejected by `same_identity` and `verify_against_source`,
+/// unless the disk only renumbered the file.
+/// The change time is left out as well, so a changed source finds the record it
+/// replaces, with the provider session to abort.
 #[derive(Serialize)]
 struct KeySourceIdentity<'a> {
     local_path: &'a str,
@@ -1126,6 +1208,7 @@ mod tests {
             size: 10,
             modified_unix_nanos: Some(7),
             file_id: None,
+            changed_unix_nanos: Some(9),
         }
     }
     fn destination() -> CheckpointDestinationIdentity {
@@ -1336,6 +1419,91 @@ mod tests {
         // The record is still only PayloadComplete, so commit remains blocked.
         assert_eq!(record.status, CheckpointStatus::PayloadComplete);
         assert!(store.mark_committed(&mut record).is_err());
+    }
+
+    /// Parts already sent are used again only for a source unchanged since. A
+    /// later change time, or a record that holds none, starts a new session
+    /// and hands back the old one, whose parts would otherwise stay on the
+    /// server with no record naming them. A session whose finish was sent is
+    /// not handed back: aborting it could remove the finished file.
+    #[test]
+    fn a_source_changed_since_starts_again_and_gives_up_the_old_session() {
+        for (case, recorded, now, finish_sent, resumed) in [
+            ("unchanged", Some(9), Some(9), false, true),
+            ("no change time on this disk", None, None, false, true),
+            ("edited in place", Some(9), Some(10), false, false),
+            ("older record", None, Some(9), false, false),
+            ("finish sent", Some(9), Some(10), true, false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = TransferCheckpointStore::new(dir.path()).unwrap();
+            let at = |changed_unix_nanos| CheckpointSourceIdentity {
+                changed_unix_nanos,
+                ..source()
+            };
+            let mut first = store
+                .open_or_create(at(recorded), destination(), layout())
+                .unwrap();
+            store
+                .begin(&mut first.checkpoint, "session-1".to_string())
+                .unwrap();
+            if finish_sent {
+                store.mark_finish_started(&mut first.checkpoint).unwrap();
+            }
+            let again = store
+                .open_or_create(at(now), destination(), layout())
+                .unwrap();
+            assert_eq!(again.resumed, resumed, "{case}");
+            let handed_back = (!resumed && !finish_sent).then(|| "session-1".to_string());
+            assert_eq!(again.superseded_upload_id, handed_back, "{case}");
+            let kept = resumed.then(|| "session-1".to_string());
+            assert_eq!(again.checkpoint.upload_id, kept, "{case}");
+        }
+    }
+
+    /// A disk that gives the file another number by itself loses no part
+    /// already sent: size and both times say it is the same file. The record
+    /// then holds the new number, which the next parts are checked against.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_the_disk_renumbered_keeps_its_session() {
+        let dir = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(dir.path()).unwrap();
+        let at = |file_id, changed_unix_nanos| CheckpointSourceIdentity {
+            local_path: dir.path().to_string_lossy().into_owned(),
+            file_id: Some(file_id),
+            changed_unix_nanos,
+            ..source()
+        };
+        let mut first = store
+            .open_or_create(at((7, 42), Some(9)), destination(), layout())
+            .unwrap();
+        store
+            .begin(&mut first.checkpoint, "session-1".to_string())
+            .unwrap();
+
+        let renumbered = store
+            .open_or_create(at((7, 99), Some(9)), destination(), layout())
+            .unwrap();
+        assert!(renumbered.resumed, "the parts sent were given up");
+        assert_eq!(renumbered.checkpoint.source.file_id, Some((7, 99)));
+        let replaced = store
+            .open_or_create(at((7, 42), Some(10)), destination(), layout())
+            .unwrap();
+        assert!(!replaced.resumed, "the parts of another file were kept");
+    }
+
+    /// A record written before the change time was kept still parses.
+    #[test]
+    fn a_source_recorded_without_a_change_time_is_read_as_unknown() {
+        let mut json = serde_json::to_value(source()).unwrap();
+        json.as_object_mut().unwrap().remove("changed_unix_nanos");
+        let old: CheckpointSourceIdentity = serde_json::from_value(json).unwrap();
+        assert_eq!(old.changed_unix_nanos, None);
+        assert_eq!(
+            transfer_key(&old, &destination(), &layout()),
+            transfer_key(&source(), &destination(), &layout())
+        );
     }
 
     /// Times before 1970 stay apart from each other and from no time at all,

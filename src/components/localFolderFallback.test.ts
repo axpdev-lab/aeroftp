@@ -334,6 +334,24 @@ describe('the local folder of a new tab on Windows', () => {
     expect(shown.current).toBe(chosen);
   });
 
+  it.each([true, false])('keeps the folder already shown when the user opens it again over a connection (waiting for home: %s)', async early => {
+    const shown = { current: 'F:\\Photos' };
+    const server = 'D:\\Work';
+    let again = false;
+    const panel = loader(shown, async path => {
+      if (!early && path === server && !again) {
+        again = true;
+        await Promise.resolve();
+        await panel.navigate('F:\\Photos');
+      }
+    }, async () => {
+      if (early) await panel.navigate('F:\\Photos');
+      return HOME;
+    });
+    await expect(panel.connect(server)).resolves.toBe('F:\\Photos');
+    expect(shown.current).toBe('F:\\Photos');
+  });
+
   it('leaves the panels where the user went while a download ran', async () => {
     const [Old, New] = ['F:\\Old', 'F:\\New'];
     const [loadLocalFiles, loadLocalFiles2] = [vi.fn(async () => true), vi.fn(async () => true)];

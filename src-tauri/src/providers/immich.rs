@@ -143,7 +143,6 @@ struct SearchMetadataAssets {
 #[serde(rename_all = "camelCase")]
 struct ImmichUploadResponse {
     id: String,
-    #[allow(dead_code)]
     status: Option<String>, // "created" or "duplicate"
 }
 
@@ -601,6 +600,208 @@ impl ImmichProvider {
 // ---------------------------------------------------------------------------
 
 impl ImmichProvider {
+    /// Immich stores the same photo once: an upload of one it holds answers
+    /// `duplicate` with the asset that is there. That is a success for an
+    /// upload, or a sync would fail on every run. For a copy (`is_copy`) it is
+    /// one only when the asset shows at the destination.
+    async fn upload_asset(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        is_copy: bool,
+    ) -> Result<(), ProviderError> {
+        let file_meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|e| ProviderError::Other(format!("Read error: {}", e)))?;
+        let total_size = file_meta.len();
+
+        // If remote_path is a directory (ends with / or is a virtual folder),
+        // derive filename from the local file path.
+        let (folder, parsed_filename) = Self::parse_path(remote_path);
+        let filename = if let Some(f) = parsed_filename {
+            f.to_string()
+        } else {
+            // No filename in remote path: derive from local path
+            std::path::Path::new(local_path)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .ok_or_else(|| {
+                    ProviderError::InvalidPath("Upload path must include a filename".to_string())
+                })?
+        };
+
+        // Determine target album.
+        // Root or virtual folder → auto-create "Album-NN" album.
+        // Filename-looking folder (has extension) in root → same auto-create.
+        let album_id: Option<String> = match folder {
+            None | Some(VIRTUAL_ALL_ASSETS) | Some(VIRTUAL_FAVORITES) => None,
+            Some(name) if name.contains('.') && parsed_filename.is_none() => None,
+            Some(album_title) => Some(self.resolve_album_id(album_title).await?),
+        };
+
+        // Read file bytes
+        let content = tokio::fs::read(local_path)
+            .await
+            .map_err(|e| ProviderError::Other(format!("Read error: {}", e)))?;
+
+        // Guess MIME type from extension
+        let mime_type = mime_guess::from_path(&filename)
+            .first_or_octet_stream()
+            .to_string();
+
+        // Build timestamps from file metadata
+        let now = chrono::Utc::now().to_rfc3339();
+        let file_created_at = file_meta
+            .created()
+            .ok()
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Utc> = t.into();
+                dt.to_rfc3339()
+            })
+            .unwrap_or_else(|| now.clone());
+        let file_modified_at = file_meta
+            .modified()
+            .ok()
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Utc> = t.into();
+                dt.to_rfc3339()
+            })
+            .unwrap_or_else(|| now.clone());
+
+        // Generate deviceAssetId
+        let device_asset_id = Self::device_asset_id(&filename, total_size);
+
+        // Build multipart form
+        let file_part = reqwest::multipart::Part::bytes(content)
+            .file_name(filename.clone())
+            .mime_str(&mime_type)
+            .map_err(|e| ProviderError::Other(format!("MIME error: {}", e)))?;
+
+        let form = reqwest::multipart::Form::new()
+            .part("assetData", file_part)
+            .text("deviceAssetId", device_asset_id)
+            .text("deviceId", IMMICH_DEVICE_ID.to_string())
+            .text("fileCreatedAt", file_created_at)
+            .text("fileModifiedAt", file_modified_at);
+
+        // POST /api/assets
+        let upload_url = self.api_url("/assets");
+        let response = self
+            .client
+            .post(&upload_url)
+            .multipart(form)
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            // Immich rejects non-media files (text, archives, office docs) with
+            // a 400 whose sanitized body is often cryptic or just `{`. Detect
+            // that shape and return a self-explanatory message so users and
+            // AI agents know why the upload was refused.
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                let lower = text.to_lowercase();
+                // Kept as text (#1506 row 164): Immich's 400 for an unsupported asset type has no code.
+                let mime_hint = lower.contains("unsupported")
+                    || lower.contains("asset type")
+                    || lower.contains("mime")
+                    || lower.contains("not allowed");
+                if mime_hint || text.trim().is_empty() || text.trim() == "{" {
+                    return Err(ProviderError::NotSupported(
+                        "Immich accepts only media files (JPG, PNG, HEIC, MP4, MOV). \
+                         Non-media files (text, archive, office documents) are rejected."
+                            .to_string(),
+                    ));
+                }
+            }
+            return Err(Self::map_api_error(status, &text, "Upload asset"));
+        }
+
+        let upload_result: ImmichUploadResponse = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(format!("Parse upload: {}", e)))?;
+
+        if is_copy && upload_result.status.as_deref() == Some("duplicate") {
+            self.check_a_copy_shows(&upload_result.id, folder, parsed_filename)
+                .await?;
+        }
+
+        // If uploading to a specific album, add the asset to it
+        if let Some(ref aid) = album_id {
+            let add_url = self.api_url(&format!("/albums/{}/assets", aid));
+            let add_body = serde_json::json!({
+                "ids": [upload_result.id]
+            });
+
+            let add_resp = self
+                .client
+                .put(&add_url)
+                .header("Content-Type", "application/json")
+                .body(add_body.to_string())
+                .send()
+                .await
+                .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+
+            if !add_resp.status().is_success() {
+                let status = add_resp.status();
+                let text = add_resp.text().await.unwrap_or_default();
+                return Err(Self::map_api_error(status, &text, "Add asset to album"));
+            }
+        }
+
+        if let Some(ref cb) = on_progress {
+            cb(total_size, total_size);
+        }
+
+        info!(
+            "Uploaded {} to {} (asset_id={})",
+            local_path, remote_path, upload_result.id
+        );
+        Ok(())
+    }
+
+    /// Whether `asset_id`, the photo Immich gave back for a copy to
+    /// `folder`/`name`, shows there: an album takes it under the name it has,
+    /// favorites hold only a favorite, and the root lists no photo. Called
+    /// before the album is touched, so a refused copy changes nothing.
+    async fn check_a_copy_shows(
+        &self,
+        asset_id: &str,
+        folder: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let response = self
+            .client
+            .get(self.api_url(&format!("/assets/{asset_id}")))
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(Self::map_api_error(status, &text, "Read copied asset"));
+        }
+        let asset: ImmichAsset = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(format!("Parse asset: {}", e)))?;
+        let held = asset.original_file_name.as_deref();
+        if name.is_some()
+            && held == name
+            && (folder != Some(VIRTUAL_FAVORITES) || asset.is_favorite)
+        {
+            return Ok(());
+        }
+        Err(ProviderError::NotSupported(format!(
+            "Immich keeps one copy of each photo and already has this one as '{}'. It can be added to another album under that name, not copied: nothing was copied",
+            held.unwrap_or(asset_id)
+        )))
+    }
+
     /// The API's delete of a folder, which takes whatever the folder holds
     /// along: `rmdir` reaches it only for a folder that listed empty,
     /// `rmdir_recursive` for any.
@@ -1020,152 +1221,18 @@ impl StorageProvider for ImmichProvider {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        let file_meta = tokio::fs::metadata(local_path)
+        self.upload_asset(local_path, remote_path, on_progress, false)
             .await
-            .map_err(|e| ProviderError::Other(format!("Read error: {}", e)))?;
-        let total_size = file_meta.len();
+    }
 
-        // If remote_path is a directory (ends with / or is a virtual folder),
-        // derive filename from the local file path.
-        let (folder, parsed_filename) = Self::parse_path(remote_path);
-        let filename = if let Some(f) = parsed_filename {
-            f.to_string()
-        } else {
-            // No filename in remote path: derive from local path
-            std::path::Path::new(local_path)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .ok_or_else(|| {
-                    ProviderError::InvalidPath("Upload path must include a filename".to_string())
-                })?
-        };
-
-        // Determine target album.
-        // Root or virtual folder → auto-create "Album-NN" album.
-        // Filename-looking folder (has extension) in root → same auto-create.
-        let album_id: Option<String> = match folder {
-            None | Some(VIRTUAL_ALL_ASSETS) | Some(VIRTUAL_FAVORITES) => None,
-            Some(name) if name.contains('.') && parsed_filename.is_none() => None,
-            Some(album_title) => Some(self.resolve_album_id(album_title).await?),
-        };
-
-        // Read file bytes
-        let content = tokio::fs::read(local_path)
+    async fn upload_copy(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        self.upload_asset(local_path, remote_path, on_progress, true)
             .await
-            .map_err(|e| ProviderError::Other(format!("Read error: {}", e)))?;
-
-        // Guess MIME type from extension
-        let mime_type = mime_guess::from_path(&filename)
-            .first_or_octet_stream()
-            .to_string();
-
-        // Build timestamps from file metadata
-        let now = chrono::Utc::now().to_rfc3339();
-        let file_created_at = file_meta
-            .created()
-            .ok()
-            .map(|t| {
-                let dt: chrono::DateTime<chrono::Utc> = t.into();
-                dt.to_rfc3339()
-            })
-            .unwrap_or_else(|| now.clone());
-        let file_modified_at = file_meta
-            .modified()
-            .ok()
-            .map(|t| {
-                let dt: chrono::DateTime<chrono::Utc> = t.into();
-                dt.to_rfc3339()
-            })
-            .unwrap_or_else(|| now.clone());
-
-        // Generate deviceAssetId
-        let device_asset_id = Self::device_asset_id(&filename, total_size);
-
-        // Build multipart form
-        let file_part = reqwest::multipart::Part::bytes(content)
-            .file_name(filename.clone())
-            .mime_str(&mime_type)
-            .map_err(|e| ProviderError::Other(format!("MIME error: {}", e)))?;
-
-        let form = reqwest::multipart::Form::new()
-            .part("assetData", file_part)
-            .text("deviceAssetId", device_asset_id)
-            .text("deviceId", IMMICH_DEVICE_ID.to_string())
-            .text("fileCreatedAt", file_created_at)
-            .text("fileModifiedAt", file_modified_at);
-
-        // POST /api/assets
-        let upload_url = self.api_url("/assets");
-        let response = self
-            .client
-            .post(&upload_url)
-            .multipart(form)
-            .send()
-            .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            // Immich rejects non-media files (text, archives, office docs) with
-            // a 400 whose sanitized body is often cryptic or just `{`. Detect
-            // that shape and return a self-explanatory message so users and
-            // AI agents know why the upload was refused.
-            if status == reqwest::StatusCode::BAD_REQUEST {
-                let lower = text.to_lowercase();
-                // Kept as text (#1506 row 164): Immich's 400 for an unsupported asset type has no code.
-                let mime_hint = lower.contains("unsupported")
-                    || lower.contains("asset type")
-                    || lower.contains("mime")
-                    || lower.contains("not allowed");
-                if mime_hint || text.trim().is_empty() || text.trim() == "{" {
-                    return Err(ProviderError::NotSupported(
-                        "Immich accepts only media files (JPG, PNG, HEIC, MP4, MOV). \
-                         Non-media files (text, archive, office documents) are rejected."
-                            .to_string(),
-                    ));
-                }
-            }
-            return Err(Self::map_api_error(status, &text, "Upload asset"));
-        }
-
-        let upload_result: ImmichUploadResponse = response
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(format!("Parse upload: {}", e)))?;
-
-        // If uploading to a specific album, add the asset to it
-        if let Some(ref aid) = album_id {
-            let add_url = self.api_url(&format!("/albums/{}/assets", aid));
-            let add_body = serde_json::json!({
-                "ids": [upload_result.id]
-            });
-
-            let add_resp = self
-                .client
-                .put(&add_url)
-                .header("Content-Type", "application/json")
-                .body(add_body.to_string())
-                .send()
-                .await
-                .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
-
-            if !add_resp.status().is_success() {
-                let status = add_resp.status();
-                let text = add_resp.text().await.unwrap_or_default();
-                return Err(Self::map_api_error(status, &text, "Add asset to album"));
-            }
-        }
-
-        if let Some(ref cb) = on_progress {
-            cb(total_size, total_size);
-        }
-
-        info!(
-            "Uploaded {} to {} (asset_id={})",
-            local_path, remote_path, upload_result.id
-        );
-        Ok(())
     }
 
     async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -1799,6 +1866,129 @@ mod tests {
                 }
             })
         }
+    }
+
+    /// Immich 3.x holding the photo `a1`, named `beach.jpg`, in the album
+    /// `Trip`, beside the empty album `Best`. An upload of its bytes answers
+    /// `duplicate`, as Immich does. Returns the base URL and the albums that
+    /// were given an asset.
+    async fn immich_holding_one_photo() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::Path;
+        use axum::routing::{get, post, put};
+        use axum::Json;
+        use serde_json::{json, Value};
+        let photo = || json!({"id": "a1", "originalFileName": "beach.jpg", "type": "IMAGE"});
+        let added = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (in_albums, listed) = (added.clone(), added.clone());
+        let app = axum::Router::new()
+            .route(
+                "/api/albums",
+                get(|| async {
+                    Json(json!([
+                        {"id": "trip", "albumName": "Trip", "assetCount": 1},
+                        {"id": "best", "albumName": "Best", "assetCount": 0},
+                    ]))
+                }),
+            )
+            .route(
+                "/api/search/metadata",
+                post(move |Json(asked): Json<Value>| async move {
+                    let album = asked["albumIds"][0]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let holds = album == "trip" || listed.lock().unwrap().contains(&album);
+                    let items: Vec<Value> = holds.then(photo).into_iter().collect();
+                    Json(json!({"assets": {"items": items, "nextPage": null}}))
+                }),
+            )
+            .route(
+                "/api/assets",
+                post(|_: axum::body::Bytes| async {
+                    Json(json!({"id": "a1", "status": "duplicate"}))
+                }),
+            )
+            .route(
+                "/api/assets/{id}",
+                get(move || async move { Json(photo()) }),
+            )
+            .route("/api/assets/{id}/original", get(|| async { "photo bytes" }))
+            .route(
+                "/api/albums/{id}/assets",
+                put(move |Path(album): Path<String>| async move {
+                    in_albums.lock().unwrap().push(album);
+                    Json(json!([{"id": "a1", "success": true}]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        (base, added)
+    }
+
+    /// Requested 279: Immich answers the upload that ends a copy with the
+    /// photo it already holds, and the copy was reported as made. It is one
+    /// only where the photo then shows under the name asked for; a refused
+    /// copy adds the photo to no album.
+    #[tokio::test]
+    async fn a_copy_immich_did_not_make_is_not_reported_as_made() {
+        use crate::transfer_dag_single_file::{execute_copy_dag, CopyProviderHandle};
+        for (to, made) in [
+            ("/Trip/beach copy.jpg", false),
+            ("/Best/other.jpg", false),
+            ("/[Favorites]/beach.jpg", false),
+            ("/beach.jpg", false),
+            ("/Best/beach.jpg", true),
+        ] {
+            let (base, added) = immich_holding_one_photo().await;
+            let mut provider = ImmichProvider::new(ImmichConfig::new(&base, "KEY"));
+            provider.connected = true;
+            let source = provider.stat("/Trip/beach.jpg").await;
+            assert!(source.is_ok(), "setup, source: {source:?}");
+            let shared = std::sync::Arc::new(tokio::sync::Mutex::new(
+                Box::new(provider) as Box<dyn StorageProvider>
+            ));
+            let outcome = execute_copy_dag(
+                CopyProviderHandle::required(shared.clone()),
+                "/Trip/beach.jpg".to_string(),
+                to.to_string(),
+                std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+            )
+            .await;
+            assert_eq!(outcome.is_ok(), made, "{to}: {outcome:?}");
+            let added = added.lock().unwrap().clone();
+            if made {
+                assert_eq!(added, ["best"], "{to}");
+                let shown = shared.lock().await.stat(to).await;
+                assert!(shown.is_ok(), "{to}: {shown:?}");
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(
+                    matches!(&error, ProviderError::NotSupported(m)
+                        if m.contains("beach.jpg") && m.contains("nothing was copied")),
+                    "{to}: {error:?}"
+                );
+                assert!(added.is_empty(), "{to}: added to {added:?}");
+            }
+        }
+    }
+
+    /// The other half of Requested 279: an upload of a photo that is already
+    /// there keeps succeeding, or a sync would fail on every run.
+    #[tokio::test]
+    async fn an_upload_of_a_photo_already_there_still_succeeds() {
+        let (base, added) = immich_holding_one_photo().await;
+        let mut provider = ImmichProvider::new(ImmichConfig::new(&base, "KEY"));
+        provider.connected = true;
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), "photo bytes").unwrap();
+        for to in ["/Best/beach.jpg", "/Best/other.jpg"] {
+            let outcome = provider
+                .upload(local.path().to_str().unwrap(), to, None)
+                .await;
+            assert!(outcome.is_ok(), "{to}: {outcome:?}");
+        }
+        assert_eq!(*added.lock().unwrap(), ["best", "best"]);
     }
 
     /// There is no rename here, so a replace could only fail after a caller

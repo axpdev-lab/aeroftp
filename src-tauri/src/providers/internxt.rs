@@ -1464,10 +1464,8 @@ impl InternxtProvider {
                         self.current_folder_id = uuid;
                     }
                     Err(e) => {
-                        internxt_log(&format!(
-                            "[WEB AUTH] Initial path '{}' not found, staying at root: {}",
-                            initial, e
-                        ));
+                        let _ = self.disconnect().await;
+                        return Err(super::start_folder_error(&normalized, e));
                     }
                 }
             }
@@ -1727,10 +1725,8 @@ impl StorageProvider for InternxtProvider {
                         self.current_folder_id = uuid;
                     }
                     Err(e) => {
-                        internxt_log(&format!(
-                            "[CONNECT] Initial path '{}' not found, staying at root: {}",
-                            initial, e
-                        ));
+                        let _ = self.disconnect().await;
+                        return Err(super::start_folder_error(&normalized, e));
                     }
                 }
             }
@@ -4865,6 +4861,20 @@ mod tests {
             ("/drive/auth/login", login),
             ("/drive/auth/cli/login/access", cli),
             ("/drive/auth/login/access", web),
+            // The root holds the folder `target` alone.
+            (
+                "/drive/folders/v2/content/R/folders",
+                (
+                    200,
+                    content_page(
+                        "folders",
+                        serde_json::json!([{"uuid": "T", "plainName": "target"}]),
+                        None,
+                    )
+                    .to_string(),
+                    None,
+                ),
+            ),
         ]));
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen = Arc::clone(&requests);
@@ -4943,6 +4953,41 @@ mod tests {
                 "POST /drive/auth/login/access",
             ]
         );
+    }
+
+    /// Requested 265: a missing start folder connected at the root without a
+    /// word, and the next write went there. Both logins open it: the CLI one
+    /// and the web one a plan without CLI access falls back to.
+    #[tokio::test]
+    async fn a_start_folder_that_does_not_open_refuses_the_connect() {
+        let mnemonic = ["abandon"; 11].join(" ") + " about";
+        let access = serde_json::json!({
+            "token": "t",
+            "newToken": "nt",
+            "user": {
+                "email": "alice@example.com",
+                "userId": "u1",
+                "mnemonic": InternxtProvider::encrypt_text_with_key(&mnemonic, "pw").unwrap(),
+                "rootFolderId": "R",
+                "bucket": "b1",
+                "bridgeUser": "alice@example.com",
+                "uuid": "user-uuid",
+            },
+        })
+        .to_string();
+        for (login, cli) in [("CLI", (200, access.as_str())), ("web", TIER_402)] {
+            let (mut provider, _) = provider_on_login_server(cli, (200, &access)).await;
+            provider.config.initial_path = Some("/target".into());
+            let opened = provider.connect().await;
+            assert!(opened.is_ok(), "setup, {login} login: {opened:?}");
+            assert_eq!(provider.current_folder_id, "T", "setup, {login} login");
+
+            let (mut provider, _) = provider_on_login_server(cli, (200, &access)).await;
+            provider.config.initial_path = Some("/missing".into());
+            let outcome = provider.connect().await;
+            super::super::assert_start_folder_refused(&outcome, &provider, "/missing");
+            assert!(provider.token.expose_secret().is_empty(), "{login} login");
+        }
     }
 
     /// The 402 comes after the credentials were accepted, so a fallback that

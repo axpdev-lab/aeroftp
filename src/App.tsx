@@ -22,6 +22,7 @@ import { TID, type GuiPanelId } from './utils/testIds';
 import { connectionSecurity } from './utils/connectionSecurity';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, RELAXATION_LABEL_KEYS, webdavConnectBasePath } from './utils/profileSecurity';
 import { isTargetChangedRefusal } from './utils/targetChanged';
+import { isFolderGone, startFolderToEnter, tabConnectFolder, tabStartFolder } from './utils/tabReopenFolder';
 import { keystoreImportModalResult, keystoreImportSummary } from './utils/keystoreImportSummary';
 import { applyPanelSelection, type PanelSelectionMode } from './utils/panelSelection';
 import { quickLookStartIndex, quickLookView, type QuickLookPanelId } from './utils/quickLookPanel';
@@ -58,7 +59,7 @@ import type { OverlayActivationOwnership, ProviderCryptOverlayApply, ProviderCry
 import { bannerAnchorFolder, bannerOverlayParams } from './utils/rcloneCryptBanner';
 import { overlayWarningTitleKey, undecryptedEntriesNotice, type UndecryptedEntries } from './utils/overlayWarningTitle';
 import { refusalFor, type OverlayRefusal } from './utils/overlayRefusal';
-import { canonicalSyncSuffixEqual, isWithinSyncFolder, relativeSyncSegments } from './utils/syncNavigationPath';
+import { canonicalSyncSuffixEqual, isWithinSyncFolder, joinedMirrorPath, relativeSyncSegments } from './utils/syncNavigationPath';
 import { cryptSyncBoundaryActive, planProviderSyncMirror, syncMirrorConflictText } from './utils/syncNavigationMirror';
 
 
@@ -617,6 +618,7 @@ import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountSt
 import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
+import { canPasteOnRemote } from './utils/remotePaste';
 import { isServerCopyStoppedError, serverCopySource, takeServerCopyLogOwner } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
@@ -683,6 +685,14 @@ const UPDATE_COMPLETE_MIN_DWELL_MS = 700;
 const LISTING_CANCELLED = 'LISTING_CANCELLED';
 const isListingCancelled = (error: unknown): boolean =>
   String(error).includes(LISTING_CANCELLED);
+
+// A connect that signed in (`opened`, where it left the backend) and whose
+// start folder is not on the server. Keeps the server's words.
+class StartFolderMissing extends Error {
+  constructor(readonly folder: string, readonly opened: BackendMark, cause: unknown) {
+    super(String((cause as { message?: unknown })?.message ?? cause));
+  }
+}
 
 // A connect that reaches a 550 has ALREADY logged in: the server accepted the
 // credentials and then rejected the initial-path navigation (a CWD/LIST of the
@@ -8289,6 +8299,14 @@ const App: React.FC = () => {
     }
   };
 
+  /** Whether Paste in the remote right-click menus can work here. */
+  const canPasteRemote = () => canPasteOnRemote({
+    protocol: liveConnectionParams.protocol,
+    clipboard: hasClipboard ? fileClipboardRef.current : null,
+    repoWriteMode: gitHubRepoInfo?.writeModeKind,
+    inVault: !!aeroVaultOverlaySession?.sessionId,
+  });
+
   // Check provider capabilities after connection (for context menu features)
   const refreshProviderCaps = useLatestCallback(async (protocolOverride?: string) => {
     const reqVersion = ++providerCapsVersionRef.current;
@@ -8421,8 +8439,6 @@ const App: React.FC = () => {
 
   // --- Connection step logging helpers ---
   const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab', 'dosya'];
-  // Providers that support server-side copy (for context menu)
-  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk', 'dosya'];
 
   const getProviderHostFallback = (protocol?: string, username?: string): string => {
     switch (protocol) {
@@ -10171,15 +10187,6 @@ const App: React.FC = () => {
           private_key_path: effectiveParams.options?.private_key_path || undefined,
         });
         setIsConnected(true); setShowRemotePanel(true); setShowLocalPreview(false);
-        // A 2FA retry reuses the original entry: resolve it to a calm "code
-        // verified" done state (#128) rather than the generic connect line, so
-        // the user sees their 2FA step explicitly succeed.
-        if (opts?.existingLogId) {
-          humanLog.updateEntry(logId, { status: 'success', message: t('twoFactor.codeVerified') });
-        } else {
-          humanLog.logSuccess('CONNECT', { server: maskedProviderName, protocol: protocolLabel }, logId);
-        }
-        notify.success(t('toast.connected'), t('toast.connectedTo', { server: providerName }));
 
         // Load files using provider API. Re-use the {username}-resolved
         // path computed above so a Nextcloud-based preset's basePath like
@@ -10201,10 +10208,10 @@ const App: React.FC = () => {
           const hint = overlaySavedId ? await getProfileOverlayHint(overlaySavedId, folder) : null;
           if (pin && !pin.current()) throw new Error(LISTING_CANCELLED);
           logger.debug('[connectToFtp] Calling provider_list_files for:', protocol);
-          const listed = await withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>(hint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
+          const listed = await withRemoteListSpinner(() => startFolderListing(folder, protocol, invoke<{ files: any[]; current_path: string }>(hint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
             path: hint?.opensOutside ? folder || '/' : folder || null,
             ...(pin && pin.guiTarget !== null ? { expectedGuiTarget: pin.guiTarget } : {}),
-          }), listingReason(folder)).catch((error: unknown) => {
+          }), providerReplacedAt), listingReason(folder)).catch((error: unknown) => {
             throw pin && String(error).includes('CONNECTION_CHANGED:') ? new Error(LISTING_CANCELLED) : error;
           });
           return { folder, hint, listed };
@@ -10240,7 +10247,20 @@ const App: React.FC = () => {
             isListingCancelled,
           )
           : { listed: await openFolder(placedStart), fellBack: false };
-        if (!opening) return;
+        if (!opening) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          return;
+        }
+        // Said once the folder is open: a login alone is not a connection.
+        // A 2FA retry reuses the original entry: resolve it to a calm "code
+        // verified" done state (#128) rather than the generic connect line, so
+        // the user sees their 2FA step explicitly succeed.
+        if (opts?.existingLogId) {
+          humanLog.updateEntry(logId, { status: 'success', message: t('twoFactor.codeVerified') });
+        } else {
+          humanLog.logSuccess('CONNECT', { server: maskedProviderName, protocol: protocolLabel }, logId);
+        }
+        notify.success(t('toast.connected'), t('toast.connectedTo', { server: providerName }));
         const { folder: startFolder, hint: overlayHint, listed: response } = opening.listed;
         const launchFellBack = opening.fellBack;
         if (launchFellBack) notify.warning(t('connection.launchFolderUnavailable', { folder: launchFolder ?? '', shown: response.current_path }));
@@ -10387,7 +10407,10 @@ const App: React.FC = () => {
         // itself succeeded, so a "connection failed" toast and a failure marker
         // on the saved-server card would both be lies. cancelRemoteNavigation is
         // already tearing the half-open session down and toasting the cancel.
-        if (isListingCancelled(error)) return;
+        if (isListingCancelled(error)) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          return;
+        }
         // Issue #128: if the server is asking for a 2FA TOTP, surface the
         // dedicated prompt instead of a generic "connection failed" toast.
         // Replace the "Check credentials" log line with a 2FA-specific one
@@ -10403,7 +10426,9 @@ const App: React.FC = () => {
           setLoading(false);
           return;
         }
-        reportConnectFailure(logId, error);
+        if (error instanceof StartFolderMissing) {
+          await leaveMissingStartFolder(error, { logId, server: maskedProviderName, phase: connectPhase });
+        } else reportConnectFailure(logId, error);
         // #180 / 4486730822: stamp a standalone connect-failure marker on
         // the saved-server card so a closed Activity Log is no longer the
         // only feedback path.
@@ -10909,6 +10934,34 @@ const App: React.FC = () => {
     setLockedOverlayProfile(null);
     const listWithSpinner = <T,>(fn: () => Promise<T>): Promise<T> =>
       withRemoteListSpinner(fn, listingReason(targetSession.remotePath));
+    const enterFolder = (path: string): Promise<FileListResponse> =>
+      connectScope.step(() => listWithSpinner(() => invoke<FileListResponse>('provider_change_dir', { path })));
+
+    // The folder this switch is opening, named when it is not there, and
+    // whether the tab had to leave its own for another one.
+    let openingFolder = targetSession.remotePath || '/';
+    let leftTabFolder = false;
+    // Read when it is needed, so a start folder edited since the tab was
+    // opened counts. An unreadable store leaves the one the tab knows.
+    const startFolderOfTab = async (): Promise<string | null> => {
+      const profiles = targetSession.savedServerId
+        ? await connectScope.step(() => loadSavedServerProfilesStrict()).catch(() => { connectScope.assert(); return []; })
+        : [];
+      return tabStartFolder(profiles.find(p => p.id === targetSession.savedServerId), targetSession.serverInitialPath);
+    };
+    // The profile's start folder, once the tab's own is gone from the server.
+    // Any other failure stays the failure it is, and so does a start folder
+    // that is the folder just refused, or that is refused in its turn.
+    const startInsteadOf = async (refusal: unknown): Promise<string | null> => {
+      connectScope.assert();
+      if (leftTabFolder || isListingCancelled(refusal) || isConnectCancelledError(refusal) || !isFolderGone(refusal)) throw refusal;
+      const start = await startFolderOfTab();
+      if ((start || '/') === openingFolder) throw refusal;
+      openingFolder = start || '/';
+      leftTabFolder = true;
+      return start;
+    };
+    const enterStartInsteadOf = async (refusal: unknown) => enterFolder(startFolderToEnter(await startInsteadOf(refusal), protocol));
 
     try {
       let response: FileListResponse;
@@ -10955,16 +11008,21 @@ const App: React.FC = () => {
 
       if (stillAlive) {
         logger.debug('[switchSession] #128-C: backend session still alive, reusing without reconnect (no 2FA)');
-        if (!targetSession.cryptOverlay && targetSession.remotePath && targetSession.remotePath !== '/') {
-          try {
-            await connectScope.step(() => listWithSpinner(() => invoke('provider_change_dir', { path: targetSession.remotePath })));
-          } catch (error) { connectScope.assert();
-            // A cancel must unwind the switch; any other cd failure just keeps
-            // the backend cwd and lists from wherever we are.
-            if (isListingCancelled(error)) throw error;
+        try {
+          if (!targetSession.cryptOverlay && targetSession.remotePath && targetSession.remotePath !== '/') {
+            try {
+              await enterFolder(targetSession.remotePath);
+            } catch (error) { connectScope.assert();
+              // A cancel must unwind the switch and a folder that is gone is
+              // left below; any other cd failure just keeps the backend cwd
+              // and lists from wherever we are.
+              if (isListingCancelled(error) || isFolderGone(error)) throw error;
+            }
           }
+          response = await connectScope.step(() => listWithSpinner(() => invoke('provider_list_files', { path: null })));
+        } catch (refusal) {
+          response = await enterStartInsteadOf(refusal);
         }
-        response = await connectScope.step(() => listWithSpinner(() => invoke('provider_list_files', { path: null })));
       } else if (isOAuth) {
         // OAuth providers - need to reconnect because ProviderState may have a different provider
         logger.debug('[switchSession] OAuth provider, reconnecting...');
@@ -11065,9 +11123,10 @@ const App: React.FC = () => {
 
         // Now navigate to the session's path, unless a crypt overlay must be
         // re-applied first because the saved path is plaintext-domain.
-        response = await connectScope.step(() => listWithSpinner(() => targetSession.cryptOverlay
-          ? invoke<FileListResponse>('provider_list_files', { path: null })
-          : invoke<FileListResponse>('provider_change_dir', { path: targetSession.remotePath || '/' })));
+        response = targetSession.cryptOverlay
+          ? await connectScope.step(() => listWithSpinner(() => invoke<FileListResponse>('provider_list_files', { path: null })))
+          : await enterFolder(targetSession.remotePath || '/')
+            .catch(enterStartInsteadOf);
       } else if (usesProviderApiForSession) {
         logger.debug('[switchSession] Provider (S3/WebDAV), reconnecting...');
 
@@ -11094,39 +11153,58 @@ const App: React.FC = () => {
         try { await connectScope.step(() => invoke('provider_disconnect')); } catch { connectScope.assert(); }
         try { await connectScope.step(() => invoke('disconnect_ftp')); } catch { connectScope.assert(); }
 
-        const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath || null, connectScope));
-        connectParams = providerPayload.effectiveParams;
-        const providerParams = providerPayload.providerParams;
-        // Where the rebuilt connection lands, with the tab's own secret: a
-        // value the rebuild only put in for this connect is not kept.
-        reconnectedParams = {
-          ...targetSession.connectionParams,
-          server: connectParams.server,
-          port: connectParams.port,
-          username: connectParams.username,
-          providerId: connectParams.providerId,
-          options: connectParams.options,
-        };
-        // Only a provider that roots its namespace at the folder it opens
-        // (WebDAV) needs the capture moved there; an SFTP initial path is a
-        // working directory, so the original capture still names the folder
-        // to scan (review on #1712).
-        providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)
-          ? targetSession.remotePath || '/'
-          : null;
-
-        logger.debug('[switchSession] provider protocol:', providerParams.protocol);
-        await connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, switchReceipt));
-        switchReplacedAt = switchReceipt.mark!.replacements;
-        if (!targetSession.cryptOverlay && targetSession.remotePath && targetSession.remotePath !== '/') {
+        let folder = tabConnectFolder(targetSession, protocol, targetSession.cryptOverlay ? await startFolderOfTab() : null);
+        openingFolder = folder || '/';
+        // Once, and once more at the start folder when `folder` is gone.
+        for (;;) {
+          let loggedIn = false;
           try {
-            await connectScope.step(() => listWithSpinner(() => invoke('provider_change_dir', { path: targetSession.remotePath })));
-          } catch (e) { connectScope.assert();
-            if (isListingCancelled(e)) throw e;
-            console.warn('Restore path failed', e);
+            const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, folder, connectScope));
+            const openedParams = providerPayload.effectiveParams;
+            const providerParams = providerPayload.providerParams;
+            // Where the rebuilt connection lands, with the tab's own secret: a
+            // value the rebuild only put in for this connect is not kept.
+            reconnectedParams = {
+              ...targetSession.connectionParams,
+              server: openedParams.server,
+              port: openedParams.port,
+              username: openedParams.username,
+              providerId: openedParams.providerId,
+              options: openedParams.options,
+            };
+            // Only a provider that roots its namespace at the folder it opens
+            // (WebDAV) needs the capture moved there; an SFTP initial path is a
+            // working directory, so the original capture still names the folder
+            // to scan (review on #1712).
+            providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)
+              ? folder || '/'
+              : null;
+
+            logger.debug('[switchSession] provider protocol:', providerParams.protocol);
+            await connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, switchReceipt));
+            switchReplacedAt = switchReceipt.mark!.replacements;
+            loggedIn = true;
+            if (!leftTabFolder && !targetSession.cryptOverlay && targetSession.remotePath && targetSession.remotePath !== '/') {
+              try {
+                await enterFolder(targetSession.remotePath);
+              } catch (e) { connectScope.assert();
+                if (isListingCancelled(e) || isFolderGone(e)) throw e;
+                console.warn('Restore path failed', e);
+              }
+            }
+            response = await connectScope.step(() => listWithSpinner(() => invoke('provider_list_files', { path: null })));
+            break;
+          } catch (refusal) {
+            const start = await startInsteadOf(refusal);
+            // A login that stands is kept (a second one can ask for another
+            // 2FA code), unless its paths are rooted at the folder that is gone.
+            if (loggedIn && providerReconnectRoot === null) {
+              response = await enterFolder(startFolderToEnter(start, protocol));
+              break;
+            }
+            folder = start;
           }
         }
-        response = await connectScope.step(() => listWithSpinner(() => invoke('provider_list_files', { path: null })));
       } else {
         // FTP/FTPS - reconnect and navigate
         logger.debug('[switchSession] FTP provider, reconnecting...');
@@ -11174,7 +11252,8 @@ const App: React.FC = () => {
         setAeroCryptVaultId(targetOverlay.kind === 'aerocrypt' ? sentinel : null);
         setCryptOverlayOwner({ savedServerId: null, sessionId });
         bindSessionCryptOverlay({ sessionId }, sentinel, targetOverlay.kind, targetOverlay.remoteScope);
-        const restorePath = targetSession.remotePath || targetOverlay.remoteScope || '/';
+        // A connection that left the tab's folder is restored where it went.
+        const restorePath = leftTabFolder ? response.current_path : targetSession.remotePath || targetOverlay.remoteScope || '/';
         const restoreInsideScope = isWithinCryptScope(targetOverlay.remoteScope ?? '', restorePath);
         if (restoreInsideScope) {
           let recovered = false;
@@ -11197,9 +11276,18 @@ const App: React.FC = () => {
             setRcloneCryptVaultId(targetOverlay.kind === 'rclone-crypt' ? sentinel : null);
             setAeroCryptVaultId(targetOverlay.kind === 'aerocrypt' ? sentinel : null);
             bindSessionCryptOverlay({ sessionId }, sentinel, targetOverlay.kind, targetOverlay.remoteScope);
-            response = await connectScope.step(() => listWithSpinner(() => restorePath && restorePath !== '/'
-              ? invoke<FileListResponse>('provider_change_dir', { path: restorePath })
-              : invoke<FileListResponse>('provider_list_files', { path: null })));
+            openingFolder = restorePath;
+            response = restorePath !== '/'
+              ? await enterFolder(restorePath).catch(refusal => {
+                connectScope.assert();
+                // Gone from the overlay: its own folder, still decrypted. The
+                // profile's start folder may be outside it.
+                const overlayFolder = targetOverlay.remoteScope || '/';
+                if (!isFolderGone(refusal) || overlayFolder === restorePath) throw refusal;
+                leftTabFolder = true;
+                return enterFolder(overlayFolder);
+              })
+              : await connectScope.step(() => listWithSpinner(() => invoke<FileListResponse>('provider_list_files', { path: null })));
             if (overlayLogIdRef.current) {
               humanLog.updateEntry(overlayLogIdRef.current, { status: 'success', message: t('activity.overlay_unlocked') });
               overlayLogIdRef.current = null;
@@ -11226,9 +11314,11 @@ const App: React.FC = () => {
         } else {
           // The folder is closed until it is entered again.
           await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false, lockedScope: targetOverlay.remoteScope ?? '' }));
-          response = await connectScope.step(() => listWithSpinner(() => restorePath && restorePath !== '/'
-            ? invoke<FileListResponse>('provider_change_dir', { path: restorePath })
-            : invoke<FileListResponse>('provider_list_files', { path: null })));
+          openingFolder = restorePath;
+          response = restorePath !== '/'
+            ? await enterFolder(restorePath)
+              .catch(enterStartInsteadOf)
+            : await connectScope.step(() => listWithSpinner(() => invoke<FileListResponse>('provider_list_files', { path: null })));
         }
       } else {
         setRcloneCryptVaultId(null);
@@ -11267,6 +11357,10 @@ const App: React.FC = () => {
           ? t('activity.session_resumed', { server: targetSession.serverName })
           : t('activity.reconnect_success', { server: targetSession.serverName })
       });
+
+      if (leftTabFolder) {
+        notify.warning(t('connection.tabFolderUnavailable', { folder: targetSession.remotePath, shown: response.current_path }));
+      }
 
       // Refresh remote files with real data
       setRemoteFiles(response.files);
@@ -11368,10 +11462,15 @@ const App: React.FC = () => {
         return false;
       }
       logger.error('Reconnect error:', e);
+      // A folder that is not there is named; the login itself went through.
+      const missingFolder = isFolderGone(e)
+        ? t('activity.connect_error_path_not_found', { server: targetSession.serverName, path: openingFolder })
+        : null;
       activityLog.updateEntry(reconnectLogId, {
         status: 'error',
-        message: t('activity.reconnect_error', { server: targetSession.serverName })
+        message: missingFolder ?? t('activity.reconnect_error', { server: targetSession.serverName })
       });
+      if (missingFolder && ownsWorkspace) notify.error(t('connection.connectionFailed'), missingFolder);
       if (ownsWorkspace) {
         setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, status: 'cached' } : s));
         // Even on error, ensure local path is set correctly from session cache
@@ -12393,12 +12492,7 @@ const App: React.FC = () => {
           });
           if (navId !== remoteNavCounter.current) return null;
           if (action.kind === 'legacy') {
-            const relativePath = response.current_path.startsWith(syncBasePaths.remote)
-              ? response.current_path.slice(syncBasePaths.remote.length)
-              : '';
-            const basePath = syncBasePaths.local.endsWith('/') ? syncBasePaths.local.slice(0, -1) : syncBasePaths.local;
-            const relPath = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
-            const newLocalPath = (relativePath ? basePath + relPath : basePath) || '/';
+            const newLocalPath = joinedMirrorPath(response.current_path, syncBasePaths.remote, syncBasePaths.local);
             try {
               const files: LocalFile[] = await invoke('get_local_files', { path: newLocalPath, showHidden: showHiddenFiles });
               if (navId !== remoteNavCounter.current) return null;
@@ -12538,6 +12632,39 @@ const App: React.FC = () => {
     setAeroVaultOverlaySession(null);
   };
 
+  // The navigation the last listing of a start folder ran in.
+  const startFolderNavRef = useRef(0);
+
+  /** The listing of a connect's start folder, as `withRemoteListSpinner` runs
+   *  it: a folder the server does not have fails as `StartFolderMissing`. An
+   *  FTP connect enters the folder itself, so a 550 on its listing is a
+   *  refusal, not an absence, and stays what it is. */
+  const startFolderListing = <T,>(folder: string | null, protocol: string | undefined, listing: Promise<T>, opened: BackendMark): Promise<T> => {
+    startFolderNavRef.current = remoteNavCounter.current;
+    return listing.catch((error: unknown) => {
+      throw isFolderGone(error) && !isFtpProtocol(protocol as ProviderType)
+        ? new StartFolderMissing(folder || '/', opened, error)
+        : error;
+    });
+  };
+
+  /** Ends a connect whose start folder is not there: names the folder on the
+   *  CONNECT row, then drops the connection this connect opened and
+   *  returns to My Servers, as FTP does by refusing the connect. A server the
+   *  user moved to meanwhile is left alone. Latest render: the connect's own
+   *  still holds the vault of the tab it parked. */
+  const leaveMissingStartFolder = useLatestCallback(async (
+    missing: StartFolderMissing,
+    connect: { logId: string; server: string; phase: number },
+  ) => {
+    const message = t('activity.connect_error_path_not_found', { server: connect.server, path: missing.folder });
+    humanLog.updateEntry(connect.logId, { status: 'error', message });
+    notify.error(t('connection.connectionFailed'), message);
+    await unwindConnect(() => connect.phase === remoteConnectPhaseVersionRef.current
+      && startFolderNavRef.current === remoteNavCounter.current
+      && missing.opened.replacements === backendReplacementSeqRef.current, connect.phase);
+  });
+
   /** The page of a connect that did not come to a session: the tabs it found
    *  stay (parked), the ones it added go, and My Servers is back. */
   const leaveConnect = (phaseVersion: number) => {
@@ -12562,6 +12689,16 @@ const App: React.FC = () => {
     setShowRemotePanel(false);
   };
 
+  /** Unwinds a connect that did not get to a tab: drops its backend, then leaves
+   *  its page. False once something newer owns the workspace, left as it is. */
+  const unwindConnect = async (owns: () => boolean, phaseVersion: number): Promise<boolean> => {
+    if (!owns()) return false;
+    remoteConnectPhaseRef.current = false;
+    if (!await boundedTeardown(owns) || !owns()) return false;
+    leaveConnect(phaseVersion);
+    return true;
+  };
+
   /** Ends a connection whose encrypted folder could not be closed. The page
    *  leaves it also when the backend does not answer: the teardown then marks
    *  that backend uncertain. Says `why`, or leaves that to the caller. */
@@ -12574,12 +12711,9 @@ const App: React.FC = () => {
     if (owns()) leaveConnect(phaseVersion);
   });
 
-  /** Unwinds a cancelled connect: drops its backend, then leaves its page. */
+  /** Unwinds a cancelled connect, and says so. */
   const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
-    if (!owns()) return;
-    remoteConnectPhaseRef.current = false;
-    if (!await boundedTeardown(owns) || !owns()) return;
-    leaveConnect(phaseVersion);
+    if (!await unwindConnect(owns, phaseVersion)) return;
     // Close the story in the Activity Log too. The log had the connect succeed
     // and then went quiet while the user was bounced back to My Servers, which
     // reads as an app that lost the session on its own. Say who ended it and why.
@@ -12684,9 +12818,10 @@ const App: React.FC = () => {
     setLocalListLoading(true);
     let success = false;
     try {
-      // A first explicit navigation also owns an empty panel. Automatic
-      // startup listings leave it available to the connecting profile.
-      if (path && !currentLocalPathRef.current) loadLocalNavigationRef.current++;
+      // Every folder opened here is the user's choice, the first one and the one
+      // already shown too: a connecting profile leaves it. Automatic startup
+      // listings do not come through here.
+      if (path) loadLocalNavigationRef.current++;
       success = await loadLocalFiles(path);
     } finally {
       setLocalListLoading(false);
@@ -12733,12 +12868,7 @@ const App: React.FC = () => {
         });
         if (navId !== remoteNavCounter.current) return null;
         if (action.kind === 'legacy') {
-          const relativePath = path.startsWith(syncBasePaths.local)
-            ? path.slice(syncBasePaths.local.length)
-            : '';
-          const basePath = syncBasePaths.remote.endsWith('/') ? syncBasePaths.remote.slice(0, -1) : syncBasePaths.remote;
-          const relPath = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
-          const newRemotePath = (relativePath ? basePath + relPath : basePath) || '/';
+          const newRemotePath = joinedMirrorPath(path, syncBasePaths.local, syncBasePaths.remote);
           try {
             const response: FileListResponse = isProvider
               ? await invoke('provider_change_dir', { path: newRemotePath, ...onTarget })
@@ -19551,16 +19681,16 @@ const App: React.FC = () => {
         },
         disabled: currentProtocol === 'immich',
       },
-      ...((aeroVaultOverlaySession?.sessionId || (currentProtocol && SERVER_COPY_PROVIDERS.includes(currentProtocol))) ? [{
+      {
         label: t('contextMenu.copy') || 'Copy', icon: <Copy size={14} />, action: () => {
           const selectedFiles = remoteFiles.filter(f => selection.has(f.name)).map(f => ({ name: f.name, path: f.path, is_dir: f.is_dir }));
           clipboardCopy(selectedFiles, true, currentRemotePath);
         }
-      }] : []),
+      },
       {
         label: t('contextMenu.paste') || 'Paste', icon: <ClipboardPaste size={14} />,
         action: () => clipboardPaste(true, currentRemotePath),
-        disabled: !hasClipboard || (fileClipboardRef.current?.isRemote && fileClipboardRef.current?.operation === 'copy' && !aeroVaultOverlaySession?.sessionId && currentProtocol && !SERVER_COPY_PROVIDERS.includes(currentProtocol)),
+        disabled: !canPasteRemote(),
         divider: true,
       },
       { label: t('contextMenu.copyPath'), icon: <Copy size={14} />, action: () => { copyText(file.path).then(() => notify.success(t('contextMenu.pathCopied')), () => notify.error(t('toast.copyFailed'))); } },
@@ -20855,7 +20985,7 @@ const App: React.FC = () => {
 
     // Add Share Link option if AeroCloud is active with public_url_base configured
     // and the file is within the AeroCloud local folder
-    if (isCloudActive && cloudPublicUrlBase && cloudLocalFolder && file.path.startsWith(cloudLocalFolder)) {
+    if (isCloudActive && cloudPublicUrlBase && cloudLocalFolder && isWithinSyncFolder(file.path, cloudLocalFolder)) {
       items.push({
         label: t('contextMenu.copyShareLink'),
         icon: <Share2 size={14} />,
@@ -21033,7 +21163,7 @@ const App: React.FC = () => {
       {
         label: t('contextMenu.paste') || 'Paste', icon: <ClipboardPaste size={14} />,
         action: () => clipboardPaste(true, currentRemotePath),
-        disabled: !hasClipboard,
+        disabled: !canPasteRemote(),
       },
       {
         actionId: 'mkdir', label: t('contextMenu.newFolder'), icon: <FolderPlus size={14} />,
@@ -24332,8 +24462,6 @@ const App: React.FC = () => {
                     setConnectionParams(connectedParams);
 
                     setIsConnected(true); setShowRemotePanel(true); setShowLocalPreview(false);
-                    humanLog.logSuccess('CONNECT', { server: maskedProviderName, protocol: protocolLabel }, logId);
-                    notify.success(t('toast.connected'), t('toast.connectedTo', { server: providerName }));
 
                     // Load files using provider API. Re-use the {username}-resolved
                     // path computed above so a Nextcloud-based saved profile's
@@ -24342,9 +24470,12 @@ const App: React.FC = () => {
                     const overlaySavedId = connectedParams.savedServerId || normalizedParams.savedServerId;
                     const startFolder = await connectScope.step(() => placeStartFolder(resolvedSavedInitialPath));
                     const overlayHint = await connectScope.step(() => getProfileOverlayHint(overlaySavedId, startFolder));
-                    const response = await connectScope.step(() => withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>(overlayHint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
+                    const response = await connectScope.step(() => withRemoteListSpinner(() => startFolderListing(startFolder, connectedParams.protocol, invoke<{ files: any[]; current_path: string }>(overlayHint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
                       path: overlayHint?.opensOutside ? startFolder || '/' : startFolder || null
-                    }), listingReason(startFolder)));
+                    }), savedProviderReplacedAt), listingReason(startFolder)));
+                    // Said once the folder is open: a login alone is not a connection.
+                    humanLog.logSuccess('CONNECT', { server: maskedProviderName, protocol: protocolLabel }, logId);
+                    notify.success(t('toast.connected'), t('toast.connectedTo', { server: providerName }));
 
                     const files = response.files.map(f => ({
                       name: f.name,
@@ -24449,7 +24580,10 @@ const App: React.FC = () => {
                       return 'failed' as const;
                     }
                     // Nor is a listing aborted from the panel spinner's Cancel.
-                    if (isListingCancelled(error)) return 'failed' as const;
+                    if (isListingCancelled(error)) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'failed' as const;
+                    }
                     // Issue #128: surface dedicated 2FA prompt for MEGA / Filen / Internxt.
                     // Check for the 2FA challenge BEFORE emitting the failure log so the
                     // activity panel shows the "enter 2FA hint" line instead of the misleading
@@ -24459,7 +24593,9 @@ const App: React.FC = () => {
                       setLoading(false);
                       return 'pending_human' as const;
                     }
-                    reportConnectFailure(logId, error);
+                    if (error instanceof StartFolderMissing) {
+                      await leaveMissingStartFolder(error, { logId, server: maskedProviderName, phase: connectPhase });
+                    } else reportConnectFailure(logId, error);
                     // #180 / 4486730822: stamp the standalone connect-failure
                     // marker so the My Servers card surfaces a failed login
                     // even when the Activity Log is closed.

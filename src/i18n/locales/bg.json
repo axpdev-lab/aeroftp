@@ -375,7 +375,8 @@
             "fieldNotEmail": "Използвайте потребителското си име тук, не имейл адрес",
             "fieldAwsAccessKeyId": "AWS access key ID започва с AKIA или ASIA и има 20 символа",
             "fieldR2AccountId": "ID на акаунта в Cloudflare се състои от 32 шестнадесетични знака",
-            "launchFolderUnavailable": "Папката {folder} от връзката не можа да бъде отворена, затова се показва {shown}."
+            "launchFolderUnavailable": "Папката {folder} от връзката не можа да бъде отворена, затова се показва {shown}.",
+            "tabFolderUnavailable": "Папката {folder} не можа да бъде отворена, затова се показва {shown}."
         },
         "connectUrl": {
             "title": "Свързване към URL",

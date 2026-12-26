@@ -375,7 +375,8 @@
             "fieldNotEmail": "ใส่ชื่อผู้ใช้ของคุณที่นี่ ไม่ใช่อีเมล",
             "fieldAwsAccessKeyId": "AWS access key ID ขึ้นต้นด้วย AKIA หรือ ASIA และมี 20 ตัวอักษร",
             "fieldR2AccountId": "รหัสบัญชี Cloudflare มี 32 ตัวอักษรฐานสิบหก",
-            "launchFolderUnavailable": "ไม่สามารถเปิดโฟลเดอร์ของลิงก์ {folder} ได้ จึงแสดง {shown} แทน"
+            "launchFolderUnavailable": "ไม่สามารถเปิดโฟลเดอร์ของลิงก์ {folder} ได้ จึงแสดง {shown} แทน",
+            "tabFolderUnavailable": "ไม่สามารถเปิดโฟลเดอร์ {folder} ได้ จึงแสดง {shown} แทน"
         },
         "connectUrl": {
             "title": "เชื่อมต่อไปยัง URL",

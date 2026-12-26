@@ -162,6 +162,8 @@ describe('aeroftp-cli sync line for the Plan tab', () => {
         [{ transferBudgetBytes: 1 }, 'transfer-budget'],
         // Not under the start folder: the CLI would join it under /www.
         [{ remotePath: '/elsewhere' }, 'remote-path'],
+        // A sibling whose name begins with the start folder's.
+        [{ remotePath: '/wwwroot/a' }, 'remote-path'],
         // No start folder and a bare root: the CLI reads it as the server's
         // default folder, which may be a home directory.
         [{ profileInitialPath: '', remotePath: '/' }, 'remote-path'],

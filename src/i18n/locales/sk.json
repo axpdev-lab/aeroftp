@@ -375,7 +375,8 @@
             "fieldNotEmail": "Sem zadajte používateľské meno, nie e-mail",
             "fieldAwsAccessKeyId": "AWS access key ID začína AKIA alebo ASIA a má 20 znakov",
             "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálnych znakov",
-            "launchFolderUnavailable": "Priečinok odkazu {folder} sa nepodarilo otvoriť, preto sa zobrazuje {shown}."
+            "launchFolderUnavailable": "Priečinok odkazu {folder} sa nepodarilo otvoriť, preto sa zobrazuje {shown}.",
+            "tabFolderUnavailable": "Priečinok {folder} sa nepodarilo otvoriť, preto sa zobrazuje {shown}."
         },
         "connectUrl": {
             "title": "Pripojiť k URL",

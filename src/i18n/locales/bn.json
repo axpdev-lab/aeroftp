@@ -375,7 +375,8 @@
             "fieldNotEmail": "এখানে আপনার ব্যবহারকারীর নাম দিন, ইমেইল নয়",
             "fieldAwsAccessKeyId": "AWS অ্যাক্সেস কী আইডি AKIA বা ASIA দিয়ে শুরু হয় এবং 20 অক্ষরের হয়",
             "fieldR2AccountId": "Cloudflare অ্যাকাউন্ট আইডিতে 32টি হেক্সাডেসিমাল অক্ষর থাকে",
-            "launchFolderUnavailable": "লিঙ্কের ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।"
+            "launchFolderUnavailable": "লিঙ্কের ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।",
+            "tabFolderUnavailable": "ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।"
         },
         "connectUrl": {
             "title": "URL-এ সংযোগ করুন",
