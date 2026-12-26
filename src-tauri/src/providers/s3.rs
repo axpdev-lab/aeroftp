@@ -5392,9 +5392,11 @@ impl S3Provider {
     /// Account usage on Tigris: `GET /?IncludeStats=true` with
     /// `Accept: application/json`, signed with the profile's own key, answers
     /// `Stats.TotalStorageBytes`. The call is in the vendor SDKs but not in the
-    /// published API pages, so it is feature-detected (C12): any answer that
-    /// does not carry the figure is `NotSupported`, which every surface
-    /// already shows as "no usage available", and nothing else depends on it.
+    /// published API pages, so it is feature-detected (C12): a good answer
+    /// without the figure, or a gateway that does not know the request (404,
+    /// 405, 501), is `NotSupported`, which every surface already shows as "no
+    /// usage available" and which replaces the figure saved on the profile.
+    /// A refused key or a failing service says nothing of the usage: an error.
     /// It is billed like a listing, so it runs on demand only, never on a
     /// timer. There is no quota to report (paid accounts are unlimited), so
     /// `total` and `free` stay 0 and the caller shows used bytes alone.
@@ -5431,19 +5433,16 @@ impl S3Provider {
                 })
             })?;
         if !status.is_success() {
-            // A throttled or failing service is a failure the caller can tell
-            // from a key or a gateway that does not offer the extension. 501
-            // is the gateway saying it does not offer it.
-            if status == StatusCode::TOO_MANY_REQUESTS
-                || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
-            {
-                return Err(ProviderError::ServerError(format!(
-                    "Tigris usage request failed (HTTP {status})"
-                )));
-            }
-            return Err(ProviderError::NotSupported(format!(
-                "Tigris did not report account usage for this key (HTTP {status})"
-            )));
+            let message = format!("Tigris usage request failed (HTTP {status})");
+            return Err(match status {
+                StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED => ProviderError::NotSupported(message),
+                StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
+                StatusCode::FORBIDDEN => ProviderError::PermissionDenied(message),
+                // A 400 is here too: S3 answers it to an expired session token.
+                _ => ProviderError::ServerError(message),
+            });
         }
         let used =
             parse_tigris_total_storage_bytes(&String::from_utf8_lossy(&body)).ok_or_else(|| {
@@ -27270,9 +27269,6 @@ mod tests {
     async fn tigris_storage_info_without_the_extension_is_not_supported() {
         for stats in [
             None,
-            Some((400, "{}")),
-            Some((401, "{}")),
-            Some((403, "{}")),
             Some((404, "{}")),
             Some((405, "{}")),
             Some((501, "{}")),
@@ -27292,11 +27288,11 @@ mod tests {
         }
     }
 
-    /// A throttled or failing usage endpoint is an operational error, never
-    /// "this account has no usage report".
+    /// A refused key, or a throttled or failing usage endpoint, is an error,
+    /// never "this account has no usage report".
     #[tokio::test]
-    async fn tigris_storage_info_keeps_throttling_and_server_errors_distinct() {
-        for status in [429_u16, 503] {
+    async fn tigris_storage_info_keeps_refusals_and_failures_distinct() {
+        for status in [400_u16, 401, 403, 429, 503] {
             let config = TigrisDoubleConfig {
                 stats: Some((status, "{}")),
                 ..Default::default()
@@ -27304,7 +27300,14 @@ mod tests {
             let (mut provider, _, _) = tigris_double(&[], config).await;
             let outcome = provider.storage_info().await;
             assert!(
-                matches!(outcome, Err(ProviderError::ServerError(ref m)) if m.contains(&status.to_string())),
+                match &outcome {
+                    Err(ProviderError::AuthenticationFailed(m)) =>
+                        status == 401 && m.contains("401"),
+                    Err(ProviderError::PermissionDenied(m)) => status == 403 && m.contains("403"),
+                    Err(ProviderError::ServerError(m)) =>
+                        ![401, 403].contains(&status) && m.contains(&status.to_string()),
+                    _ => false,
+                },
                 "{status}: {outcome:?}"
             );
         }
