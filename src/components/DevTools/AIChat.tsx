@@ -577,7 +577,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         messagesRef,
         persistConversation, startNewChat: startNewChatBase, switchConversation: switchConversationBase,
         handleDeleteConversation, loadChatHistory, exportConversation, conversationUsageKey,
-        activeBranchId, forkConversation, switchBranch, deleteBranch,
+        activeBranchId, forkConversation, switchBranch, deleteBranch, historyUnsaved,
     } = useAIChatConversations();
 
     // Image/vision handling (hook)
@@ -2138,8 +2138,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     // PERF-02: stable callbacks for the memoized ChatMessageRow. The row's
     // comparator deliberately ignores callback identity, so these read the latest
     // hook closures via a ref to stay current without changing identity.
-    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan });
-    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan }; }, [forkConversation, executeTransferPlan]);
+    const rowHandlersRef = useRef({ forkConversation, executeTransferPlan, isLoading });
+    useLayoutEffect(() => { rowHandlersRef.current = { forkConversation, executeTransferPlan, isLoading }; }, [forkConversation, executeTransferPlan, isLoading]);
     const handleToggleExpand = useCallback((id: string, expand: boolean) => {
         setExpandedMessages(prev => {
             const s = new Set(prev);
@@ -2154,6 +2154,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         }, () => undefined);
     }, []);
     const handleForkMessage = useCallback((id: string) => {
+        // The answer or the plan under way looks for its message by the id it has
+        // here, and a branch gives its copies new ones.
+        if (rowHandlersRef.current.isLoading) return;
         cancelActiveStream();
         setPendingToolCalls([]);
         rowHandlersRef.current.forkConversation(id);
@@ -3274,7 +3277,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             branches={branches.map(b => ({
                                 id: b.id,
                                 name: b.name,
-                                messageCount: b.messages.length,
                                 createdAt: b.createdAt,
                             }))}
                             activeBranchId={activeBranchId}
@@ -3486,6 +3488,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                 isExpanded={expandedMessages.has(message.id)}
                                 isCopied={copiedId === message.id}
                                 isExecutingPlan={executingTransferPlanId === message.id}
+                                forkDisabled={isLoading}
                                 editorFilePath={editorFilePath}
                                 editorFileName={editorFileName}
                                 editorFileIsRemote={editorFileIsRemote}
@@ -3670,6 +3673,12 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
             {/* Input Area - Antigravity Style - All inside one box */}
             <div className="p-3">
+                {historyUnsaved && (
+                    <div role="status" className="flex items-center gap-1.5 mb-2 text-xs text-amber-500">
+                        <AlertTriangle size={12} className="shrink-0" />
+                        {t('ai.chatHistory')}: {t('toast.saveFailed')}
+                    </div>
+                )}
                 <div className={`relative ${ct.inputBg} border rounded-lg focus-within:border-purple-500 transition-colors`} data-aichat-input>
                     {/* Phase 4: Prompt template selector (#75) */}
                     <PromptTemplateSelector

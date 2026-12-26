@@ -3151,6 +3151,11 @@ enum Commands {
         /// compatible with mounts built before the 0.17 bump).
         #[arg(long, env = "AEROFTP_MOUNT_FUSE_THREADS")]
         fuse_threads: Option<usize>,
+
+        /// The account the app saved this mount for: refused while another
+        /// one is active. Set by the app and by its autostart entry.
+        #[arg(long, hide = true)]
+        account: Option<String>,
     },
     /// Mount an UNLOCKED vault (Cryptomator or .aerovault/.aerozip) as a
     /// read-only local filesystem (AeroMount for unlocked vaults, #322).
@@ -17145,9 +17150,31 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
             }
         }
         Err(e) => {
+            let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
             print_error(format, &format!("sync failed: {e}"), 4);
             4
         }
+    }
+}
+
+/// The saved profile `--profile` names in `profiles`: by its id, else by its
+/// name when no other profile has it. `None`: it names no saved profile.
+fn aerocloud_profile_named<'a>(
+    profiles: &'a [serde_json::Value],
+    wanted: &str,
+) -> Result<Option<&'a serde_json::Value>, String> {
+    let is = |p: &serde_json::Value, key: &str| p.get(key).and_then(|v| v.as_str()) == Some(wanted);
+    if let Some(by_id) = profiles.iter().find(|p| is(p, "id")) {
+        return Ok(Some(by_id));
+    }
+    let named: Vec<&serde_json::Value> = profiles.iter().filter(|p| is(p, "name")).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        shared => Err(format!(
+            "{} saved profiles are named '{wanted}': pass the profile id to --profile",
+            shared.len()
+        )),
     }
 }
 
@@ -17225,6 +17252,15 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                 }
             }
 
+            // A setup saved before accounts were recorded takes its own first,
+            // so the edit below moves it only if it chooses another.
+            let store = profile.as_ref().and_then(|_| open_vault(cli).ok());
+            if let Some(store) = &store {
+                if let Err(e) = ftp_client_gui_lib::cloud_account::record_known_accounts(store) {
+                    print_error(format, &e, 11);
+                    return 11;
+                }
+            }
             let read_as = match cloud_config::load_cloud_config_strict() {
                 Ok(config) => config,
                 Err(e) => {
@@ -17254,35 +17290,19 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                 // here, the name alone is stored and resolved by the sync, so
                 // this improves the stored truth without becoming a new way to
                 // fail `set`.
-                if let Ok(store) = open_vault(cli) {
+                if let Some(store) = &store {
                     if let Ok(profiles) =
-                        ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(&store)
+                        ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(store)
                     {
-                        let field = |p: &serde_json::Value, key: &str| {
-                            p.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                        };
-                        let by_id = profiles
-                            .iter()
-                            .find(|p| field(p, "id").as_deref() == Some(profile.as_str()));
-                        let by_name: Vec<&serde_json::Value> = profiles
-                            .iter()
-                            .filter(|p| field(p, "name").as_deref() == Some(profile.as_str()))
-                            .collect();
-                        let chosen = match (by_id, by_name.as_slice()) {
-                            (Some(p), _) => Some(p),
-                            (None, [p]) => Some(*p),
-                            (None, []) => None,
-                            (None, shared) => {
-                                print_error(
-                                    format,
-                                    &format!(
-                                        "{} saved profiles are named '{profile}': pass the profile id to --profile",
-                                        shared.len()
-                                    ),
-                                    5,
-                                );
+                        let chosen = match aerocloud_profile_named(&profiles, profile) {
+                            Ok(chosen) => chosen,
+                            Err(e) => {
+                                print_error(format, &e, 5);
                                 return 5;
                             }
+                        };
+                        let field = |p: &serde_json::Value, key: &str| {
+                            p.get(key).and_then(|v| v.as_str()).map(str::to_string)
                         };
                         if let Some(p) = chosen {
                             config.server_profile = field(p, "name").unwrap_or_default();
@@ -17292,6 +17312,13 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                             }
                         }
                     }
+                }
+                // The profile is one of the active account's list.
+                if let Err(e) =
+                    ftp_client_gui_lib::cloud_account::bind_to_active(store.as_ref(), &mut config)
+                {
+                    print_error(format, &e, 5);
+                    return 5;
                 }
                 changed = true;
             }
@@ -17500,7 +17527,34 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             // `cloud_provider_factory::apply_saved_profile_protocol_to_pair`: the
             // connect, the worker, `pair sync` and the placement check alike.
             // So the lookup never asks for a secret.
-            if let Ok(store) = open_vault_without_asking(cli) {
+            let store = open_vault_without_asking(cli).ok();
+            let profiles = store.as_ref().and_then(|store| {
+                ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(store).ok()
+            });
+            match aerocloud_profile_named(profiles.as_deref().unwrap_or_default(), profile) {
+                Ok(Some(chosen)) => {
+                    let field = |key: &str| {
+                        let value = chosen.get(key).and_then(|v| v.as_str());
+                        value.map(str::to_string)
+                    };
+                    new_pair.server_profile = field("name").unwrap_or_default();
+                    new_pair.server_profile_id = field("id");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    print_error(format, &e, 5);
+                    return 5;
+                }
+            }
+            // The account is known without the vault, the profile's id is not.
+            if let Err(e) = ftp_client_gui_lib::cloud_account::bind_pair_to_active(
+                store.as_ref(),
+                &mut new_pair,
+            ) {
+                print_error(format, &e, 5);
+                return 5;
+            }
+            if let Some(store) = store {
                 ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
                     &store,
                     &mut new_pair,
@@ -17571,18 +17625,41 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             }
         }
         PairCommands::Enable { id } | PairCommands::Disable { id } => {
+            use ftp_client_gui_lib::cloud_account;
             let enable = matches!(command, PairCommands::Enable { .. });
+            // A pair saved before accounts were recorded, whose account could
+            // not be told, is of the account that turns it on. The vault is
+            // opened for such a pair only.
+            let off = match cloud_pairs::load_cloud_pairs_config_strict() {
+                Ok(list) => list.pairs.into_iter().find(|p| p.id == *id && !p.enabled),
+                Err(e) => {
+                    print_error(format, &e, 11);
+                    return 11;
+                }
+            };
+            let mut claimed = None;
+            if let Some(pair) =
+                off.filter(|pair| enable && cloud_account::needs_vault_to_tell(pair))
+            {
+                let store = match open_vault(cli) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        print_error(format, &e, 5);
+                        return 5;
+                    }
+                };
+                claimed = match cloud_account::claim_pair_turned_on(&store, &pair).await {
+                    Ok(bound) => bound.map(|bound| (pair, bound)),
+                    Err(e) => {
+                        print_error(format, &cloud_account::cli_text(&e), 5);
+                        return 5;
+                    }
+                };
+            }
             // Read, changed and written under the pairs write lock, on the
             // list as it is at the write.
-            let found = cloud_pairs::with_cloud_pairs_mut(|stored| {
-                Ok(match stored.pairs.iter_mut().find(|p| p.id == *id) {
-                    Some(p) => {
-                        p.enabled = enable;
-                        true
-                    }
-                    None => false,
-                })
-            });
+            let claimed = claimed.as_ref().map(|(pair, bound)| (pair, bound));
+            let found = cloud_account::set_pair_enabled(id, enable, claimed);
             match found {
                 Err(e) => {
                     print_error(format, &e, 11);
@@ -17615,7 +17692,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             };
 
             // A pause in the app from here on stops this command.
-            let paused = cloud_pairs::is_paused();
+            let pause = cloud_pairs::current_pause();
 
             // Vault open once for all pairs in this invocation (crypt wrap).
             let store = match open_vault(cli) {
@@ -17678,7 +17755,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                let stop = cloud_pairs::stop_with_pair(pair.clone(), paused);
+                let stop = cloud_pairs::stop_with_pair(pair.clone(), pause.clone());
                 if stop() {
                     // Said in the result too: a script must not read it as synced.
                     total.errors.push(format!(
@@ -17715,6 +17792,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                         }
                     }
                     Err(e) => {
+                        let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
                         total.errors.push(format!("{}: {}", pair.id, e));
                     }
                 }
@@ -30664,11 +30742,17 @@ fn cmd_proton_mode_switch(
         return 0;
     }
 
-    let busy = switch::cli_aerocloud_refusal(&source);
-    let plan = match switch::plan(&source, to, busy) {
+    // The account the profile was read from, which `--user` chooses: its
+    // AeroCloud folders are the ones the switch is about.
+    let mut targets = switch::DiskTargets {
+        store: &store,
+        user_id: Some(target.id),
+    };
+    let busy = switch::cli_aerocloud_refusal(&source, &targets);
+    let plan = match switch::plan(&source, to, busy, &targets) {
         Ok(plan) => plan,
         Err(e) => {
-            print_error(format, &e, 5);
+            print_error(format, &ftp_client_gui_lib::cloud_account::cli_text(&e), 5);
             return 5;
         }
     };
@@ -30701,14 +30785,11 @@ fn cmd_proton_mode_switch(
             }
         }
     }
-    let mut targets = switch::DiskTargets {
-        store: &store,
-        user_id: Some(target.id),
-    };
-    let busy = switch::cli_aerocloud_refusal(&source);
+    let busy = switch::cli_aerocloud_refusal(&source, &targets);
     let plan = match switch::apply(&source, to, busy, &mut targets) {
         Ok(plan) => plan,
         Err(e) => {
+            let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
             print_error(format, &format!("switch refused: {e}"), 5);
             return 5;
         }
@@ -34680,6 +34761,54 @@ async fn create_and_connect_verified(
     connect_verified_profile(url, cli, format, true, profile, account)
         .await
         .map(|(provider, base, _)| (provider, base))
+}
+
+/// The saved profile of a mount that records its account (`mount --account`),
+/// matched once, with the account its list was read under: that account is the
+/// one the mount must be of, not the active one, which `--user` does not
+/// change and which can change before the connect. `None` for a mount that
+/// records none, or that names no saved profile.
+fn saved_profile_of_mount(
+    recorded: Option<&str>,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<Option<(serde_json::Value, i64)>, i32> {
+    use ftp_client_gui_lib::cloud_account::refuse_mount_of_another_account;
+    let refused = |e: String| {
+        print_error(format, &e, 5);
+        5
+    };
+    if recorded.is_none() {
+        return Ok(None);
+    }
+    // Said before the profile is looked up in a list that may not have it.
+    if cli.user.is_none() {
+        refuse_mount_of_another_account(recorded, None).map_err(refused)?;
+    }
+    let Some(name) = cli.profile.as_deref() else {
+        return Ok(None);
+    };
+    let (_, profile, account) = match_saved_profile_for_connect(name, cli, format)?;
+    let account = verified_list_account(account).map_err(refused)?;
+    refuse_mount_of_another_account(recorded, Some(account)).map_err(refused)?;
+    Ok(Some((profile, account)))
+}
+
+/// Connects a mount: to `saved`, the profile [`saved_profile_of_mount`] matched,
+/// or as every other command.
+#[cfg(any(target_os = "linux", windows))]
+async fn connect_mount(
+    url: &str,
+    saved: Option<(serde_json::Value, i64)>,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    match saved {
+        Some((profile, account)) => {
+            create_and_connect_verified(url, cli, format, &profile, account).await
+        }
+        None => create_and_connect(url, cli, format).await,
+    }
 }
 
 async fn connect_verified_profile(
@@ -48467,6 +48596,7 @@ async fn cmd_keystore_import(
             "profile_partition_skipped": outcome.profile_partition_skipped,
             "profile_list_error": outcome.profile_decisions_error,
             "sqlite_dbs_failed": outcome.sqlite_dbs_failed,
+            "sqlite_dbs_not_kept": outcome.sqlite_dbs_not_kept,
         });
         println!("{}", summary);
     } else {
@@ -48502,21 +48632,13 @@ async fn cmd_keystore_import(
         if let Some(e) = &outcome.profile_decisions_error {
             eprintln!("Warning: the server list could not be merged: {e}");
         }
-        if !outcome.sqlite_dbs_failed.is_empty() {
-            eprintln!(
-                "Warning: these databases could not be restored and keep what they held: {}",
-                outcome
-                    .sqlite_dbs_failed
-                    .iter()
-                    .map(|name| sanitize_filename(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        for warning in outcome.database_warnings() {
+            eprintln!("Warning: {}", sanitize_filename(&warning));
         }
         if outcome.requires_restart {
             eprintln!(
-                "Restart AeroFTP before reopening AeroAgent/AeroFile: live SQLite \
-                 connections in the GUI process still reference the old DB files."
+                "Restart AeroFTP before reopening AeroAgent/AeroFile: a running app still \
+                 shows what it loaded before the import."
             );
         }
     }
@@ -61834,6 +61956,30 @@ mod profile_positional_tests {
         Ok(cli)
     }
 
+    /// The app and its autostart entry pass the account of a mount this way.
+    #[test]
+    fn mount_takes_the_account_the_app_passes() {
+        on_big_stack(|| {
+            let cli = parse(&[
+                "aeroftp-cli",
+                "--profile",
+                "nas",
+                "mount",
+                "/mnt/docs",
+                "_",
+                "/",
+                "--account",
+                "0a1b",
+            ])
+            .unwrap_or_else(|_| panic!("the mount command parses"));
+            let Commands::Mount { account, path, .. } = &cli.command else {
+                panic!("a mount");
+            };
+            assert_eq!(account.as_deref(), Some("0a1b"));
+            assert_eq!(path, "/");
+        });
+    }
+
     fn positional_summary(command: &Commands) -> String {
         macro_rules! fields {
             ($($value:expr),* $(,)?) => {
@@ -67332,6 +67478,7 @@ mod fuse_mount {
         allow_other: bool,
         read_only: bool,
         knobs: super::MountKnobs,
+        saved: Option<(serde_json::Value, i64)>,
         cli: &Cli,
         format: OutputFormat,
     ) -> i32 {
@@ -67365,7 +67512,7 @@ mod fuse_mount {
             }
         }
 
-        let (provider, initial_path) = match create_and_connect(url, cli, format).await {
+        let (provider, initial_path) = match connect_mount(url, saved, cli, format).await {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -67828,6 +67975,7 @@ async fn cmd_mount_windows(
     drive_letter: &str,
     path: &str,
     read_only: bool,
+    saved: Option<(serde_json::Value, i64)>,
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
@@ -67883,7 +68031,7 @@ async fn cmd_mount_windows(
     }
 
     // Connect provider first
-    let (provider, initial_path) = match create_and_connect(url, cli, format).await {
+    let (provider, initial_path) = match connect_mount(url, saved, cli, format).await {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -86486,8 +86634,13 @@ async fn main() {
             write_back_cache,
             cache_mode,
             fuse_threads,
+            account,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
+            let saved = match saved_profile_of_mount(account.as_deref(), &cli, format) {
+                Ok(saved) => saved,
+                Err(code) => std::process::exit(code),
+            };
             // KE-C2: parse the optional duration / size knobs once, up
             // front. A `None` value falls back to the cache_ttl-derived
             // legacy behaviour inside `AeroFuseFs::new`. We bail out of
@@ -86543,6 +86696,7 @@ async fn main() {
                     *allow_other,
                     *read_only,
                     mount_knobs,
+                    saved,
                     &cli,
                     format,
                 )
@@ -86551,11 +86705,11 @@ async fn main() {
             #[cfg(windows)]
             {
                 let _ = mount_knobs; // accepted but inert on Windows for now
-                cmd_mount_windows(u, mountpoint, p, *read_only, &cli, format).await
+                cmd_mount_windows(u, mountpoint, p, *read_only, saved, &cli, format).await
             }
             #[cfg(not(any(target_os = "linux", windows)))]
             {
-                let _ = mount_knobs;
+                let _ = (mount_knobs, saved);
                 print_error(format, "Mount is not supported on this platform", 7);
                 7
             }
@@ -90977,6 +91131,33 @@ mod tests {
         }
     }
 
+    /// `aerocloud set --profile` binds the profile with the vault it found it
+    /// in: the account that became active meanwhile is not given the profile
+    /// of the one before.
+    #[test]
+    fn aerocloud_set_binds_the_profile_with_the_open_vault() {
+        let source = include_str!("aeroftp_cli.rs");
+        let start = source.find("async fn cmd_aerocloud(").unwrap();
+        let end = source.find("async fn cmd_aerocloud_pair(").unwrap();
+        let set: String = source[start..end].split_whitespace().collect();
+        assert!(set.contains("cloud_account::bind_to_active(store.as_ref(),&mutconfig)"));
+    }
+
+    #[test]
+    fn an_aerocloud_profile_is_named_by_its_id_or_by_a_name_no_other_has() {
+        let profiles = [("a", "nas"), ("b", "nas"), ("c", "mine"), ("nas-2", "b")]
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name}));
+        let id = |wanted: &str| {
+            aerocloud_profile_named(&profiles, wanted)
+                .map(|p| p.map(|p| p["id"].as_str().unwrap().to_string()))
+        };
+        assert_eq!(id("b"), Ok(Some("b".to_string())), "an id before a name");
+        assert_eq!(id("mine"), Ok(Some("c".to_string())));
+        assert_eq!(id("gone"), Ok(None));
+        let shared = id("nas").unwrap_err();
+        assert!(shared.contains("pass the profile id"), "{shared}");
+    }
+
     #[test]
     fn aerocloud_direction_maps_cli_to_serde() {
         use ftp_client_gui_lib::sync::CompareDirection;
@@ -95179,6 +95360,61 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::an_invalid_cutoff_is_refused_before_the_dav_settle",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A mount that records its account starts only on that account's profile:
+    /// the one matched in the list the connection reads, which `--user` chooses
+    /// whichever account is active.
+    #[test]
+    fn a_mount_is_checked_against_the_account_its_profile_is_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_MOUNT_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let nas =
+                    |id: &str| serde_json::json!({"id": id, "name": "nas", "protocol": "sftp"});
+                let (owner, other) = two_accounts_one_profile_each(&store, nas("srv_a"));
+                up::cli_replace_server_profiles_for_user(&store, other, &[nas("srv_b")]).unwrap();
+                up::cli_set_active_user(&store, owner).unwrap();
+                let mut entry = ftp_client_gui_lib::cloud_config::CloudConfig::default();
+                ftp_client_gui_lib::cloud_account::bind_to_active(None, &mut entry).unwrap();
+                let recorded = entry.account.expect("the owner's key");
+                let matched = |cli: &Cli, recorded: Option<&str>| {
+                    saved_profile_of_mount(recorded, cli, OutputFormat::Text).map(|saved| {
+                        saved.map(|(p, account)| (p["id"].as_str().unwrap().to_string(), account))
+                    })
+                };
+                let of_owner = Ok(Some(("srv_a".to_string(), owner)));
+
+                cli.profile = Some("nas".to_string());
+                assert_eq!(matched(&cli, None), Ok(None), "no account recorded");
+                assert_eq!(matched(&cli, Some(&recorded)), of_owner);
+
+                cli.user = Some("other".to_string());
+                assert_eq!(matched(&cli, Some(&recorded)), Err(5), "other's nas");
+
+                cli.user = Some(up::cli_get_active_user(&store).unwrap().unwrap().name);
+                up::cli_set_active_user(&store, other).unwrap();
+                assert_eq!(matched(&cli, Some(&recorded)), of_owner, "by --user");
+
+                cli.user = None;
+                unpin_profile_account();
+                assert_eq!(matched(&cli, Some(&recorded)), Err(5), "other is active");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_mount_is_checked_against_the_account_its_profile_is_read_from",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

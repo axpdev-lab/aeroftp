@@ -1486,6 +1486,9 @@ export interface CloudPathPair {
   remote_path: string;
   enabled: boolean;
   server_profile: string;
+  server_profile_id?: string | null;
+  // The account the pair belongs to, set by the backend alone.
+  account?: string | null;
   protocol_type: string;
   connection_params: Record<string, unknown>;
   sync_direction: CloudSyncDirection;

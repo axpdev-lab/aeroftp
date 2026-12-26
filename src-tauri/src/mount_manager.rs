@@ -51,6 +51,11 @@ pub struct MountConfig {
     pub auto_start: bool,
     #[serde(default)]
     pub created_at: String,
+    /// The account whose saved server `profile` names, as
+    /// [`crate::cloud_config::CloudConfig::account`]. `None` for a mount saved
+    /// before accounts were recorded: every account may start it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 fn default_remote_path() -> String {
@@ -1029,17 +1034,68 @@ fn validate_mountpoint(mp: &str) -> Result<(), String> {
     }
 }
 
-/// Save (insert or update) a mount config.
-pub fn upsert_config(config: MountConfig) -> Result<MountConfig, String> {
+/// Save (insert or update) a mount config. A new mount, or one whose server
+/// was chosen by this edit, is of the active account: `server_chosen` says it
+/// when the name is the same, which servers of two accounts can share.
+pub fn upsert_config(config: MountConfig, server_chosen: bool) -> Result<MountConfig, String> {
+    upsert_config_revoking(config, server_chosen, uninstall_autostart)
+}
+
+/// [`upsert_config`], with what removes the login entry of a mount that is
+/// given to another account: it names the account and the server of before. It
+/// goes before the save, so that a removal that fails saves nothing and the
+/// same save can be tried again.
+pub(crate) fn upsert_config_revoking(
+    mut config: MountConfig,
+    server_chosen: bool,
+    revoke: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<MountConfig, String> {
+    config.account = crate::cloud_account::active_account()?;
+    complete_and_validate(&mut config)?;
+    if load_registry().mounts.iter().any(|before| {
+        before.id == config.id
+            && before.auto_start
+            && !keeps_its_account(before, &config, server_chosen)
+            && before.account != config.account
+    }) {
+        revoke(&config.id)?;
+    }
     let store = CredentialStore::from_cache();
-    upsert_config_at(config, &sidecar_path(), store.as_ref())
+    upsert_config_at(config, server_chosen, &sidecar_path(), store.as_ref())
+}
+
+/// Renamed or given other options, a mount still names the same server, of the
+/// account that saved it.
+fn keeps_its_account(before: &MountConfig, config: &MountConfig, server_chosen: bool) -> bool {
+    !server_chosen && before.profile == config.profile
 }
 
 fn upsert_config_at(
     mut config: MountConfig,
+    server_chosen: bool,
     sidecar: &Path,
     store: Option<&CredentialStore>,
 ) -> Result<MountConfig, String> {
+    complete_and_validate(&mut config)?;
+
+    let _guard = MOUNT_REGISTRY_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut registry = load_registry_strict_at(sidecar, store)?;
+    if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
+        if keeps_its_account(slot, &config, server_chosen) {
+            config.account = slot.account.clone();
+        }
+        *slot = config.clone();
+    } else {
+        registry.mounts.push(config.clone());
+    }
+    save_registry_at(&registry, sidecar, store)?;
+    Ok(config)
+}
+
+/// Fill what a draft leaves empty, and refuse what cannot be saved.
+fn complete_and_validate(config: &mut MountConfig) -> Result<(), String> {
     if config.id.trim().is_empty() {
         config.id = uuid::Uuid::new_v4().to_string();
     }
@@ -1063,18 +1119,7 @@ fn upsert_config_at(
     if config.created_at.is_empty() {
         config.created_at = Utc::now().to_rfc3339();
     }
-
-    let _guard = MOUNT_REGISTRY_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut registry = load_registry_strict_at(sidecar, store)?;
-    if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
-        *slot = config.clone();
-    } else {
-        registry.mounts.push(config.clone());
-    }
-    save_registry_at(&registry, sidecar, store)?;
-    Ok(config)
+    Ok(())
 }
 
 /// Outcome of a stop attempt, classified structurally: never by searching the
@@ -1101,6 +1146,11 @@ enum StopOutcome {
 /// that a Lock Now or relock during teardown invalidates the pending delete
 /// instead of writing with a stale cached key (7AWzYH).
 pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
+    // Before the teardown, which would stop the other account's mount; again
+    // under the write lock, before the registry is saved.
+    if let Some(cfg) = load_registry().mounts.iter().find(|m| m.id == id) {
+        crate::cloud_account::refuse_delete_of_another_account(cfg.account.as_deref())?;
+    }
     let initial_gen = CredentialStore::cache_generation();
     let autostart_action = stop_and_delete_config_with(
         id,
@@ -1197,6 +1247,7 @@ where
         .find(|m| m.id == id)
         .cloned()
         .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    crate::cloud_account::refuse_delete_of_another_account(deleted_cfg.account.as_deref())?;
     registry.mounts.retain(|m| m.id != id);
     let installed_legacy = read_installed_legacy_autostart_unit(id);
     let autostart_action = plan_autostart_cleanup_on_delete(
@@ -1311,19 +1362,24 @@ pub fn pick_free_drive_letter() -> Result<String, String> {
     Err("pick_free_drive_letter is only meaningful on Windows".to_string())
 }
 
+/// The saved mount `id`, refused when it belongs to another account.
+pub(crate) fn config_to_start(id: &str) -> Result<MountConfig, String> {
+    let cfg = load_registry()
+        .mounts
+        .into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    crate::cloud_account::refuse_mount_of_another_account(cfg.account.as_deref(), None)?;
+    Ok(cfg)
+}
+
 /// Spawn a mount via the bundled `aeroftp-cli mount` subcommand.
 pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is quitting".to_string());
     }
     let config_rev = delete_rev_for(id);
-    let registry = load_registry();
-    let cfg = registry
-        .mounts
-        .iter()
-        .find(|m| m.id == id)
-        .cloned()
-        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    let cfg = config_to_start(id)?;
 
     // Reserve startup BEFORE spawning so a stale start (after delete committed)
     // is rejected before the child can map a Windows drive letter, and any
@@ -1405,6 +1461,9 @@ fn build_mount_command(cli_path: &Path, cfg: &MountConfig) -> tokio::process::Co
         .arg(cfg.cache_ttl.to_string());
     if cfg.read_only {
         cmd.arg("--read-only");
+    }
+    if let Some(account) = &cfg.account {
+        cmd.arg("--account").arg(account);
     }
     #[cfg(not(windows))]
     if cfg.allow_other {
@@ -2238,21 +2297,73 @@ async fn stop_all_with_starting_wait(
 /// Master-password vault mode is incompatible with unattended autostart since
 /// the daemon cannot prompt for a password. The caller must surface this to
 /// the user via [`autostart_blocked_reason`].
-pub fn install_autostart(id: &str) -> Result<(), String> {
-    let registry = load_registry();
-    let cfg = registry
-        .mounts
-        .iter()
-        .find(|m| m.id == id)
-        .cloned()
-        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+///
+/// `start_now` also starts the mount where the system can (Linux). Without it
+/// an entry already there is only rewritten: a mount that is running keeps
+/// running as it is, one that is stopped stays stopped, and the new settings
+/// count from the next start.
+pub fn install_autostart(id: &str, start_now: bool) -> Result<(), String> {
+    let cfg = config_to_start(id)?;
 
     if let Some(reason) = autostart_blocked_reason() {
         return Err(reason);
     }
 
     let cli = locate_cli()?;
-    install_autostart_platform(&cli, &cfg)
+    install_autostart_with(
+        &cfg,
+        &load_registry().mounts,
+        read_installed_legacy_autostart_unit(id).as_deref(),
+        start_now,
+        uninstall_autostart_slot_platform,
+        |mount, start| install_autostart_platform(&cli, mount, start),
+    )
+}
+
+/// Install the entry of `cfg` in its own slot, and take away the one an older
+/// release left for it in the slot shared by the ids that look alike: it would
+/// still start the mount as it was before the edit. `legacy_unit` is the entry
+/// in that slot, where the system lets it be read. One of another of `mounts`
+/// stays; one that names none of them as they are now is written again for the
+/// other mount that starts at login from that slot.
+fn install_autostart_with(
+    cfg: &MountConfig,
+    mounts: &[MountConfig],
+    legacy_unit: Option<&str>,
+    start_now: bool,
+    remove_slot: impl FnOnce(&str, bool) -> Result<(), String>,
+    install: impl Fn(&MountConfig, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let legacy_slot = legacy_autostart_slot_key(&cfg.id);
+    if unique_autostart_slot_key(&cfg.id) != legacy_slot {
+        let others: Vec<&MountConfig> = mounts.iter().filter(|m| m.id != cfg.id).collect();
+        let sharing = others
+            .iter()
+            .find(|m| m.auto_start && legacy_autostart_slot_key(&m.id) == legacy_slot);
+        let kept = match legacy_unit {
+            Some(unit) => legacy_unit_is_of_one_of(unit, &others),
+            None => sharing.is_some(),
+        };
+        if !kept {
+            // A mount that is running runs on, as when its entry is rewritten.
+            remove_slot(&legacy_slot, start_now)?;
+            if let Some(other) = sharing {
+                install(other, false)?;
+            }
+        }
+    }
+    install(cfg, start_now)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn legacy_unit_is_of_one_of(unit: &str, mounts: &[&MountConfig]) -> bool {
+    autostart_unit_owner_id(unit, mounts).is_some_and(|id| mounts.iter().any(|m| m.id == id))
+}
+
+/// Only Linux reads the entry back.
+#[cfg(not(any(target_os = "linux", test)))]
+fn legacy_unit_is_of_one_of(_unit: &str, _mounts: &[&MountConfig]) -> bool {
+    false
 }
 
 fn read_installed_legacy_autostart_unit(id: &str) -> Option<String> {
@@ -2275,10 +2386,12 @@ fn apply_autostart_delete_action(deleted_id: &str, action: AutostartDeleteAction
             remove_legacy,
         } => {
             if remove_unique {
-                let _ = uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id), true);
             }
             if remove_legacy {
-                let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id), true);
             }
         }
         AutostartDeleteAction::ReplaceLegacyWith {
@@ -2286,13 +2399,14 @@ fn apply_autostart_delete_action(deleted_id: &str, action: AutostartDeleteAction
             replacement,
         } => {
             if remove_unique {
-                let _ = uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id));
+                let _ =
+                    uninstall_autostart_slot_platform(&unique_autostart_slot_key(deleted_id), true);
             }
             // Replace the shared legacy unit with the surviving mount so the
             // deleted mount's folder is never mounted at next login (7AbgmR).
-            let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id));
+            let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id), true);
             if let Ok(cli) = locate_cli() {
-                let _ = install_autostart_platform(&cli, &replacement);
+                let _ = install_autostart_platform(&cli, &replacement, true);
             }
         }
     }
@@ -2306,7 +2420,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
     let unique_slot = unique_autostart_slot_key(id);
     let legacy_slot = legacy_autostart_slot_key(id);
     if unique_slot != legacy_slot {
-        uninstall_autostart_slot_platform(&unique_slot)?;
+        uninstall_autostart_slot_platform(&unique_slot, true)?;
     }
     let registry = load_registry();
     let colliding_survivor = registry
@@ -2323,9 +2437,9 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
             let owned_by_survivor = autostart_unit_owner_id(&contents, &candidates)
                 .is_some_and(|owner| owner != id && registry.mounts.iter().any(|m| m.id == owner));
             if !owned_by_survivor {
-                let _ = uninstall_autostart_slot_platform(&legacy_slot);
+                let _ = uninstall_autostart_slot_platform(&legacy_slot, true);
                 if let Ok(cli) = locate_cli() {
-                    let _ = install_autostart_platform(&cli, survivor);
+                    let _ = install_autostart_platform(&cli, survivor, true);
                 }
             }
         }
@@ -2333,7 +2447,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
         let _ = survivor;
         return Ok(());
     }
-    uninstall_autostart_slot_platform(&legacy_slot)
+    uninstall_autostart_slot_platform(&legacy_slot, true)
 }
 
 /// Returns Some(reason) if autostart cannot be installed in the current
@@ -2381,6 +2495,9 @@ fn render_systemd_unit(cli: &std::path::Path, cfg: &MountConfig) -> String {
     if cfg.allow_other {
         exec.push_str(" --allow-other");
     }
+    if let Some(account) = &cfg.account {
+        exec.push_str(&format!(" --account {}", shell_escape_autostart(account)));
+    }
     format!(
         "[Unit]\n\
          # AeroFTP-Mount-ID: {id}\n\
@@ -2403,7 +2520,11 @@ fn render_systemd_unit(cli: &std::path::Path, cfg: &MountConfig) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    cli: &std::path::Path,
+    cfg: &MountConfig,
+    start_now: bool,
+) -> Result<(), String> {
     let slot = unique_autostart_slot_key(&cfg.id);
     let path = unit_path_for_slot(&slot);
     let unit = render_systemd_unit(cli, cfg);
@@ -2414,19 +2535,27 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     std::fs::write(&path, unit).map_err(|e| format!("Cannot write systemd unit: {}", e))?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&[
-        "--user",
-        "enable",
-        "--now",
-        &format!("aeroftp-mount-{}.service", slot),
-    ])?;
-    Ok(())
+    let unit_name = format!("aeroftp-mount-{}.service", slot);
+    run_systemctl(&systemd_args("enable", &unit_name, start_now))
 }
 
+/// `enable` with `--now` starts a unit that is stopped, and leaves a running
+/// one as it is; `disable` without it lets a running one run on.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_args<'a>(verb: &'a str, unit_name: &'a str, now: bool) -> Vec<&'a str> {
+    let mut args = vec!["--user", verb];
+    if now {
+        args.push("--now");
+    }
+    args.push(unit_name);
+    args
+}
+
+/// Remove the entry in `slot`; `stop` also stops the mount it started.
 #[cfg(target_os = "linux")]
-fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(slot: &str, stop: bool) -> Result<(), String> {
     let unit_name = format!("aeroftp-mount-{}.service", slot);
-    let _ = run_systemctl(&["--user", "disable", "--now", &unit_name]);
+    let _ = run_systemctl(&systemd_args("disable", &unit_name, stop));
     let path = unit_path_for_slot(slot);
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| format!("Cannot remove systemd unit: {}", e))?;
@@ -2484,7 +2613,11 @@ pub(crate) fn autostart_cli_display(
 }
 
 #[cfg(windows)]
-fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    cli: &std::path::Path,
+    cfg: &MountConfig,
+    _start_now: bool,
+) -> Result<(), String> {
     // Defense-in-depth: `upsert_config` already rejects shell-metachars in
     // these fields via `validate_no_shell_specials`. Strip any `"` that
     // somehow survives the validation gate (rather than re-emit it into
@@ -2505,6 +2638,9 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     if cfg.read_only {
         tr.push_str(" --read-only");
     }
+    if let Some(account) = &cfg.account {
+        tr.push_str(&format!(" --account \"{}\"", account.replace('"', "")));
+    }
     let task = task_name_for_slot(&unique_autostart_slot_key(&cfg.id));
     // #351: hidden_command avoids a console window flash on Windows.
     let output = crate::hidden_command("schtasks")
@@ -2523,7 +2659,7 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
 }
 
 #[cfg(windows)]
-fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(slot: &str, _stop: bool) -> Result<(), String> {
     let task = task_name_for_slot(slot);
     // #351: hidden_command avoids a console window flash on Windows.
     let _ = crate::hidden_command("schtasks")
@@ -2533,12 +2669,16 @@ fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn install_autostart_platform(_cli: &std::path::Path, _cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    _cli: &std::path::Path,
+    _cfg: &MountConfig,
+    _start_now: bool,
+) -> Result<(), String> {
     Err("Autostart is not supported on this platform yet".to_string())
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn uninstall_autostart_slot_platform(_slot: &str) -> Result<(), String> {
+fn uninstall_autostart_slot_platform(_slot: &str, _stop: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -2576,6 +2716,88 @@ mod tests {
     /// Serialize tests that touch global `ACTIVE`, `STOPPING`, or `stop_all()`
     /// so parallel `cargo test` runs never interfere with each other's mounts.
     static TEST_ACTIVE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
+    /// A login entry written before each mount had a slot of its own is taken
+    /// away when the mount gets its new one: it would start the mount as it was
+    /// before the edit. The entry of another mount in that slot is not.
+    #[test]
+    fn a_new_login_entry_takes_away_the_one_of_an_older_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = |id: &str, remote: &str| MountConfig {
+            auto_start: true,
+            remote_path: remote.to_string(),
+            ..test_mount(id, dir.path())
+        };
+        let old_unit = |of: &MountConfig| {
+            render_systemd_unit(std::path::Path::new("/usr/bin/aeroftp-cli"), of)
+                .lines()
+                .filter(|line| !line.starts_with("# AeroFTP-Mount-ID:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let edited = mount("my.docs", "/new");
+        let before = old_unit(&mount("my.docs", "/old"));
+        let other = mount("my_docs", "/other");
+        let others_unit = old_unit(&other);
+        let both = [edited.clone(), other.clone()];
+        let done = |mounts: &[MountConfig], unit: Option<&str>, start_now: bool| {
+            let steps = std::cell::RefCell::new(Vec::new());
+            install_autostart_with(
+                &edited,
+                mounts,
+                unit,
+                start_now,
+                |slot, stop| {
+                    steps.borrow_mut().push(format!("remove {slot} {stop}"));
+                    Ok(())
+                },
+                |of, start| {
+                    steps
+                        .borrow_mut()
+                        .push(format!("install {} {start}", of.id));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            steps.into_inner()
+        };
+        let alone = &both[..1];
+        assert_eq!(
+            done(alone, Some(&before), false),
+            ["remove my_docs false", "install my.docs false"]
+        );
+        assert_eq!(
+            done(alone, None, true),
+            ["remove my_docs true", "install my.docs true"],
+            "a system that does not say what the entry starts"
+        );
+        for kept in [Some(others_unit.as_str()), None] {
+            assert_eq!(done(&both, kept, false), ["install my.docs false"]);
+        }
+        assert_eq!(
+            done(&both, Some(&before), false),
+            [
+                "remove my_docs false",
+                "install my_docs false",
+                "install my.docs false"
+            ],
+            "the slot goes back to the mount named so"
+        );
+        // An id that is its own slot has nothing left elsewhere.
+        assert_eq!(unique_autostart_slot_key(&other.id), "my_docs");
+    }
+
+    #[test]
+    fn a_rewritten_login_entry_does_not_start_the_mount() {
+        assert_eq!(
+            systemd_args("enable", "m.service", false),
+            ["--user", "enable", "m.service"]
+        );
+        assert_eq!(
+            systemd_args("enable", "m.service", true),
+            ["--user", "enable", "--now", "m.service"]
+        );
+    }
 
     #[test]
     fn packaged_autostart_uses_the_windowsapps_alias() {
@@ -2785,7 +3007,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sidecar = dir.path().join("mounts.json");
         let cfg = test_mount("t-del", dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
         assert!(load_registry_strict_at(&sidecar, None)
             .unwrap()
             .mounts
@@ -2816,7 +3038,7 @@ mod tests {
         // An id that would fool a substring match on "is not running".
         let id = "backup is not running";
         let cfg = test_mount(id, dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
 
         TEST_STOP_OUTCOME
             .lock()
@@ -2865,7 +3087,7 @@ mod tests {
         let sidecar = dir.path().join("mounts.json");
         let id = "t-pending-stop";
         let cfg = test_mount(id, dir.path());
-        upsert_config_at(cfg, &sidecar, None).unwrap();
+        upsert_config_at(cfg, false, &sidecar, None).unwrap();
 
         #[cfg(unix)]
         let child = tokio::process::Command::new("sleep")
@@ -2991,7 +3213,7 @@ mod tests {
         let bytes = b"{ not json".as_slice();
         std::fs::write(&path, bytes).unwrap();
 
-        let err = upsert_config_at(test_mount("m1", data.path()), &path, None).unwrap_err();
+        let err = upsert_config_at(test_mount("m1", data.path()), false, &path, None).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
@@ -3093,6 +3315,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         })
         .unwrap();
@@ -3181,6 +3404,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         }
     }
 
@@ -3210,7 +3434,7 @@ mod tests {
         };
 
         let mount = test_mount("m1", data.path());
-        let err = upsert_config_at(mount, &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(mount, false, &sidecar, Some(&store)).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         untouched();
 
@@ -3256,8 +3480,8 @@ mod tests {
             assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
         };
 
-        let err =
-            upsert_config_at(test_mount("m1", data.path()), &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(test_mount("m1", data.path()), false, &sidecar, Some(&store))
+            .unwrap_err();
         assert!(err.contains("vault read"), "{err}");
         untouched();
 
@@ -3290,7 +3514,7 @@ mod tests {
         )
         .unwrap();
 
-        upsert_config_at(test_mount("m1", data.path()), &sidecar, Some(&store)).unwrap();
+        upsert_config_at(test_mount("m1", data.path()), false, &sidecar, Some(&store)).unwrap();
         let in_vault = registry_from_vault_store(&store).unwrap();
         assert_eq!(in_vault.mounts.len(), 1);
 
@@ -3334,6 +3558,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         };
         let data = tempfile::tempdir().unwrap();
@@ -3428,7 +3653,7 @@ mod tests {
         }
         let mut changed = mount;
         changed.remote_path = "/new".into();
-        assert!(upsert_config_at(changed, &sidecar, Some(&store)).is_err());
+        assert!(upsert_config_at(changed, false, &sidecar, Some(&store)).is_err());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(
@@ -3489,6 +3714,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         };
         let data = tempfile::tempdir().unwrap();
@@ -3502,7 +3728,7 @@ mod tests {
             profile: "p1".into(),
             ..test_mount("", data.path())
         };
-        let err = upsert_config_at(config.clone(), &sidecar, Some(&store)).unwrap_err();
+        let err = upsert_config_at(config.clone(), false, &sidecar, Some(&store)).unwrap_err();
         assert!(err.contains("Mount registry write"), "{err}");
         // The vault entry is byte-identical: nothing was committed.
         assert_eq!(store.get(VAULT_REGISTRY_KEY).unwrap(), before);
@@ -3510,7 +3736,7 @@ mod tests {
         // Retry after removing the obstacle: exactly m0 + the new mount.
         std::fs::remove_dir(sidecar.with_extension("tmp")).unwrap();
         config.id = String::new();
-        upsert_config_at(config, &sidecar, Some(&store)).unwrap();
+        upsert_config_at(config, false, &sidecar, Some(&store)).unwrap();
         let after = registry_from_vault_store(&store).unwrap();
         assert_eq!(after.mounts.len(), 2, "{:?}", after.mounts);
         assert!(after.mounts.iter().any(|m| m.id == "m0"));
@@ -3579,7 +3805,7 @@ mod tests {
                         profile: format!("p{i}"),
                         ..test_mount(&format!("m{i}"), &dir)
                     };
-                    upsert_config_at(config, &sidecar, None)
+                    upsert_config_at(config, false, &sidecar, None)
                 }));
             }
             for handle in handles {
@@ -4011,8 +4237,8 @@ mod tests {
         let sidecar = dir.path().join("mounts.json");
         let id = "t-pending-unmap-retry";
         let stopped_id = "t-unrelated-stopped";
-        upsert_config_at(test_mount(id, dir.path()), &sidecar, None).unwrap();
-        upsert_config_at(test_mount(stopped_id, dir.path()), &sidecar, None).unwrap();
+        upsert_config_at(test_mount(id, dir.path()), false, &sidecar, None).unwrap();
+        upsert_config_at(test_mount(stopped_id, dir.path()), false, &sidecar, None).unwrap();
 
         // 1) Deleting an unrelated stopped mount must never run unmap even if
         // TEST_UNMAP_FAIL would fail for its id (7AXqTx).
@@ -4426,6 +4652,7 @@ mod tests {
             allow_other: false,
             auto_start,
             created_at: String::new(),
+            account: None,
         };
         save_to_sidecar_at(
             &MountRegistry {
@@ -4826,6 +5053,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let registry = MountRegistry {
             storage_mode: StorageMode::Sidecar,
@@ -4905,6 +5133,33 @@ mod tests {
             .remove(id);
     }
 
+    /// The mount process and the autostart entry are told the account of the
+    /// mount, because the CLI reads the servers of whoever is active when it
+    /// starts. A mount saved before accounts were recorded tells nothing.
+    #[test]
+    fn a_mount_command_names_the_account_of_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = test_mount("m1", dir.path());
+        let of_an_account = MountConfig {
+            account: Some("0a1b".to_string()),
+            ..old.clone()
+        };
+        let cli = Path::new("/usr/bin/aeroftp-cli");
+        let args = |cfg: &MountConfig| -> Vec<String> {
+            let command = build_mount_command(cli, cfg);
+            let args = command.as_std().get_args();
+            args.map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        assert!(args(&of_an_account).ends_with(&["--account".to_string(), "0a1b".to_string()]));
+        assert!(!args(&old).contains(&"--account".to_string()));
+        let unit = render_systemd_unit(cli, &of_an_account);
+        let exec = unit.lines().find(|line| line.starts_with("ExecStart="));
+        let exec = exec.expect("setup: the unit starts something");
+        assert!(exec.contains(" --account "), "{exec}");
+        assert!(exec.contains("0a1b"), "{exec}");
+        assert!(!render_systemd_unit(cli, &old).contains("--account"));
+    }
+
     /// Greptile #1685 (7AZ4uh): `build_mount_command` enables the dedicated
     /// share-report channel independent of CLI quiet/json defaults, the parser
     /// accepts the machine marker while rejecting non-loopback URLs, and
@@ -4923,6 +5178,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let cmd = build_mount_command(Path::new("aeroftp-cli"), &cfg);
         let has_share_env = cmd.as_std().get_envs().any(|(k, v)| {
@@ -5183,6 +5439,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         // Sanity: the three sanitized fields never produce a `"` in the
         // composed /TR string. Re-do the composition manually since the
@@ -5216,6 +5473,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         save_to_sidecar_at(
             &MountRegistry {
@@ -5286,6 +5544,42 @@ mod tests {
         assert!(!STARTING.lock().unwrap().contains(id));
     }
 
+    /// The mount of another account is not even stopped. The active account can
+    /// also change while a mount is being stopped: the registry is not saved
+    /// without it then.
+    #[test]
+    fn a_delete_checks_the_account_again_before_it_saves() {
+        use crate::cloud_account::{tests::Bench, DELETE_OF_ANOTHER_ACCOUNT};
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let _active_test = TEST_ACTIVE_LOCK.lock().await;
+            let bench = Bench::new().await;
+            let id = "t-delete-of-another-account";
+            let dir = tempfile::tempdir().unwrap();
+            let sidecar = dir.path().join("mounts.json");
+            let mut mount = test_mount(id, dir.path());
+            mount.account = bench.key(bench.first);
+            upsert_config_at(mount, false, &sidecar, None).unwrap();
+            let delete = || stop_and_delete_config_with(id, &sidecar, None, || (None, 0), false);
+
+            bench.activate(bench.second);
+            assert_eq!(delete().await.unwrap_err(), DELETE_OF_ANOTHER_ACCOUNT);
+            let saved = || load_from_sidecar_strict_at(&sidecar).unwrap().mounts;
+            assert_eq!(saved().len(), 1);
+            bench.activate(bench.first);
+            delete().await.unwrap();
+            assert!(saved().is_empty());
+
+            upsert_config(test_mount(id, dir.path()), false).unwrap();
+            bench.activate(bench.second);
+            let forced = || TEST_STOP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner());
+            forced().insert(id.to_string(), StopOutcome::Failed("stopped".to_string()));
+            let refused = stop_and_delete_config(id).await.unwrap_err();
+            let untouched = forced().remove(id).is_some();
+            assert_eq!(refused, DELETE_OF_ANOTHER_ACCOUNT);
+            assert!(untouched, "nothing was stopped");
+        });
+    }
+
     #[tokio::test]
     async fn start_refuses_reserved_delete_while_teardown_waits_for_active() {
         let _serial = TEST_ACTIVE_LOCK.lock().await;
@@ -5305,6 +5599,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             };
             let unchanged = config(unchanged_id);
             save_to_sidecar_at(
@@ -5426,6 +5721,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let registry = MountRegistry {
             storage_mode: StorageMode::Sidecar,

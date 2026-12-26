@@ -3692,6 +3692,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                                                             // #347: the import succeeded, the decisions did not.
                                                                             profileDecisionsError?: string;
                                                                             sqliteDbsFailed?: string[];
+                                                                            sqliteDbsNotKept?: { name: string; detail: string }[];
                                                                             // Restored profiles whose security-relaxing options were put back to safe.
                                                                             securityReset?: { name: string; keys: string[] }[];
                                                                             securityResetFailed?: number;

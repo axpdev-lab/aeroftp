@@ -28,6 +28,7 @@ import {
     type UserUnlockStatus,
 } from '../utils/userPartitions';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
+import { mapUserPartitionError } from '../utils/userPartitionErrors';
 import { useTranslation } from '../i18n';
 
 interface UserDropdownProps {
@@ -112,6 +113,8 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
     }, [isOpen]);
 
     if (!isAvailable) return null;
+
+    const errorText = error ? mapUserPartitionError(error, t) : '';
 
     const hasUsers = users.length > 0;
     const activeUser = hasUsers
@@ -215,9 +218,9 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
                                 <Users size={14} className="text-[var(--color-text-secondary)]" />
                                 {t('manageUsers.dropdown.users')}
                             </div>
-                            {error && (
+                            {errorText && (
                                 <div className="mt-1 rounded-md bg-red-500/10 px-2 py-1 text-[11px] text-red-500">
-                                    {error}
+                                    {errorText}
                                 </div>
                             )}
                         </div>
@@ -335,9 +338,9 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
                                 <X size={16} />
                             </button>
                         </div>
-                        {error && (
+                        {errorText && (
                             <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
-                                {error}
+                                {errorText}
                             </div>
                         )}
                         <div className="relative">
