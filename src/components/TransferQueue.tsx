@@ -858,8 +858,8 @@ export const useTransferQueue = () => {
         return next;
     }, []);
     // The account in the window: `undefined` while it is not known, and then
-    // nobody's rows show. `rowAccountRef` stays on the last one known, so what
-    // its running transfers add during a switch does not pass to the next.
+    // only the rows queued meanwhile show. They are of the account that comes
+    // next: a transfer of the previous one names it in each row it adds.
     const [account, setAccountState] = useState<number | null | undefined>(undefined);
     const accountRef = useRef<number | null | undefined>(undefined);
     const rowAccountRef = useRef<number | null | undefined>(undefined);
@@ -868,17 +868,23 @@ export const useTransferQueue = () => {
 
     const setAccount = useCallback((next: number | null | undefined) => {
         accountRef.current = next;
+        rowAccountRef.current = next;
         setAccountState(next);
         if (next === undefined) return;
-        rowAccountRef.current = next;
         // Queued before the first account was known: they are its own.
         setItems(prev => prev.some(item => item.account === undefined)
             ? prev.map(item => item.account === undefined ? { ...item, account: next } : item)
             : prev);
     }, [setItems]);
 
+    /** The first account was created: the rows of nobody are its own. */
+    const adoptLocalRows = useCallback((owner: number) => {
+        setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
+    }, [setItems]);
+
+    // Nor does a batch that started before the first account add rows of nobody.
     const withAccount = (options?: AddItemOptions): AddItemOptions =>
-        ({ ...options, account: options?.account === undefined ? rowAccountRef.current : options.account });
+        ({ ...options, account: options?.account ?? rowAccountRef.current });
 
     /** Apply `change`, which keeps every row, to the account's rows alone. */
     const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[]) => {
@@ -1123,6 +1129,7 @@ export const useTransferQueue = () => {
         visibleItems,
         account,
         setAccount,
+        adoptLocalRows,
         /** The account a transfer that starts now is for. Read when asked, not
          *  when this object was made. */
         get rowAccount() { return rowAccountRef.current; },

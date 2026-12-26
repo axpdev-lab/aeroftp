@@ -25710,23 +25710,27 @@ fn clear_all_journals_cmd_blocking() -> Result<u32, String> {
 #[tauri::command]
 async fn save_transfer_queue_journal_cmd(
     account: Option<i64>,
+    created: Option<i64>,
     entries: Vec<transfer_queue_journal::TransferQueueJournalEntry>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || save_transfer_queue_journal_cmd_blocking(account, entries))
-        .await
-        .unwrap_or_else(|err| {
-            Err(format!(
-                "save_transfer_queue_journal_cmd task failed: {err}"
-            ))
-        })
+    tokio::task::spawn_blocking(move || {
+        save_transfer_queue_journal_cmd_blocking(account, created, entries)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        Err(format!(
+            "save_transfer_queue_journal_cmd task failed: {err}"
+        ))
+    })
 }
 
 /// The body of `save_transfer_queue_journal_cmd`, kept synchronous and run on the blocking pool.
 fn save_transfer_queue_journal_cmd_blocking(
     account: Option<i64>,
+    created: Option<i64>,
     entries: Vec<transfer_queue_journal::TransferQueueJournalEntry>,
 ) -> Result<(), String> {
-    transfer_queue_journal::save_transfer_queue_journal(account, entries)
+    transfer_queue_journal::save_transfer_queue_journal(account, created, entries)
 }
 
 #[tauri::command]
@@ -25748,8 +25752,11 @@ fn load_transfer_queue_journal_cmd_blocking(
 }
 
 #[tauri::command]
-async fn clear_transfer_queue_journal_cmd(account: Option<i64>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || clear_transfer_queue_journal_cmd_blocking(account))
+async fn clear_transfer_queue_journal_cmd(
+    account: Option<i64>,
+    created: Option<i64>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || clear_transfer_queue_journal_cmd_blocking(account, created))
         .await
         .unwrap_or_else(|err| {
             Err(format!(
@@ -25759,8 +25766,11 @@ async fn clear_transfer_queue_journal_cmd(account: Option<i64>) -> Result<(), St
 }
 
 /// The body of `clear_transfer_queue_journal_cmd`, kept synchronous and run on the blocking pool.
-fn clear_transfer_queue_journal_cmd_blocking(account: Option<i64>) -> Result<(), String> {
-    transfer_queue_journal::save_transfer_queue_journal(account, Vec::new())
+fn clear_transfer_queue_journal_cmd_blocking(
+    account: Option<i64>,
+    created: Option<i64>,
+) -> Result<(), String> {
+    transfer_queue_journal::save_transfer_queue_journal(account, created, Vec::new())
 }
 
 #[tauri::command]

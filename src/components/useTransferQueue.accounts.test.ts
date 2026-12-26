@@ -103,14 +103,28 @@ describe('the queue of an account', () => {
         expect(status(ids.failed)).toBe('pending');
     });
 
-    it('keeps what a transfer adds before the next account is known', async () => {
+    it('gives new work to the account that comes, and to the previous one what it adds', async () => {
         await change(() => queue.setAccount(ANNA));
         await change(() => queue.setAccount(undefined));
-        await change(() => { queue.addItem('next of the batch', '/n', 1, 'upload'); });
+        let fresh = '';
+        await change(() => {
+            queue.addItem('next of the batch', '/n', 1, 'upload', { account: ANNA });
+            fresh = queue.addItem('new', '/new', 1, 'upload', { account: queue.rowAccount });
+        });
+        expect(shown(), 'the queue goes on while the account is not known').toEqual(['new']);
+        expect(queue.isMineNow(fresh)).toBe(true);
         await change(() => queue.setAccount(BRUNO));
-        expect(shown()).toEqual([]);
+        expect(shown()).toEqual(['new']);
         await change(() => queue.setAccount(ANNA));
         expect(shown()).toEqual(['next of the batch']);
+    });
+
+    it('passes to the first account what was queued without one, late rows too', async () => {
+        await change(() => queue.setAccount(null));
+        await change(() => { queue.addItem('before', '/b', 1, 'upload'); });
+        await change(() => { queue.adoptLocalRows(ANNA); queue.setAccount(ANNA); });
+        await change(() => { queue.addItem('late', '/l', 1, 'upload', { account: null }); });
+        expect(shown()).toEqual(['before', 'late']);
     });
 
     it('takes the rows queued before the first account was known', async () => {
@@ -251,52 +265,104 @@ describe('App', () => {
         expect(send).toHaveBeenCalledOnce();
     });
 
-    it('restores each account once, and drops an answer that came after another switch', async () => {
-        const answers: ((queue: unknown) => void)[] = [];
-        const restored: string[][] = [];
+    /** `showAccountQueue` of App over a backend that answers when told to. */
+    async function loader() {
+        const answers: { resolve: (queue: unknown) => void; reject: (error: string) => void }[] = [];
+        const restored: [string[], number | null][] = [];
         const notify = { error: vi.fn() };
+        const hydrated = new Map<number | null, number | null>();
         const show = await compile(block('  const queueLoadRef =', '  React.useEffect(() => {\n    if (vaultBootComplete && !isAppLocked'), 'showAccountQueue', {
             React: { useRef: (current: unknown) => ({ current }) }, useLatestCallback: (run: unknown) => run,
             transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
-            invoke: () => new Promise(resolve => answers.push(resolve)), journalHydratedRef: { current: new Set() },
-            restoreJournalEntries: (entries: string[]) => restored.push(entries), notify, logger: { warn: vi.fn() },
+            invoke: () => new Promise((resolve, reject) => answers.push({ resolve, reject })), journalHydratedRef: { current: hydrated },
+            restoreJournalEntries: (entries: string[], account: number | null) => restored.push([entries, account]),
+            notify, logger: { warn: vi.fn() }, windowLocked: false,
             t: (key: string, params?: { count: string }) => params ? `${key} ${params.count}` : key,
         });
-        const load = async (answer: unknown) => act(async () => { const done = show(); answers.pop()!(answer); await done; });
-        await load({ account: ANNA, entries: ['anna'], refused: 2 });
+        const answer = (account: number | null, entries: string[] = [], over = {}) =>
+            ({ account, created: account && account * 100, entries, local: 0, refused: 0, problem: null, ...over });
+        const load = async (queueOf: unknown) => act(async () => { const done = show(); answers.pop()!.resolve(queueOf); await done; });
+        return { show, answers, restored, notify, hydrated, answer, load };
+    }
+
+    it('restores each account once, and shows no answer that came after another switch', async () => {
+        const { show, answers, restored, notify, hydrated, answer, load } = await loader();
+        await load(answer(ANNA, ['anna'], { refused: 2 }));
         expect(queue.account).toBe(ANNA);
         expect(notify.error.mock.calls).toEqual([['transfer.restoredQueueTitle', 'transfer.restoredRowsRefused 2']]);
-        await load({ account: BRUNO, entries: ['bruno'], refused: 0 });
-        await load({ account: ANNA, entries: ['anna'], refused: 0 });
-        expect(restored).toEqual([['anna'], ['bruno']]);
+        await load(answer(BRUNO, ['bruno']));
+        await load(answer(ANNA, ['anna']));
+        expect(restored).toEqual([[['anna'], ANNA], [['bruno'], BRUNO]]);
+        expect([...hydrated]).toEqual([[ANNA, 100], [BRUNO, 200]]);
 
         await act(async () => {
             const late = show();
             const next = show();
-            answers[1]({ account: BRUNO, entries: [], refused: 0 });
-            answers[0]({ account: ANNA, entries: [], refused: 0 });
+            answers[1].resolve(answer(BRUNO));
+            answers[0].resolve(answer(ANNA));
             await Promise.all([late, next]);
         });
         expect(queue.account).toBe(BRUNO);
+    });
+
+    it('goes on for new work when the journal cannot be read, and never writes it', async () => {
+        const { show, answers, restored, notify, hydrated, answer, load } = await loader();
+        await change(() => queue.setAccount(ANNA));
+        await load(answer(BRUNO, [], { problem: 'Cannot parse queue-2-200.json' }));
+        expect(notify.error.mock.calls).toEqual([['transfer.restoredQueueTitle', 'Cannot parse queue-2-200.json']]);
+        await change(() => { queue.addItem('of Bruno', '/b', 1, 'upload', { account: queue.rowAccount }); });
+        expect(shown()).toEqual(['of Bruno']);
+        expect([hydrated.size, restored.length]).toEqual([0, 0]);
+
+        // Not even the account is known: a locked one says so by itself.
+        for (const error of ['USER_LOCKED', 'Open user partitions DB: disk']) {
+            await act(async () => { const done = show(); answers.pop()!.reject(error); await done; });
+        }
+        expect(notify.error.mock.calls.slice(1)).toEqual([['transfer.restoredQueueTitle', 'Open user partitions DB: disk']]);
+        await change(() => { queue.addItem('new', '/new', 1, 'upload', { account: queue.rowAccount }); });
+        expect(shown()).toEqual(['new']);
+
+        await load(answer(BRUNO, ['bruno']));
+        expect(restored, 'read at last').toEqual([[['bruno'], BRUNO]]);
+        expect(shown()).toEqual(['of Bruno', 'new']);
+    });
+
+    it('takes the queue of a window without accounts into the first one, once', async () => {
+        const { show, answers, restored, hydrated, answer, load } = await loader();
+        await load(answer(null, ['early']));
+        await change(() => { queue.addItem('early', '/e', 1, 'upload'); });
+        // Two events in a row, as at the start of an update: only the first
+        // answer says that the rows passed, and the second overtakes it.
+        await act(async () => {
+            const both = [show(), show()];
+            answers[0].resolve(answer(ANNA, ['early'], { local: 1 }));
+            answers[1].resolve(answer(ANNA, ['early']));
+            await Promise.all(both);
+        });
+        expect(shown()).toEqual(['early']);
+        expect(restored).toEqual([[['early'], null], [[], ANNA]]);
+        expect([...hydrated]).toEqual([[ANNA, 100]]);
+        await load(answer(null, ['early']));
+        expect([...hydrated.keys()], 'an answer from before the account').toEqual([ANNA]);
     });
 
     it('writes each row to the journal of its own account', async () => {
         const ids = await brunoAfterAnna();
         await change(() => { queue.addItem('of Bruno', '/b', 1, 'upload', { id: 'bruno' }); });
         const fields = (filename: string): JournalDescriptorFields => ({ direction: 'upload', local_path: '/l', remote_path: '/r', profile_id: 'p', filename, size: 1, is_folder: false });
-        const invoke = vi.fn(async (_command: string, _args: { account: number; entries?: { id: string }[] }) => undefined);
+        const invoke = vi.fn(async (_command: string, _args: { account: number; created: number; entries?: { id: string }[] }) => undefined);
         let write!: () => void;
         const source = block('    journalPersistTimerRef.current = setTimeout(() => {', '    return () => {\n      if (journalPersistTimerRef');
         await compile(source, 'null', {
             setTimeout: (run: () => void) => { write = run; }, invoke, buildJournalEntries, queueItemsRef: { current: queue.items },
-            journalPersistTimerRef: { current: null }, journalHydratedRef: { current: new Set([ANNA, BRUNO, 3]) },
+            journalPersistTimerRef: { current: null }, journalHydratedRef: { current: new Map([[ANNA, 100], [BRUNO, 200], [3, 300]]) },
             journalDescriptorsRef: { current: new Map([[ids.staged, fields('staged')], [ids.failed, fields('failed')], ['bruno', fields('of Bruno')]]) },
         });
         write();
-        expect(invoke.mock.calls.map(([command, args]) => [command, args.account, args.entries?.map(entry => entry.id)])).toEqual([
-            ['save_transfer_queue_journal_cmd', ANNA, [ids.staged, ids.failed]],
-            ['save_transfer_queue_journal_cmd', BRUNO, ['bruno']],
-            ['clear_transfer_queue_journal_cmd', 3, undefined],
+        expect(invoke.mock.calls.map(([command, args]) => [command, args.account, args.created, args.entries?.map(entry => entry.id)])).toEqual([
+            ['save_transfer_queue_journal_cmd', ANNA, 100, [ids.staged, ids.failed]],
+            ['save_transfer_queue_journal_cmd', BRUNO, 200, ['bruno']],
+            ['clear_transfer_queue_journal_cmd', 3, 300, undefined],
         ]);
     });
 

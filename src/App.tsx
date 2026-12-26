@@ -2103,9 +2103,9 @@ const App: React.FC = () => {
   // TQ-7b: side map of re-executable descriptors (local/remote/profile).
   // TransferItem has a single `path` and cannot reconstruct a journal entry alone.
   const journalDescriptorsRef = React.useRef<Map<string, JournalDescriptorFields>>(new Map());
-  // The accounts whose journal was read: only theirs is written, or a queue
-  // not restored yet would be wiped.
-  const journalHydratedRef = React.useRef(new Set<number | null>());
+  // The accounts whose journal was read, each with its creation time: only
+  // theirs is written, or a queue not restored yet would be wiped.
+  const journalHydratedRef = React.useRef(new Map<number | null, number | null>());
   const journalPersistTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // A quick connect row also keeps the server of `queuedFor`: after a restart
@@ -2162,16 +2162,16 @@ const App: React.FC = () => {
       });
       // Each account's rows go to its own journal, also while another one is
       // in the window: a transfer it left running ends in there.
-      for (const account of journalHydratedRef.current) {
+      for (const [account, created] of journalHydratedRef.current) {
         const rows = new Set(items.filter(item => item.account === account).map(item => item.id));
         if (rows.size === 0) {
-          void invoke('clear_transfer_queue_journal_cmd', { account }).catch(() => undefined);
+          void invoke('clear_transfer_queue_journal_cmd', { account, created }).catch(() => undefined);
           continue;
         }
         const own = entries.filter(entry => rows.has(entry.id));
         // If nothing is journalable yet (descriptors lagging), skip rather than clear.
         if (own.length === 0) continue;
-        void invoke('save_transfer_queue_journal_cmd', { account, entries: own }).catch(() => undefined);
+        void invoke('save_transfer_queue_journal_cmd', { account, created, entries: own }).catch(() => undefined);
       }
     }, 450);
 
@@ -13435,7 +13435,7 @@ const App: React.FC = () => {
   });
 
   // Queues the restorable entries of an account's journal.
-  const restoreJournalEntries = useLatestCallback((entries: TransferQueueJournalEntryDto[]) => {
+  const restoreJournalEntries = useLatestCallback((entries: TransferQueueJournalEntryDto[], account: number | null) => {
     // A journal from before the cancel marker saved a row stopped in another
     // language as failed, with the translated label: read it as a cancel.
     const legacyCancelLabels = new Set(translationsInEveryLanguage('transfer.cancelledByUser'));
@@ -13455,6 +13455,7 @@ const App: React.FC = () => {
         {
           restored: true,
           isFolder: !!entry.is_folder,
+          account,
         },
       );
       recordQueueDescriptor(id, {
@@ -13473,27 +13474,41 @@ const App: React.FC = () => {
 
   // TQ-7b: show the queue of the account in the window, and restore what its
   // journal holds from an earlier session. Does NOT auto-start or
-  // auto-reconnect; items land pending + restored. Nobody's rows show until the
-  // backend says which account this is.
+  // auto-reconnect; items land pending + restored. No earlier row shows until
+  // the backend says which account this is; new transfers go on meanwhile, and
+  // also when the journal cannot be read, which is then never written.
   const queueLoadRef = React.useRef(0);
   const showAccountQueue = useLatestCallback(async () => {
     const load = ++queueLoadRef.current;
     transferQueue.setAccount(undefined);
+    const tell = (problem: string) => {
+      logger.warn('[TQ-7b] failed to load transfer queue journal', problem);
+      // Behind a lock screen its unlock asks again.
+      if (load !== queueLoadRef.current || windowLocked || problem.includes('USER_LOCKED')) return;
+      notify.error(t('transfer.restoredQueueTitle'), problem);
+    };
     try {
       const queue = await invoke<RestoredQueueDto>('load_transfer_queue_journal_cmd');
-      // Before anything else: the backend counts them once.
+      // Also of an answer another load overtook: the backend counts the refused
+      // ones, and hands over the rows of nobody, only once.
       if (queue.refused > 0) {
         notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
       }
-      if (load !== queueLoadRef.current) return;
-      transferQueue.setAccount(queue.account);
-      // Back on an account seen in this session: its rows are still here.
-      if (journalHydratedRef.current.has(queue.account)) return;
-      journalHydratedRef.current.add(queue.account);
-      restoreJournalEntries(queue.entries);
+      const hydrated = journalHydratedRef.current;
+      // Back on an account seen in this session: its rows are still here. An
+      // answer from before the first account comes too late after one of it.
+      const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);
+      if (queue.problem === null && !known) {
+        // Queued in this window before the first account: they become its own.
+        const shown = queue.account !== null && hydrated.delete(null) ? queue.local : 0;
+        if (queue.account !== null) transferQueue.adoptLocalRows(queue.account);
+        hydrated.set(queue.account, queue.created);
+        restoreJournalEntries(queue.entries.slice(0, queue.entries.length - shown), queue.account);
+      }
+      if (load === queueLoadRef.current) transferQueue.setAccount(queue.account);
+      if (queue.problem !== null) tell(queue.problem);
     } catch (e) {
-      // A locked account answers so: its unlock asks again.
-      logger.warn('[TQ-7b] failed to load transfer queue journal', e);
+      tell(String(e));
     }
   });
   React.useEffect(() => {
@@ -22314,8 +22329,9 @@ const App: React.FC = () => {
               journalDescriptorsRef.current.delete(id);
               retryCallbacksRef.current.delete(id);
             }
-            if (removed.length > 0 && removed.length === beforeCount && transferQueue.account !== undefined) {
-              void invoke('clear_transfer_queue_journal_cmd', { account: transferQueue.account }).catch(() => undefined);
+            const { account } = transferQueue;
+            if (removed.length > 0 && removed.length === beforeCount && account !== undefined && journalHydratedRef.current.has(account)) {
+              void invoke('clear_transfer_queue_journal_cmd', { account, created: journalHydratedRef.current.get(account) }).catch(() => undefined);
             }
           }}
         />

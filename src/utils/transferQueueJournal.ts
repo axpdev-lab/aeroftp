@@ -56,9 +56,17 @@ export interface TransferQueueJournalEntryDto {
 export interface RestoredQueueDto {
     /** The account the rows belong to, `null` without accounts. */
     account: number | null;
+    /** When that account was created. A save names it back: an import can give
+     *  the same id to another account. */
+    created: number | null;
     entries: TransferQueueJournalEntryDto[];
-    /** Rows of an older version dropped because nothing says where they go. */
+    /** How many of `entries`, the last ones, were queued before there was an
+     *  account: a window that was open then already shows them. */
+    local: number;
+    /** Rows of an older version set aside: nothing says where they go. */
     refused: number;
+    /** Why the journal was not read: nothing may be saved over it. */
+    problem: string | null;
 }
 
 /**
