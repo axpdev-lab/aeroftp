@@ -2195,8 +2195,8 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
-    /// A server can write in its refusal what it was sent. The two connections
-    /// to a saved server of the agents, each on its own path, must not repeat it.
+    /// A server can write a password in its refusal. The two connections to a
+    /// saved server of the agents, each on its own path, must not repeat it.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_server_that_repeats_the_password_does_not_make_the_agent_repeat_it() {
@@ -2213,21 +2213,25 @@ mod tests {
         std::env::set_var("AEROFTP_MASTER_PASSWORD", "synthetic test master");
         std::env::remove_var("AEROFTP_USER_PASSPHRASE");
 
+        // S3 reports the message of a refusal, and takes out of it only the
+        // secrets it sends: the secret key is not one of them.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
+            let body = "<Error><Code>AccessDenied</Code>\
+                        <Message>no entry with FIXTURE-PW-9911</Message></Error>";
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let (read, mut write) = socket.into_split();
                 let mut lines = BufReader::new(read).lines();
-                write.write_all(b"220 ready\r\n").await.unwrap();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let reply = match line.split_once(' ') {
-                        Some(("USER", _)) => "331 password please\r\n".to_string(),
-                        Some(("PASS", sent)) => format!("530 no entry with {sent}\r\n"),
-                        _ => "502 no\r\n".to_string(),
-                    };
-                    if write.write_all(reply.as_bytes()).await.is_err() {
+                    if line.is_empty() {
+                        let _ = write.write_all(reply.as_bytes()).await;
                         break;
                     }
                 }
@@ -2249,9 +2253,9 @@ mod tests {
             &mut conn,
             &root_key,
             user,
-            &[json!({"id": "srv-echo", "name": "lab", "protocol": "ftp",
+            &[json!({"id": "srv-echo", "name": "lab", "protocol": "s3",
                 "host": "127.0.0.1", "port": port, "username": "u",
-                "options": {"tlsMode": "none"}})],
+                "options": {"bucket": "b", "endpoint": format!("http://127.0.0.1:{port}")}})],
         )
         .unwrap();
         drop(conn);
@@ -2264,7 +2268,7 @@ mod tests {
         };
         let saved: crate::ai_tools::SavedServerInfo = serde_json::from_value(json!({
             "id": "srv-echo", "name": "lab", "host": "127.0.0.1", "port": port,
-            "username": "u", "protocol": "ftp"
+            "username": "u", "protocol": "s3"
         }))
         .unwrap();
         let of_tool = crate::ai_tools::create_temp_provider_expecting(&saved, None)
