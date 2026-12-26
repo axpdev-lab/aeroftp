@@ -948,6 +948,22 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.querySelector('.status-text')!.textContent).toContain('cloud.synced');
     });
 
+    // CodeRabbit 5059796776 on #1795: a setup saved with a bare folder lost its warnings.
+    it.each([
+        ['docs', '/home/u/docs', true],
+        ['docs/', '/home/u/docs', true],
+        ['./docs', '/home/u/docs', true],
+        ['~/docs', '/home/u/docs', true],
+        ['~', '/home/u', true],
+        ['docs', '/home/u/old-docs', false],
+        ['/docs', '/home/u/docs', false],
+    ])('knows the folder a setup of %s opened as %s', async (saved, opened, kept) => {
+        await mountSynced([{ id: 'a', server_profile: 'nas', local_path: '/same', remote_path: saved }]);
+        await cycleOf([null, 'nas', '/same', opened], { ...leftOut('of-a'), errors: ['refused in a'] });
+        await React.act(async () => mocks.closePairsEditor!());
+        expect(host.textContent!.includes('of-a')).toBe(kept);
+    });
+
     it.each([
         ['the same id', 'p1', 'p1', true],
         ['a cycle without one', null, 'p1', true],

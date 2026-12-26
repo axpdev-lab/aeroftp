@@ -1054,6 +1054,10 @@ const runSync = async (
             );
         }
     };
+    /** Whether the write can take the place of a file. One spelled in another way (`Foo.txt` for
+     *  `foo.txt`) is that file on Windows and on a Mac: the archive asks the disk, and where
+     *  nothing has the name there is nothing to keep. */
+    const mayReplace = (f: SyncRunFile): boolean => !!f.overwritesExisting || f.seenDestination?.foundAs != null;
     /** Best-effort removal of the `.aerocorrect` sidecar of a destination file. */
     const deleteRemoteSidecar = async (remoteFilePath: string): Promise<void> => {
         const sidecarPath = `${remoteFilePath}.aerocorrect`;
@@ -1407,7 +1411,7 @@ const runSync = async (
             const idx = journalEntryMap.get(f.relativePath);
             setStatus(f.relativePath, 'syncing');
             if (idx !== undefined) journal.entries[idx].status = 'in_progress';
-            if (config.versionedBackup && (f.overwritesExisting || deps.resumeJournal)) {
+            if (config.versionedBackup && (mayReplace(f) || deps.resumeJournal)) {
                 try {
                     await keepSavedFile(f);
                     await archiveBeforeMutation(action === 'upload' ? 'remote' : 'local', f.relativePath, !f.overwritesExisting);
@@ -1732,7 +1736,7 @@ const runSync = async (
                 callbacks.onProgress?.(completed, files.length);
                 continue;
             }
-            if (!sentByBulk && !preparedByBulk && config.versionedBackup && (item.overwritesExisting || deps.resumeJournal)) {
+            if (!sentByBulk && !preparedByBulk && config.versionedBackup && (mayReplace(item) || deps.resumeJournal)) {
                 try {
                     await keepSavedFile(item);
                     await archiveBeforeMutation('remote', item.relativePath, !item.overwritesExisting);
@@ -1829,7 +1833,7 @@ const runSync = async (
                 callbacks.onProgress?.(completed, files.length);
                 continue;
             }
-            if (!sentByBulk && !preparedByBulk && config.versionedBackup && (item.overwritesExisting || deps.resumeJournal)) {
+            if (!sentByBulk && !preparedByBulk && config.versionedBackup && (mayReplace(item) || deps.resumeJournal)) {
                 try {
                     await keepSavedFile(item);
                     await archiveBeforeMutation('local', item.relativePath, !item.overwritesExisting);

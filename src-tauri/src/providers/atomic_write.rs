@@ -3936,7 +3936,7 @@ mod tests {
     /// the comparison. With nothing saved the file is replaced as before.
     #[tokio::test]
     async fn a_file_saved_while_a_dropped_download_is_finalized_stays() {
-        use super::super::seen_local::{expect, publish_off_runtime, SeenLocal};
+        use super::super::seen_local::{expect, is_expected, publish_off_runtime, SeenLocal};
         type Ending = futures_util::future::BoxFuture<'static, ()>;
         for (way, saved) in (0..4).flat_map(|way| [(way, true), (way, false)]) {
             let dir = tempfile::tempdir().unwrap();
@@ -3989,14 +3989,16 @@ mod tests {
                 let beside = usize::from(way == 2 && saved);
                 (bytes == b"downloaded" || saved) && left == 1 + beside
             };
-            for _ in 0..400 {
-                if settled() {
+            // The statement goes with the publication that relies on it, and not
+            // before: CodeRabbit 5059796768 on #1795, the saved file beside the
+            // staged one looked settled while the rename was still to run.
+            for _ in 0..2000 {
+                if !is_expected(&target) && settled() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            // Whatever still runs has the time to do harm.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!is_expected(&target), "way {way}: it still runs");
             assert!(settled(), "way {way}, saved: {saved}: something was left");
             let kept: &[u8] = if saved {
                 b"saved by the user"

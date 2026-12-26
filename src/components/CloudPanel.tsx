@@ -382,7 +382,8 @@ const CloudDashboard: React.FC<{
 /**
  * Whether `scope`, the `review_scope` of a cycle (its profile and folders, see
  * `CloudService::completion_payload`), is of one of `setups`. The cycle of a
- * setup saved with a `~/docs` folder names the one it opened, `/home/u/docs`.
+ * setup saved with a `~/docs` or a `docs` folder, which are both under the login
+ * folder, names the one it opened, `/home/u/docs`.
  * The profile id tells two setups apart only where both have one.
  */
 const isScopeOf = (
@@ -393,10 +394,13 @@ const isScopeOf = (
     try { named = JSON.parse(scope); } catch { return true; }
     if (!Array.isArray(named)) return true;
     const [profileId, profile, local, remote] = named;
+    const opened = (folder: string): boolean => {
+        const below = folder.replace(/^(~|\.)(?=\/|$)/u, '').replace(/^\/+|\/+$/gu, '');
+        return !folder.startsWith('/') && String(remote).replace(/\/+$/u, '').endsWith(below && `/${below}`);
+    };
     return setups.some(setup => (!setup.server_profile_id || !profileId || setup.server_profile_id === profileId)
         && setup.server_profile === profile && setup.local_folder === local
-        && (setup.remote_folder === remote || (setup.remote_folder.startsWith('~')
-            && String(remote).endsWith(setup.remote_folder.slice(1).replace(/\/+$/u, '')))));
+        && (setup.remote_folder === remote || opened(setup.remote_folder)));
 };
 
 // Main CloudPanel Component

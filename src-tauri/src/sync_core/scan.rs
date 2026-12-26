@@ -656,9 +656,12 @@ fn other_spellings<'a>(
     let forms: HashSet<String> = bounded.iter().map(|path| nfc_path(path)).collect();
     let spelled = |paths: &mut dyn Iterator<Item = &'a &'a str>| -> HashSet<&'a str> {
         paths
-            .filter(|path| !path.is_ascii())
             .flat_map(|path| prefixes(path))
-            .filter(|prefix| forms.contains(&nfc_path(prefix)))
+            // An ASCII name is its own form: a large tree is read without copies.
+            .filter(|prefix| match prefix.is_ascii() {
+                true => forms.contains(*prefix),
+                false => forms.contains(&nfc_path(prefix)),
+            })
             .collect()
     };
     let (here, there) = (spelled(&mut side), spelled(&mut other));
@@ -704,7 +707,6 @@ impl ScanBound {
             let links = scan.links.iter().map(|link| &link.rel_path);
             links
                 .chain(scan.unseen.iter().map(|path| &path.rel_path))
-                .filter(|path| !path.is_ascii())
                 .cloned()
                 .collect()
         };
@@ -4012,6 +4014,16 @@ pub(crate) mod tests {
         assert!(!pair.covers(&nfc_file), "both sides hold this spelling");
         let twins = bound(vec![], vec![link(nfd)], &[&nfc_file, &nfd_file], &[]);
         assert!(twins.covers(&nfd_file) && !twins.covers(&nfc_file));
+
+        // CodeRabbit 5059796770 on #1795: the other form of a name can be ASCII.
+        // The Kelvin sign and K are one name to the compare.
+        let (kelvin, kelvin_file) = ("\u{212a}", "\u{212a}/a.txt");
+        let ascii_here = bound(vec![], vec![link(kelvin)], &["K/a.txt"], &["b.txt"]);
+        assert!(ascii_here.covers("K/a.txt"), "it reads as deleted there");
+        let ascii_there = bound(vec![], vec![link("K")], &[kelvin_file], &["b.txt"]);
+        assert!(ascii_there.covers(kelvin_file), "it reads as deleted there");
+        let plain = bound(vec![], vec![link("K")], &["K/a.txt", "b.txt"], &["b.txt"]);
+        assert!(plain.covers("K/a.txt") && !plain.covers("b.txt"));
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a local download stage

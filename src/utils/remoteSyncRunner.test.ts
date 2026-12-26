@@ -557,6 +557,26 @@ describe('remoteSyncRunner: versioned backup', () => {
         expect(calls.some((c) => c.cmd.startsWith('sync_backup_'))).toBe(false);
     });
 
+    // CodeRabbit 5059796780 on #1795: `Foo.txt` is the file a download of `foo.txt` replaces on
+    // Windows and on a Mac, and it was replaced with no copy kept. The archive asks the disk.
+    it.each([
+        ['download', 'sync_backup_archive_local', 'the same place', '/kept/foo.txt'],
+        ['download', 'sync_backup_archive_local', 'another file', null],
+        ['upload', 'sync_backup_archive_remote', 'the same place', '/kept/foo.txt'],
+        ['upload', 'sync_backup_archive_remote', 'another file', null],
+    ] as const)('keeps the file a new %s would replace under another spelling (%s, %s)', async (action, archive, _case, moved) => {
+        const { invoke, calls } = stampedInvoke({ [archive]: (args) => args?.rel === 'foo.txt' ? moved : null });
+        const seenDestination = { size: 10, modifiedMs: 1000, foundAs: 'Foo.txt' };
+        const report = await runRemoteSync([file('foo.txt', action, { overwritesExisting: false, seenDestination })],
+            noDirs, baseConfig(backup), {}, noWaitDeps(invoke));
+        expect(report.errors).toEqual([]);
+        expect(report.uploaded + report.downloaded).toBe(1);
+        const asked = calls.filter((c) => c.cmd === archive && c.args?.rel === 'foo.txt');
+        expect(asked).toHaveLength(1);
+        if (action === 'download') expect(asked[0].args?.seenLocal).toEqual(seenDestination);
+        expect(idx(calls, archive)).toBeLessThan(idx(calls, `${action}_file`));
+    });
+
     it('turns a file delete into the move, on either side, and leaves folders to the empty-folder removal', async () => {
         const { invoke, calls } = stampedInvoke({ sync_remove_empty_dir: () => 'removed' });
         const report = await runRemoteSync(

@@ -610,6 +610,12 @@ fn gate(written: &Path, path: &Path) -> crate::aerorsync::streaming_writer::Publ
     Box::new(move |rename, close| publication.replace(&written, rename, close))
 }
 
+/// Whether a statement on `path` still counts, for a [`Publication`] too.
+#[cfg(test)]
+pub(super) fn is_expected(path: &Path) -> bool {
+    register().contains_key(&key(path))
+}
+
 /// Whether an error is the refusal of this module.
 pub(crate) fn is_refusal(error: &std::io::Error) -> bool {
     error.to_string() == CHANGED
