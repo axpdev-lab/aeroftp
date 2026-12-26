@@ -11969,6 +11969,29 @@ mod windows_dacl {
             removed?;
             read
         };
+        give(&wanted, staged, link)
+    }
+
+    /// Gives the copy `staged` the DACL of the file `source`. Where both read the
+    /// same nothing is set, and a volume that keeps no list has none to give.
+    pub(super) fn take_from_file(
+        staged: &std::path::Path,
+        source: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let of = |path| read(&open(path, READ_CONTROL, false)?);
+        match (of(source), of(staged)) {
+            (Err(_), Err(_)) => Ok(()),
+            (Ok(wanted), Ok(held)) if access(&wanted)? == access(&held)? => Ok(()),
+            (wanted, _) => give(&wanted?, staged, false),
+        }
+    }
+
+    /// Sets on `staged` the DACL `wanted` holds, and reads it back.
+    fn give(
+        wanted: &(Vec<u64>, usize),
+        staged: &std::path::Path,
+        link: bool,
+    ) -> std::io::Result<()> {
         let target = open(staged, READ_CONTROL | WRITE_DAC, link)?;
         let mut given = wanted.0.clone();
         // SAFETY: `given` holds the self-relative descriptor the kernel
@@ -11981,7 +12004,7 @@ mod windows_dacl {
             )
         }
         .map_err(std::io::Error::from)?;
-        let wanted_access = access(&wanted)?;
+        let wanted_access = access(wanted)?;
         if wanted_access.2 {
             let marked = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
             // SAFETY: `given` is the probe's self-relative descriptor, owned
@@ -12007,7 +12030,7 @@ mod windows_dacl {
         }
         if access(&read(&target)?)? != wanted_access {
             return Err(std::io::Error::other(
-                "its access list does not read back as the one an entry made at its destination has",
+                "its access list does not read back as the one it was given",
             ));
         }
         Ok(())
@@ -13658,10 +13681,9 @@ fn native_copy_windows(
     // winbase.h: the copy fails rather than replace an existing file.
     const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
     let wide = |path: &std::path::Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
+        let mut wide = win32_long_path(path.as_os_str().encode_wide().collect());
+        wide.push(0);
+        wide
     };
     let (from, temp) = (wide(from), wide(temp));
     // SAFETY: both names are NUL-terminated and outlive the call, and the
@@ -13754,8 +13776,21 @@ fn native_copy_macos(
     temp: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<(std::fs::File, InheritedAccess), crate::sync::IpcError> {
-    use std::os::fd::AsRawFd;
     let (target, inherited) = open_local_copy_temp(temp)?;
+    fill_macos_copy(source, &target, permissions, cancel)?;
+    Ok((target, inherited))
+}
+
+/// The data and the extended attributes of [`native_copy_macos`], into the new
+/// owner-only file `target`.
+#[cfg(target_os = "macos")]
+fn fill_macos_copy(
+    source: &std::fs::File,
+    target: &std::fs::File,
+    permissions: &std::fs::Permissions,
+    cancel: &AtomicBool,
+) -> Result<(), crate::sync::IpcError> {
+    use std::os::fd::AsRawFd;
     // SAFETY: the state is freed on every path below; the callback and its
     // context (`cancel`) outlive the `fcopyfile` calls that use them; both
     // descriptors are open for the whole call.
@@ -13802,7 +13837,7 @@ fn native_copy_macos(
         result
     };
     match copied {
-        Ok(()) => Ok((target, inherited)),
+        Ok(()) => Ok(()),
         Err(_) if cancel.load(Ordering::Relaxed) => Err(crate::sync::IpcError::Cancelled),
         Err(error) => Err(local_copy_failed(error)),
     }
@@ -28614,13 +28649,19 @@ fn scoped_open_items(
     let Some(store) = store else {
         return Vec::new();
     };
-    enabled_cloud_configs()
-        .iter()
-        .filter(|config| !cloud_account::waits(&store, config))
+    let mine = |config: &cloud_config::CloudConfig| !cloud_account::waits(&store, config);
+    let mut read: Vec<_> = enabled_cloud_configs()
+        .into_iter()
+        .filter(mine)
         .map(|config| {
-            let scope = cloud_service::CloudService::review_scope(config);
-            (scope, cloud_open_items::load(config))
+            let items = cloud_open_items::load(&config);
+            (config, items)
         })
+        .collect();
+    // Asked again now that all is read: the account can change meanwhile.
+    read.retain(|(config, _)| mine(config));
+    read.into_iter()
+        .map(|(config, items)| (cloud_service::CloudService::review_scope(&config), items))
         .collect()
 }
 
@@ -28979,25 +29020,71 @@ fn is_a_regular_file(path: &std::path::Path) -> bool {
 }
 
 /// Create the archive exclusively even on a volume without hard links or
-/// exclusive rename. Only return a receipt after the contents and date land.
+/// exclusive rename. Only return a receipt after the contents and date land,
+/// with what the move to the backup folder kept beside the bytes: the streams
+/// and the access list on Windows, the extended attributes and the access list
+/// on macOS.
 fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
     let (mut source, meta) = open_regular_file(from)?;
-    let (mut copy, inherited) = open_local_copy_temp(to).map_err(|e| {
+    let failed = |e: sync::IpcError| {
         std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e))
-    })?;
-    let result = (|| {
-        if std::io::copy(&mut source, &mut copy)? != meta.len() {
-            return Err(std::io::Error::other("File changed during backup"));
-        }
-        copy.sync_all()?;
-        copy.set_modified(meta.modified()?)?;
+    };
+    #[cfg(windows)]
+    let result = {
+        // It refuses a name that is taken, and removes its own partial copy.
+        native_copy_windows(from, to, &AtomicBool::new(false)).map_err(failed)?;
+        drop(source);
+        (|| {
+            // A read-only file cannot be opened to write it to the disk.
+            if meta.permissions().readonly() {
+                let mut writable = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                writable.set_readonly(false);
+                std::fs::set_permissions(to, writable)?;
+            }
+            let copy = std::fs::File::options().write(true).open(to)?;
+            if copy.metadata()?.len() != meta.len() {
+                return Err(std::io::Error::other("File changed during backup"));
+            }
+            copy.sync_all()?;
+            copy.set_modified(meta.modified()?)?;
+            drop(copy);
+            std::fs::set_permissions(to, meta.permissions())?;
+            windows_dacl::take_from_file(to, from)
+        })()
+    };
+    #[cfg(not(windows))]
+    let result = {
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let (mut copy, inherited) = open_local_copy_temp(to).map_err(failed)?;
         #[cfg(target_os = "macos")]
-        macos_acl::restore(&copy, inherited)?;
+        let written = (|| {
+            let permissions = to.parent().map_or_else(
+                || meta.permissions(),
+                |folder| macos_copy_permissions(&source, folder, meta.permissions()),
+            );
+            fill_macos_copy(&source, &copy, &permissions, &AtomicBool::new(false))
+                .map_err(failed)?;
+            if copy.metadata()?.len() != meta.len() {
+                return Err(std::io::Error::other("File changed during backup"));
+            }
+            copy.sync_all()?;
+            secure_macos_copy(&source, &copy, inherited, &permissions)?;
+            stamp_macos_copy(&source, &copy)
+        })();
         #[cfg(not(target_os = "macos"))]
-        let () = inherited;
-        copy.set_permissions(meta.permissions())
-    })();
-    drop(copy);
+        let written = (|| {
+            let () = inherited;
+            if std::io::copy(&mut source, &mut copy)? != meta.len() {
+                return Err(std::io::Error::other("File changed during backup"));
+            }
+            copy.sync_all()?;
+            copy.set_modified(meta.modified()?)?;
+            copy.set_permissions(meta.permissions())
+        })();
+        written
+    };
     if result.is_err() {
         remove_local_copy_temp(to);
     }
@@ -29018,17 +29105,10 @@ fn prior_snapshot(
         .ok()?
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
-            let name = entry.file_name();
-            let stamp = name.to_string_lossy();
-            stamp.len() == 16
-                && stamp.bytes().enumerate().all(|(i, b)| match i {
-                    8 => b == b'T',
-                    15 => b == b'Z',
-                    _ => b.is_ascii_digit(),
-                })
-        })
-        .map(|entry| entry.path().join(rel))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|stamp| sync_backup::is_run_stamp(stamp))
+        // Spelled as a new backup is, so that Resume can check it as a receipt.
+        .map(|stamp| root.join(sync_backup::archive_rel_path(dir, &stamp, rel)))
         .filter(|path| {
             is_a_regular_file(path)
                 && path
@@ -51279,6 +51359,15 @@ mod sync_backup_archive_local_tests {
         .unwrap()
         .unwrap();
         assert_eq!(retry, kept);
+        // Resume checks it with the stamp of its own run (5063476462).
+        assert!(crate::sync_backup::archive_receipt_matches(
+            &root.path().to_string_lossy(),
+            &crate::sync_backup::BackupDir::parse(".aeroftp-versions").unwrap(),
+            "20260925T070001Z",
+            "a.txt",
+            &retry,
+            true,
+        ));
         assert_eq!(
             std::fs::read_dir(root.path().join(".aeroftp-versions"))
                 .unwrap()
@@ -51316,7 +51405,60 @@ mod sync_backup_archive_local_tests {
             assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
             assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), date);
             assert!(save(&file, &kept).is_err(), "an earlier backup is replaced");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
             super::remove_local_copy_temp(&kept);
+        }
+    }
+
+    /// CodeRabbit 5063476457 on #1805: the copy left behind what the move kept,
+    /// the streams of a file and who may read it.
+    #[cfg(windows)]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_streams_and_access() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        let stream = |path: &std::path::Path| format!("{}:note", path.display());
+        std::fs::write(&file, b"abcdef").unwrap();
+        std::fs::write(stream(&file), b"a stream").unwrap();
+        crate::windows_acl::restrict_to_owner(&file);
+        let access = |path| super::windows_dacl::of(path, false).unwrap();
+        super::keep_in_place(&file, &kept).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        assert_eq!(std::fs::read(stream(&kept)).unwrap(), b"a stream");
+        assert_eq!(access(&kept), access(&file));
+        // What a file made there has is wider, or the test proves nothing.
+        std::fs::write(root.path().join("made.txt"), b"").unwrap();
+        assert_ne!(access(&root.path().join("made.txt")), access(&file));
+    }
+
+    /// The same for the extended attributes, a resource fork among them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_extended_attributes() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        let xattr = |args: &[&str], path: &std::path::Path| {
+            let ran = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{args:?}: {ran:?}");
+            String::from_utf8(ran.stdout).unwrap().trim().to_string()
+        };
+        for name in ["com.example.note", "com.apple.ResourceFork"] {
+            let set = std::process::Command::new("/usr/bin/xattr")
+                .args(["-w", name, "kept"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(set.success());
+        }
+        super::keep_in_place(&file, &kept).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        for name in ["com.example.note", "com.apple.ResourceFork"] {
+            assert_eq!(xattr(&["-p", name], &kept), "kept", "{name}");
         }
     }
 

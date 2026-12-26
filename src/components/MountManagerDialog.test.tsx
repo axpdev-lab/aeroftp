@@ -367,6 +367,47 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         expect(saves[2]).toMatchObject({ id: 'mnt-new', auto_start: true });
     });
 
+    // CodeRabbit 5063476464 on #1805: the setting said off, the entry was still
+    // there, and the next Save did not try to remove it.
+    it('removes the login entry at the next save when neither it nor the way back could be written', async () => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        let stored = { ...SAMPLE_MOUNT.config, id: 'mnt-odds', auto_start: true };
+        let broken = true;
+        let saves = 0;
+        const removed: string[] = [];
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [{ ...SAMPLE_MOUNT, config: stored }] };
+            if (cmd === 'mount_uninstall_autostart') {
+                removed.push((args as { id: string }).id);
+                if (broken) throw new Error('schtasks failed');
+            }
+            if (cmd === 'mount_save_config') {
+                saves += 1;
+                if (saves === 2) throw new Error('disk full');
+                stored = (args as { config: typeof stored }).config;
+                return stored;
+            }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? '') || matches(b.title));
+        await click(button((text) => text === 'common.edit'));
+        const autostart = [...container.querySelectorAll('[role="checkbox"]')].find((box) => box.parentElement?.textContent === 'mountManager.fieldAutoStart');
+        await click(autostart);
+        await click(button((text) => text === 'common.save'));
+        expect(stored.auto_start).toBe(false);
+        expect(container.textContent).toContain('schtasks failed');
+        broken = false;
+        await click(button((text) => text === 'common.save'));
+        expect(removed).toEqual(['mnt-odds', 'mnt-odds']);
+        // Done: a save after it asks for nothing more.
+        await click(button((text) => text === 'common.edit'));
+        await click(button((text) => text === 'common.save'));
+        expect(removed).toHaveLength(2);
+    });
+
     it('shows why the login entry was not written', async () => {
         await moveSavedMount(true, () => { throw new Error('systemctl failed'); });
         expect(container.textContent).toContain('systemctl failed');

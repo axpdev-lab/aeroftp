@@ -2133,6 +2133,9 @@ impl CloudService {
             }
     }
 
+    const ONLY_ITS_BEGINNING: &'static str =
+        "The server copy is only the beginning of this file; kept for the next cycle";
+
     /// Put the finished download `staged` at `local_path`, with the remote
     /// time, so the next cycle reads the two sides as the same. The time goes
     /// on before the move: after it, a file saved here since would get it. A
@@ -2193,7 +2196,7 @@ impl CloudService {
         Ok(self.withhold_update(
             row,
             if only_its_beginning {
-                "The server copy is only the beginning of this file; kept for the next cycle"
+                Self::ONLY_ITS_BEGINNING
             } else {
                 "Changed during the download; kept for the next cycle"
             },
@@ -6949,6 +6952,18 @@ impl CloudService {
                         .await
                         .map_err(|e| format!("Download failed: {}", e))?;
                     if let Some(expected_pre) = packaged_destination {
+                        // As in `place_download`, before the fence and the archive.
+                        if Self::server_won_as_newer(config, comparison)
+                            && crate::providers::seen_local::is_only_its_beginning(
+                                &staged,
+                                &local_path,
+                            )
+                        {
+                            let _ = std::fs::remove_file(&staged);
+                            self.keep_from_download(comparison, &local_path);
+                            self.withhold_update(comparison, Self::ONLY_ITS_BEGINNING);
+                            return Ok(SyncAction::Skip);
+                        }
                         let replacing_existing = expected_pre.is_some();
                         let backup_path = replacing_existing.then(|| {
                             local_path.with_file_name(format!(
@@ -22934,15 +22949,19 @@ pub(crate) mod baseline_tests {
     fn a_file_the_server_has_only_the_beginning_of_is_kept() {
         const WHOLE: &str = "the whole file, as it is here";
         with_scratch_index(async {
-            for (case, strategy, server, kept) in [
+            for (packaged, (case, strategy, server, kept)) in [
                 ("new", ConflictStrategy::AskUser, "the whole", true),
                 ("empty", ConflictStrategy::AskUser, "", true),
                 ("new", ConflictStrategy::PreferNewer, "the whole", true),
                 ("edited", ConflictStrategy::PreferNewer, "the whole", true),
                 ("other", ConflictStrategy::AskUser, "another", false),
                 ("synced", ConflictStrategy::AskUser, "note", false),
-            ] {
-                let label = format!("{case}, {strategy:?}");
+            ]
+            // The Store version puts a download in its place by another way.
+            .map(|case| [(false, case), (true, case)])
+            .concat()
+            {
+                let label = format!("{case}, {strategy:?}, packaged {packaged}");
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let names = ["keep.txt", "note.txt"];
@@ -22966,7 +22985,13 @@ pub(crate) mod baseline_tests {
                     ..setup_config(local.path(), Some("one"))
                 };
 
-                let first = full_cycle(&mut provider, config.clone()).await;
+                let mut svc = CloudService::new();
+                svc.force_packaged_download_guard = packaged;
+                svc.init(config.clone()).await;
+                let first = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
                 assert!(first.errors.is_empty(), "{label}: {:?}", first.errors);
                 if !kept {
                     assert_eq!(std::fs::read_to_string(&here).unwrap(), server, "{label}");

@@ -175,7 +175,19 @@ fn with_suffix(rel: &str, n: u32) -> String {
 /// every name cannot loop forever.
 const MAX_SUFFIX: u32 = 10_000;
 
-/// Only a path this archive routine could have produced is a valid receipt.
+/// Whether `name` is the stamp of a run (`20260925T070000Z`).
+pub(crate) fn is_run_stamp(name: &str) -> bool {
+    name.len() == 16
+        && name.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Only a path this archive routine could have produced is a valid receipt. On
+/// the local disk it can be under the stamp of an earlier run, whose copy a
+/// later one used again (`prior_snapshot`).
 pub fn archive_receipt_matches(
     root: &str,
     dir: &BackupDir,
@@ -184,6 +196,12 @@ pub fn archive_receipt_matches(
     receipt: &str,
     local: bool,
 ) -> bool {
+    let earlier = Path::new(receipt)
+        .strip_prefix(Path::new(root).join(dir.as_str()))
+        .ok()
+        .and_then(|below| below.components().next()?.as_os_str().to_str())
+        .filter(|name| local && is_run_stamp(name));
+    let stamp = earlier.unwrap_or(stamp);
     if stamp.is_empty()
         || !stamp
             .bytes()
@@ -603,6 +621,29 @@ mod tests {
             "20261111T140000Z"
         ));
         assert!(!matches("/remote/.versions/../sub/a.txt", ".."));
+        // Under another stamp on the server, and another file on the disk.
+        assert!(!matches(
+            "/remote/.versions/20261110T140000Z/sub/a.txt",
+            "20261111T140000Z"
+        ));
+        for (rel, valid) in [("sub/a.txt", true), ("sub/b.txt", false)] {
+            let receipt = std::path::Path::new("/local").join(super::archive_rel_path(
+                &dir,
+                "20261110T140000Z",
+                rel,
+            ));
+            assert_eq!(
+                super::archive_receipt_matches(
+                    "/local",
+                    &dir,
+                    "20261111T140000Z",
+                    "sub/a.txt",
+                    &receipt.to_string_lossy(),
+                    true
+                ),
+                valid
+            );
+        }
     }
     use super::*;
     use crate::providers::RemoteEntry;
