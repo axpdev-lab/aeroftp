@@ -154,6 +154,7 @@ describe('a folder still running when another account comes in', () => {
     let hook: ReturnType<typeof useTransferEvents>;
     let listedAt = 0;
     const counted: string[] = [];
+    let connection = 1;
 
     beforeEach(async () => {
         const quiet = { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null };
@@ -164,7 +165,7 @@ describe('a folder still running when another account comes in', () => {
                 transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => { listedAt = Date.now(); told.push('refresh'); },
                 remoteRefreshStartedAt: () => listedAt,
                 loadLocalFiles: () => told.push('refresh'), currentLocalPath: '/home/a', currentRemotePath: '/a',
-                onTransferStart: () => told.push('open'), onTransferComplete: ({ direction, bytes }: { direction: string; bytes: number }) => counted.push(`${direction} ${bytes}`),
+                storageConnection: () => connection, onTransferStart: () => told.push('open'), onTransferComplete: ({ direction, bytes }: { direction: string; bytes: number }) => counted.push(`${direction} ${bytes}`),
             } as unknown as Parameters<typeof useTransferEvents>[0]);
             return null;
         };
@@ -446,6 +447,19 @@ describe('a folder still running when another account comes in', () => {
                 await change(() => queue.setAccount(back));
                 expect(counted).toEqual(back === ANNA ? ['upload 7'] : []);
             }
+        });
+
+        it('counts nothing on a server opened while the account was read again', async () => {
+            await emit('start', 'up-1', 'up', undefined, { direction: 'upload' });
+            await change(() => queue.setAccount(undefined));
+            await emit('complete', 'up-1', 'up', undefined, { direction: 'upload', progress: { total: 7 } });
+            connection += 1;
+            await change(() => queue.setAccount(ANNA));
+            expect(counted).toEqual([]);
+        });
+
+        it('reads the storage connection from the counter every connect moves on', () => {
+            expect(app).toContain('storageConnection: () => quotaConnectionRef.current,');
         });
 
         it('refreshes for the first account what ended while it was being created', async () => {

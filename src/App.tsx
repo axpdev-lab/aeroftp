@@ -8058,6 +8058,7 @@ const App: React.FC = () => {
     onBatchProgress: setActiveBatchSnapshot,
     onScanningUpdate: setScanningState,
     onTransferComplete: handleQuotaAfterTransfer,
+    storageConnection: () => quotaConnectionRef.current,
     maxChannels: (liveConnectionParams.protocol && isFtpProtocol(liveConnectionParams.protocol as ProviderType))
       ? TRANSFER_SPEED_PRESETS[sessionTransferSpeedPreset].channels
       : maxConcurrentTransfers,

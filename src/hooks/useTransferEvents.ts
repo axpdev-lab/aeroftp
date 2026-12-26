@@ -90,6 +90,9 @@ interface UseTransferEventsOptions {
    *  full recursive rescan. `bytes` is 0 when the size is not a byte count
    *  (folder transfer reporting file counts). */
   onTransferComplete?: (info: { direction: string; bytes: number }) => void;
+  /** The connection whose storage is shown, a number that moves on when
+   *  another one takes its place. */
+  storageConnection?: () => number;
   /** Max concurrent transfers (from speed preset: 1/3/5): controls visible channel slots */
   maxChannels?: number;
   /** Real aggregate byte snapshot for the active folder/batch transfer, so the
@@ -224,7 +227,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // While the account is not known: the last one that was, which lists to
   // refresh and which transfers to count in the used space when it comes back.
   const awayFrom = useRef<{
-    account: number | null; remote: boolean; local: boolean; completed: { direction: string; bytes: number }[];
+    account: number | null; remote: boolean; local: boolean; completed: { direction: string; bytes: number; on?: number }[];
   } | null>(null);
   const remoteRefreshAskedAt = useRef(0);
   // transfer_id -> logId of the failure line finalized for that transfer when
@@ -317,7 +320,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     if (away && (away.account === now || away.account === null)) {
       if (away.remote) refreshRemoteSoon();
       if (away.local) optRef.current.loadLocalFiles(optRef.current.currentLocalPath);
-      for (const info of away.completed) optRef.current.onTransferComplete?.(info);
+      // Never on the server of another tab opened meanwhile.
+      const shown = optRef.current.storageConnection?.();
+      for (const { on, ...info } of away.completed) if (on === shown) optRef.current.onTransferComplete?.(info);
     }
     if (before === undefined) return false;
     const waiting = [...pendingFileLogIds.current.values()].flat();
@@ -766,7 +771,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (quiet && away && away.account === owner) {
         optRef.current.loadRemoteFiles = () => { away.remote = true; };
         optRef.current.loadLocalFiles = () => { away.local = true; };
-        optRef.current.onTransferComplete = info => { away.completed.push(info); };
+        optRef.current.onTransferComplete = info => { away.completed.push({ ...info, on: live.storageConnection?.() }); };
       }
       try {
         onTransferEvent(event, row);
