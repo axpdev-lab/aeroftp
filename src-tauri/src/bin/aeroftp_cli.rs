@@ -11703,13 +11703,20 @@ fn report_interrupted(format: OutputFormat, what: &str) -> i32 {
 /// completed) is never touched. Silent best-effort: the UI already removed
 /// the row. The resumable part and the segmented temporary are removed only
 /// when no live transfer holds them (CodeRabbit on 487373b2): a transfer of
-/// the same file still running, or started since, keeps its own.
-async fn discard_partial_sidecars(local_path: &str) {
+/// the same file still running, or started since, keeps its own. A path in
+/// `kept` is left as it is.
+async fn discard_partial_sidecars(
+    local_path: &str,
+    kept: &std::collections::HashSet<std::path::PathBuf>,
+) {
     let local = std::path::Path::new(local_path);
     for temp in [
         ftp_client_gui_lib::providers::multi_thread::aerotmp_path_for(local),
         ftp_client_gui_lib::providers::multi_thread::segmented_temp_path_for(local),
     ] {
+        if kept.contains(&temp) {
+            continue;
+        }
         let _ = tokio::task::spawn_blocking(move || {
             ftp_client_gui_lib::providers::atomic_write::remove_temp_unless_live(&temp)
         })
@@ -11717,7 +11724,65 @@ async fn discard_partial_sidecars(local_path: &str) {
     }
     let readahead_temp =
         ftp_client_gui_lib::providers::atomic_write::readahead_temp_path_for(local);
-    let _ = tokio::fs::remove_file(&readahead_temp).await;
+    if !kept.contains(&readahead_temp) {
+        let _ = tokio::fs::remove_file(&readahead_temp).await;
+    }
+}
+
+/// What clearing a row of the TUI queue may remove. Only a download that did
+/// not complete has parts of its own: a finished one renamed them, and the
+/// file next to an upload's source is not the upload's.
+#[derive(Default)]
+struct TuiDownloadParts {
+    /// Local paths of the downloads started and not completed.
+    unfinished: std::collections::HashSet<String>,
+    /// Part names already taken when a copy from this computer started. One
+    /// of them can be the source of the copy (`report.aerotmp` to `report`).
+    kept: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl TuiDownloadParts {
+    fn started(&mut self, source: ftp_client_gui_lib::providers::ProviderType, local_path: &str) {
+        use ftp_client_gui_lib::providers::{atomic_write, multi_thread, ProviderType};
+        self.unfinished.insert(local_path.to_string());
+        // From a server, a part that was there is the one the download goes on
+        // from, and it is discarded with the row.
+        if !matches!(
+            source,
+            ProviderType::Local | ProviderType::Mtp | ProviderType::Peer
+        ) {
+            return;
+        }
+        let local = std::path::Path::new(local_path);
+        let part = multi_thread::aerotmp_path_for(local);
+        let segmented = multi_thread::segmented_temp_path_for(local);
+        let readahead = atomic_write::readahead_temp_path_for(local);
+        for (name, kept) in [
+            (part.clone(), part.clone()),
+            // The record is removed together with its part.
+            (atomic_write::part_record_path_for(local), part),
+            (segmented.clone(), segmented),
+            (readahead.clone(), readahead),
+        ] {
+            let free = matches!(
+                std::fs::symlink_metadata(&name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if !free {
+                self.kept.insert(kept);
+            }
+        }
+    }
+
+    fn completed(&mut self, local_path: &str) {
+        self.unfinished.remove(local_path);
+    }
+
+    async fn discard(&mut self, local_path: &str) {
+        if self.unfinished.remove(local_path) {
+            discard_partial_sidecars(local_path, &self.kept).await;
+        }
+    }
 }
 
 /// Run a `--delta` attempt until it ends or Ctrl-C stops it (`None`). The
@@ -21960,6 +22025,7 @@ async fn run_cli_tui_worker(
     // replayed in arrival order before the worker blocks on the channel again,
     // so nothing the user did mid-transfer is lost or reordered.
     let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
+    let mut download_parts = TuiDownloadParts::default();
 
     loop {
         let command = match pending.pop_front() {
@@ -22238,6 +22304,7 @@ async fn run_cli_tui_worker(
                     });
                     continue;
                 };
+                download_parts.started(active_session.provider_mut().provider_type(), &local_path);
                 let transfer = download_tui_session_via_cli_handler(
                     active_session,
                     &remote_path,
@@ -22249,6 +22316,7 @@ async fn run_cli_tui_worker(
                     .await
                 {
                     TransferDrive::Completed => {
+                        download_parts.completed(&local_path);
                         let _ = event_tx.send(WorkerEvent::TransferDone {
                             id,
                             message: format!("Downloaded {} -> {}", remote_path, local_path),
@@ -22345,7 +22413,7 @@ async fn run_cli_tui_worker(
                 }
             }
             WorkerCommand::DiscardPartial { local_path } => {
-                discard_partial_sidecars(&local_path).await;
+                download_parts.discard(&local_path).await;
             }
             // Phase 3: real local filesystem listing/stat for dual-pane.
             WorkerCommand::LocalList { path } => {
@@ -111350,7 +111418,7 @@ mod tests {
             .open(&segmented)
             .unwrap();
         live.try_lock().unwrap();
-        discard_partial_sidecars(&local_str).await;
+        discard_partial_sidecars(&local_str, &Default::default()).await;
         assert!(
             segmented.exists(),
             "the discard removed a live transfer's segmented temporary"
@@ -111364,12 +111432,91 @@ mod tests {
         let inherited = live.try_clone().unwrap();
         live.unlock().unwrap();
         drop(live);
-        discard_partial_sidecars(&local_str).await;
+        discard_partial_sidecars(&local_str, &Default::default()).await;
         assert!(
             !segmented.exists(),
             "the discard kept a temporary no transfer holds"
         );
         drop(inherited);
+    }
+
+    /// A folder with `report` + `suffix` in it, and the path of `report`.
+    fn beside_report(suffix: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("report{suffix}"));
+        std::fs::write(&file, b"the only copy").unwrap();
+        let local = dir.path().join("report").to_string_lossy().into_owned();
+        (dir, file, local)
+    }
+
+    const PART_SUFFIXES: [&str; 4] = [".aerotmp", ".aerosrctmp", ".aerosegtmp", ".aeroardtmp"];
+
+    /// CodeRabbit on 8d0e48634 (#1795): with a local folder profile, clearing
+    /// the row of a refused copy of `report.aerotmp` to `report` removed the
+    /// source, which has the name of a part of the destination.
+    #[tokio::test]
+    async fn clearing_a_row_keeps_the_source_of_a_copy_from_this_computer() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for suffix in PART_SUFFIXES {
+            for source in [ProviderType::Local, ProviderType::Mtp, ProviderType::Peer] {
+                let (dir, file, local) = beside_report(suffix);
+                let mut parts = TuiDownloadParts::default();
+                parts.started(source, &local);
+                if suffix == ".aerosrctmp" {
+                    // The copy was cancelled with a part of its own there.
+                    std::fs::write(dir.path().join("report.aerotmp"), b"half").unwrap();
+                }
+                parts.discard(&local).await;
+                assert!(file.exists(), "{source:?}: the source {suffix} is gone");
+                // A later row of the same destination, from a server.
+                parts.started(ProviderType::Sftp, &local);
+                parts.discard(&local).await;
+                assert!(file.exists(), "a later row removed the source {suffix}");
+            }
+        }
+    }
+
+    /// A finished download has no part left, and an upload never had one.
+    #[tokio::test]
+    async fn clearing_a_finished_row_or_an_upload_removes_nothing() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for suffix in PART_SUFFIXES {
+            let (_dir, file, local) = beside_report(suffix);
+            let mut parts = TuiDownloadParts::default();
+            parts.discard(&local).await;
+            assert!(file.exists(), "an upload's row removed {suffix}");
+            parts.started(ProviderType::Sftp, &local);
+            parts.completed(&local);
+            parts.discard(&local).await;
+            assert!(file.exists(), "a finished row removed {suffix}");
+        }
+    }
+
+    /// The parts of an unfinished download still go with its row: those a
+    /// server's download went on from, and those a local copy made itself.
+    #[tokio::test]
+    async fn clearing_an_unfinished_row_still_removes_its_parts() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for (source, there_before) in [(ProviderType::Sftp, true), (ProviderType::Local, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("report").to_string_lossy().into_owned();
+            let mut parts = TuiDownloadParts::default();
+            if !there_before {
+                parts.started(source, &local);
+            }
+            for suffix in PART_SUFFIXES {
+                std::fs::write(format!("{local}{suffix}"), b"half").unwrap();
+            }
+            if there_before {
+                parts.started(source, &local);
+            }
+            parts.discard(&local).await;
+            let left: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(left.is_empty(), "{source:?} left {left:?}");
+        }
     }
 
     /// m4 (review of #951): the transfer task of `get -r` and of a glob keeps
