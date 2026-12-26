@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokālā transkripcija neizdevās.",
             "voiceListeningLocally": "Klausās lokāli...",
             "voiceMicrophoneFailed": "Nevar piekļūt mikrofonam.",
-            "turnStoppedByConnection": "Apturēts: lietotne tika bloķēta vai mainījās savienojums. Lai turpinātu, nosūtiet jaunu ziņojumu. Ja pārslēdzāt kontu, vispirms atkārtoti savienojieties ar serveri."
+            "turnStoppedByConnection": "Apturēts: lietotne tika bloķēta vai mainījās savienojums. Lai turpinātu, nosūtiet jaunu ziņojumu. Ja pārslēdzāt kontu, vispirms atkārtoti savienojieties ar serveri.",
+            "stoppedTool": {
+                "unknown": "{tool}: jau tika izpildīts, kad AeroAgent apstājās. Tas vēl var tikt pabeigts.",
+                "finished": "{tool}: jau tika izpildīts, kad AeroAgent apstājās. Tas ir pabeigts.",
+                "failed": "{tool}: jau tika izpildīts, kad AeroAgent apstājās. Tas beidzās ar kļūdu."
+            }
         },
         "archive": {
             "passwordRequired": "Šis arhīvs ir aizsargāts ar paroli",

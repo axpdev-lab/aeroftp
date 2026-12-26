@@ -11,7 +11,7 @@ import {
     deleteSession as deleteSessionApi,
     createBranch as createBranchApi, switchBranch as switchBranchApi,
     deleteBranch as deleteBranchApi, saveBranchMessage,
-    createConversation, BranchMessage,
+    createConversation, BranchMessage, fromToolColumn, toToolColumn,
     activeAccountKey, bulkRemovalCount, deletedFromHistory, openedFromHistory, removedFromHistory,
 } from '../../utils/chatHistory';
 import { Message } from './aiChatTypes';
@@ -25,6 +25,9 @@ const toStored = (m: Message): ConversationMessage => ({
     id: m.id,
     role: m.role,
     content: m.content,
+    toolName: m.toolName,
+    refusedTools: m.refusedTools,
+    stoppedTools: m.stoppedTools,
     timestamp: m.timestamp.toISOString(),
     modelInfo: m.modelInfo,
     tokenInfo: m.tokenInfo,
@@ -35,7 +38,7 @@ const toBranchRow = (branchId: string, m: Message): BranchMessage => ({
     branch_id: branchId,
     role: m.role,
     content: m.content,
-    tool_calls: null,
+    tool_calls: toToolColumn(m),
     thinking: null,
     tokens_in: m.tokenInfo?.inputTokens ?? 0,
     tokens_out: m.tokenInfo?.outputTokens ?? 0,
@@ -55,6 +58,7 @@ const fromBranchRow = (m: BranchMessage): Message => ({
     id: m.id,
     role: m.role as 'user' | 'assistant',
     content: m.content,
+    ...fromToolColumn(m.tool_calls),
     timestamp: new Date(m.created_at),
     modelInfo: m.model ? {
         modelName: m.model,

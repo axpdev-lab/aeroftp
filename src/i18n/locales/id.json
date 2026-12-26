@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Transkripsi lokal gagal.",
             "voiceListeningLocally": "Mendengarkan secara lokal...",
             "voiceMicrophoneFailed": "Tidak dapat mengakses mikrofon.",
-            "turnStoppedByConnection": "Dihentikan: aplikasi dikunci atau koneksi berubah. Kirim pesan baru untuk melanjutkan. Jika Anda beralih akun, hubungkan kembali ke server terlebih dahulu."
+            "turnStoppedByConnection": "Dihentikan: aplikasi dikunci atau koneksi berubah. Kirim pesan baru untuk melanjutkan. Jika Anda beralih akun, hubungkan kembali ke server terlebih dahulu.",
+            "stoppedTool": {
+                "unknown": "{tool}: sudah berjalan saat AeroAgent berhenti. Proses ini masih bisa selesai.",
+                "finished": "{tool}: sudah berjalan saat AeroAgent berhenti. Proses ini sudah selesai.",
+                "failed": "{tool}: sudah berjalan saat AeroAgent berhenti. Proses ini berakhir dengan kesalahan."
+            }
         },
         "archive": {
             "passwordRequired": "Arsip ini dilindungi kata sandi",

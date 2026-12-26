@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Nabigo ang lokal na transkripsyon.",
             "voiceListeningLocally": "Nakikinig nang lokal...",
             "voiceMicrophoneFailed": "Hindi ma-access ang mikropono.",
-            "turnStoppedByConnection": "Itinigil: na-lock ang app o nagbago ang koneksyon. Magpadala ng bagong mensahe para magpatuloy. Kung nagpalit ka ng account, kumonekta muna ulit sa server."
+            "turnStoppedByConnection": "Itinigil: na-lock ang app o nagbago ang koneksyon. Magpadala ng bagong mensahe para magpatuloy. Kung nagpalit ka ng account, kumonekta muna ulit sa server.",
+            "stoppedTool": {
+                "unknown": "{tool}: tumatakbo na noong huminto ang AeroAgent. Maaari pa rin itong matapos.",
+                "finished": "{tool}: tumatakbo na noong huminto ang AeroAgent. Natapos na ito.",
+                "failed": "{tool}: tumatakbo na noong huminto ang AeroAgent. Natapos ito nang may error."
+            }
         },
         "archive": {
             "passwordRequired": "Ang archive na ito ay protektado ng password",

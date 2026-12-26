@@ -14,7 +14,7 @@ import { useAIChatConversations } from './useAIChatConversations';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 /** `ai_chat.db` as the backend serves it: a message of a missing conversation is refused. */
-interface Row { id: string; content: string }
+interface Row { id: string; content: string; tool_calls?: string | null }
 interface Database { sessions: Map<string, { title: string; messages: Row[]; branches: Map<string, Row[]>; active?: string | null }> }
 const empty = (): Database => ({ sessions: new Map() });
 let db: Database;
@@ -23,9 +23,10 @@ let failing: string | null;
 /** Whether the list of the conversations stops before this one, as it does after 200. */
 let beyondTheList: boolean;
 
-const upsert = (rows: Row[], { id, content }: Row) => {
+const upsert = (rows: Row[], { id, content, tool_calls }: Row) => {
     const row = rows.find((one) => one.id === id);
-    if (row) row.content = content; else rows.push({ id, content });
+    const kept = { content, ...(tool_calls ? { tool_calls } : {}) };
+    if (row) Object.assign(row, kept); else rows.push({ id, ...kept });
 };
 /** The rows of every branch share one table: an id already there is updated where it is. */
 const upsertInBranch = (branch: Row[], row: Row) => {
@@ -123,6 +124,28 @@ describe('the open conversation and the history on disk', () => {
         await persist(said(1, 2, 3, 4));
         expect(stored()).toEqual(['m1', 'm2', 'm3', 'm4']);
         expect(chat.historyUnsaved).toBe(false);
+    });
+
+    it('keeps what its messages say of tools, in a branch and out of it', async () => {
+        const tools: Partial<Message>[] = [{ toolName: 'local_read' }, { refusedTools: ['remote_edit'] }, { stoppedTools: [{ id: 'run', name: 'shell_execute', outcome: 'unknown' }] }];
+        const messages = said(1, 2, 3).map((message, index) => ({ ...message, ...tools[index] }));
+        const kept = () => chat.messages.map(({ toolName, refusedTools, stoppedTools }) => JSON.parse(JSON.stringify({ toolName, refusedTools, stoppedTools })));
+        const reopen = async () => {
+            const { id, title } = { id: chat.activeConversationId!, title: '' };
+            await act(async () => chat.startNewChat());
+            expect(chat.messages, 'setup: another chat is open').toEqual([]);
+            await act(async () => chat.switchConversation({ id, title, messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
+        };
+        await act(async () => chat.startNewChat());
+        await persist(messages);
+        await reopen();
+        expect(kept()).toEqual(tools);
+        await act(async () => chat.forkConversation('m3'));
+        expect(chat.activeBranchId, 'setup: on the branch').not.toBeNull();
+        await persist([...chat.messages, { ...said(4)[0], toolName: 'local_list' }]);
+        await reopen();
+        expect(chat.activeBranchId).not.toBeNull();
+        expect(kept()).toEqual([...tools, { toolName: 'local_list' }]);
     });
 
     it('goes back whole into a history that an import replaced', async () => {

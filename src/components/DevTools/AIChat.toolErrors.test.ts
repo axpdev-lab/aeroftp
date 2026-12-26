@@ -5,6 +5,7 @@
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildToolRegistry } from './aiChatToolRegistry';
 import { AIChat } from './AIChat';
 import type { Message } from './aiChatTypes';
 import { getDefaultAISettings } from '../../types/ai';
@@ -22,6 +23,7 @@ const backend = vi.hoisted(() => ({
     session: undefined as unknown,
 }));
 const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
+const plugins = [{ id: 'plug', name: 'Plug', version: '1', author: 'a', enabled: true, tools: [{ name: 'slow_plugin', description: 'slow plugin', command: 'x', integrity: 'y', dangerLevel: 'medium', parameters: [] }] }];
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
 const conversations = vi.hoisted(() => ({
     // One message, so the list with the approvals is on screen instead of the welcome page.
@@ -38,7 +40,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     backend.calls.push({ command, args });
     if (command === 'get_credential' && args?.account === 'config_ai_settings') await backend.settingsRead;
     if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
-    if (command === 'list_plugins') return [];
+    if (command === 'list_plugins') return plugins;
+    if (command === 'prepare_plugin_tool_approval') return { approvalRequired: false };
+    if (command === 'execute_plugin_tool') return backend.tool(args ?? {});
     if (command === 'provider_gui_owner') {
         if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
         return { target: backend.epoch, owner: backend.owner, holds: backend.holds, account: backend.account };
@@ -349,8 +353,8 @@ describe.each([
         const cancelled = () => chat.said.filter(message => message.content.includes('cancelled')) as Array<{ content: string; refusedTools?: string[] }>;
         const edited = () => sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_edit');
         let finish: () => void;
-        const ask = async (calls: typeof edits) => {
-            backend.answers = [answer(asksFor('tool_search', { query: 'remote_edit' }).tool_calls), answer(calls)];
+        const ask = async (calls: typeof edits, query = 'remote_edit') => {
+            backend.answers = [answer(asksFor('tool_search', { query }).tool_calls), answer(calls)];
             await send('edit');
             backend.tool = () => new Promise(resolve => { finish = () => resolve({ success: true, message: 'edited' }); });
         };
@@ -386,6 +390,84 @@ describe.each([
             await press('ai.toolApproval.allowAllCalls');
             expect(edited().length, 'setup: it runs').toBeGreaterThan(0);
             expect(labels().filter(label => /approve|allow|reject/i.test(label))).toEqual([]);
+        });
+
+        const stopped = () => (chat.said as unknown as Message[]).filter(message => message.stoppedTools);
+        const outcomes = () => stopped().map(message => message.stoppedTools!.map(({ name, outcome }) => [name, outcome]));
+        const stop = () => act(async () => besideTheSpinner()!.click());
+
+        it('Stop says that it had started, then how it ended', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            const before = chat.said.length;
+            await stop();
+            expect(outcomes(), 'only the one that ran').toEqual([[['remote_edit', 'unknown']]]);
+            expect(stopped()[0].content).toBe('ai.stoppedTool.unknown');
+            await end();
+            expect(outcomes()).toEqual([[['remote_edit', 'finished']]]);
+            expect(stopped()[0].content).toBe('ai.stoppedTool.finished');
+            expect(chat.said, 'its result is not shown as one of the turn').toHaveLength(before + 1);
+        });
+
+        it.each([
+            ['threw', async () => { throw 'Permission denied'; }],
+            ['reported a failure', async () => ({ success: false, message: 'no' })],
+            ['was refused for another connection', async () => { throw 'CONNECTION_CHANGED: the connection changed'; }],
+        ])('Stop says so when it then %s', async (_, last) => {
+            await ask(edits.slice(0, 1));
+            let go = () => {};
+            backend.tool = async () => { await new Promise<void>(resolve => { go = resolve; }); return last(); };
+            await press('ai.toolApproval.allow');
+            await stop();
+            await act(async () => go());
+            await settle();
+            expect(outcomes()).toEqual([[['remote_edit', 'failed']]]);
+        });
+
+        it('Stop says it of the tool of a plugin too', async () => {
+            const name = buildToolRegistry(plugins as never, []).find(entry => entry.source.kind === 'plugin')!.tool.name;
+            await ask([{ id: 'plug', name, arguments: {} }] as never, name);
+            await press('ai.toolApproval.allow');
+            expect(sent('execute_plugin_tool'), 'setup: it runs').toHaveLength(1);
+            await stop();
+            expect(outcomes()).toEqual([[[name, 'unknown']]]);
+            await end();
+            expect(outcomes()).toEqual([[[name, 'finished']]]);
+        });
+
+        it('Stop names no tool that still waits for its approval window', async () => {
+            await ask(edits.slice(0, 1));
+            backend.approval = { approvalRequired: true, requestId: 'req' };
+            let answerWindow = (_: unknown) => {};
+            backend.grant = () => new Promise(resolve => { answerWindow = resolve; });
+            await press('ai.toolApproval.allow');
+            expect(sent('grant_ai_tool_approval'), 'setup: the window is open').toHaveLength(1);
+            await stop();
+            await act(async () => answerWindow({ approved: true, grantId: 'grant' }));
+            await settle();
+            expect(edited(), 'approved too late, it does not run').toEqual([]);
+            expect(stopped()).toEqual([]);
+        });
+
+        it('says nothing of one that ended before Stop', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            await end();
+            await press('ai.toolApproval.rejectExecution');
+            await act(async () => root.unmount());
+            expect(edited(), 'setup: it ran').toHaveLength(1);
+            expect(stopped()).toEqual([]);
+        });
+
+        it('is named in the chat that is saved as the panel closes', async () => {
+            await ask(edits);
+            await press('ai.toolApproval.approveThis');
+            conversations.messagesRef.current = [];
+            conversations.persistConversation.mockClear();
+            await act(async () => root.unmount());
+            const saved = conversations.persistConversation.mock.calls.slice(-1)[0]?.[0] as Message[] | undefined;
+            conversations.messagesRef.current = [];
+            expect(saved?.map(message => message.stoppedTools?.map(tool => tool.name))).toEqual([['remote_edit']]);
         });
 
         it('Stop takes its panel away with the turn', async () => {

@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Kohalik transkribeerimine ebaõnnestus.",
             "voiceListeningLocally": "Kohalik kuulamine...",
             "voiceMicrophoneFailed": "Mikrofonile ei pääse ligi.",
-            "turnStoppedByConnection": "Peatatud: rakendus lukustati või ühendus muutus. Jätkamiseks saatke uus sõnum. Kui vahetasite kontot, ühendage esmalt uuesti serveriga."
+            "turnStoppedByConnection": "Peatatud: rakendus lukustati või ühendus muutus. Jätkamiseks saatke uus sõnum. Kui vahetasite kontot, ühendage esmalt uuesti serveriga.",
+            "stoppedTool": {
+                "unknown": "{tool}: töötas juba, kui AeroAgent peatus. See võib siiski lõpuni jõuda.",
+                "finished": "{tool}: töötas juba, kui AeroAgent peatus. See on lõpetatud.",
+                "failed": "{tool}: töötas juba, kui AeroAgent peatus. See lõppes veaga."
+            }
         },
         "archive": {
             "passwordRequired": "See arhiiv on parooliga kaitstud",

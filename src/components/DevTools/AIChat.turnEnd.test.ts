@@ -366,6 +366,8 @@ it('ends the turn at the lock, and does not resume it', async () => {
     expect(tools()).toHaveLength(1);
     expect(sent('ai_chat')).toHaveLength(1);
     expect(notices()).toBe(1);
+    // The one that ran on is named, and then how it ended.
+    expect(chat.said.slice(-2).map(message => message.content)).toEqual(['ai.stoppedTool.finished', STOPPED]);
     expect(status).toBe('idle');
 });
 

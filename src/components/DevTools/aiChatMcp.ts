@@ -71,6 +71,8 @@ export interface McpToolCallContext {
     skipNativeDialog: boolean;
     /** Throws when the turn ended or the registry entry changed. */
     assertCurrent: () => void;
+    /** Called as the server is asked to run the tool. */
+    onStart?: () => void;
     /** Serializes backend approval windows. */
     serialize: <T>(run: () => Promise<T>) => Promise<T>;
     notApproved: string;
@@ -102,6 +104,7 @@ export async function runMcpTool(invoke: Invoke, context: McpToolCallContext): P
         });
         if (!grant.approved || !grant.grantId) throw new ToolDeniedError(context.notApproved);
         context.assertCurrent();
+        context.onStart?.();
         return invoke('mcp_client_tool_call', { call: { ...call, approvalGrantId: grant.grantId }, turnId: context.turnId });
     });
 }

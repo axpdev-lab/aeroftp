@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Vietinė transkripcija nepavyko.",
             "voiceListeningLocally": "Klausomasi vietoje...",
             "voiceMicrophoneFailed": "Nepavyko pasiekti mikrofono.",
-            "turnStoppedByConnection": "Sustabdyta: programa buvo užrakinta arba pasikeitė ryšys. Norėdami tęsti, išsiųskite naują žinutę. Jei perjungėte paskyrą, pirmiausia iš naujo prisijunkite prie serverio."
+            "turnStoppedByConnection": "Sustabdyta: programa buvo užrakinta arba pasikeitė ryšys. Norėdami tęsti, išsiųskite naują žinutę. Jei perjungėte paskyrą, pirmiausia iš naujo prisijunkite prie serverio.",
+            "stoppedTool": {
+                "unknown": "{tool}: jau buvo vykdoma, kai AeroAgent sustojo. Tai dar gali būti baigta.",
+                "finished": "{tool}: jau buvo vykdoma, kai AeroAgent sustojo. Tai baigta.",
+                "failed": "{tool}: jau buvo vykdoma, kai AeroAgent sustojo. Tai baigėsi klaida."
+            }
         },
         "archive": {
             "passwordRequired": "Šis archyvas apsaugotas slaptažodžiu",

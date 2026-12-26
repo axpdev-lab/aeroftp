@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokal transkribering mislyktes.",
             "voiceListeningLocally": "Lytter lokalt...",
             "voiceMicrophoneFailed": "Får ikke tilgang til mikrofonen.",
-            "turnStoppedByConnection": "Stoppet: appen ble låst, eller tilkoblingen ble endret. Send en ny melding for å fortsette. Hvis du har byttet konto, må du først koble til serveren igjen."
+            "turnStoppedByConnection": "Stoppet: appen ble låst, eller tilkoblingen ble endret. Send en ny melding for å fortsette. Hvis du har byttet konto, må du først koble til serveren igjen.",
+            "stoppedTool": {
+                "unknown": "{tool}: kjørte allerede da AeroAgent stoppet. Det kan fortsatt bli fullført.",
+                "finished": "{tool}: kjørte allerede da AeroAgent stoppet. Det er fullført.",
+                "failed": "{tool}: kjørte allerede da AeroAgent stoppet. Det endte med en feil."
+            }
         },
         "archive": {
             "passwordRequired": "Dette arkivet er passordbeskyttet",

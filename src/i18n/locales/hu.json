@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "A helyi átírás sikertelen.",
             "voiceListeningLocally": "Helyi figyelés...",
             "voiceMicrophoneFailed": "Nem lehet hozzáférni a mikrofonhoz.",
-            "turnStoppedByConnection": "Leállítva: az alkalmazást zárolták, vagy megváltozott a kapcsolat. A folytatáshoz küldjön új üzenetet. Ha fiókot váltott, előbb csatlakozzon újra a kiszolgálóhoz."
+            "turnStoppedByConnection": "Leállítva: az alkalmazást zárolták, vagy megváltozott a kapcsolat. A folytatáshoz küldjön új üzenetet. Ha fiókot váltott, előbb csatlakozzon újra a kiszolgálóhoz.",
+            "stoppedTool": {
+                "unknown": "{tool}: már futott, amikor az AeroAgent leállt. Még befejeződhet.",
+                "finished": "{tool}: már futott, amikor az AeroAgent leállt. Befejeződött.",
+                "failed": "{tool}: már futott, amikor az AeroAgent leállt. Hibával ért véget."
+            }
         },
         "archive": {
             "passwordRequired": "Ez az archívum jelszóval védett",

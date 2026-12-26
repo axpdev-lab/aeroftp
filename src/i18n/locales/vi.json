@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Chuyển giọng nói thành văn bản cục bộ thất bại.",
             "voiceListeningLocally": "Đang nghe cục bộ...",
             "voiceMicrophoneFailed": "Không thể truy cập micrô.",
-            "turnStoppedByConnection": "Đã dừng: ứng dụng đã bị khóa hoặc kết nối đã thay đổi. Gửi tin nhắn mới để tiếp tục. Nếu bạn đã chuyển tài khoản, hãy kết nối lại với máy chủ trước."
+            "turnStoppedByConnection": "Đã dừng: ứng dụng đã bị khóa hoặc kết nối đã thay đổi. Gửi tin nhắn mới để tiếp tục. Nếu bạn đã chuyển tài khoản, hãy kết nối lại với máy chủ trước.",
+            "stoppedTool": {
+                "unknown": "{tool}: đã đang chạy khi AeroAgent dừng lại. Thao tác này vẫn có thể hoàn tất.",
+                "finished": "{tool}: đã đang chạy khi AeroAgent dừng lại. Thao tác này đã hoàn tất.",
+                "failed": "{tool}: đã đang chạy khi AeroAgent dừng lại. Thao tác này đã kết thúc với lỗi."
+            }
         },
         "archive": {
             "passwordRequired": "Tệp lưu trữ này được bảo vệ bằng mật khẩu",

@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Unukuzi wa ndani umeshindwa.",
             "voiceListeningLocally": "Inasikiliza ndani ya kifaa...",
             "voiceMicrophoneFailed": "Imeshindwa kufikia maikrofoni.",
-            "turnStoppedByConnection": "Imesimamishwa: programu ilifungwa au muunganisho ulibadilika. Tuma ujumbe mpya ili kuendelea. Ikiwa umebadilisha akaunti, unganisha tena kwa seva kwanza."
+            "turnStoppedByConnection": "Imesimamishwa: programu ilifungwa au muunganisho ulibadilika. Tuma ujumbe mpya ili kuendelea. Ikiwa umebadilisha akaunti, unganisha tena kwa seva kwanza.",
+            "stoppedTool": {
+                "unknown": "{tool}: tayari ilikuwa ikiendeshwa AeroAgent iliposimama. Bado inaweza kukamilika.",
+                "finished": "{tool}: tayari ilikuwa ikiendeshwa AeroAgent iliposimama. Imekamilika.",
+                "failed": "{tool}: tayari ilikuwa ikiendeshwa AeroAgent iliposimama. Iliisha kwa hitilafu."
+            }
         },
         "archive": {
             "passwordRequired": "Kumbukumbu hii inalindwa na nenosiri",

@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokale transcriptie mislukt.",
             "voiceListeningLocally": "Lokaal luisteren...",
             "voiceMicrophoneFailed": "Geen toegang tot microfoon.",
-            "turnStoppedByConnection": "Gestopt: de app is vergrendeld of de verbinding is gewijzigd. Stuur een nieuw bericht om door te gaan. Als u van account bent gewisseld, maak dan eerst opnieuw verbinding met de server."
+            "turnStoppedByConnection": "Gestopt: de app is vergrendeld of de verbinding is gewijzigd. Stuur een nieuw bericht om door te gaan. Als u van account bent gewisseld, maak dan eerst opnieuw verbinding met de server.",
+            "stoppedTool": {
+                "unknown": "{tool}: was al bezig toen AeroAgent stopte. Dit kan nog worden voltooid.",
+                "finished": "{tool}: was al bezig toen AeroAgent stopte. Dit is voltooid.",
+                "failed": "{tool}: was al bezig toen AeroAgent stopte. Dit eindigde met een fout."
+            }
         },
         "archive": {
             "passwordRequired": "Dit archief is beveiligd met een wachtwoord",

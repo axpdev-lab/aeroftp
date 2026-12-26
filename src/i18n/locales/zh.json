@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "本地转录失败。",
             "voiceListeningLocally": "正在本地监听...",
             "voiceMicrophoneFailed": "无法访问麦克风。",
-            "turnStoppedByConnection": "已停止：应用已锁定或连接已更改。请发送新消息以继续。如果您切换了账户，请先重新连接服务器。"
+            "turnStoppedByConnection": "已停止：应用已锁定或连接已更改。请发送新消息以继续。如果您切换了账户，请先重新连接服务器。",
+            "stoppedTool": {
+                "unknown": "{tool}：AeroAgent 停止时已在运行。它仍可能完成。",
+                "finished": "{tool}：AeroAgent 停止时已在运行。它已完成。",
+                "failed": "{tool}：AeroAgent 停止时已在运行。它以错误结束。"
+            }
         },
         "archive": {
             "passwordRequired": "此压缩包受密码保护",
