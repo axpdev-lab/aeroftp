@@ -282,6 +282,7 @@ import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, 
 import {
   buildJournalEntries,
   displayPathForRestore,
+  entriesNotShown,
   groupIdsByProfileId,
   isCancelledTransferError,
   isRestorableJournalEntry,
@@ -13706,10 +13707,12 @@ const App: React.FC = () => {
         const known = hydrated.has(queue.account) || (queue.account === null && hydrated.size > 0);
         if (queue.problem === null && !known) {
           // Queued in this window before the first account: they become its own.
-          const shown = queue.account !== null && hydrated.delete(null) ? queue.local : 0;
-          if (queue.account !== null) transferQueue.adoptLocalRows(queue.account);
+          const adopted = queue.account !== null ? transferQueue.adoptLocalRows(queue.account) : [];
+          const entries = queue.account !== null && hydrated.delete(null)
+            ? entriesNotShown(queue.entries, queue.local, adopted.flatMap(id => journalDescriptorsRef.current.get(id) ?? []))
+            : queue.entries;
           hydrated.set(queue.account, queue.created);
-          restoreJournalEntries(queue.entries.slice(0, queue.entries.length - shown), queue.account);
+          restoreJournalEntries(entries, queue.account);
         }
         if (load === queueLoadRef.current) transferQueue.setAccount(queue.account);
         if (queue.problem !== null) failed(queue.problem, wait);

@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte.",
             "resumeOpenServer": "Ni zagnano: ta prenos je bil dodan v čakalno vrsto iz hitre povezave s {server}. Povežite se tja z isto prijavo, nato ga nadaljujte.",
             "resumeServerUnknown": "Ni zagnano: ta prenos je bil dodan v čakalno vrsto iz hitre povezave in njegov strežnik ni bil shranjen. Znova ga zaženite iz plošč z datotekami.",
-            "restoredRowsRefused": "Prenosi, ki so ostali iz prejšnje različice in niso bili obnovljeni: {count}. Ni znano, kateremu strežniku ali uporabniškemu računu pripadajo. Sama obnovitev ni spremenila nobene datoteke, vendar je prekinjen prenos morda pustil nepopolno datoteko: preverite, preden jih znova zaženete iz plošč z datotekami."
+            "restoredRowsRefused": "Prenosi, ki niso bili obnovljeni: {count}. Ni znano, kateremu strežniku ali uporabniškemu računu pripadajo. Sama obnovitev ni spremenila nobene datoteke, vendar je prekinjen prenos morda pustil nepopolno datoteko: preverite, preden jih znova zaženete iz plošč z datotekami."
         },
         "settings": {
             "title": "Nastavitve",

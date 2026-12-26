@@ -999,6 +999,39 @@ pub struct AggregateSummary {
     pub by_protocol_class: Vec<ProtocolBreakdownRow>,
 }
 
+/// Whether the provider reads its own quota, so that a manual total saved on the
+/// profile is one its form no longer shows. Mirrors the TS `providerServesQuota`.
+fn serves_own_quota(p: &ProfileView<'_>) -> bool {
+    let host = host_authority(p.host);
+    let host = host.split(':').next().unwrap_or_default();
+    match p.protocol {
+        "proton" => {
+            p.options
+                .and_then(|options| options.get("proton_mode")?.as_str())
+                == Some("native")
+        }
+        "swift" if host.is_empty() => p.provider_id == Some("blomp"),
+        "swift" => host == "authenticate.blomp.com",
+        "webdav" => {
+            matches!(
+                p.provider_id,
+                Some(
+                    "megacmd"
+                        | "megacmd-webdav"
+                        | "koofr"
+                        | "opendrive-webdav"
+                        | "yandexdisk-webdav"
+                )
+            ) || matches!(host, "app.koofr.net" | "webdav.opendrive.com")
+                || host.starts_with("webdav.yandex.")
+        }
+        "peer" | "mtp" | "mega" | "box" | "pcloud" | "filen" | "internxt" | "kdrive" | "drime"
+        | "filelu" | "koofr" | "opendrive" | "yandexdisk" | "googledrive" | "dropbox"
+        | "onedrive" | "fourshared" | "zohoworkdrive" | "jottacloud" | "twake" | "dosya" => true,
+        _ => false,
+    }
+}
+
 /// Aggregate a list of profiles. Quotes are summed once per `dedup_key`; when
 /// two profiles in the same group disagree on `used` or `total`, the maximum
 /// is taken (conservative: never undercounts).
@@ -1030,7 +1063,11 @@ pub fn aggregate(profiles: &[ProfileView<'_>]) -> AggregateSummary {
         // One profile may know the used space and another the total of the
         // same storage.
         entry.used = entry.used.max(p.used.unwrap_or(0));
-        entry.total = entry.total.max(p.total.unwrap_or(0));
+        // A total with no reading is a manual one, stale where the provider
+        // reads its own.
+        if p.used.is_some() || !serves_own_quota(p) {
+            entry.total = entry.total.max(p.total.unwrap_or(0));
+        }
     }
 
     let mut total_used: u128 = 0;
@@ -1494,6 +1531,60 @@ mod tests {
             assert_eq!(read(&[scanned]), (0, 0, 0), "no total, no sum");
         }
         assert_eq!(read(&[capped]), (0, 1000, 1), "a manual total alone");
+    }
+
+    /// CodeRabbit on #1796: a manual total left on a profile whose provider reads
+    /// its own quota, which the form no longer shows, was counted as a storage.
+    #[test]
+    fn a_stale_manual_total_is_not_a_storage() {
+        let native = serde_json::json!({ "proton_mode": "native" });
+        let cli = serde_json::json!({ "proton_mode": "cli" });
+        for (protocol, provider, host, options, counted) in [
+            ("googledrive", None, "", None, false),
+            ("dosya", None, "", None, false),
+            ("proton", None, "", Some(&native), false),
+            ("proton", None, "", Some(&cli), true),
+            (
+                "webdav",
+                None,
+                "https://app.koofr.net:443/dav/Koofr",
+                None,
+                false,
+            ),
+            (
+                "webdav",
+                None,
+                "https://dav.example.com/app.koofr.net",
+                None,
+                true,
+            ),
+            (
+                "swift",
+                Some("blomp"),
+                "https://authenticate.blomp.com",
+                None,
+                false,
+            ),
+            (
+                "swift",
+                Some("blomp"),
+                "https://keystone.example.com",
+                None,
+                true,
+            ),
+            ("azure", None, "", None, true),
+            ("s3", None, "s3.example.com", None, true),
+        ] {
+            let mut capped = p("a", protocol, provider, host, 0, "ada", None, Some(1000));
+            capped.options = options;
+            let summary = aggregate(std::slice::from_ref(&capped));
+            let expected = if counted { (1000, 1) } else { (0, 0) };
+            let got = (summary.total_total, summary.deduped_quota_count);
+            assert_eq!(got, expected, "{protocol} {host} {options:?}");
+            // Beside a reading it counts as before.
+            capped.used = Some(10);
+            assert_eq!(aggregate(&[capped]).total_total, 1000, "{protocol} {host}");
+        }
     }
 
     #[test]

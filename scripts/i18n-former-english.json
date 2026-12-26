@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "d229b5811beae6eb78955f968a577ef337ebd7694de1fa5f8be551f6bb5c808c",
+    "enHash": "c1bbb08022bb2999e39c9bc1c6d1e3cff7297919b349a23d4da257d1477189ee",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -842,6 +842,7 @@
             "Restored from a previous session. Reconnect to the same server, then press Retry to re-run."
         ],
         "transfer.restoredRowsRefused": [
+            "Transfers left by an earlier version and not restored: {count}. The server or account they belong to is not known. The restore itself changed no file, but a transfer that was interrupted may have left an incomplete one: check before you start them again from the file panels.",
             "Transfers left by an earlier version and not restored: {count}. Their server is not known. No file was changed; start them again from the file panels."
         ],
         "transfer.resumeEndedByUnlock": [

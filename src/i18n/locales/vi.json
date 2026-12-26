@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại.",
             "resumeOpenServer": "Chưa bắt đầu: lượt truyền này đã được xếp hàng từ một kết nối nhanh tới {server}. Hãy kết nối tới đó bằng cùng thông tin đăng nhập, rồi tiếp tục.",
             "resumeServerUnknown": "Chưa bắt đầu: lượt truyền này đã được xếp hàng từ một kết nối nhanh và máy chủ của nó không được lưu. Hãy bắt đầu lại từ các bảng tệp.",
-            "restoredRowsRefused": "Các lượt truyền do phiên bản trước để lại và không được khôi phục: {count}. Không rõ chúng thuộc máy chủ hoặc tài khoản nào. Bản thân việc khôi phục không thay đổi tệp nào, nhưng một lượt truyền bị gián đoạn có thể đã để lại tệp chưa hoàn chỉnh: hãy kiểm tra trước khi bắt đầu lại từ các bảng tệp."
+            "restoredRowsRefused": "Các lượt truyền không được khôi phục: {count}. Không rõ chúng thuộc máy chủ hoặc tài khoản nào. Bản thân việc khôi phục không thay đổi tệp nào, nhưng một lượt truyền bị gián đoạn có thể đã để lại tệp chưa hoàn chỉnh: hãy kiểm tra trước khi bắt đầu lại từ các bảng tệp."
         },
         "settings": {
             "title": "Cài đặt",

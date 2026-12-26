@@ -95,6 +95,12 @@ describe('the notice about rows that were not restored', () => {
         expect(notice('it')).toContain('server o account');
     });
 
+    // CodeRabbit on #1796: the rows can be of this version too, queued without an account.
+    it('does not say that an earlier version left them', () => {
+        expect(notice('en')).not.toContain('version');
+        expect(notice('it')).not.toContain('version');
+    });
+
     it('keeps the count in every language', () => {
         for (const { language } of LABELS) expect(notice(language).split('{count}'), language).toHaveLength(2);
     });

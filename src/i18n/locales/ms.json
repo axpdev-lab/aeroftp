@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi.",
             "resumeOpenServer": "Tidak dimulakan: pemindahan ini diberi baris gilir daripada sambungan pantas ke {server}. Sambung ke sana dengan log masuk yang sama, kemudian sambung semula.",
             "resumeServerUnknown": "Tidak dimulakan: pemindahan ini diberi baris gilir daripada sambungan pantas dan pelayannya tidak disimpan. Mulakan semula daripada panel fail.",
-            "restoredRowsRefused": "Pemindahan yang ditinggalkan oleh versi terdahulu dan tidak dipulihkan: {count}. Tidak diketahui pemindahan ini milik pelayan atau akaun mana. Pemulihan itu sendiri tidak mengubah sebarang fail, tetapi pemindahan yang terganggu mungkin telah meninggalkan fail yang tidak lengkap: semak dahulu sebelum memulakannya semula daripada panel fail."
+            "restoredRowsRefused": "Pemindahan yang tidak dipulihkan: {count}. Tidak diketahui pemindahan ini milik pelayan atau akaun mana. Pemulihan itu sendiri tidak mengubah sebarang fail, tetapi pemindahan yang terganggu mungkin telah meninggalkan fail yang tidak lengkap: semak dahulu sebelum memulakannya semula daripada panel fail."
         },
         "settings": {
             "title": "Tetapan",

@@ -11,7 +11,7 @@ import { useLatestCallback } from '../hooks/useLatestCallback';
 import { useLockNow } from '../hooks/useLockNow';
 import { pushPendingFileEntry, useTransferEvents } from '../hooks/useTransferEvents';
 import type { LockScope } from '../utils/lockNow';
-import { buildJournalEntries, type JournalDescriptorFields } from '../utils/transferQueueJournal';
+import { buildJournalEntries, entriesNotShown, type JournalDescriptorFields, type TransferQueueJournalEntryDto } from '../utils/transferQueueJournal';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { useTransferQueue } from './TransferQueue';
 import { LEAVE_ACCOUNT_EVENT, UserDropdown } from './UserDropdown';
@@ -132,6 +132,27 @@ describe('the queue of an account', () => {
         await change(() => { queue.adoptLocalRows(ANNA); queue.setAccount(ANNA); });
         await change(() => { queue.addItem('late', '/l', 1, 'upload', { account: null }); });
         expect(shown()).toEqual(['before', 'late']);
+    });
+
+    // CodeRabbit on #1796: the row went to whoever was in the window.
+    it('gives the first account a late row also when another one has come in', async () => {
+        await change(() => queue.setAccount(null));
+        await change(() => { queue.adoptLocalRows(ANNA); queue.setAccount(ANNA); });
+        await change(() => queue.setAccount(BRUNO));
+        const late = () => {
+            queue.addItem('late', '/l', 1, 'upload', { account: null });
+            queue.addItems([{ filename: 'later', path: '/m', size: 1, type: 'upload', options: { account: null } }]);
+        };
+        await change(late);
+        expect(shown()).toEqual([]);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['late', 'later']);
+        // Without accounts again: nobody's rows are no longer hers.
+        await change(() => queue.setAccount(null));
+        await change(late);
+        expect(shown()).toEqual(['late', 'later']);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['late', 'later']);
     });
 
     it('takes the rows queued before the first account was known', async () => {
@@ -655,6 +676,7 @@ describe('App', () => {
         const restored: [string[], number | null][] = [];
         const notify = { error: vi.fn() };
         const hydrated = new Map<number | null, number | null>();
+        const descriptors = new Map<string, JournalDescriptorFields>();
         const retireTransfers = vi.fn();
         const closeForAccountChange = vi.fn(async () => undefined);
         const tabsAccountRef = { current: ANNA };
@@ -662,6 +684,7 @@ describe('App', () => {
             React: { useRef: (current: unknown) => ({ current }) }, useLatestCallback: (run: unknown) => run,
             transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }), retireTransfers, closeForAccountChange, tabsAccountRef,
             invoke: () => new Promise((resolve, reject) => answers.push({ resolve, reject })), journalHydratedRef: { current: hydrated },
+            journalDescriptorsRef: { current: descriptors }, entriesNotShown,
             restoreJournalEntries: (entries: string[], account: number | null) => restored.push([entries, account]),
             notify, logger: { warn: vi.fn() }, windowLocked: false, setTimeout: (run: () => void, wait: number) => later.push({ run, wait }),
             t: (key: string, params?: { count: string }) => params ? `${key} ${params.count}` : key,
@@ -669,7 +692,7 @@ describe('App', () => {
         const answer = (account: number | null, entries: string[] = [], over = {}) =>
             ({ account, created: account && account * 100, entries, local: 0, refused: 0, problem: null, ...over });
         const load = async (queueOf: unknown) => act(async () => { const done = show(); answers.pop()!.resolve(queueOf); await done; });
-        return { show, answers, later, restored, notify, hydrated, answer, load, retireTransfers, closeForAccountChange, tabsAccountRef };
+        return { show, answers, later, restored, notify, hydrated, descriptors, answer, load, retireTransfers, closeForAccountChange, tabsAccountRef };
     }
 
     it('restores each account once, and shows no answer that came after another switch', async () => {
@@ -846,6 +869,35 @@ describe('App', () => {
         expect([...hydrated]).toEqual([[ANNA, 100]]);
         await load(answer(null, ['early']));
         expect([...hydrated.keys()], 'an answer from before the account').toEqual([ANNA]);
+    });
+
+    // CodeRabbit on #1796: the answer that says nothing of them came first, and
+    // the rows were added once more.
+    it('does not add again the rows of the window when the later answer comes first', async () => {
+        const { show, answers, restored, hydrated, descriptors, answer, load } = await loader();
+        const entry = (id: string, name: string) => ({
+            id, direction: 'upload', local_path: `/l/${name}`, remote_path: `/r/${name}`, profile_id: null,
+            filename: name, size: 1, is_folder: false, status: 'pending', attempts: 0,
+        }) as TransferQueueJournalEntryDto;
+        const early = entry('of an earlier start', 'early');
+        const twice = entry('transfer-7', 'twice');
+        const hers = [entry('transfer-1', 'hers'), entry('transfer-2', 'twice')];
+        await load(answer(null));
+        await change(() => {
+            for (const row of [early, twice]) descriptors.set(queue.addItem(row.filename, row.local_path, 1, 'upload'), row);
+        });
+        const entries = [...hers, early, twice] as unknown as string[];
+        await act(async () => {
+            const both = [show(), show()];
+            answers[1].resolve(answer(ANNA, entries));
+            await both[1];
+            answers[0].resolve(answer(ANNA, entries, { local: 2 }));
+            await both[0];
+        });
+        expect(shown()).toEqual(['early', 'twice']);
+        expect(restored[1]).toEqual([hers, ANNA]);
+        expect(restored).toHaveLength(2);
+        expect([...hydrated]).toEqual([[ANNA, 100]]);
     });
 
     it('writes each row to the journal of its own account', async () => {

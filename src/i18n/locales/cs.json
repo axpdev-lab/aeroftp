@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu.",
             "resumeOpenServer": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení k {server}. Připojte se tam se stejným přihlášením a poté jej obnovte.",
             "resumeServerUnknown": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení a jeho server nebyl uložen. Spusťte jej znovu z panelů souborů.",
-            "restoredRowsRefused": "Přenosy, které zůstaly po dřívější verzi a nebyly obnoveny: {count}. Není známo, ke kterému serveru nebo účtu patří. Samotné obnovení nezměnilo žádný soubor, ale přerušený přenos po sobě mohl zanechat neúplný soubor: zkontrolujte to, než je znovu spustíte z panelů souborů."
+            "restoredRowsRefused": "Přenosy, které nebyly obnoveny: {count}. Není známo, ke kterému serveru nebo účtu patří. Samotné obnovení nezměnilo žádný soubor, ale přerušený přenos po sobě mohl zanechat neúplný soubor: zkontrolujte to, než je znovu spustíte z panelů souborů."
         },
         "settings": {
             "title": "Nastavení",

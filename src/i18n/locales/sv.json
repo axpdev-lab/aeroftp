@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen.",
             "resumeOpenServer": "Inte startad: den här överföringen köades från en snabbanslutning till {server}. Anslut dit med samma inloggning och återuppta den sedan.",
             "resumeServerUnknown": "Inte startad: den här överföringen köades från en snabbanslutning och dess server sparades inte. Starta den igen från filpanelerna.",
-            "restoredRowsRefused": "Överföringar som lämnats kvar av en tidigare version och inte återställts: {count}. Det är inte känt vilken server eller vilket konto de tillhör. Själva återställningen ändrade ingen fil, men en avbruten överföring kan ha lämnat kvar en ofullständig fil: kontrollera det innan du startar dem igen från filpanelerna."
+            "restoredRowsRefused": "Överföringar som inte återställts: {count}. Det är inte känt vilken server eller vilket konto de tillhör. Själva återställningen ändrade ingen fil, men en avbruten överföring kan ha lämnat kvar en ofullständig fil: kontrollera det innan du startar dem igen från filpanelerna."
         },
         "settings": {
             "title": "Inställningar",

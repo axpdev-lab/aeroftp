@@ -868,6 +868,8 @@ export const useTransferQueue = () => {
     const rowAccountRef = useRef<number | null | undefined>(undefined);
     // The last account that was known, for Stop while the account is read again.
     const lastAccountRef = useRef<number | null | undefined>(undefined);
+    // The first account, which took the rows of nobody and takes the late ones.
+    const adoptedByRef = useRef<number | undefined>(undefined);
     const isMine = (item: TransferItem) => item.account === accountRef.current;
     /** Whether Stop acts on the row. While the account is read again, as after
      *  an unlock, what it left running still stops. What an account that is gone
@@ -894,6 +896,7 @@ export const useTransferQueue = () => {
         rowAccountRef.current = next;
         setAccountState(next);
         if (next === undefined) return;
+        if (next === null) adoptedByRef.current = undefined;
         if (newRowsForRef.current.delete(next) && !userDismissedRef.current) setIsVisible(true);
         lastAccountRef.current = next;
         // Queued before the first account was known: they are its own.
@@ -902,10 +905,15 @@ export const useTransferQueue = () => {
             : prev);
     }, [setItems]);
 
-    /** The first account was created: the rows of nobody are its own. */
-    const adoptLocalRows = useCallback((owner: number) => {
-        if (lastAccountRef.current === null) lastAccountRef.current = owner;
+    /** The first account was created: the rows of nobody are its own. Returns them. */
+    const adoptLocalRows = useCallback((owner: number): string[] => {
+        const adopted = itemsRef.current.filter(item => item.account === null).map(item => item.id);
+        if (lastAccountRef.current === null) {
+            lastAccountRef.current = owner;
+            adoptedByRef.current = owner;
+        }
         setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
+        return adopted;
     }, [setItems]);
 
     /** Another account has this id now, as after an import: what the one that is
@@ -918,9 +926,10 @@ export const useTransferQueue = () => {
             .map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
     }, [setItems]);
 
-    // Nor does a batch that started before the first account add rows of nobody.
+    // Nor does a batch that started before the first account add rows of nobody:
+    // they go with its other rows, also when another account came in meanwhile.
     const withAccount = (options?: AddItemOptions): AddItemOptions =>
-        ({ ...options, account: options?.account ?? rowAccountRef.current });
+        ({ ...options, account: options?.account ?? (options?.account === null ? adoptedByRef.current : undefined) ?? rowAccountRef.current });
 
     /** Apply `change`, which keeps every row, to the account's rows alone. */
     const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[], mine = isMine) => {

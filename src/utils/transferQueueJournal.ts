@@ -70,6 +70,30 @@ export interface RestoredQueueDto {
 }
 
 /**
+ * The entries a window does not show yet, once the rows it queued before the
+ * first account (`shown`) are of that account. The last `local` entries are
+ * those rows. Only one answer says so, and another can overtake it: each row
+ * therefore takes out the entry of its own transfer too.
+ */
+export function entriesNotShown(
+    entries: TransferQueueJournalEntryDto[],
+    local: number,
+    shown: JournalDescriptorFields[],
+): TransferQueueJournalEntryDto[] {
+    const rows = [...shown];
+    const kept: TransferQueueJournalEntryDto[] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        // Not the id: a row restored in this window has another one.
+        const row = rows.findIndex(r => r.direction === entry.direction && r.local_path === entry.local_path
+            && r.remote_path === entry.remote_path && r.profile_id === entry.profile_id);
+        if (row >= 0) rows.splice(row, 1);
+        else if (i < entries.length - local) kept.unshift(entry);
+    }
+    return kept;
+}
+
+/**
  * True when a backend error is a cancel: the Rust transfer layer's own English
  * text ("Transfer cancelled"), read by the catch blocks that turn a stopped
  * batch's error into a cancelled row. A queue row is never classified by its

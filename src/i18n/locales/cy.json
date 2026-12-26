@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto.",
             "resumeOpenServer": "Heb ddechrau: rhoddwyd y trosglwyddiad hwn mewn ciw o gysylltiad cyflym â {server}. Cysylltwch yno gyda'r un manylion mewngofnodi, yna ailddechreuwch ef.",
             "resumeServerUnknown": "Heb ddechrau: rhoddwyd y trosglwyddiad hwn mewn ciw o gysylltiad cyflym ac ni chadwyd ei weinydd. Dechreuwch ef eto o'r paneli ffeiliau.",
-            "restoredRowsRefused": "Trosglwyddiadau a adawyd gan fersiwn gynharach ac nas adferwyd: {count}. Nid yw'n hysbys i ba weinydd neu gyfrif y maent yn perthyn. Ni newidiodd yr adferiad ei hun unrhyw ffeil, ond gallai trosglwyddiad y torrwyd ar ei draws fod wedi gadael un anghyflawn: gwiriwch cyn eu dechrau eto o'r paneli ffeiliau."
+            "restoredRowsRefused": "Trosglwyddiadau nad ydynt wedi'u hadfer: {count}. Nid yw'n hysbys i ba weinydd neu gyfrif y maent yn perthyn. Ni newidiodd yr adferiad ei hun unrhyw ffeil, ond gallai trosglwyddiad y torrwyd ar ei draws fod wedi gadael un anghyflawn: gwiriwch cyn eu dechrau eto o'r paneli ffeiliau."
         },
         "settings": {
             "title": "Gosodiadau",

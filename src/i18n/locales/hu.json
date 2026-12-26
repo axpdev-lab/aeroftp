@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra.",
             "resumeOpenServer": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba ide: {server}. Csatlakozzon oda ugyanazzal a bejelentkezéssel, majd folytassa.",
             "resumeServerUnknown": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba, és a szervere nem lett elmentve. Indítsa el újra a fájlpanelekről.",
-            "restoredRowsRefused": "Egy korábbi verzióból megmaradt, vissza nem állított átvitelek: {count}. Nem ismert, hogy melyik szerverhez vagy fiókhoz tartoznak. Maga a visszaállítás egyetlen fájlt sem módosított, de egy megszakadt átvitel hiányos fájlt hagyhatott hátra: ellenőrizze ezt, mielőtt újra elindítja őket a fájlpanelekről."
+            "restoredRowsRefused": "Vissza nem állított átvitelek: {count}. Nem ismert, hogy melyik szerverhez vagy fiókhoz tartoznak. Maga a visszaállítás egyetlen fájlt sem módosított, de egy megszakadt átvitel hiányos fájlt hagyhatott hátra: ellenőrizze ezt, mielőtt újra elindítja őket a fájlpanelekről."
         },
         "settings": {
             "title": "Beállítások",

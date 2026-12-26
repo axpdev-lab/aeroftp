@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente.",
             "resumeOpenServer": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida a {server}. Conecte-se lá com o mesmo login e depois retome-a.",
             "resumeServerUnknown": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida e o seu servidor não foi salvo. Inicie-a novamente a partir dos painéis de arquivos.",
-            "restoredRowsRefused": "Transferências deixadas por uma versão anterior e não restauradas: {count}. Não se sabe a qual servidor ou conta elas pertencem. A restauração em si não alterou nenhum arquivo, mas uma transferência interrompida pode ter deixado um incompleto: verifique antes de iniciá-las novamente a partir dos painéis de arquivos."
+            "restoredRowsRefused": "Transferências não restauradas: {count}. Não se sabe a qual servidor ou conta elas pertencem. A restauração em si não alterou nenhum arquivo, mas uma transferência interrompida pode ter deixado um incompleto: verifique antes de iniciá-las novamente a partir dos painéis de arquivos."
         },
         "settings": {
             "title": "Configurações",

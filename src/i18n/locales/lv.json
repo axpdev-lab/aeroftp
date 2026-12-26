@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz.",
             "resumeOpenServer": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma ar {server}. Izveidojiet savienojumu ar to, izmantojot to pašu pieteikšanos, un pēc tam turpiniet.",
             "resumeServerUnknown": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma, un tās serveris netika saglabāts. Sāciet to vēlreiz no failu paneļiem.",
-            "restoredRowsRefused": "Iepriekšējās versijas atstātās un neatjaunotās pārsūtīšanas: {count}. Nav zināms, kuram serverim vai kontam tās pieder. Pati atjaunošana nemainīja nevienu failu, taču pārtraukta pārsūtīšana, iespējams, ir atstājusi nepilnīgu failu: pārbaudiet to, pirms sākat tās vēlreiz no failu paneļiem."
+            "restoredRowsRefused": "Neatjaunotās pārsūtīšanas: {count}. Nav zināms, kuram serverim vai kontam tās pieder. Pati atjaunošana nemainīja nevienu failu, taču pārtraukta pārsūtīšana, iespējams, ir atstājusi nepilnīgu failu: pārbaudiet to, pirms sākat tās vēlreiz no failu paneļiem."
         },
         "settings": {
             "title": "Iestatījumi",

@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les.",
             "resumeOpenServer": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida a {server}. Connecti-s'hi amb el mateix inici de sessió i després reprengui-la.",
             "resumeServerUnknown": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida i el seu servidor no es va desar. Torni a iniciar-la des dels panells de fitxers.",
-            "restoredRowsRefused": "Transferències deixades per una versió anterior i no restaurades: {count}. No se sap a quin servidor o compte pertanyen. La restauració en si no ha modificat cap fitxer, però una transferència interrompuda pot haver-ne deixat un d'incomplet: comprovi-ho abans de tornar a iniciar-les des dels panells de fitxers."
+            "restoredRowsRefused": "Transferències no restaurades: {count}. No se sap a quin servidor o compte pertanyen. La restauració en si no ha modificat cap fitxer, però una transferència interrompuda pot haver-ne deixat un d'incomplet: comprovi-ho abans de tornar a iniciar-les des dels panells de fitxers."
         },
         "settings": {
             "title": "Configuració",

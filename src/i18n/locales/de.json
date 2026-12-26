@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort.",
             "resumeOpenServer": "Nicht gestartet: Diese Übertragung wurde aus einer Schnellverbindung zu {server} eingereiht. Verbinden Sie sich dort mit denselben Anmeldedaten und setzen Sie sie dann fort.",
             "resumeServerUnknown": "Nicht gestartet: Diese Übertragung wurde aus einer Schnellverbindung eingereiht und ihr Server wurde nicht gespeichert. Starten Sie sie erneut aus den Dateipanels.",
-            "restoredRowsRefused": "Von einer früheren Version hinterlassene und nicht wiederhergestellte Übertragungen: {count}. Es ist nicht bekannt, zu welchem Server oder Konto sie gehören. Die Wiederherstellung selbst hat keine Datei geändert, aber eine unterbrochene Übertragung kann eine unvollständige Datei hinterlassen haben: Prüfen Sie das, bevor Sie sie erneut aus den Dateipanels starten."
+            "restoredRowsRefused": "Nicht wiederhergestellte Übertragungen: {count}. Es ist nicht bekannt, zu welchem Server oder Konto sie gehören. Die Wiederherstellung selbst hat keine Datei geändert, aber eine unterbrochene Übertragung kann eine unvollständige Datei hinterlassen haben: Prüfen Sie das, bevor Sie sie erneut aus den Dateipanels starten."
         },
         "settings": {
             "title": "Einstellungen",

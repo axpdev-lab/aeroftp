@@ -720,7 +720,7 @@
             "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro.",
             "resumeOpenServer": "Ez da hasi: transferentzia hau {server} zerbitzarirako konexio azkar batetik jarri zen ilaran. Konektatu bertara saio-hasiera berarekin, eta ondoren berrekin.",
             "resumeServerUnknown": "Ez da hasi: transferentzia hau konexio azkar batetik jarri zen ilaran eta bere zerbitzaria ez zen gorde. Hasi berriro fitxategi-paneletatik.",
-            "restoredRowsRefused": "Aurreko bertsio batek utzitako eta leheneratu gabeko transferentziak: {count}. Ez da ezagutzen zein zerbitzariri edo konturi dagozkion. Leheneratzeak berak ez du fitxategirik aldatu, baina baliteke etendako transferentzia batek osatu gabeko fitxategi bat utzi izana: egiaztatu fitxategi-paneletatik berriro hasi aurretik."
+            "restoredRowsRefused": "Leheneratu gabeko transferentziak: {count}. Ez da ezagutzen zein zerbitzariri edo konturi dagozkion. Leheneratzeak berak ez du fitxategirik aldatu, baina baliteke etendako transferentzia batek osatu gabeko fitxategi bat utzi izana: egiaztatu fitxategi-paneletatik berriro hasi aurretik."
         },
         "settings": {
             "title": "Ezarpenak",
