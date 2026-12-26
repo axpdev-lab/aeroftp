@@ -406,6 +406,21 @@ describe('a folder still running when another account comes in', () => {
         expect(status(ids.waiting)).toBe('pending');
     });
 
+    it('leaves a restored download pending when another server sends the same path in a folder', async () => {
+        let restored = '';
+        await change(() => {
+            restored = queue.addItem('f1', '/a/photos/f1', 1, 'download', { restored: true });
+            queue.addItem('photos', '/a/photos', 0, 'download');
+        });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await reach('dl-folder-1', 1, 1);
+        await emit('file_complete', 'dl-folder-1-1', 'f1', '/a/photos/f1');
+        await emit('complete', 'dl-folder-1', 'photos', '/a/photos');
+        expect(status(restored)).toBe('pending');
+        expect(queue.getRestoredPendingIds()).toEqual([restored]);
+        expect(queue.visibleItems.map(item => item.status)).toEqual(['pending', 'completed', 'completed']);
+    });
+
     it('knows whose folder it is after hundreds of other transfers, running or ended', async () => {
         await change(() => { queue.startTransfer(queue.addItem('photos', '/a/photos', 0, 'download')); });
         await emit('start', 'dl-folder-1', 'photos', '/a/photos');
