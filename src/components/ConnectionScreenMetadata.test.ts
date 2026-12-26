@@ -563,6 +563,15 @@ describe('IntroHub form drafts across tab switches', () => {
         await act(async () => choice!.click());
     }
 
+    it('blurs behind the page, not on it: a blurred page would hold the dialogs opened from it', async () => {
+        await openHub();
+        const page = container.firstElementChild!;
+        expect(page.querySelector(':scope > [class*="backdrop-blur"]')).not.toBeNull();
+        for (let holder: Element | null = button('Edit First'); holder && holder !== container; holder = holder.parentElement) {
+            expect(holder.className).not.toMatch(/backdrop-blur/);
+        }
+    });
+
     it('preserves independent edit drafts and revealed passwords across two tabs and My Servers', async () => {
         await openHub();
         await act(async () => button('Edit First').click());

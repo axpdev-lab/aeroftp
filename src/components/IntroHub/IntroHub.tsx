@@ -430,7 +430,10 @@ export function IntroHub(props: IntroHubProps) {
     }, [handleTabChange, handleCommandPalette, handleNewConnection, formTabs, activeTab, requestCloseFormTabs]);
 
     return (
-        <div className="w-full relative z-10 flex flex-col h-full bg-slate-50/50 dark:bg-gray-800/40 backdrop-blur-md rounded-lg border border-gray-200/50 dark:border-gray-700/50 shadow-2xl overflow-hidden">
+        <div className="w-full relative z-10 flex flex-col h-full rounded-lg border border-gray-200/50 dark:border-gray-700/50 shadow-2xl overflow-hidden">
+            {/* The blur is a layer of its own: on the page itself it would hold every
+                dialog opened from here, which covers the whole window, inside the page. */}
+            <div className="absolute inset-0 -z-10 pointer-events-none rounded-lg bg-slate-50/50 dark:bg-gray-800/40 backdrop-blur-md" />
             {/* Tab Header */}
             <IntroHubHeader
                 activeTab={activeTab}
