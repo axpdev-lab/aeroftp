@@ -2812,9 +2812,9 @@
                 "addModel": "Eredua Gehitu",
                 "editModel": "Eredua Editatu",
                 "modelName": "Ereduaren Izena (API)",
-                "modelNamePlaceholder": "adib., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "adib., gpt-..., claude-..., gemini-...",
                 "displayName": "Bistaratzeko Izena",
-                "displayNamePlaceholder": "adib., GPT-4 Turbo",
+                "displayNamePlaceholder": "adib., Claude",
                 "maxTokens": "Gehienezko Tokenak",
                 "capabilities": "Gaitasunak",
                 "streaming": "Streaming",
@@ -2895,6 +2895,7 @@
                 "customSystemPrompt": "Sistema prompt pertsonalizatua",
                 "downloadModel": "Eredua deskargatu",
                 "fetchModelsFilter": "Ereduak iragazi...",
+                "fetchModelsShowUnfit": "Erakutsi AeroAgent-erako egokiak ez diren ereduak ere ({count})",
                 "hideKey": "Ezkutatu",
                 "knownModelHint": "Eredu ezaguna - zehaztapenak automatikoki beteak",
                 "macroParameters": "Parametroak",
@@ -2951,7 +2952,7 @@
                 "familyHintPhi": "Eredu trinkoa: mantendu jarraibideak laburrak. Egokiena zeregin zehatzetarako, ez testu luzeetarako.",
                 "familyHintGemma": "Google estiloko jarraibide-formatua. Ona laburpenetan eta analisian.",
                 "familyHintStarcoder": "Kodea osatzera bideratua. Emaitza onenak lortzeko, eman fitxategiaren testuingurua eta inportazioak.",
-                "maxResponseOrder": "Ereduan ezartzen duzun mugak lehentasuna du, eta gero balio honek. Ereduan mugarik ezarri ez baduzu eta balio hau 4096 bada, Claude eta Gemini zerbitzuek ereduaren gehienekoa erabiltzen dute, 32000 token arte, baina Anthropic eta Google-ra zuzenean konektatzean bakarrik."
+                "maxResponseOrder": "Ereduan ezartzen duzun mugak lehentasuna du, eta gero balio honek. Bietako bat ere ezarri ez baduzu, Claude eta Gemini zerbitzuek ereduaren gehienekoa erabiltzen dute, 32000 token arte, baina Anthropic eta Google-ra zuzenean konektatzean bakarrik, eta AeroFTPk gehieneko hori ezagutzen duenean bakarrik. Bestela, balio hau erabiltzen da. Erantzun batek ere ez du ereduaren gehienekoa gainditzen, AeroFTPk hura ezagutzen duenean."
             },
             "codeBlock": {
                 "copy": "Kopiatu",
@@ -3031,7 +3032,8 @@
                 "title": "Streaming Denbora-muga",
                 "description": "Streaming erantzun baten zain egoteko gehienezko denbora denbora-muga gainditu aurretik.",
                 "seconds": "segundo",
-                "hint": "Handitu balio hau pentsamendu aurrekontu hedatuak (50K+ token) erabiltzean. Tartea: 30-600 segundo."
+                "hint": "Handitu balio hau pentsamendu aurrekontu hedatuak (50K+ token) erabiltzean. Tartea: 30-600 segundo.",
+                "ollama": "Balio hau aldatzen ez duzun bitartean, Ollamak 600 segundo ditu: CPUan dabilen eredu batek minutuak behar izan ditzake lehen hitza eman aurretik."
             },
             "gpuMonitor": {
                 "title": "GPU Monitorea",

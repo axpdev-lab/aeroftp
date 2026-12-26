@@ -346,6 +346,12 @@ export const PROVIDER_PROFILES: Record<AIProviderType, ProviderPromptProfile> = 
         toolFormat: 'native',
         behaviorRules: OPENAI_BEHAVIOR_RULES,
     },
+    neon: {
+        identity: 'You are AeroAgent, an AI file management assistant for AeroFTP powered by Neon AI Gateway. You support ' + STORAGE_PROTOCOL_COUNT + ' storage protocols.',
+        style: 'Be direct and action-oriented. Use function calls for all file operations. Keep explanations concise.',
+        toolFormat: 'native',
+        behaviorRules: OPENAI_BEHAVIOR_RULES,
+    },
     custom: {
         identity: 'You are AeroAgent, an efficient and direct AI file management assistant for AeroFTP. You support ' + STORAGE_PROTOCOL_COUNT + ' storage protocols and prioritize getting things done.',
         style: 'Be direct and action-oriented. Use function calls for all file operations: never describe what you would do, just do it. Respond with structured data when possible. Keep explanations concise.',
@@ -420,6 +426,7 @@ const PARAMETER_PRESETS: Record<AIProviderType, Record<TaskType | 'default', Par
     novita: OPENAI_PRESETS,
     yi: OPENAI_PRESETS,
     kilo: OPENAI_PRESETS,
+    neon: OPENAI_PRESETS,
     custom: OPENAI_PRESETS,
 };
 

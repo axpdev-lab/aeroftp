@@ -2802,9 +2802,9 @@
                 "addModel": "Model Ekle",
                 "editModel": "Modeli Düzenle",
                 "modelName": "Model Adı (API)",
-                "modelNamePlaceholder": "ör. gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "ör. gpt-..., claude-..., gemini-...",
                 "displayName": "Görünen Ad",
-                "displayNamePlaceholder": "ör. GPT-4 Turbo",
+                "displayNamePlaceholder": "ör. Claude",
                 "maxTokens": "Maksimum Token",
                 "capabilities": "Yetenekler",
                 "streaming": "Akış",
@@ -2885,6 +2885,7 @@
                 "customSystemPrompt": "Özel sistem promptu",
                 "downloadModel": "Modeli indir",
                 "fetchModelsFilter": "Modelleri filtrele...",
+                "fetchModelsShowUnfit": "AeroAgent için uygun olmayan modelleri de göster ({count})",
                 "hideKey": "Gizle",
                 "knownModelHint": "Bilinen model - özellikler otomatik dolduruldu",
                 "macroParameters": "Parametreler",
@@ -2941,7 +2942,7 @@
                 "familyHintPhi": "Kompakt model: talimatları kısa tutun. Uzun metinler için değil, odaklı görevler için en iyisidir.",
                 "familyHintGemma": "Google tarzı talimat biçimi. Özetleme ve analizde iyidir.",
                 "familyHintStarcoder": "Kod tamamlamaya odaklıdır. En iyi sonuç için dosya bağlamını ve içe aktarmaları sağlayın.",
-                "maxResponseOrder": "Model için belirlediğiniz sınır önceliklidir, ardından bu değer gelir. Model için bir sınır belirlemediyseniz ve bu değer 4096 ise Claude ve Gemini, 32000 token'a kadar modelin maksimumunu kullanır, ancak yalnızca Anthropic ve Google'a doğrudan bağlanıldığında."
+                "maxResponseOrder": "Model için belirlediğiniz sınır önceliklidir, ardından bu değer gelir. İkisini de belirlemediyseniz Claude ve Gemini, 32000 token'a kadar modelin maksimumunu kullanır, ancak yalnızca Anthropic ve Google'a doğrudan bağlanıldığında ve AeroFTP bu maksimumu bildiğinde. Aksi halde bu değer kullanılır. AeroFTP bildiğinde hiçbir yanıt modelin maksimumunu aşmaz."
             },
             "copy": "Kopyala",
             "attachImage": "Görsel ekle",
@@ -3040,7 +3041,8 @@
                 "title": "Akış Zaman Aşımı",
                 "description": "Bir akış yanıtı için zaman aşımına uğramadan önce beklenecek maksimum süre.",
                 "seconds": "saniye",
-                "hint": "Genişletilmiş düşünme bütçeleri (50K+ token) kullanırken bu değeri artırın. Aralık: 30-600 saniye."
+                "hint": "Genişletilmiş düşünme bütçeleri (50K+ token) kullanırken bu değeri artırın. Aralık: 30-600 saniye.",
+                "ollama": "Bu değeri değiştirene kadar Ollama'nın 600 saniyesi vardır: CPU üzerinde çalışan bir modelin ilk kelimesi dakikalar sürebilir."
             },
             "analyzeThisImage": "Bu görseli analiz et",
             "error": {

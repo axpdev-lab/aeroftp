@@ -16,7 +16,7 @@ import {
     OllamaIcon, KimiIcon, AlibabaModelStudioIcon, DeepSeekIcon, MistralIcon,
     GroqIcon, PerplexityIcon, CohereIcon, TogetherIcon,
     AI21Icon, CerebrasIcon, SambaNovaIcon, FireworksIcon,
-    NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, BedrockIcon
+    NvidiaIcon, ZaiIcon, HyperbolicIcon, NovitaIcon, YiIcon, KiloIcon, NeonIcon, BedrockIcon
 } from '../DevTools/AIIcons';
 
 interface ProviderMarketplaceProps {
@@ -52,6 +52,7 @@ const PROVIDER_ICON_MAP: Record<AIProviderType, React.FC<{ size?: number; classN
     novita: NovitaIcon,
     yi: YiIcon,
     kilo: KiloIcon,
+    neon: NeonIcon,
     custom: OpenAIIcon,
 };
 

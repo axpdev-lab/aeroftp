@@ -2802,9 +2802,9 @@
                 "addModel": "Pievienot modeli",
                 "editModel": "Rediģēt modeli",
                 "modelName": "Modeļa nosaukums (API)",
-                "modelNamePlaceholder": "piem., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "piem., gpt-..., claude-..., gemini-...",
                 "displayName": "Attēlošanas nosaukums",
-                "displayNamePlaceholder": "piem., GPT-4 Turbo",
+                "displayNamePlaceholder": "piem., Claude",
                 "maxTokens": "Maks. marķieri",
                 "capabilities": "Iespējas",
                 "streaming": "Straumēšana",
@@ -2885,6 +2885,7 @@
                 "customSystemPrompt": "Pielāgots sistēmas uzaicinājums",
                 "downloadModel": "Lejupielādēt modeli",
                 "fetchModelsFilter": "Filtrēt modeļus...",
+                "fetchModelsShowUnfit": "Rādīt arī AeroAgent nepiemērotus modeļus ({count})",
                 "hideKey": "Paslēpt",
                 "knownModelHint": "Zināms modelis - specifikācijas aizpildītas automātiski",
                 "macroParameters": "Parametri",
@@ -2941,7 +2942,7 @@
                 "familyHintPhi": "Kompakts modelis: norādījumiem jābūt kodolīgiem. Vislabākais mērķtiecīgiem uzdevumiem, nevis gariem tekstiem.",
                 "familyHintGemma": "Google stila norādījumu formāts. Labs kopsavilkumu veidošanā un analīzē.",
                 "familyHintStarcoder": "Vērsts uz koda pabeigšanu. Labākiem rezultātiem sniedziet faila kontekstu un importus.",
-                "maxResponseOrder": "Modelim iestatītais ierobežojums ir prioritārs, pēc tam šī vērtība. Ja modelim ierobežojums nav iestatīts un šī vērtība ir 4096, Claude un Gemini izmanto modeļa maksimumu, līdz 32000 marķieriem, bet tikai tiešā savienojumā ar Anthropic un Google."
+                "maxResponseOrder": "Modelim iestatītais ierobežojums ir prioritārs, pēc tam šī vērtība. Ja neesat iestatījis ne vienu, ne otru, Claude un Gemini izmanto modeļa maksimumu, līdz 32000 marķieriem, bet tikai tiešā savienojumā ar Anthropic un Google un tikai tad, ja AeroFTP zina šo maksimumu. Pretējā gadījumā tiek izmantota šī vērtība. Neviena atbilde nepārsniedz modeļa maksimumu, ja AeroFTP to zina."
             },
             "copy": "Kopēt",
             "attachImage": "Pievienot attēlu",
@@ -3040,7 +3041,8 @@
                 "title": "Straumes noildže",
                 "description": "Maksimālais laiks straumes atbildes gaidīšanai pirms noildžes.",
                 "seconds": "sekundes",
-                "hint": "Palielinājiet šo vērtību, lietojot paplašinātus domāšanas budžetus (50K+ marķieru). Diapazons: 30-600 sekundes."
+                "hint": "Palielinājiet šo vērtību, lietojot paplašinātus domāšanas budžetus (50K+ marķieru). Diapazons: 30-600 sekundes.",
+                "ollama": "Kamēr nemaināt šo vērtību, Ollama ir 600 sekundes: modelim, kas darbojas uz procesora, līdz pirmajam vārdam var paiet vairākas minūtes."
             },
             "analyzeThisImage": "Analizēt šo attēlu",
             "error": {

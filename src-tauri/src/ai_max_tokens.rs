@@ -8,7 +8,7 @@
 //! `src/shared/max-tokens-cases.json`, so a rule changed on one side only turns
 //! the other side's test red.
 
-use crate::ai::AIProviderType;
+use crate::ai::{address_to_compare, AIProviderType};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -55,12 +55,22 @@ static MODEL_LIMITS: LazyLock<HashMap<String, ModelLimits>> = LazyLock::new(|| {
 pub struct SavedLimits {
     /// Max Tokens as saved on the model.
     pub saved: Option<u32>,
+    /// The user wrote it in the model editor.
+    pub chosen: bool,
     /// The output ceiling the provider gave for this model.
     pub ceiling: Option<u32>,
     /// Max Response Length of the general settings.
     pub general: Option<u32>,
+    /// The user wrote it in the settings.
+    pub general_chosen: bool,
     /// The context window saved on the model.
     pub context: Option<u32>,
+    /// The user wrote it in the model editor.
+    pub context_chosen: bool,
+    /// The context window the provider gave for this model.
+    pub server_context: Option<u32>,
+    /// The provider told what this model can do, so the catalog does not count.
+    pub server_read: bool,
 }
 
 fn positive(value: &Value) -> Option<u32> {
@@ -68,14 +78,6 @@ fn positive(value: &Value) -> Option<u32> {
         .as_u64()
         .and_then(|number| u32::try_from(number).ok())
         .filter(|number| *number > 0)
-}
-
-/// An address as written in two places: the case of the host and a last slash
-/// do not make it another one.
-fn address(url: &str) -> String {
-    let url = url.trim();
-    let parsed = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), String::from);
-    parsed.trim_end_matches('/').to_string()
 }
 
 fn host(url: &str) -> Option<String> {
@@ -98,7 +100,7 @@ impl SavedLimits {
         base_url: &str,
         model: &str,
     ) -> Self {
-        let here = address(base_url);
+        let here = address_to_compare(provider_type, base_url);
         let same_endpoint = |id: &Value| {
             if let Some(chosen) = provider_id {
                 return id == chosen;
@@ -111,7 +113,10 @@ impl SavedLimits {
                 .any(|provider| {
                     AIProviderType::deserialize(&provider["type"])
                         .is_ok_and(|saved_type| saved_type == *provider_type)
-                        && address(provider["baseUrl"].as_str().unwrap_or("")) == here
+                        && address_to_compare(
+                            provider_type,
+                            provider["baseUrl"].as_str().unwrap_or(""),
+                        ) == here
                 })
         };
         let entry = settings["models"]
@@ -122,9 +127,14 @@ impl SavedLimits {
             .unwrap_or(&Value::Null);
         Self {
             saved: positive(&entry["maxTokens"]),
+            chosen: entry["maxTokensChosen"] == true,
             ceiling: positive(&entry["providerCapabilities"]["maxTokens"]),
             general: positive(&settings["advancedSettings"]["maxTokens"]),
+            general_chosen: settings["advancedSettings"]["maxTokensChosen"] == true,
             context: positive(&entry["maxContextTokens"]),
+            context_chosen: entry["maxContextTokensChosen"] == true,
+            server_context: positive(&entry["providerCapabilities"]["maxContextTokens"]),
+            server_read: entry["providerCapabilities"].is_object(),
         }
     }
 }
@@ -161,19 +171,22 @@ pub fn resolve_max_tokens(
         .min();
     let under_known = |value: u32| known.map_or(value, |known| value.min(known));
     if let Some(saved) = limits.saved {
-        let filled_in = Some(saved) == table
-            || Some(saved) == limits.ceiling
-            || was_filled_in(model, saved)
-            || ((custom || table.is_none()) && saved == DEFAULT_MAX_TOKENS);
+        // Models saved before the mark was kept have none: there the value has to tell.
+        let filled_in = !limits.chosen
+            && (Some(saved) == table
+                || Some(saved) == limits.ceiling
+                || was_filled_in(model, saved)
+                || ((custom || table.is_none()) && saved == DEFAULT_MAX_TOKENS));
         if !filled_in {
             return under_known(saved);
         }
     }
     let general = limits.general.unwrap_or(DEFAULT_MAX_TOKENS);
+    // Settings saved before the mark was kept have none: there the value has to tell.
+    let general_chosen =
+        limits.general.is_some() && (limits.general_chosen || general != DEFAULT_MAX_TOKENS);
     match known {
-        Some(known)
-            if general == DEFAULT_MAX_TOKENS && counts_written_tokens(provider_type, base_url) =>
-        {
+        Some(known) if !general_chosen && counts_written_tokens(provider_type, base_url) => {
             known.min(MAX_UNASKED)
         }
         _ => under_known(general),
@@ -181,20 +194,27 @@ pub fn resolve_max_tokens(
 }
 
 /// The context window of a model: the smaller of the saved one and the
-/// catalog's, or `None` when neither says. The catalog says nothing of a model
-/// behind a custom address.
+/// catalog's, or `None` when neither says. For a model read from its provider
+/// it is the saved one, as in the app. The catalog says nothing of a model
+/// behind a custom address: there its figure, saved by the app when the model
+/// was added, counts only when the user or the server gave it too.
 pub fn context_tokens(
     provider_type: &AIProviderType,
     model: &str,
     limits: &SavedLimits,
 ) -> Option<u32> {
-    MODEL_LIMITS
-        .get(model)
-        .filter(|_| *provider_type != AIProviderType::Custom)
-        .map(|known| known.context)
-        .into_iter()
-        .chain(limits.context)
-        .min()
+    let table = MODEL_LIMITS.get(model).map(|known| known.context);
+    if *provider_type == AIProviderType::Custom {
+        return limits.context.filter(|_| {
+            limits.context_chosen
+                || limits.context == limits.server_context
+                || limits.context != table
+        });
+    }
+    if limits.server_read {
+        return limits.context;
+    }
+    table.into_iter().chain(limits.context).min()
 }
 
 /// Leaves room for the prompt: a maximum that does not fit in the context
@@ -227,9 +247,11 @@ mod tests {
             let provider = AIProviderType::deserialize(&case["provider"]).unwrap();
             let limits = SavedLimits {
                 saved: positive(&case["saved"]),
+                chosen: case["chosen"] == true,
                 ceiling: positive(&case["ceiling"]),
                 general: positive(&case["general"]),
-                context: None,
+                general_chosen: case["general_chosen"] == true,
+                ..SavedLimits::default()
             };
             let got = resolve_max_tokens(
                 &provider,
@@ -270,11 +292,12 @@ mod tests {
                 {"providerId": "proxy", "name": "claude-opus-5-5", "maxTokens": 1000},
                 {"providerId": "off", "name": "claude-opus-5-5", "maxTokens": 2000},
                 {"providerId": "path", "name": "claude-opus-5-5", "maxTokens": 3000},
-                {"providerId": "own", "name": "claude-opus-5-5", "maxTokens": 16000,
-                 "maxContextTokens": 200000, "providerCapabilities": {"maxTokens": 64000}},
+                {"providerId": "own", "name": "claude-opus-5-5", "maxTokens": 16000, "maxTokensChosen": true,
+                 "maxContextTokens": 200000, "maxContextTokensChosen": true,
+                 "providerCapabilities": {"maxTokens": 64000, "maxContextTokens": 300000}},
                 {"providerId": "own-too", "name": "claude-opus-5-5", "maxTokens": 5000},
             ],
-            "advancedSettings": {"maxTokens": 8192},
+            "advancedSettings": {"maxTokens": 8192, "maxTokensChosen": true},
         });
         let read = |base_url: &str, model: &str| {
             let anthropic = AIProviderType::Anthropic;
@@ -287,21 +310,38 @@ mod tests {
         };
         assert_eq!(of("own").saved, Some(16000));
         assert_eq!(of("own-too").saved, Some(5000));
+        assert!(!of("own-too").chosen);
         assert_eq!(of("gone").saved, None);
         assert_eq!(
             read("https://api.anthropic.com/v1", "claude-opus-5-5"),
             SavedLimits {
                 saved: Some(16000),
+                chosen: true,
                 ceiling: Some(64000),
                 general: Some(8192),
+                general_chosen: true,
                 context: Some(200000),
+                context_chosen: true,
+                server_context: Some(300000),
+                server_read: true,
             }
         );
+        // The local server is one, however its address was written in the app.
+        for saved in ["", "http://127.0.0.1:11434/"] {
+            let settings = json!({
+                "providers": [{"id": "o", "type": "ollama", "isEnabled": true, "baseUrl": saved}],
+                "models": [{"providerId": "o", "name": "m", "maxTokens": 9000}],
+            });
+            let (ollama, url) = (AIProviderType::Ollama, "http://localhost:11434");
+            let limits = SavedLimits::from_settings(&settings, None, &ollama, url, "m");
+            assert_eq!(limits.saved, Some(9000), "{saved}");
+        }
         // Another model, or no settings at all, leaves the next in the order.
         assert_eq!(
             read("https://api.anthropic.com/v1", "claude-sonnet-5-5"),
             SavedLimits {
                 general: Some(8192),
+                general_chosen: true,
                 ..SavedLimits::default()
             }
         );
@@ -312,19 +352,33 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_says_nothing_of_the_window_of_a_custom_endpoint() {
+    fn the_shared_cases_give_the_window_the_app_gives() {
+        let cases = cases();
+        let cases = cases["window"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let provider = AIProviderType::deserialize(&case["provider"]).unwrap();
+            let limits = SavedLimits {
+                context: positive(&case["context"]),
+                context_chosen: case["chosen"] == true,
+                server_context: positive(&case["server"]),
+                server_read: case["read"] == true,
+                ..SavedLimits::default()
+            };
+            let got = context_tokens(&provider, case["model"].as_str().unwrap(), &limits);
+            assert_eq!(got, positive(&case["want"]), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn a_window_past_the_catalog_is_cut_to_it_on_a_named_provider() {
         let saved = SavedLimits {
             context: Some(1_000_000),
             ..SavedLimits::default()
         };
-        let window = |provider: AIProviderType, limits: &SavedLimits| {
-            context_tokens(&provider, "gpt-4-turbo", limits)
-        };
-        assert_eq!(window(AIProviderType::OpenAI, &saved), Some(128_000));
-        assert_eq!(window(AIProviderType::Custom, &saved), Some(1_000_000));
         assert_eq!(
-            window(AIProviderType::Custom, &SavedLimits::default()),
-            None
+            context_tokens(&AIProviderType::OpenAI, "gpt-4-turbo", &saved),
+            Some(128_000)
         );
     }
 }

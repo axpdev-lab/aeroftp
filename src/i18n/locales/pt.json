@@ -2802,9 +2802,9 @@
                 "addModel": "Adicionar Modelo",
                 "editModel": "Editar Modelo",
                 "modelName": "Nome do Modelo (API)",
-                "modelNamePlaceholder": "ex: gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "ex: gpt-..., claude-..., gemini-...",
                 "displayName": "Nome de Exibição",
-                "displayNamePlaceholder": "ex: GPT-4 Turbo",
+                "displayNamePlaceholder": "ex: Claude",
                 "maxTokens": "Máximo de Tokens",
                 "capabilities": "Capacidades",
                 "streaming": "Streaming",
@@ -2885,6 +2885,7 @@
                 "customSystemPrompt": "Prompt de sistema personalizado",
                 "downloadModel": "Baixar modelo",
                 "fetchModelsFilter": "Filtrar modelos...",
+                "fetchModelsShowUnfit": "Mostrar também os modelos não adequados ao AeroAgent ({count})",
                 "hideKey": "Ocultar",
                 "knownModelHint": "Modelo conhecido - especificações preenchidas automaticamente",
                 "macroParameters": "Parâmetros",
@@ -2941,7 +2942,7 @@
                 "familyHintPhi": "Modelo compacto: mantenha as instruções concisas. Ideal para tarefas focadas, não para textos longos.",
                 "familyHintGemma": "Formato de instruções no estilo Google. Bom em resumo e análise.",
                 "familyHintStarcoder": "Focado em completar código. Forneça o contexto do arquivo e as importações para melhores resultados.",
-                "maxResponseOrder": "Um limite definido no modelo tem prioridade, depois este valor. Se não definiu um limite no modelo e este valor for 4096, Claude e Gemini usam o máximo do modelo, até 32000 tokens, mas só quando a ligação é feita diretamente à Anthropic e à Google."
+                "maxResponseOrder": "Um limite definido no modelo tem prioridade, depois este valor. Se não definiu nenhum dos dois, Claude e Gemini usam o máximo do modelo, até 32000 tokens, mas só quando a ligação é feita diretamente à Anthropic e à Google e só se o AeroFTP conhecer esse máximo. Caso contrário, aplica-se este valor. Nenhuma resposta ultrapassa o máximo do modelo, quando o AeroFTP o conhece."
             },
             "copy": "Copiar",
             "attachImage": "Anexar imagem",
@@ -3040,7 +3041,8 @@
                 "title": "Tempo Limite de Streaming",
                 "description": "Tempo máximo de espera por uma resposta em streaming antes de expirar.",
                 "seconds": "segundos",
-                "hint": "Aumente este valor ao usar orçamentos de raciocínio estendidos (50K+ tokens). Intervalo: 30-600 segundos."
+                "hint": "Aumente este valor ao usar orçamentos de raciocínio estendidos (50K+ tokens). Intervalo: 30-600 segundos.",
+                "ollama": "Enquanto não alterar este valor, o Ollama tem 600 segundos: um modelo na CPU pode demorar minutos até à primeira palavra."
             },
             "analyzeThisImage": "Analisar esta imagem",
             "error": {

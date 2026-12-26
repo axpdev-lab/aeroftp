@@ -21,6 +21,7 @@ fn config(base_url: String) -> AgentConfig {
         context_tokens: None,
         token_limit: None,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
+        tools_refused: AtomicBool::new(false),
     }
 }
 
@@ -49,7 +50,10 @@ async fn read_request_with_head(socket: &mut tokio::net::TcpStream) -> (String, 
             key.eq_ignore_ascii_case("content-length")
                 .then(|| value.trim().parse().unwrap())
         })
-        .unwrap();
+        .unwrap_or(0);
+    if length == 0 {
+        return (headers, Value::Null);
+    }
     while bytes.len() < end + length {
         let mut buf = [0; 4096];
         let n = socket.read(&mut buf).await.unwrap();
@@ -99,6 +103,167 @@ async fn cli_runner_replays_denied_tool_and_accounts_real_stream_usage() {
         let usage = cfg.usage.lock().unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (30, 5, 35));
     }).await.unwrap();
+}
+
+/// The next model request. Ollama is asked about its context window first.
+async fn next_model_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, Value) {
+    loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (head, body) = read_request_with_head(&mut socket).await;
+        if head.starts_with("GET /api/ps") || head.starts_with("POST /api/show") {
+            respond(&mut socket, "200 OK", "{}").await;
+            continue;
+        }
+        return (socket, body);
+    }
+}
+
+/// The streaming adapters outside the native contracts, through the real loop:
+/// the second request has to pair the result with its call in each dialect.
+#[tokio::test]
+async fn cli_runner_returns_a_tool_result_in_each_streaming_dialect() {
+    use ftp_client_gui_lib::ai::AIProviderType;
+    let chat_call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","type":"function",
+        "function":{"name":"local_read","arguments":"{\"path\":\"/never-open\"}"}}]}}]});
+    let gemini_call = json!({"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"opaque",
+        "functionCall":{"name":"local_read","args":{"path":"/never-open"}}}]},"finishReason":"STOP"}]});
+    let cases = [
+        (
+            AIProviderType::Mistral,
+            "fixture",
+            format!("data: {chat_call}\n\ndata: [DONE]\n\n"),
+            format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":"ok"}}]})),
+        ),
+        (
+            AIProviderType::Google,
+            "fixture",
+            format!("data: {gemini_call}\n\n"),
+            format!("data: {}\n\n", json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]})),
+        ),
+        (
+            AIProviderType::Anthropic,
+            "claude-sonnet-4-6",
+            [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-A","name":"local_read"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/never-open\"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_stop"}),
+            ]
+            .map(|event| format!("data: {event}\n\n"))
+            .concat(),
+            [
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"message_stop"}),
+            ]
+            .map(|event| format!("data: {event}\n\n"))
+            .concat(),
+        ),
+        (
+            AIProviderType::Ollama,
+            "fixture",
+            [
+                json!({"message":{"content":"","tool_calls":[{"id":"call-A","function":{"index":0,
+                    "name":"local_read","arguments":{"path":"/never-open"}}}]},"done":false}),
+                json!({"message":{"content":""},"done":true}),
+            ]
+            .map(|line| format!("{line}\n"))
+            .concat(),
+            format!("{}\n", json!({"message":{"content":"ok"},"done":true})),
+        ),
+    ];
+    for (provider, model, call, answer) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = AgentConfig {
+            provider_type: provider.clone(),
+            model: model.into(),
+            ..config(format!("http://{}", listener.local_addr().unwrap()))
+        };
+        let server = async {
+            let (mut socket, _) = next_model_request(&listener).await;
+            respond(&mut socket, "200 OK", &call).await;
+            let (mut socket, request) = next_model_request(&listener).await;
+            respond(&mut socket, "200 OK", &answer).await;
+            request
+        };
+        let mut messages =
+            vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
+        let (result, request) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "ok", "{provider:?}");
+        let denied = "Tool call denied by user.";
+        match provider {
+            AIProviderType::Google => assert_eq!(
+                request["contents"].as_array().unwrap()[1..],
+                [
+                    json!({"role":"model","parts":[{"thoughtSignature":"opaque",
+                        "functionCall":{"name":"local_read","args":{"path":"/never-open"}}}]}),
+                    json!({"role":"user","parts":[{"functionResponse":
+                        {"name":"local_read","response":{"result":denied}}}]})
+                ]
+            ),
+            AIProviderType::Anthropic => {
+                assert_eq!(request["messages"][1]["content"][0]["id"], "call-A");
+                assert_eq!(request["messages"][2]["role"], "user");
+                let block = &request["messages"][2]["content"][0];
+                assert_eq!(block["tool_use_id"], "call-A");
+                assert_eq!(block["content"], denied);
+            }
+            AIProviderType::Ollama => assert_eq!(
+                request["messages"].as_array().unwrap()[2..],
+                [
+                    json!({"role":"assistant","content":"","tool_calls":[{"id":"call-A","function":
+                        {"index":0,"name":"local_read","arguments":{"path":"/never-open"}}}]}),
+                    json!({"role":"tool","tool_name":"local_read","content":denied})
+                ]
+            ),
+            _ => {
+                assert_eq!(request["messages"][2]["tool_calls"][0]["id"], "call-A");
+                assert_eq!(request["messages"][3]["tool_call_id"], "call-A");
+                assert_eq!(request["messages"][3]["content"], denied);
+            }
+        }
+    }
+}
+
+/// A model without tools answers all the same, and the run says so.
+#[tokio::test]
+async fn cli_runner_says_when_the_model_refused_the_tools() {
+    for refuses in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = AgentConfig {
+            provider_type: ftp_client_gui_lib::ai::AIProviderType::Ollama,
+            model: "fixture".into(),
+            ..config(format!("http://{}", listener.local_addr().unwrap()))
+        };
+        let server = async {
+            let (mut socket, _) = next_model_request(&listener).await;
+            if refuses {
+                let error = json!({"error":"fixture does not support tools"}).to_string();
+                respond(&mut socket, "400 Bad Request", &error).await;
+                socket = next_model_request(&listener).await.0;
+            }
+            let answer = json!({"message":{"content":"ok"},"done":true});
+            respond(&mut socket, "200 OK", &format!("{answer}\n")).await;
+        };
+        let mut messages =
+            vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent_tool_loop(&cfg, &mut messages, false), server)
+        })
+        .await
+        .unwrap();
+        let refused = cfg.tools_refused.load(Ordering::Relaxed);
+        assert_eq!(refused, refuses);
+        let mut out = Vec::new();
+        let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Json, true, refused);
+        assert_eq!(code, 0);
+        let status: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status["response"], "ok");
+        assert_eq!(status["tools_refused"], refuses);
+    }
 }
 
 fn usage_response(
@@ -387,7 +552,7 @@ async fn cli_interrupted_run_prints_partial_text_and_exits_130() {
             };
             let (outcome, ()) = tokio::join!(agent_run(&adapter, &mut messages, &cancel), interrupt);
             let mut out = Vec::new();
-            let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Text, true);
+            let code = report_agent_oneshot(&mut out, outcome, OutputFormat::Text, true, false);
             assert_eq!(code, 130, "Ctrl-C is exit code 130 (Interrupted)");
             assert_eq!(String::from_utf8(out).unwrap(), "Partial answer\n");
         };
@@ -445,7 +610,7 @@ async fn cli_tty_step_limit_returns_failure_after_streamed_answer() {
             let mut messages = vec![serde_json::from_value(json!({"role":"user","content":"fixture"})).unwrap()];
             let outcome = agent_run(&adapter,&mut messages,&tokio_util::sync::CancellationToken::new()).await;
             assert!(matches!(&outcome,Err(AgentRunError::Failed(error)) if error.contains("limit")));
-            let mut out = Vec::new();assert_eq!(report_agent_oneshot(&mut out,outcome,OutputFormat::Json,false),1);
+            let mut out = Vec::new();assert_eq!(report_agent_oneshot(&mut out,outcome,OutputFormat::Json,false,false),1);
             let status: Value = serde_json::from_slice(&out).unwrap();assert_eq!(status["status"],"error");
         };
         tokio::join!(client,server);
@@ -648,10 +813,10 @@ fn the_cli_refuses_an_unbound_change_target_before_it_asks() {
 /// the call never reaches dispatch.
 #[tokio::test]
 async fn cli_runner_refuses_a_tool_name_with_control_characters() {
-    assert!(printable_tool_name("remote_list"));
-    assert!(!printable_tool_name("remote_list\u{1b}[2J"));
-    assert!(!printable_tool_name("a\nb"));
-    assert!(!printable_tool_name(""));
+    assert!(printable_name("remote_list"));
+    assert!(!printable_name("remote_list\u{1b}[2J"));
+    assert!(!printable_name("a\nb"));
+    assert!(!printable_name(""));
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = config(format!("http://{}", listener.local_addr().unwrap()));

@@ -2777,9 +2777,9 @@
                 "addModel": "モデルを追加",
                 "editModel": "モデルを編集",
                 "modelName": "モデル名（API）",
-                "modelNamePlaceholder": "例: gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "例: gpt-..., claude-..., gemini-...",
                 "displayName": "表示名",
-                "displayNamePlaceholder": "例: GPT-4 Turbo",
+                "displayNamePlaceholder": "例: Claude",
                 "maxTokens": "最大トークン",
                 "capabilities": "機能",
                 "streaming": "ストリーミング",
@@ -2860,6 +2860,7 @@
                 "customSystemPrompt": "カスタムシステムプロンプト",
                 "downloadModel": "モデルをダウンロード",
                 "fetchModelsFilter": "モデルを絞り込み...",
+                "fetchModelsShowUnfit": "AeroAgent に適さないモデルも表示 ({count})",
                 "hideKey": "非表示",
                 "knownModelHint": "既知のモデル - スペック自動入力済み",
                 "macroParameters": "パラメータ",
@@ -2916,7 +2917,7 @@
                 "familyHintPhi": "コンパクトなモデル: 指示は簡潔にしてください。長文ではなく、焦点を絞ったタスクに最適です。",
                 "familyHintGemma": "Google スタイルの指示形式。要約と分析が得意です。",
                 "familyHintStarcoder": "コード補完に特化しています。最良の結果を得るには、ファイルのコンテキストとインポートを提供してください。",
-                "maxResponseOrder": "モデルに設定した上限が最初に優先され、次にこの値が適用されます。モデルに上限を設定しておらず、この値が 4096 の場合、Claude と Gemini は最大 32000 トークンまでモデルの最大値を使用します。ただし、Anthropic と Google に直接接続している場合に限ります。"
+                "maxResponseOrder": "モデルに設定した上限が最初に優先され、次にこの値が適用されます。どちらも設定していない場合、Claude と Gemini は最大 32000 トークンまでモデルの最大値を使用します。ただし、Anthropic と Google に直接接続している場合で、AeroFTP がその最大値を把握している場合に限られます。それ以外の場合はこの値が適用されます。AeroFTP がモデルの最大値を把握している場合、応答がその値を超えることはありません。"
             },
             "copy": "コピー",
             "attachImage": "画像を添付",
@@ -3015,7 +3016,8 @@
                 "title": "ストリーミングタイムアウト",
                 "description": "ストリーミング応答をタイムアウトするまでの最大待機時間。",
                 "seconds": "秒",
-                "hint": "拡張思考予算（50K+トークン）を使う場合は値を増やしてください。範囲: 30-600秒。"
+                "hint": "拡張思考予算（50K+トークン）を使う場合は値を増やしてください。範囲: 30-600秒。",
+                "ollama": "この値を変更するまで、Ollama の待ち時間は 600 秒です。CPU で動くモデルは、最初の言葉を返すまでに数分かかることがあります。"
             },
             "analyzeThisImage": "この画像を分析",
             "error": {

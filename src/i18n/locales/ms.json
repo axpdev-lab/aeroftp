@@ -2802,9 +2802,9 @@
                 "addModel": "Tambah Model",
                 "editModel": "Edit Model",
                 "modelName": "Nama Model (API)",
-                "modelNamePlaceholder": "cth., gpt-4-turbo, gemini-2.0-flash",
+                "modelNamePlaceholder": "cth., gpt-..., claude-..., gemini-...",
                 "displayName": "Nama Paparan",
-                "displayNamePlaceholder": "cth., GPT-4 Turbo",
+                "displayNamePlaceholder": "cth., Claude",
                 "maxTokens": "Token Maksimum",
                 "capabilities": "Keupayaan",
                 "streaming": "Penstriman",
@@ -2885,6 +2885,7 @@
                 "customSystemPrompt": "Prompt sistem tersuai",
                 "downloadModel": "Muat turun model",
                 "fetchModelsFilter": "Tapis model...",
+                "fetchModelsShowUnfit": "Tunjukkan juga model yang tidak sesuai untuk AeroAgent ({count})",
                 "hideKey": "Sembunyi",
                 "knownModelHint": "Model dikenali - spesifikasi diisi automatik",
                 "macroParameters": "Parameter",
@@ -2941,7 +2942,7 @@
                 "familyHintPhi": "Model padat: pastikan arahan ringkas. Terbaik untuk tugasan berfokus, bukan teks panjang.",
                 "familyHintGemma": "Format arahan gaya Google. Bagus dalam meringkaskan dan menganalisis.",
                 "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik.",
-                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Jika anda tidak menetapkan had pada model dan nilai ini ialah 4096, Claude dan Gemini menggunakan maksimum model, sehingga 32000 token, tetapi hanya apabila disambung terus ke Anthropic dan Google."
+                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Jika anda tidak menetapkan kedua-duanya, Claude dan Gemini menggunakan maksimum model, sehingga 32000 token, tetapi hanya apabila disambung terus ke Anthropic dan Google dan hanya jika AeroFTP mengetahui maksimum itu. Jika tidak, nilai ini yang digunakan. Tiada respons melebihi maksimum model, apabila AeroFTP mengetahuinya."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan imej",
@@ -3040,7 +3041,8 @@
                 "title": "Tempoh Tamat Penstriman",
                 "description": "Masa maksimum untuk menunggu respons penstriman sebelum tamat tempoh.",
                 "seconds": "saat",
-                "hint": "Tingkatkan nilai ini apabila menggunakan bajet pemikiran lanjutan (50K+ token). Julat: 30-600 saat."
+                "hint": "Tingkatkan nilai ini apabila menggunakan bajet pemikiran lanjutan (50K+ token). Julat: 30-600 saat.",
+                "ollama": "Selagi anda tidak menukar nilai ini, Ollama mendapat 600 saat: model pada CPU boleh mengambil masa beberapa minit sebelum perkataan pertamanya."
             },
             "analyzeThisImage": "Analisis imej ini",
             "error": {
