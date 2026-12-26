@@ -1914,7 +1914,7 @@ async fn an_entry_without_fields_does_not_stop_the_others() {
                 json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
             let (calls, message) = chat_turn(false, whole.to_string())
                 .await
-                .expect(&bare.to_string());
+                .unwrap_or_else(|error| panic!("{bare}: {error}"));
             assert_eq!((calls.len(), calls[0].id.as_str()), (1, "one"), "{bare}");
             assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1, "{bare}");
         }
@@ -2317,6 +2317,65 @@ async fn pieces_without_a_place_find_their_call_by_id() {
             ],
             both.clone(),
         ),
+        // The same call twice is one.
+        (
+            vec![json!([piece("0", "inspect", x), piece("0", "inspect", x)])],
+            vec![("0", &of_x)],
+        ),
+        // What was opened empty is filled, though its id comes back at once.
+        (
+            vec![json!([one, piece("one", "inspect", x)])],
+            vec![("one", &of_x)],
+        ),
+        // A delta whose list of calls is empty is no delta of calls.
+        (
+            vec![
+                json!([piece("one", "inspect", x)]),
+                json!([two]),
+                json!([]),
+                json!([bare(y)]),
+            ],
+            both.clone(),
+        ),
+        // Another id on every piece, with two calls open at once.
+        (
+            vec![
+                json!([piece("1", "inspect", ""), piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "inspect", "\"/x\"}")]),
+                json!([piece("5", "other", "{\"path\":")]),
+                json!([piece("6", "other", "\"/y\"}")]),
+            ],
+            vec![("4", &of_x), ("6", &of_y)],
+        ),
+        (
+            vec![
+                json!([piece("1", "inspect", ""), piece("2", "other", "")]),
+                json!([piece("3", "inspect", "{\"path\":")]),
+                json!([piece("4", "other", "{\"path\":")]),
+                json!([piece("5", "inspect", "\"/x\"}")]),
+                json!([piece("6", "other", "\"/y\"}")]),
+            ],
+            vec![("5", &of_x), ("6", &of_y)],
+        ),
+        // One that is whole is not opened again.
+        (
+            vec![
+                json!([piece("1", "inspect", "{\"path\":")]),
+                json!([piece("2", "inspect", "\"/x\"}")]),
+                json!([piece("3", "other", "{}")]),
+                json!([piece("4", "inspect", y)]),
+                json!([piece("5", "other", "{}")]),
+                json!([piece("6", "inspect", x)]),
+            ],
+            vec![
+                ("2", &of_x),
+                ("3", &none),
+                ("4", &of_y),
+                ("5", &none),
+                ("6", &of_x),
+            ],
+        ),
         // Two calls without a place, and a third with one.
         (
             vec![
@@ -2345,6 +2404,22 @@ async fn pieces_without_a_place_find_their_call_by_id() {
             want.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             "{reply}"
         );
+    }
+
+    // One id for every call: two whole ones together are two, and the second gets
+    // an id of its own to go back with.
+    for (tool, arguments, args) in [("inspect", y, &of_y), ("other", x, &of_x)] {
+        let twins = deltas(&[json!([
+            piece("0", "inspect", x),
+            piece("0", tool, arguments)
+        ])]);
+        let (calls, _) = chat_turn(true, twins).await.expect(tool);
+        let ran: Vec<_> = calls
+            .iter()
+            .map(|call| (call.name.as_str(), &call.arguments))
+            .collect();
+        assert_eq!(ran, [("inspect", &of_x), (tool, args)]);
+        assert_ne!(calls[0].id, calls[1].id);
     }
 
     // One call or two: nothing says which, so none runs.
@@ -2407,6 +2482,54 @@ async fn an_answer_too_heavy_to_go_back_runs_nothing() {
         };
         server.await.unwrap();
         assert!(error.contains("were not run"), "{error}");
+    }
+}
+
+/// The last answer of a turn calls nothing, so it does not go back: it was
+/// refused for calls it did not have.
+#[tokio::test]
+async fn a_heavy_answer_without_calls_is_still_given() {
+    let long = "s".repeat(500_000);
+    let message = json!({"role":"assistant","content":"ok","reasoning_content":long.repeat(18)});
+    let whole = json!({"choices":[{"message":message,"finish_reason":"stop"}]}).to_string();
+    // A line of a stream can hold no more than a mebibyte here.
+    let piece = |delta: Value, reason: Value| {
+        let event = json!({"choices":[{"delta":delta,"finish_reason":reason}]});
+        format!("data: {event}\n\n")
+    };
+    let mut stream = piece(json!({"role":"assistant","content":"ok"}), Value::Null);
+    stream += &piece(json!({"reasoning_content":long}), Value::Null).repeat(18);
+    stream += &(piece(json!({}), json!("stop")) + "data: [DONE]\n\n");
+    for (streamed, reply) in [(false, whole), (true, stream)] {
+        let mut req = request("kimi", "kimi-k3");
+        assert!(modern_chat(&req), "setup: its answers carry a turn");
+        req.api_key = Some("fixture-key".into());
+        let (base, server) = one_shot_server("200 OK", "application/json", reply).await;
+        req.base_url = base;
+        // The turn before it called a tool, and fits with it only alone.
+        let said = |role: &str| -> crate::ai::ChatMessage {
+            serde_json::from_value(json!({"role":role,"content":"done"})).unwrap()
+        };
+        let (mut before, mut result) = (said("assistant"), said("tool"));
+        let turn = json!({"role":"assistant","content":"","reasoning_content":long.repeat(18),
+            "tool_calls":[{"id":"c","type":"function","function":{"name":"inspect","arguments":"{}"}}]});
+        before.native_turn = capture(&req, turn);
+        result.tool_call_id = Some("c".into());
+        req.messages.extend([before, result]);
+        let said = if streamed {
+            let sink = Sink::default();
+            let ended = crate::ai_stream::ai_chat_stream_with_sink(&sink, req, "heavy-text").await;
+            assert_eq!(ended, Ok(()));
+            let sent = sink.0.lock().unwrap();
+            assert!(sent.last().unwrap().native_turn.is_some(), "setup: heavy");
+            sent.iter().map(|chunk| chunk.content.clone()).collect()
+        } else {
+            let answer = crate::ai::call_ai(req).await.unwrap();
+            assert!(answer.native_turn.is_some(), "setup: heavy");
+            answer.content
+        };
+        server.await.unwrap();
+        assert_eq!(said, "ok", "streamed: {streamed}");
     }
 }
 

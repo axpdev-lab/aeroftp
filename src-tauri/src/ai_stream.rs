@@ -329,9 +329,88 @@ mod reply_end_tests {
                 ("null", serde_json::json!({})),
             ] {
                 let (result, chunks) = reply(provider, &call(provider, arguments, end)).await;
+                // At the limit nothing tells it from a call cut after its name.
+                let limit = end.contains("length") || end.contains("max_tokens");
+                if limit && want == serde_json::json!({}) {
+                    let error = result.expect_err(end);
+                    assert!(error.contains("local_list"), "{end}: {error}");
+                    assert!(chunks.iter().all(|chunk| chunk.tool_calls.is_none()));
+                    continue;
+                }
                 assert_eq!(result, Ok(()), "{end}: {arguments}");
                 let ran = chunks.iter().find_map(|chunk| chunk.tool_calls.as_ref());
                 assert_eq!(ran.expect(end)[0].arguments, want, "{end}: {arguments}");
+            }
+        }
+    }
+
+    /// A reply cut at the limit just after the name of a tool ran it with its
+    /// defaults. One that ended by itself can call a tool that takes nothing.
+    #[tokio::test]
+    async fn a_call_without_arguments_does_not_run_when_the_limit_cut_the_reply() {
+        let call = |arguments: serde_json::Value| serde_json::json!([{"index": 0, "id": "c", "function": {"name": "local_list", "arguments": arguments}}]);
+        let ends = [
+            ("custom", "length", "stop"),
+            ("custom", "model_length", "tool_calls"),
+            ("anthropic", "max_tokens", "tool_use"),
+            ("anthropic", "model_context_window_exceeded", "end_turn"),
+            ("google", "MAX_TOKENS", "STOP"),
+            ("ollama", "length", "stop"),
+        ];
+        for (provider, limit, own) in ends {
+            for (reason, given, streamed) in [limit, own].into_iter().flat_map(|reason| {
+                [(false, true), (false, false), (true, true), (true, false)]
+                    .map(|(given, streamed)| (reason, given, streamed))
+            }) {
+                let arguments = if given {
+                    serde_json::json!({"path": "/a"})
+                } else {
+                    serde_json::json!({})
+                };
+                let body = match (provider, streamed) {
+                    ("custom", true) => {
+                        let text = if given { arguments.to_string() } else { String::new() };
+                        format!("data: {}\n", serde_json::json!({"choices": [{"delta": {"tool_calls": call(text.into())}, "finish_reason": reason}]}))
+                    }
+                    ("custom", false) => serde_json::json!({"choices": [{"message": {"tool_calls": call(arguments.clone())}, "finish_reason": reason}]}).to_string(),
+                    ("anthropic", true) => [
+                        serde_json::json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "c", "name": "local_list", "input": arguments}}),
+                        serde_json::json!({"type": "content_block_stop"}),
+                        serde_json::json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+                        serde_json::json!({"type": "message_stop"}),
+                    ]
+                    .map(|event| format!("data: {event}\n"))
+                    .concat(),
+                    ("anthropic", false) => serde_json::json!({"content": [{"type": "tool_use", "id": "c", "name": "local_list", "input": arguments}], "stop_reason": reason}).to_string(),
+                    ("google", _) => {
+                        let reply = serde_json::json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "local_list", "args": arguments}}]}, "finishReason": reason}]});
+                        if streamed { format!("data: {reply}\n") } else { reply.to_string() }
+                    }
+                    _ => serde_json::json!({"message": {"content": "", "tool_calls": call(arguments.clone())}, "done": true, "done_reason": reason}).to_string() + "\n",
+                };
+                let case = format!("{provider}, streamed: {streamed}: {body}");
+                let ran = if streamed {
+                    let (result, chunks) = reply(provider, &body).await;
+                    let calls = chunks.into_iter().find_map(|chunk| chunk.tool_calls);
+                    assert_eq!(result.is_ok(), calls.is_some(), "{case}");
+                    result.map(|()| calls.unwrap())
+                } else {
+                    let (request, server) = asked(provider, "fixture", &body).await;
+                    let answer = crate::ai::call_ai(request).await;
+                    server.abort();
+                    answer
+                        .map(|answer| answer.tool_calls.expect("the call"))
+                        .map_err(|error| error.to_string())
+                };
+                if reason == limit && !given {
+                    let error = ran.expect_err(&case);
+                    assert!(
+                        error.contains("local_list") && error.contains("token limit"),
+                        "{case}: {error}"
+                    );
+                } else {
+                    assert_eq!(ran.expect(&case)[0].arguments, arguments, "{case}");
+                }
             }
         }
     }
@@ -425,9 +504,9 @@ mod reply_end_tests {
             arguments: "{\"path\": \"/a".into(),
             ..Default::default()
         }];
-        let stopped = finished_calls(&calls, &AtomicBool::new(true));
+        let stopped = finished_calls(&calls, false, &AtomicBool::new(true));
         assert!(stopped.expect("not an error").is_none());
-        assert!(finished_calls(&calls, &AtomicBool::new(false)).is_err());
+        assert!(finished_calls(&calls, false, &AtomicBool::new(false)).is_err());
     }
 
     /// Stops its reply at the first text, with the rest of it already arrived.
@@ -612,7 +691,11 @@ struct TurnGate<'a> {
 
 impl EventSink for TurnGate<'_> {
     fn emit_stream_chunk(&self, stream_id: &str, chunk: &StreamChunk) {
-        match crate::ai_native::fits_history(self.request, chunk.native_turn.as_ref()) {
+        match crate::ai_native::fits_history(
+            self.request,
+            chunk.native_turn.as_ref(),
+            chunk.tool_calls.as_ref(),
+        ) {
             Ok(()) => self.sink.emit_stream_chunk(stream_id, chunk),
             Err(error) => *self.refused.lock().unwrap() = Some(error.to_string()),
         }
@@ -872,10 +955,16 @@ fn reply_end(
     Err("The connection closed before the reply was complete".into())
 }
 
-/// The calls of a finished reply. One whose arguments are not whole stops them
-/// all, and a reply the user stopped runs none.
+/// Whether an event says that the reply was cut at the limit.
+fn says_cut(reason: &serde_json::Value) -> bool {
+    crate::ai_native::cut_short(reason.as_str())
+}
+
+/// The calls of a finished reply, `cut` at the limit or not. One whose arguments
+/// are not whole stops them all, and a reply the user stopped runs none.
 fn finished_calls<'a>(
     calls: impl IntoIterator<Item = &'a PartialToolCall>,
+    cut: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<AIToolCall>>, String> {
     let mut calls = calls.into_iter().peekable();
@@ -891,7 +980,7 @@ fn finished_calls<'a>(
             })
         })
         .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+        .and_then(|calls| crate::ai_native::uncut_calls(cut, Some(calls)))
 }
 
 /// The pieces of the tool calls of a Chat Completions stream, one list for each
@@ -899,11 +988,14 @@ fn finished_calls<'a>(
 /// can be told only by what comes after it.
 type CallPieces = Vec<Vec<serde_json::Value>>;
 
-/// Sets the pieces of `parsed` aside.
+/// Sets the pieces of `parsed` aside. An empty list is no delta of calls: the
+/// next piece goes on with the call before it.
 fn keep_pieces(pieces: &mut CallPieces, parsed: &mut serde_json::Value) {
     let calls = parsed.pointer_mut("/choices/0/delta/tool_calls");
     if let Some(calls) = calls.and_then(serde_json::Value::as_array_mut) {
-        pieces.push(std::mem::take(calls));
+        if !calls.is_empty() {
+            pieces.push(std::mem::take(calls));
+        }
     }
 }
 
@@ -962,8 +1054,8 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
     // with each, and then no piece is without one.
     let returns = {
         let mut seen = BTreeSet::new();
-        let every = said().map(id_of).filter(|id| !id.is_empty());
-        every.fold(false, |back, id| !seen.insert(id) || back)
+        let mut every = said().map(id_of).filter(|id| !id.is_empty());
+        every.any(|id| !seen.insert(id))
             || unplaced
                 .iter()
                 .skip(1)
@@ -1005,9 +1097,19 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                     "The calls to {tool} cannot be told apart, so none was run."
                 ))
             };
+            // Two whole calls in one delta are two, also when a server gives
+            // every call the same id. The same one twice is one said again.
+            let stands = !name.is_empty() && text.as_deref().is_some_and(&whole);
+            let another = |place: usize| {
+                let before = &calls[place];
+                let filled = !before.arguments.is_empty() && whole(&before.arguments);
+                let differs = before.name != name || Some(&before.arguments) != text.as_ref();
+                stands && here.contains(&Some(place)) && filled && differs
+            };
             let same_id = calls
                 .iter()
-                .position(|call| !id.is_empty() && call.ids.contains(&id));
+                .position(|call| !id.is_empty() && call.ids.contains(&id))
+                .filter(|place| !another(*place));
             let place = if let Some(index) = piece["index"].as_u64() {
                 let taken = |place: &usize| by_index.values().any(|used| used == place);
                 let place = same_id.or(by_index.get(&index).copied()).or_else(|| {
@@ -1034,8 +1136,18 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                     let call: &FoundCall = &calls[*place];
                     call.name.is_empty() || call.name == name
                 };
-                let same: Vec<usize> = near.into_iter().filter(same_tool).collect();
+                let mut same: Vec<usize> = near.into_iter().filter(same_tool).collect();
                 let filled = |place: &usize| !calls[*place].arguments.is_empty();
+                if same.is_empty() && changes {
+                    // With an id on every piece only the name leads back to a
+                    // call left open before those of another tool.
+                    let open = |place: &usize| {
+                        let call = &calls[*place];
+                        call.name == name && !(filled(place) && whole(&call.arguments))
+                    };
+                    let before = (0..calls.len()).filter(|place| !here.contains(&Some(*place)));
+                    same = before.filter(open).collect();
+                }
                 match same[..] {
                     [] => None,
                     [one] if calls[one].ids.is_empty() => Some(one),
@@ -1073,6 +1185,7 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
 fn joined_calls(
     pieces: &mut CallPieces,
     turn: &mut crate::ai_native::ChatTurn,
+    cut: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<AIToolCall>>, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -1084,7 +1197,7 @@ fn joined_calls(
         turn.add_calls(delta);
         add_calls(&mut calls, delta)?;
     }
-    finished_calls(calls.values(), cancel)
+    finished_calls(calls.values(), cut, cancel)
 }
 
 /// Adds the pieces of a delta to the calls they belong to.
@@ -1324,6 +1437,7 @@ async fn stream_openai(
     let mut pieces = CallPieces::new();
     let mut done_emitted = false;
     let mut ended = false;
+    let mut cut = false;
     let mut had_reasoning = false;
     let mut turn = crate::ai_native::ChatTurn::default();
     let mut stream_input_tokens: Option<u32> = None;
@@ -1377,7 +1491,7 @@ async fn stream_openai(
                             },
                         );
                     }
-                    let mut tool_calls = joined_calls(&mut pieces, &mut turn, cancel)?;
+                    let mut tool_calls = joined_calls(&mut pieces, &mut turn, cut, cancel)?;
                     sink.emit_stream_chunk(
                         stream_id,
                         &StreamChunk {
@@ -1402,6 +1516,7 @@ async fn stream_openai(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                    cut |= says_cut(&parsed["choices"][0]["finish_reason"]);
                     keep_pieces(&mut pieces, &mut parsed);
                     turn.add_delta(&parsed["choices"][0]["delta"]);
                     // Extract usage from the final chunk (requires stream_options.include_usage)
@@ -1473,6 +1588,7 @@ async fn stream_openai(
         } else if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= says_finished(&parsed["choices"][0]["finish_reason"]);
+                cut |= says_cut(&parsed["choices"][0]["finish_reason"]);
                 keep_pieces(&mut pieces, &mut parsed);
                 turn.add_delta(&parsed["choices"][0]["delta"]);
                 if let Some(delta) = parsed["choices"][0]["delta"].as_object() {
@@ -1520,7 +1636,7 @@ async fn stream_openai(
                 },
             );
         }
-        let mut tool_calls = joined_calls(&mut pieces, &mut turn, cancel)?;
+        let mut tool_calls = joined_calls(&mut pieces, &mut turn, cut, cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
@@ -1672,6 +1788,7 @@ async fn stream_anthropic(
     let mut turn_holds = true;
     let mut done_emitted = false;
     let mut ended = false;
+    let mut cut = false;
 
     loop {
         let chunk = tokio::select! {
@@ -1830,6 +1947,7 @@ async fn stream_anthropic(
                         }
                         "message_delta" => {
                             ended |= says_finished(&event["delta"]["stop_reason"]);
+                            cut |= says_cut(&event["delta"]["stop_reason"]);
                             if let Some(usage) = event["usage"].as_object() {
                                 output_tokens = usage
                                     .get("output_tokens")
@@ -1855,7 +1973,7 @@ async fn stream_anthropic(
                             }
                         }
                         "message_stop" => {
-                            let tc = finished_calls(&tool_calls, cancel)?;
+                            let tc = finished_calls(&tool_calls, cut, cancel)?;
                             sink.emit_stream_chunk(
                                 stream_id,
                                 &StreamChunk {
@@ -1893,6 +2011,7 @@ async fn stream_anthropic(
                 ended |= event_type == "message_stop"
                     || (event_type == "message_delta"
                         && says_finished(&event["delta"]["stop_reason"]));
+                cut |= says_cut(&event["delta"]["stop_reason"]);
                 // Emit final text delta if present
                 if event_type == "content_block_delta" {
                     if let Some(text) = event["delta"]["text"].as_str() {
@@ -1939,7 +2058,7 @@ async fn stream_anthropic(
                 },
             );
         }
-        let tc = finished_calls(&tool_calls, cancel)?;
+        let tc = finished_calls(&tool_calls, cut, cancel)?;
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
@@ -2057,6 +2176,7 @@ async fn stream_gemini(
     let mut input_tokens: Option<u32> = None;
     let mut gemini_was_thinking = false;
     let mut ended = false;
+    let mut cut = false;
     let mut output_tokens: Option<u32> = None;
 
     loop {
@@ -2094,6 +2214,7 @@ async fn stream_gemini(
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     ended |= gemini_finished(&parsed);
+                    cut |= says_cut(&parsed["candidates"][0]["finishReason"]);
                     // Extract text parts + code execution parts
                     if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
                         turn_parts.extend(parts.iter().cloned());
@@ -2226,6 +2347,7 @@ async fn stream_gemini(
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 ended |= gemini_finished(&parsed);
+                cut |= says_cut(&parsed["candidates"][0]["finishReason"]);
                 if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
                     turn_parts.extend(parts.iter().cloned());
                     for part in parts {
@@ -2330,6 +2452,7 @@ async fn stream_gemini(
 
     reply_end(ended, cancel)?;
     let (tool_calls, native_turn) = crate::ai_native::gemini_turn(request, turn_parts);
+    let tool_calls = crate::ai_native::uncut_calls(cut, tool_calls)?;
     // Final done event (always emitted for Gemini)
     sink.emit_stream_chunk(
         stream_id,
@@ -2355,7 +2478,7 @@ fn ollama_chunk(
     line: &serde_json::Value,
     turn: &mut crate::ai_native::OllamaTurn,
     request: &AIRequest,
-) -> StreamChunk {
+) -> Result<StreamChunk, String> {
     let done = line["done"].as_bool().unwrap_or(false);
     let text = |field: &str| line["message"][field].as_str().unwrap_or("").to_string();
     let count = |field: &str| line[field].as_u64().filter(|_| done).map(|n| n as u32);
@@ -2365,7 +2488,8 @@ fn ollama_chunk(
     } else {
         (None, None)
     };
-    StreamChunk {
+    let tool_calls = crate::ai_native::uncut_calls(says_cut(&line["done_reason"]), tool_calls)?;
+    Ok(StreamChunk {
         native_turn,
         content: text("content"),
         done,
@@ -2376,7 +2500,7 @@ fn ollama_chunk(
         thinking_done: None,
         cache_creation_input_tokens: None,
         cache_read_input_tokens: None,
-    }
+    })
 }
 
 // Ollama streaming (/api/chat with stream:true, NDJSON)
@@ -2434,7 +2558,7 @@ async fn stream_ollama(
             }
 
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
-                let chunk = ollama_chunk(&parsed, &mut turn, request);
+                let chunk = ollama_chunk(&parsed, &mut turn, request)?;
                 done_emitted |= chunk.done;
                 sink.emit_stream_chunk(stream_id, &chunk);
             }
@@ -2445,7 +2569,7 @@ async fn stream_ollama(
     if !buffer.trim().is_empty() {
         let line = buffer.trim().to_string();
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
-            let chunk = ollama_chunk(&parsed, &mut turn, request);
+            let chunk = ollama_chunk(&parsed, &mut turn, request)?;
             done_emitted |= chunk.done;
             sink.emit_stream_chunk(stream_id, &chunk);
         }

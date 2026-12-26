@@ -82,10 +82,43 @@ pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
     match parsed.filter(|_| !tool.is_empty()) {
         Some(none) if none.is_null() || none == json!([]) => Ok(json!({})),
         Some(arguments) if arguments.is_object() => Ok(arguments),
-        _ => Err(format!(
-            "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",
-            if tool.is_empty() { "a tool" } else { tool }
-        )),
+        _ => Err(not_whole(tool)),
+    }
+}
+
+fn not_whole(tool: &str) -> String {
+    format!(
+        "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",
+        if tool.is_empty() { "a tool" } else { tool }
+    )
+}
+
+/// Whether a reply ended at a limit of tokens, in the words of any provider.
+pub(crate) fn cut_short(reason: Option<&str>) -> bool {
+    let limits = [
+        "length",
+        "max_tokens",
+        "model_length",
+        "model_context_window_exceeded",
+    ];
+    reason.is_some_and(|reason| {
+        limits
+            .iter()
+            .any(|limit| limit.eq_ignore_ascii_case(reason))
+    })
+}
+
+/// The calls of a reply that was `cut` at the limit. One without arguments is an
+/// error: the cut can have come just after its name, and it would run with the
+/// defaults of its tool.
+pub(crate) fn uncut_calls(
+    cut: bool,
+    calls: Option<Vec<AIToolCall>>,
+) -> Result<Option<Vec<AIToolCall>>, String> {
+    let mut said = calls.iter().flatten().filter(|_| cut);
+    match said.find(|call| call.arguments == json!({})) {
+        Some(call) => Err(not_whole(&call.name)),
+        None => Ok(calls),
     }
 }
 
@@ -141,10 +174,17 @@ pub(crate) fn replay<'a>(request: &AIRequest, turn: &'a NativeTurn) -> Result<&'
 /// The most the native turns of a history can weigh together.
 const HISTORY_LIMIT: usize = 16 * 1024 * 1024;
 
-/// An error when `turn` could not go back with the turns before it: its calls
-/// must not run, because their results could not be sent.
-pub(crate) fn fits_history(request: &AIRequest, turn: Option<&NativeTurn>) -> Result<(), AIError> {
-    let Some(turn) = turn else { return Ok(()) };
+/// An error when `turn` could not go back with the turns before it: its `calls`
+/// must not run, because their results could not be sent. Without calls it is
+/// the end of its turn, and stays here.
+pub(crate) fn fits_history(
+    request: &AIRequest,
+    turn: Option<&NativeTurn>,
+    calls: Option<&Vec<AIToolCall>>,
+) -> Result<(), AIError> {
+    let Some(turn) = turn.filter(|_| calls.is_some_and(|calls| !calls.is_empty())) else {
+        return Ok(());
+    };
     let before = request
         .messages
         .iter()

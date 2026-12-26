@@ -728,7 +728,6 @@ mod gemini {
     pub struct GeminiCandidate {
         pub content: GeminiContentResponse,
         #[serde(rename = "finishReason")]
-        #[allow(dead_code)]
         pub finish_reason: Option<String>,
     }
 
@@ -892,7 +891,7 @@ mod gemini {
             tokens_used: total_tokens,
             input_tokens,
             output_tokens,
-            finish_reason: None,
+            finish_reason: candidate.finish_reason,
             tool_calls,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
@@ -1610,8 +1609,15 @@ pub async fn call_ai(request: AIRequest) -> Result<AIResponse, AIError> {
 }
 
 async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
-    let answer = call_adapter(&mut request).await?;
-    crate::ai_native::fits_history(&request, answer.native_turn.as_ref())?;
+    let mut answer = call_adapter(&mut request).await?;
+    let cut = crate::ai_native::cut_short(answer.finish_reason.as_deref());
+    answer.tool_calls =
+        crate::ai_native::uncut_calls(cut, answer.tool_calls).map_err(AIError::InvalidResponse)?;
+    crate::ai_native::fits_history(
+        &request,
+        answer.native_turn.as_ref(),
+        answer.tool_calls.as_ref(),
+    )?;
     Ok(answer)
 }
 
