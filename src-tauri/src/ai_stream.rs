@@ -1008,6 +1008,8 @@ struct FoundCall {
     ids: Vec<String>,
     /// A delta had pieces of this call and of another.
     together: bool,
+    /// Its arguments could have filled another call as well.
+    guessed_arguments: bool,
 }
 
 fn not_told_apart(tool: &str) -> String {
@@ -1240,6 +1242,32 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
             if place == calls.len() {
                 calls.push(FoundCall::default());
             }
+            // With two calls open a lone set of arguments can fill either.
+            // If repeated, there is no telling one filled call from two.
+            let sent = &piece["function"]["arguments"];
+            let repeated = repeats_arguments(&calls[place].arguments, sent);
+            if repeated && calls[place].guessed_arguments {
+                return undecided();
+            }
+            if index.is_none()
+                && pieces == 1
+                && known > 1
+                && (id.is_empty() || own.len() > 1)
+                && text.as_deref().is_some_and(&whole)
+            {
+                let mut eligible = calls.iter().filter(|call| {
+                    (id.is_empty() || call.ids.contains(&id))
+                        && (name.is_empty() || call.name == name)
+                });
+                let empty = eligible
+                    .clone()
+                    .filter(|call| call.arguments.is_empty())
+                    .count();
+                if empty > 0 && eligible.any(|call| repeats_arguments(&call.arguments, sent)) {
+                    return undecided();
+                }
+                calls[place].guessed_arguments = empty > 1;
+            }
             let call = &mut calls[place];
             if !id.is_empty() {
                 call.ids.push(id);
@@ -1247,7 +1275,7 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
             if !name.is_empty() {
                 call.name = name;
             }
-            if !repeats_arguments(&call.arguments, &piece["function"]["arguments"]) {
+            if !repeated {
                 call.arguments += &text.unwrap_or_default();
             }
             piece["index"] = place.into();

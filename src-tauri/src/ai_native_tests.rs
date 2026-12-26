@@ -2705,6 +2705,25 @@ async fn pieces_without_a_place_find_their_call_by_id() {
     let two_open = [json!([placed(0, one.clone())]), json!([two])];
     for (first, later) in [
         (&empty_and_x[..], list(x)),
+        // Without an id the same arguments can also be a repeat of another call.
+        (&[json!([list(x)]), json!([other("")])], bare(x)),
+        (&[json!([list("")]), json!([other(y)])], bare(y)),
+        (
+            &[
+                json!([placed(0, one.clone())]),
+                json!([piece("two", "other", y)]),
+            ],
+            bare(y),
+        ),
+        // The repeat can be the first piece to give the call a place.
+        (
+            &[
+                json!([placed(0, list(""))]),
+                json!([other("")]),
+                json!([rest("0", x)]),
+            ],
+            placed(1, bare(x)),
+        ),
         // An id cannot move a place already bound to another call.
         (&two_open[..], placed(0, rest("two", y))),
         (&empty_and_x[..], list(y)),
