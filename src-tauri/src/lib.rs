@@ -9413,25 +9413,17 @@ async fn delete_local_file_with<R: tauri::Runtime>(
         .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error));
     };
     let _target = pinned?;
-    if let Some(seen) = seen_local {
-        let file = std::path::Path::new(&path);
-        // A comparison states what it saw for a file only: a folder there now
-        // is not it, and would be deleted whole.
-        if local_delete_walks_into(file)
-            || providers::seen_local::unchanged(file, seen.into()).is_err()
-        {
-            return Err(crate::sync::ipc_error_render(
-                "delete_local_file",
-                &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
-            ));
-        }
-    }
-    let result = delete_local_file_inner(app.clone(), cancel, path.clone())
-        .await
-        .and_then(|answer| {
-            run_cancel_is_an_error(sync_run_lease.is_some(), answer)
-                .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error))
-        });
+    let result = delete_local_file_inner(
+        app.clone(),
+        cancel,
+        path.clone(),
+        seen_local.map(Into::into),
+    )
+    .await
+    .and_then(|answer| {
+        run_cancel_is_an_error(sync_run_lease.is_some(), answer)
+            .map_err(|error| crate::sync::ipc_error_render("delete_local_file", &error))
+    });
     // A folder delete can stop half way and still return Ok: follow_delete only
     // forgets the tags of paths that are no longer on disk.
     file_tags::follow_delete(&app, &path);
@@ -9725,6 +9717,23 @@ mod local_delete_cancel_tests {
         assert!(!file.exists(), "the file the comparison saw");
     }
 
+    #[test]
+    fn a_save_while_the_local_delete_waits_for_a_worker_stays() {
+        use crate::providers::seen_local::{is_refusal, SeenLocal};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orphan");
+        std::fs::write(&file, b"old").unwrap();
+        let seen = SeenLocal::now(&file);
+        let queued = || super::remove_local_entry(&file, Some(seen.into()));
+        std::fs::write(&file, b"saved by the user").unwrap();
+        let result = queued();
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved by the user");
+        assert!(result.as_ref().is_err_and(is_refusal));
+        let current = SeenLocal::now(&file);
+        super::remove_local_entry(&file, Some(current.into())).unwrap();
+        assert!(!file.exists());
+    }
+
     /// K2: a single file is deleted only if no cancel came first: a later
     /// command of a cancelled gesture, and one whose cancel was raised while
     /// it waited for its target, leave the file and report the cancellation.
@@ -9743,6 +9752,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(false, Some("gesture-single-0001")),
             file.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -9846,6 +9856,7 @@ mod local_delete_cancel_tests {
                 app.handle().clone(),
                 cancel,
                 folder.to_string_lossy().into_owned(),
+                None,
             )
         };
         state.cancel_operation("gesture-one-0001");
@@ -9989,6 +10000,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(false, None),
             folder.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -10080,6 +10092,7 @@ mod local_delete_cancel_tests {
             app.handle().clone(),
             state.operation_cancel(true, None),
             folder.to_string_lossy().into_owned(),
+            None,
         )
         .await
         .unwrap();
@@ -10094,13 +10107,33 @@ mod local_delete_cancel_tests {
 /// (a directory symlink or junction) with `remove_dir`, which does not touch
 /// the target; elsewhere `remove_file` removes any link.
 async fn remove_local_file_or_link(path: &std::path::Path) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
+    remove_local_checked(path.to_path_buf(), None).await
+}
+
+async fn remove_local_checked(
+    path: PathBuf,
+    seen: Option<providers::seen_local::Compared>,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || remove_local_entry(&path, seen))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn remove_local_entry(
+    path: &std::path::Path,
+    seen: Option<providers::seen_local::Compared>,
+) -> std::io::Result<()> {
+    // A save can happen after the start event while the blocking job waits.
+    if let Some(seen) = seen {
+        providers::seen_local::unchanged(path, seen)?;
+    }
+    match std::fs::remove_file(path) {
         Err(err)
             if cfg!(windows)
                 && std::fs::symlink_metadata(path)
                     .is_ok_and(|meta| meta.file_type().is_symlink()) =>
         {
-            tokio::fs::remove_dir(path).await.map_err(|_| err)
+            std::fs::remove_dir(path).map_err(|_| err)
         }
         other => other,
     }
@@ -10110,6 +10143,7 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
     app: AppHandle<R>,
     cancel: Arc<AtomicBool>,
     path: String,
+    seen: Option<providers::seen_local::Compared>,
 ) -> Result<String, String> {
     validate_path(&path)?;
     let path_buf = std::path::PathBuf::from(&path);
@@ -10124,6 +10158,15 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
     // (deep-scan 38). A link is deleted as itself.
     let is_dir = local_delete_walks_into(&path_buf);
 
+    let changed = || {
+        crate::sync::ipc_error_render(
+            "delete_local_file",
+            &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
+        )
+    };
+    if is_dir && seen.is_some() {
+        return Err(changed());
+    }
     if !is_dir {
         // Single file delete. A cancel raised before it (its gesture's, or
         // one while the command waited for its target) deletes nothing (K2).
@@ -10160,7 +10203,7 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
             },
         );
 
-        match remove_local_file_or_link(&path_buf).await {
+        match remove_local_checked(path_buf, seen).await {
             Ok(_) => {
                 crate::transfer_event_sink::emit_gui_transfer_event(
                     &app,
@@ -10193,6 +10236,9 @@ async fn delete_local_file_inner<R: tauri::Runtime>(
                         fallback_reason: None,
                     },
                 );
+                if providers::seen_local::is_refusal(&e) {
+                    return Err(changed());
+                }
                 Err(format!("Failed to delete file: {}", e))
             }
         }
