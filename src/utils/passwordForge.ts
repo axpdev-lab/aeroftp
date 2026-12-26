@@ -87,7 +87,9 @@ export function entropyCommandArgs(settings: PasswordForgeSettings) {
 
 export function filenBridgeCredentialError(value: string, rejected = FILEN_BRIDGE_REJECTED_CHARACTERS): 'tooLong' | 'rejected' | null {
     if (value.length > FILEN_BRIDGE_MAX_LENGTH) return 'tooLong';
-    return [...value].some(char => rejected.includes(char))
+    // The S3 server also refuses a space or any character that is not ASCII.
+    const plainOnly = rejected !== FILEN_BRIDGE_REJECTED_CHARACTERS;
+    return [...value].some(char => rejected.includes(char) || (plainOnly && !/[!-~]/.test(char)))
         ? 'rejected'
         : null;
 }
