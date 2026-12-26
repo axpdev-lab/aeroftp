@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Yerel yazıya dökme başarısız oldu.",
             "voiceListeningLocally": "Yerel olarak dinleniyor...",
             "voiceMicrophoneFailed": "Mikrofona erişilemiyor.",
-            "turnStoppedByConnection": "Durduruldu: uygulama kilitlendi veya bağlantı değişti. Devam etmek için yeni bir mesaj gönderin. Hesap değiştirdiyseniz önce sunucuya yeniden bağlanın."
+            "turnStoppedByConnection": "Durduruldu: uygulama kilitlendi veya bağlantı değişti. Devam etmek için yeni bir mesaj gönderin. Hesap değiştirdiyseniz önce sunucuya yeniden bağlanın.",
+            "stoppedTool": {
+                "unknown": "{tool}: AeroAgent durduğunda zaten çalışıyordu. Yine de tamamlanabilir.",
+                "finished": "{tool}: AeroAgent durduğunda zaten çalışıyordu. Tamamlandı.",
+                "failed": "{tool}: AeroAgent durduğunda zaten çalışıyordu. Bir hatayla sona erdi."
+            }
         },
         "archive": {
             "passwordRequired": "Bu arşiv parola korumalı",

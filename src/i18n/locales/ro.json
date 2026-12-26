@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Transcrierea locală a eșuat.",
             "voiceListeningLocally": "Se ascultă local...",
             "voiceMicrophoneFailed": "Nu se poate accesa microfonul.",
-            "turnStoppedByConnection": "Întrerupt: aplicația a fost blocată sau conexiunea s-a schimbat. Trimiteți un mesaj nou pentru a continua. Dacă ați schimbat contul, reconectați-vă mai întâi la server."
+            "turnStoppedByConnection": "Întrerupt: aplicația a fost blocată sau conexiunea s-a schimbat. Trimiteți un mesaj nou pentru a continua. Dacă ați schimbat contul, reconectați-vă mai întâi la server.",
+            "stoppedTool": {
+                "unknown": "{tool}: rula deja când AeroAgent s-a oprit. Se poate încă finaliza.",
+                "finished": "{tool}: rula deja când AeroAgent s-a oprit. S-a finalizat.",
+                "failed": "{tool}: rula deja când AeroAgent s-a oprit. S-a încheiat cu o eroare."
+            }
         },
         "archive": {
             "passwordRequired": "Această arhivă este protejată cu parolă",

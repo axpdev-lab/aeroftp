@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Paikallinen litterointi epäonnistui.",
             "voiceListeningLocally": "Kuunnellaan paikallisesti...",
             "voiceMicrophoneFailed": "Mikrofoniin ei saada yhteyttä.",
-            "turnStoppedByConnection": "Keskeytetty: sovellus lukittiin tai yhteys muuttui. Jatka lähettämällä uusi viesti. Jos vaihdoit tiliä, yhdistä ensin uudelleen palvelimeen."
+            "turnStoppedByConnection": "Keskeytetty: sovellus lukittiin tai yhteys muuttui. Jatka lähettämällä uusi viesti. Jos vaihdoit tiliä, yhdistä ensin uudelleen palvelimeen.",
+            "stoppedTool": {
+                "unknown": "{tool}: oli jo käynnissä, kun AeroAgent pysähtyi. Se voi vielä valmistua.",
+                "finished": "{tool}: oli jo käynnissä, kun AeroAgent pysähtyi. Se on valmis.",
+                "failed": "{tool}: oli jo käynnissä, kun AeroAgent pysähtyi. Se päättyi virheeseen."
+            }
         },
         "archive": {
             "passwordRequired": "Tämä arkisto on salasanasuojattu",

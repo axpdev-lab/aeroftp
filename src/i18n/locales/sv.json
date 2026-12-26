@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokal transkribering misslyckades.",
             "voiceListeningLocally": "Lyssnar lokalt...",
             "voiceMicrophoneFailed": "Kan inte komma åt mikrofonen.",
-            "turnStoppedByConnection": "Stoppad: appen låstes eller så ändrades anslutningen. Skicka ett nytt meddelande för att fortsätta. Om du har bytt konto måste du först återansluta till servern."
+            "turnStoppedByConnection": "Stoppad: appen låstes eller så ändrades anslutningen. Skicka ett nytt meddelande för att fortsätta. Om du har bytt konto måste du först återansluta till servern.",
+            "stoppedTool": {
+                "unknown": "{tool}: kördes redan när AeroAgent stoppades. Det kan fortfarande slutföras.",
+                "finished": "{tool}: kördes redan när AeroAgent stoppades. Det har slutförts.",
+                "failed": "{tool}: kördes redan när AeroAgent stoppades. Det avslutades med ett fel."
+            }
         },
         "archive": {
             "passwordRequired": "Detta arkiv är lösenordsskyddat",

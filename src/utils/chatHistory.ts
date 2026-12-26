@@ -92,7 +92,25 @@ export interface ChatStats {
 // Legacy types (kept for backward compatibility during transition)
 // ---------------------------------------------------------------------------
 
-export interface ConversationMessage {
+/** A tool that had started when its turn was stopped. `unknown` until, and unless,
+ *  the app sees it end. */
+export interface StoppedTool {
+    id: string;
+    name: string;
+    outcome: 'unknown' | 'finished' | 'failed';
+}
+
+/** What a message says of tools, next to its text. */
+export interface MessageTools {
+    /** The tool the text came from. */
+    toolName?: string;
+    /** The tools the user refused with this message, one for each call. */
+    refusedTools?: string[];
+    /** The tools that had started when the turn was stopped. */
+    stoppedTools?: StoppedTool[];
+}
+
+export interface ConversationMessage extends MessageTools {
     id: string;
     role: 'user' | 'assistant';
     content: string;
@@ -134,11 +152,43 @@ export interface ConversationBranch {
 // Conversion helpers (SQLite ↔ Legacy format)
 // ---------------------------------------------------------------------------
 
+/** The `tool_calls` column of a message: null when it says nothing of tools. */
+export function toToolColumn({ toolName, refusedTools, stoppedTools }: MessageTools): string | null {
+    const tools: MessageTools = {
+        ...(toolName ? { toolName } : {}),
+        ...(refusedTools?.length ? { refusedTools } : {}),
+        ...(stoppedTools?.length ? { stoppedTools } : {}),
+    };
+    return Object.keys(tools).length > 0 ? JSON.stringify(tools) : null;
+}
+
+/** The column read back. An imported history can hold anything: what is not as
+ *  {@link toToolColumn} writes it is left out, and the message keeps its text. */
+export function fromToolColumn(column: string | null | undefined): MessageTools {
+    if (!column) return {};
+    let read: Record<string, unknown>;
+    try { read = Object(JSON.parse(column)); } catch { return {}; }
+    const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+    const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+    const refusedTools = list(read.refusedTools).filter(isName);
+    const stoppedTools = list(read.stoppedTools).flatMap((value): StoppedTool[] => {
+        const { id, name, outcome } = Object(value) as Record<string, unknown>;
+        if (!isName(id) || !isName(name)) return [];
+        return [{ id, name, outcome: outcome === 'finished' || outcome === 'failed' ? outcome : 'unknown' }];
+    });
+    return {
+        ...(isName(read.toolName) ? { toolName: read.toolName } : {}),
+        ...(refusedTools.length > 0 ? { refusedTools } : {}),
+        ...(stoppedTools.length > 0 ? { stoppedTools } : {}),
+    };
+}
+
 function chatMessageToLegacy(msg: ChatMessage): ConversationMessage {
     return {
         id: msg.id,
         role: msg.role as 'user' | 'assistant',
         content: msg.content,
+        ...fromToolColumn(msg.tool_calls),
         timestamp: new Date(msg.created_at).toISOString(),
         modelInfo: msg.model ? {
             modelName: msg.model,
@@ -282,7 +332,7 @@ export async function saveMessage(
             session_id: sessionId,
             role: msg.role,
             content: msg.content,
-            tool_calls: null,
+            tool_calls: toToolColumn(msg),
             thinking: null,
             tokens_in: msg.tokenInfo?.inputTokens ?? 0,
             tokens_out: msg.tokenInfo?.outputTokens ?? 0,
@@ -419,7 +469,7 @@ export async function saveBranchMessage(branchId: string, msg: ConversationMessa
             branch_id: branchId,
             role: msg.role,
             content: msg.content,
-            tool_calls: null,
+            tool_calls: toToolColumn(msg),
             thinking: null,
             tokens_in: msg.tokenInfo?.inputTokens ?? 0,
             tokens_out: msg.tokenInfo?.outputTokens ?? 0,

@@ -3,6 +3,7 @@
 
 import { AIProviderType } from '../../types/ai';
 import type { EffectiveTheme } from '../../hooks/useTheme';
+import type { MessageTools } from '../../utils/chatHistory';
 
 /** Agent autonomy mode: safe → normal → expert → extreme */
 export type AgentMode = 'safe' | 'normal' | 'expert' | 'extreme';
@@ -378,7 +379,7 @@ export type ChatResultData =
     | CodingDiagnosticsResultData
     | CodingSearchResultData;
 
-export interface Message {
+export interface Message extends MessageTools {
     id: string;
     role: 'user' | 'assistant';
     content: string;
@@ -387,9 +388,6 @@ export interface Message {
     thinking?: string;
     thinkingDuration?: number;
     webSearchUsed?: boolean;
-    toolName?: string;
-    /** The tools the user refused with this message, one for each call. */
-    refusedTools?: string[];
     modelInfo?: {
         modelName: string;
         providerName: string;

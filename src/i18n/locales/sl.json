@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokalni prepis ni uspel.",
             "voiceListeningLocally": "Lokalno poslušanje...",
             "voiceMicrophoneFailed": "Dostop do mikrofona ni mogoč.",
-            "turnStoppedByConnection": "Ustavljeno: aplikacija je bila zaklenjena ali pa se je povezava spremenila. Za nadaljevanje pošljite novo sporočilo. Če ste zamenjali račun, se najprej znova povežite s strežnikom."
+            "turnStoppedByConnection": "Ustavljeno: aplikacija je bila zaklenjena ali pa se je povezava spremenila. Za nadaljevanje pošljite novo sporočilo. Če ste zamenjali račun, se najprej znova povežite s strežnikom.",
+            "stoppedTool": {
+                "unknown": "{tool}: se je že izvajalo, ko se je AeroAgent ustavil. Še vedno se lahko dokonča.",
+                "finished": "{tool}: se je že izvajalo, ko se je AeroAgent ustavil. Dokončano je.",
+                "failed": "{tool}: se je že izvajalo, ko se je AeroAgent ustavil. Končalo se je z napako."
+            }
         },
         "archive": {
             "passwordRequired": "Ta arhiv je zaščiten z geslom",

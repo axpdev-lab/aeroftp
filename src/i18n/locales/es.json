@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Error en la transcripción local.",
             "voiceListeningLocally": "Escuchando localmente...",
             "voiceMicrophoneFailed": "No se puede acceder al micrófono.",
-            "turnStoppedByConnection": "Interrumpido: la aplicación se bloqueó o la conexión cambió. Envía un nuevo mensaje para continuar. Si has cambiado de cuenta, vuelve a conectarte primero al servidor."
+            "turnStoppedByConnection": "Interrumpido: la aplicación se bloqueó o la conexión cambió. Envía un nuevo mensaje para continuar. Si has cambiado de cuenta, vuelve a conectarte primero al servidor.",
+            "stoppedTool": {
+                "unknown": "{tool}: ya se estaba ejecutando cuando AeroAgent se detuvo. Aún puede terminar.",
+                "finished": "{tool}: ya se estaba ejecutando cuando AeroAgent se detuvo. Ha terminado.",
+                "failed": "{tool}: ya se estaba ejecutando cuando AeroAgent se detuvo. Terminó con un error."
+            }
         },
         "archive": {
             "passwordRequired": "Este archivo está protegido con contraseña",

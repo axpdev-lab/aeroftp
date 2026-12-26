@@ -10,11 +10,12 @@ import { cleanupHistory, clearAllHistory } from '../../utils/chatHistory';
 import type { Message } from './aiChatTypes';
 import { accountHistory, createAccountHistory, reviewedPlans } from './aiChatTurnTarget';
 import { useAIChatConversations } from './useAIChatConversations';
+import { keepLateOutcome, withKeptOutcomes } from './aiChatStoppedTools';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 /** `ai_chat.db` as the backend serves it: a message of a missing conversation is refused. */
-interface Row { id: string; content: string }
+interface Row { id: string; content: string; tool_calls?: string | null }
 interface Database { sessions: Map<string, { title: string; messages: Row[]; branches: Map<string, Row[]>; active?: string | null }> }
 const empty = (): Database => ({ sessions: new Map() });
 let db: Database;
@@ -23,9 +24,10 @@ let failing: string | null;
 /** Whether the list of the conversations stops before this one, as it does after 200. */
 let beyondTheList: boolean;
 
-const upsert = (rows: Row[], { id, content }: Row) => {
+const upsert = (rows: Row[], { id, content, tool_calls }: Row) => {
     const row = rows.find((one) => one.id === id);
-    if (row) row.content = content; else rows.push({ id, content });
+    const kept = { content, ...(tool_calls ? { tool_calls } : {}) };
+    if (row) Object.assign(row, kept); else rows.push({ id, ...kept });
 };
 /** The rows of every branch share one table: an id already there is updated where it is. */
 const upsertInBranch = (branch: Row[], row: Row) => {
@@ -94,7 +96,8 @@ const ids = (rows?: Row[]) => rows?.map((row) => row.id);
 describe('the open conversation and the history on disk', () => {
     let chat: ReturnType<typeof useAIChatConversations>;
     let root: Root;
-    const Probe = () => { chat = useAIChatConversations(); return null; };
+    const complete = (messages: Message[]) => withKeptOutcomes(messages, (key) => key);
+    const Probe = () => { chat = useAIChatConversations(complete); return null; };
     const persist = (messages: Message[]) => act(async () => { chat.setMessages(messages); await chat.persistConversation(messages); });
     const stored = () => ids(db.sessions.get(chat.activeConversationId!)?.messages);
 
@@ -123,6 +126,58 @@ describe('the open conversation and the history on disk', () => {
         await persist(said(1, 2, 3, 4));
         expect(stored()).toEqual(['m1', 'm2', 'm3', 'm4']);
         expect(chat.historyUnsaved).toBe(false);
+    });
+
+    // The tool of a stopped turn ends while the chat that names it is not on screen, or is being read.
+    it.each([['closed', 'run-1'], ['reopened', 'run-2'], ['forked', 'run-3']])('says how a stopped tool ended while the chat was %s, and saves it', async (how, run) => {
+        const id = chat.activeConversationId!;
+        const conversation = { id, title: '', messages: [], createdAt: '', updatedAt: '', totalTokens: 0 };
+        const [note] = said(3);
+        await persist([...said(1, 2), { ...note, content: 'ai.stoppedTool.unknown', stoppedTools: [{ id: run, name: 'remote_edit', outcome: 'unknown' }] }]);
+        const ended = () => {
+            keepLateOutcome(run, 'finished');
+            chat.setMessages((messages) => complete(messages));
+        };
+        if (how === 'closed') {
+            await act(async () => chat.startNewChat());
+            await act(async () => ended());
+            await act(async () => chat.switchConversation(conversation));
+        } else {
+            const go = hold(how === 'forked' ? 'chat_history_create_branch' : 'chat_history_get_session', id);
+            let shown = Promise.resolve();
+            await act(async () => { shown = how === 'forked' ? chat.forkConversation('m3') : chat.switchConversation(conversation); });
+            // In one step: what was read is shown before React has drawn the end.
+            await act(async () => { ended(); go(); await shown; });
+        }
+        expect(chat.activeBranchId !== null, 'setup: the fork is open').toBe(how === 'forked');
+        expect(chat.messages.map((message) => message.content)).toEqual(['text 1', 'text 2', 'ai.stoppedTool.finished']);
+        expect(chat.messages[2].stoppedTools?.[0].outcome).toBe('finished');
+        await act(async () => chat.persistConversation(chat.messages));
+        const session = db.sessions.get(id)!;
+        const rows = how === 'forked' ? session.branches.get(chat.activeBranchId!)! : session.messages;
+        expect(rows[2].content).toBe('ai.stoppedTool.finished');
+    });
+
+    it('keeps what its messages say of tools, in a branch and out of it', async () => {
+        const tools: Partial<Message>[] = [{ toolName: 'local_read' }, { refusedTools: ['remote_edit'] }, { stoppedTools: [{ id: 'run', name: 'shell_execute', outcome: 'unknown' }] }];
+        const messages = said(1, 2, 3).map((message, index) => ({ ...message, ...tools[index] }));
+        const kept = () => chat.messages.map(({ toolName, refusedTools, stoppedTools }) => JSON.parse(JSON.stringify({ toolName, refusedTools, stoppedTools })));
+        const reopen = async () => {
+            const { id, title } = { id: chat.activeConversationId!, title: '' };
+            await act(async () => chat.startNewChat());
+            expect(chat.messages, 'setup: another chat is open').toEqual([]);
+            await act(async () => chat.switchConversation({ id, title, messages: [], createdAt: '', updatedAt: '', totalTokens: 0 }));
+        };
+        await act(async () => chat.startNewChat());
+        await persist(messages);
+        await reopen();
+        expect(kept()).toEqual(tools);
+        await act(async () => chat.forkConversation('m3'));
+        expect(chat.activeBranchId, 'setup: on the branch').not.toBeNull();
+        await persist([...chat.messages, { ...said(4)[0], toolName: 'local_list' }]);
+        await reopen();
+        expect(chat.activeBranchId).not.toBeNull();
+        expect(kept()).toEqual([...tools, { toolName: 'local_list' }]);
     });
 
     it('goes back whole into a history that an import replaced', async () => {

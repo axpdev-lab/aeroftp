@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokale Transkription fehlgeschlagen.",
             "voiceListeningLocally": "Hört lokal zu...",
             "voiceMicrophoneFailed": "Zugriff auf das Mikrofon nicht möglich.",
-            "turnStoppedByConnection": "Abgebrochen: Die App wurde gesperrt oder die Verbindung hat sich geändert. Senden Sie eine neue Nachricht, um fortzufahren. Wenn Sie das Konto gewechselt haben, verbinden Sie sich zuerst erneut mit dem Server."
+            "turnStoppedByConnection": "Abgebrochen: Die App wurde gesperrt oder die Verbindung hat sich geändert. Senden Sie eine neue Nachricht, um fortzufahren. Wenn Sie das Konto gewechselt haben, verbinden Sie sich zuerst erneut mit dem Server.",
+            "stoppedTool": {
+                "unknown": "{tool}: lief bereits, als AeroAgent angehalten wurde. Der Vorgang kann noch zu Ende laufen.",
+                "finished": "{tool}: lief bereits, als AeroAgent angehalten wurde. Der Vorgang ist abgeschlossen.",
+                "failed": "{tool}: lief bereits, als AeroAgent angehalten wurde. Der Vorgang endete mit einem Fehler."
+            }
         },
         "archive": {
             "passwordRequired": "Dieses Archiv ist passwortgeschützt",

@@ -3536,7 +3536,12 @@
             "voiceTranscriptionFailed": "ローカル文字起こしに失敗しました。",
             "voiceListeningLocally": "ローカルで聞き取り中...",
             "voiceMicrophoneFailed": "マイクにアクセスできません。",
-            "turnStoppedByConnection": "中断しました: アプリがロックされたか、接続が変更されました。続行するには新しいメッセージを送信してください。アカウントを切り替えた場合は、先にサーバーに再接続してください。"
+            "turnStoppedByConnection": "中断しました: アプリがロックされたか、接続が変更されました。続行するには新しいメッセージを送信してください。アカウントを切り替えた場合は、先にサーバーに再接続してください。",
+            "stoppedTool": {
+                "unknown": "{tool}: AeroAgent が停止した時点ですでに実行中でした。このまま完了する可能性があります。",
+                "finished": "{tool}: AeroAgent が停止した時点ですでに実行中でした。完了しました。",
+                "failed": "{tool}: AeroAgent が停止した時点ですでに実行中でした。エラーで終了しました。"
+            }
         },
         "archive": {
             "passwordRequired": "このアーカイブはパスワードで保護されています",

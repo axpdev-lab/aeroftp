@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Ha fallat la transcripció local.",
             "voiceListeningLocally": "S'està escoltant localment...",
             "voiceMicrophoneFailed": "No es pot accedir al micròfon.",
-            "turnStoppedByConnection": "Interromput: l'aplicació s'ha bloquejat o la connexió ha canviat. Envia un missatge nou per continuar. Si has canviat de compte, primer torna a connectar-te al servidor."
+            "turnStoppedByConnection": "Interromput: l'aplicació s'ha bloquejat o la connexió ha canviat. Envia un missatge nou per continuar. Si has canviat de compte, primer torna a connectar-te al servidor.",
+            "stoppedTool": {
+                "unknown": "{tool}: ja s'estava executant quan AeroAgent s'ha aturat. Encara pot acabar.",
+                "finished": "{tool}: ja s'estava executant quan AeroAgent s'ha aturat. Ha acabat.",
+                "failed": "{tool}: ja s'estava executant quan AeroAgent s'ha aturat. Ha acabat amb un error."
+            }
         },
         "archive": {
             "passwordRequired": "Aquest arxiu està protegit amb contrasenya",

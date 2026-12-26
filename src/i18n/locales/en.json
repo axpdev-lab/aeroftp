@@ -1190,7 +1190,12 @@
             "voiceTranscriptionFailed": "Local transcription failed.",
             "voiceListeningLocally": "Listening locally...",
             "voiceMicrophoneFailed": "Unable to access microphone.",
-            "turnStoppedByConnection": "Stopped: the app was locked or the connection changed. Send a new message to continue. If you switched account, reconnect to the server first."
+            "turnStoppedByConnection": "Stopped: the app was locked or the connection changed. Send a new message to continue. If you switched account, reconnect to the server first.",
+            "stoppedTool": {
+                "unknown": "{tool}: already running when AeroAgent stopped. It may still finish.",
+                "finished": "{tool}: already running when AeroAgent stopped. It has finished.",
+                "failed": "{tool}: already running when AeroAgent stopped. It ended with an error."
+            }
         },
         "appearance": {
             "patternBubbles": "Bubbles",

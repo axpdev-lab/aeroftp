@@ -11,7 +11,7 @@ import {
     deleteSession as deleteSessionApi,
     createBranch as createBranchApi, switchBranch as switchBranchApi,
     deleteBranch as deleteBranchApi, saveBranchMessage,
-    createConversation, BranchMessage,
+    createConversation, BranchMessage, fromToolColumn, toToolColumn,
     activeAccountKey, bulkRemovalCount, deletedFromHistory, openedFromHistory, removedFromHistory,
 } from '../../utils/chatHistory';
 import { Message } from './aiChatTypes';
@@ -25,6 +25,9 @@ const toStored = (m: Message): ConversationMessage => ({
     id: m.id,
     role: m.role,
     content: m.content,
+    toolName: m.toolName,
+    refusedTools: m.refusedTools,
+    stoppedTools: m.stoppedTools,
     timestamp: m.timestamp.toISOString(),
     modelInfo: m.modelInfo,
     tokenInfo: m.tokenInfo,
@@ -35,7 +38,7 @@ const toBranchRow = (branchId: string, m: Message): BranchMessage => ({
     branch_id: branchId,
     role: m.role,
     content: m.content,
-    tool_calls: null,
+    tool_calls: toToolColumn(m),
     thinking: null,
     tokens_in: m.tokenInfo?.inputTokens ?? 0,
     tokens_out: m.tokenInfo?.outputTokens ?? 0,
@@ -55,6 +58,7 @@ const fromBranchRow = (m: BranchMessage): Message => ({
     id: m.id,
     role: m.role as 'user' | 'assistant',
     content: m.content,
+    ...fromToolColumn(m.tool_calls),
     timestamp: new Date(m.created_at),
     modelInfo: m.model ? {
         modelName: m.model,
@@ -77,11 +81,16 @@ const withBranchesOf = (stored: Conversation) => (list: Conversation[]): Convers
         ? list.map(c => (c.id === stored.id ? { ...c, branches: stored.branches } : c))
         : [...list, { ...stored, messages: [] }];
 
+const asRead = (messages: Message[]) => messages;
+
 /** The open conversation: the account that opened it, and the bulk removals and the number of messages it was last seen at in the history. */
 interface Opened { id: string; account: Promise<string | null>; removals: number; count: number }
 const opens = (id: string): Opened => ({ id, account: activeAccountKey(), removals: bulkRemovalCount(), count: 0 });
 
-export function useAIChatConversations() {
+/** `complete` adds to messages read from the history what the app has learnt of them since. */
+export function useAIChatConversations(complete: (messages: Message[]) => Message[] = asRead) {
+    const completeRef = useRef(complete);
+    useLayoutEffect(() => { completeRef.current = complete; });
     const [messages, setMessages] = useState<Message[]>([]);
     const [conversations, setConversations] = useState<Conversation[]>([]);
     const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
@@ -119,7 +128,8 @@ export function useAIChatConversations() {
         accountHistory.left(messagesRef.current);
         setActiveConversationId(convId);
         setActiveBranchId(branchId);
-        setMessages(onScreen);
+        // What this changes is not in `stored`, so the next save writes it.
+        setMessages(prev => completeRef.current(typeof onScreen === 'function' ? onScreen(prev) : onScreen));
         setHistoryUnsaved(false);
         savedMessageContentRef.current = new Map(stored.map(m => [m.id, m.content]));
     }, []);

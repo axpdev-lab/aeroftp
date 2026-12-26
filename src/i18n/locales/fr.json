@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Échec de la transcription locale.",
             "voiceListeningLocally": "Écoute en local...",
             "voiceMicrophoneFailed": "Impossible d'accéder au microphone.",
-            "turnStoppedByConnection": "Interrompu : l'application a été verrouillée ou la connexion a changé. Envoyez un nouveau message pour continuer. Si vous avez changé de compte, reconnectez-vous d'abord au serveur."
+            "turnStoppedByConnection": "Interrompu : l'application a été verrouillée ou la connexion a changé. Envoyez un nouveau message pour continuer. Si vous avez changé de compte, reconnectez-vous d'abord au serveur.",
+            "stoppedTool": {
+                "unknown": "{tool} : déjà en cours d'exécution quand AeroAgent s'est arrêté. L'opération peut encore se terminer.",
+                "finished": "{tool} : déjà en cours d'exécution quand AeroAgent s'est arrêté. L'opération est terminée.",
+                "failed": "{tool} : déjà en cours d'exécution quand AeroAgent s'est arrêté. L'opération s'est terminée par une erreur."
+            }
         },
         "archive": {
             "passwordRequired": "Cette archive est protégée par mot de passe",

@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Transkripzio lokalak huts egin du.",
             "voiceListeningLocally": "Lokalki entzuten...",
             "voiceMicrophoneFailed": "Ezin da mikrofonoa atzitu.",
-            "turnStoppedByConnection": "Gelditu da: aplikazioa blokeatu da edo konexioa aldatu da. Bidali mezu berri bat jarraitzeko. Kontua aldatu baduzu, konektatu berriro zerbitzarira lehenik."
+            "turnStoppedByConnection": "Gelditu da: aplikazioa blokeatu da edo konexioa aldatu da. Bidali mezu berri bat jarraitzeko. Kontua aldatu baduzu, konektatu berriro zerbitzarira lehenik.",
+            "stoppedTool": {
+                "unknown": "{tool}: dagoeneko exekutatzen ari zen AeroAgent gelditu denean. Oraindik amaitu daiteke.",
+                "finished": "{tool}: dagoeneko exekutatzen ari zen AeroAgent gelditu denean. Amaitu da.",
+                "failed": "{tool}: dagoeneko exekutatzen ari zen AeroAgent gelditu denean. Errore batekin amaitu da."
+            }
         },
         "archive": {
             "passwordRequired": "Artxibo hau pasahitzarekin babestuta dago",

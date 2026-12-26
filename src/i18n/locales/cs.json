@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Místní přepis selhal.",
             "voiceListeningLocally": "Místní poslech...",
             "voiceMicrophoneFailed": "Nelze získat přístup k mikrofonu.",
-            "turnStoppedByConnection": "Zastaveno: aplikace byla uzamčena nebo se změnilo připojení. Pokračujte odesláním nové zprávy. Pokud jste přepnuli účet, nejprve se znovu připojte k serveru."
+            "turnStoppedByConnection": "Zastaveno: aplikace byla uzamčena nebo se změnilo připojení. Pokračujte odesláním nové zprávy. Pokud jste přepnuli účet, nejprve se znovu připojte k serveru.",
+            "stoppedTool": {
+                "unknown": "{tool}: už běželo, když se AeroAgent zastavil. Ještě se může dokončit.",
+                "finished": "{tool}: už běželo, když se AeroAgent zastavil. Dokončilo se.",
+                "failed": "{tool}: už běželo, když se AeroAgent zastavil. Skončilo chybou."
+            }
         },
         "archive": {
             "passwordRequired": "Tento archiv je chráněn heslem",

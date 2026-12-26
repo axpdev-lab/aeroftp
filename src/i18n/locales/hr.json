@@ -3561,7 +3561,12 @@
             "voiceTranscriptionFailed": "Lokalna transkripcija nije uspjela.",
             "voiceListeningLocally": "Lokalno slušanje...",
             "voiceMicrophoneFailed": "Nije moguće pristupiti mikrofonu.",
-            "turnStoppedByConnection": "Zaustavljeno: aplikacija je zaključana ili se veza promijenila. Pošaljite novu poruku za nastavak. Ako ste promijenili račun, prvo se ponovno povežite s poslužiteljem."
+            "turnStoppedByConnection": "Zaustavljeno: aplikacija je zaključana ili se veza promijenila. Pošaljite novu poruku za nastavak. Ako ste promijenili račun, prvo se ponovno povežite s poslužiteljem.",
+            "stoppedTool": {
+                "unknown": "{tool}: već se izvršavalo kada se AeroAgent zaustavio. Još uvijek može završiti.",
+                "finished": "{tool}: već se izvršavalo kada se AeroAgent zaustavio. Završilo je.",
+                "failed": "{tool}: već se izvršavalo kada se AeroAgent zaustavio. Završilo je s pogreškom."
+            }
         },
         "archive": {
             "passwordRequired": "Arhiva je zaštićena lozinkom",
