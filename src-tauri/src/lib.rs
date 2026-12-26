@@ -39729,14 +39729,16 @@ fn vault_value(
 /// The pCloud region the user chose for a profile. The default `us` is not a
 /// choice: a sign-in tries both hosts, so a profile left on it can hold an
 /// account of the other, and the region exported beside its token then knows
-/// better.
-fn chosen_pcloud_region(options: Option<&serde_json::Value>) -> Option<&str> {
+/// better. Nor is a value that names no region: a profile made from the command
+/// line keeps whatever was typed, and a connection knows only `eu`, in
+/// lowercase.
+fn chosen_pcloud_region(options: Option<&serde_json::Value>) -> Option<&'static str> {
     let options = options?;
     ["pcloudRegion", "region"]
         .iter()
         .find_map(|key| options.get(key)?.as_str())
-        .map(str::trim)
-        .filter(|region| !region.is_empty() && *region != "us")
+        .filter(|region| region.trim().eq_ignore_ascii_case("eu"))
+        .map(|_| "eu")
 }
 
 /// The per-profile secrets of `servers`, the profiles the import stores: each
