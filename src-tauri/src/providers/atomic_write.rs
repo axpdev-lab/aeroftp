@@ -2957,12 +2957,9 @@ impl AtomicFile {
         let publication = super::seen_local::Publication::of(&self.final_path);
         part_settlement::finish(key, async move {
             self.file.may_publish(&self.temp_path)?;
-            rename_off_runtime(&self.temp_path, publication).await?;
-            self.committed = true;
-            let published = self.final_path.clone();
-            drop(self);
-            super::seen_local::closed_off_runtime(&published).await;
-            Ok(())
+            let temp = self.temp_path.clone();
+            let close = |mut writer: Self| writer.committed = true;
+            rename_off_runtime(temp, publication, self, close).await.0
         })
         .await
     }
@@ -2973,20 +2970,26 @@ impl AtomicFile {
     }
 }
 
-/// The rename that ends a commit. `publication` was made before the commit became
-/// one that a dropped await does not stop.
-async fn rename_off_runtime(
-    from: &Path,
+/// The rename that ends a commit, then `close`, which ends the hold of `writer` on
+/// the file, as one step. A rename that did not run gives the writer back.
+/// `publication` was made before the commit became one that a dropped await does
+/// not stop.
+async fn rename_off_runtime<W: Send + 'static>(
+    from: PathBuf,
     publication: super::seen_local::Publication,
-) -> std::io::Result<()> {
-    let from = from.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    writer: W,
+    close: fn(W),
+) -> (std::io::Result<()>, Option<W>) {
+    let step = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         hold_in_tests(publication.path());
-        publication.publish(&from)
-    })
-    .await
-    .map_err(std::io::Error::other)?
+        let mut writer = Some(writer);
+        let published =
+            publication.publish_and_close(&from, || writer.take().into_iter().for_each(close));
+        (published, writer)
+    });
+    step.await
+        .unwrap_or_else(|stopped| (Err(std::io::Error::other(stopped)), None))
 }
 
 /// Where a test can hold a publication that waits for its turn, by its path.
@@ -3497,22 +3500,22 @@ impl ResumableFile {
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
-                let published = rename_off_runtime(&self.temp_path, publication).await;
+                let temp = self.temp_path.clone();
+                let close = |mut writer: Self| writer.committed = true;
+                let (published, writer) = rename_off_runtime(temp, publication, self, close).await;
                 // A file saved meanwhile stays, and the part goes: without its
                 // record nothing goes on from it.
-                if published.as_ref().is_err_and(super::seen_local::is_refusal)
-                    && self.file.is_at(&self.temp_path)
-                {
-                    let _ = fs::remove_file(&self.temp_path).await;
+                if let Some(writer) = writer {
+                    if published.as_ref().is_err_and(super::seen_local::is_refusal)
+                        && writer.file.is_at(&writer.temp_path)
+                    {
+                        let _ = fs::remove_file(&writer.temp_path).await;
+                    }
                 }
-                published?;
+                return published;
             }
             self.committed = true;
-            let published = (!self.inplace).then(|| self.final_path.clone());
             drop(self);
-            if let Some(published) = published {
-                super::seen_local::closed_off_runtime(&published).await;
-            }
             Ok(())
         })
         .await

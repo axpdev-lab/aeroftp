@@ -12508,12 +12508,17 @@ fn publish_local_copy<T>(
         }
     });
     let mut target = None;
+    let mut finish = Some(finish);
+    let mut finished = None;
     let published = written.and_then(|written| {
         target = Some(written);
         match publish {
-        LocalPublish::Replace => {
-            providers::seen_local::publish(temp, to).map_err(local_copy_failed)
-        }
+        // `finish` closes the copy, which can change its date.
+        LocalPublish::Replace => providers::seen_local::Publication::of(to)
+            .publish_and_close(temp, || {
+                finished = finish.take().zip(target.take()).map(|(finish, copy)| finish(copy));
+            })
+            .map_err(local_copy_failed),
         LocalPublish::NoReplace => rename_no_replace(temp, to).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 crate::sync::IpcError::from(format!("{DEST_EXISTS_MARKER}: {}", to.display()))
@@ -12528,20 +12533,19 @@ fn publish_local_copy<T>(
         }),
         }
     });
-    match (published, target) {
-        (Ok(()), Some(target)) => finish(target).map_err(|e| {
-            crate::sync::IpcError::from(format!(
-                "Failed to copy file: {} holds the copy, but {e}",
-                to.display()
-            ))
-        }),
-        (published, _) => {
-            #[cfg(all(test, unix))]
-            local_copy_publication::observe("removing", temp);
-            remove_local_copy_temp(temp);
-            published
-        }
+    if let Err(refused) = published {
+        #[cfg(all(test, unix))]
+        local_copy_publication::observe("removing", temp);
+        remove_local_copy_temp(temp);
+        return Err(refused);
     }
+    let last = finish.zip(target).map(|(finish, copy)| finish(copy));
+    finished.or(last).unwrap_or(Ok(())).map_err(|e| {
+        crate::sync::IpcError::from(format!(
+            "Failed to copy file: {} holds the copy, but {e}",
+            to.display()
+        ))
+    })
 }
 
 fn remove_local_copy_temp(temp: &std::path::Path) {
@@ -14193,6 +14197,33 @@ mod native_local_copy_tests {
         );
         assert_eq!(std::fs::read(&to).unwrap(), b"data");
         assert!(!temp.exists());
+    }
+
+    /// A copy whose date moves with its last step, or with its close, is still the
+    /// one just made: a second copy to the same place replaces it.
+    #[test]
+    fn a_local_copy_dated_when_it_is_closed_may_be_copied_over() {
+        use crate::providers::seen_local::{check, expect, SeenLocal};
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, to) = (dir.path().join("temp"), dir.path().join("copy.bin"));
+        let _run = expect(&to, SeenLocal::Absent);
+        for _ in 0..2 {
+            std::fs::write(&temp, b"data").unwrap();
+            let copied = publish_local_copy(
+                &temp,
+                &to,
+                Ok(()),
+                &AtomicBool::new(false),
+                LocalPublish::Replace,
+                |()| {
+                    let later = chrono::Utc::now().timestamp() + 60;
+                    let later = filetime::FileTime::from_unix_time(later, 0);
+                    filetime::set_file_mtime(&to, later)
+                },
+            );
+            assert!(copied.is_ok(), "{copied:?}");
+            assert!(check(&to).is_ok(), "the copy passes for a saved file");
+        }
     }
 
     /// On macOS a folder's inheritable ACL entries reach what is made in it,
@@ -17260,6 +17291,7 @@ mod local_link_tests {
             generate_sync_sidecar_for_bytes, SyncEcRepairResult,
         };
         use crate::providers::seen_local::{expect, published_hook, SeenLocal};
+        use published_hook::At;
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.bin");
@@ -17270,7 +17302,7 @@ mod local_link_tests {
         damaged[0] ^= 1;
         let _held = expect(&path, SeenLocal::Absent);
         let to = path.clone();
-        published_hook::set(&path, move || {
+        published_hook::set(At::Closing, &path, move || {
             let later = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 60, 0);
             filetime::set_file_mtime(&to, later).unwrap();
         });

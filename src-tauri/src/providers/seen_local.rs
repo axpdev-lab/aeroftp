@@ -12,21 +12,22 @@
 //! as it was, so the retry is asked the same question. After one that ran, every
 //! statement on the place is about the file it put there, as read when it was
 //! published: a repair, or the other download of two, may replace that file and no
-//! later one. Its date is read once more when the writer has closed it ([`closed`]):
-//! some disks settle it only then.
+//! later one. Its date is read again right after the writer has closed it: some
+//! disks settle it only then ([`Publication::publish_and_close`]).
 //!
 //! A download the user asked for states nothing and replaces the file as always.
 //! The register is one for the process, not a task-local: the last step of a
 //! download can run in another task or on the blocking pool.
 //!
-//! Two gaps stay open: a download that writes on the file itself (in place, or by
-//! the `rsync` program of the system) asks only before it starts, and nothing is
-//! asked in the instant between the question and the rename.
+//! Three gaps stay open: a download that writes on the file itself (in place, or by
+//! the `rsync` program of the system) asks only before it starts, nothing is asked
+//! in the instant between the question and the rename, and a file of the same size
+//! written over the downloaded one in the instant its writer closes it passes for
+//! that one.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use crate::transfer_dag::checkpoint::held_file_id;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -272,16 +273,11 @@ struct Entry {
     written: bool,
     /// `seen` is the file a download has put there, no longer the compared one.
     arrived: bool,
-    /// The number of that file, when a [`Publication`] put it there.
-    published: Option<FileNumber>,
     /// How many [`Publication`]s rely on this.
     publications: usize,
     /// Its owner has dropped it: it counts only for those publications.
     over: bool,
 }
-
-/// What tells a file from the others, see [`held_file_id`].
-type FileNumber = (u64, u64);
 
 static EXPECTED: LazyLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> = LazyLock::new(Mutex::default);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -327,7 +323,7 @@ fn end(key: &Path, change: impl FnMut(&mut Entry)) {
 /// The download that fills `path` may replace `seen` and nothing else.
 pub fn expect(path: &Path, seen: impl Into<Compared>) -> Expectation {
     #[cfg(feature = "aerorsync")]
-    crate::aerorsync::streaming_writer::set_publish_gate(gate, closed);
+    crate::aerorsync::streaming_writer::set_publish_gate(gate);
     let path = key(path);
     let seen = seen.into().at(&path);
     let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
@@ -337,7 +333,6 @@ pub fn expect(path: &Path, seen: impl Into<Compared>) -> Expectation {
         refused: false,
         written: false,
         arrived: false,
-        published: None,
         publications: 0,
         over: false,
     });
@@ -444,32 +439,54 @@ impl Publication {
     /// The finished file at `written` takes the name, if what is there may be
     /// replaced.
     pub fn publish(&self, written: &Path) -> std::io::Result<()> {
-        self.replace(written, || std::fs::rename(written, &self.path))
+        self.publish_and_close(written, || {})
+    }
+
+    /// [`Self::publish`] for a writer that holds the file until it has its name:
+    /// `close` ends that hold, and runs only when the file has taken the name. A
+    /// disk can give a written file its date only then (the SMB client of Linux, FAT
+    /// on Windows), and with the one read at the rename the file would pass for one
+    /// the user saved since.
+    pub fn publish_and_close(&self, written: &Path, close: impl FnOnce()) -> std::io::Result<()> {
+        self.replace(written, || std::fs::rename(written, &self.path), close)
     }
 
     /// The question, then `act`, which moves `written` to the name. From then on
     /// every statement there is about that file. It is read here, not where a
-    /// later step finds it: by then the user may have saved another.
+    /// later step finds it: by then the user may have saved another. Then `close`:
+    /// what it changes in the file is not the user's, what was changed before it is.
     fn replace(
         &self,
         written: &Path,
         act: impl FnOnce() -> std::io::Result<()>,
+        close: impl FnOnce(),
     ) -> std::io::Result<()> {
         check_for(&self.path, &self.owners)?;
         let key = key(&self.path);
         if !register().contains_key(&key) {
-            return act();
+            act()?;
+            close();
+            return Ok(());
         }
         let finished = Finished::open(written);
         act()?;
-        let (seen, number) = finished.state();
+        let published = finished.state();
         for entry in register().get_mut(&key).into_iter().flatten() {
-            entry.arrives(seen);
-            entry.published = number;
+            entry.arrives(published);
         }
-        drop(finished);
         #[cfg(test)]
-        published_hook::run(&self.path);
+        published_hook::run(published_hook::At::Published, &self.path);
+        let untouched = finished.read() == Some(published);
+        close();
+        #[cfg(test)]
+        published_hook::run(published_hook::At::Closing, &self.path);
+        if let Some(closed) = finished.read().filter(|_| untouched) {
+            for entry in register().get_mut(&key).into_iter().flatten() {
+                if entry.arrived && entry.seen == published {
+                    entry.seen = closed;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -490,7 +507,6 @@ impl Entry {
     fn arrives(&mut self, seen: SeenLocal) {
         self.seen = seen;
         self.arrived = true;
-        self.published = None;
         self.refused = false;
         self.written = false;
     }
@@ -512,18 +528,18 @@ impl Finished {
         }
     }
 
-    /// The file itself, whatever has its name by now, and its number. Its date is
-    /// read again: a network disk can answer with the date of this computer until
-    /// the rename, and with its own from then on.
-    fn state(&self) -> (SeenLocal, Option<FileNumber>) {
-        let number = self.file.as_ref().and_then(held_file_id);
-        let now = self.file.as_ref().and_then(|file| file.metadata().ok());
-        match (now, self.state) {
-            (Some(meta), SeenLocal::File { size, .. }) if meta.len() == size => {
-                (SeenLocal::of(&meta), number)
-            }
-            _ => (self.state, None),
-        }
+    /// The file itself, whatever has its name by now. Its date is read again: a
+    /// network disk can answer with the date of this computer until the rename, and
+    /// with its own from then on.
+    fn state(&self) -> SeenLocal {
+        self.read().unwrap_or(self.state)
+    }
+
+    /// `None`: the file could not be opened or read, or has another size.
+    fn read(&self) -> Option<SeenLocal> {
+        let meta = self.file.as_ref()?.metadata().ok()?;
+        matches!(self.state, SeenLocal::File { size, .. } if meta.len() == size)
+            .then(|| SeenLocal::of(&meta))
     }
 }
 
@@ -546,67 +562,35 @@ pub async fn publish_off_runtime(written: &Path, path: &Path) -> std::io::Result
     .map_err(std::io::Error::other)?
 }
 
-/// The writer whose file was published at `path` has closed it. A disk can give a
-/// written file its date only then (the SMB client of Linux, FAT on Windows): with
-/// the date read at the rename the file would pass for one the user saved since. It
-/// is read again, of that same file only: one saved with a rename has another
-/// number, one written over has as a rule another size.
-pub fn closed(path: &Path) {
-    let key = key(path);
-    let published = |entries: &Vec<Entry>| entries.iter().any(|entry| entry.published.is_some());
-    if !register().get(&key).is_some_and(published) {
-        return;
-    }
-    // Not a link: it can lead to something that does not open.
-    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return;
-    }
-    // One open file for all: its number and its date are then of the same one.
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    let (number, Ok(meta)) = (held_file_id(&file), file.metadata()) else {
-        return;
-    };
-    let now = SeenLocal::of(&meta);
-    for entry in register().get_mut(&key).into_iter().flatten() {
-        let same_size = matches!(entry.seen, SeenLocal::File { size, .. } if size == meta.len());
-        if same_size && number.is_some() && entry.published == number {
-            entry.seen = now;
-        }
-    }
-}
-
-/// [`closed`] for async callers. Where nothing is stated it goes nowhere.
-pub(crate) async fn closed_off_runtime(path: &Path) {
-    if !register().contains_key(&key(path)) {
-        return;
-    }
-    let path = path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || closed(&path)).await;
-}
-
-/// Where a test acts between the rename of a download and the close of the file by
-/// its writer.
+/// Where a test acts around the close of a published file by its writer.
 #[cfg(test)]
 pub(crate) mod published_hook {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    type Act = Box<dyn FnOnce() + Send>;
-    static ACTS: Mutex<Vec<(PathBuf, Act)>> = Mutex::new(Vec::new());
-
-    /// `act` runs once, when a file has taken the name `path`.
-    pub(crate) fn set(path: &Path, act: impl FnOnce() + Send + 'static) {
-        let act: Act = Box::new(act);
-        ACTS.lock().unwrap().push((path.to_path_buf(), act));
+    /// `Published`: the file has its name and its writer still holds it. `Closing`:
+    /// as a part of the close.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum At {
+        Published,
+        Closing,
     }
 
-    pub(super) fn run(path: &Path) {
+    type Act = Box<dyn FnOnce() + Send>;
+    static ACTS: Mutex<Vec<(At, PathBuf, Act)>> = Mutex::new(Vec::new());
+
+    /// `act` runs once, for the next file that takes the name `path`.
+    pub(crate) fn set(at: At, path: &Path, act: impl FnOnce() + Send + 'static) {
+        let act: Act = Box::new(act);
+        ACTS.lock().unwrap().push((at, path.to_path_buf(), act));
+    }
+
+    pub(super) fn run(now: At, path: &Path) {
         let act = {
             let mut acts = ACTS.lock().unwrap();
-            let at = acts.iter().position(|(held, _)| held == path);
-            at.map(|at| acts.remove(at).1)
+            let set = |(at, held, _): &(At, PathBuf, Act)| *at == now && held == path;
+            let first = acts.iter().position(set);
+            first.map(|first| acts.remove(first).2)
         };
         if let Some(act) = act {
             act();
@@ -618,7 +602,7 @@ pub(crate) mod published_hook {
 #[cfg(feature = "aerorsync")]
 fn gate(written: &Path, path: &Path) -> crate::aerorsync::streaming_writer::Publish {
     let (written, publication) = (written.to_path_buf(), Publication::of(path));
-    Box::new(move |rename| publication.replace(&written, rename))
+    Box::new(move |rename, close| publication.replace(&written, rename, close))
 }
 
 /// Whether an error is the refusal of this module.
@@ -799,12 +783,14 @@ mod tests {
     /// is lost again.
     #[test]
     fn every_rename_of_a_download_asks_first() {
-        const ASKS: [&str; 5] = [
+        const ASKS: [&str; 7] = [
             "seen_local::publish(",
             "seen_local::publish_off_runtime(",
             "seen_local::InPlace::create(",
             "publication.publish(",
+            "publication.publish_and_close(",
             "publish_through_gate(",
+            "publish_through_gate_and_close(",
         ];
         /// File, text of the line, and why it replaces no compared file.
         const NOT_A_DOWNLOAD: [(&str, &str, &str); 10] = [
@@ -855,7 +841,7 @@ mod tests {
             ),
             (
                 "providers/seen_local.rs",
-                "self.replace(written, || std::fs::rename(written, &self.path))",
+                "self.replace(written, || std::fs::rename(written, &self.path), close)",
                 "the one that asks",
             ),
         ];
@@ -906,8 +892,10 @@ mod tests {
                     continue;
                 }
                 // The question is the call the rename is handed to.
-                let call = lines[at.saturating_sub(2)..=at].join("\n");
-                if !call.contains("publish_through_gate(") {
+                let call = lines[at.saturating_sub(3)..=at].join("\n");
+                if !call.contains("publish_through_gate(")
+                    && !call.contains("publish_through_gate_and_close(")
+                {
                     missing.push(format!("{name}:{}: {}", at + 1, line.trim()));
                 }
             }
@@ -952,25 +940,44 @@ mod tests {
 
     /// Some disks give a written file its date when its writer closes it, which is
     /// after the rename: it is still the downloaded one, takes the date of the
-    /// server and may be repaired. A file saved with a rename at that moment, of the
-    /// same size, is the user's.
+    /// server and may be repaired. A file of the same size saved before the close,
+    /// with a rename or over the downloaded one, is the user's, and so is one that
+    /// takes the name during the close.
     #[tokio::test]
     async fn a_file_dated_when_its_writer_closes_it_is_still_the_downloaded_one() {
         use crate::providers::atomic_write::{AtomicFile, ResumableFile};
-        for (way, saved) in (0..4).flat_map(|way| [(way, false), (way, true)]) {
+        use published_hook::At;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Act {
+            Dated,
+            SavedOver,
+            SavedBeside,
+        }
+        let acts = [
+            (At::Closing, Act::Dated),
+            (At::Published, Act::SavedOver),
+            (At::Published, Act::SavedBeside),
+            (At::Closing, Act::SavedBeside),
+        ];
+        for (way, (at, act)) in (0..5).flat_map(|way| acts.map(|act| (way, act))) {
+            let saved = act != Act::Dated;
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("a.txt");
             write_dated(&path, b"compared", DAY_MS);
             let _held = expect(&path, file(8, DAY_MS));
             let to = path.clone();
-            published_hook::set(&path, move || {
-                if saved {
+            published_hook::set(at, &path, move || match act {
+                Act::Dated => {
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(open_to_write(&to), 0, "its writer still holds it");
+                    let later = filetime::FileTime::from_unix_time(DAY_MS / 1000 + 9, 0);
+                    filetime::set_file_mtime(&to, later).unwrap();
+                }
+                Act::SavedOver => write_dated(&to, b"by a user!", DAY_MS + 9000),
+                Act::SavedBeside => {
                     let beside = to.with_extension("saved");
                     write_dated(&beside, b"by a user!", DAY_MS + 9000);
                     std::fs::rename(&beside, &to).unwrap();
-                } else {
-                    let later = filetime::FileTime::from_unix_time(DAY_MS / 1000 + 9, 0);
-                    filetime::set_file_mtime(&to, later).unwrap();
                 }
             });
             match way {
@@ -997,11 +1004,20 @@ mod tests {
                 _ => {
                     #[cfg(feature = "aerorsync")]
                     {
+                        use crate::aerorsync::streaming_writer::StreamingAtomicWriter;
                         use tokio::io::AsyncWriteExt;
-                        let mut writer =
-                            crate::aerorsync::streaming_writer::StreamingAtomicWriter::new(&path)
+                        let mut writer = if way == 3 {
+                            StreamingAtomicWriter::new(&path).await.unwrap()
+                        } else {
+                            let folder = cap_std::fs::Dir::open_ambient_dir(
+                                dir.path(),
+                                cap_std::ambient_authority(),
+                            );
+                            let folder = std::sync::Arc::new(folder.unwrap());
+                            StreamingAtomicWriter::create_exclusive_in(folder, &path)
                                 .await
-                                .unwrap();
+                                .unwrap()
+                        };
                         writer.write_all(b"downloaded").await.unwrap();
                         writer
                             .finalize(None, None, None, None, false)
@@ -1012,7 +1028,7 @@ mod tests {
                     continue;
                 }
             }
-            let what = format!("way {way}, saved: {saved}");
+            let what = format!("way {way}, {at:?}: {act:?}");
             let server = DAY_MS / 1000 - 3600;
             assert_eq!(check(&path).is_err(), saved, "{what}: the repair");
             date(&path, server);
@@ -1025,6 +1041,51 @@ mod tests {
             assert_eq!(check(&path).is_err(), saved, "{what}: the next attempt");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}");
         }
+    }
+
+    /// How many handles of this process can write the file at `path`.
+    #[cfg(target_os = "linux")]
+    fn open_to_write(path: &Path) -> usize {
+        let path = path.canonicalize().unwrap();
+        let handles = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let ours = handles.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path));
+        let info = |fd: std::fs::DirEntry| Path::new("/proc/self/fdinfo").join(fd.file_name());
+        let writes = |text: &String| {
+            let flags = text.lines().find_map(|line| line.strip_prefix("flags:"));
+            flags.is_some_and(|flags| !flags.ends_with('0'))
+        };
+        ours.filter_map(|fd| std::fs::read_to_string(info(fd)).ok())
+            .filter(writes)
+            .count()
+    }
+
+    /// The writer is closed in the step of the rename, before its commit returns,
+    /// and while the statements it relies on still count. One that did not take the
+    /// name is not: its temporary is removed by the one who holds it.
+    #[test]
+    fn a_writer_is_closed_only_with_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, arrived) = (dir.path().join("a.txt"), dir.path().join("arrived"));
+        let owner = expect(&path, SeenLocal::Absent);
+        let publication = Publication::of(&path);
+        std::fs::write(&path, b"saved by the user").unwrap();
+        std::fs::write(&arrived, b"downloaded").unwrap();
+        let mut closed = false;
+        assert!(publication
+            .publish_and_close(&arrived, || closed = true)
+            .is_err());
+        assert!(!closed && arrived.exists(), "closed without the name");
+        std::fs::remove_file(&path).unwrap();
+        // The download that asked is dropped, and its statement with it.
+        drop(owner);
+        let close = || {
+            closed = true;
+            assert_eq!(std::fs::read(&path).unwrap(), b"downloaded");
+            let stands = register().contains_key(&key(&path));
+            assert!(stands, "the statement ended before the close");
+        };
+        publication.publish_and_close(&arrived, close).unwrap();
+        assert!(closed, "still open");
     }
 
     const DAY_MS: i64 = 1_780_000_000_000;
@@ -1388,7 +1449,7 @@ mod tests {
         drop(held);
         write_dated(&path, b"saved by the user", DAY_MS + 5000);
         let (from, to) = (arrived.clone(), path.clone());
-        let kept = queued(Box::new(move || std::fs::rename(from, to))).unwrap_err();
+        let kept = queued(Box::new(move || std::fs::rename(from, to)), &mut || {}).unwrap_err();
         assert!(is_refusal(&kept), "{kept}");
         assert_eq!(std::fs::read(&path).unwrap(), b"saved by the user");
     }

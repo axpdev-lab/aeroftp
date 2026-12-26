@@ -91,32 +91,22 @@ const EXCLUSIVE_TEMP_ATTEMPTS: usize = 8;
 /// The rename that ends a download.
 pub type Rename = Box<dyn FnOnce() -> io::Result<()> + Send>;
 /// Runs a [`Rename`], or answers with the error that keeps the file it would
-/// have replaced.
-pub type Publish = Box<dyn FnOnce(Rename) -> io::Result<()> + Send>;
+/// have replaced. The second argument closes the writer's handle on the file: it is
+/// for after the rename, in the same step, as some disks give a written file its
+/// date only then. Not to be called when the rename did not run.
+pub type Publish = Box<dyn FnOnce(Rename, &mut dyn FnMut()) -> io::Result<()> + Send>;
 /// For the finished file and the name it is about to take.
 type PublishGate = fn(written: &Path, target: &Path) -> Publish;
-/// Told that the writer of the file that took the name `target` has closed it: some
-/// disks give a written file its date only then.
-type Closed = fn(target: &Path);
 
 /// Who runs the rename with which a finished download takes the name of the file
 /// it replaces. This module names no type of the application, so it is a function
 /// set once; with none set, every file is published.
-static PUBLISH_GATE: OnceLock<(PublishGate, Closed)> = OnceLock::new();
+static PUBLISH_GATE: OnceLock<PublishGate> = OnceLock::new();
 
-/// Hand each rename that ends a download from now on to what `gate` answers, and
-/// tell `closed` of each file its writer closes after that rename. The first ones
-/// set stay.
-pub fn set_publish_gate(gate: PublishGate, closed: Closed) {
-    let _ = PUBLISH_GATE.set((gate, closed));
-}
-
-/// The file published at `target` was closed by its writer, after the rename.
-async fn closed_after_publish(target: &Path) {
-    if let Some((_, closed)) = PUBLISH_GATE.get() {
-        let target = target.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || closed(&target)).await;
-    }
+/// Hand each rename that ends a download from now on to what `gate` answers. The
+/// first one set stays.
+pub fn set_publish_gate(gate: PublishGate) {
+    let _ = PUBLISH_GATE.set(gate);
 }
 
 /// The question, `rename` and its outcome as one step, which ends as a whole
@@ -128,13 +118,40 @@ pub(crate) async fn publish_through_gate(
     target: &Path,
     rename: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
-    let publish = PUBLISH_GATE.get().map(|(gate, _)| gate(written, target));
-    tokio::task::spawn_blocking(move || match publish {
-        Some(publish) => publish(Box::new(rename)),
-        None => rename(),
-    })
-    .await
-    .map_err(io::Error::other)?
+    let mut no_writer = None;
+    publish_through_gate_and_close(written, target, rename, &mut no_writer).await
+}
+
+/// [`publish_through_gate`] for a writer that holds the file until it has its name.
+/// `writer` is closed in that same step, and is still there when the rename did not
+/// run.
+async fn publish_through_gate_and_close(
+    written: &Path,
+    target: &Path,
+    rename: impl FnOnce() -> io::Result<()> + Send + 'static,
+    writer: &mut Option<ClaimedFile>,
+) -> io::Result<()> {
+    let publish = PUBLISH_GATE.get().map(|gate| gate(written, target));
+    let mut held = writer.take();
+    let step = tokio::task::spawn_blocking(move || {
+        let mut close = || {
+            if let Some(mut file) = held.take() {
+                // Renamed over the target: the guard has nothing to remove.
+                file.remove_on_drop = None;
+            }
+        };
+        let published = match publish {
+            Some(publish) => publish(Box::new(rename), &mut close),
+            None => rename(),
+        };
+        if published.is_ok() {
+            close();
+        }
+        (published, held)
+    });
+    let (published, held) = step.await.map_err(io::Error::other)?;
+    *writer = held;
+    published
 }
 
 /// Open the temporary at `temp` for this writer, claimed, and empty it.
@@ -1078,11 +1095,12 @@ impl StreamingAtomicWriter {
         let Self {
             target,
             temp,
-            mut file,
+            file,
             bound,
             bytes_written: _,
             mut committed,
         } = self;
+        let mut file = Some(file);
         let result = finalize_steps(
             &target,
             &temp,
@@ -1096,25 +1114,17 @@ impl StreamingAtomicWriter {
             &mut committed,
         )
         .await;
-        match (&result, &bound) {
-            // A bound temporary is removed by its guard, through its
-            // directory, when `file` is dropped below.
-            (Err(_), Some(_)) => {}
-            (Err(_), None) => {
-                // Best-effort cleanup; we are already on the failure path. The
-                // claim is still held: released first, another writer of the
-                // target could take the temp in between and have it removed
-                // here.
-                let _ = fs::remove_file(&temp).await;
-                file.remove_on_drop = None;
-            }
-            // Renamed over the target.
-            (Ok(_), _) => file.remove_on_drop = None,
+        // Renamed over the target, the file is closed already. A bound temporary
+        // is removed by its guard, through its directory, when `file` is dropped.
+        if let (Some(file), None) = (&mut file, &bound) {
+            // Best-effort cleanup; we are already on the failure path. The
+            // claim is still held: released first, another writer of the
+            // target could take the temp in between and have it removed
+            // here.
+            let _ = fs::remove_file(&temp).await;
+            file.remove_on_drop = None;
         }
         drop(file);
-        if result.is_ok() {
-            closed_after_publish(&target).await;
-        }
         result
     }
 }
@@ -1126,7 +1136,7 @@ impl StreamingAtomicWriter {
 async fn finalize_steps(
     target: &Path,
     temp: &Path,
-    file: &mut ClaimedFile,
+    writer: &mut Option<ClaimedFile>,
     bound: Option<&BoundTemp>,
     mode: Option<u32>,
     mtime: Option<(i64, u32)>,
@@ -1137,6 +1147,7 @@ async fn finalize_steps(
 ) -> Result<Vec<String>, WriteAtomicError> {
     use tokio::io::AsyncWriteExt;
 
+    let file = writer.as_mut().expect("a writer keeps its file");
     file.flush().await.map_err(|e| WriteAtomicError::PostOpen {
         stage: "flush",
         source: e,
@@ -1211,15 +1222,15 @@ async fn finalize_steps(
         }
     }
 
-    // The handle, and with it the claim on the temporary, is held by
-    // `finalize` past the rename, and on failure past the removal: dropped
-    // before the time, the extended attributes and the rename, it let another
-    // download take the temporary as stale in between, and this writer then
-    // published that one's half-written file (verification of #951).
+    // The handle, and with it the claim on the temporary, is held past the
+    // rename, and on failure past the removal: dropped before the time, the
+    // extended attributes and the rename, it let another download take the
+    // temporary as stale in between, and this writer then published that one's
+    // half-written file (verification of #951).
     finalize_after_acl(
         target,
         temp,
-        file,
+        writer,
         bound,
         mtime,
         xattrs,
@@ -1234,7 +1245,7 @@ async fn finalize_steps(
 async fn finalize_after_acl(
     target: &Path,
     temp: &Path,
-    file: &ClaimedFile,
+    writer: &mut Option<ClaimedFile>,
     bound: Option<&BoundTemp>,
     mtime: Option<(i64, u32)>,
     xattrs: Option<&[crate::aerorsync::real_wire::XattrPair]>,
@@ -1244,6 +1255,7 @@ async fn finalize_after_acl(
 ) -> Result<Vec<String>, WriteAtomicError> {
     // A bound writer sets the time and the xattrs through a duplicate of
     // its handle: the temporary's path may name something else by now.
+    let file = writer.as_ref().expect("a writer keeps its file");
     let handle = match bound {
         Some(_) => Some(
             file.try_clone()
@@ -1290,17 +1302,25 @@ async fn finalize_after_acl(
         }
     }
 
+    // The file is closed when its last handle is.
+    drop(handle);
     // Refused or failed, the temporary is `finalize`'s to remove.
     *committed = true;
     match bound {
         Some(bound) => {
             let dir = std::sync::Arc::clone(&bound.dir);
             let (from, to) = (bound.temp_name.clone(), bound.name.clone());
-            publish_through_gate(temp, target, move || dir.rename(&from, &dir, &to)).await
+            publish_through_gate_and_close(
+                temp,
+                target,
+                move || dir.rename(&from, &dir, &to),
+                writer,
+            )
+            .await
         }
         None => {
             let (from, to) = (temp.to_path_buf(), target.to_path_buf());
-            publish_through_gate(temp, target, || std::fs::rename(from, to)).await
+            publish_through_gate_and_close(temp, target, || std::fs::rename(from, to), writer).await
         }
     }
     .map_err(|e| WriteAtomicError::PostOpen {
