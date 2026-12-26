@@ -3045,7 +3045,12 @@ mod tests {
                 )
                 .unwrap();
             let config = OAuthConfig::pcloud("app", "secret", "eu").with_profile_id(profile);
-            let owner = manager.sync_owner_identity(&config).unwrap();
+            // A manager knows whose sign-in it is once it has read the token.
+            let owner = |manager: &OAuth2Manager| {
+                runtime.block_on(manager.get_valid_token(&config)).unwrap();
+                manager.sync_owner_identity(&config).unwrap()
+            };
+            let before = owner(&manager);
             runtime.block_on(async {
                 let seen = std::sync::Arc::new(AtomicUsize::new(0));
                 let app = axum::Router::new().route(
@@ -3089,8 +3094,8 @@ mod tests {
                 "{profile}"
             );
             assert_eq!(
-                *OAuth2Manager::new().sync_owner_identity(&config).unwrap(),
-                *owner,
+                *owner(&OAuth2Manager::new()),
+                *before,
                 "the same sign-in: {profile}"
             );
         }
