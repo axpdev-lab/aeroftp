@@ -849,7 +849,7 @@ mod version_class_guards {
     /// [`atomic_write::write_whole`] or [`atomic_write::AtomicFile`].
     #[test]
     fn no_provider_writes_a_download_in_place() {
-        const OWN_FILES: [(&str, &str, &str); 7] = [
+        const OWN_FILES: [(&str, &str, &str); 9] = [
             ("google_drive.rs", "restore_version", "its private temp"),
             ("mtp/backend.rs", "get_object", "the provider's partial"),
             (
@@ -858,9 +858,11 @@ mod version_class_guards {
                 "the provider's partial",
             ),
             ("multi_thread.rs", "create_segmented_temp", "the temp"),
+            ("multi_thread.rs", "temp_for_tests", "a temp, in tests only"),
             ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
             ("proton_native/client.rs", "client_uid_in", "a setting"),
             ("proton_native/provider.rs", "download", "its partial"),
+            ("seen_local.rs", "create", "the compress overlay, as before"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
         let mut folders = vec![root.clone()];
