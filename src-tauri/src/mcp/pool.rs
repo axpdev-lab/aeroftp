@@ -286,8 +286,8 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let mut connect_secrets: zeroize::Zeroizing<Vec<String>> =
-            zeroize::Zeroizing::new(Vec::new());
+        let mut connect_secrets: zeroize::Zeroizing<Option<Vec<String>>> =
+            zeroize::Zeroizing::new(Some(Vec::new()));
         let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, target) =
             create_provider_from_vault_with_secrets(
                 &profile_id,
@@ -334,8 +334,12 @@ impl ConnectionPool {
         // overlay unlock, which may publish a missing marker.
         admit(&opened)?;
         let mut connected = provider;
-        let connect_result =
-            connect_or_scrubbed_error(connected.connect(), &connect_secrets, server_query).await;
+        let connect_result = connect_or_scrubbed_error(
+            connected.connect(),
+            connect_secrets.as_deref(),
+            server_query,
+        )
+        .await;
         drop(connect_secrets);
         connect_result?;
         // The discovery of the connect said whether the address serves a
@@ -1022,7 +1026,7 @@ async fn create_provider_from_vault_with_secrets(
     server_query: &str,
     identity: Option<&str>,
     approved: Option<&str>,
-    connect_secrets: &mut Vec<String>,
+    connect_secrets: &mut Option<Vec<String>>,
 ) -> Result<
     (
         Box<dyn StorageProvider>,
@@ -1049,14 +1053,19 @@ async fn create_provider_from_vault_with_secrets(
     .await
 }
 
-/// Connects once and keeps the config's known secrets out of the error text.
+/// Connects once and keeps the config's known secrets out of the error text, which
+/// is not shown when they could not be read (`None`).
 async fn connect_or_scrubbed_error(
     connect: impl std::future::Future<Output = Result<(), crate::providers::ProviderError>>,
-    secrets: &[String],
+    secrets: Option<&[String]>,
     server_query: &str,
 ) -> Result<(), String> {
     connect.await.map_err(|e| {
-        let clean = crate::providers::sanitize_connect_error(&e.to_string(), secrets);
+        let error = e.to_string();
+        let clean = match secrets {
+            Some(secrets) => crate::providers::sanitize_connect_error(&error, secrets),
+            None => crate::providers::redact_connection_secrets(&error, None),
+        };
         format!("Connection to '{}' failed: {}", server_query, clean)
     })
 }
@@ -1125,7 +1134,7 @@ async fn create_provider_from_vault_with_reader(
     read_profiles: impl Fn(&CredentialStore, Option<i64>) -> Result<Vec<serde_json::Value>, String>,
     strict: bool,
     read_credential: impl FnOnce(&CredentialStore, Option<i64>, &str) -> Result<String, String>,
-    mut connect_secrets: Option<&mut Vec<String>>,
+    mut connect_secrets: Option<&mut Option<Vec<String>>>,
 ) -> Result<
     (
         Box<dyn StorageProvider>,
@@ -1230,8 +1239,11 @@ async fn create_provider_from_vault_with_reader(
     };
     if let Some(provider) = crate::profile_auth::provider_for_profile(&scope, matched).await? {
         if let Some(slot) = connect_secrets.as_deref_mut() {
-            *slot = crate::profile_auth::saved_sign_in_secrets(&scope, matched);
-            slot.push(password);
+            let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, matched);
+            *slot = secrets.ok().map(|mut secrets| {
+                secrets.push(password);
+                secrets
+            });
         }
         let deadline = crate::profile_auth::connection_deadline(&scope, matched)?;
         return Ok((
@@ -1415,7 +1427,7 @@ async fn create_provider_from_vault_with_reader(
     let destinations =
         crate::ai_core::credential_provider::connection_destinations(&settled_profile, &config);
     if let Some(slot) = connect_secrets {
-        *slot = crate::providers::config_secret_values(&config);
+        *slot = Some(crate::providers::config_secret_values(&config));
     }
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
@@ -1479,7 +1491,7 @@ mod tests {
                     "421 go away fixture-pw-9911".to_string(),
                 ))
             },
-            &secrets,
+            Some(&secrets),
             "lab",
         )
         .await
@@ -1487,6 +1499,25 @@ mod tests {
         assert!(message.contains("Connection to 'lab' failed"), "{message}");
         assert!(message.contains("421 go away [REDACTED]"), "{message}");
         assert!(!message.contains("fixture-pw-9911"), "{message}");
+    }
+
+    /// The saved sign-in is read a second time for the scrub: when that read fails,
+    /// the text of the server could hold it and is not shown.
+    #[tokio::test]
+    async fn a_failed_connect_says_nothing_of_the_server_when_its_secrets_are_not_known() {
+        for (error, refused) in [
+            ("[401] opaqueaccess77", true),
+            ("421 opaqueaccess77", false),
+        ] {
+            let failed = crate::providers::ProviderError::ConnectionFailed(error.to_string());
+            let message = connect_or_scrubbed_error(async { Err::<(), _>(failed) }, None, "lab")
+                .await
+                .expect_err("the fake connect fails");
+            assert!(message.contains("Connection to 'lab' failed"), "{message}");
+            assert!(message.contains("could not be read again"), "{message}");
+            assert!(!message.contains("opaqueaccess77"), "{message}");
+            assert_eq!(crate::ai::sign_in_refused(&message), refused, "{message}");
+        }
     }
 
     /// Greptile on #1524: `agent --mcp --strict` connected saved profiles that

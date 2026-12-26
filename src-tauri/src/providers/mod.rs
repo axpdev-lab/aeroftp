@@ -2368,12 +2368,7 @@ pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
 /// it: a text that has it as a word of its own is not shown.
 pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
     if holds_a_short_secret(text, secrets) {
-        // What a caller, or `ai::safe_tool_error`, tells apart.
-        return if crate::ai::sign_in_refused(text) {
-            format!("Authentication failed: {SHORT_SECRET_IN_ERROR}")
-        } else {
-            SHORT_SECRET_IN_ERROR.to_string()
-        };
+        return withheld_error(text, SHORT_SECRET_IN_ERROR);
     }
     let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
         secrets
@@ -2392,6 +2387,28 @@ pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
     };
     let labelled = crate::ai::sanitize_around(text, known);
     redact_values(&labelled, &values, "[REDACTED]")
+}
+
+/// `reason` in place of `text`, which cannot be shown. A refused sign-in still says
+/// that it is one: a caller, or `ai::safe_tool_error`, tells it apart.
+fn withheld_error(text: &str, reason: &str) -> String {
+    if crate::ai::sign_in_refused(text) {
+        format!("Authentication failed: {reason}")
+    } else {
+        reason.to_string()
+    }
+}
+
+/// Shown in place of the error of a connection whose secrets are not known.
+const UNREAD_SECRETS_IN_ERROR: &str = "the error text is not shown because the saved credentials could not be read again to keep them out of it.";
+
+/// [`redact_secret_values`] for the error of a connection. `None` when its
+/// secrets could not be read: nobody can then tell whether the text has one.
+pub(crate) fn redact_connection_secrets(text: &str, secrets: Option<&[String]>) -> String {
+    match secrets {
+        Some(secrets) => redact_secret_values(text, secrets),
+        None => withheld_error(text, UNREAD_SECRETS_IN_ERROR),
+    }
 }
 
 /// Shown in place of an error that has a short password in it.

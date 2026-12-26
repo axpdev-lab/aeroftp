@@ -274,33 +274,43 @@ fn fourshared_token(scope: &AuthScope<'_>, id: &str) -> Result<Option<String>, S
 }
 /// What a provider of [`provider_for_profile`] signs in with and what the vault
 /// holds for that, to keep it out of the error of its connection: a server can
-/// repeat it with no label a pattern would find.
-pub(crate) fn saved_sign_in_secrets(scope: &AuthScope<'_>, profile: &Value) -> Vec<String> {
+/// repeat it with no label a pattern would find. An error when any of it cannot be
+/// read: the caller then shows nothing of what the server said.
+pub(crate) fn saved_sign_in_secrets(
+    scope: &AuthScope<'_>,
+    profile: &Value,
+) -> Result<Vec<String>, String> {
     let id = field(profile, "id");
     let Some(kind) = ProviderType::from_lowercase(field(profile, "protocol")) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let config = scope.config(id).unwrap_or_default();
+    let config = scope.config(id)?;
     let mut secrets = Vec::new();
     if let Some(provider) = oauth_kind(kind) {
-        let raw = scope.read(&oauth_key(provider, id)).ok().flatten();
-        let tokens = raw.and_then(|raw| serde_json::from_str::<oauth2::StoredTokens>(&raw).ok());
-        if let Some(mut tokens) = tokens {
+        // A sign-in of before the profiles is moved to its profile by the first
+        // connection, which can be this one.
+        let raw = match scope.read(&oauth_key(provider, id))? {
+            Some(raw) => Some(raw),
+            None => scope.read(&oauth_key(provider, ""))?,
+        };
+        if let Some(raw) = raw {
+            let mut tokens: oauth2::StoredTokens =
+                serde_json::from_str(&raw).map_err(|_| "Invalid saved sign-in")?;
             secrets.push(std::mem::take(&mut tokens.access_token));
             secrets.extend(tokens.refresh_token.take());
         }
     } else if kind == ProviderType::FourShared {
-        if let Ok(Some(raw)) = fourshared_token(scope, id) {
+        if let Some(raw) = fourshared_token(scope, id)? {
             secrets.extend(raw.splitn(2, ':').map(str::to_string));
         }
     } else if kind == ProviderType::GitHub {
-        secrets.extend(github_device_token(scope, id, &config).ok().flatten());
+        secrets.extend(github_device_token(scope, id, &config)?);
     } else {
-        return secrets;
+        return Ok(secrets);
     }
     secrets.push(client_settings(scope, profile, &config).1);
     secrets.retain(|secret| !secret.is_empty());
-    secrets
+    Ok(secrets)
 }
 fn github_device_token(
     scope: &AuthScope<'_>,

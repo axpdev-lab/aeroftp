@@ -2131,6 +2131,7 @@ async fn stream_anthropic(
         let line = buffer.trim().to_string();
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                turn_holds &= turn.ingest(&event, true).is_ok();
                 let event_type = event["type"].as_str().unwrap_or("");
                 ended |= event_type == "message_stop"
                     || (event_type == "message_delta"
@@ -2187,7 +2188,11 @@ async fn stream_anthropic(
         sink.emit_stream_chunk(
             stream_id,
             &StreamChunk {
-                native_turn: None,
+                // Whole when `message_stop` was the last line, with no line break.
+                native_turn: tc
+                    .as_ref()
+                    .filter(|_| turn_holds)
+                    .and_then(|_| turn.claude_turn(request)),
                 content: String::new(),
                 done: true,
                 tool_calls: tc,

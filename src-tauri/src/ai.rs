@@ -166,21 +166,12 @@ pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usiz
     let mut text = text.to_string();
     let key = key.map(str::trim);
     if let Some(key) = key.filter(|key| !key.is_empty() && *key != "ollama") {
-        // As sent, as JSON may escape it, and as a URL carries it.
-        let forms = [
-            key.to_string(),
-            key.replace('/', "\\/"),
-            urlencoding::encode(key).into_owned(),
-        ];
+        // As sent, also with any of its characters as a URL carries them, and as
+        // JSON may escape it.
+        let forms = [key.to_string(), key.replace('/', "\\/")];
         if key.chars().count() >= 8 {
-            text = sanitize_around(&text, |text| {
-                let places = forms.iter().flat_map(|form| text.match_indices(form));
-                places.map(|(at, form)| at..at + form.len()).collect()
-            });
-            for form in forms {
-                text = text.replace(&form, "[REDACTED]");
-            }
-        } else if forms.iter().any(|form| text.contains(form)) {
+            text = crate::providers::redact_secret_values(&text, &forms);
+        } else if crate::providers::contains_any_spelling(&text, &forms) {
             text = match leading_http_status(&text) {
                 Some(status) => format!("HTTP {status}: {SHORT_KEY_IN_ERROR}"),
                 None => SHORT_KEY_IN_ERROR.to_string(),

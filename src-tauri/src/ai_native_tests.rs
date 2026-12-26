@@ -992,6 +992,8 @@ fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
         ("HTTP 401 k3y-one: no", "k3y-one"),
         (r"HTTP 401: k3y\/one", "k3y/one"),
         ("HTTP 401: k3y%2Fone", "k3y/one"),
+        ("HTTP 401: k3y%2fone", "k3y/one"),
+        ("HTTP 401: k3y%2fon+", "k3y/on+"),
         ("HTTP 401: bad", "401"),
     ] {
         let shown = clean(text, key);
@@ -1014,6 +1016,19 @@ fn a_short_key_is_kept_out_of_the_error_and_ollama_is_not_a_key() {
         clean("HTTP 401: bad key 12345678", "12345678"),
         "HTTP 401: bad key [REDACTED]"
     );
+    // One long enough to be cut out, in the spellings a URL can have.
+    for key in [
+        "12345/678+",
+        "12345%2F678%2B",
+        "12345%2f678+",
+        r"12345\/678+",
+    ] {
+        assert_eq!(
+            clean(&format!("HTTP 401: bad key {key}"), "12345/678+"),
+            "HTTP 401: bad key [REDACTED]",
+            "{key}"
+        );
+    }
 }
 
 /// CodeRabbit on #1794: each key found was compared with each place of the key, so
@@ -1721,9 +1736,12 @@ async fn the_input_of_an_older_claude_goes_back_as_the_tool_ran_with_it() {
             let events = events.iter().map(|event| format!("data: {event}\n\n"));
             events.collect::<String>()
         };
+        let last_line_open = stream(&sent, &[]).trim_end().to_string();
         for (streamed, reply) in [
             (false, whole),
             (true, stream(&json!({}), &[sent.to_string()])),
+            // The connection closes with no line break after `message_stop`.
+            (true, last_line_open),
             // Whole where the call opens, with nothing after.
             (true, stream(&sent, &[])),
             (true, stream(&sent, &[String::new()])),
