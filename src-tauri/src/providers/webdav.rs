@@ -3733,9 +3733,9 @@ impl WebDavProvider {
     /// WebDAV (email + app password) and returns spaceTotal / spaceUsed in MiB
     /// per mount. This is more reliable than PROPFIND for Koofr (their WebDAV
     /// server returns 0 for RFC 4331 quota properties).
-    async fn koofr_storage_via_api(&self) -> Result<super::StorageInfo, ProviderError> {
+    async fn koofr_storage_via_api(&self, api: &str) -> Result<super::StorageInfo, ProviderError> {
         const MIB: u64 = 1024 * 1024;
-        let url = "https://app.koofr.net/api/v2/mounts";
+        let url = format!("{api}/mounts");
         let resp = self
             .client
             .get(url)
@@ -3792,9 +3792,10 @@ impl WebDavProvider {
     /// Mirrors the native provider's storage_info (opendrive.rs). Only an
     /// account read without a `MaxStorage` has no quota: a refused login or a
     /// failed request says nothing of it.
-    async fn opendrive_storage_via_api(&self) -> Result<super::StorageInfo, ProviderError> {
-        const API: &str = "https://dev.opendrive.com/api/v1";
-
+    async fn opendrive_storage_via_api(
+        &self,
+        api: &str,
+    ) -> Result<super::StorageInfo, ProviderError> {
         // reqwest's `.form()` helper is not enabled in this build; urlencode
         // the body manually like opendrive.rs/post_form does.
         let login_body = {
@@ -3807,7 +3808,7 @@ impl WebDavProvider {
         };
         let response = self
             .client
-            .post(format!("{}/session/login.json", API))
+            .post(format!("{}/session/login.json", api))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -3832,7 +3833,7 @@ impl WebDavProvider {
 
         let info_res = self
             .client
-            .get(format!("{}/users/info.json/{}", API, session_id))
+            .get(format!("{}/users/info.json/{}", api, session_id))
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -3850,7 +3851,7 @@ impl WebDavProvider {
         };
         let _ = self
             .client
-            .post(format!("{}/session/logout.json", API))
+            .post(format!("{}/session/logout.json", api))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -8001,10 +8002,14 @@ impl StorageProvider for WebDavProvider {
         // REST APIs, with the same account, are the only place that knows. A
         // PROPFIND after a failed call would turn the failure into "no quota".
         if served_by(&self.config.url, "app.koofr.net") {
-            return self.koofr_storage_via_api().await;
+            return self
+                .koofr_storage_via_api("https://app.koofr.net/api/v2")
+                .await;
         }
         if served_by(&self.config.url, "webdav.opendrive.com") {
-            return self.opendrive_storage_via_api().await;
+            return self
+                .opendrive_storage_via_api("https://dev.opendrive.com/api/v1")
+                .await;
         }
 
         // RFC 4331: WebDAV quota properties, asked of the current directory
@@ -9313,6 +9318,85 @@ mod tests {
                     _ => false,
                 },
                 "{code}: {read:?}"
+            );
+        }
+    }
+
+    /// A provider and the address of a quota API that answers a path ending
+    /// with the first of `answers` with its status and body.
+    async fn quota_api(
+        answers: Vec<(&'static str, u16, &'static str)>,
+    ) -> (WebDavProvider, String) {
+        let app = axum::Router::new().fallback(axum::routing::any(move |uri: axum::http::Uri| {
+            let (status, body) = answers
+                .iter()
+                .find(|(path, ..)| uri.path().ends_with(path))
+                .map_or((404, ""), |(_, status, body)| (*status, *body));
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            async move { (status, body) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        (WebDavProvider::new(test_config(&api)).unwrap(), api)
+    }
+
+    /// The figures of a refused answer are not read, and the status says what
+    /// the refusal means, as for a PROPFIND.
+    #[tokio::test]
+    async fn the_koofr_quota_api_is_read_by_its_status() {
+        const MOUNTS: &str = r#"{"mounts":[{"isPrimary":true,"spaceUsed":2,"spaceTotal":10}]}"#;
+        for code in [200, 401, 403, 404, 429, 503] {
+            let (provider, api) = quota_api(vec![("/mounts", code, MOUNTS)]).await;
+            let read = provider.koofr_storage_via_api(&api).await;
+            assert!(
+                match &read {
+                    Ok(info) => code == 200 && (info.used, info.total) == (2 << 20, 10 << 20),
+                    Err(ProviderError::AuthenticationFailed(_)) => code == 401,
+                    Err(ProviderError::NotSupported(_)) => code == 403,
+                    Err(ProviderError::NotFound(_)) => code == 404,
+                    Err(ProviderError::ServerError(_)) => [429, 503].contains(&code),
+                    _ => false,
+                },
+                "{code}: {read:?}"
+            );
+        }
+    }
+
+    /// A login that failed is told by its status, whatever its body says, and
+    /// one without a session is a failure: neither says that the account has
+    /// no quota.
+    #[tokio::test]
+    async fn an_opendrive_login_that_fails_is_not_an_account_without_a_quota() {
+        const SESSION: &str = r#"{"SessionID":"S"}"#;
+        for (code, login) in [
+            (200, SESSION),
+            (401, SESSION),
+            (503, SESSION),
+            (200, "{}"),
+            (200, r#"{"SessionID":""}"#),
+        ] {
+            let (provider, api) = quota_api(vec![
+                ("/session/login.json", code, login),
+                (
+                    "/users/info.json/S",
+                    200,
+                    r#"{"MaxStorage":"10","StorageUsed":"5"}"#,
+                ),
+                ("/session/logout.json", 200, "{}"),
+            ])
+            .await;
+            let read = provider.opendrive_storage_via_api(&api).await;
+            assert!(
+                match &read {
+                    Ok(info) =>
+                        (code, login) == (200, SESSION) && (info.used, info.total) == (5, 10 << 20),
+                    Err(ProviderError::AuthenticationFailed(_)) =>
+                        code == 401 || (code == 200 && login != SESSION),
+                    Err(ProviderError::ServerError(_)) => code == 503,
+                    _ => false,
+                },
+                "{code} {login}: {read:?}"
             );
         }
     }
