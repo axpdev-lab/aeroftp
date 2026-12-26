@@ -744,6 +744,38 @@ describe('App', () => {
         expect(status(ids.running)).toBe('error');
     });
 
+    it('stops what the account left running also while it is read again, as after an unlock', async () => {
+        const ids = await brunoAfterAnna();
+        await change(() => queue.setAccount(undefined));
+        expect(queue.canStop('transferring'), 'Bruno has none, Anna one').toBe(false);
+        const { calls, flags, press } = await stop();
+        await press();
+        expect(calls).toEqual([]);
+        expect(status(ids.restored)).toBe('pending');
+
+        await change(() => queue.setAccount(ANNA));
+        await change(() => queue.setAccount(undefined));
+        expect(queue.canStop('transferring')).toBe(true);
+        await press();
+        expect(calls).toEqual(['stop_starting_transfers']);
+        expect(flags.batchCancelledRef.current).toBe(true);
+        expect(status(ids.restored)).toBe('error');
+        await press();
+        expect(calls).toEqual(['stop_starting_transfers', 'cancel_transfer']);
+        expect(status(ids.running)).toBe('error');
+        expect(queue.canStop('transferring', 'pending')).toBe(false);
+    });
+
+    it('stops what ran before the first account while that one is read', async () => {
+        await change(() => queue.setAccount(null));
+        let early = '';
+        await change(() => { early = queue.addItem('early', '/e', 1, 'upload'); queue.startTransfer(early); });
+        await change(() => queue.setAccount(undefined));
+        expect(queue.canStop('transferring')).toBe(true);
+        await change(() => queue.adoptLocalRows(ANNA));
+        expect(queue.canStop('transferring'), 'taken over by the first').toBe(true);
+    });
+
     it('ends the paused batch of the window also while a transfer of another account runs', async () => {
         await brunoAfterAnna();
         const paused = vi.fn();
@@ -761,10 +793,10 @@ describe('App', () => {
     });
 
     it('offers Stop and Force stop for the rows of the window alone', () => {
-        expect(app).toContain("cancelLevelRef.current === 1 && transferQueue.visibleItems.some(i => i.status === 'transferring')");
+        expect(app).toContain("cancelLevelRef.current === 1 && transferQueue.canStop('transferring');");
         const button = block('onClick={cancelTransfer}', 'onClick={toggleSyncNavigation}');
         expect(button.match(/\bhas\w*QueueActivity\b/g)).toEqual(['hasOwnQueueActivity', 'hasOwnQueueActivity']);
-        expect(app).toContain("const hasOwnQueueActivity = transferQueue.visibleItems.some(");
+        expect(app).toContain("const hasOwnQueueActivity = transferQueue.canStop('transferring', 'pending');");
     });
 
     it('asks whose queue it is at every account change, and shows only that account', () => {

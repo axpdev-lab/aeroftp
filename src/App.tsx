@@ -2215,9 +2215,9 @@ const App: React.FC = () => {
   // Track if any transfer is active (for Logo animation)
   const hasQueueActivity = transferQueue.hasActiveTransfers;
   // Force stop mode: soft cancel was pressed, current file still transferring
-  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.visibleItems.some(i => i.status === 'transferring');
+  const isForceStopMode = cancelLevelRef.current === 1 && transferQueue.canStop('transferring');
   // Stop acts on the queue of the account in the window alone.
-  const hasOwnQueueActivity = transferQueue.visibleItems.some(i => i.status === 'transferring' || i.status === 'pending');
+  const hasOwnQueueActivity = transferQueue.canStop('transferring', 'pending');
 
   // T-FLATTEN-DESCENDANTS: typing `*` or `**` (alone, or followed by a name
   // filter) flattens the entire subtree under currentLocalPath. We keep the

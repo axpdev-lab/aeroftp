@@ -863,7 +863,13 @@ export const useTransferQueue = () => {
     const [account, setAccountState] = useState<number | null | undefined>(undefined);
     const accountRef = useRef<number | null | undefined>(undefined);
     const rowAccountRef = useRef<number | null | undefined>(undefined);
+    // The last account that was known, for Stop while the account is read again.
+    const lastAccountRef = useRef<number | null | undefined>(undefined);
     const isMine = (item: TransferItem) => item.account === accountRef.current;
+    /** Whether Stop acts on the row. While the account is read again, as after
+     *  an unlock, what it left running still stops. */
+    const isStoppable = (item: TransferItem) =>
+        isMine(item) || (accountRef.current === undefined && item.account === lastAccountRef.current);
     const visibleItems = useMemo(() => items.filter(item => item.account === account), [items, account]);
 
     const setAccount = useCallback((next: number | null | undefined) => {
@@ -871,6 +877,7 @@ export const useTransferQueue = () => {
         rowAccountRef.current = next;
         setAccountState(next);
         if (next === undefined) return;
+        lastAccountRef.current = next;
         // Queued before the first account was known: they are its own.
         setItems(prev => prev.some(item => item.account === undefined)
             ? prev.map(item => item.account === undefined ? { ...item, account: next } : item)
@@ -879,6 +886,7 @@ export const useTransferQueue = () => {
 
     /** The first account was created: the rows of nobody are its own. */
     const adoptLocalRows = useCallback((owner: number) => {
+        if (lastAccountRef.current === null) lastAccountRef.current = owner;
         setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
     }, [setItems]);
 
@@ -887,8 +895,8 @@ export const useTransferQueue = () => {
         ({ ...options, account: options?.account ?? rowAccountRef.current });
 
     /** Apply `change`, which keeps every row, to the account's rows alone. */
-    const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[]) => {
-        const changed = new Map(change(prev.filter(isMine)).map(item => [item.id, item]));
+    const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[], mine = isMine) => {
+        const changed = new Map(change(prev.filter(mine)).map(item => [item.id, item]));
         return prev.map(item => changed.get(item.id) ?? item);
     };
 
@@ -1032,20 +1040,23 @@ export const useTransferQueue = () => {
 
     // Soft cancel: stop only pending items, let current transfer finish
     const stopPending = () => {
-        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending'], 'Stopped by user')));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending'], 'Stopped by user'), isStoppable));
     };
 
     // Hard cancel: stop everything including current transfer
     const stopAll = () => {
-        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending', 'transferring'], 'Stopped by user')));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending', 'transferring'], 'Stopped by user'), isStoppable));
     };
 
     /** Whether every row transferring now is of an account that is not in the
      *  window: the backend's Stop, which stops whatever runs, would stop those. */
     const onlyOthersTransferNow = () => {
         const running = itemsRef.current.filter(item => item.status === 'transferring');
-        return running.length > 0 && !running.some(isMine);
+        return running.length > 0 && !running.some(isStoppable);
     };
+    /** Whether Stop has a row to act on in one of these states. */
+    const canStop = (...states: TransferStatus[]) =>
+        itemsRef.current.some(item => states.includes(item.status) && isStoppable(item));
 
     const removeItem = (id: string) => {
         setItems(prev => prev.filter(item => item.id !== id));
@@ -1161,6 +1172,7 @@ export const useTransferQueue = () => {
         stopPending,
         stopAll,
         onlyOthersTransferNow,
+        canStop,
         removeItem,
         getItemNow,
         retryItem,
