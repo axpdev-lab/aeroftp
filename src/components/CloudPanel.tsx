@@ -429,9 +429,10 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         setReviewByScope(kept);
         setErrorsByScope(kept);
     };
-    // Why the last Disable was refused. Not the status, which the next cycle
-    // replaces and which would hide Resume while paused.
-    const [disableError, setDisableError] = useState<string | null>(null);
+    // Why the last Resume or Disable was refused, with the name of the action.
+    // Not the status, which the next cycle replaces and which would hide
+    // Resume while paused.
+    const [lifecycleError, setLifecycleError] = useState<string | null>(null);
     const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     const [hasCloudPairs, setHasCloudPairs] = useState<boolean | null>(null);
     // The configuration as it was when the settings view opened. A click
@@ -531,7 +532,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         setConfig(next);
         setShowSettings(false);
         setBaseline(null);
-        setDisableError(null);
+        setLifecycleError(null);
     };
 
     // Use modular tray sync hook. Pause/Resume/Disable now go through the
@@ -762,7 +763,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         lifecycleRunning.current = true;
         latestRead.current += 1;
         setPendingLifecycle(c => c + 1);
-        setDisableError(null);
+        setLifecycleError(null);
         try {
             await command();
         } finally {
@@ -790,10 +791,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const updated = await invoke<CloudConfig>('resume_aerocloud');
             if (asked !== configIdentity.current) return;
             replaceConfig(updated);
-            setStatus({ type: 'idle', last_sync: config?.last_sync || undefined });
+            // Still paused: a folder waits on for its account.
+            setStatus(updated.paused ? { type: 'paused' } : { type: 'idle', last_sync: config?.last_sync || undefined });
             logger.debug('Sync resumed');
         } catch (error) {
             console.error('Failed to resume sync:', error);
+            if (asked === configIdentity.current) setLifecycleError(`${t('cloud.resume')}: ${error}`);
         }
     });
 
@@ -819,7 +822,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         } catch (error) {
             logger.error('Failed to disable:', error);
             if (asked !== configIdentity.current) return;
-            setDisableError(String(error));
+            setLifecycleError(`${t('cloud.disable')}: ${error}`);
         }
     });
 
@@ -1237,9 +1240,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         </button>
                     </div>
                 )}
-                {disableError && (
+                {lifecycleError && (
                     <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 text-sm text-red-700 dark:text-red-300 break-words">
-                        {`${t('cloud.disable')}: ${disableError}`}
+                        {lifecycleError}
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />

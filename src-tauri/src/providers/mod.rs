@@ -29,6 +29,7 @@ pub mod box_provider;
 pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
+pub(crate) mod commit_message;
 pub mod content_check;
 pub mod copy_stop;
 pub mod directory;

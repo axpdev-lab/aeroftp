@@ -113,6 +113,7 @@ mod bridge_export_endpoint_tests;
 pub(crate) mod bridge_import_scan;
 pub mod bridge_shared;
 mod chat_history;
+pub mod cloud_account;
 pub mod cloud_config;
 pub mod cloud_pairs;
 pub mod cloud_provider_factory;
@@ -1179,6 +1180,7 @@ mod master_password;
 pub mod mc_import;
 pub mod mcp;
 mod mount_manager;
+mod sqlite_publish;
 #[cfg(windows)]
 pub use mount_manager::unmap_windows_drive;
 pub use mount_manager::{
@@ -5793,6 +5795,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         .pin_gui_target(params.expected_gui_target)
         .await
         .map_err(crate::sync::IpcError::from_native_pin)?;
+    provider_state.guard_no_raw_crypt_write_outside("Upload", &[&params.remote_path])?;
     // Check if already cancelled (batch stop): bail immediately
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err(crate::sync::IpcError::Cancelled);
@@ -27015,7 +27018,11 @@ async fn restore_sync_snapshot_cmd(
         Some(state.ftp_manager.lock().await)
     };
     let mut provider_lock = if is_provider {
-        Some(provider_state.provider.lock().await)
+        let live = provider_state.provider.lock().await;
+        // The whole restore, before any file: one refused on its way up would
+        // be taken from the remote instead, encrypted, over the local copy.
+        provider_state.guard_no_raw_crypt_write_outside("Restore snapshot", &[&remote_root])?;
+        Some(live)
     } else {
         None
     };
@@ -27993,7 +28000,16 @@ async fn get_cloud_config() -> Result<CloudConfig, String> {
 /// Strict: a file that exists but cannot be read is an error, never defaults
 /// an editor could later save over it.
 fn get_cloud_config_blocking() -> Result<CloudConfig, String> {
-    cloud_config::load_cloud_config_strict()
+    cloud_config::load_cloud_config_strict().map(as_shown)
+}
+
+/// `config` as the app shows it: paused also while it waits for its account.
+fn as_shown(mut config: CloudConfig) -> CloudConfig {
+    if config.enabled && !config.paused && cloud_account::shows_as_paused() {
+        config.paused = true;
+        config.waits_for_account = true;
+    }
+    config
 }
 
 /// Serializes AeroCloud root-move saves (`save_cloud_config_cmd`) against
@@ -28261,12 +28277,18 @@ async fn save_cloud_config_cmd(
 
 /// The body of `save_cloud_config_cmd`, kept synchronous and run on the
 /// blocking pool ([`cloud_config::save_settings_edit`]): a file that cannot
-/// be read is an error and is not rewritten.
+/// be read is an error and is not rewritten. The view takes the reply for what
+/// it shows, so it is given as `get_cloud_config` gives it.
 fn save_cloud_config_cmd_blocking(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
-    cloud_config::save_settings_edit(config, &read_as)
+    let mut config = config;
+    if !cloud_config::same_profile(&config, &read_as) {
+        let store = credential_store::CredentialStore::from_cache();
+        cloud_account::bind_to_active(store.as_ref(), &mut config)?;
+    }
+    cloud_config::save_settings_edit(config, &read_as).map(as_shown)
 }
 
 // AeroCloud Pairs (Task 4 GUI): CRUD on the separate cloud_pairs.json store.
@@ -28290,6 +28312,7 @@ async fn save_cloud_pairs_config_cmd(
     config: cloud_pairs::CloudPairsConfig,
     read_as: cloud_pairs::CloudPairsConfig,
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
+    let config = cloud_account::claim_pairs_turned_on(config).await?;
     tokio::task::spawn_blocking(move || save_cloud_pairs_config_cmd_blocking(config, read_as))
         .await
         .unwrap_or_else(|err| Err(format!("save_cloud_pairs_config_cmd task failed: {err}")))
@@ -28306,9 +28329,23 @@ fn save_cloud_pairs_config_cmd_blocking(
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
     // Each pair is saved with the protocol its profile speaks.
     let mut config = config;
-    if let Some(store) = credential_store::CredentialStore::from_cache() {
+    let store = credential_store::CredentialStore::from_cache();
+    for pair in &mut config.pairs {
+        // A pair given another profile is the active account's.
+        match read_as.pairs.iter().find(|read| read.id == pair.id) {
+            None => cloud_account::bind_added_pair(store.as_ref(), pair)?,
+            Some(read) if cloud_account::server_chosen(read, pair) => {
+                cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(store) = store {
         for pair in &mut config.pairs {
-            cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, pair);
+            // The active account's list speaks for its own pairs only.
+            if !cloud_account::waits(&store, &pair.to_cloud_config()) {
+                cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, pair);
+            }
         }
     }
     cloud_pairs::edit_cloud_pairs(|stored| {
@@ -28344,7 +28381,11 @@ fn add_cloud_pair_blocking(
     cloud_config::refuse_an_unusable_remote_folder(&pair.remote_path, None)?;
     let mut pair = pair;
     pair.setup_id = Some(cloud_config::new_setup_id());
-    if let Some(store) = credential_store::CredentialStore::from_cache() {
+    let store = credential_store::CredentialStore::from_cache();
+    cloud_account::bind_added_pair(store.as_ref(), &mut pair)?;
+    // The active account's list speaks for its own pairs only.
+    if let Some(store) = store.filter(|store| !cloud_account::waits(store, &pair.to_cloud_config()))
+    {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
     cloud_pairs::edit_cloud_pairs(|config| {
@@ -29070,6 +29111,13 @@ async fn setup_aerocloud(
         setup_id: Some(cloud_config::new_setup_id()),
         ..CloudConfig::default()
     };
+    let config = tokio::task::spawn_blocking(move || {
+        let mut config = config;
+        let store = credential_store::CredentialStore::from_cache();
+        cloud_account::bind_to_active(store.as_ref(), &mut config).map(|()| config)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("setup_aerocloud task failed: {err}")))?;
 
     // Validate configuration
     cloud_config::validate_config(&config)?;
@@ -29112,7 +29160,7 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
         return CloudSyncStatus::NotConfigured;
     }
 
-    if config.paused {
+    if config.paused || cloud_account::shows_as_paused() {
         return CloudSyncStatus::Paused;
     }
 
@@ -29138,7 +29186,7 @@ async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
         if !config.enabled {
             return Err("AeroCloud is not configured".to_string());
         }
-        config.paused = true;
+        config.start_pause();
         Ok(config.clone())
     })?;
 
@@ -29173,6 +29221,44 @@ where
     Ok(config)
 }
 
+/// [`resume_aerocloud_with`] after `claimed`, the answer of
+/// [`cloud_account::resume_for_active`]. What still waits for its account
+/// refuses the Resume, except after a pause of the user when something else is
+/// the active account's (`others`): the worker starts for that, and the rest
+/// waits on. When the account was the only thing to wait for, or is already
+/// back, a worker that runs looks again at its next turn; one that cannot start
+/// for a folder given its account leaves AeroCloud paused, for another Resume.
+async fn resume_aerocloud_after<SetPaused, Start, StartFut>(
+    claimed: Result<bool, String>,
+    paused_by_user: bool,
+    others: bool,
+    mut set_paused: SetPaused,
+    start: Start,
+) -> Result<CloudConfig, String>
+where
+    SetPaused: FnMut(bool) -> Result<CloudConfig, String>,
+    Start: FnOnce() -> StartFut,
+    StartFut: std::future::Future<Output = Result<String, String>>,
+{
+    let ready = claimed.is_ok() && !paused_by_user;
+    let taken = match claimed {
+        Err(e) if !(paused_by_user && others) => return Err(e),
+        Err(e) => {
+            warn!("AeroCloud resumed, and something waits on for its account: {e}");
+            false
+        }
+        Ok(taken) => taken && !paused_by_user,
+    };
+    if ready && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
+        return set_paused(false);
+    }
+    let resumed = resume_aerocloud_with(&mut set_paused, start).await;
+    if resumed.is_err() && taken {
+        let _ = set_paused(true);
+    }
+    resumed
+}
+
 /// Resume AeroCloud after a pause. Clears the `paused` flag and starts the
 /// background sync worker if the config is enabled.
 #[tauri::command]
@@ -29181,12 +29267,25 @@ async fn resume_aerocloud(
     _state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
     let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
-    let config = resume_aerocloud_with(
+    let paused_by_user = tokio::task::spawn_blocking(cloud_config::load_cloud_config_strict)
+        .await
+        .unwrap_or_else(|err| Err(format!("resume_aerocloud task failed: {err}")))?
+        .paused;
+    let claimed = cloud_account::resume_for_active().await;
+    let others = tokio::task::spawn_blocking(cloud_account::syncs_for_active)
+        .await
+        .map_err(|err| format!("resume_aerocloud task failed: {err}"))?;
+    let tray = app.clone();
+    let config = resume_aerocloud_after(
+        claimed,
+        paused_by_user,
+        others,
         |paused| {
             cloud_config::with_cloud_config_mut(|config| {
                 if !config.enabled {
                     return Err("AeroCloud is not configured".to_string());
                 }
+                // Not a new pause: a Resume that fails puts back the one it ended.
                 config.paused = paused;
                 Ok(config.clone())
             })
@@ -29206,6 +29305,12 @@ async fn resume_aerocloud(
         },
     )
     .await?;
+    let config = tokio::task::spawn_blocking(move || as_shown(config))
+        .await
+        .map_err(|err| format!("resume_aerocloud task failed: {err}"))?;
+    if !config.paused {
+        tray_badge::update_tray_badge(&tray, tray_badge::TrayBadgeState::Default);
+    }
 
     info!("AeroCloud resumed");
     Ok(config)
@@ -29977,6 +30082,11 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+    if let Some(store) = credential_store::CredentialStore::from_cache() {
+        if let Err(e) = cloud_account::record_known_accounts(&store) {
+            warn!("AeroCloud: the accounts of its folders were not recorded: {e}");
+        }
+    }
     let pc = cloud_pairs::load_cloud_pairs_config();
     let mut configs: Vec<cloud_config::CloudConfig> = if pc.pairs.is_empty() {
         let legacy = cloud_config::load_cloud_config();
@@ -29994,6 +30104,11 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
     };
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         for config in &mut configs {
+            // The active account's list says nothing of a config that waits
+            // for another one: its protocol and its key stay as saved.
+            if cloud_account::waits(&store, config) {
+                continue;
+            }
             cloud_provider_factory::apply_saved_profile_protocol(&store, config);
             let unresolved = cloud_scan_schedule::pair_key(config);
             cloud_provider_factory::resolve_scheduler_profile(Some(&store), config);
@@ -30439,6 +30554,26 @@ async fn finish_background_cycle(
     needs_badge_reconciliation
 }
 
+/// Show AeroCloud as paused while it waits for its account, and as idle once
+/// that account is active again.
+fn show_waiting_for_account(app: Option<&AppHandle>, waiting: bool) {
+    let Some(app) = app else {
+        return;
+    };
+    let (badge, status, message) = if waiting {
+        let badge = tray_badge::TrayBadgeState::Paused;
+        (badge, "paused", "AeroCloud paused")
+    } else {
+        let badge = tray_badge::TrayBadgeState::Default;
+        (badge, "idle", "AeroCloud resumed")
+    };
+    tray_badge::update_tray_badge(app, badge);
+    let _ = app.emit(
+        "cloud-sync-status",
+        serde_json::json!({ "status": status, "message": message }),
+    );
+}
+
 /// What one pair runs in a cycle of the background worker.
 enum PairRun {
     /// List the whole remote folder.
@@ -30597,6 +30732,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     let mut next_tick_not_before = tokio::time::Instant::now();
     // The wait below saw an event that lost changes.
     let mut lost_while_waiting = false;
+    // Whether AeroCloud was last shown as paused for want of its account.
+    let mut shown_waiting = false;
 
     loop {
         // Check global stop flag
@@ -30629,6 +30766,18 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
+        // Read before the choice below, which holds the ledger.
+        let waiting: Vec<bool> = match credential_store::CredentialStore::from_cache() {
+            Some(store) => pair_cfgs
+                .iter()
+                .map(|cfg| cloud_account::waits(&store, cfg))
+                .collect(),
+            None => vec![false; pair_cfgs.len()],
+        };
+        let shows_waiting = cloud_account::shows_as_paused();
+        if shows_waiting != std::mem::replace(&mut shown_waiting, shows_waiting) {
+            show_waiting_for_account(app.as_ref(), shows_waiting);
+        }
 
         // Take in what the watchers reported since the last look. A lost
         // event names no path: every pair asks for a full scan.
@@ -30678,10 +30827,11 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
         let watcher_ready = cooldown_left.is_zero() && !transfer_running;
 
         let jobs: Vec<(cloud_config::CloudConfig, PairJob)> = {
-            let ledger = ledger();
+            let mut ledger = ledger();
             pair_cfgs
                 .into_iter()
-                .map(|cfg| {
+                .zip(waiting)
+                .map(|(cfg, waits)| {
                     let job = choose_pair_job(
                         &ledger,
                         &pair_key(&cfg),
@@ -30691,7 +30841,19 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                         scheduled_tick,
                         watcher_ready,
                     );
-                    (cfg, job)
+                    if !waits {
+                        return (cfg, job);
+                    }
+                    // Its account is not the active one: nothing runs, and
+                    // nothing is lost. The changes stay in the backlog, and a
+                    // full scan that came due waits in the ledger.
+                    if job == PairJob::FullScan {
+                        ledger.request_full_scan(
+                            &pair_key(&cfg),
+                            "its full scan came due while its account was not active",
+                        );
+                    }
+                    (cfg, PairJob::Idle)
                 })
                 .collect()
         };
@@ -31388,6 +31550,10 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
         } else if has_work {
             // The vault is locked: look again now and then, not every few
             // seconds for as long as it stays locked.
+            wait = wait.min(Duration::from_secs(30));
+        }
+        if cloud_account::several_accounts() {
+            // An account change starts or ends the wait of a pair.
             wait = wait.min(Duration::from_secs(30));
         }
         // Emit schedule countdown to frontend
@@ -33294,6 +33460,105 @@ mod background_sync_quit_guard_tests {
 
         // cleanup
         let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// A folder whose account cannot be confirmed does not hold the others
+    /// back: after a pause of the user, Resume starts the worker. When there are
+    /// no others, or nothing but the account was waited for, it says what is
+    /// wrong and changes nothing.
+    #[tokio::test]
+    async fn resume_after_a_pause_starts_though_a_folder_waits_for_its_account() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        for (paused_by_user, others) in [(true, true), (true, false), (false, true)] {
+            let starts = paused_by_user && others;
+            let paused = AtomicBool::new(paused_by_user);
+            let started = AtomicBool::new(false);
+            let resumed = resume_aerocloud_after(
+                Err(cloud_account::UNCONFIRMED.to_string()),
+                paused_by_user,
+                others,
+                |now| {
+                    paused.store(now, Ordering::SeqCst);
+                    Ok(cloud_config::CloudConfig {
+                        enabled: true,
+                        paused: now,
+                        ..Default::default()
+                    })
+                },
+                || async {
+                    started.store(true, Ordering::SeqCst);
+                    Ok("started".to_string())
+                },
+            )
+            .await;
+            let case = format!("by the user: {paused_by_user}, others: {others}");
+            assert_eq!(started.load(Ordering::SeqCst), starts, "{case}");
+            let paused = paused.load(Ordering::SeqCst);
+            assert_eq!(paused, paused_by_user && !starts, "{case}");
+            if starts {
+                assert!(!resumed.expect("the others go on").paused);
+            } else {
+                assert_eq!(resumed.unwrap_err(), cloud_account::UNCONFIRMED);
+            }
+        }
+    }
+
+    /// Resume gave a folder its account while the worker of before is still
+    /// finishing: none can start, and AeroCloud is left paused, so that Resume
+    /// can be used again. A worker that runs needs no start, also when nothing
+    /// waits any more because the account is active again.
+    #[tokio::test]
+    async fn resume_of_a_waiting_folder_can_be_retried_when_no_worker_starts() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        let paused = AtomicBool::new(false);
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        let resume = |taken| {
+            resume_aerocloud_after(
+                Ok(taken),
+                false,
+                true,
+                |now| {
+                    paused.store(now, Ordering::SeqCst);
+                    Ok(cloud_config::CloudConfig::default())
+                },
+                || async {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Ok("started".to_string())
+                },
+            )
+        };
+        for taken in [true, false] {
+            resume(taken).await.expect("the worker runs");
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert!(!paused.load(Ordering::SeqCst));
+        }
+
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+        let err = resume(true).await.expect_err("the worker of before drains");
+        assert!(err.contains("still finishing"), "{err}");
+        assert!(paused.load(Ordering::SeqCst), "Resume can be used again");
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        resume(true).await.expect("the worker of before ended");
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(!paused.load(Ordering::SeqCst));
     }
 
     /// CodeRabbit #1685 (7AWzXu): if dispatching Quit onto the main thread
@@ -35446,6 +35711,94 @@ mod background_sync_quit_guard_tests {
         stop_background_sync_worker(Duration::from_millis(10)).await;
         assert!(stopped());
         as_at_startup().await;
+    }
+
+    /// The worker keeps running while another account is active: it contacts
+    /// neither server, and the full scan that came due is not lost. Once the
+    /// folder's account is back it runs, and the file goes to its server.
+    #[test]
+    fn worker_waits_for_the_account_of_its_folder_and_loses_nothing() {
+        use cloud_account::tests::{save, sent, Bench};
+        use cloud_scan_schedule::ledger;
+        use cloud_service::baseline_tests::with_isolated_index;
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            struct ResetWorker(u64);
+            impl Drop for ResetWorker {
+                fn drop(&mut self) {
+                    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                    background_sync_cancel_token().cancel();
+                    LAST_SYNC_EPOCH.store(self.0, Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetWorker(LAST_SYNC_EPOCH.load(Ordering::SeqCst));
+            let bench = Bench::new().await;
+            let mut config = bench.old_config(Some("srv_a"));
+            config.sync_on_startup = true;
+            config.sync_on_change = false;
+            config.sync_interval_secs = 24 * 3600;
+            // The cooldown also counts, by the real clock, from the last sync
+            // of the process: one that ended in a test just before this one
+            // would hold the kept scan back, on a paused clock for good.
+            config.watcher_cooldown_secs = 0;
+            save(&config);
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&config);
+            bench.activate(bench.second);
+
+            tokio::time::pause();
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            let wait_for = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while !done() {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    tokio::task::yield_now().await;
+                }
+            };
+            let at_start = tokio::time::Instant::now().into_std();
+            let pending = key.clone();
+            let first_sent = Arc::clone(&bench.first_server.control);
+            let second_sent = Arc::clone(&bench.second_server.control);
+            wait_for(
+                "the scan of the start was neither run nor kept",
+                Box::new(move || {
+                    ledger().pending_full_scan_due(&pending, at_start)
+                        || !first_sent.received.lock().unwrap().is_empty()
+                        || !second_sent.received.lock().unwrap().is_empty()
+                }),
+            )
+            .await;
+            assert!(
+                bench.first_server.log.lock().unwrap().is_empty()
+                    && bench.second_server.log.lock().unwrap().is_empty(),
+                "no server is contacted while the account waits"
+            );
+            assert!(ledger().pending_full_scan_due(&key, at_start));
+            assert!(cloud_account::shows_as_paused());
+
+            bench.activate(bench.first);
+            tokio::time::advance(Duration::from_secs(31)).await;
+            let first_sent = Arc::clone(&bench.first_server.control);
+            wait_for(
+                "the folder did not sync once its account was back",
+                Box::new(move || !first_sent.received.lock().unwrap().is_empty()),
+            )
+            .await;
+            assert_eq!(sent(&bench.first_server).len(), 1);
+            assert!(bench.second_server.log.lock().unwrap().is_empty());
+
+            config.enabled = false;
+            save(&config);
+            stop.cancel();
+            worker.await.unwrap();
+        });
     }
 
     /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's
@@ -40900,8 +41253,14 @@ async fn mount_list() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn mount_save_config(
     config: mount_manager::MountConfig,
+    server_chosen: Option<bool>,
 ) -> Result<mount_manager::MountConfig, String> {
-    mount_manager::upsert_config(config)
+    // Removing a login entry waits for the system's service manager.
+    tokio::task::spawn_blocking(move || {
+        mount_manager::upsert_config(config, server_chosen.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -40972,8 +41331,8 @@ async fn mount_set_storage_mode(mode: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn mount_install_autostart(id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || mount_manager::install_autostart(&id))
+async fn mount_install_autostart(id: String, start_now: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || mount_manager::install_autostart(&id, start_now))
         .await
         .map_err(|e| e.to_string())?
 }

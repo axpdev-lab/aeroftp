@@ -309,9 +309,10 @@ pub async fn left_in_part(path: &Path) {
     if !written {
         return;
     }
-    // The last write can still be landing when the download has given up.
+    // The last write can still be landing when the download has given up. Not
+    // waited for longer than two seconds: something else may keep writing there.
     let mut now = SeenLocal::now(path);
-    loop {
+    for _ in 0..200 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let again = SeenLocal::now(path);
         if again == now {

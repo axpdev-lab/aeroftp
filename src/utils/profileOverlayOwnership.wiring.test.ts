@@ -27,7 +27,7 @@ function signal<T>() {
   return { promise, resolve };
 }
 
-async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error' | 'cd-error' | 'unlock-error' | 'keyfile-error', heldGeneration?: number) {
+async function activation(hold?: string, setup?: 'arm-error' | 'arm-error-no-password' | 'no-password' | 'empty-password' | 'generation-error' | 'missing-uuid' | 'uuid-error' | 'cd-error' | 'unlock-error' | 'keyfile-error', heldGeneration?: number) {
   const targetLeft = vi.fn();
   let current = true;
   const reached = signal<void>();
@@ -50,7 +50,7 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
     loadSavedServerProfiles: () => stage('profiles', [{
       id: 'old_profile', initialPath: '/', username: 'test',
       aeroCryptOverlay: { enabled: true, kind, remoteScope: '/Crypt' },
-      hasStoredAeroCryptPassword: true, hasStoredAeroCryptKeyfilePath: true,
+      hasStoredAeroCryptPassword: setup !== 'no-password' && setup !== 'arm-error-no-password', hasStoredAeroCryptKeyfilePath: true,
     }]),
     invoke: async (command: string, args?: any) => {
       calls.push({ command, args });
@@ -58,8 +58,12 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
         case 'provider_connection_generation':
           if (setup === 'generation-error') throw new Error('synthetic generation IPC failure');
           return 42;
-        case 'get_credential': return stage(args.account.includes('keyfile') ? 'keyfile' : args.account.includes('_salt_') ? 'salt' : 'password', 'synthetic-factor');
-        case 'provider_arm_crypt_capability': return stage('arm', 5);
+        case 'get_credential':
+          if (setup === 'empty-password') return '';
+          return stage(args.account.includes('keyfile') ? 'keyfile' : args.account.includes('_salt_') ? 'salt' : 'password', 'synthetic-factor');
+        case 'provider_arm_crypt_capability':
+          if (setup?.startsWith('arm-error')) throw new Error('The connection is busy');
+          return stage('arm', 5);
         case 'provider_apply_crypt_overlay':
           // Refused before it gets to the connection: nothing is of this attempt.
           if (setup === 'keyfile-error') throw 'cannot read the file';
@@ -101,7 +105,7 @@ describe('overlay activation owns every asynchronous boundary', () => {
     const op = await activation(undefined, undefined, 41);
     await op.run;
     expect(op.calls.map(c => c.command)).not.toContain('provider_connection_generation');
-    expect(op.calls.find(c => c.command === 'provider_arm_crypt_capability')?.args).toEqual({ expectedGeneration: 41 });
+    expect(op.calls.find(c => c.command === 'provider_arm_crypt_capability')?.args).toEqual({ expectedGeneration: 41, lockedScope: '/Crypt' });
   });
   it.each(['profiles', 'password', 'keyfile', 'arm', 'salt', 'apply', 'view', 'cd'])('does not dispatch or publish old state after a switch during %s', async (hold) => {
     const op = await activation(hold);
@@ -130,6 +134,20 @@ describe('overlay activation owns every asynchronous boundary', () => {
     expect(op.targetLeft).toHaveBeenLastCalledWith(left);
   });
 
+  it.each(['no-password', 'empty-password'] as const)('closes the folder of an overlay it cannot open (%s), and tells the target', async (setup) => {
+    const op = await activation(undefined, setup);
+    await expect(op.run).resolves.toBeNull();
+    expect(op.calls.filter(c => c.command.startsWith('provider_') && c.command !== 'provider_connection_generation'))
+      .toEqual([{ command: 'provider_arm_crypt_capability', args: { expectedGeneration: 42, lockedScope: '/Crypt' } }]);
+    expect(op.targetLeft).toHaveBeenCalledExactlyOnceWith(5);
+  });
+
+  it.each(['arm-error', 'arm-error-no-password'] as const)('does not pass a folder it could not close for an overlay that stayed locked (%s)', async (setup) => {
+    const op = await activation(undefined, setup);
+    await expect(op.run).rejects.toThrow('The connection is busy');
+    expect(op.calls.map(c => c.command)).not.toContain('provider_apply_crypt_overlay');
+  });
+
   it('does not discard a newer activation on the same connection', async () => {
     const op = await activation('apply');
     await op.reached.promise;
@@ -144,7 +162,7 @@ describe('overlay activation owns every asynchronous boundary', () => {
   it('carries the captured connection generation through every owned mutation', async () => {
     const op = await activation();
     await expect(op.run).resolves.toMatchObject({ prefix: 'rclone_crypt_provider', generation: 42 });
-    expect(op.calls.find(c => c.command === 'provider_arm_crypt_capability')?.args).toEqual({ expectedGeneration: 42 });
+    expect(op.calls.find(c => c.command === 'provider_arm_crypt_capability')?.args).toEqual({ expectedGeneration: 42, lockedScope: '/Crypt' });
     expect(op.calls.find(c => c.command === 'provider_apply_crypt_overlay')?.args.params.expectedGeneration).toBe(42);
     expect(op.calls.find(c => c.command === 'provider_change_dir')?.args).toEqual({ path: '/Crypt', expectedGeneration: 42 });
     expect(op.effects).toContain('binding');
@@ -180,7 +198,7 @@ describe('overlay opening log ownership', () => {
 describe('overlay activation ownership setup', () => {
   it('handles a generation IPC rejection without arming or publishing the overlay', async () => {
     const op = await activation(undefined, 'generation-error');
-    await expect(op.run).resolves.toBeNull();
+    await expect(op.run).rejects.toThrow('synthetic generation IPC failure');
     expect(op.calls.map(call => call.command)).toEqual(['provider_connection_generation']);
     expect(op.effects).toEqual(['debug']);
     expect(op.logRef.current).toBeNull();

@@ -64,7 +64,8 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   // The configuration as the backend last returned it: a save is merged
   // over the file against it, so a folder placed elsewhere since is kept.
   const [readAs, setReadAs] = useState<CloudConfig | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  // Why a save, a Pause or a Resume failed, with the name of what failed.
+  const [operationError, setOperationError] = useState<string | null>(null);
   // Bumped by every operation that installs a configuration (the load, a
   // save, Pause or Resume): a reply is applied only while its operation is
   // still the latest, so a slower one never puts back an older file.
@@ -142,7 +143,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
     if (!config || !readAs) return;
     const asked = ++configOperation.current;
     setSaving(true);
-    setSaveError(null);
+    setOperationError(null);
     try {
       // Parse exclude patterns from textarea
       const patterns = excludeText.split('\n').map(l => l.trim()).filter(Boolean);
@@ -165,11 +166,11 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
     } catch (e) {
       console.error('Failed to save AeroCloud settings:', e);
       if (asked !== configOperation.current) return;
-      setSaveError(String(e));
+      setOperationError(t('common.saveFailed', { error: String(e) }));
     } finally {
       setSaving(false);
     }
-  }), [config, readAs, excludeText, runAlone]);
+  }), [config, readAs, excludeText, runAlone, t]);
 
   const handleTriggerSync = useCallback(async () => {
     setSyncing(true);
@@ -191,6 +192,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   // Disable button to fully remove the configuration.
   const handleTogglePaused = useCallback((running: boolean) => runAlone(async () => {
     const asked = ++configOperation.current;
+    setOperationError(null);
     try {
       const cmd = running ? 'resume_aerocloud' : 'pause_aerocloud';
       const result = await invoke<CloudConfig>(cmd);
@@ -203,8 +205,9 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       setReadAs(result);
     } catch (e) {
       console.error('Failed to toggle AeroCloud pause:', e);
+      if (asked === configOperation.current) setOperationError(`${t(running ? 'cloud.resume' : 'cloud.pause')}: ${String(e)}`);
     }
-  }), [runAlone]);
+  }), [runAlone, t]);
 
   if (loading) {
     return (
@@ -535,9 +538,9 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
 
       {/* Save Button */}
       <div className="pt-3 border-t border-gray-200 dark:border-gray-700 space-y-2">
-        {saveError && (
+        {operationError && (
           <div role="alert" className="p-2 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 text-xs text-red-700 dark:text-red-300 break-words">
-            {t('common.saveFailed', { error: saveError })}
+            {operationError}
           </div>
         )}
         <button
