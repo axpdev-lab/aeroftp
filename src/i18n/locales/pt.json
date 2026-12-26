@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
             "badgeServerCopy": "CÓPIA NO SERVIDOR",
             "serverCopyObjectsProgress": "Objetos: {done}/{total}",
-            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
+            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente.",
+            "resumeOpenServer": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida a {server}. Conecte-se lá com o mesmo login e depois retome-a.",
+            "resumeServerUnknown": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida e o seu servidor não foi salvo. Inicie-a novamente a partir dos painéis de arquivos.",
+            "restoredRowsRefused": "Transferências não restauradas: {count}. Não se sabe a qual servidor ou conta elas pertencem. A restauração em si não alterou nenhum arquivo, mas uma transferência interrompida pode ter deixado um incompleto: verifique antes de iniciá-las novamente a partir dos painéis de arquivos."
         },
         "settings": {
             "title": "Configurações",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistente de IA",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Este serviço transfere os arquivos sem criptografia. Para mantê-los privados, ative um overlay AeroCrypt ou Rclone Crypt: o conteúdo é criptografado no seu computador antes do envio. O overlay não protege o token de acesso.",
             "insecureConnectionTitle": "A verificação de certificados está desativada",
             "update": "Atualização",
             "insecureConnectionUnencrypted": "Esta conexão não está criptografada. As credenciais são enviadas em texto simples.",
             "secureConnectionTitle": "Conexão criptografada via {protocol}",
-            "usedNoCap": "usado (sem limite de cota)",
             "usedScanAction": "Calcular armazenamento usado",
             "usedScanHint": "Verifica a árvore recursivamente para calcular o espaço usado. Combinado com um total manual, mostra usado/total/%. Executa sob demanda ou quando o perfil salvo tem a verificação automática ativada.",
             "usedScanRunning": "Verificando armazenamento usado...",

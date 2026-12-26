@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
             "badgeServerCopy": "COPIERE PE SERVER",
             "serverCopyObjectsProgress": "Obiecte: {done}/{total}",
-            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou."
+            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou.",
+            "resumeOpenServer": "Nu a început: acest transfer a fost pus în coadă dintr-o conectare rapidă la {server}. Conectați-vă acolo cu aceleași date de autentificare, apoi reluați-l.",
+            "resumeServerUnknown": "Nu a început: acest transfer a fost pus în coadă dintr-o conectare rapidă, iar serverul său nu a fost salvat. Porniți-l din nou din panourile de fișiere.",
+            "restoredRowsRefused": "Transferuri nerestaurate: {count}. Nu se știe cărui server sau cont îi aparțin. Restaurarea în sine nu a modificat niciun fișier, dar un transfer întrerupt poate să fi lăsat unul incomplet: verificați înainte de a le porni din nou din panourile de fișiere."
         },
         "settings": {
             "title": "Setări",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asistent AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Acest serviciu transferă fișierele necriptate. Pentru a le păstra private, activați un overlay AeroCrypt sau Rclone Crypt: conținutul este criptat pe computerul dvs. înainte de încărcare. Overlay-ul nu protejează tokenul de acces.",
             "insecureConnectionTitle": "Verificarea certificatului este dezactivată",
             "update": "Actualizare",
             "insecureConnectionUnencrypted": "Această conexiune nu este criptată. Datele de autentificare sunt trimise ca text simplu.",
             "secureConnectionTitle": "Conexiune criptată prin {protocol}",
-            "usedNoCap": "utilizat (fără limită de cotă)",
             "usedScanAction": "Calculați spațiul folosit",
             "usedScanHint": "Scanează recursiv arborele pentru a calcula spațiul folosit. Combinat cu un total manual, afișează folosit/total/%. Rulează la cerere sau când profilul salvat are scanarea automată activată.",
             "usedScanRunning": "Se scanează spațiul folosit...",

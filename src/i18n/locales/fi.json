@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "badgeServerCopy": "PALVELINKOPIO",
             "serverCopyObjectsProgress": "Objektit: {done}/{total}",
-            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
+            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen.",
+            "resumeOpenServer": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä palvelimeen {server}. Yhdistä sinne samalla kirjautumisella ja jatka sitten siirtoa.",
+            "resumeServerUnknown": "Ei käynnistetty: tämä siirto lisättiin jonoon pikayhteydestä, eikä sen palvelinta tallennettu. Aloita se uudelleen tiedostopaneeleista.",
+            "restoredRowsRefused": "Palauttamattomat siirrot: {count}. Ei tiedetä, mille palvelimelle tai tilille ne kuuluvat. Itse palautus ei muuttanut yhtään tiedostoa, mutta keskeytynyt siirto on voinut jättää jälkeensä vajaan tiedoston: tarkista tilanne, ennen kuin aloitat ne uudelleen tiedostopaneeleista."
         },
         "settings": {
             "title": "Asetukset",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Tekoälyavustaja",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Tämä palvelu siirtää tiedostot salaamattomina. Pidä ne yksityisinä ottamalla käyttöön AeroCrypt- tai Rclone Crypt -overlay: sisältö salataan tietokoneellasi ennen lähetystä. Overlay ei suojaa käyttöoikeustunnusta.",
             "insecureConnectionTitle": "Varmennetarkistus on poistettu käytöstä",
             "update": "Päivitys",
             "insecureConnectionUnencrypted": "Tämä yhteys ei ole salattu. Tunnistetiedot lähetetään selkokielisenä tekstinä.",
             "secureConnectionTitle": "Salattu yhteys {protocol} kautta",
-            "usedNoCap": "käytetty (ei kiintiörajaa)",
             "usedScanAction": "Laske käytetty tallennustila",
             "usedScanHint": "Skannaa puu rekursiivisesti käytetyn tilan laskemiseksi. Manuaalisen kokonaisarvon kanssa se näyttää käytetty/yhteensä/%. Suoritetaan pyydettäessä tai kun tallennetussa profiilissa on automaattinen skannaus käytössä.",
             "usedScanRunning": "Skannataan käytettyä tallennustilaa...",

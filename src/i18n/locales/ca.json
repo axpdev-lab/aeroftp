@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
             "badgeServerCopy": "CÒPIA AL SERVIDOR",
             "serverCopyObjectsProgress": "Objectes: {done}/{total}",
-            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
+            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les.",
+            "resumeOpenServer": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida a {server}. Connecti-s'hi amb el mateix inici de sessió i després reprengui-la.",
+            "resumeServerUnknown": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida i el seu servidor no es va desar. Torni a iniciar-la des dels panells de fitxers.",
+            "restoredRowsRefused": "Transferències no restaurades: {count}. No se sap a quin servidor o compte pertanyen. La restauració en si no ha modificat cap fitxer, però una transferència interrompuda pot haver-ne deixat un d'incomplet: comprovi-ho abans de tornar a iniciar-les des dels panells de fitxers."
         },
         "settings": {
             "title": "Configuració",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistent d'IA",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Aquest servei transfereix els fitxers sense xifrar. Per mantenir-los privats, activeu un overlay AeroCrypt o Rclone Crypt: el contingut es xifra a l'ordinador abans de pujar-lo. L'overlay no protegeix el testimoni d'accés.",
             "insecureConnectionTitle": "La verificació de certificats està desactivada",
             "update": "Actualització",
             "insecureConnectionUnencrypted": "Aquesta connexió no està xifrada. Les credencials s'envien en text pla.",
             "secureConnectionTitle": "Connexió xifrada via {protocol}",
-            "usedNoCap": "utilitzat (sense límit de quota)",
             "usedScanAction": "Calcular l'emmagatzematge utilitzat",
             "usedScanHint": "Escaneja l'arbre recursivament per calcular l'espai utilitzat. Combinat amb un total manual mostra utilitzat/total/%. S'executa a demanda o quan el perfil desat té l'escaneig automàtic activat.",
             "usedScanRunning": "Escanejant l'emmagatzematge utilitzat...",

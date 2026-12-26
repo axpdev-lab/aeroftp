@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "badgeServerCopy": "サーバーコピー",
             "serverCopyObjectsProgress": "オブジェクト：{done}/{total}",
-            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。"
+            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。",
+            "resumeOpenServer": "開始されませんでした: この転送は {server} へのクイック接続からキューに入れられました。同じログイン情報でそこに接続してから、再開してください。",
+            "resumeServerUnknown": "開始されませんでした: この転送はクイック接続からキューに入れられ、そのサーバーは保存されていません。ファイルパネルからもう一度開始してください。",
+            "restoredRowsRefused": "復元されなかった転送: {count}。どのサーバーまたはアカウントのものかは不明です。復元処理自体はファイルを変更していませんが、中断された転送によって不完全なファイルが残っている可能性があります。ファイルパネルからもう一度開始する前に確認してください。"
         },
         "settings": {
             "title": "設定",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AIアシスタント",
             "aeroagent": "AeroAgent",
+            "filesInClear": "このサービスはファイルを暗号化せずに転送します。内容を非公開に保つには、AeroCrypt または Rclone Crypt のオーバーレイを有効にしてください。内容はアップロード前にお使いのコンピューターで暗号化されます。オーバーレイはアクセストークンを保護しません。",
             "insecureConnectionTitle": "証明書検証が無効です",
             "update": "アップデート",
             "insecureConnectionUnencrypted": "この接続は暗号化されていません。資格情報がプレーンテキストで送信されます。",
             "secureConnectionTitle": "{protocol} による暗号化接続",
-            "usedNoCap": "使用済み (クォータ上限なし)",
             "usedScanAction": "使用ストレージを計算",
             "usedScanHint": "ツリーを再帰的にスキャンして使用容量を計算します。手動の合計値と組み合わせると使用/合計/%を表示します。必要に応じて、または保存済みプロファイルで自動スキャンが有効なときに実行されます。",
             "usedScanRunning": "使用ストレージをスキャン中...",

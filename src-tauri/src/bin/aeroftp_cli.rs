@@ -6442,6 +6442,9 @@ struct CliStorageResult {
     total: u64,
     free: u64,
     used_percent: f64,
+    /// Whether `total` is a limit. False when nobody gave one: `total`, `free`
+    /// and `used_percent` are then 0 without meaning a full or empty disk.
+    quota_known: bool,
     /// "api" when the cap came from the provider, "manual" when it came
     /// from the profile's manualTotalBytes override (item 4a). Omitted when
     /// there is no cap at all, keeping the JSON shape back-compatible.
@@ -23034,6 +23037,20 @@ async fn cmd_tui(cli: &mut Cli, format: OutputFormat) -> i32 {
     }
 }
 
+/// The total the summary counts. A manual one is not a storage where the provider
+/// reads its own quota and nothing was read yet: the app does not count it either.
+fn profile_summary_total(p: &serde_json::Value) -> Option<u64> {
+    let text = |key: &str| p.get(key).and_then(|v| v.as_str());
+    let read = profile_effective_used(p).is_some() || profile_api_total(p).is_some_and(|t| t > 0);
+    let own_quota = ftp_client_gui_lib::storage_dedup::serves_own_quota(
+        text("protocol").unwrap_or("ftp"),
+        text("providerId"),
+        text("host").unwrap_or(""),
+        p.get("options"),
+    );
+    profile_effective_total(p).filter(|_| read || !own_quota)
+}
+
 /// Build `ProfileView` borrows from the in-memory profile JSON. The lifetime
 /// is tied to the input vector: the caller keeps it alive for as long as the
 /// views are needed.
@@ -23050,7 +23067,7 @@ fn build_profile_views(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect()
@@ -23470,7 +23487,7 @@ fn render_profiles_text(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect();
@@ -52756,7 +52773,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             );
                         } else {
                             println!(
-                                "  Total: unmetered (set a manual cap in the profile to show %)"
+                                "  Total: not reported (set a manual cap in the profile to show %)"
                             );
                         }
                         eprintln!("  Scope: {} ({})", scope, root);
@@ -52773,6 +52790,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             "used": used,
                             "total": eff_total,
                             "used_percent": pct,
+                            "quota_known": eff_total > 0,
                             "total_source": total_source,
                             "scan_method": s.method,
                             "scan_files": s.file_count,
@@ -52850,7 +52868,9 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         // and no manual override is set. Print the figure and a
                         // hint instead of a misleading 0% bar.
                         println!("  Used:  {}", format_size(info.used));
-                        println!("  Total: unmetered (set a manual cap in the profile to show %)");
+                        println!(
+                            "  Total: not reported (set a manual cap in the profile to show %)"
+                        );
                     }
                     // Bytes held by retained file versions (MEGAcmd), when the
                     // provider reports it. Mirrors the GUI quota bar's versioning
@@ -52866,6 +52886,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         total: eff_total,
                         free: eff_free,
                         used_percent: pct,
+                        quota_known: eff_total > 0,
                         total_source,
                         versioning_bytes: info.versioning_bytes,
                     });
@@ -54953,7 +54974,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 } else if info.used > 0 {
                     // Provider with usage but no quota cap (B2, Cloudinary, etc.)
                     eprintln!("Used:      {}", format_size(info.used));
-                    eprintln!("Total:     unmetered (no quota cap reported)");
+                    eprintln!("Total:     not reported");
                 }
                 if let Some(vb) = info.versioning_bytes {
                     eprintln!("Versions:  {}", format_size(vb));
@@ -54971,6 +54992,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 result["used"] = serde_json::json!(info.used);
                 result["total"] = serde_json::json!(info.total);
                 result["free"] = serde_json::json!(info.free);
+                result["quota_known"] = serde_json::json!(info.total > 0);
                 result["used_percent"] = serde_json::json!(if info.total > 0 {
                     (info.used as f64 / info.total as f64) * 100.0
                 } else {
@@ -68277,32 +68299,31 @@ mod fuse_mount {
                 p.storage_info().await.ok()
             });
 
-            if let Some(info) = result {
-                let total_blocks = info.total / BLOCK_SIZE as u64;
-                let free_blocks = info.free / BLOCK_SIZE as u64;
-                reply.statfs(
-                    total_blocks, // blocks
-                    free_blocks,  // bfree
-                    free_blocks,  // bavail
-                    0,            // files
-                    0,            // ffree
-                    BLOCK_SIZE,   // bsize
-                    255,          // namelen
-                    BLOCK_SIZE,   // frsize
-                );
-            } else {
-                // Default: report large filesystem
-                reply.statfs(
-                    u64::MAX / 512,
-                    u64::MAX / 1024,
-                    u64::MAX / 1024,
-                    0,
-                    0,
-                    BLOCK_SIZE,
-                    255,
-                    BLOCK_SIZE,
-                );
-            }
+            let (blocks, free) = statfs_blocks(result);
+            reply.statfs(
+                blocks,     // blocks
+                free,       // bfree
+                free,       // bavail
+                0,          // files
+                0,          // ffree
+                BLOCK_SIZE, // bsize
+                255,        // namelen
+                BLOCK_SIZE, // frsize
+            );
+        }
+    }
+
+    /// The blocks and free blocks a mount reports for what the server said of
+    /// its quota. Without a limit (a total of 0) it is a large filesystem, as
+    /// when the read failed: a mount of zero blocks reads as a full disk, and
+    /// a copy into it is refused.
+    fn statfs_blocks(quota: Option<ftp_client_gui_lib::providers::StorageInfo>) -> (u64, u64) {
+        match quota.filter(|info| info.total > 0) {
+            Some(info) => (
+                info.total / BLOCK_SIZE as u64,
+                info.free / BLOCK_SIZE as u64,
+            ),
+            None => (u64::MAX / 512, u64::MAX / 1024),
         }
     }
 
@@ -68801,6 +68822,24 @@ mod fuse_mount {
                 assert!(!write_buffer_ready(Err(error), &tmp));
                 assert!(!tmp.exists(), "nothing is left to upload on flush");
             }
+        }
+
+        #[test]
+        fn a_mount_without_a_quota_limit_is_not_a_full_disk() {
+            let quota = |used, total, free| {
+                Some(ftp_client_gui_lib::providers::StorageInfo {
+                    used,
+                    total,
+                    free,
+                    versioning_bytes: None,
+                })
+            };
+            let (blocks, free) = statfs_blocks(quota(26, 0, 0));
+            assert!(blocks > 0 && free > 0, "{blocks} {free}");
+            assert_eq!((blocks, free), statfs_blocks(None));
+            // A real limit keeps its figures, a full account included.
+            assert_eq!(statfs_blocks(quota(1024, 4096, 3072)), (8, 6));
+            assert_eq!(statfs_blocks(quota(4096, 4096, 0)), (8, 0));
         }
     }
 }
@@ -94441,6 +94480,31 @@ mod tests {
         // Zero manual override is treated as unset.
         let zero = json!({ "options": { "manualTotalBytes": 0 } });
         assert_eq!(profile_effective_total(&zero), None);
+    }
+
+    /// CodeRabbit on #1796: a manual total left on a profile whose provider reads
+    /// its own quota was counted as a storage before any reading. One set with
+    /// `--manual-total` still wins in the row and, after a reading, in the summary.
+    #[test]
+    fn a_manual_total_alone_is_not_a_storage_where_the_provider_has_its_quota() {
+        let profile = |protocol: &str, quota: serde_json::Value| {
+            json!({
+                "id": "a", "protocol": protocol, "username": "ada", "lastQuota": quota,
+                "options": { "manualTotalBytes": 1000 }
+            })
+        };
+        let counted = |p: serde_json::Value| {
+            assert_eq!(profile_effective_total(&p), Some(1000), "the row");
+            let summary = ftp_client_gui_lib::storage_dedup::aggregate(&build_profile_views(&[p]));
+            (summary.total_total, summary.deduped_quota_count)
+        };
+        assert_eq!(counted(profile("googledrive", json!(null))), (0, 0));
+        let read = json!({ "used": 10, "total": 5000 });
+        assert_eq!(counted(profile("googledrive", read)), (1000, 1));
+        // The server left the used space out.
+        let total_only = json!({ "total": 5000 });
+        assert_eq!(counted(profile("googledrive", total_only)), (1000, 1));
+        assert_eq!(counted(profile("sftp", json!(null))), (1000, 1));
     }
 
     #[test]

@@ -88,6 +88,7 @@ const PARKING = ['connectToFtpImpl', '<IntroHub onSavedServerConnect>', 'openMtp
 /** Teardowns that are not a connect over the live tab, and why. */
 const NOT_A_CONNECT_OVER_THE_TAB: Record<string, string> = {
     disconnectFromFtp: 'the user ends the session',
+    closeForAccountChange: 'another account came in, and every tab goes',
     lockAndDropBackendConnection: 'the cleanup a Cancel runs',
     switchSession: 'a tab switch, with its own cancel branch',
     endCurrentConnection: 'the AeroCloud tab, which has no session tab',

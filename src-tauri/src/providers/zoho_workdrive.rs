@@ -590,8 +590,6 @@ fn log_preview(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
-const ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
 /// Error reported when neither a team nor a personal privatespace can be found.
 /// Personal accounts have no team, so "create a team" is never the only answer:
 /// an empty result almost always means the wrong region or WorkDrive not enabled.
@@ -2268,8 +2266,8 @@ impl ZohoWorkdriveProvider {
     }
 
     /// Storage quota for a personal account (no team unit): `/teams/{id}` does
-    /// not exist there, so quota is read from the user record and falls back to
-    /// the free WorkDrive quota when Zoho omits the fields.
+    /// not exist there, so quota is read from the user record. Fields Zoho
+    /// leaves out stay 0: the plan behind the account is not known here.
     async fn personal_storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
         let url = format!("{}/users/me", self.api_base());
         let resp = self
@@ -2280,28 +2278,22 @@ impl ZohoWorkdriveProvider {
             .await
             .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
 
-        let mut used = 0u64;
-        let mut total = 0u64;
-        if resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
-                used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).unwrap_or(0);
-                total = find_byte_amount_by_keys(&raw, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(0);
-            }
-        } else {
-            debug!(
-                "Zoho WorkDrive personal storage_info /users/me failed ({})",
+        // A failed request says nothing of the quota: an error, not zeros.
+        if !resp.status().is_success() {
+            return Err(ProviderError::Other(format!(
+                "Storage info failed: {}",
                 resp.status()
-            );
+            )));
         }
-
-        if total == 0 {
-            debug!(
-                "Zoho WorkDrive personal storage_info: no quota in /users/me, using 5 GB fallback"
-            );
-            total = ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES;
-        }
-        if used > total {
+        let body = resp.text().await.map_http_err(|e| {
+            ProviderError::Other(format!("Read user response: {}", e.without_url()))
+        })?;
+        let raw: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            ProviderError::Other(format!("Parse error: {}", super::json_parse_error(&e)))
+        })?;
+        let used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).unwrap_or(0);
+        let mut total = find_byte_amount_by_keys(&raw, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(0);
+        if total > 0 && used > total {
             total = used;
         }
 
@@ -5229,64 +5221,79 @@ impl StorageProvider for ZohoWorkdriveProvider {
             ProviderError::Other(format!("Parse error: {}", super::json_parse_error(&e)))
         })?;
 
-        let mut used = team.data.attributes.storage_used.unwrap_or(0);
-        let mut total = team.data.attributes.storage_quota.unwrap_or(0);
+        let attributes = team.data.attributes;
+        let mut used = attributes.storage_used;
+        let mut total = attributes.storage_quota.unwrap_or(0);
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
-            used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).unwrap_or(used);
+            used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).or(used);
             total = find_byte_amount_by_keys(&raw, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(total);
         }
         if total == 0 {
-            let teams_url = format!("{}/teams", self.api_base());
-            let teams_resp = self
-                .client
-                .get(&teams_url)
-                .header(AUTHORIZATION, self.auth_header().await?)
-                .send()
-                .await
-                .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
-            if teams_resp.status().is_success() {
-                let body = teams_resp.text().await.map_http_err(|e| {
+            // The lists the connect reads the team from, in its order: a user
+            // refused the first may read the second.
+            let own_list = self
+                .account_id
+                .as_ref()
+                .map(|id| format!("users/{id}/teams"));
+            let mut refused = None;
+            for list in std::iter::once("teams".to_string()).chain(own_list) {
+                let url = format!("{}/{list}", self.api_base());
+                let resp = self
+                    .client
+                    .get(&url)
+                    .header(AUTHORIZATION, self.auth_header().await?)
+                    .send()
+                    .await
+                    .map_http_err(|e| {
+                        ProviderError::ConnectionFailed(e.without_url().to_string())
+                    })?;
+                let status = resp.status();
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+                    // Also a 401: the team record has just accepted this token.
+                    refused = Some(status);
+                    continue;
+                }
+                // The limit may be there: a list that cannot be read is an
+                // error, not a team without one.
+                if !status.is_success() {
+                    return Err(ProviderError::Other(format!(
+                        "Storage info failed: {status}"
+                    )));
+                }
+                let body = resp.text().await.map_http_err(|e| {
                     ProviderError::Other(format!("Read teams response: {}", e.without_url()))
                 })?;
-                if let Ok(teams) = serde_json::from_str::<JsonApiListResponse<TeamResource>>(&body)
-                {
-                    if let Some(found) = teams.data.into_iter().find(|team| team.id == *team_id) {
-                        used = found.attributes.storage_used.unwrap_or(used);
-                        total = found.attributes.storage_quota.unwrap_or(total);
-                    }
-                } else {
-                    debug!(
-                        "Zoho WorkDrive storage_info /teams fallback parse failed: {}",
-                        sanitize_api_error(&body)
-                    );
-                }
-                if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
-                    let matched_team =
-                        raw.get("data")
-                            .and_then(|data| data.as_array())
-                            .and_then(|teams| {
-                                teams.iter().find(|team| {
-                                    team.get("id")
-                                        .and_then(|id| id.as_str())
-                                        .map(|id| id == team_id)
-                                        .unwrap_or(false)
-                                })
-                            });
-                    let quota_source = matched_team.unwrap_or(&raw);
-                    used = find_byte_amount_by_keys(quota_source, ZOHO_USED_QUOTA_KEYS)
-                        .unwrap_or(used);
-                    total = find_byte_amount_by_keys(quota_source, ZOHO_TOTAL_QUOTA_KEYS)
-                        .unwrap_or(total);
+                let raw: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+                    ProviderError::Other(format!("Parse error: {}", super::json_parse_error(&e)))
+                })?;
+                // Neither address names this team, so without its id every
+                // figure is of another one, in a list as in a single record.
+                let teams = match raw.get("data") {
+                    Some(serde_json::Value::Array(teams)) => teams.as_slice(),
+                    Some(team) => std::slice::from_ref(team),
+                    None => &[],
+                };
+                let this_team = teams.iter().find(|team| {
+                    team.get("id").and_then(|id| id.as_str()) == Some(team_id.as_str())
+                });
+                if let Some(source) = this_team {
+                    used = find_byte_amount_by_keys(source, ZOHO_USED_QUOTA_KEYS).or(used);
+                    total =
+                        find_byte_amount_by_keys(source, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(total);
+                    break;
                 }
             }
+            // Refused the limit, the used bytes stand without one. With none
+            // there is nothing to report, and an answer of zeros would read as
+            // an account without a quota.
+            if let Some(status) = refused.filter(|_| total == 0 && used.unwrap_or(0) == 0) {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "Storage info refused: {status}"
+                )));
+            }
         }
-        if total == 0 {
-            debug!(
-                "Zoho WorkDrive storage_info response did not include quota; using 5 GB fallback"
-            );
-            total = ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES;
-        }
-        if used > total {
+        let used = used.unwrap_or(0);
+        if total > 0 && used > total {
             total = used;
         }
         let free = total.saturating_sub(used);
@@ -8951,6 +8958,162 @@ mod tests {
             find_byte_amount_by_keys(&json!({"x": 1}), ZOHO_TOTAL_QUOTA_KEYS),
             None
         );
+    }
+
+    /// The quota read for a team (`T`) or a personal account against a double
+    /// that answers the record with `status` and `attributes`, and the list of
+    /// teams and the user's own list with `lists`. Without them the first is
+    /// the record again and the second is refused.
+    async fn quota_against(
+        team: bool,
+        status: u16,
+        mut attributes: serde_json::Value,
+        lists: Option<[(u16, &'static str); 2]>,
+    ) -> Result<(u64, u64, u64), ProviderError> {
+        // Zoho names every team, and a team without a name is not read.
+        if team {
+            attributes["name"] = "Team".into();
+        }
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri| async move {
+                let record = serde_json::json!({ "id": "T", "attributes": attributes });
+                let path = uri.path().trim_start_matches("/workdrive/api/v1");
+                let (status, body) = match (path, lists) {
+                    ("/teams", Some([first, _])) => (first.0, first.1.to_string()),
+                    ("/teams", None) => (status, serde_json::json!({"data": [record]}).to_string()),
+                    ("/users/U/teams", lists) => {
+                        let (status, body) = lists.map_or((403, "{}"), |[_, own]| own);
+                        (status, body.to_string())
+                    }
+                    _ => (status, serde_json::json!({ "data": record }).to_string()),
+                };
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(format!("http://{addr}"));
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.team_id = team.then(|| "T".to_string());
+        provider.account_id = Some("U".to_string());
+        let info = provider.storage_info().await?;
+        Ok((info.used, info.total, info.free))
+    }
+
+    /// An answer without a quota was given a total of 5 GB, for a team and
+    /// for a personal account, and so was a personal account whose request
+    /// had failed.
+    #[tokio::test]
+    async fn a_quota_zoho_leaves_out_is_not_invented() {
+        for team in [true, false] {
+            let read = |status, attributes| quota_against(team, status, attributes, None);
+            let used_only = read(200, serde_json::json!({ "storage_used": 26 })).await;
+            assert_eq!(used_only.unwrap(), (26, 0, 0), "team: {team}");
+            let both = read(
+                200,
+                serde_json::json!({ "storage_used": 26, "storage_quota": 100 }),
+            )
+            .await;
+            assert_eq!(both.unwrap(), (26, 100, 74), "team: {team}");
+            let failed = read(503, serde_json::json!({})).await;
+            assert!(failed.is_err(), "team: {team}: {failed:?}");
+        }
+    }
+
+    const REFUSED: (u16, &str) = (403, "{}");
+    const LISTED: (u16, &str) = (
+        200,
+        r#"{"data":[{"id":"T","attributes":{"name":"Team","storage_quota":100}}]}"#,
+    );
+    const OTHERS: (u16, &str) = (
+        200,
+        r#"{"data":[
+            {"id":"A","attributes":{"name":"A","storage_used":7,"storage_quota":100}},
+            {"id":"B","attributes":{"name":"B","storage_used":8,"storage_quota":200}}]}"#,
+    );
+
+    /// A team record without a limit sends the question to the lists of teams.
+    /// When one fails the limit is not known, and "none" would replace the one
+    /// saved on the profile.
+    #[tokio::test]
+    async fn a_list_of_teams_that_fails_is_not_a_team_without_a_limit() {
+        let read = |lists| {
+            let record = serde_json::json!({ "storage_used": 26 });
+            quota_against(true, 200, record, Some(lists))
+        };
+        for lists in [
+            [(503, "{}"), LISTED],
+            [(200, "<html>"), LISTED],
+            [REFUSED, (503, "{}")],
+        ] {
+            let failed = read(lists).await;
+            assert!(failed.is_err(), "{lists:?}: {failed:?}");
+        }
+        assert_eq!(read([LISTED, REFUSED]).await.unwrap(), (26, 100, 74));
+    }
+
+    /// A user refused the list of all teams reads their own, as at connect.
+    /// Refused both, the used bytes the team record gave are still shown.
+    #[tokio::test]
+    async fn a_user_refused_the_list_of_teams_keeps_the_used_bytes() {
+        let read = |used: Option<u64>, lists| {
+            let record = used.map_or(
+                serde_json::json!({}),
+                |used| serde_json::json!({ "storage_used": used }),
+            );
+            quota_against(true, 200, record, Some(lists))
+        };
+        for refusal in [REFUSED, (401, "{}"), (404, "{}")] {
+            let own = read(Some(26), [refusal, LISTED]).await;
+            assert_eq!(own.unwrap(), (26, 100, 74), "{refusal:?}");
+            let both = read(Some(26), [refusal, refusal]).await;
+            assert_eq!(both.unwrap(), (26, 0, 0), "{refusal:?}");
+        }
+        for used in [None, Some(0)] {
+            let nothing = read(used, [REFUSED, REFUSED]).await;
+            assert!(
+                matches!(nothing, Err(ProviderError::PermissionDenied(_))),
+                "{nothing:?}"
+            );
+            let limit = read(used, [REFUSED, LISTED]).await;
+            assert_eq!(limit.unwrap(), (0, 100, 100), "the limit is known");
+        }
+    }
+
+    /// The first figure of the answer was read when this team was not in the
+    /// list, or when the answer was the record of a single team, so the card
+    /// showed the space of another team.
+    #[tokio::test]
+    async fn the_figures_of_another_team_are_not_read() {
+        let read = |lists| {
+            let record = serde_json::json!({ "storage_used": 26 });
+            quota_against(true, 200, record, Some(lists))
+        };
+        assert_eq!(read([OTHERS, OTHERS]).await.unwrap(), (26, 0, 0));
+        assert_eq!(read([OTHERS, LISTED]).await.unwrap(), (26, 100, 74));
+        const ALONE: (u16, &str) = (
+            200,
+            r#"{"data":{"id":"T","attributes":{"storage_quota":100}}}"#,
+        );
+        const OTHER: (u16, &str) = (
+            200,
+            r#"{"data":{"id":"A","attributes":{"storage_used":7,"storage_quota":100}}}"#,
+        );
+        const UNNAMED: (u16, &str) = (
+            200,
+            r#"{"data":{"attributes":{"storage_used":7,"storage_quota":100}}}"#,
+        );
+        assert_eq!(read([ALONE, REFUSED]).await.unwrap(), (26, 100, 74));
+        assert_eq!(read([REFUSED, ALONE]).await.unwrap(), (26, 100, 74));
+        for single in [OTHER, UNNAMED] {
+            let own = read([REFUSED, single]).await;
+            assert_eq!(own.unwrap(), (26, 0, 0), "{single:?}");
+            let next = read([single, LISTED]).await;
+            assert_eq!(next.unwrap(), (26, 100, 74), "{single:?}");
+        }
     }
 
     /// A WorkDrive file can carry several external links, and the Manage

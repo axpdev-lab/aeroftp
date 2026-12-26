@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
             "badgeServerCopy": "SERVERIKOOPIA",
             "serverCopyObjectsProgress": "Objektid: {done}/{total}",
-            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti."
+            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti.",
+            "resumeOpenServer": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest serveriga {server}. Ühenduge sinna sama sisselogimisega ja seejärel jätkake seda.",
+            "resumeServerUnknown": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest ja selle serverit ei salvestatud. Alustage seda uuesti failipaneelidelt.",
+            "restoredRowsRefused": "Taastamata edastused: {count}. Pole teada, millisele serverile või kontole need kuuluvad. Taastamine ise ei muutnud ühtegi faili, kuid katkenud edastus võis jätta maha pooliku faili: kontrollige seda, enne kui alustate neid uuesti failipaneelidelt."
         },
         "settings": {
             "title": "Seaded",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "See teenus edastab faile krüptimata. Nende privaatsena hoidmiseks lülitage sisse AeroCrypti või Rclone Crypti overlay: sisu krüptitakse teie arvutis enne üleslaadimist. Overlay ei kaitse juurdepääsuluba.",
             "insecureConnectionTitle": "Sertifikaatide kontroll on keelatud",
             "update": "Uuendus",
             "insecureConnectionUnencrypted": "See ühendus ei ole krüpteeritud. Sisselogimisandmed saadetakse lihttekstina.",
             "secureConnectionTitle": "Krüpteeritud ühendus {protocol} kaudu",
-            "usedNoCap": "kasutatud (kvoodipiiranguta)",
             "usedScanAction": "Arvuta kasutatud salvestusruum",
             "usedScanHint": "Skanni puud rekursiivselt kasutatud ruumi arvutamiseks. Koos käsitsi sisestatud kogusummaga kuvab see kasutatud/kokku/%. Käivitub nõudmisel või siis, kui salvestatud profiilil on automaatne skannimine lubatud.",
             "usedScanRunning": "Kasutatud salvestusruumi skannimine...",

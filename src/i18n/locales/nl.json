@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
             "badgeServerCopy": "SERVERKOPIE",
             "serverCopyObjectsProgress": "Objecten: {done}/{total}",
-            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw."
+            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw.",
+            "resumeOpenServer": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding met {server}. Maak daar verbinding met dezelfde aanmelding en hervat de overdracht daarna.",
+            "resumeServerUnknown": "Niet gestart: deze overdracht is in de wachtrij gezet vanuit een snelle verbinding en de server ervan is niet opgeslagen. Start de overdracht opnieuw vanuit de bestandspanelen.",
+            "restoredRowsRefused": "Overdrachten die niet zijn hersteld: {count}. Het is niet bekend bij welke server of welk account ze horen. Het herstel zelf heeft geen bestand gewijzigd, maar een onderbroken overdracht kan een onvolledig bestand hebben achtergelaten: controleer dit voordat u ze opnieuw start vanuit de bestandspanelen."
         },
         "settings": {
             "title": "Instellingen",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Deze dienst verstuurt bestanden onversleuteld. Zet een AeroCrypt- of Rclone Crypt-overlay aan om ze privé te houden: de inhoud wordt vóór het uploaden op uw computer versleuteld. De overlay beschermt het toegangstoken niet.",
             "insecureConnectionTitle": "Certificaatverificatie is uitgeschakeld",
             "update": "Update",
             "insecureConnectionUnencrypted": "Deze verbinding is niet versleuteld. Inloggegevens worden als platte tekst verzonden.",
             "secureConnectionTitle": "Versleutelde verbinding via {protocol}",
-            "usedNoCap": "gebruikt (geen quotalimiet)",
             "usedScanAction": "Gebruikte opslag berekenen",
             "usedScanHint": "Scan de boom recursief om de gebruikte ruimte te berekenen. Gecombineerd met een handmatig totaal toont het gebruikt/totaal/%. Wordt op verzoek uitgevoerd of wanneer automatisch scannen voor het opgeslagen profiel is ingeschakeld.",
             "usedScanRunning": "Gebruikte opslag scannen...",

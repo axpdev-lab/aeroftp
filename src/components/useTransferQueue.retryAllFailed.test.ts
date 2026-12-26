@@ -6,7 +6,8 @@ import { act, createElement, useEffect, useLayoutEffect } from 'react';
 import { noteUnlock, unlockCount, unlocksSettled } from '../utils/unlockCount';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useTransferQueue } from './TransferQueue';
+import { TransferQueue, useTransferQueue, type TransferItem } from './TransferQueue';
+import { I18nProvider } from '../i18n';
 
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
@@ -43,7 +44,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
         const executor = vi.fn();
         await act(async () => {
-            if (mode === 'single') beforeRetry.retryItem(id); else expect(beforeRetry.retryAllFailed()).toEqual([id]);
+            if (mode === 'single') beforeRetry.retryItem(id); else expect(beforeRetry.retryAllFailed(() => true)).toEqual([id]);
             expect(beforeRetry.items.find(item => item.id === id)?.status).toBe('error');
             expect(beforeRetry.getItemNow(id)?.status).toBe('pending');
             const executing = bind({}, id, executor)();
@@ -148,7 +149,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
     it('cancels a restored row whose resume was stopped while a sync run held it', async () => {
         const { transformWithOxc } = await import('vite'); const { default: app } = await import('../App.tsx?raw');
         const start = app.indexOf('  const retryRestoredEntry = useLatestCallback(');
-        const end = app.indexOf('\n\n  // Queues the restorable entries of the journal read at startup.', start);
+        const end = app.indexOf('\n\n  // Queues the restorable entries of an account\'s journal.', start);
         const { code } = await transformWithOxc(app.slice(start, end), 'restored-stopped-while-waiting.ts');
         let queue!: ReturnType<typeof useTransferQueue>;
         const Probe = () => { queue = useTransferQueue(); return null; };
@@ -243,7 +244,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         await act(async () => {
             // Snapshot immediately at call time to verify synchronous return and prevent
             // a mutated reference from passing by being populated later inside an updater.
-            returnedIds = [...queue.retryAllFailed()];
+            returnedIds = [...queue.retryAllFailed(() => true)];
         });
 
         // Must return synchronous IDs matching the failed non-cancelled rows
@@ -275,7 +276,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
 
         let returnedIds: string[] = ['sentinel'];
         await act(async () => {
-            returnedIds = [...queue.retryAllFailed()];
+            returnedIds = [...queue.retryAllFailed(() => true)];
         });
 
         expect(returnedIds).toEqual([]);
@@ -309,7 +310,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         await act(async () => {
             // Snapshot immediately at call time to verify synchronous return and prevent
             // a mutated reference from passing by being populated later inside an updater.
-            returnedIds = [...queue.retryAllFailed()];
+            returnedIds = [...queue.retryAllFailed(() => true)];
         });
 
         expect(returnedIds).toEqual([id2]);
@@ -338,7 +339,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         await act(async () => {
             // failTransfer and retryAllFailed executed in the same synchronous act tick
             queue.failTransfer(id1, 'Network dropped');
-            returnedIds = [...queue.retryAllFailed()];
+            returnedIds = [...queue.retryAllFailed(() => true)];
         });
 
         expect(returnedIds).toEqual([id1]);
@@ -372,7 +373,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         await act(async () => {
             // removeItem and retryAllFailed in the same synchronous act tick
             queue.removeItem(id1);
-            returnedIds = [...queue.retryAllFailed()];
+            returnedIds = [...queue.retryAllFailed(() => true)];
         });
 
         expect(returnedIds).toEqual([id2]);
@@ -429,5 +430,80 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         expect(queue.items.find(i => i.id === idB)?.error).toBe('M1');
         expect(queue.items.find(i => i.id === idA)?.status).toBe('error');
         expect(queue.items.find(i => i.id === idA)?.error).toBe('M2');
+    });
+
+    // An AeroSync row, and one a folder transfer added file by file, register
+    // no action: back to pending, nothing would ever start them.
+    it('leaves a failed row with no action to repeat as it failed', async () => {
+        let queue!: ReturnType<typeof useTransferQueue>;
+        const Probe = () => { queue = useTransferQueue(); return null; };
+        await act(async () => { root!.render(createElement(Probe)); });
+        let repeatable = '', synced = '';
+        await act(async () => {
+            repeatable = queue.addItem('a.txt', '/a.txt', 1, 'upload'); synced = queue.addItem('b.txt', '/b.txt', 1, 'download', { plannedSync: true });
+            queue.failTransfer(repeatable, 'Timeout'); queue.failTransfer(synced, 'Refused');
+        });
+        await act(async () => { expect(queue.retryAllFailed(id => id === repeatable)).toEqual([repeatable]); });
+        expect(queue.getItemNow(repeatable)?.status).toBe('pending');
+        expect(queue.getItemNow(synced)).toMatchObject({ status: 'error', error: 'Refused' });
+        await act(async () => { expect(queue.retryAllFailed(() => false)).toEqual([]); });
+    });
+
+    it('offers Retry, on the row and in both menus, only where there is an action to repeat', async () => {
+        const row = (id: string, more: Partial<TransferItem> = {}): TransferItem =>
+            ({ id, filename: `${id}.txt`, path: `/${id}.txt`, size: 1, status: 'error', type: 'download', error: 'Refused', ...more });
+        const show = (items: TransferItem[], actions: string[]) => act(async () => {
+            root!.render(createElement(I18nProvider, null, createElement(TransferQueue, {
+                key: items.map(item => item.id).join(), items, isVisible: true, onToggle: () => {}, onRetryItem: () => {}, onRetryAllFailed: () => {},
+                canRetryItem: (id: string) => actions.includes(id),
+            })));
+        });
+        const shown = (id: string) => host!.querySelector(`[data-transfer-id="${id}"]`)!;
+        const onRow = (id: string) => !!shown(id).querySelector('button[title="Retry"]');
+        const inMenu = async (id: string) => {
+            await act(async () => { shown(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+            return [...document.querySelectorAll('.fixed.z-\\[200\\] button')].some(button => button.textContent === 'Retry');
+        };
+        const retryAll = async () => {
+            const has = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Retry All Failed');
+            for (const button of host!.querySelectorAll<HTMLButtonElement>('button')) { if (has()) break; if (!button.title.match(/minimize|copy/i)) await act(async () => button.click()); }
+            return has()!;
+        };
+        await show([row('sent'), row('synced', { isPlannedSync: true }), row('restored', { status: 'pending', error: undefined, restored: true })], ['sent', 'restored']);
+        expect(['sent', 'synced', 'restored'].map(onRow)).toEqual([true, false, true]);
+        expect(await inMenu('sent')).toBe(true);
+        expect(await inMenu('synced')).toBe(false);
+        expect(await inMenu('restored')).toBe(true);
+        await show([row('sent'), row('synced')], ['sent']);
+        expect((await retryAll()).disabled).toBe(false);
+        await show([row('synced')], []);
+        expect((await retryAll()).disabled).toBe(true);
+    });
+
+    it.each(['single', 'all'] as const)('App: %s Retry asks which rows have an action, and leaves the others', async mode => {
+        const { transformWithOxc } = await import('vite'); const { default: app } = await import('../App.tsx?raw');
+        const from = app.indexOf(mode === 'single' ? 'onRetryItem={async (id: string) => {' : '  const retryAllFailedItems = async () => {');
+        const to = mode === 'single' ? app.indexOf('\n          onStartItem=', from) : app.indexOf('\n  };', from) + 5;
+        const canProp = app.match(/\n {10}canRetryItem=\{(.+)\}\n/)![1];
+        const source = mode === 'single'
+            ? `const retry = ${app.slice(from, to).trim().slice('onRetryItem={'.length, -1)}; const can = ${canProp};`
+            : `${app.slice(from, to)}; const retry = retryAllFailedItems; const can = ${canProp};`;
+        const { code } = await transformWithOxc(source, 'retry-without-an-action.ts');
+        const callback = vi.fn();
+        const transferQueue = { getItemNow: () => ({ status: 'error' }), retryItem: vi.fn(), retryAllFailed: vi.fn((can: (id: string) => boolean) => ['a', 'b'].filter(can)) };
+        const context = { unlockCount, syncCancelPendingRef: { current: null }, stopCountRef: { current: 0 }, syncRunnerPendingRef: { current: null },
+            transferQueue, retryCallbacksRef: { current: new Map([['a', callback]]) }, notify: { error: vi.fn() }, t: (key: string) => key };
+        const { retry, can } = new Function(...Object.keys(context), `${code};return { retry, can };`)(...Object.values(context));
+        expect(['a', 'b'].map(can)).toEqual([true, false]);
+        if (mode === 'single') {
+            await retry('b');
+            expect(transferQueue.retryItem).not.toHaveBeenCalled();
+            await retry('a');
+            expect(transferQueue.retryItem.mock.calls).toEqual([['a']]);
+        } else {
+            await retry();
+            expect(transferQueue.retryAllFailed.mock.results[0].value).toEqual(['a']);
+        }
+        expect(callback).toHaveBeenCalledOnce();
     });
 });

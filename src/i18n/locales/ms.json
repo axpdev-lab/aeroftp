@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
             "badgeServerCopy": "SALINAN PELAYAN",
             "serverCopyObjectsProgress": "Objek: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi."
+            "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi.",
+            "resumeOpenServer": "Tidak dimulakan: pemindahan ini diberi baris gilir daripada sambungan pantas ke {server}. Sambung ke sana dengan log masuk yang sama, kemudian sambung semula.",
+            "resumeServerUnknown": "Tidak dimulakan: pemindahan ini diberi baris gilir daripada sambungan pantas dan pelayannya tidak disimpan. Mulakan semula daripada panel fail.",
+            "restoredRowsRefused": "Pemindahan yang tidak dipulihkan: {count}. Tidak diketahui pemindahan ini milik pelayan atau akaun mana. Pemulihan itu sendiri tidak mengubah sebarang fail, tetapi pemindahan yang terganggu mungkin telah meninggalkan fail yang tidak lengkap: semak dahulu sebelum memulakannya semula daripada panel fail."
         },
         "settings": {
             "title": "Tetapan",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Pembantu AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Perkhidmatan ini menghantar fail tanpa penyulitan. Untuk mengekalkan privasinya, hidupkan overlay AeroCrypt atau Rclone Crypt: kandungan disulitkan pada komputer anda sebelum dimuat naik. Overlay tidak melindungi token akses.",
             "insecureConnectionTitle": "Pengesahan sijil dilumpuhkan",
             "update": "Kemas Kini",
             "insecureConnectionUnencrypted": "Sambungan ini tidak disulitkan. Kelayakan dihantar dalam teks biasa.",
             "secureConnectionTitle": "Sambungan disulitkan melalui {protocol}",
-            "usedNoCap": "digunakan (tiada had kuota)",
             "usedScanAction": "Kira storan digunakan",
             "usedScanHint": "Imbas pepohon secara rekursif untuk mengira ruang digunakan. Digabungkan dengan jumlah manual, ia memaparkan digunakan/jumlah/%. Berjalan atas permintaan atau apabila imbasan automatik diaktifkan pada profil tersimpan.",
             "usedScanRunning": "Mengimbas storan digunakan...",

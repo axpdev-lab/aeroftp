@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
             "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
             "serverCopyObjectsProgress": "Hlutir: {done}/{total}",
-            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur.",
+            "resumeOpenServer": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu við {server}. Tengstu þar með sömu innskráningu og haltu honum síðan áfram.",
+            "resumeServerUnknown": "Ekki ræst: þessi flutningur var settur í biðröð úr flýtitengingu og netþjónn hans var ekki vistaður. Ræstu hann aftur úr skráaspjöldunum.",
+            "restoredRowsRefused": "Flutningar sem ekki voru endurheimtir: {count}. Ekki er vitað hvaða netþjóni eða notandareikningi þeir tilheyra. Endurheimtin sjálf breytti engri skrá, en flutningur sem var rofinn gæti hafa skilið eftir ófullgerða skrá: athugaðu það áður en þú ræsir þá aftur úr skráaspjöldunum."
         },
         "settings": {
             "title": "Stillingar",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI aðstoðarmaður",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Þessi þjónusta flytur skrár ódulkóðaðar. Til að halda þeim leyndum skaltu kveikja á AeroCrypt- eða Rclone Crypt-yfirlagi: innihaldið er dulkóðað í tölvunni þinni áður en því er hlaðið upp. Yfirlagið verndar ekki aðgangstókann.",
             "insecureConnectionTitle": "Vottorðssannprófun er óvirk",
             "update": "Uppfærsla",
             "insecureConnectionUnencrypted": "Þessi tenging er ekki dulkóðuð. Innskráningarupplýsingar eru sendar sem ódulkóðaður texti.",
             "secureConnectionTitle": "Dulkóðuð tenging í gegnum {protocol}",
-            "usedNoCap": "notað (engin kvótatakmörkun)",
             "usedScanAction": "Reikna notaða geymslu",
             "usedScanHint": "Skanna tréð endurkvæmt til að reikna notað pláss. Sameinað handvirkri heildartölu sýnir það notað/heild/%. Keyrir eftir þörfum eða þegar sjálfvirk skönnun er virk á vistaða sniðinu.",
             "usedScanRunning": "Skanna notaða geymslu...",

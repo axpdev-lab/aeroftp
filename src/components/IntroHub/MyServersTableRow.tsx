@@ -4,9 +4,10 @@
 import { TID } from '../../utils/testIds';
 import * as React from 'react';
 import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Copy, Edit2, Folder, GripVertical, HardDrive, Heart, Loader2, Star, Trash2 } from 'lucide-react';
-import { ServerProfile, profileHasQuota, resolveEffectiveQuota, effectiveManualCap } from '../../types';
+import { ServerProfile } from '../../types';
 import { getServerSubtitle } from '../../utils/serverSubtitle';
 import { formatBytes } from '../../utils/formatters';
+import { quotaView } from '../../utils/quotaView';
 import {
     DEFAULT_THRESHOLDS,
     getStorageTone,
@@ -132,7 +133,6 @@ export const MyServersTableRow = React.memo(function MyServersTableRow({
     const attachedTitle = deviceAttached
         ? t('introHub.deviceAttached')
         : t('introHub.deviceNotAttached');
-    const quotaSupported = profileHasQuota(server);
     const timeAgo = getTimeAgo(t, server.lastConnected);
     const subtitle = React.useMemo(() => getServerSubtitle(server, {
         credentialsMasked,
@@ -197,47 +197,24 @@ export const MyServersTableRow = React.memo(function MyServersTableRow({
         if (target?.closest('button, input, a, [role="menuitem"]')) return;
         onSelect(server);
     } : undefined;
-    // Resolve the effective quota with the item 4a precedence (a user-set
-    // manual cap is a TRUE override) so the table stays consistent with the
-    // card and the StatusBar even when the cached lastQuota was persisted
-    // with total:0 (scan ran before the cap, or against a duplicate profile
-    // lacking options.manualTotalBytes).
     const q = server.lastQuota;
-    const manual = effectiveManualCap(server.options?.manualTotalBytes, server.protocol, server.providerId, server.host, server.options);
-    const rawUsed = q?.used && q.used > 0 ? q.used : 0;
-    const rawTotal = q?.total && q.total > 0 ? q.total : 0;
-    const eff = resolveEffectiveQuota(rawUsed, rawTotal, manual);
-    const usedKnown = !!q && q.used > 0;
+    const view = quotaView(server);
     const quotaCells = (() => {
-        if (!quotaSupported) {
-            return { used: '-', total: '-', pct: '-', toneText: TONE_TEXT_CLASS.unknown };
-        }
-        if (!usedKnown) {
-            // A cap exists (manual or API) but `used` has not been scanned
-            // yet: show "- / cap" so it is visible once configured.
-            if (eff.total > 0) {
-                return { used: '-', total: formatBytes(eff.total), pct: '-', toneText: TONE_TEXT_CLASS.unknown };
-            }
-            // Fetch hasn't completed and no cap: ellipsis (loading state).
-            if (!q) {
-                return { used: '…', total: '…', pct: '…', toneText: TONE_TEXT_CLASS.unknown };
-            }
-            return { used: '-', total: '-', pct: '-', toneText: TONE_TEXT_CLASS.unknown };
-        }
-        // `used` known but no cap at all (no API total, no manual): show the
-        // usage figure with "∞" instead of looking like a stuck loader.
-        if (eff.total <= 0) {
-            return { used: formatBytes(eff.used), total: '∞', pct: '-', toneText: TONE_TEXT_CLASS.unknown };
-        }
-        const { tone, pct } = getStorageTone(eff.used, eff.total, thresholds);
+        const toneText = TONE_TEXT_CLASS.unknown;
+        if (view.kind === 'none') return { used: '-', total: '-', pct: '-', toneText };
+        if (view.kind === 'ask') return { used: '…', total: '…', pct: '…', toneText };
+        // A cap is known (manual or API) but `used` is not.
+        if (view.kind === 'cap') return { used: '-', total: formatBytes(view.total), pct: '-', toneText };
+        if (view.kind === 'used') return { used: formatBytes(view.used), total: '-', pct: '-', toneText };
+        const { tone, pct } = getStorageTone(view.used, view.total, thresholds);
         const pctText = pct === null
             ? '-'
             : pct >= 10
                 ? `${Math.round(pct)}%`
                 : `${Math.round(pct * 10) / 10}%`;
         return {
-            used: formatBytes(eff.used),
-            total: formatBytes(eff.total),
+            used: formatBytes(view.used),
+            total: formatBytes(view.total),
             pct: pctText,
             toneText: TONE_TEXT_CLASS[tone],
         };
@@ -247,14 +224,18 @@ export const MyServersTableRow = React.memo(function MyServersTableRow({
     const versioningTitle = versioningBytes > 0
         ? `\n${t('introHub.storageVersioning', { size: formatBytes(versioningBytes) })}`
         : '';
-    const quotaTitle = quotaSupported && usedKnown && eff.total > 0
+    const quotaTitle = view.kind === 'full'
         ? `${t('introHub.storageUsedOf', {
-            used: formatBytes(eff.used),
-            total: formatBytes(eff.total),
+            used: formatBytes(view.used),
+            total: formatBytes(view.total),
         })}${filesSuffix}${versioningTitle}`
-        : quotaSupported && usedKnown
-            ? `${formatBytes(eff.used)} ${t('statusBar.usedNoCap')}${filesSuffix}${versioningTitle}`
-            : t('introHub.storageQuotaUnavailable');
+        : view.kind === 'used'
+            ? `${t('introHub.storageNoCapReported', { used: formatBytes(view.used) })}${filesSuffix}${versioningTitle}`
+            : view.kind === 'cap'
+                ? t('introHub.storageUsedOf', { used: '-', total: formatBytes(view.total) })
+                : view.kind === 'ask'
+                    ? t('introHub.storageQuotaUnavailable')
+                    : undefined;
     const cellClass = `px-3 ${rowPadY} align-middle border-b border-gray-100 dark:border-gray-700/50`;
 
     const alignTd = (id: MyServersTableColId, fallback: 'left' | 'center' | 'right'): string => {

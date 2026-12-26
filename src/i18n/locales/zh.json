@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
             "badgeServerCopy": "服务器复制",
             "serverCopyObjectsProgress": "对象：{done}/{total}",
-            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。"
+            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。",
+            "resumeOpenServer": "未开始：此传输是从与 {server} 的快速连接加入队列的。请使用相同的登录信息连接到该服务器，然后继续传输。",
+            "resumeServerUnknown": "未开始：此传输是从快速连接加入队列的，其服务器未保存。请从文件面板重新开始传输。",
+            "restoredRowsRefused": "未恢复的传输：{count}。不清楚它们属于哪个服务器或账户。恢复操作本身没有更改任何文件，但中断的传输可能留下了不完整的文件：请先检查，再从文件面板重新开始这些传输。"
         },
         "settings": {
             "title": "设置",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI 助手",
             "aeroagent": "AeroAgent",
+            "filesInClear": "此服务以未加密方式传输文件。若要保护隐私，请启用 AeroCrypt 或 Rclone Crypt 叠加层：内容会在上传前于您的计算机上加密。叠加层不保护访问令牌。",
             "insecureConnectionTitle": "证书验证已禁用",
             "update": "更新",
             "insecureConnectionUnencrypted": "此连接未加密。凭据以纯文本形式发送。",
             "secureConnectionTitle": "通过 {protocol} 加密连接",
-            "usedNoCap": "已使用（无配额上限）",
             "usedScanAction": "计算已用存储",
             "usedScanHint": "递归扫描目录树以计算已用空间。与手动设置的总量结合后会显示已用/总量/%。按需运行，或当已保存的配置文件启用自动扫描时运行。",
             "usedScanRunning": "正在扫描已用存储...",

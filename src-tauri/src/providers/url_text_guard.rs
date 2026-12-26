@@ -209,7 +209,6 @@ const REVIEWED: &[Reviewed] = &[
     ("providers/webdav.rs", "format", "a reply of {body_len} bytes, withheld: its message holds an escape", "", "a length"),
     ("providers/webdav.rs", "debug", "[WebDAV] PROPFIND {} answered {}: a pause of {:?} would pass the {:?} listing budget, not retrying", ", path, response.status(), pause, LIST_RETRY_BUDGET", "a status code"),
     ("providers/webdav.rs", "debug", "[WebDAV] PROPFIND {} answered {}, retry {} after {:?}", ", path, response.status(), attempt + 1, pause", "a status code"),
-    ("providers/webdav.rs", "format", "koofr quota api returned {}", ", resp.status()", "a status code"),
     ("providers/webdav.rs", "format", "{}&password={}", ", form_body, urlencoding::encode(&password)", BUILDS_A_REQUEST),
     ("providers/webdav.rs", "format", "OCS share failed: HTTP {} - {}{}", ", status2, server_message(&text2, &self.config.url, &sent), lookup", SERVER_MESSAGE),
     ("providers/webdav.rs", "format", "OCS share failed: HTTP {} - {}", ", status, server_message(&text, &self.config.url, &sent)", SERVER_MESSAGE),

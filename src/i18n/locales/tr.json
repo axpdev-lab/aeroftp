@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "badgeServerCopy": "SUNUCU KOPYASI",
             "serverCopyObjectsProgress": "Nesneler: {done}/{total}",
-            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin.",
+            "resumeOpenServer": "Başlatılmadı: bu aktarım {server} sunucusuna yapılan hızlı bağlantıdan kuyruğa alınmıştı. Oraya aynı oturum bilgileriyle bağlanın, ardından sürdürün.",
+            "resumeServerUnknown": "Başlatılmadı: bu aktarım hızlı bağlantıdan kuyruğa alınmıştı ve sunucusu kaydedilmedi. Dosya panellerinden yeniden başlatın.",
+            "restoredRowsRefused": "Geri yüklenmeyen aktarımlar: {count}. Hangi sunucuya veya hesaba ait oldukları bilinmiyor. Geri yükleme işlemi hiçbir dosyayı değiştirmedi, ancak yarıda kesilen bir aktarım eksik bir dosya bırakmış olabilir: bunları dosya panellerinden yeniden başlatmadan önce kontrol edin."
         },
         "settings": {
             "title": "Ayarlar",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Asistanı",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Bu hizmet dosyaları şifrelemeden aktarır. Gizli kalmaları için bir AeroCrypt veya Rclone Crypt katmanı açın: içerik, yüklenmeden önce bilgisayarınızda şifrelenir. Katman, erişim belirtecini korumaz.",
             "insecureConnectionTitle": "Sertifika doğrulama devre dışı",
             "update": "Güncelleme",
             "insecureConnectionUnencrypted": "Bu bağlantı şifrelenmemiştir. Kimlik bilgileri düz metin olarak gönderilmektedir.",
             "secureConnectionTitle": "{protocol} üzerinden şifreli bağlantı",
-            "usedNoCap": "kullanılan (kota sınırı yok)",
             "usedScanAction": "Kullanılan depolamayı hesapla",
             "usedScanHint": "Kullanılan alanı hesaplamak için ağacı özyinelemeli tarar. Manuel bir toplamla birlikte kullanılan/toplam/% gösterir. İstendiğinde veya kayıtlı profilde otomatik tarama etkin olduğunda çalışır.",
             "usedScanRunning": "Kullanılan depolama taranıyor...",

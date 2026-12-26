@@ -158,7 +158,7 @@ it('offers one Stop-all address when an expanded queue is paused', async () => {
     const stop = vi.fn();
     await render(h(TransferQueue, { items: [{ id: 'queued', filename: 'sample.txt', path: '/sample.txt',
         size: 8, status: 'pending', type: 'upload' }], isVisible: true, isPaused: true,
-        pauseReason: 'Fixture', onStopAll: stop, onToggle: vi.fn() }));
+        pauseReason: 'Fixture', onStopAll: stop, onToggle: vi.fn(), canRetryItem: () => true }));
     await click(TID.queueStopAll);
     expect(stop).toHaveBeenCalledOnce();
 });

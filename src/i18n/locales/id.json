@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
             "badgeServerCopy": "SALINAN SERVER",
             "serverCopyObjectsProgress": "Objek: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikasi dibuka kuncinya atau akun diganti saat transfer sedang dilanjutkan. Transfer yang tersisa tidak dimulai. Lanjutkan lagi."
+            "resumeEndedByUnlock": "Aplikasi dibuka kuncinya atau akun diganti saat transfer sedang dilanjutkan. Transfer yang tersisa tidak dimulai. Lanjutkan lagi.",
+            "resumeOpenServer": "Tidak dimulai: transfer ini diantrekan dari hubungan cepat ke {server}. Hubungkan ke sana dengan login yang sama, lalu lanjutkan.",
+            "resumeServerUnknown": "Tidak dimulai: transfer ini diantrekan dari hubungan cepat dan servernya tidak disimpan. Mulai lagi dari panel file.",
+            "restoredRowsRefused": "Transfer yang tidak dipulihkan: {count}. Tidak diketahui transfer ini milik server atau akun mana. Pemulihan itu sendiri tidak mengubah file apa pun, tetapi transfer yang terputus mungkin meninggalkan file yang tidak lengkap: periksa dahulu sebelum memulainya lagi dari panel file."
         },
         "settings": {
             "title": "Pengaturan",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asisten AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Layanan ini mengirim berkas tanpa enkripsi. Agar tetap privat, aktifkan overlay AeroCrypt atau Rclone Crypt: isi berkas dienkripsi di komputer Anda sebelum diunggah. Overlay tidak melindungi token akses.",
             "insecureConnectionTitle": "Verifikasi sertifikat dinonaktifkan",
             "update": "Pembaruan",
             "insecureConnectionUnencrypted": "Koneksi ini tidak terenkripsi. Kredensial dikirim dalam teks biasa.",
             "secureConnectionTitle": "Koneksi terenkripsi melalui {protocol}",
-            "usedNoCap": "terpakai (tanpa batas kuota)",
             "usedScanAction": "Hitung penyimpanan terpakai",
             "usedScanHint": "Pindai pohon secara rekursif untuk menghitung ruang terpakai. Digabungkan dengan total manual, menampilkan terpakai/total/%. Berjalan sesuai permintaan atau saat pemindaian otomatis diaktifkan pada profil yang disimpan.",
             "usedScanRunning": "Memindai penyimpanan terpakai...",

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
             "badgeServerCopy": "SZERVERMÁSOLÁS",
             "serverCopyObjectsProgress": "Objektumok: {done}/{total}",
-            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
+            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra.",
+            "resumeOpenServer": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba ide: {server}. Csatlakozzon oda ugyanazzal a bejelentkezéssel, majd folytassa.",
+            "resumeServerUnknown": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba, és a szervere nem lett elmentve. Indítsa el újra a fájlpanelekről.",
+            "restoredRowsRefused": "Vissza nem állított átvitelek: {count}. Nem ismert, hogy melyik szerverhez vagy fiókhoz tartoznak. Maga a visszaállítás egyetlen fájlt sem módosított, de egy megszakadt átvitel hiányos fájlt hagyhatott hátra: ellenőrizze ezt, mielőtt újra elindítja őket a fájlpanelekről."
         },
         "settings": {
             "title": "Beállítások",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - MI asszisztens",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ez a szolgáltatás titkosítatlanul továbbítja a fájlokat. Ha bizalmasan szeretné kezelni őket, kapcsoljon be egy AeroCrypt vagy Rclone Crypt overlayt: a tartalom feltöltés előtt a saját számítógépén kerül titkosításra. Az overlay nem védi a hozzáférési tokent.",
             "insecureConnectionTitle": "A tanúsítványellenőrzés le van tiltva",
             "update": "Frissítés",
             "insecureConnectionUnencrypted": "Ez a kapcsolat nem titkosított. A hitelesítő adatok egyszerű szövegként kerülnek elküldésre.",
             "secureConnectionTitle": "Titkosított kapcsolat {protocol} protokollon",
-            "usedNoCap": "használt (nincs kvótakorlát)",
             "usedScanAction": "Használt tárhely kiszámítása",
             "usedScanHint": "A fa rekurzív vizsgálata a használt hely kiszámításához. Kézi összértékkel kombinálva a használt/teljes/%-ot mutatja. Igény szerint fut, vagy amikor a mentett profilnál be van kapcsolva az automatikus vizsgálat.",
             "usedScanRunning": "Használt tárhely vizsgálata...",

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "badgeServerCopy": "KOPYA SA SERVER",
             "serverCopyObjectsProgress": "Mga object: {done}/{total}",
-            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito.",
+            "resumeOpenServer": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon sa {server}. Kumonekta roon gamit ang parehong login, pagkatapos ay ipagpatuloy ito.",
+            "resumeServerUnknown": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon at hindi na-save ang server nito. Simulan itong muli mula sa mga panel ng file.",
+            "restoredRowsRefused": "Mga transfer na hindi naibalik: {count}. Hindi alam kung saang server o account kabilang ang mga ito. Walang file na binago ng mismong pagbabalik, ngunit maaaring nag-iwan ng hindi kumpletong file ang isang naputol na transfer: suriin muna bago simulan muli ang mga ito mula sa mga panel ng file."
         },
         "settings": {
             "title": "Mga Setting",
@@ -1558,11 +1561,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Assistant",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ipinapadala ng serbisyong ito ang mga file nang hindi naka-encrypt. Para mapanatiling pribado ang mga ito, i-on ang AeroCrypt o Rclone Crypt overlay: ine-encrypt ang nilalaman sa iyong computer bago i-upload. Hindi pinoprotektahan ng overlay ang access token.",
             "insecureConnectionTitle": "Naka-disable ang pag-verify ng certificate",
             "update": "Update",
             "insecureConnectionUnencrypted": "Ang koneksyon na ito ay hindi naka-encrypt. Ang mga kredensyal ay ipinapadala bilang plain text.",
             "secureConnectionTitle": "Naka-encrypt na koneksyon sa pamamagitan ng {protocol}",
-            "usedNoCap": "ginamit (walang limitasyon ng quota)",
             "usedScanAction": "Kalkulahin ang nagamit na storage",
             "usedScanHint": "Paulit-ulit na ini-scan ang tree para kalkulahin ang nagamit na espasyo. Kasama ang manu-manong kabuuan, ipinapakita ang nagamit/kabuuan/%. Tatakbo kapag hiniling o kapag pinagana ang awtomatikong pag-scan sa naka-save na profile.",
             "usedScanRunning": "Sina-scan ang nagamit na storage...",

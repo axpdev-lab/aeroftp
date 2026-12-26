@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
             "badgeServerCopy": "SERVERKOPIA",
             "serverCopyObjectsProgress": "Objekt: {done}/{total}",
-            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
+            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen.",
+            "resumeOpenServer": "Inte startad: den här överföringen köades från en snabbanslutning till {server}. Anslut dit med samma inloggning och återuppta den sedan.",
+            "resumeServerUnknown": "Inte startad: den här överföringen köades från en snabbanslutning och dess server sparades inte. Starta den igen från filpanelerna.",
+            "restoredRowsRefused": "Överföringar som inte återställts: {count}. Det är inte känt vilken server eller vilket konto de tillhör. Själva återställningen ändrade ingen fil, men en avbruten överföring kan ha lämnat kvar en ofullständig fil: kontrollera det innan du startar dem igen från filpanelerna."
         },
         "settings": {
             "title": "Inställningar",
@@ -1551,6 +1554,7 @@
             "syncing": "Synkroniserar...",
             "syncFiles": "Synkronisera filer",
             "devTools": "AeroTools",
+            "filesInClear": "Den här tjänsten överför filer okrypterade. Slå på ett AeroCrypt- eller Rclone Crypt-overlay för att hålla dem privata: innehållet krypteras på din dator före uppladdning. Overlayet skyddar inte åtkomsttoken.",
             "insecureConnectionTitle": "Certifikatverifiering är inaktiverad",
             "updateAvailable": "Uppdatering tillgänglig",
             "transferQueue": "Överföringskö",
@@ -1562,7 +1566,6 @@
             "update": "Uppdatering",
             "insecureConnectionUnencrypted": "Denna anslutning är inte krypterad. Inloggningsuppgifter skickas som vanlig text.",
             "secureConnectionTitle": "Krypterad anslutning via {protocol}",
-            "usedNoCap": "använt (ingen kvotgräns)",
             "usedScanAction": "Beräkna använd lagring",
             "usedScanHint": "Skannar trädet rekursivt för att beräkna använt utrymme. Tillsammans med en manuell totalsumma visas använt/totalt/%. Körs på begäran eller när den sparade profilen har automatisk skanning aktiverad.",
             "usedScanRunning": "Skannar använd lagring...",
