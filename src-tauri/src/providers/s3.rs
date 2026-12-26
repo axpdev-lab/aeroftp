@@ -1905,6 +1905,7 @@ impl ListedState {
         let tag = tag.trim_matches('"');
         !tag.is_empty()
             && tag == tag_now.trim_matches('"')
+            && self.facts.size.is_some()
             && self.facts.size == now.facts.size
             && date_now <= then
     }
@@ -25067,6 +25068,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_filelu_retry_requires_both_sizes_even_when_both_are_missing() {
+        let listed = |size| ListedState {
+            etag: Some("same".to_string()),
+            facts: ObjectFacts {
+                size,
+                modified: Some(123),
+            },
+        };
+        let missing = listed(None);
+        let empty = listed(Some(0));
+        assert!(!missing.is_copy_or_older(&missing));
+        assert!(!missing.is_copy_or_older(&empty));
+        assert!(!empty.is_copy_or_older(&missing));
+        assert!(empty.is_copy_or_older(&empty));
     }
 
     /// Only the same object, or an older copy of it, is deleted a second time.
