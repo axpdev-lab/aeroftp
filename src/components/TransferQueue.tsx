@@ -26,6 +26,7 @@ import {
     updateTransferStatus,
     cancelTransfer as cancelTransferHelper,
     stopItems as stopItemsHelper,
+    retriedByRetryAll,
     retryAllFailed as retryAllFailedHelper,
     type AddItemOptions,
     type NewQueueItem,
@@ -71,6 +72,11 @@ export interface TransferItem {
      * Not auto-started; user reconnects and retries to re-run via the normal path.
      */
     restored?: boolean;
+    /**
+     * The account that queued it: no other sees it or starts it. `null`
+     * without accounts, `undefined` until the first one is known.
+     */
+    account?: number | null;
 }
 
 interface TransferQueueProps {
@@ -80,6 +86,8 @@ interface TransferQueueProps {
     onStopAll?: () => void;
     onRemoveItem?: (id: string) => void;
     onRetryItem?: (id: string) => void;
+    /** Whether the row has an action to repeat: without one, no Retry is offered. */
+    canRetryItem: (id: string) => boolean;
     onStartItem?: (id: string) => void;
     onStartAll?: () => void;
     isVisible: boolean;
@@ -205,11 +213,11 @@ interface HeaderDropdownProps {
     hasCompleted: boolean;
     hasPending: boolean;
     hasItems: boolean;
-    hasErrors: boolean;
+    hasRetryable: boolean;
     hasStaged: boolean;
 }
 
-const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearCompleted, onStopAll, onStartAll, onRetryAllFailed, hasCompleted, hasPending, hasItems, hasErrors, hasStaged }) => {
+const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearCompleted, onStopAll, onStartAll, onRetryAllFailed, hasCompleted, hasPending, hasItems, hasRetryable, hasStaged }) => {
     const t = useTranslation();
     const [isOpen, setIsOpen] = useState(false);
     const buttonRef = useRef<HTMLButtonElement>(null);
@@ -264,7 +272,7 @@ const HeaderDropdown: React.FC<HeaderDropdownProps> = ({ onClear, onClearComplet
                     style={{ top: pos.top, right: pos.right }}
                 >
                     {onStartAll && menuItem(<Play size={12} />, t('transfer.startAll'), onStartAll, !hasStaged)}
-                    {onRetryAllFailed && menuItem(<RotateCcw size={12} />, t('transfer.retryAllFailed'), onRetryAllFailed, !hasErrors)}
+                    {onRetryAllFailed && menuItem(<RotateCcw size={12} />, t('transfer.retryAllFailed'), onRetryAllFailed, !hasRetryable)}
                     {onClearCompleted && menuItem(<Check size={12} />, t('transfer.clearCompleted'), onClearCompleted, !hasCompleted)}
                     {onStopAll && menuItem(<Square size={12} />, t('transfer.stopAllPending'), onStopAll, !hasPending)}
                     {onClear && menuItem(<Trash2 size={12} />, t('transfer.clearAll'), onClear, !hasItems, 'hover:text-red-300')}
@@ -458,6 +466,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
     onStopAll,
     onRemoveItem,
     onRetryItem,
+    canRetryItem,
     onStartItem,
     onStartAll,
     isVisible,
@@ -683,7 +692,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 hasCompleted={completedCount > 0}
                                 hasPending={transferringCount > 0 || pendingCount > 0}
                                 hasItems={items.length > 0}
-                                hasErrors={errorCount > 0}
+                                hasRetryable={items.some(item => retriedByRetryAll(item, canRetryItem))}
                                 hasStaged={stagedCount > 0}
                             />
                             {/* Last in the row, so the top-right corner means the
@@ -795,7 +804,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 t={t}
                                 onContextMenu={handleContextMenu}
                                 onStartItem={onStartItem}
-                                onRetryItem={onRetryItem}
+                                onRetryItem={canRetryItem(item.id) ? onRetryItem : undefined}
                                 onRemoveItem={onRemoveItem}
                             />
                         );
@@ -823,7 +832,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                     x={contextMenu.x}
                     y={contextMenu.y}
                     item={contextMenu.item}
-                    onRetry={onRetryItem}
+                    onRetry={canRetryItem(contextMenu.item.id) ? onRetryItem : undefined}
                     onRemove={onRemoveItem}
                     onStart={onStartItem}
                     onClose={() => setContextMenu(null)}
@@ -835,6 +844,9 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
 
 // Hook for managing transfer queue
 let transferId = 0;
+
+/** No account has this id: they count from 1. */
+export const ACCOUNT_GONE = -1;
 
 export const useTransferQueue = () => {
     const [items, setItemsState] = useState<TransferItem[]>([]);
@@ -848,9 +860,86 @@ export const useTransferQueue = () => {
         setItemsState(next);
         return next;
     }, []);
+    // The account in the window: `undefined` while it is not known, and then
+    // only the rows queued meanwhile show. They are of the account that comes
+    // next: a transfer of the previous one names it in each row it adds.
+    const [account, setAccountState] = useState<number | null | undefined>(undefined);
+    const accountRef = useRef<number | null | undefined>(undefined);
+    const rowAccountRef = useRef<number | null | undefined>(undefined);
+    // The last account that was known, for Stop while the account is read again.
+    const lastAccountRef = useRef<number | null | undefined>(undefined);
+    // The first account, which took the rows of nobody and takes the late ones.
+    const adoptedByRef = useRef<number | undefined>(undefined);
+    const isMine = (item: TransferItem) => item.account === accountRef.current;
+    /** Whether Stop acts on the row. While the account is read again, as after
+     *  an unlock, what it left running still stops. What an account that is gone
+     *  left running stops from any window: nobody comes back to do it. */
+    const isStoppable = (item: TransferItem) =>
+        isMine(item) || item.account === ACCOUNT_GONE || (accountRef.current === undefined && item.account === lastAccountRef.current);
+    const visibleItems = useMemo(() => items.filter(item => item.account === account), [items, account]);
+
     const [isVisible, setIsVisible] = useState(true);
-    const autoHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const userDismissedRef = useRef(false);
+    // The accounts that got rows while they were not in the window.
+    const newRowsForRef = useRef(new Set<number | null | undefined>());
+    /** New rows open the panel, unless the user closed it: those of the account
+     *  in the window now, those of another one when it comes in. */
+    const showNewRows = (owners: (number | null | undefined)[]) => {
+        if (owners.includes(accountRef.current)) {
+            if (!userDismissedRef.current) setIsVisible(true);
+        }
+        for (const owner of owners) if (owner !== accountRef.current) newRowsForRef.current.add(owner);
+    };
+
+    const setAccount = useCallback((next: number | null | undefined) => {
+        accountRef.current = next;
+        rowAccountRef.current = next;
+        setAccountState(next);
+        if (next === undefined) return;
+        if (next === null) adoptedByRef.current = undefined;
+        else if (lastAccountRef.current === null) adoptedByRef.current = next;
+        if (newRowsForRef.current.delete(next) && !userDismissedRef.current) setIsVisible(true);
+        lastAccountRef.current = next;
+        // Queued before the first account was known: they are its own.
+        setItems(prev => prev.some(item => item.account === undefined)
+            ? prev.map(item => item.account === undefined ? { ...item, account: next } : item)
+            : prev);
+    }, [setItems]);
+
+    /** The first account was created: the rows of nobody are its own. Returns them. */
+    const adoptLocalRows = useCallback((owner: number): string[] => {
+        const adopted = itemsRef.current.filter(item => item.account === null).map(item => item.id);
+        if (lastAccountRef.current === null) {
+            lastAccountRef.current = owner;
+            adoptedByRef.current = owner;
+        }
+        setItems(prev => prev.map(item => item.account === null ? { ...item, account: owner } : item));
+        return adopted;
+    }, [setItems]);
+
+    /** Another account has this id now, as after an import: what the one that is
+     *  gone has running goes on unseen, and its other rows go, which nobody could
+     *  start or discard any more. */
+    const retireRows = useCallback((gone: number) => {
+        newRowsForRef.current.delete(gone);
+        if (adoptedByRef.current === gone) adoptedByRef.current = ACCOUNT_GONE;
+        setItems(prev => prev
+            .filter(item => item.account !== gone || isInterruptibleTransfer(item))
+            .map(item => item.account === gone ? { ...item, account: ACCOUNT_GONE } : item));
+    }, [setItems]);
+
+    // Nor does a batch that started before the first account add rows of nobody:
+    // they go with its other rows, also when another account came in meanwhile.
+    const withAccount = (options?: AddItemOptions): AddItemOptions =>
+        ({ ...options, account: options?.account ?? (options?.account === null ? adoptedByRef.current : undefined) ?? rowAccountRef.current });
+
+    /** Apply `change`, which keeps every row, to the account's rows alone. */
+    const changeMine = (prev: TransferItem[], change: (mine: TransferItem[]) => TransferItem[], mine = isMine) => {
+        const changed = new Map(change(prev.filter(mine)).map(item => [item.id, item]));
+        return prev.map(item => changed.get(item.id) ?? item);
+    };
+
+    const autoHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // Track active count for efficient allCompleted check (avoids .every() on 4000+ items)
     const activeCountRef = useRef(0);
@@ -859,14 +948,14 @@ export const useTransferQueue = () => {
     useEffect(() => {
         // Fast check: count active items only when array changes
         let active = 0;
-        for (const item of items) {
+        for (const item of visibleItems) {
             if (item.status === 'pending' || item.status === 'transferring') {
                 active++;
                 if (active > 0) break; // Early exit: we only need to know if any are active
             }
         }
         activeCountRef.current = active;
-        const allCompleted = items.length > 0 && active === 0;
+        const allCompleted = visibleItems.length > 0 && active === 0;
 
         // Clear any existing timeout
         if (autoHideTimeoutRef.current) {
@@ -888,7 +977,7 @@ export const useTransferQueue = () => {
                 clearTimeout(autoHideTimeoutRef.current);
             }
         };
-    }, [items]);
+    }, [visibleItems]);
 
     const addItem = (
         filename: string,
@@ -898,20 +987,17 @@ export const useTransferQueue = () => {
         options?: AddItemOptions,
     ): string => {
         const id = options?.id ?? `transfer-${++transferId}`;
-        setItems(prev => addItemHelper(prev, id, filename, path, size, type, options));
-        // Only auto-show if user hasn't explicitly closed the panel
-        if (!userDismissedRef.current) {
-            setIsVisible(true);
-        }
+        const owned = withAccount(options);
+        setItems(prev => addItemHelper(prev, id, filename, path, size, type, owned));
+        showNewRows([owned.account]);
         return id;
     };
 
     const addItems = (newItems: NewQueueItem[]): string[] => {
         const ids = newItems.map(item => item.options?.id ?? `transfer-${++transferId}`);
-        setItems(prev => addItemsHelper(prev, newItems.map((item, index) => ({ ...item, id: ids[index] }))));
-        if (!userDismissedRef.current && newItems.length > 0) {
-            setIsVisible(true);
-        }
+        const owned = newItems.map((item, index) => ({ ...item, id: ids[index], options: withAccount(item.options) }));
+        setItems(prev => addItemsHelper(prev, owned));
+        showNewRows(owned.map(item => item.options.account));
         return ids;
     };
 
@@ -924,7 +1010,7 @@ export const useTransferQueue = () => {
     // TQ-3 staging lifecycle: promote every staged entry to pending in
     // current order. Used by the panel-header Start all button.
     const startAll = () => {
-        setItems(prev => startAllHelper(prev));
+        setItems(prev => changeMine(prev, startAllHelper));
     };
 
     // TQ-3 staging lifecycle: reorder a staged entry within the queue. The
@@ -978,27 +1064,44 @@ export const useTransferQueue = () => {
     };
 
     const clear = () => {
-        setItems([]);
+        setItems(prev => prev.filter(item => !isMine(item)));
         setIsVisible(false);
     };
 
     const clearCompleted = () => {
-        setItems(prev => prev.filter(item => item.status !== 'completed'));
+        setItems(prev => prev.filter(item => item.status !== 'completed' || !isMine(item)));
     };
 
     // Soft cancel: stop only pending items, let current transfer finish
     const stopPending = () => {
-        setItems(prev => stopItemsHelper(prev, ['pending'], 'Stopped by user'));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending'], 'Stopped by user'), isStoppable));
     };
 
     // Hard cancel: stop everything including current transfer
     const stopAll = () => {
-        setItems(prev => stopItemsHelper(prev, ['pending', 'transferring'], 'Stopped by user'));
+        setItems(prev => changeMine(prev, mine => stopItemsHelper(mine, ['pending', 'transferring'], 'Stopped by user'), isStoppable));
     };
+
+    /** Whether a row of an account that is not in the window is transferring and
+     *  none of this one: the backend's Stop, which stops whatever runs, would
+     *  stop it. An account that is gone has no say in it. */
+    const onlyOthersTransferNow = () => {
+        const running = itemsRef.current.filter(item => item.status === 'transferring');
+        return running.some(item => !isStoppable(item))
+            && !running.some(item => isStoppable(item) && item.account !== ACCOUNT_GONE);
+    };
+    /** Whether Stop has a row to act on in one of these states. */
+    const canStop = (...states: TransferStatus[]) =>
+        itemsRef.current.some(item => states.includes(item.status) && isStoppable(item));
 
     const removeItem = (id: string) => {
         setItems(prev => prev.filter(item => item.id !== id));
     };
+    /** Whether the row belongs to the account in the window. */
+    const isMineNow = useCallback((id: string) => {
+        const item = itemsRef.current.find(row => row.id === id);
+        return !!item && item.account === accountRef.current;
+    }, []);
     const getItemNow = useCallback((id: string) => itemsRef.current.find(item => item.id === id), []);
 
     const retryItem = (id: string) => {
@@ -1009,31 +1112,32 @@ export const useTransferQueue = () => {
         ));
     };
 
-    // Re-queue all failed items (except user-cancelled): returns IDs for retry callback execution.
+    // Re-queue the failed items that can be repeated (see `retriedByRetryAll`): returns IDs for retry callback execution.
     // Derived from the current queue state ref so synchronous and batched updates stay aligned.
-    const retryAllFailed = (): string[] => {
-        const { next, ids } = retryAllFailedHelper(itemsRef.current);
+    const retryAllFailed = (canRetry: (id: string) => boolean): string[] => {
+        const { next, ids } = retryAllFailedHelper(itemsRef.current.filter(isMine), canRetry);
         if (ids.length === 0) return [];
-        setItems(next);
+        setItems(prev => changeMine(prev, () => next));
         return ids;
     };
 
     // TQ-7c: ids of restored+pending items (for Resume all / banner).
     // Snapshot is taken from current state ref; callers fire retry callbacks after.
-    const getRestoredPendingIds = (): string[] => listRestoredPendingIds(itemsRef.current);
+    const getRestoredPendingIds = (): string[] => listRestoredPendingIds(itemsRef.current.filter(isMine));
 
     // TQ-7c: clear restored badges (hides the startup banner after Resume all).
     const clearRestoredFlags = (ids?: string[]) => {
-        setItems(prev => clearRestoredFlagsHelper(prev, ids));
+        setItems(prev => changeMine(prev, mine => clearRestoredFlagsHelper(mine, ids)));
     };
 
     // TQ-7c: discard restored pending items; returns removed ids for cleanup.
     // Snapshot ids from the state ref so batched updates stay aligned.
     const discardRestored = (): string[] => {
-        const removed = listRestoredPendingIds(itemsRef.current);
-        if (removed.length === 0) return [];
-        setItems(prev => removeRestoredPendingHelper(prev).next);
-        return removed;
+        const { removedIds } = removeRestoredPendingHelper(itemsRef.current.filter(isMine));
+        if (removedIds.length === 0) return [];
+        const removed = new Set(removedIds);
+        setItems(prev => prev.filter(item => !removed.has(item.id)));
+        return removedIds;
     };
 
     // Simple toggle for manual control
@@ -1066,13 +1170,27 @@ export const useTransferQueue = () => {
     // TQ-3: number of staged entries waiting on an explicit Start. Surfaced
     // separately so the panel header can show "{N} staged" without
     // conflating with the active count.
-    const stagedTransferCount = items.reduce(
+    const stagedTransferCount = visibleItems.reduce(
         (n, i) => (i.status === 'staged' ? n + 1 : n),
         0,
     );
 
     return {
+        /** Every row, also of an account that is not in the window: its running
+         *  transfers go on, and its journal keeps them. */
         items,
+        /** The same rows as of this moment, also before the next render. */
+        get itemsNow() { return itemsRef.current; },
+        /** The rows of the account in the window: what is shown. */
+        visibleItems,
+        account,
+        setAccount,
+        adoptLocalRows,
+        retireRows,
+        /** The account a transfer that starts now is for. Read when asked, not
+         *  when this object was made. */
+        get rowAccount() { return rowAccountRef.current; },
+        isMineNow,
         isVisible,
         hasActiveTransfers,
         hasActiveTransfersNow,
@@ -1090,6 +1208,8 @@ export const useTransferQueue = () => {
         clearCompleted,
         stopPending,
         stopAll,
+        onlyOthersTransferNow,
+        canStop,
         removeItem,
         getItemNow,
         retryItem,

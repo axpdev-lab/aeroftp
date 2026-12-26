@@ -31,6 +31,7 @@ import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { formatSize } from '../../utils/formatters';
+import { LeftOutNotice } from '../LeftOutNotice';
 import { groupErrorsByKind, type SyncRunReport } from '../../utils/remoteSyncRunner';
 
 export interface RemoteSyncResultDialogProps {
@@ -42,6 +43,9 @@ export interface RemoteSyncResultDialogProps {
      * the left, so the labels are swapped for directional copy wording.
      */
     localLocal?: boolean;
+    /** What the comparison this run came from left out: the run did not touch
+     *  it, so the result is not shown as a full success. */
+    leftOut?: string[];
     onClose: () => void;
 }
 
@@ -55,6 +59,7 @@ const formatDuration = (ms: number): string => {
 export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
     report,
     localLocal = false,
+    leftOut = [],
     onClose,
 }) => {
     const t = useTranslation();
@@ -72,6 +77,7 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
     if (!report) return null;
 
     const hasErrors = report.errors.length > 0;
+    const incomplete = hasErrors || leftOut.length > 0;
     const grouped = groupErrorsByKind(report.errors);
 
     // Total items acted on this run: files (up/down) + deletions + folders
@@ -91,7 +97,7 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                 filters: [{ name: 'JSON', extensions: ['json'] }],
             });
             if (filePath) {
-                await writeTextFile(filePath, JSON.stringify(report, null, 2));
+                await writeTextFile(filePath, JSON.stringify(leftOut.length > 0 ? { ...report, leftOut } : report, null, 2));
             }
         } catch {
             /* dialog cancelled or write error */
@@ -167,12 +173,12 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                 <div className="px-4 py-3 space-y-3 text-sm overflow-y-auto">
                     <div
                         className={`flex items-center gap-2 rounded-md px-3 py-2 text-[13px] font-medium ${
-                            hasErrors
+                            incomplete
                                 ? 'bg-amber-50 text-amber-900 dark:bg-amber-900/30 dark:text-amber-100'
                                 : 'bg-emerald-50 text-emerald-900 dark:bg-emerald-900/30 dark:text-emerald-100'
                         }`}
                     >
-                        {hasErrors ? (
+                        {incomplete ? (
                             <AlertTriangle size={16} className="shrink-0" />
                         ) : (
                             <CheckCircle2 size={16} className="shrink-0" />
@@ -180,7 +186,7 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                         <span>
                             {hasErrors
                                 ? t('syncPanel.reportPartial')
-                                : t('syncPanel.reportSuccess')}
+                                : t(incomplete ? 'transfer.completed' : 'syncPanel.reportSuccess')}
                             {totalItems > 0 && (
                                 <span className="opacity-80">
                                     {' · '}
@@ -189,6 +195,8 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                             )}
                         </span>
                     </div>
+
+                    <LeftOutNotice paths={leftOut} />
 
                     {visibleStats.length > 0 && (
                         <div className="grid grid-cols-2 gap-2">

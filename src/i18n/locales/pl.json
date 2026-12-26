@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Połącz z „{name}” i wznów transfery ({count})?",
             "badgeServerCopy": "KOPIA NA SERWERZE",
             "serverCopyObjectsProgress": "Obiekty: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie."
+            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie.",
+            "resumeOpenServer": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia z {server}. Połącz się tam, używając tych samych danych logowania, a następnie go wznów.",
+            "resumeServerUnknown": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia, a jego serwer nie został zapisany. Uruchom go ponownie z paneli plików.",
+            "restoredRowsRefused": "Transfery, które nie zostały przywrócone: {count}. Nie wiadomo, do którego serwera lub konta należą. Samo przywracanie nie zmieniło żadnego pliku, ale przerwany transfer mógł pozostawić niekompletny plik: sprawdź to, zanim uruchomisz je ponownie z paneli plików."
         },
         "settings": {
             "title": "Ustawienia",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asystent AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ta usługa przesyła pliki bez szyfrowania. Aby zachować ich prywatność, włącz nakładkę AeroCrypt lub Rclone Crypt: zawartość jest szyfrowana na Twoim komputerze przed wysłaniem. Nakładka nie chroni tokenu dostępu.",
             "insecureConnectionTitle": "Weryfikacja certyfikatów jest wyłączona",
             "update": "Aktualizacja",
             "insecureConnectionUnencrypted": "To połączenie nie jest szyfrowane. Dane logowania są wysyłane jako zwykły tekst.",
             "secureConnectionTitle": "Szyfrowane połączenie przez {protocol}",
-            "usedNoCap": "wykorzystane (bez limitu)",
             "usedScanAction": "Oblicz zajęte miejsce",
             "usedScanHint": "Rekurencyjnie przeskanuj drzewo, aby obliczyć zajęte miejsce. W połączeniu z ręczną pojemnością całkowitą pokazuje zajęte/łącznie/%. Uruchamia się na żądanie albo gdy zapisany profil ma włączone automatyczne skanowanie.",
             "usedScanRunning": "Skanowanie zajętego miejsca...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} godzina",
             "intervalHoursMany": "{count} godz.",
             "resumeNeedsCompare": "Nie można bezpiecznie wznowić tej przerwanej synchronizacji. Przed synchronizacją wykonaj nowe porównanie.",
-            "planStaleAfterBatch": "Po obliczeniu tego planu zakończyła się inna operacja na plikach. Przed synchronizacją wykonaj nowe porównanie."
+            "planStaleAfterBatch": "Po obliczeniu tego planu zakończyła się inna operacja na plikach. Przed synchronizacją wykonaj nowe porównanie.",
+            "leftOut": "Niezsynchronizowane, pozostawione bez zmian po obu stronach: {count}. Każdy element to dowiązanie symboliczne, ścieżka, której nie udało się odczytać, lub nazwa, która występuje na serwerze więcej niż raz."
         },
         "ui": {
             "syncing": "Synchronizacja...",

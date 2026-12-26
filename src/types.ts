@@ -4,6 +4,16 @@
 import { canonicalPresetId } from './providers/connectionManifest';
 import { maskCredential } from './utils/maskCredential';
 
+/**
+ * What the server said about its quota the last time it was asked, cached on
+ * the profile. `unsupported` is an answer: this server has no quota to give.
+ * A failed request is not an answer and never writes this.
+ */
+export interface QuotaAnswer {
+  state: "reported" | "unsupported";
+  checked_at: string;
+}
+
 // Remote file from FTP server
 export interface RemoteFile {
   name: string;
@@ -264,11 +274,27 @@ export const isNativeApiProtocol = (protocol?: string | null): boolean => {
   return !!protocol && NATIVE_API_PROTOCOLS.has(protocol);
 };
 
+const NATIVE_API_WITHOUT_QUOTA: ReadonlySet<string> = new Set(["azure", "immich", "github", "gitlab"]);
+
+/** The host an address reaches. A path or a query can name any other one. */
+const hostOf = (address?: string | null): string => {
+  const written = (address ?? "").trim();
+  try {
+    return new URL(written.includes("://") ? written : `https://${written}`).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+};
+
 // True when the backend reports its own real storage quota, so the
 // manual total-storage override and the recursive used-storage scan are
 // pointless noise and must be hidden in the connection form.
 //
-//  - Native-API providers always report quota from their account API.
+//  - Native-API providers report quota from their account API, except the
+//    ones in NATIVE_API_WITHOUT_QUOTA: nothing to read there, so the manual
+//    cap is the only total they can have.
+//  - Swift is a protocol, not a service: only Blomp is known to send its
+//    quota. Any other server may leave it out, so it keeps the cap.
 //  - Koofr and OpenDrive are special even over WebDAV: their DAV servers
 //    return 0 for the RFC 4331 quota properties, so the backend fetches
 //    the real quota from the provider REST API instead (webdav.rs
@@ -296,18 +322,21 @@ export const providerServesQuota = (
   // MTP portable devices report real storage free/total from the device; the
   // manual cap and used-scan checkbox are noise on that form (live-test LT7).
   if (protocol === "mtp") return true;
-  if (isNativeApiProtocol(protocol)) return true;
+  if (protocol === "swift") {
+    return server ? hostOf(server) === "authenticate.blomp.com" : providerId === "blomp";
+  }
+  if (isNativeApiProtocol(protocol)) return !NATIVE_API_WITHOUT_QUOTA.has(protocol as string);
   if (protocol === "webdav") {
-    const host = (server || "").toLowerCase();
+    const host = hostOf(server);
     if (providerId === "megacmd" || providerId === "megacmd-webdav") return true;
-    if (providerId === "koofr" || host.includes("koofr")) return true;
+    if (providerId === "koofr" || host === "app.koofr.net") return true;
     if (
       providerId === "opendrive-webdav" ||
-      host.includes("webdav.opendrive.com")
+      host === "webdav.opendrive.com"
     ) {
       return true;
     }
-    if (providerId === "yandexdisk-webdav" || host.includes("webdav.yandex")) {
+    if (providerId === "yandexdisk-webdav" || host.startsWith("webdav.yandex.")) {
       return true;
     }
   }
@@ -336,8 +365,6 @@ export const supportsStorageQuota = (type: ProviderType): boolean => {
     "koofr",
     "opendrive",
     "yandexdisk",
-    "github",
-    "gitlab",
     "swift",
     "cloudinary",
     "backblaze",
@@ -900,6 +927,9 @@ export interface ServerProfile {
     // (#270 c.17207733). Undefined when unknown/unsupported.
     versioningBytes?: number;
   };
+  // What the server said about its quota the last time it was asked: without
+  // it, "never asked" and "has none" look alike once `lastQuota` is empty.
+  lastQuotaStatus?: QuotaAnswer;
   // What the bucket said about its own default server-side encryption, cached
   // after a successful connection so the card can draw without a live
   // connection, exactly as `lastQuota` is. Native B2 only: it is the one road
@@ -1193,6 +1223,8 @@ export interface CompareReport {
   differences: FileComparison[];
   summary: CompareSummary;
   modify_window: ModifyWindow;
+  /** Links and unreadable paths no row covers; absent when there are none. */
+  left_out?: string[];
 }
 
 export type ConflictStrategy =
@@ -1660,6 +1692,8 @@ export interface SyncJournalEntry {
   local_modified?: string | null;
   /** When an upload ended, for the same reason: the index dates it with this. */
   uploaded_at?: string | null;
+  /** What the compare saw where this entry writes on this computer (no size: no file). Absent in older journals. `foundAs`: it was found there spelled this way. */
+  seen_destination?: { size: number | null; modifiedMs: number | null; foundAs?: string } | null;
 }
 
 export interface SyncJournal {
@@ -1682,6 +1716,8 @@ export interface SyncJournal {
   ec_max_file_size?: number | null;
   remote_dirs?: string[];
   local_dirs?: string[];
+  /** What the comparison left out (`CompareResult.leftOut`), for the result of a resumed run. Absent in older journals. */
+  left_out?: string[];
   direction: SyncDirection;
   retry_policy: RetryPolicy;
   verify_policy: VerifyPolicy;

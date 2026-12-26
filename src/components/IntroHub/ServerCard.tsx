@@ -1,7 +1,7 @@
 import { TID } from '../../utils/testIds';
 import * as React from 'react';
 import { Edit2, Trash2, Copy, Loader2, Star, Heart, Clock, Lock, Check, X, ArrowUpRight, ArrowDownLeft, AlertTriangle, Users, RefreshCw, Wifi, Smartphone } from 'lucide-react';
-import { ServerProfile, ProviderType, getProtocolClass, isSshProtocol, getE2EBits, profileHasQuota, resolveEffectiveQuota, effectiveManualCap, getServerCryptOverlay } from '../../types';
+import { ServerProfile, ProviderType, getProtocolClass, isSshProtocol, getE2EBits, getServerCryptOverlay } from '../../types';
 import { bucketEncryptionBadge } from '../../utils/bucketEncryptionBadge';
 import { isOcsBadgeProvider } from '../../utils/serverBadgeSort';
 import type { PeerDriveState } from '../../hooks/usePeerDriveStates';
@@ -17,6 +17,7 @@ import { useCardLayout } from '../../hooks/useCardLayout';
 import { useFavoriteMarker } from '../../hooks/useFavoriteMarker';
 import { useIntroHubIconSize } from '../../hooks/useIntroHubIconSize';
 import { formatBytes } from '../../utils/formatters';
+import { quotaView } from '../../utils/quotaView';
 import { connectionSecurity } from '../../utils/connectionSecurity';
 import {
     DEFAULT_THRESHOLDS,
@@ -27,40 +28,18 @@ import {
 } from '../../hooks/useStorageThresholds';
 import { HealthRadial } from './HealthRadial';
 
-/** Compact storage usage bar for the detailed card layout footer. Reads from
- *  `server.lastQuota` (cached on the last successful connection). Returns
- *  null when no quota is cached: caller decides whether to render an empty
- *  slot. Many providers (S3, raw FTP/SFTP, WebDAV without quota support)
- *  never produce one, and a "- / -" placeholder is just visual noise. */
-function StorageUsageBar({
-    quota,
-    supported,
-    thresholds,
-    manualTotal,
-}: {
-    quota: ServerProfile['lastQuota'] | undefined;
-    supported: boolean;
-    thresholds: StorageThresholds;
-    manualTotal?: number;
-}) {
+/** Compact storage usage bar for the detailed card layout footer. Draws what
+ *  {@link quotaView} reads from the profile's cached quota, and nothing at all
+ *  for a backend without one: a "- / -" placeholder is just visual noise. */
+function StorageUsageBar({ server, thresholds }: { server: ServerProfile; thresholds: StorageThresholds }) {
     const t = useTranslation();
-    // Apply the item 4a precedence (a user-set manual cap is a TRUE
-    // override) here too, so the card stays consistent with the StatusBar
-    // even when the cached lastQuota was persisted with total:0: e.g. a
-    // scan that ran before the manual cap was set, or that was persisted
-    // against a duplicate profile that lacked options.manualTotalBytes.
-    // Without this the card showed "X / ∞" while the StatusBar correctly
-    // showed "X / 80 GB".
+    const quota = server.lastQuota;
+    const view = quotaView(server);
     const filesSuffix = quota?.fileCount != null ? ` · ${t('browser.fileCount', { count: quota.fileCount })}` : '';
-    const rawUsed = quota?.used && quota.used > 0 ? quota.used : 0;
-    const rawTotal = quota?.total && quota.total > 0 ? quota.total : 0;
-    const eff = resolveEffectiveQuota(rawUsed, rawTotal, manualTotal);
-    const usedKnown = !!quota && quota.used > 0;
 
-    // Nothing cached and no cap configured: faint placeholder for
-    // quota-capable providers, nothing for the rest.
-    if (!usedKnown && eff.total <= 0) {
-        if (!supported) return null;
+    if (view.kind === 'none') return null;
+    // Never asked: a faint placeholder that says to connect once.
+    if (view.kind === 'ask') {
         const title = t('introHub.storageQuotaUnavailable');
         return (
             <div className="leading-tight opacity-60" title={title} aria-label={title}>
@@ -71,38 +50,31 @@ function StorageUsageBar({
             </div>
         );
     }
-    // A cap exists (manual or API) but `used` has not been scanned yet:
-    // show "- / cap" so the slot is informative instead of blank.
-    if (!usedKnown && eff.total > 0) {
-        const title = `${t('introHub.storageUsedOf', { used: '-', total: formatBytes(eff.total) })}`;
+    // A cap exists (manual or API) but `used` is not known: show "- / cap" so
+    // the slot is informative instead of blank.
+    if (view.kind === 'cap') {
+        const title = `${t('introHub.storageUsedOf', { used: '-', total: formatBytes(view.total) })}`;
         return (
             <div className="leading-tight" title={title}>
                 <div className="flex items-center justify-between text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">
-                    <span className="truncate">- / {formatBytes(eff.total)}</span>
+                    <span className="truncate">- / {formatBytes(view.total)}</span>
                     <span className="shrink-0 ml-1 tabular-nums text-gray-400">-</span>
                 </div>
                 <div className="h-1 mt-1 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden" />
             </div>
         );
     }
-    // `used` known but no cap at all (no API total, no manual): presence
-    // indicator with a filled emerald bar, "X / ∞". Hiding the slot would
-    // look like a fetch failure on providers that just don't have a cap.
-    if (eff.total <= 0) {
-        const title = `${t('introHub.storageNoCapReported', { used: formatBytes(eff.used) })}${filesSuffix}`;
+    // `used` known but no total: the figure alone. A missing total can mean
+    // unlimited, unknown or not sent, so neither "∞" nor a bar is drawn.
+    if (view.kind === 'used') {
+        const title = `${t('introHub.storageNoCapReported', { used: formatBytes(view.used) })}${filesSuffix}`;
         return (
             <div className="leading-tight" title={title} aria-label={title}>
-                <div className="flex items-center justify-between text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">
-                    <span className="truncate">{formatBytes(eff.used)}</span>
-                    <span className="shrink-0 ml-1 tabular-nums text-gray-400">∞</span>
-                </div>
-                <div className="h-1 mt-1 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
-                    <div className="h-full w-full rounded-full bg-emerald-500/60" />
-                </div>
+                <div className="truncate text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">{formatBytes(view.used)}</div>
             </div>
         );
     }
-    const { used, total } = eff;
+    const { used, total } = view;
     const { tone, pct } = getStorageTone(used, total, thresholds);
     const pctClamped = pct === null ? 0 : Math.max(0, Math.min(100, pct));
     const pctLabel = pct === null ? '-' : pct >= 10 ? `${Math.round(pct)}` : `${Math.round(pct * 10) / 10}`;
@@ -630,7 +602,6 @@ export const ServerCard = React.memo(function ServerCard({
             + (onRetryHealth ? ` · ${t('introHub.health.clickToRetry')}` : '')
         : undefined;
     const handleRetry = onRetryHealth ? () => onRetryHealth(server) : undefined;
-    const quotaSupported = profileHasQuota(server);
     const timeAgo = getTimeAgo(t, server.lastConnected);
     // #180 / 4486730822: standalone connect-failure marker. Separate signal
     // from health (which is a reachability probe); never share the glyph
@@ -845,7 +816,7 @@ export const ServerCard = React.memo(function ServerCard({
             {cardLayout === 'detailed' && (
                 <div className="mt-2.5 pt-2 border-t border-gray-100 dark:border-gray-700/60 grid grid-cols-[1fr_auto] items-center gap-2 min-h-[20px]">
                     <div className="min-w-0">
-                        <StorageUsageBar quota={server.lastQuota} supported={quotaSupported} thresholds={thresholds} manualTotal={effectiveManualCap(server.options?.manualTotalBytes, server.protocol, server.providerId, server.host, server.options)} />
+                        <StorageUsageBar server={server} thresholds={thresholds} />
                     </div>
                     <div className="shrink-0 text-gray-300 dark:text-gray-600">
                         {isMtpDevice ? (

@@ -89,6 +89,17 @@ fn redacted_bulk_results(results: Vec<SyncBulkResult>) -> Vec<SyncBulkResult> {
     results
         .into_iter()
         .map(|result| match result {
+            // Our own refusal, by its fixed text: the page shows why.
+            SyncBulkResult::Failed { message }
+                if message == crate::providers::seen_local::CHANGED =>
+            {
+                SyncBulkResult::Failed {
+                    message: crate::sync::ipc_error_render(
+                        "provider_sync_transfer_bulk",
+                        &crate::sync::IpcError::Marker(crate::providers::seen_local::MARKER),
+                    ),
+                }
+            }
             SyncBulkResult::Failed { message } => SyncBulkResult::Failed {
                 message: crate::sync::ipc_error_message("provider_sync_transfer_bulk", &message),
             },
@@ -275,6 +286,7 @@ mod tests {
                 remote_path: format!("/r/{name}"),
                 size: 4,
                 modified: None,
+                seen_local: None,
             })
             .collect()
     }

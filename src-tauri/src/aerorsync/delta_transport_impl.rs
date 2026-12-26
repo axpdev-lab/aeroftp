@@ -88,7 +88,7 @@ use crate::aerorsync::streaming_writer::{StreamingAtomicWriter, WriteAtomicError
 // makes its link under a name of its own.
 #[cfg(unix)]
 use crate::aerorsync::streaming_writer::{
-    remove_temp_unless_live, temp_path_for, temp_sibling, TEMP_SUFFIX,
+    publish_through_gate, remove_temp_unless_live, temp_path_for, temp_sibling, TEMP_SUFFIX,
 };
 use crate::aerorsync::transport::{
     CancelHandle, RawRemoteShellTransport, RemoteShellTransport, TransportProbe,
@@ -1122,7 +1122,10 @@ where
             );
         }
         between().await;
-        if let Err(e) = fs::rename(&temp_path, local_path).await {
+        let (from, to) = (temp_path.clone(), local_path.to_path_buf());
+        let published =
+            publish_through_gate(&temp_path, local_path, || std::fs::rename(from, to)).await;
+        if let Err(e) = published {
             let _ = fs::remove_file(&temp_path).await;
             return Err(TransferError::Hard {
                 detail: format!(

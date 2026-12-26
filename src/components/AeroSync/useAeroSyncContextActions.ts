@@ -58,11 +58,12 @@ export function useAeroSyncContextActions(
     const narrowComparison = useCallback(async (userExcludes: string[], backupDir: string) => {
         const result = context?.compareResult;
         if (!result) return;
+        const named = result.leftOut ?? [];
         const request = ++narrowRequest.current;
         const sequence = compareSequence.current;
         const current = () => request === narrowRequest.current && sequence === compareSequence.current;
         try {
-            const leftOut = await invoke<boolean[]>('compare_paths_left_out', {
+            const hidden = await invoke<boolean[]>('compare_paths_left_out', {
                 options: aeroSyncCompareOptions(userExcludes, backupDir),
                 paths: result.entries.map((entry) => {
                     const path = entry.relativePath ?? entry.name;
@@ -71,12 +72,14 @@ export function useAeroSyncContextActions(
                         remote_path: entry.rightRelativePath ?? path,
                         is_dir: !!(entry.leftIsDir || entry.rightIsDir),
                     };
-                }),
+                }).concat(named.map(path => ({ local_path: path, remote_path: path, is_dir: false }))),
             });
             if (!current()) return;
+            const leftOut = named.filter((_, index) => !hidden[result.entries.length + index]);
+            const narrowed = withoutEntries(result, hidden.slice(0, result.entries.length));
             setState(previous => previous?.context.compareResult === result
                 ? { ...previous, context: { ...previous.context,
-                    compareResult: withoutEntries(result, leftOut),
+                    compareResult: named.length > 0 ? { ...narrowed, leftOut } : narrowed,
                     compareExcludes: userExcludes,
                     compareBackupDir: backupDir,
                     compareNarrowed: true,

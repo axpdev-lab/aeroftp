@@ -25,11 +25,16 @@ const SYNCED_AT: i64 = 1_700_000_000;
 
 #[derive(Default)]
 struct RemoteState {
+    /// A listing names the folders too.
+    lists_dirs: bool,
     /// The folders a listing names; the other `dirs` can only be entered.
     listed_dirs: BTreeSet<String>,
     /// Path -> (bytes, mtime in Unix seconds).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     cwd: String,
+    /// Path -> the source time an S3 object was sent with: `stat` gives it as
+    /// the file's time and keeps the listed one, in `files`, in the metadata.
+    source_times: BTreeMap<String, i64>,
     dirs: BTreeSet<String>,
     /// The server's clock: each upload is stamped with the next tick.
     clock: i64,
@@ -51,6 +56,13 @@ struct RemoteState {
     stats: Vec<String>,
     on_stat: Option<Box<dyn FnOnce() + Send>>,
     lists: usize,
+    /// What the server claims to be; SFTP when unset.
+    kind: Option<ProviderType>,
+    /// Paths the server holds two objects at: `list` gives both, each with its
+    /// id, and every other call reaches one.
+    twice: BTreeSet<String>,
+    /// Folders in `dirs` that are links on the server.
+    links: BTreeSet<String>,
     uploads: Vec<String>,
     downloads: Vec<String>,
     deletes: Vec<String>,
@@ -109,7 +121,7 @@ impl StorageProvider for MemRemote {
         self
     }
     fn provider_type(&self) -> ProviderType {
-        ProviderType::Sftp
+        self.state().kind.unwrap_or(ProviderType::Sftp)
     }
     fn display_name(&self) -> String {
         "memory".to_string()
@@ -136,12 +148,30 @@ impl StorageProvider for MemRemote {
         let path = if path == "." {
             state.cwd.as_str()
         } else {
-            path
+            path.trim_end_matches('/')
         };
+        let folders = state
+            .dirs
+            .iter()
+            .filter(|p| state.lists_dirs && !p.is_empty() && parent_of(p) == path)
+            .map(|p| RemoteEntry::directory(p.rsplit('/').next().unwrap().to_string(), p.clone()));
+        let copies = state
+            .twice
+            .iter()
+            .filter(|p| parent_of(p) == path)
+            .flat_map(|p| [(p, "copy-1"), (p, "copy-2")])
+            .map(|(p, id)| {
+                crate::sync_core::scan::tests::listed_with_id(
+                    p,
+                    state.dirs.contains(p),
+                    1,
+                    ("id", id),
+                )
+            });
         let entries = state
             .files
             .iter()
-            .filter(|(p, _)| parent_of(p) == path)
+            .filter(|(p, _)| parent_of(p) == path && !state.twice.contains(*p))
             .map(|(p, (bytes, mtime))| {
                 let mut entry = RemoteEntry::file(
                     p.rsplit('/').next().unwrap().to_string(),
@@ -152,6 +182,8 @@ impl StorageProvider for MemRemote {
                     .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string());
                 entry
             })
+            .chain(copies)
+            .chain(folders)
             .chain(
                 state
                     .listed_dirs
@@ -170,6 +202,7 @@ impl StorageProvider for MemRemote {
     }
     async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
         let mut state = self.state();
+        let path = path.trim_end_matches('/');
         if state.dirs.contains(path) {
             state.cwd = path.to_string();
             Ok(())
@@ -314,11 +347,23 @@ impl StorageProvider for MemRemote {
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
         if let Some((bytes, mtime)) = state.files.get(path) {
             let mut entry = RemoteEntry::file(name, path.to_string(), bytes.len() as u64);
-            entry.modified = DateTime::<Utc>::from_timestamp(*mtime, 0)
-                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string());
+            let text = |secs: i64| {
+                DateTime::<Utc>::from_timestamp(secs, 0)
+                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+            };
+            entry.modified = text(*mtime);
+            if let Some(source) = state.source_times.get(path) {
+                entry.metadata.extend(
+                    text(*mtime)
+                        .map(|listed| (crate::providers::s3::LISTED_TIME_KEY.to_string(), listed)),
+                );
+                entry.modified = text(*source);
+            }
             Ok(entry)
         } else if state.dirs.contains(path) {
-            Ok(RemoteEntry::directory(name, path.to_string()))
+            let mut entry = RemoteEntry::directory(name, path.to_string());
+            entry.is_symlink = state.links.contains(path);
+            Ok(entry)
         } else {
             Err(not_found(path))
         }
@@ -2597,6 +2642,227 @@ async fn filen_bridge_incremental_folder_is_not_probed_as_an_object() {
         .await;
     assert!(outcome.is_ok(), "{outcome:?}");
     assert!(remote.state().readiness_calls.is_empty());
+}
+
+/// What a pass between two full scans leaves out loses its green emblem, with
+/// all that is in it, and what the last full scan left out keeps none.
+#[test]
+fn the_emblem_follows_what_a_pass_leaves_out() {
+    run_with_isolated_sync_index(|| async {
+        use crate::sync_badge::{set_left_out, status_for_test, track_sync_root_for_test};
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            pair_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        {
+            let mut state = remote.state();
+            state.kind = Some(ProviderType::GoogleDrive);
+            state.dirs.insert("/remote/album".into());
+            state.twice.insert("/remote/album".into());
+        }
+        std::fs::create_dir(root.path().join("album")).unwrap();
+        for name in ["album/new.jpg", "album/old.jpg", "single.txt"] {
+            std::fs::write(root.path().join(name), name).unwrap();
+        }
+        track_sync_root_for_test(root.path());
+        let id = config.pair_id.as_deref();
+        set_left_out(id, root.path(), ["earlier"].into_iter());
+        let status = |path: &str| status_for_test(&root.path().join(path));
+        assert_eq!(status("album/old.jpg"), "OK", "setup");
+
+        let index = empty_index(&config);
+        let changed = ["album/new.jpg", "single.txt"];
+        let (run, _) = execute(
+            &config,
+            work(prep(&config, &index, &changed)),
+            &mut remote,
+            None,
+        )
+        .await;
+        let (result, _) = done(run);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(remote.state().uploads, ["/remote/single.txt"]);
+        for path in ["album", "album/old.jpg", "earlier"] {
+            assert_eq!(status(path), "IGNORE", "{path}");
+        }
+        assert_eq!(status(""), "NOP", "the folder around them");
+        assert_eq!(status("single.txt"), "OK");
+        set_left_out(id, root.path(), std::iter::empty());
+        assert_eq!(status("album"), "OK", "a full scan found it whole");
+    });
+}
+
+/// Requested 160, between two full scans: an edit, a deletion, a rename or a
+/// new file at a path the server holds twice reaches neither copy. The path is
+/// named as left out, its baseline stays for the next full scan, and the rest
+/// of the pass goes on.
+#[tokio::test]
+async fn a_path_the_server_holds_twice_is_left_to_the_user() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    for key in ["edited.txt", "deleted.txt", "old.txt"] {
+        synced(&mut index, &remote, root.path(), key, b"synced");
+        remote.state().twice.insert(format!("/remote/{key}"));
+    }
+    {
+        let mut state = remote.state();
+        state.kind = Some(ProviderType::GoogleDrive);
+        state.dirs.insert("/remote/album".into());
+        state.twice.insert("/remote/album".into());
+    }
+    let before = index.clone();
+    std::fs::write(root.path().join("edited.txt"), b"edited here").unwrap();
+    std::fs::remove_file(root.path().join("deleted.txt")).unwrap();
+    std::fs::rename(root.path().join("old.txt"), root.path().join("new.txt")).unwrap();
+    std::fs::create_dir_all(root.path().join("album")).unwrap();
+    std::fs::write(root.path().join("album/photo.jpg"), b"photo").unwrap();
+    std::fs::write(root.path().join("single.txt"), b"single").unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &[
+                "edited.txt",
+                "deleted.txt",
+                "old.txt",
+                "new.txt",
+                "album/photo.jpg",
+                "single.txt",
+            ],
+            &[("old.txt", "new.txt")],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, saved) = svc
+        .execute_incremental(&mut remote, work(prep), None)
+        .await
+        .expect("the pass runs");
+    // What the user has to settle keeps the folder from reading as synced.
+    assert!(svc.take_pending_reconciliation());
+    let (result, failed) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(failed.is_empty());
+    let named: Vec<&str> = result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(named, ["album", "deleted.txt", "edited.txt", "old.txt"]);
+    let state = remote.state();
+    assert_eq!(state.deletes, Vec::<String>::new());
+    assert_eq!(state.renames, Vec::<(String, String)>::new());
+    let mut sent = state.uploads.clone();
+    sent.sort();
+    assert_eq!(sent, ["/remote/new.txt", "/remote/single.txt"]);
+    for key in ["edited.txt", "deleted.txt", "old.txt"] {
+        let entry = |index: &SyncIndex| {
+            let entry = &index.files[key];
+            (entry.size, entry.modified)
+        };
+        assert_eq!(entry(&saved), entry(&before), "{key}");
+    }
+}
+
+/// Between two full scans, a change under a folder that is a link on the
+/// server does not go through it: no upload, deletion or rename there, the link
+/// is named as left out, its baseline stays, and the rest of the pass goes on.
+#[tokio::test]
+async fn a_change_under_a_folder_link_on_the_server_stays_here() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    for key in ["linked/edited", "linked/deleted", "linked/old", "moved.txt"] {
+        synced(&mut index, &remote, root.path(), key, b"synced");
+    }
+    {
+        let mut state = remote.state();
+        for link in ["/remote/linked", "/remote/alone"] {
+            state.dirs.insert(link.into());
+            state.links.insert(link.into());
+        }
+        state.dirs.insert("/remote/real".into());
+    }
+    let before = index.clone();
+    let path = |name: &str| root.path().join(name);
+    std::fs::write(path("linked/edited"), b"edited here").unwrap();
+    std::fs::remove_file(path("linked/deleted")).unwrap();
+    std::fs::rename(path("linked/old"), path("linked/new")).unwrap();
+    std::fs::rename(path("moved.txt"), path("linked/moved.txt")).unwrap();
+    std::fs::create_dir(path("alone")).unwrap();
+    std::fs::create_dir(path("real")).unwrap();
+    std::fs::write(path("real/sent.txt"), b"sent").unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &[
+                "linked/edited",
+                "linked/deleted",
+                "linked/old",
+                "linked/new",
+                "moved.txt",
+                "linked/moved.txt",
+                "alone",
+                "real/sent.txt",
+            ],
+            &[
+                ("linked/old", "linked/new"),
+                ("moved.txt", "linked/moved.txt"),
+            ],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, saved) = svc
+        .execute_incremental(&mut remote, work(prep), None)
+        .await
+        .expect("the pass runs");
+    // What was left out keeps the folder from being certified as synced.
+    assert!(svc.take_pending_reconciliation());
+    let (result, failed) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(failed.is_empty());
+    let named: Vec<&str> = result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(named, ["alone", "linked"]);
+    let state = remote.state();
+    assert_eq!(state.renames, Vec::<(String, String)>::new());
+    assert_eq!(state.uploads, ["/remote/real/sent.txt"]);
+    assert!(
+        state
+            .deletes
+            .iter()
+            .all(|p| !p.starts_with("/remote/linked/")),
+        "{:?}",
+        state.deletes
+    );
+    for key in ["linked/edited", "linked/deleted", "linked/old"] {
+        assert_eq!(state.files[&format!("/remote/{key}")].0, b"synced", "{key}");
+        let entry = |index: &SyncIndex| {
+            let entry = &index.files[key];
+            (entry.size, entry.modified)
+        };
+        assert_eq!(entry(&saved), entry(&before), "{key}");
+    }
 }
 
 /// A remote that cannot rename gets the full sync's answer: the old copy
@@ -7594,4 +7860,223 @@ async fn a_stop_holds_back_the_deletes_of_a_watcher_pass() {
         assert_eq!(remote.state().files.len(), 1 + usize::from(stopped));
         assert_eq!(saved.files.contains_key("off.txt"), stopped);
     }
+}
+
+/// An S3 pair with `doc.txt` and `keep.txt`, both sent with `source` as their
+/// time and in the baseline at `SYNCED_AT`. The listing gives `listed`.
+fn s3_pair(config: &CloudConfig, source: i64, listed: i64) -> (MemRemote, SyncIndex) {
+    let remote = MemRemote::new();
+    let mut index = empty_index(config);
+    for key in ["doc.txt", "keep.txt"] {
+        synced(&mut index, &remote, &config.local_folder, key, b"v1");
+        let path = format!("/remote/{key}");
+        remote.put(&path, b"v1", listed);
+        remote.state().source_times.insert(path, source);
+    }
+    remote.state().kind = Some(ProviderType::S3);
+    (remote, index)
+}
+
+/// The full scan stamps a file it downloads with the listed time. `stat` gives
+/// the time the object was sent with, which is no change on the server.
+#[tokio::test]
+async fn an_edit_of_a_file_downloaded_from_s3_is_sent() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let (mut remote, index) = s3_pair(&config, SYNCED_AT - 5_000, SYNCED_AT);
+    std::fs::write(root.path().join("doc.txt"), b"edited here").unwrap();
+
+    let plan = work(prep(&config, &index, &["doc.txt"]));
+    let (run, _) = execute(&config, plan, &mut remote, None).await;
+    let (result, _) = done(run);
+    assert_eq!((result.uploaded, result.conflicts), (1, 0));
+    assert_eq!(remote.state().files["/remote/doc.txt"].0, b"edited here");
+}
+
+#[tokio::test]
+async fn a_file_downloaded_from_s3_and_deleted_here_is_deleted_there() {
+    for direction in [
+        CompareDirection::Bidirectional,
+        CompareDirection::LocalToRemote,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            sync_direction: direction,
+            preserve_remote_deletes: false,
+            ..pair(root.path())
+        };
+        let (mut remote, index) = s3_pair(&config, SYNCED_AT - 5_000, SYNCED_AT);
+        std::fs::remove_file(root.path().join("doc.txt")).unwrap();
+
+        let plan = work(prep(&config, &index, &["doc.txt"]));
+        let (run, saved) = execute(&config, plan, &mut remote, None).await;
+        let (result, _) = done(run);
+        assert!(result.errors.is_empty(), "{direction:?}");
+        assert_eq!(remote.state().deletes, ["/remote/doc.txt"], "{direction:?}");
+        assert!(!root.path().join("doc.txt").exists(), "{direction:?}");
+        assert!(!saved.files.contains_key("doc.txt"), "{direction:?}");
+    }
+}
+
+/// The baseline of our own upload holds the time it was sent with. The server
+/// stamped that upload by a clock 10 s ahead, past the end of the upload.
+#[tokio::test]
+async fn an_edit_after_our_upload_to_s3_is_sent_whatever_the_server_clock() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let (mut remote, mut index) = s3_pair(&config, SYNCED_AT, SYNCED_AT + 11);
+    for entry in index.files.values_mut() {
+        entry.uploaded_at = DateTime::<Utc>::from_timestamp(SYNCED_AT + 1, 0);
+    }
+    std::fs::write(root.path().join("doc.txt"), b"edited here").unwrap();
+
+    let plan = work(prep(&config, &index, &["doc.txt"]));
+    let (run, _) = execute(&config, plan, &mut remote, None).await;
+    let (result, _) = done(run);
+    assert_eq!((result.uploaded, result.conflicts), (1, 0));
+}
+
+#[tokio::test]
+async fn an_s3_object_replaced_on_the_server_is_still_a_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let (mut remote, index) = s3_pair(&config, SYNCED_AT - 5_000, SYNCED_AT + 500);
+    std::fs::write(root.path().join("doc.txt"), b"edited here").unwrap();
+
+    let plan = work(prep(&config, &index, &["doc.txt"]));
+    let (run, _) = execute(&config, plan, &mut remote, None).await;
+    let (result, _) = done(run);
+    assert_eq!((result.uploaded, result.conflicts), (0, 1));
+    assert_eq!(remote.state().files["/remote/doc.txt"].0, b"v1");
+}
+
+/// A receive-only pair downloads again a file deleted here. The pass leaves it
+/// with the listed time, so the full scan after it has nothing to do.
+#[test]
+fn a_file_the_pass_downloads_from_s3_is_not_downloaded_again_by_the_full_scan() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            sync_direction: CompareDirection::RemoteToLocal,
+            ..pair(root.path())
+        };
+        let (mut remote, index) = s3_pair(&config, SYNCED_AT - 5_000, SYNCED_AT);
+        std::fs::remove_file(root.path().join("doc.txt")).unwrap();
+
+        let plan = work(prep(&config, &index, &["doc.txt"]));
+        let (run, saved) = execute(&config, plan, &mut remote, None).await;
+        assert!(done(run).0.errors.is_empty());
+        assert_eq!(remote.state().downloads, ["/remote/doc.txt"]);
+
+        crate::sync::save_sync_index(&saved).unwrap();
+        let svc = CloudService::new();
+        svc.init(config).await;
+        let full = svc.perform_full_sync_with_provider(&mut remote).await;
+        let full = full.unwrap();
+        assert!(full.errors.is_empty(), "{:?}", full.errors);
+        assert_eq!((full.downloaded, full.uploaded, full.conflicts), (0, 0, 0));
+        assert_eq!(remote.state().downloads.len(), 1);
+    });
+}
+
+/// The overlays hand the listed time through: an edit of a downloaded file is
+/// sent, not a conflict, in an encrypted and in a compressed folder.
+#[tokio::test]
+async fn an_edit_of_a_file_downloaded_from_s3_is_sent_through_the_overlays() {
+    for encrypted in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            compress_enabled: !encrypted,
+            ..pair(root.path())
+        };
+        let remote = MemRemote::new();
+        remote.state().kind = Some(ProviderType::S3);
+        let mut provider: Box<dyn StorageProvider> = if encrypted {
+            Box::new(rclone_overlay(remote.clone()))
+        } else {
+            Box::new(CompressOverlayProvider::new(Box::new(remote.clone()), 3))
+        };
+        let local = root.path().join("doc.txt");
+        std::fs::write(&local, b"v1").unwrap();
+        provider
+            .upload(&local.to_string_lossy(), "/remote/doc.txt", None)
+            .await
+            .unwrap();
+        let wire = remote.state().uploads[0].clone();
+        {
+            let mut state = remote.state();
+            state.files.get_mut(&wire).unwrap().1 = SYNCED_AT;
+            state.source_times.insert(wire.clone(), SYNCED_AT - 5_000);
+        }
+        let mut index = empty_index(&config);
+        index.files.insert(
+            "doc.txt".to_string(),
+            SyncIndexEntry {
+                size: 2,
+                modified: DateTime::<Utc>::from_timestamp(SYNCED_AT, 0),
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        std::fs::write(&local, b"edited here").unwrap();
+
+        let hints = IncrementalHints {
+            compare_size: encrypted,
+        };
+        let changed = changes(root.path(), &["doc.txt"], &[]);
+        let plan = work(plan(&config, Some(index), &changed, hints).unwrap());
+        let (run, _) = execute(&config, plan, &mut *provider, None).await;
+        let (result, _) = done(run);
+        let label = format!("encrypted: {encrypted}");
+        assert_eq!((result.uploaded, result.conflicts), (1, 0), "{label}");
+        assert_eq!(remote.state().uploads, [wire.clone(), wire], "{label}");
+    }
+}
+
+/// The setup window writes the chosen folder with a last `/`. A full scan then
+/// asked S3 for `cloud//both.txt`, another object, and downloaded nothing. The
+/// paths are the same with and without it, below the folder and at the root.
+#[test]
+fn a_chosen_folder_that_ends_with_a_slash_names_the_same_objects() {
+    with_isolated_index(async {
+        for (chosen, folder) in [("/cloud/", "/cloud"), ("/cloud", "/cloud"), ("/", "")] {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                remote_folder: chosen.to_string(),
+                ..pair(root.path())
+            };
+            let (both, inner) = (format!("{folder}/both.txt"), format!("{folder}/sub/in.txt"));
+            let mut remote = MemRemote::new();
+            remote.put(&both, b"v1", SYNCED_AT);
+            remote.put(&inner, b"v1", SYNCED_AT);
+            {
+                let mut state = remote.state();
+                state.kind = Some(ProviderType::S3);
+                state.lists_dirs = true;
+                state.dirs = BTreeSet::from([folder.to_string(), format!("{folder}/sub")]);
+            }
+            let svc = CloudService::new();
+            svc.init(config).await;
+
+            let first = svc.perform_full_sync_with_provider(&mut remote).await;
+            let first = first.unwrap();
+            assert!(first.errors.is_empty(), "{chosen}: {:?}", first.errors);
+            let mut asked = remote.state().downloads.clone();
+            asked.sort();
+            assert_eq!(asked, [both.clone(), inner.clone()], "{chosen}");
+            for name in ["both.txt", "sub/in.txt"] {
+                let here = std::fs::read(root.path().join(name)).unwrap();
+                assert_eq!(here, b"v1", "{chosen}: {name}");
+            }
+
+            std::fs::write(root.path().join("sub/in.txt"), b"edited here").unwrap();
+            let second = svc.perform_full_sync_with_provider(&mut remote).await;
+            let second = second.unwrap();
+            assert!(second.errors.is_empty(), "{chosen}: {:?}", second.errors);
+            assert_eq!(second.conflicts, 0, "{chosen}");
+            let state = remote.state();
+            assert_eq!(state.downloads.len(), 2, "{chosen}: nothing comes again");
+            assert_eq!(state.uploads, [inner], "{chosen}");
+        }
+    });
 }

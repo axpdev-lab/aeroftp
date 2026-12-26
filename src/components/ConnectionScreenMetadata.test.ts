@@ -23,6 +23,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectionParams, ProviderType, ServerProfile } from '../types';
 import type { QuotaTab } from '../utils/quotaOwner';
+import { withQuotaAnswer } from '../utils/quotaView';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), log: vi.fn(), t: (key: string) => key }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -288,6 +289,33 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         await act(async () => toggle.click());
         expect(container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!.value).toBe('https://authenticate.blomp.com');
         expect(container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!.disabled).toBe(false);
+    });
+
+    it.each([
+        ['Blomp', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' }, 1],
+        ['Blomp with an overlay on', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } }, 0],
+        ['Swift that accepts cleartext storage', { protocol: 'swift', host: 'https://keystone.example.test', options: { allowCleartextStorage: true } }, 1],
+        ['Swift over HTTPS', { protocol: 'swift', host: 'https://keystone.example.test' }, 0],
+        ['FTP without TLS', { protocol: 'ftp', host: 'ftp.example.test', options: { tlsMode: 'none' } }, 0],
+    ] as Array<[string, Partial<ServerProfile>, number]>)('advises an overlay in the form of %s: %#', async (_name, extra, shown) => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {}, ...extra } as ServerProfile];
+        await renderEditor();
+        expect(container.querySelector<HTMLInputElement>('input[type="password"]')).not.toBeNull();
+        expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
+    });
+
+    it('keeps the advice while the overlay is on without a kind: nothing is saved for it', async () => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {},
+            protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' } as ServerProfile];
+        await renderEditor();
+        const advised = () => (container.textContent ?? '').includes('statusBar.filesInClear');
+        await act(async () => button('aerocryptProfile.overlaysSection').click());
+        const enable = [...container.querySelectorAll('label')].find(l => l.textContent?.includes('aerocryptProfile.enable'))!;
+        await act(async () => enable.click());
+        expect(container.textContent).toContain('aerocryptProfile.chooseKind');
+        expect(advised()).toBe(true);
+        await act(async () => button('aerocryptProfile.kindNative').click());
+        expect(advised()).toBe(false);
     });
 
     it.each<ProviderType>(['fourshared', 'swift'])('%s hydrates the actual profile name beside its icon in the right column', async protocol => {
@@ -2092,7 +2120,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
             quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection,
             effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
-            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }), withQuotaAnswer,
             shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
             listen: async () => () => undefined,
             activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -2289,6 +2317,10 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(atStart.persistedOn).toEqual(['P']);
     });
 
+    // What an answer without figures leaves on the account's profile: that the
+    // server has none, and no figure.
+    const noQuota = { lastQuota: undefined, lastQuotaStatus: { state: 'unsupported', checked_at: expect.any(String) } };
+
     // The switch reads the quota at once, in the render that still shows the
     // outgoing tab: neither that tab's session (its id, its capture) nor its
     // folder may name what the incoming one scans (review on #1712, R7J 3).
@@ -2314,7 +2346,8 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         // The account quota the server reported is P's: same endpoint, same
         // user. Nothing else lands on P.
         expect(quick.apiWrites).toEqual(quota === 'usable' ? ['P'] : []);
-        if (quota !== 'usable') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'none') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'empty') expect(quick.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(quick.notify.error).not.toHaveBeenCalled();
     });
 
@@ -2330,7 +2363,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         const reconnect = await switchThenScan({ liveSlot: false, saved: true, outgoing: 'Q', quota: 'empty' });
         expect(reconnect.scanArgs).toEqual([{ path: '/photos/2026' }]);
         expect(reconnect.persistedOn).toEqual([]);
-        expect(reconnect.store.get('P')).toEqual(savedProfile);
+        expect(reconnect.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(reconnect.store.get('Q')).toEqual(qProfile);
         // A live slot reuse stands in P's start through its own capture.
         const reuse = await switchThenScan({ liveSlot: true, saved: true, outgoing: 'Q', quota: 'empty' });
@@ -2525,7 +2558,7 @@ describe('Where a used-storage figure is saved', () => {
                 // App's own cap rules, so a manual cap a profile lends shows.
                 effectiveManualCap, s3PresetReportsUsage: () => false,
                 connectionSupportsStorageQuota: () => !!options.usage,
-                resolveEffectiveQuota,
+                resolveEffectiveQuota, withQuotaAnswer,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -3126,7 +3159,7 @@ describe('The quota refresh an upload schedules', () => {
                     shown.push(typeof next === 'function' ? (next as (prev: unknown) => unknown)(shown[shown.length - 1] ?? null) : next);
                 },
                 quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection, usedScanRoot,
-                effectiveManualCap, resolveEffectiveQuota, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
+                effectiveManualCap, resolveEffectiveQuota, withQuotaAnswer, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -3230,9 +3263,12 @@ describe('The quota refresh an upload schedules', () => {
         it('ignores a leftover manual total where the provider serves its own quota', async () => {
             expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' })).last).toBeNull();
         });
-        it('shows nothing after any other failure', async () => {
+        it('shows what is known after any other failure, and starts no scan', async () => {
             const lost = new Error('Failed to get storage info: Connection failed: reset');
-            expect(await connect({ manualTotalBytes: 100, autoScanUsedOnConnect: true }, { lastQuota: cached }, lost)).toMatchObject({ last: null, scans: 0 });
+            const options = { manualTotalBytes: 100, autoScanUsedOnConnect: true };
+            expect(await connect(options, { lastQuota: cached }, lost)).toMatchObject({ last: { used: 40, total: 100, free: 60 }, scans: 0 });
+            expect(await connect(options, {}, lost)).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+            expect(await connect({}, {}, lost)).toMatchObject({ last: null, scans: 0 });
         });
     });
 

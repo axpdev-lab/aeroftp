@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
             "badgeServerCopy": "COPIA NO SERVIDOR",
             "serverCopyObjectsProgress": "Obxectos: {done}/{total}",
-            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo."
+            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo.",
+            "resumeOpenServer": "Non iniciado: esta transferencia púxose na cola desde unha conexión rápida a {server}. Conéctese alí co mesmo inicio de sesión e despois retómea.",
+            "resumeServerUnknown": "Non iniciado: esta transferencia púxose na cola desde unha conexión rápida e o seu servidor non se gardou. Iníciea de novo desde os paneis de ficheiros.",
+            "restoredRowsRefused": "Transferencias non restauradas: {count}. Non se sabe a que servidor ou conta pertencen. A restauración en si non modificou ningún ficheiro, pero unha transferencia interrompida puido deixar un incompleto: compróbao antes de inicialas de novo desde os paneis de ficheiros."
         },
         "settings": {
             "title": "Axustes",
@@ -1559,11 +1562,11 @@
             "aeroagentTitle": "AeroAgent - Asistente IA",
             "aeroagent": "AeroAgent",
             "activityLog": "Rexistro de actividade",
+            "filesInClear": "Este servizo transfire os ficheiros sen cifrar. Para mantelos privados, activa un overlay AeroCrypt ou Rclone Crypt: o contido cífrase no teu computador antes de subilo. O overlay non protexe o testemuño de acceso.",
             "insecureConnectionTitle": "A verificación de certificados está desactivada",
             "update": "Actualización",
             "insecureConnectionUnencrypted": "Esta conexión non está cifrada. As credenciais envíanse en texto plano.",
             "secureConnectionTitle": "Conexión cifrada vía {protocol}",
-            "usedNoCap": "usado (sen límite de cota)",
             "usedScanAction": "Calcular o almacenamento usado",
             "usedScanHint": "Escanear a árbore de forma recursiva para calcular o espazo usado. Combinado cun total manual mostra usado/total/%. Execútase baixo demanda ou cando o perfil gardado ten o escaneo automático activado.",
             "usedScanRunning": "Escaneando o almacenamento usado...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} hora",
             "intervalHoursMany": "{count} horas",
             "resumeNeedsCompare": "Non se pode retomar esta sincronización interrompida de forma segura. Realiza unha nova comparación antes de sincronizar.",
-            "planStaleAfterBatch": "Outra operación de ficheiros rematou despois de calcular este plan. Realiza unha nova comparación antes de sincronizar."
+            "planStaleAfterBatch": "Outra operación de ficheiros rematou despois de calcular este plan. Realiza unha nova comparación antes de sincronizar.",
+            "leftOut": "Sen sincronizar, déixanse como están nos dous lados: {count}. Cada elemento é unha ligazón simbólica, unha ruta que non se puido ler ou un nome que aparece máis dunha vez no servidor."
         },
         "ui": {
             "syncing": "Sincronizando...",

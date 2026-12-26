@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
             "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite.",
+            "resumeOpenServer": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja s {server}. Povežite se ondje s istom prijavom, zatim ga nastavite.",
+            "resumeServerUnknown": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja, a njegov poslužitelj nije spremljen. Pokrenite ga ponovno iz panela datoteka.",
+            "restoredRowsRefused": "Prijenosi koji nisu vraćeni: {count}. Nije poznato kojem poslužitelju ili korisničkom računu pripadaju. Samo vraćanje nije promijenilo nijednu datoteku, ali prekinuti prijenos možda je ostavio nepotpunu datoteku: provjerite prije nego što ih ponovno pokrenete iz panela datoteka."
         },
         "settings": {
             "title": "Postavke",
@@ -1559,11 +1562,11 @@
             "aeroagentTitle": "AeroAgent - AI Pomoćnik",
             "aeroagent": "AeroAgent",
             "activityLog": "Dnevnik aktivnosti",
+            "filesInClear": "Ova usluga prenosi datoteke nešifrirane. Da bi ostale privatne, uključite sloj AeroCrypt ili Rclone Crypt: sadržaj se šifrira na vašem računalu prije prijenosa. Sloj ne štiti pristupni token.",
             "insecureConnectionTitle": "Provjera certifikata je onemogućena",
             "update": "Ažuriranje",
             "insecureConnectionUnencrypted": "Ova veza nije šifrirana. Vjerodajnice se šalju kao obični tekst.",
             "secureConnectionTitle": "Šifrirana veza putem {protocol}",
-            "usedNoCap": "iskorišteno (bez ograničenja kvote)",
             "usedScanAction": "Izračunaj iskorištenu pohranu",
             "usedScanHint": "Rekurzivno skeniraj stablo za izračun iskorištenog prostora. U kombinaciji s ručno unesenim ukupnim iznosom prikazuje iskorišteno/ukupno/%. Pokreće se na zahtjev ili kada spremljeni profil ima uključeno automatsko skeniranje.",
             "usedScanRunning": "Skeniranje iskorištene pohrane...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} sat",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Ova prekinuta sinkronizacija ne može se sigurno nastaviti. Prije sinkronizacije ponovno usporedite.",
-            "planStaleAfterBatch": "Druga operacija s datotekama završila je nakon izračuna ovog plana. Prije sinkronizacije ponovno usporedite."
+            "planStaleAfterBatch": "Druga operacija s datotekama završila je nakon izračuna ovog plana. Prije sinkronizacije ponovno usporedite.",
+            "leftOut": "Nije sinkronizirano, ostavljeno nepromijenjeno na obje strane: {count}. Svaka je stavka simbolička poveznica, putanja koju nije bilo moguće pročitati ili naziv koji na poslužitelju postoji više puta."
         },
         "ui": {
             "syncing": "Sinkronizacija...",

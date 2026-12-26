@@ -20,6 +20,7 @@ import { MyServersTableHeader } from './MyServersTableHeader';
 import { MyServersTableRow } from './MyServersTableRow';
 import { aggregateByDedupKey } from '../../utils/storageDedup';
 import { formatBytes } from '../../utils/formatters';
+import { quotaView } from '../../utils/quotaView';
 import type { PeerDriveState } from '../../hooks/usePeerDriveStates';
 
 type HealthStatus = 'up' | 'slow' | 'down' | 'pending' | 'unknown';
@@ -70,10 +71,12 @@ interface MyServersTableProps {
     getPeerState?: (server: ServerProfile) => PeerDriveState | undefined;
 }
 
-const pctOf = (server: ServerProfile) => {
-    const quota = server.lastQuota;
-    if (!quota || !quota.total || quota.total <= 0) return -1;
-    return (quota.used / quota.total) * 100;
+/** The figure a quota column shows, or -1 when it shows none. */
+const quotaOf = (server: ServerProfile, column: 'used' | 'total' | 'pct') => {
+    const view = quotaView(server);
+    const used = 'used' in view ? view.used : -1;
+    const total = 'total' in view ? view.total : -1;
+    return column === 'used' ? used : column === 'total' ? total : view.kind === 'full' ? (used / total) * 100 : -1;
 };
 
 const dateOf = (server: ServerProfile) => {
@@ -183,9 +186,9 @@ export function MyServersTable({
             index: () => 0,
             name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
             badges: (a, b) => badgeSortLabel(a).localeCompare(badgeSortLabel(b), undefined, { numeric: true, sensitivity: 'base' }),
-            used: (a, b) => (a.lastQuota?.used ?? -1) - (b.lastQuota?.used ?? -1),
-            total: (a, b) => (a.lastQuota?.total ?? -1) - (b.lastQuota?.total ?? -1),
-            pct: (a, b) => pctOf(a) - pctOf(b),
+            used: (a, b) => quotaOf(a, 'used') - quotaOf(b, 'used'),
+            total: (a, b) => quotaOf(a, 'total') - quotaOf(b, 'total'),
+            pct: (a, b) => quotaOf(a, 'pct') - quotaOf(b, 'pct'),
             time: (a, b) => dateOf(a) - dateOf(b),
             favorite: (a, b) => Number(favorites.has(b.id)) - Number(favorites.has(a.id)),
         };

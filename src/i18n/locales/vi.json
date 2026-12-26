@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
             "badgeServerCopy": "SAO CHÉP MÁY CHỦ",
             "serverCopyObjectsProgress": "Đối tượng: {done}/{total}",
-            "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại."
+            "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại.",
+            "resumeOpenServer": "Chưa bắt đầu: lượt truyền này đã được xếp hàng từ một kết nối nhanh tới {server}. Hãy kết nối tới đó bằng cùng thông tin đăng nhập, rồi tiếp tục.",
+            "resumeServerUnknown": "Chưa bắt đầu: lượt truyền này đã được xếp hàng từ một kết nối nhanh và máy chủ của nó không được lưu. Hãy bắt đầu lại từ các bảng tệp.",
+            "restoredRowsRefused": "Các lượt truyền không được khôi phục: {count}. Không rõ chúng thuộc máy chủ hoặc tài khoản nào. Bản thân việc khôi phục không thay đổi tệp nào, nhưng một lượt truyền bị gián đoạn có thể đã để lại tệp chưa hoàn chỉnh: hãy kiểm tra trước khi bắt đầu lại từ các bảng tệp."
         },
         "settings": {
             "title": "Cài đặt",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Trợ lý AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Dịch vụ này truyền tệp không mã hóa. Để giữ riêng tư, hãy bật một overlay AeroCrypt hoặc Rclone Crypt: nội dung được mã hóa trên máy tính của bạn trước khi tải lên. Overlay không bảo vệ mã thông báo truy cập.",
             "insecureConnectionTitle": "Xác minh chứng chỉ đã bị tắt",
             "update": "Cập nhật",
             "insecureConnectionUnencrypted": "Kết nối này không được mã hóa. Thông tin đăng nhập được gửi dưới dạng văn bản thuần.",
             "secureConnectionTitle": "Kết nối được mã hóa qua {protocol}",
-            "usedNoCap": "đã dùng (không có giới hạn quota)",
             "usedScanAction": "Tính dung lượng đã dùng",
             "usedScanHint": "Quét cây đệ quy để tính dung lượng đã dùng. Kết hợp với tổng nhập thủ công sẽ hiển thị đã dùng/tổng/%. Chạy khi được yêu cầu hoặc khi hồ sơ đã lưu đã bật quét tự động.",
             "usedScanRunning": "Đang quét dung lượng đã dùng...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} giờ",
             "intervalHoursMany": "{count} giờ",
             "resumeNeedsCompare": "Không thể tiếp tục an toàn quá trình đồng bộ đã bị gián đoạn này. Hãy so sánh lại trước khi đồng bộ.",
-            "planStaleAfterBatch": "Một thao tác tệp khác đã hoàn tất sau khi kế hoạch này được tính toán. Hãy so sánh lại trước khi đồng bộ."
+            "planStaleAfterBatch": "Một thao tác tệp khác đã hoàn tất sau khi kế hoạch này được tính toán. Hãy so sánh lại trước khi đồng bộ.",
+            "leftOut": "Chưa được đồng bộ, giữ nguyên ở cả hai bên: {count}. Mỗi mục là một liên kết tượng trưng, một đường dẫn không đọc được, hoặc một tên xuất hiện nhiều hơn một lần trên máy chủ."
         },
         "ui": {
             "syncing": "Đang đồng bộ...",

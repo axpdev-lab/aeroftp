@@ -2598,6 +2598,83 @@ fn a_fourshared_connect_reads_the_token_of_the_captured_account() {
     });
 }
 
+/// CodeRabbit on #1794: 4shared and the OAuth providers sign in with a token of
+/// their own, and only the password of the profile was cut out of the error a
+/// server answers with.
+#[test]
+fn the_error_of_a_connection_has_none_of_the_tokens_it_signs_in_with() {
+    if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+        "profile_auth::tests::the_error_of_a_connection_has_none_of_the_tokens_it_signs_in_with",
+    ) {
+        return;
+    }
+    with_unreadable_profile_vault(|store| {
+        let user = users::cli_create_user(store, "Sign-in secrets", None, None, None).unwrap();
+        users::cli_set_active_user(store, user.id).unwrap();
+        let other = users::cli_create_user(store, "Another", None, None, None).unwrap();
+        let tokens = json!({"access_token":"opaqueaccess77","refresh_token":"opaquerefresh77",
+            "expires_at":null,"token_type":"Bearer","scopes":[]});
+        for (key, value) in [
+            ("oauth_fourshared_mine", "opaquetoken77:opaque:secret77"),
+            ("oauth_google_mine", &tokens.to_string()),
+            (
+                "profile_auth_config_mine",
+                r#"{"client_id":"app","client_secret":"opaqueclient77"}"#,
+            ),
+        ] {
+            users::store_credential_for_user_dual(store, user.id, key, value).unwrap();
+        }
+        let scope = |id| AuthScope {
+            store,
+            user_id: Some(id),
+        };
+        for (protocol, echoed) in [
+            (
+                "fourshared",
+                vec!["opaquetoken77", "opaque:secret77", "opaqueclient77"],
+            ),
+            (
+                "googledrive",
+                vec!["opaqueaccess77", "opaquerefresh77", "opaqueclient77"],
+            ),
+        ] {
+            let profile = json!({"id":"mine","name":"synthetic","protocol":protocol,"host":""});
+            let secrets = saved_sign_in_secrets(&scope(user.id), &profile).unwrap();
+            for value in echoed {
+                let error = format!("failed (401): no {value} here");
+                let clean = crate::providers::redact_secret_values(&error, &secrets);
+                assert_eq!(clean, "failed (401): no [REDACTED] here", "{protocol}");
+            }
+            // Another account's tokens are not read for it.
+            let theirs = saved_sign_in_secrets(&scope(other.id), &profile).unwrap();
+            assert!(
+                !theirs.iter().any(|value| value.contains("77")),
+                "{protocol}"
+            );
+        }
+        let sftp = json!({"id":"mine","name":"synthetic","protocol":"sftp","host":"h"});
+        assert!(saved_sign_in_secrets(&scope(user.id), &sftp)
+            .unwrap()
+            .is_empty());
+
+        // A sign-in kept without a profile, which the first connection moves.
+        let store_as = |key: &str, value: &str| {
+            users::store_credential_for_user_dual(store, user.id, key, value).unwrap()
+        };
+        store_as("oauth_dropbox", &tokens.to_string());
+        let dropbox = json!({"id":"mine","name":"synthetic","protocol":"dropbox","host":""});
+        let secrets = saved_sign_in_secrets(&scope(user.id), &dropbox).unwrap();
+        assert!(secrets.contains(&"opaqueaccess77".to_string()));
+
+        // What cannot be read is not taken for nothing to hide.
+        store_as("oauth_dropbox_mine", r#"{"access_token":"opaqueaccess77""#);
+        assert!(saved_sign_in_secrets(&scope(user.id), &dropbox).is_err());
+        store_as("profile_auth_config_mine", "{");
+        let drive = json!({"id":"mine","name":"synthetic","protocol":"googledrive","host":""});
+        assert!(saved_sign_in_secrets(&scope(user.id), &drive).is_err());
+    });
+}
+
 /// CodeRabbit r4668519001: a connection captured while no account existed
 /// keeps `LEGACY_ONLY_ACCOUNT` in its scope, so the 4shared fallback reads
 /// the legacy owner's copies, never the token of whichever account is

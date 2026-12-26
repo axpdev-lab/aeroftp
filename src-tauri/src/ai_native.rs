@@ -39,20 +39,86 @@ pub(crate) fn tool_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
+/// The text that `sent` adds to the arguments a call has `so_far`. Some servers
+/// write them as an object: it is all of them, so it is never joined to another
+/// piece. Any other type is an error, because a call that lost its arguments
+/// would act on the defaults of the tool.
+pub(crate) fn arguments_text(tool: &str, so_far: &str, sent: &Value) -> Result<String, String> {
+    match sent {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok(text.clone()),
+        // Says nothing: a call can open with it and its text come after.
+        Value::Object(fields) if fields.is_empty() => Ok(String::new()),
+        // The empty object, as PHP writes it.
+        Value::Array(items) if items.is_empty() => Ok(String::new()),
+        Value::Object(_) if so_far.is_empty() => Ok(sent.to_string()),
+        _ => Err(format!(
+            "The arguments of the call to {} cannot be read, so it was not run.",
+            if tool.is_empty() { "a tool" } else { tool }
+        )),
+    }
+}
+
+/// Whether `sent` says again all the arguments a call has `so_far`, as text or
+/// as an object: some servers may end a stream with the whole call.
+pub(crate) fn repeats_arguments(so_far: &str, sent: &Value) -> bool {
+    let object = |text: &str| serde_json::from_str(text).ok().filter(Value::is_object);
+    let said = match sent {
+        Value::String(text) => object(text),
+        sent => Some(sent.clone()).filter(Value::is_object),
+    };
+    said.is_some() && said == object(so_far)
+}
+
 /// The arguments a tool can run with. Arguments that were cut are an error: a
 /// call that ran without them would act on its defaults.
 pub(crate) fn whole_arguments(tool: &str, raw: &str) -> Result<Value, String> {
-    // Some servers encode the object twice, and write `null` when there is none.
+    // Some servers encode the object twice, and write `null` when there is none;
+    // the empty object of PHP is `[]`.
     let parsed = match tool_arguments(raw) {
         Some(Value::String(inner)) => tool_arguments(&inner),
         parsed => parsed,
     };
-    match parsed {
-        Some(Value::Null) => Ok(json!({})),
+    match parsed.filter(|_| !tool.is_empty()) {
+        Some(none) if none.is_null() || none == json!([]) => Ok(json!({})),
         Some(arguments) if arguments.is_object() => Ok(arguments),
-        _ => Err(format!(
-            "The call to {tool} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps."
-        )),
+        _ => Err(not_whole(tool)),
+    }
+}
+
+fn not_whole(tool: &str) -> String {
+    format!(
+        "The call to {} did not arrive whole, so it was not run. If the reply reached its token limit, raise Max Response Length in the AI settings, or ask for smaller steps.",
+        if tool.is_empty() { "a tool" } else { tool }
+    )
+}
+
+/// Whether a reply ended at a limit of tokens, in the words of any provider.
+pub(crate) fn cut_short(reason: Option<&str>) -> bool {
+    let limits = [
+        "length",
+        "max_tokens",
+        "model_length",
+        "model_context_window_exceeded",
+    ];
+    reason.is_some_and(|reason| {
+        limits
+            .iter()
+            .any(|limit| limit.eq_ignore_ascii_case(reason))
+    })
+}
+
+/// The calls of a reply that was `cut` at the limit. One without arguments is an
+/// error: the cut can have come just after its name, and it would run with the
+/// defaults of its tool.
+pub(crate) fn uncut_calls(
+    cut: bool,
+    calls: Option<Vec<AIToolCall>>,
+) -> Result<Option<Vec<AIToolCall>>, String> {
+    let mut said = calls.iter().flatten().filter(|_| cut);
+    match said.find(|call| call.arguments == json!({})) {
+        Some(call) => Err(not_whole(&call.name)),
+        None => Ok(calls),
     }
 }
 
@@ -103,6 +169,37 @@ pub(crate) fn replay<'a>(request: &AIRequest, turn: &'a NativeTurn) -> Result<&'
         ));
     }
     Ok(&turn.payload)
+}
+
+/// The most the native turns of a history can weigh together.
+const HISTORY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// An error when `turn` could not go back with the turns before it: its `calls`
+/// must not run, because their results could not be sent. Without calls it is
+/// the end of its turn, and stays here.
+pub(crate) fn fits_history(
+    request: &AIRequest,
+    turn: Option<&NativeTurn>,
+    calls: Option<&Vec<AIToolCall>>,
+) -> Result<(), AIError> {
+    let Some(turn) = turn.filter(|_| calls.is_some_and(|calls| !calls.is_empty())) else {
+        return Ok(());
+    };
+    let before = request
+        .messages
+        .iter()
+        .filter_map(|m| m.native_turn.as_ref());
+    let weight = |turn: &NativeTurn| turn.payload.to_string().len();
+    if before.map(weight).sum::<usize>() + weight(turn) > HISTORY_LIMIT {
+        return Err(too_heavy());
+    }
+    Ok(())
+}
+
+fn too_heavy() -> AIError {
+    invalid(
+        "The answers of this turn are over 16 MiB together and could not be sent back, so the last calls were not run",
+    )
 }
 
 pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
@@ -163,9 +260,13 @@ pub(crate) fn validate_history(request: &AIRequest) -> Result<(), AIError> {
                 }
             }
             size += payload.to_string().len();
-            if size > 16 * 1024 * 1024 {
+            if size > HISTORY_LIMIT {
                 return Err(invalid("Native foreground history exceeds 16 MiB"));
             }
+        } else if native_seen {
+            // An answer that came without its turn still has its calls answered.
+            let calls = message.tool_calls_echo.iter().flatten();
+            pending.extend(calls.map(|call| call.id.clone()));
         }
     }
     if native_seen {
@@ -633,6 +734,154 @@ pub(crate) fn ollama_messages(request: &AIRequest) -> Result<Vec<Value>, AIError
     Ok(messages)
 }
 
+/// A Chat Completions answer, whole or in pieces. What has to go back with its
+/// calls stays beside them: DeepSeek and Kimi refuse a call that comes back
+/// without the thinking before it, Gemini one without its signature.
+///
+/// Every gateway has its own field for that signature, so a call keeps all the
+/// fields its server gave it. A message does not: there a server also writes
+/// notes for the reader, and Mistral refuses a field it does not know.
+#[derive(Default)]
+pub(crate) struct ChatTurn {
+    content: String,
+    thinking: Option<(&'static str, String)>,
+    details: Vec<Value>,
+    /// The calls by their place, without what `finish` writes.
+    calls: std::collections::BTreeMap<u64, Value>,
+}
+
+/// The pieces of a delta that say something, each with the place of its call.
+pub(crate) fn call_places(delta: &[Value]) -> impl Iterator<Item = (u64, &Value)> {
+    let said = delta.iter().filter(|call| !empty_call(call));
+    said.filter_map(|call| Some((call["index"].as_u64()?, call)))
+}
+
+/// Whether a call, or a piece of one, says nothing but its place.
+pub(crate) fn empty_call(call: &Value) -> bool {
+    let mut said = json!({});
+    keep_fields(&mut said, call, &["index", "type", "function"]);
+    keep_fields(&mut said, &call["function"], &[]);
+    said == json!({})
+}
+
+/// Adds a streamed piece of `reasoning_details` to the block it belongs to, as
+/// the client of OpenRouter does. A signature closes its text; what is encrypted
+/// or of a kind not known here is always whole.
+fn join_detail(details: &mut Vec<Value>, piece: &Value) {
+    let field = match piece["type"].as_str() {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => return details.push(piece.clone()),
+    };
+    // Two blocks can follow each other: another id or index is another block.
+    let differs = |last: &Value, field: &str| {
+        !last[field].is_null() && !piece[field].is_null() && last[field] != piece[field]
+    };
+    let open = |last: &&mut Value| {
+        let signature = last["signature"].as_str().unwrap_or_default();
+        let another = differs(last, "id") || differs(last, "index");
+        last["type"] == piece["type"] && signature.is_empty() && !another
+    };
+    let Some(last) = details.last_mut().filter(open) else {
+        return details.push(piece.clone());
+    };
+    let text = |detail: &Value| detail[field].as_str().unwrap_or_default().to_owned();
+    let joined = text(last) + &text(piece);
+    keep_fields(last, piece, &[field]);
+    last[field] = json!(joined);
+}
+
+/// Adds to `kept` the fields of `sent` that say something. A later piece can
+/// repeat a field, but not take it back.
+fn keep_fields(kept: &mut Value, sent: &Value, except: &[&str]) {
+    for (name, value) in sent.as_object().into_iter().flatten() {
+        if !except.contains(&name.as_str()) && !value.is_null() && value != "" {
+            kept[name] = value.clone();
+        }
+    }
+}
+
+impl ChatTurn {
+    /// A whole message. Its calls go by their order, whatever index they say.
+    pub(crate) fn add_whole(&mut self, message: &Value) {
+        self.add_text(message);
+        let details = message["reasoning_details"].as_array();
+        self.details.extend(details.into_iter().flatten().cloned());
+        let calls = message["tool_calls"].as_array().into_iter().flatten();
+        (0..)
+            .zip(calls.filter(|call| !empty_call(call)))
+            .for_each(|(place, call)| self.add_call(place, call));
+    }
+
+    pub(crate) fn add_delta(&mut self, delta: &Value) {
+        self.add_text(delta);
+        let details = delta["reasoning_details"].as_array();
+        for piece in details.into_iter().flatten() {
+            join_detail(&mut self.details, piece);
+        }
+    }
+
+    /// The pieces of the calls of a delta, which [`add_delta`](Self::add_delta)
+    /// leaves out: their places are known once the reply is over.
+    pub(crate) fn add_calls(&mut self, delta: &[Value]) {
+        call_places(delta).for_each(|(place, call)| self.add_call(place, call));
+    }
+
+    fn add_call(&mut self, place: u64, call: &Value) {
+        let empty = || json!({"function":{}});
+        let kept = self.calls.entry(place).or_insert_with(empty);
+        keep_fields(kept, call, &["index", "id", "type", "function"]);
+        let function = &call["function"];
+        keep_fields(&mut kept["function"], function, &["name", "arguments"]);
+    }
+
+    fn add_text(&mut self, message: &Value) {
+        self.content += message["content"].as_str().unwrap_or_default();
+        for field in ["reasoning_content", "reasoning"] {
+            if let Some(text) = message[field].as_str().filter(|text| !text.is_empty()) {
+                // A server can write the same thinking under both names.
+                let (name, thinking) = self.thinking.get_or_insert((field, String::new()));
+                if *name == field {
+                    thinking.push_str(text);
+                }
+            }
+        }
+    }
+
+    /// The turn `calls` belong to; nothing without calls. A call the server gave
+    /// no id of its own gets one here: nine letters and digits, the only form
+    /// Mistral takes.
+    pub(crate) fn finish(
+        &self,
+        request: &AIRequest,
+        calls: Option<&mut Vec<AIToolCall>>,
+    ) -> Option<NativeTurn> {
+        let calls = calls.filter(|calls| !calls.is_empty())?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut echoes = Vec::new();
+        for (call, kept) in calls.iter_mut().zip(self.calls.values()) {
+            if call.id.is_empty() || ids.contains(&call.id) {
+                call.id = uuid::Uuid::new_v4().simple().to_string()[..9].to_owned();
+            }
+            ids.insert(call.id.clone());
+            let mut echo = kept.clone();
+            echo["id"] = json!(call.id);
+            echo["type"] = json!("function");
+            echo["function"]["name"] = json!(call.name);
+            echo["function"]["arguments"] = json!(call.arguments.to_string());
+            echoes.push(echo);
+        }
+        let mut message = json!({"role":"assistant","content":self.content,"tool_calls":echoes});
+        if let Some((field, thinking)) = &self.thinking {
+            message[*field] = json!(thinking);
+        }
+        if !self.details.is_empty() {
+            message["reasoning_details"] = json!(self.details);
+        }
+        capture(request, message)
+    }
+}
+
 /// An Ollama answer, whole or in pieces. What the model wrote, thought and
 /// called goes back to it as it was, beside the results.
 #[derive(Default)]
@@ -721,6 +970,45 @@ pub(crate) fn gemini_turn(
     let ids: Vec<Value> = calls.iter().map(|call| json!({"id":call.id})).collect();
     let turn = capture(request, json!({"parts":parts,"tool_calls":ids}));
     (Some(calls), turn)
+}
+
+/// Refuses a call of Claude without a name or an id. Its result could not be told
+/// apart, and the turn that goes back would wait for it.
+pub(crate) fn names_its_call(block: &Value) -> Result<(), String> {
+    let missing = |field: &str| block[field].as_str().unwrap_or_default().is_empty();
+    if missing("name") || missing("id") {
+        return Err(
+            "Claude asked for a tool without its name or its id, so no tool was run".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Writes the arguments of a call of Claude as the object its tool runs with:
+/// those `streamed`, else those of the block.
+pub(crate) fn claude_input(block: &mut Value, streamed: &str) -> Result<(), String> {
+    names_its_call(block)?;
+    let tool = tool_name(block);
+    let input = if streamed.trim().is_empty() {
+        arguments_text(&tool, "", &block["input"])?
+    } else {
+        streamed.to_owned()
+    };
+    block["input"] = whole_arguments(&tool, &input)?;
+    Ok(())
+}
+
+/// The answer of an older Claude model, which `ai` and `ai_stream` read on their
+/// own, as it goes back with the results: its blocks as they came, the signed
+/// thinking included. Nothing without calls.
+pub(crate) fn claude_turn(request: &AIRequest, mut blocks: Vec<Value>) -> Option<NativeTurn> {
+    // Claude can write a text of nothing or of spaces only, but refuses it back.
+    blocks.retain(|block| {
+        let text = block["text"].as_str().unwrap_or_default();
+        block["type"] != "text" || !text.trim().is_empty()
+    });
+    let calls = blocks.iter().any(|block| block["type"] == "tool_use");
+    calls.then(|| capture(request, json!(blocks))).flatten()
 }
 
 /// The Anthropic beta that adds `thinking.block_binding`, refused without it.
@@ -1100,6 +1388,23 @@ fn merge_delta(target: &mut Value, delta: &Value) -> Result<(), String> {
 }
 
 impl StreamState {
+    /// [`claude_turn`] of the streamed blocks, once they are all there.
+    pub(crate) fn claude_turn(&self, request: &AIRequest) -> Option<NativeTurn> {
+        let blocks = self.blocks.values().cloned().collect();
+        self.complete
+            .then(|| claude_turn(request, blocks))
+            .flatten()
+    }
+
+    /// An error when the stream was too heavy to keep its turn and has `calls`:
+    /// [`fits_history`] cannot weigh a turn that is not there.
+    pub(crate) fn holds_calls(&self, calls: Option<&Vec<AIToolCall>>) -> Result<(), AIError> {
+        if self.bytes > HISTORY_LIMIT && calls.is_some_and(|calls| !calls.is_empty()) {
+            return Err(too_heavy());
+        }
+        Ok(())
+    }
+
     /// Returns display text and summarized thinking; opaque state stays private.
     pub(crate) fn ingest(
         &mut self,
@@ -1107,7 +1412,7 @@ impl StreamState {
         anthropic: bool,
     ) -> Result<(String, String), String> {
         self.bytes += event.to_string().len();
-        if self.bytes > 16 * 1024 * 1024 {
+        if self.bytes > HISTORY_LIMIT {
             return Err("Native stream exceeds 16 MiB".into());
         }
         if !event["error"].is_null() || event["type"] == "error" {
@@ -1173,14 +1478,12 @@ impl StreamState {
                     if !self.open_blocks.remove(&index) {
                         return Err("Content block stopped without start".into());
                     }
-                    if let Some(input) = self.partial_json.remove(&index) {
-                        let block = self.blocks.get_mut(&index).ok_or("Missing tool block")?;
-                        // A call without arguments streams one empty delta.
-                        match tool_arguments(&input) {
-                            Some(arguments) => block["input"] = arguments,
-                            // Why they are not whole comes later, in the stop reason.
-                            None => self.cut_tool = Some(tool_name(block)),
-                        }
+                    let input = self.partial_json.remove(&index).unwrap_or_default();
+                    let block = self.blocks.get_mut(&index).ok_or("Missing tool block")?;
+                    // What goes back is what the tool runs with. Why it is not
+                    // whole comes later, in the stop reason.
+                    if block["type"] == "tool_use" && claude_input(block, &input).is_err() {
+                        self.cut_tool = Some(tool_name(block));
                     }
                 }
                 "message_delta" => {

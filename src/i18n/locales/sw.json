@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "badgeServerCopy": "NAKALA YA SEVA",
             "serverCopyObjectsProgress": "Vipengee: {done}/{total}",
-            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
+            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena.",
+            "resumeOpenServer": "Haijaanza: uhamishaji huu uliwekwa kwenye foleni kutoka unganisho wa haraka kwa {server}. Unganisha huko kwa kuingia kule kule, kisha uuendeleze.",
+            "resumeServerUnknown": "Haijaanza: uhamishaji huu uliwekwa kwenye foleni kutoka unganisho wa haraka na seva yake haikuhifadhiwa. Uanzishe tena kutoka kwenye paneli za faili.",
+            "restoredRowsRefused": "Uhamishaji ambao haukurejeshwa: {count}. Haijulikani uhamishaji huo ni wa seva au akaunti gani. Urejeshaji wenyewe haukubadilisha faili yoyote, lakini uhamishaji uliokatizwa huenda uliacha faili isiyokamilika: kagua kabla ya kuuanzisha tena kutoka kwenye paneli za faili."
         },
         "settings": {
             "title": "Mipangilio",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Msaidizi wa AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Huduma hii hutuma faili bila kusimbwa. Ili ziendelee kuwa za faragha, washa overlay ya AeroCrypt au Rclone Crypt: maudhui husimbwa kwenye kompyuta yako kabla ya kupakiwa. Overlay hailindi tokeni ya ufikiaji.",
             "insecureConnectionTitle": "Uthibitishaji wa cheti umezimwa",
             "update": "Sasisho",
             "insecureConnectionUnencrypted": "Muunganisho huu haujasimbwa. Vitambulisho vinatumwa kama maandishi wazi.",
             "secureConnectionTitle": "Muunganisho uliosimbwa kupitia {protocol}",
-            "usedNoCap": "imetumika (bila kikomo cha quota)",
             "usedScanAction": "Kokotoa hifadhi iliyotumika",
             "usedScanHint": "Changanua mti kwa kujirudia ili kukokotoa nafasi iliyotumika. Ikiunganishwa na jumla iliyowekwa mwenyewe inaonyesha iliyotumika/jumla/%. Hufanya kazi inapohitajika au wakati uchanganuzi wa kiotomatiki umewashwa kwenye wasifu uliohifadhiwa.",
             "usedScanRunning": "Inachanganua hifadhi iliyotumika...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "Saa {count}",
             "intervalHoursMany": "Saa {count}",
             "resumeNeedsCompare": "Usawazishaji huu uliokatizwa hauwezi kuendelea kwa usalama. Linganisha upya kabla ya kusawazisha.",
-            "planStaleAfterBatch": "Operesheni nyingine ya faili imekamilika baada ya mpango huu kukokotolewa. Linganisha upya kabla ya kusawazisha."
+            "planStaleAfterBatch": "Operesheni nyingine ya faili imekamilika baada ya mpango huu kukokotolewa. Linganisha upya kabla ya kusawazisha.",
+            "leftOut": "Hazikusawazishwa, zimeachwa zilivyo pande zote mbili: {count}. Kila moja ni kiungo ishara, njia ambayo haikuweza kusomwa, au jina ambalo lipo zaidi ya mara moja kwenye seva."
         },
         "ui": {
             "syncing": "Inasawazisha...",

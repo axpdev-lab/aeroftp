@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
             "badgeServerCopy": "KOPIJA SERVERYJE",
             "serverCopyObjectsProgress": "Objektai: {done}/{total}",
-            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
+            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą.",
+            "resumeOpenServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo prie {server}. Prisijunkite ten tais pačiais prisijungimo duomenimis, tada tęskite.",
+            "resumeServerUnknown": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo, o jo serveris nebuvo išsaugotas. Pradėkite jį iš naujo iš failų skydelių.",
+            "restoredRowsRefused": "Neatkurti perdavimai: {count}. Nežinoma, kuriam serveriui ar paskyrai jie priklauso. Pats atkūrimas nepakeitė jokio failo, tačiau nutrūkęs perdavimas galėjo palikti nepilną failą: patikrinkite prieš pradėdami juos iš naujo iš failų skydelių."
         },
         "settings": {
             "title": "Nustatymai",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistentas",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ši paslauga perduoda failus neužšifruotus. Kad jie liktų privatūs, įjunkite „AeroCrypt“ arba „Rclone Crypt“ perdangą: turinys užšifruojamas jūsų kompiuteryje prieš įkeliant. Perdanga neapsaugo prieigos rakto.",
             "insecureConnectionTitle": "Sertifikatų tikrinimas išjungtas",
             "update": "Atnaujinimas",
             "insecureConnectionUnencrypted": "Šis ryšys nėra šifruotas. Prisijungimo duomenys siunčiami paprastu tekstu.",
             "secureConnectionTitle": "Šifruotas ryšys per {protocol}",
-            "usedNoCap": "panaudota (be kvotos limito)",
             "usedScanAction": "Apskaičiuoti naudojamą saugyklą",
             "usedScanHint": "Rekursyviai nuskaityti medį, kad būtų apskaičiuota naudojama vieta. Kartu su rankiniu bendru dydžiu rodo naudojama/bendra/%. Vykdoma pagal poreikį arba kai išsaugotame profilyje įjungtas automatinis nuskaitymas.",
             "usedScanRunning": "Nuskaitoma naudojama saugykla...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} valanda",
             "intervalHoursMany": "{count} val.",
             "resumeNeedsCompare": "Šio nutraukto sinchronizavimo saugiai tęsti negalima. Prieš sinchronizuodami atlikite naują palyginimą.",
-            "planStaleAfterBatch": "Apskaičiavus šį planą, baigėsi kita failų operacija. Prieš sinchronizuodami atlikite naują palyginimą."
+            "planStaleAfterBatch": "Apskaičiavus šį planą, baigėsi kita failų operacija. Prieš sinchronizuodami atlikite naują palyginimą.",
+            "leftOut": "Nesinchronizuota, palikta nepakeista abiejose pusėse: {count}. Kiekvienas elementas yra simbolinė nuoroda, kelias, kurio nepavyko nuskaityti, arba pavadinimas, kuris serveryje pasitaiko daugiau nei vieną kartą."
         },
         "ui": {
             "syncing": "Sinchronizuojama...",

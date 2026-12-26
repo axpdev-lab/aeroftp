@@ -522,7 +522,9 @@ const OF_A = { isConnected: true, connectionOwner: '1:1', providerType: 'webdav'
     remotePath: '/FOLDER-OF-A', selectedFiles: ['SELECTED-OF-A'], activeFilePanel: 'remote' as const,
     editorFileName: 'EDITOR-OF-A', editorFilePath: '/EDITOR-OF-A', editorFileIsRemote: true, editorFileOwner: '1:1' };
 const shows = (props: Record<string, unknown>) => act(async () => root.render(h(AIChat, { appLocked: false, ...props })));
-const told = async () => { await send('fix the build and refactor the code'); return JSON.stringify(sent('ai_chat')); };
+// The ids of a turn and of a request are random: four of their digits can be the port.
+const UUID = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+const told = async () => { await send('fix the build and refactor the code'); return JSON.stringify(sent('ai_chat')).replace(UUID, ''); };
 const SECRETS = ['HOST-OF-A', '8443', 'USER-OF-A', 'FOLDER-OF-A', 'SELECTED-OF-A', 'EDITOR-OF-A'];
 
 it('tells the model of the connection of the account that writes', async () => {

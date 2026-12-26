@@ -619,7 +619,7 @@ describe('quit guard behavioral regressions', () => {
 
     let retriedIds: string[] = [];
     await act(async () => {
-      retriedIds = queue.retryAllFailed();
+      retriedIds = queue.retryAllFailed(() => true);
       expect(queue.getItemNow(failedRestoredId)?.restored).toBe(false);
       expect(queue.hasActiveTransfersNow()).toBe(true);
     });

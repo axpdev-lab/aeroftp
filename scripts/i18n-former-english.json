@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "5ec83573caed099a0c92bc15566e9574f8f1a20a99a88638364d8d7c2b612aff",
+    "enHash": "bf553d8b7b4afa686c5416b1c950971167040476f3e403a28c71ac923d5f4783",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -783,6 +783,9 @@
         "syncPanel.canaryDryRun": [
             "Nothing is transferred: this previews what a full sync would do, computed from the sample (similar to rclone --dry-run)."
         ],
+        "syncPanel.leftOut": [
+            "Not synced, left as they are on both sides: {count}. Each is a symbolic link, or a path that could not be read."
+        ],
         "syncPanel.maniacWarningBody": [
             "No journal. No verification. No retry. Maximum raw speed. If something fails, it's gone. A full verification scan will run after sync completes."
         ],
@@ -840,6 +843,10 @@
         ],
         "transfer.restoredHint": [
             "Restored from a previous session. Reconnect to the same server, then press Retry to re-run."
+        ],
+        "transfer.restoredRowsRefused": [
+            "Transfers left by an earlier version and not restored: {count}. The server or account they belong to is not known. The restore itself changed no file, but a transfer that was interrupted may have left an incomplete one: check before you start them again from the file panels.",
+            "Transfers left by an earlier version and not restored: {count}. Their server is not known. No file was changed; start them again from the file panels."
         ],
         "transfer.resumeEndedByUnlock": [
             "The app was locked and unlocked while transfers were being resumed. The remaining ones were not started. Resume them again."

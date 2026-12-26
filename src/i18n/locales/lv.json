@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?",
             "badgeServerCopy": "KOPIJA SERVERĪ",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
+            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz.",
+            "resumeOpenServer": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma ar {server}. Izveidojiet savienojumu ar to, izmantojot to pašu pieteikšanos, un pēc tam turpiniet.",
+            "resumeServerUnknown": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma, un tās serveris netika saglabāts. Sāciet to vēlreiz no failu paneļiem.",
+            "restoredRowsRefused": "Neatjaunotās pārsūtīšanas: {count}. Nav zināms, kuram serverim vai kontam tās pieder. Pati atjaunošana nemainīja nevienu failu, taču pārtraukta pārsūtīšana, iespējams, ir atstājusi nepilnīgu failu: pārbaudiet to, pirms sākat tās vēlreiz no failu paneļiem."
         },
         "settings": {
             "title": "Iestatījumi",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistents",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Šis pakalpojums pārsūta failus nešifrētus. Lai tie paliktu privāti, ieslēdziet AeroCrypt vai Rclone Crypt pārklājumu: saturs tiek šifrēts jūsu datorā pirms augšupielādes. Pārklājums neaizsargā piekļuves marķieri.",
             "insecureConnectionTitle": "Sertifikātu pārbaude ir atspējota",
             "update": "Atjauninājums",
             "insecureConnectionUnencrypted": "Šis savienojums nav šifrēts. Akreditācijas dati tiek sūtīti vienkāršā tekstā.",
             "secureConnectionTitle": "Šifrēts savienojums caur {protocol}",
-            "usedNoCap": "izmantots (bez kvotas ierobežojuma)",
             "usedScanAction": "Aprēķināt izmantoto krātuvi",
             "usedScanHint": "Rekursīvi skenēt koku, lai aprēķinātu izmantoto vietu. Kopā ar manuālo kopapjomu rāda izmantots/kopā/%. Tiek izpildīts pēc pieprasījuma vai kad saglabātajam profilam ir ieslēgta automātiskā skenēšana.",
             "usedScanRunning": "Notiek izmantotās krātuves skenēšana...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} stunda",
             "intervalHoursMany": "{count} stundas",
             "resumeNeedsCompare": "Šo pārtraukto sinhronizāciju nevar droši atsākt. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
-            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu."
+            "planStaleAfterBatch": "Pēc šī plāna aprēķināšanas pabeigta cita failu darbība. Pirms sinhronizēšanas veiciet jaunu salīdzināšanu.",
+            "leftOut": "Nav sinhronizēts, atstāts nemainīts abās pusēs: {count}. Katrs vienums ir simboliskā saite, ceļš, ko neizdevās nolasīt, vai nosaukums, kas serverī sastopams vairāk nekā vienu reizi."
         },
         "ui": {
             "syncing": "Sinhronizē...",

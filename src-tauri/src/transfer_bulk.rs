@@ -289,6 +289,17 @@ pub(crate) async fn execute_provider_bulk(
             // to downloads, whose local destination is already explicit.
             Ok(())
         };
+        let destination = std::path::Path::new(&entry.local_path);
+        if !upload && crate::providers::seen_local::check(destination).is_err() {
+            let failure = TransferFailure::new(
+                TransferFailureKind::LocalIo,
+                crate::providers::seen_local::CHANGED,
+                false,
+            );
+            emit_event(sink.as_ref(), entry, upload, "file_error", Some(&failure));
+            settled[index] = Some(TransferOutcome::Failed(failure));
+            continue;
+        }
         match validation {
             Ok(()) => submitted.push(index),
             Err(error) => {
@@ -500,6 +511,9 @@ pub struct SyncBulkItem {
     /// download does.
     #[serde(default)]
     pub modified: Option<String>,
+    /// What the comparison saw at the destination of a download.
+    #[serde(default)]
+    pub seen_local: Option<crate::providers::seen_local::SeenLocalParam>,
 }
 
 /// What became of one file of [`run_sync_bulk`], in the order the run sent
@@ -536,6 +550,16 @@ pub(crate) async fn run_sync_bulk(
     token: &CancellationToken,
     timeout_seconds: u64,
 ) -> Vec<SyncBulkResult> {
+    let _seen: Vec<_> = items
+        .iter()
+        .filter(|_| !upload)
+        .filter_map(|item| {
+            let path = std::path::Path::new(&item.local_path);
+            item.seen_local
+                .clone()
+                .map(|seen| crate::providers::seen_local::expect(path, seen))
+        })
+        .collect();
     let run = chrono::Utc::now().timestamp_millis();
     let entries: Vec<TransferEntry> = items
         .iter()
@@ -584,6 +608,16 @@ pub(crate) async fn run_sync_bulk(
                     if failure.kind == TransferFailureKind::TargetChanged =>
                 {
                     SyncBulkResult::TargetChanged
+                }
+                TransferOutcome::Failed(_)
+                    if !upload
+                        && crate::providers::seen_local::was_refused(std::path::Path::new(
+                            &items[index].local_path,
+                        )) =>
+                {
+                    SyncBulkResult::Failed {
+                        message: crate::providers::seen_local::CHANGED.to_string(),
+                    }
                 }
                 TransferOutcome::Failed(failure) => SyncBulkResult::Failed {
                     message: failure.message,
@@ -1185,6 +1219,7 @@ pub(crate) mod tests {
                 remote_path: format!("/r{path}"),
                 size: 4,
                 modified: None,
+                seen_local: None,
             })
             .collect()
     }
@@ -1286,6 +1321,42 @@ pub(crate) mod tests {
                 "the lone file is the run's"
             );
         }
+    }
+
+    /// The page sends what its comparison saw with each file: one saved since is
+    /// refused before the native program starts, the others go.
+    #[tokio::test]
+    async fn a_sync_bulk_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::{SeenLocalParam, CHANGED};
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedBulk::default();
+        let bulks = provider.bulks.clone();
+        let mut items = sync_items(&["/a/saved.txt", "/a/2.txt", "/a/3.txt"]);
+        for item in &mut items {
+            let name = item.remote_path.rsplit('/').next().unwrap().to_string();
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"old").unwrap();
+            item.local_path = path.to_string_lossy().into_owned();
+            item.seen_local = Some(SeenLocalParam {
+                size: Some(3),
+                ..Default::default()
+            });
+        }
+        let saved = dir.path().join("saved.txt");
+        std::fs::write(&saved, b"saved by the user").unwrap();
+        let results = sync_bulk(provider, &items, false, &CancellationToken::new()).await;
+        assert_eq!(
+            results,
+            [
+                SyncBulkResult::Failed {
+                    message: CHANGED.to_string()
+                },
+                SyncBulkResult::Completed,
+                SyncBulkResult::Completed
+            ]
+        );
+        assert_eq!(*bulks.lock().unwrap(), [vec!["/r/a/2.txt", "/r/a/3.txt"]]);
+        assert_eq!(std::fs::read(&saved).unwrap(), b"saved by the user");
     }
 
     /// A file the native program never took gets one single-file attempt

@@ -1188,6 +1188,10 @@ fn s3_error_code_and_message(body: &str) -> Option<String> {
     }
 }
 
+/// The key `stat` keeps an object's `Last-Modified` under in the metadata: the
+/// time a listing gives, where `modified` is the source time sent with it.
+pub(crate) const LISTED_TIME_KEY: &str = "last-modified";
+
 /// S3 Storage Provider
 #[derive(Clone)]
 pub struct S3Provider {
@@ -10050,6 +10054,9 @@ impl S3Provider {
                     .and_then(|v| v.to_str().ok())
                 {
                     metadata.insert(Self::MTIME_METADATA_HEADER.to_string(), raw.to_string());
+                }
+                if let Some(listed) = super::multi_thread::response_time(response.headers()) {
+                    metadata.insert(LISTED_TIME_KEY.to_string(), listed);
                 }
 
                 let entry = RemoteEntry {
@@ -33291,6 +33298,11 @@ mod tests {
         let entry = provider.stat("/with-meta.bin").await.expect("stat");
         assert_eq!(entry.modified.as_deref(), Some("2024-09-06T05:20:00.123Z"));
         assert_eq!(entry.size, 7);
+        assert_eq!(
+            entry.metadata.get(LISTED_TIME_KEY).map(String::as_str),
+            Some("Sun, 06 Sep 2026 20:11:32 GMT"),
+            "the time a listing gives travels beside it"
+        );
     }
 
     #[tokio::test]

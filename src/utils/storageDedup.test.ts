@@ -1431,6 +1431,49 @@ describe('hosted Nextcloud keys (src/shared/hosted-nextcloud-dedup-cases.json)',
     });
 });
 
+// The footer read the cached total alone, while the row above it read the
+// manual one: a Swift server given an invented 40 GB counted them for ever.
+describe('the footer total', () => {
+    const GB = 1024 ** 3;
+    const swift = (extra: Partial<ServerProfile>): ServerProfile => ({
+        ...make({ id: 's', protocol: 'swift', host: 'https://keystone.example.com', used: GB, total: 40 * GB }), ...extra,
+    });
+    const sum = (server: ServerProfile) => {
+        const { totalUsed, totalTotal, dedupedQuotaCount } = aggregateByDedupKey([server]);
+        return [totalUsed, totalTotal, dedupedQuotaCount];
+    };
+    it('counts the manual total in place of the cached one', () => {
+        expect(sum(swift({ options: { manualTotalBytes: 100 * GB } }))).toEqual([GB, 100 * GB, 1]);
+    });
+    it('counts the manual total of a profile without a saved figure, as its row does', () => {
+        const options = { manualTotalBytes: 100 * GB };
+        for (const extra of [{}, { lastQuotaStatus: { state: 'unsupported' as const, checked_at: 'now' } }]) {
+            const server = swift({ lastQuota: undefined, options, ...extra });
+            expect(sum(server)).toEqual([0, 100 * GB, 1]);
+            expect(aggregateByDedupKey([server]).byProtocolClass).toMatchObject([{ used: 0, total: 100 * GB, quotaCount: 1 }]);
+        }
+        expect(sum(swift({ lastQuota: undefined }))).toEqual([0, 0, 0]);
+    });
+    it('drops a figure the server took back', () => {
+        expect(sum(swift({ lastQuotaStatus: { state: 'unsupported', checked_at: 'now' } }))).toEqual([0, 0, 0]);
+    });
+    it('leaves out used space without a limit', () => {
+        expect(sum(swift({ lastQuota: { used: GB, total: 0, fetched_at: 'now' } }))).toEqual([0, 0, 0]);
+    });
+    it('joins the used space one profile knows with the total another one has', () => {
+        const sftp = (id: string, extra: Partial<ServerProfile>): ServerProfile => ({
+            ...make({ id, protocol: 'sftp', host: 'nas.example.com', username: 'ada' }), ...extra,
+        });
+        const scanned = sftp('a', { lastQuota: { used: 700, total: 0, fetched_at: 'now', usedSource: 'scan' } });
+        const capped = sftp('b', { options: { manualTotalBytes: 1000 } });
+        for (const servers of [[scanned, capped], [capped, scanned]]) {
+            const summary = aggregateByDedupKey(servers);
+            expect(summary).toMatchObject({ uniqueCount: 1, totalUsed: 700, totalTotal: 1000, dedupedQuotaCount: 1 });
+            expect(summary.byProtocolClass).toMatchObject([{ used: 700, total: 1000, quotaCount: 1 }]);
+        }
+    });
+});
+
 // The same cases as `native_dosya_profiles_key_by_their_workspace` in Rust: two
 // keys of one workspace are one drive, wherever the profile keeps the
 // workspace, and a profile that names none joins no other.

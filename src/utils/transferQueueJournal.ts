@@ -7,6 +7,7 @@
 import { isWindowsLocalPath, normalizeLocalPath } from './localPath';
 
 import type { TransferItem, TransferStatus, TransferType } from '../components/TransferQueue';
+import type { QuickConnectServer } from './quickConnectServer';
 
 /** Journal direction values (serde rename_all = "snake_case"). */
 export type JournalDirection = 'upload' | 'download';
@@ -31,6 +32,8 @@ export interface JournalDescriptorFields {
     filename: string;
     size: number;
     is_folder: boolean;
+    /** The server of a quick connect (`profile_id` null), once it is known. */
+    server?: QuickConnectServer;
 }
 
 /** Full journal entry as accepted by save_transfer_queue_journal_cmd. */
@@ -46,12 +49,50 @@ export interface TransferQueueJournalEntryDto {
     status: JournalStatus;
     attempts: number;
     last_error?: string;
+    server?: QuickConnectServer;
 }
 
-/** Payload of load_transfer_queue_journal_cmd (null when no file). */
-export interface TransferQueueJournalDto {
-    updated_at: string;
+/** Answer of load_transfer_queue_journal_cmd. */
+export interface RestoredQueueDto {
+    /** The account the rows belong to, `null` without accounts. */
+    account: number | null;
+    /** When that account was created. A save names it back: an import can give
+     *  the same id to another account. */
+    created: number | null;
     entries: TransferQueueJournalEntryDto[];
+    /** How many of `entries`, the last ones, were queued before there was an
+     *  account: a window that was open then already shows them. */
+    local: number;
+    /** Rows of an older version set aside: nothing says where they go. */
+    refused: number;
+    /** Why the journal was not read: nothing may be saved over it. */
+    problem: string | null;
+}
+
+/**
+ * The entries a window does not show yet, once the rows it queued before the
+ * first account (`shown`) are of that account. The last `local` entries are
+ * those rows. Only one answer says so, and another can overtake it: each row
+ * then takes out the last entry of its own transfer.
+ */
+export function entriesNotShown(
+    entries: TransferQueueJournalEntryDto[],
+    local: number,
+    shown: JournalDescriptorFields[],
+): TransferQueueJournalEntryDto[] {
+    if (local > 0) return entries.slice(0, entries.length - local);
+    const rows = [...shown];
+    const kept: TransferQueueJournalEntryDto[] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        // Not the id: a row restored in this window has another one.
+        const row = rows.findIndex(r => r.direction === entry.direction && r.local_path === entry.local_path
+            && r.remote_path === entry.remote_path && r.profile_id === entry.profile_id
+            && r.server?.target === entry.server?.target);
+        if (row >= 0) rows.splice(row, 1);
+        else kept.unshift(entry);
+    }
+    return kept;
 }
 
 /**
@@ -210,6 +251,7 @@ export function buildJournalEntries(
         if (item.error) {
             entry.last_error = item.error;
         }
+        if (desc.server) entry.server = desc.server;
         entries.push(entry);
     }
     return entries;

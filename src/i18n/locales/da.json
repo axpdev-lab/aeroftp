@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
             "badgeServerCopy": "SERVERKOPI",
             "serverCopyObjectsProgress": "Objekter: {done}/{total}",
-            "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
+            "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen.",
+            "resumeOpenServer": "Ikke startet: denne overførsel blev sat i kø fra en hurtig forbindelse til {server}. Opret forbindelse dertil med det samme login, og genoptag den derefter.",
+            "resumeServerUnknown": "Ikke startet: denne overførsel blev sat i kø fra en hurtig forbindelse, og dens server blev ikke gemt. Start den igen fra filpanelerne.",
+            "restoredRowsRefused": "Overførsler, som ikke er gendannet: {count}. Det vides ikke, hvilken server eller konto de tilhører. Selve gendannelsen ændrede ingen filer, men en afbrudt overførsel kan have efterladt en ufuldstændig fil: kontrollér det, før du starter dem igen fra filpanelerne."
         },
         "settings": {
             "title": "Indstillinger",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Denne tjeneste overfører filer ukrypteret. Slå et AeroCrypt- eller Rclone Crypt-overlay til for at holde dem private: indholdet krypteres på din computer før upload. Overlayet beskytter ikke adgangstokenet.",
             "insecureConnectionTitle": "Certifikatverificering er deaktiveret",
             "update": "Opdatering",
             "insecureConnectionUnencrypted": "Denne forbindelse er ikke krypteret. Loginoplysninger sendes som almindelig tekst.",
             "secureConnectionTitle": "Krypteret forbindelse via {protocol}",
-            "usedNoCap": "brugt (ingen kvotegrænse)",
             "usedScanAction": "Beregn brugt lagerplads",
             "usedScanHint": "Scan træet rekursivt for at beregne brugt plads. Kombineret med et manuelt samlet tal viser det brugt/samlet/%. Kører efter behov eller når den gemte profil har automatisk scanning aktiveret.",
             "usedScanRunning": "Scanner brugt lagerplads...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} time",
             "intervalHoursMany": "{count} timer",
             "resumeNeedsCompare": "Denne afbrudte synkronisering kan ikke genoptages sikkert. Foretag en ny sammenligning før synkronisering.",
-            "planStaleAfterBatch": "En anden filhandling blev afsluttet, efter at denne plan blev beregnet. Foretag en ny sammenligning før synkronisering."
+            "planStaleAfterBatch": "En anden filhandling blev afsluttet, efter at denne plan blev beregnet. Foretag en ny sammenligning før synkronisering.",
+            "leftOut": "Ikke synkroniseret, efterladt uændret på begge sider: {count}. Hvert element er et symbolsk link, en sti, der ikke kunne læses, eller et navn, der findes mere end én gang på serveren."
         },
         "ui": {
             "syncing": "Synkroniserer...",

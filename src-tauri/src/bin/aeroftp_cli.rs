@@ -89,6 +89,7 @@ use ftp_client_gui_lib::profile_loader::{
     S3_PATH_STYLE_SOURCE_META_KEY, S3_PROVIDER_ID_META_KEY, S3_REGION_SOURCE_META_KEY,
 };
 use ftp_client_gui_lib::providers::{
+    seen_local::{self, SeenLocal},
     FileVersion, ProviderConfig, ProviderError, ProviderFactory, ProviderType, RemoteEntry,
     ShareLinkOptions, StorageProvider, TrashEntry,
 };
@@ -6441,6 +6442,9 @@ struct CliStorageResult {
     total: u64,
     free: u64,
     used_percent: f64,
+    /// Whether `total` is a limit. False when nobody gave one: `total`, `free`
+    /// and `used_percent` are then 0 without meaning a full or empty disk.
+    quota_known: bool,
     /// "api" when the cap came from the provider, "manual" when it came
     /// from the profile's manualTotalBytes override (item 4a). Omitted when
     /// there is no cap at all, keeping the JSON shape back-compatible.
@@ -11476,6 +11480,10 @@ async fn download_with_resume(
                 .await;
         if offset > 0 {
             refuse_local_name(local_path)?;
+            // No comparison came first: what is there now may be replaced, a
+            // file saved while the rest arrives may not.
+            let _seen =
+                ftp_client_gui_lib::providers::seen_local::expect_as_it_is(Path::new(local_path));
             return provider
                 .resume_download_checked(remote_path, local_path, offset, progress_cb)
                 .await;
@@ -11706,13 +11714,20 @@ fn report_interrupted(format: OutputFormat, what: &str) -> i32 {
 /// completed) is never touched. Silent best-effort: the UI already removed
 /// the row. The resumable part and the segmented temporary are removed only
 /// when no live transfer holds them (CodeRabbit on 487373b2): a transfer of
-/// the same file still running, or started since, keeps its own.
-async fn discard_partial_sidecars(local_path: &str) {
+/// the same file still running, or started since, keeps its own. A path in
+/// `kept` is left as it is.
+async fn discard_partial_sidecars(
+    local_path: &str,
+    kept: &std::collections::HashSet<std::path::PathBuf>,
+) {
     let local = std::path::Path::new(local_path);
     for temp in [
         ftp_client_gui_lib::providers::multi_thread::aerotmp_path_for(local),
         ftp_client_gui_lib::providers::multi_thread::segmented_temp_path_for(local),
     ] {
+        if kept.contains(&temp) {
+            continue;
+        }
         let _ = tokio::task::spawn_blocking(move || {
             ftp_client_gui_lib::providers::atomic_write::remove_temp_unless_live(&temp)
         })
@@ -11720,7 +11735,65 @@ async fn discard_partial_sidecars(local_path: &str) {
     }
     let readahead_temp =
         ftp_client_gui_lib::providers::atomic_write::readahead_temp_path_for(local);
-    let _ = tokio::fs::remove_file(&readahead_temp).await;
+    if !kept.contains(&readahead_temp) {
+        let _ = tokio::fs::remove_file(&readahead_temp).await;
+    }
+}
+
+/// What clearing a row of the TUI queue may remove. Only a download that did
+/// not complete has parts of its own: a finished one renamed them, and the
+/// file next to an upload's source is not the upload's.
+#[derive(Default)]
+struct TuiDownloadParts {
+    /// Local paths of the downloads started and not completed.
+    unfinished: std::collections::HashSet<String>,
+    /// Part names already taken when a copy from this computer started. One
+    /// of them can be the source of the copy (`report.aerotmp` to `report`).
+    kept: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl TuiDownloadParts {
+    fn started(&mut self, source: ftp_client_gui_lib::providers::ProviderType, local_path: &str) {
+        use ftp_client_gui_lib::providers::{atomic_write, multi_thread, ProviderType};
+        self.unfinished.insert(local_path.to_string());
+        // From a server, a part that was there is the one the download goes on
+        // from, and it is discarded with the row.
+        if !matches!(
+            source,
+            ProviderType::Local | ProviderType::Mtp | ProviderType::Peer
+        ) {
+            return;
+        }
+        let local = std::path::Path::new(local_path);
+        let part = multi_thread::aerotmp_path_for(local);
+        let segmented = multi_thread::segmented_temp_path_for(local);
+        let readahead = atomic_write::readahead_temp_path_for(local);
+        for (name, kept) in [
+            (part.clone(), part.clone()),
+            // The record is removed together with its part.
+            (atomic_write::part_record_path_for(local), part),
+            (segmented.clone(), segmented),
+            (readahead.clone(), readahead),
+        ] {
+            let free = matches!(
+                std::fs::symlink_metadata(&name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if !free {
+                self.kept.insert(kept);
+            }
+        }
+    }
+
+    fn completed(&mut self, local_path: &str) {
+        self.unfinished.remove(local_path);
+    }
+
+    async fn discard(&mut self, local_path: &str) {
+        if self.unfinished.remove(local_path) {
+            discard_partial_sidecars(local_path, &self.kept).await;
+        }
+    }
 }
 
 /// Run a `--delta` attempt until it ends or Ctrl-C stops it (`None`). The
@@ -11982,6 +12055,13 @@ async fn until_ctrl_c<T>(
     }
 }
 
+/// Refuses a download over a file saved after the scan of its sync, before
+/// anything is read. No sync, no refusal.
+fn keep_saved_file(local_path: &str) -> Result<(), TransferOnError> {
+    ftp_client_gui_lib::providers::seen_local::check(Path::new(local_path))
+        .map_err(|kept| TransferOnError::about_the_file(kept.to_string()))
+}
+
 /// One download on a connection the caller holds: it neither opens nor
 /// closes it (see [`run_on_worker_connections`]). With `cancelled`, Ctrl-C
 /// ends the transfer in flight, as the shared executor does: it settles as a
@@ -12005,6 +12085,8 @@ async fn download_transfer_on(
             "max-transfer limit reached".to_string(),
         ));
     }
+
+    keep_saved_file(&local_path)?;
 
     let (progress_cb, attempt) = match aggregate {
         Some(aggregate) => {
@@ -12032,12 +12114,15 @@ async fn download_transfer_on(
     // the single-file commands and remove that partial artifact.
     if result.is_err() && cli.inplace && !cli.partial {
         remove_inplace_leftover(&local_path, before).await;
+    } else if result.is_err() {
+        seen_local::left_in_part(Path::new(&local_path)).await;
     }
 
     // Account transferred bytes, and keep the remote mtime on the local copy
     // (same as the shared executor and the GUI).
     let mut landed = None;
     if result.is_ok() {
+        ftp_client_gui_lib::providers::seen_local::landed(Path::new(&local_path));
         let read_time = provider.take_download_time(false);
         ftp_client_gui_lib::preserve_remote_mtime(
             &local_path,
@@ -12085,6 +12170,7 @@ async fn download_staged_on(
     cancelled: &AtomicBool,
     refusal: Option<&BindRefusal>,
 ) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
+    keep_saved_file(&local_path)?;
     let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
         owed,
         Path::new(&local_path),
@@ -17033,6 +17119,7 @@ fn aerocloud_print_sync_result(
                 "reason": e.reason,
                 "isDir": e.is_dir,
                 "needsReview": e.needs_review,
+                "leftOut": e.left_out,
             })).collect::<Vec<_>>(),
             "conflicts": r.conflicts,
             "errors": r.errors,
@@ -21991,6 +22078,7 @@ async fn run_cli_tui_worker(
     // replayed in arrival order before the worker blocks on the channel again,
     // so nothing the user did mid-transfer is lost or reordered.
     let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
+    let mut download_parts = TuiDownloadParts::default();
 
     loop {
         let command = match pending.pop_front() {
@@ -22269,6 +22357,7 @@ async fn run_cli_tui_worker(
                     });
                     continue;
                 };
+                download_parts.started(active_session.provider_mut().provider_type(), &local_path);
                 let transfer = download_tui_session_via_cli_handler(
                     active_session,
                     &remote_path,
@@ -22280,6 +22369,7 @@ async fn run_cli_tui_worker(
                     .await
                 {
                     TransferDrive::Completed => {
+                        download_parts.completed(&local_path);
                         let _ = event_tx.send(WorkerEvent::TransferDone {
                             id,
                             message: format!("Downloaded {} -> {}", remote_path, local_path),
@@ -22376,7 +22466,7 @@ async fn run_cli_tui_worker(
                 }
             }
             WorkerCommand::DiscardPartial { local_path } => {
-                discard_partial_sidecars(&local_path).await;
+                download_parts.discard(&local_path).await;
             }
             // Phase 3: real local filesystem listing/stat for dual-pane.
             WorkerCommand::LocalList { path } => {
@@ -22947,6 +23037,20 @@ async fn cmd_tui(cli: &mut Cli, format: OutputFormat) -> i32 {
     }
 }
 
+/// The total the summary counts. A manual one is not a storage where the provider
+/// reads its own quota and nothing was read yet: the app does not count it either.
+fn profile_summary_total(p: &serde_json::Value) -> Option<u64> {
+    let text = |key: &str| p.get(key).and_then(|v| v.as_str());
+    let read = profile_effective_used(p).is_some() || profile_api_total(p).is_some_and(|t| t > 0);
+    let own_quota = ftp_client_gui_lib::storage_dedup::serves_own_quota(
+        text("protocol").unwrap_or("ftp"),
+        text("providerId"),
+        text("host").unwrap_or(""),
+        p.get("options"),
+    );
+    profile_effective_total(p).filter(|_| read || !own_quota)
+}
+
 /// Build `ProfileView` borrows from the in-memory profile JSON. The lifetime
 /// is tied to the input vector: the caller keeps it alive for as long as the
 /// views are needed.
@@ -22963,7 +23067,7 @@ fn build_profile_views(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect()
@@ -23383,7 +23487,7 @@ fn render_profiles_text(
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
-            total: profile_effective_total(p),
+            total: profile_summary_total(p),
             options: p.get("options"),
         })
         .collect();
@@ -41433,6 +41537,8 @@ async fn cmd_get_recursive(
     let refused_names: usize;
     let scan_stopped: bool;
     let mut errors: Vec<String>;
+    // The files that arrived, as each download left them (see `GetRun`).
+    let arrived: HashMap<String, (u64, String)>;
     // DAG-P2-07 (block E): engine-level stats when this folder download ran on
     // the converged DAG-engine path; stays `None` on the legacy fallback.
     let mut engine_stats: Option<ftp_client_gui_lib::transfer_dag::EngineTransferStats> = None;
@@ -41541,6 +41647,7 @@ async fn cmd_get_recursive(
         over_budget = outcome.over_budget;
         // `extend`, not `=`: see the known-list path below.
         errors.extend(outcome.errors);
+        arrived = outcome.landed;
         engine_stats = outcome.engine_stats;
         download_segments = Some(outcome.download_segments);
     } else {
@@ -41628,6 +41735,7 @@ async fn cmd_get_recursive(
                 // in another reported success: the exact defect this branch exists
                 // to close, reintroduced one line later. Raised by CodeRabbit.
                 errors.extend(outcome.errors);
+                arrived = outcome.landed;
                 engine_stats = outcome.engine_stats;
                 download_segments = Some(outcome.download_segments);
             }
@@ -41660,6 +41768,7 @@ async fn cmd_get_recursive(
                             if let Some(parent) = Path::new(&local_path).parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
+                            let target = local_path.clone();
                             let outcome = download_transfer_on(
                                 &mut *conn,
                                 remote_path.clone(),
@@ -41672,27 +41781,36 @@ async fn cmd_get_recursive(
                                 Some(&*cancelled),
                             )
                             .await;
-                            WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
+                            WorkerJobDone::from_transfer(
+                                conn,
+                                outcome,
+                                |left| (size, left.map(|left| (target, left))),
+                                |err| format!("{remote_path}: {err}"),
+                            )
                         }
                     },
                 )
                 .await;
 
+                let mut landed = HashMap::new();
                 for result in results {
                     match result {
-                        Ok(bytes) => {
+                        Ok((bytes, left)) => {
                             downloaded += 1;
                             done_bytes += bytes;
+                            landed.extend(left);
                         }
                         Err(err) => errors.push(err),
                     }
                 }
+                arrived = landed;
             }
         }
     }
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
     }
+    get_run_note_failures(arrived, &errors);
 
     let elapsed = start.elapsed();
     // A scan Ctrl-C cut short planned only part of the tree: the files it
@@ -41914,6 +42032,8 @@ async fn cmd_get_glob(
     // the converged DAG-engine path; stays `None` on the legacy fallback.
     let mut engine_stats: Option<ftp_client_gui_lib::transfer_dag::EngineTransferStats> = None;
     let mut download_segments = None;
+    // The files that arrived, as each download left them (see `GetRun`).
+    let arrived: HashMap<String, (u64, String)>;
 
     // PD-CLI-CONV-C: converge the glob file-level batch on the SAME shared
     // provider executor + orchestrator `aeroftp get -r` uses
@@ -41937,6 +42057,7 @@ async fn cmd_get_glob(
             downloaded = outcome.downloaded;
             over_budget = outcome.over_budget;
             errors.extend(outcome.errors);
+            arrived = outcome.landed;
             engine_stats = outcome.engine_stats;
             download_segments = Some(outcome.download_segments);
         }
@@ -41969,6 +42090,7 @@ async fn cmd_get_glob(
                         if let Some(parent) = Path::new(&local_path).parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
+                        let target = local_path.clone();
                         let outcome = download_transfer_on(
                             &mut *conn,
                             remote_path.clone(),
@@ -41981,24 +42103,35 @@ async fn cmd_get_glob(
                             Some(&*cancelled),
                         )
                         .await;
-                        WorkerJobDone::from_transfer(conn, outcome, |_| remote_path, |err| err)
+                        WorkerJobDone::from_transfer(
+                            conn,
+                            outcome,
+                            |left| left.map(|left| (target, left)),
+                            |err| format!("{remote_path}: {err}"),
+                        )
                     }
                 },
             )
             .await;
 
+            let mut landed = HashMap::new();
             for result in results {
                 match result {
-                    Ok(_) => downloaded += 1,
+                    Ok(left) => {
+                        downloaded += 1;
+                        landed.extend(left);
+                    }
                     Err(err) => errors.push(err),
                 }
             }
+            arrived = landed;
         }
     }
 
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
     }
+    get_run_note_failures(arrived, &errors);
 
     let elapsed = start.elapsed();
     let interrupted =
@@ -42013,6 +42146,9 @@ async fn cmd_get_glob(
                     total,
                     elapsed.as_secs_f64()
                 );
+                for err in &errors {
+                    eprintln!("  Error: {}", err);
+                }
             }
         }
         OutputFormat::Json => {
@@ -42065,6 +42201,92 @@ async fn cmd_get_glob(
     } else {
         4
     }
+}
+
+/// What one `get` command keeps across its attempts (the text mode's
+/// `--retries` reruns it). `get` replaces what is there, as asked, but only
+/// once: a file that had arrived and that the user then changed was replaced
+/// again when another file made the command run a second time.
+/// [`get_with_retries`] scopes it to the command.
+#[derive(Default)]
+struct GetRun {
+    /// By local path, the files that arrived. A later attempt replaces one only
+    /// while it is still what this command left there.
+    arrived: Mutex<HashMap<String, seen_local::Expectation>>,
+    /// Every failure of the last attempt was a file it kept.
+    only_kept: AtomicBool,
+}
+
+tokio::task_local! {
+    static GET_RUN: Arc<GetRun>;
+}
+
+/// An attempt of a `get` of several files ends with `errors`: `arrived` is what
+/// it did download, each file as the download left it.
+fn get_run_note_failures(arrived: HashMap<String, (u64, String)>, errors: &[String]) {
+    if errors.is_empty() {
+        return;
+    }
+    let _ = GET_RUN.try_with(|run| {
+        let mut held = run
+            .arrived
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (path, (size, modified)) in arrived {
+            let left = SeenLocal::from_scan(Some((size, Some(modified.as_str()))));
+            let stated = seen_local::expect(Path::new(&path), left);
+            held.insert(path, stated);
+        }
+        let only_kept = errors
+            .iter()
+            .all(|error| error.contains(seen_local::CHANGED));
+        run.only_kept.store(only_kept, Ordering::Relaxed);
+    });
+}
+
+/// `get` with the text mode's retries, as [`retry_transfer_command`] runs them,
+/// and with what [`GetRun`] keeps. An attempt that only left changed files alone
+/// is the last: the next one would leave them alone again.
+#[allow(clippy::too_many_arguments)]
+async fn get_with_retries(
+    url: &str,
+    remote: &str,
+    local: Option<&str>,
+    recursive: bool,
+    segments: usize,
+    delta: bool,
+    cli: &Cli,
+    format: OutputFormat,
+    cancelled: Arc<AtomicBool>,
+) -> i32 {
+    let run = Arc::new(GetRun::default());
+    GET_RUN
+        .scope(run.clone(), async {
+            retry_transfer_command(
+                cli,
+                effective_max_attempts(cli, format),
+                parse_retry_sleep(&cli.retries_sleep),
+                resolve_max_transfer(cli),
+                &cancelled,
+                || {
+                    run.only_kept.store(false, Ordering::Relaxed);
+                    cmd_get(
+                        url,
+                        remote,
+                        local,
+                        recursive,
+                        segments,
+                        delta,
+                        cli,
+                        format,
+                        cancelled.clone(),
+                    )
+                },
+                || run.only_kept.load(Ordering::Relaxed),
+            )
+            .await
+        })
+        .await
 }
 
 /// What one `put` command learns across its attempts (the text mode's
@@ -42148,7 +42370,7 @@ async fn put_with_retries(
     let run = Arc::new(PutRun::default());
     PUT_RUN
         .scope(run.clone(), async {
-            retry_transfer_command_until(
+            retry_transfer_command(
                 cli,
                 effective_max_attempts(cli, format),
                 parse_retry_sleep(&cli.retries_sleep),
@@ -52557,7 +52779,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             );
                         } else {
                             println!(
-                                "  Total: unmetered (set a manual cap in the profile to show %)"
+                                "  Total: not reported (set a manual cap in the profile to show %)"
                             );
                         }
                         eprintln!("  Scope: {} ({})", scope, root);
@@ -52574,6 +52796,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             "used": used,
                             "total": eff_total,
                             "used_percent": pct,
+                            "quota_known": eff_total > 0,
                             "total_source": total_source,
                             "scan_method": s.method,
                             "scan_files": s.file_count,
@@ -52651,7 +52874,9 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         // and no manual override is set. Print the figure and a
                         // hint instead of a misleading 0% bar.
                         println!("  Used:  {}", format_size(info.used));
-                        println!("  Total: unmetered (set a manual cap in the profile to show %)");
+                        println!(
+                            "  Total: not reported (set a manual cap in the profile to show %)"
+                        );
                     }
                     // Bytes held by retained file versions (MEGAcmd), when the
                     // provider reports it. Mirrors the GUI quota bar's versioning
@@ -52667,6 +52892,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         total: eff_total,
                         free: eff_free,
                         used_percent: pct,
+                        quota_known: eff_total > 0,
                         total_source,
                         versioning_bytes: info.versioning_bytes,
                     });
@@ -54754,7 +54980,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 } else if info.used > 0 {
                     // Provider with usage but no quota cap (B2, Cloudinary, etc.)
                     eprintln!("Used:      {}", format_size(info.used));
-                    eprintln!("Total:     unmetered (no quota cap reported)");
+                    eprintln!("Total:     not reported");
                 }
                 if let Some(vb) = info.versioning_bytes {
                     eprintln!("Versions:  {}", format_size(vb));
@@ -54772,6 +54998,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 result["used"] = serde_json::json!(info.used);
                 result["total"] = serde_json::json!(info.total);
                 result["free"] = serde_json::json!(info.free);
+                result["quota_known"] = serde_json::json!(info.total > 0);
                 result["used_percent"] = serde_json::json!(if info.total > 0 {
                     (info.used as f64 / info.total as f64) * 100.0
                 } else {
@@ -61625,6 +61852,16 @@ fn sync_local_state(path: &str) -> Option<(u64, String)> {
     Some((meta.len(), sync_local_mtime(&meta).unwrap_or_default()))
 }
 
+/// [`sync_local_state`] in the form [`SyncRun`] keeps.
+fn sync_known_local(path: &Path) -> SeenLocal {
+    let state = sync_local_state(&path.to_string_lossy());
+    SeenLocal::from_scan(
+        state
+            .as_ref()
+            .map(|(size, date)| (*size, Some(date.as_str()))),
+    )
+}
+
 /// A local file's modification time in the form `sync` compares.
 fn sync_local_mtime(meta: &std::fs::Metadata) -> Option<String> {
     meta.modified().ok().map(|t| {
@@ -64010,6 +64247,21 @@ async fn cmd_sync(
     to_delete_remote.extend(orphan_deletes.remote);
     to_delete_local.extend(orphan_deletes.local);
 
+    // A file saved since an earlier attempt of this command is left alone.
+    let mut kept_since_first: Vec<String> = Vec::new();
+    for (verb, planned) in [
+        ("download", &mut to_download),
+        ("delete local", &mut to_delete_local),
+    ] {
+        planned.retain(|path| {
+            let saved = saved_since_the_first_attempt(path, local_map.get(path).copied());
+            if saved {
+                kept_since_first.push(format!("{verb} {path}: {}", seen_local::CHANGED));
+            }
+            !saved
+        });
+    }
+
     // --track-renames: detect files that were renamed (same hash, different path)
     let mut renames: Vec<(String, String)> = Vec::new(); // (old_remote, new_local)
     if track_renames && !to_upload.is_empty() && !to_delete_remote.is_empty() {
@@ -64604,6 +64856,7 @@ async fn cmd_sync(
     let mut downloaded: u32 = 0;
     let mut deleted: u32 = 0;
     let mut errors: Vec<String> = immutable_refusals;
+    errors.append(&mut kept_since_first);
     // What each download left on disk, read when it completed (relative
     // path): the bisync snapshot records that, not the file as it is when
     // the run ends, which a later edit may already have changed.
@@ -65092,6 +65345,16 @@ async fn cmd_sync(
         let size = remote_map.get(path).map(|(size, _)| *size).unwrap_or(0);
         download_jobs.push((relative, local_path, remote_path, size));
     }
+    // Held until the run ends: a file saved after the scan is not replaced.
+    let _seen: Vec<_> = {
+        let scanned = seen_local::ScannedLocals::new(local_map.iter().map(|(p, file)| (*p, *file)));
+        download_jobs
+            .iter()
+            .map(|(relative, local_path, _, _)| {
+                seen_local::expect(Path::new(local_path), scanned.at(relative))
+            })
+            .collect()
+    };
 
     // G91: mirror of the upload batch above, for the download leg. The delta
     // engine has always routed both directions
@@ -65195,6 +65458,12 @@ async fn cmd_sync(
                             continue;
                         }
                         let local_path = Path::new(&local_path_s);
+                        if let Err(kept) =
+                            ftp_client_gui_lib::providers::seen_local::check(local_path)
+                        {
+                            errors.push(format!("download {rel}: {kept}"));
+                            continue;
+                        }
                         let res = with_download_policy(
                             try_delta_transfer_with_batch(
                                 batch.as_mut(),
@@ -65669,6 +65938,15 @@ async fn cmd_sync(
             continue;
         }
         let local_path = format!("{}/{}", local, path);
+        // Saved while the transfers ran: not the file the comparison saw.
+        let _seen = seen_local::expect(
+            Path::new(&local_path),
+            SeenLocal::from_scan(local_map.get(*path).copied()),
+        );
+        if let Err(kept) = seen_local::check(Path::new(&local_path)) {
+            errors.push(format!("delete local {path}: {kept}"));
+            continue;
+        }
         match backup_then_delete_local(
             &local_path,
             backup_dir,
@@ -65974,6 +66252,41 @@ async fn cmd_sync(
     } else {
         sync_exit_code(!errors.is_empty(), scan_incomplete, hit_max_transfer)
     };
+
+    // What the next attempt of this command must know (see `SyncRun`).
+    if exit_code != 0 && direction != "upload" {
+        let _ = SYNC_RUN.try_with(|run| {
+            let mut known = run.known();
+            let known = known.get_or_insert_with(|| {
+                local_map
+                    .iter()
+                    .map(|(path, seen)| (path.to_string(), SeenLocal::from_scan(Some(*seen))))
+                    .collect()
+            });
+            // In place a failed download has written on the file itself.
+            if cli.inplace {
+                for path in &to_download {
+                    let file = Path::new(local).join(path);
+                    if !seen_local::was_refused(&file) {
+                        known.insert(path.to_string(), sync_known_local(&file));
+                    }
+                }
+            }
+            for (path, (size, modified)) in &landed {
+                let left = SeenLocal::from_scan(Some((*size, Some(modified.as_str()))));
+                known.insert(path.clone(), left);
+            }
+            for path in &deleted_paths {
+                known.remove(*path);
+            }
+            let only_kept = !scan_incomplete
+                && !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|error| error.contains(seen_local::CHANGED));
+            run.only_kept.store(only_kept, Ordering::Relaxed);
+        });
+    }
 
     SyncCycleStats {
         exit_code,
@@ -67992,32 +68305,31 @@ mod fuse_mount {
                 p.storage_info().await.ok()
             });
 
-            if let Some(info) = result {
-                let total_blocks = info.total / BLOCK_SIZE as u64;
-                let free_blocks = info.free / BLOCK_SIZE as u64;
-                reply.statfs(
-                    total_blocks, // blocks
-                    free_blocks,  // bfree
-                    free_blocks,  // bavail
-                    0,            // files
-                    0,            // ffree
-                    BLOCK_SIZE,   // bsize
-                    255,          // namelen
-                    BLOCK_SIZE,   // frsize
-                );
-            } else {
-                // Default: report large filesystem
-                reply.statfs(
-                    u64::MAX / 512,
-                    u64::MAX / 1024,
-                    u64::MAX / 1024,
-                    0,
-                    0,
-                    BLOCK_SIZE,
-                    255,
-                    BLOCK_SIZE,
-                );
-            }
+            let (blocks, free) = statfs_blocks(result);
+            reply.statfs(
+                blocks,     // blocks
+                free,       // bfree
+                free,       // bavail
+                0,          // files
+                0,          // ffree
+                BLOCK_SIZE, // bsize
+                255,        // namelen
+                BLOCK_SIZE, // frsize
+            );
+        }
+    }
+
+    /// The blocks and free blocks a mount reports for what the server said of
+    /// its quota. Without a limit (a total of 0) it is a large filesystem, as
+    /// when the read failed: a mount of zero blocks reads as a full disk, and
+    /// a copy into it is refused.
+    fn statfs_blocks(quota: Option<ftp_client_gui_lib::providers::StorageInfo>) -> (u64, u64) {
+        match quota.filter(|info| info.total > 0) {
+            Some(info) => (
+                info.total / BLOCK_SIZE as u64,
+                info.free / BLOCK_SIZE as u64,
+            ),
+            None => (u64::MAX / 512, u64::MAX / 1024),
         }
     }
 
@@ -68516,6 +68828,24 @@ mod fuse_mount {
                 assert!(!write_buffer_ready(Err(error), &tmp));
                 assert!(!tmp.exists(), "nothing is left to upload on flush");
             }
+        }
+
+        #[test]
+        fn a_mount_without_a_quota_limit_is_not_a_full_disk() {
+            let quota = |used, total, free| {
+                Some(ftp_client_gui_lib::providers::StorageInfo {
+                    used,
+                    total,
+                    free,
+                    versioning_bytes: None,
+                })
+            };
+            let (blocks, free) = statfs_blocks(quota(26, 0, 0));
+            assert!(blocks > 0 && free > 0, "{blocks} {free}");
+            assert_eq!((blocks, free), statfs_blocks(None));
+            // A real limit keeps its figures, a full account included.
+            assert_eq!(statfs_blocks(quota(1024, 4096, 3072)), (8, 6));
+            assert_eq!(statfs_blocks(quota(4096, 4096, 0)), (8, 0));
         }
     }
 }
@@ -81294,11 +81624,9 @@ async fn dispatch_sync(
                     .await
                 } else {
                     let max_attempts = effective_max_attempts(cli, format);
-                    let sleep_dur = parse_retry_sleep(&cli.retries_sleep);
-                    let max_transfer_limit = resolve_max_transfer(cli);
-                    let mut last_code = 0i32;
-                    for attempt in 1..=max_attempts {
-                        last_code = cmd_sync(
+                    sync_with_retries(cli, max_attempts, &cancelled, || {
+                        // Boxed: the future is large and is moved on its way.
+                        Box::pin(cmd_sync(
                             u,
                             l,
                             r,
@@ -81323,26 +81651,9 @@ async fn dispatch_sync(
                             cancelled.clone(),
                             None,
                             *delta,
-                        )
-                        .await
-                        .exit_code;
-                        if !is_retryable_exit(last_code)
-                            || session_transfer_exceeded(max_transfer_limit)
-                            || attempt == max_attempts
-                        {
-                            break;
-                        }
-                        if !cli.quiet {
-                            eprintln!(
-                                "Attempt {}/{} failed (exit {}), retrying in {:?}...",
-                                attempt, max_attempts, last_code, sleep_dur
-                            );
-                        }
-                        if !sleep_dur.is_zero() {
-                            tokio::time::sleep(sleep_dur).await;
-                        }
-                    }
-                    last_code
+                        ))
+                    })
+                    .await
                 }
             }
         }
@@ -83265,6 +83576,16 @@ DISCONNECT\n";
 
 /// Detect AI provider from environment variables
 fn detect_ai_provider() -> Option<(String, String, String)> {
+    let ollama = std::path::Path::new("/usr/local/bin/ollama").exists();
+    ai_provider_from(|name| std::env::var(name).ok(), ollama)
+}
+
+/// The provider that the variables `read` gives choose. Without one it is the
+/// `ollama` of this machine.
+fn ai_provider_from(
+    read: impl Fn(&str) -> Option<String>,
+    ollama: bool,
+) -> Option<(String, String, String)> {
     // Returns (provider_name, api_key, base_url)
     let providers = [
         (
@@ -83305,23 +83626,20 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
         ),
     ];
     for (name, env_key, base_url) in &providers {
-        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(std::env::var(env_key).ok()) {
+        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(read(env_key)) {
             return Some((name.to_string(), key, base_url.to_string()));
         }
     }
-    // Neon is picked by itself only with both variables: a token alone, whose
-    // address would have to come from the desktop settings, must not take the
-    // place of a local Ollama. `--provider neon` takes it.
-    if let (Some(key), Ok(base_url)) = (
-        ftp_client_gui_lib::ai::clean_api_key(std::env::var("NEON_AI_GATEWAY_TOKEN").ok()),
-        std::env::var("NEON_AI_GATEWAY_BASE_URL"),
+    // Neon is picked by itself only with both variables: a token alone has no
+    // address to go to, and must not take the place of a local Ollama.
+    if let (Some(key), Some(base_url)) = (
+        ftp_client_gui_lib::ai::clean_api_key(read("NEON_AI_GATEWAY_TOKEN")),
+        read("NEON_AI_GATEWAY_BASE_URL").filter(|address| !address.trim().is_empty()),
     ) {
         return Some(("neon".to_string(), key, base_url));
     }
     // Check Ollama (no API key needed)
-    if std::env::var("OLLAMA_HOST").is_ok()
-        || std::path::Path::new("/usr/local/bin/ollama").exists()
-    {
+    if ollama || read("OLLAMA_HOST").is_some() {
         return Some((
             "ollama".to_string(),
             String::new(),
@@ -83486,65 +83804,37 @@ fn ai_server(provider: &str, address: &str) -> String {
     ftp_client_gui_lib::ai::address_to_compare(&provider_type_from_name(provider), address)
 }
 
-/// The different Base URLs saved in the desktop app for the enabled providers
-/// of this same type. Never another type's: the key would go to the wrong
-/// provider.
-fn saved_ai_addresses(settings: &serde_json::Value, provider: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for entry in settings["providers"].as_array().into_iter().flatten() {
-        let same_type = entry["type"].as_str() == Some(saved_provider_type(provider));
-        let address = entry["baseUrl"].as_str().unwrap_or("").trim();
-        let address = address.trim_end_matches('/');
-        if same_type
-            && entry["isEnabled"] == true
-            && !address.is_empty()
-            && !found
-                .iter()
-                .any(|known| ai_server(provider, known) == ai_server(provider, address))
-        {
-            found.push(address.to_string());
-        }
+/// The environment variable the agent reads the key of a provider from.
+fn ai_key_variable(provider: &str) -> String {
+    match provider {
+        "bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+        "neon" => "NEON_AI_GATEWAY_TOKEN".to_string(),
+        _ => format!("{}_API_KEY", provider.to_uppercase()),
     }
-    found
 }
 
 /// The address the agent's key goes to, or why there is none. A key of the
 /// desktop app goes only to the address of its own provider. A key from the
-/// environment names no provider: it takes the saved address when the enabled
-/// providers of its type have a single one, and never picks between two.
-fn agent_ai_address(
-    settings: &serde_json::Value,
-    provider: &str,
-    address: &str,
-    saved_key: bool,
-) -> Result<String, String> {
+/// environment goes only to the public address of its provider or to the one the
+/// environment gives with it: nothing says that an address saved in the desktop
+/// app, even the only one, is that of this key.
+fn agent_ai_address(provider: &str, address: &str, saved_key: bool) -> Result<String, String> {
     if !address.trim().is_empty() {
         return Ok(address.trim().to_string());
     }
-    let mut saved = if saved_key {
-        Vec::new()
-    } else {
-        saved_ai_addresses(settings, provider)
-    };
-    if saved.len() == 1 {
-        return Ok(saved.remove(0));
+    if saved_key {
+        return Err(format!(
+            "No address is set for provider '{provider}'. Save its Base URL in AeroFTP desktop (Settings > AI)."
+        ));
     }
-    let problem = if saved.is_empty() {
-        format!("No address is set for provider '{provider}'.")
+    let key = ai_key_variable(provider);
+    let set = if provider == "neon" {
+        "Set NEON_AI_GATEWAY_BASE_URL too, or unset"
     } else {
-        format!(
-            "{} addresses are saved for provider '{provider}', and the key does not say which one is its own.",
-            saved.len()
-        )
-    };
-    let fix = match (provider, saved_key, saved.is_empty()) {
-        ("neon", false, true) => "Set NEON_AI_GATEWAY_BASE_URL, or save the Base URL",
-        ("neon", false, false) => "Set NEON_AI_GATEWAY_BASE_URL, or leave one provider enabled",
-        (_, _, true) => "Save its Base URL",
-        (_, _, false) => "Leave one provider enabled",
+        "Unset"
     };
     Err(format!(
-        "{problem} {fix} in AeroFTP desktop (Settings > AI)."
+        "No address is known for the key in {key}. {set} {key} to use the key and the Base URL saved in AeroFTP desktop (Settings > AI)."
     ))
 }
 
@@ -85163,12 +85453,14 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
             self.streamed.clone(),
         );
         ftp_client_gui_lib::ai_stream::ai_chat_stream_with_sink(&sink, request, &stream_id).await?;
-        if sink.inner.lock().is_ok_and(|state| state.tools_refused)
-            && !self.cfg.tools_refused.swap(true, Ordering::Relaxed)
-        {
-            eprintln!(
-                "Warning: this model does not support tools, so it answered without them and did nothing on your files or servers."
-            );
+        if sink.inner.lock().is_ok_and(|state| state.tools_refused) {
+            self.cfg.tools_refused.store(true, Ordering::Relaxed);
+            // Of this answer only: an earlier step may have run a tool.
+            if !self.cfg.tools_warned.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "Warning: this model does not support tools. It wrote its answer without them, and that answer did nothing on your files or servers."
+                );
+            }
         }
         Ok(sink.into_response(&self.cfg.model))
     }
@@ -85383,6 +85675,7 @@ async fn agent_run(
     use ftp_client_gui_lib::ai::{AIRequest, ChatMessage};
     use ftp_client_gui_lib::ai_core::runner::{run, RunnerOptions};
     let cfg = adapter.cfg;
+    cfg.tools_refused.store(false, Ordering::Relaxed);
     let request = AIRequest {
         turn_scope: None,
         reasoning_effort: None,
@@ -85457,11 +85750,7 @@ async fn cmd_agent(
     // The id of a provider of the desktop app, when the key is one of its own.
     let mut saved_provider: Option<String> = None;
     let (prov_name, api_key, base_url) = if let Some(ref name) = provider_name {
-        let env_key = match name.as_str() {
-            "bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
-            "neon" => "NEON_AI_GATEWAY_TOKEN".to_string(),
-            _ => format!("{}_API_KEY", name.to_uppercase()),
-        };
+        let env_key = ai_key_variable(name);
         // Neon has one address per branch: there is no default to fall back to.
         let neon_url = std::env::var("NEON_AI_GATEWAY_BASE_URL").unwrap_or_default();
         let key =
@@ -85511,12 +85800,7 @@ async fn cmd_agent(
         .and_then(|store| vault_ai_settings(&store))
         .unwrap_or_default();
 
-    let base_url = match agent_ai_address(
-        &ai_settings,
-        &prov_name,
-        &base_url,
-        saved_provider.is_some(),
-    ) {
+    let base_url = match agent_ai_address(&prov_name, &base_url, saved_provider.is_some()) {
         Ok(address) => address,
         // The MCP server sends no request to a provider.
         Err(_) if mcp => String::new(),
@@ -85629,6 +85913,7 @@ async fn cmd_agent(
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
         tools_refused: AtomicBool::new(false),
+        tools_warned: AtomicBool::new(false),
     };
 
     // MCP server mode
@@ -85687,8 +85972,10 @@ struct AgentConfig {
     context_tokens: Option<u32>,
     token_limit: Option<u64>,
     usage: Arc<Mutex<AgentUsage>>,
-    /// The model answered without the tools it was offered.
+    /// In the last run, the model answered without the tools it was offered.
     tools_refused: AtomicBool,
+    /// The warning about it was printed: once is enough for a conversation.
+    tools_warned: AtomicBool,
 }
 
 /// The agent's tokens, as the providers reported them. AeroFTP does not
@@ -85768,6 +86055,16 @@ async fn cmd_agent_oneshot(message: &str, cfg: &AgentConfig, format: OutputForma
         print_text,
         tools_refused,
     )
+}
+
+/// The result of `agent/chat`, for the run that just ended.
+fn agent_chat_result(cfg: &AgentConfig, response: &str, messages: usize) -> serde_json::Value {
+    serde_json::json!({
+        "status": "ok",
+        "response": response,
+        "messages": messages,
+        "tools_refused": cfg.tools_refused.load(Ordering::Relaxed),
+    })
 }
 
 /// Print a one-shot agent outcome and return its exit code. `print_text` is
@@ -86197,11 +86494,7 @@ async fn cmd_agent_orchestrate(cfg: &AgentConfig) -> i32 {
                             "{}",
                             serde_json::json!({
                                 "jsonrpc": "2.0", "id": id,
-                                "result": {
-                                    "status": "ok",
-                                    "response": response,
-                                    "messages": conversation.len(),
-                                }
+                                "result": agent_chat_result(cfg, &response, conversation.len()),
                             })
                         );
                     }
@@ -86736,25 +87029,16 @@ async fn main() {
             // defaults to 4 segments instead of 1. Routes through the same
             // cmd_get + retry plumbing so behaviour stays in lockstep.
             let (u, r, l) = (url.as_str(), remote.as_str(), local.as_deref());
-            retry_transfer_command(
+            get_with_retries(
+                u,
+                r,
+                l,
+                false,
+                *segments,
+                false,
                 &cli,
-                effective_max_attempts(&cli, format),
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(&cli),
-                &cancelled,
-                || {
-                    cmd_get(
-                        u,
-                        r,
-                        l,
-                        false,
-                        *segments,
-                        false,
-                        &cli,
-                        format,
-                        cancelled.clone(),
-                    )
-                },
+                format,
+                cancelled.clone(),
             )
             .await
         }
@@ -86767,25 +87051,16 @@ async fn main() {
             delta,
         } => {
             let (u, r, l) = (url.as_str(), remote.as_str(), local.as_deref());
-            retry_transfer_command(
+            get_with_retries(
+                u,
+                r,
+                l,
+                *recursive,
+                *segments,
+                *delta,
                 &cli,
-                effective_max_attempts(&cli, format),
-                parse_retry_sleep(&cli.retries_sleep),
-                resolve_max_transfer(&cli),
-                &cancelled,
-                || {
-                    cmd_get(
-                        u,
-                        r,
-                        l,
-                        *recursive,
-                        *segments,
-                        *delta,
-                        &cli,
-                        format,
-                        cancelled.clone(),
-                    )
-                },
+                format,
+                cancelled.clone(),
             )
             .await
         }
@@ -90373,40 +90648,15 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-/// Run a single-file transfer command, and again while it fails with a
+/// Run a transfer command, and again while it fails with a
 /// retryable exit, up to `max_attempts`, waiting `sleep_dur` in between.
 /// Ctrl-C ends it: an interrupted attempt is not retried (130 is not a
 /// retryable exit), and a Ctrl-C that arrives after a failed attempt, or
 /// while the next one is awaited, ends the command with 130 rather than
-/// connecting again.
+/// connecting again. It also stops when `settled` says the failed attempt's
+/// outcome is final: every failure was one the next attempt would meet again
+/// (`put`: a refused upload; `get` and `sync`: a local file that was kept).
 async fn retry_transfer_command<Attempt, Run>(
-    cli: &Cli,
-    max_attempts: u32,
-    sleep_dur: std::time::Duration,
-    max_transfer_limit: Option<u64>,
-    cancelled: &AtomicBool,
-    attempt_once: Attempt,
-) -> i32
-where
-    Attempt: FnMut() -> Run,
-    Run: std::future::Future<Output = i32>,
-{
-    retry_transfer_command_until(
-        cli,
-        max_attempts,
-        sleep_dur,
-        max_transfer_limit,
-        cancelled,
-        attempt_once,
-        || false,
-    )
-    .await
-}
-
-/// [`retry_transfer_command`], which also stops when `settled` says the
-/// failed attempt's outcome is final (`put`: every upload it tried was
-/// refused for a reason the next attempt would meet again).
-async fn retry_transfer_command_until<Attempt, Run>(
     cli: &Cli,
     max_attempts: u32,
     sleep_dur: std::time::Duration,
@@ -90480,6 +90730,85 @@ fn is_retryable_exit(code: i32) -> bool {
         && code != 7
         && code != 9
         && code != 130
+}
+
+/// What one `sync` command knows of the local files across its attempts (the
+/// text mode's `--retries` reruns it). Every attempt compares again, and a file
+/// the user saved after the first comparison then looks like any other
+/// difference: where the server's copy wins it was replaced, or removed by
+/// `--delete`, one second after the first attempt had kept it.
+/// [`sync_with_retries`] scopes it to the command; outside that scope (a watch
+/// cycle, which is a comparison of its own) nothing is kept.
+#[derive(Default)]
+struct SyncRun {
+    /// The local files as the first attempt that failed had compared them, then
+    /// as this command left them. `None`: no attempt has failed yet.
+    known: std::sync::Mutex<Option<HashMap<String, SeenLocal>>>,
+    /// Every failure of the last attempt was a file it kept.
+    only_kept: AtomicBool,
+}
+
+tokio::task_local! {
+    static SYNC_RUN: Arc<SyncRun>;
+}
+
+impl SyncRun {
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<HashMap<String, SeenLocal>>> {
+        self.known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether the file this attempt found at `path` was saved after an earlier
+/// attempt compared it, and is not one this command wrote.
+fn saved_since_the_first_attempt(path: &str, found: Option<(u64, Option<&str>)>) -> bool {
+    let found = SeenLocal::from_scan(found);
+    if found == SeenLocal::Absent {
+        return false;
+    }
+    SYNC_RUN
+        .try_with(|run| {
+            run.known()
+                .as_ref()
+                .is_some_and(|known| known.get(path) != Some(&found))
+        })
+        .unwrap_or(false)
+}
+
+/// Runs a `sync` command, and again while it fails with a retryable exit, as
+/// [`retry_transfer_command`] does. What the first attempt saw stays valid for
+/// the others ([`SyncRun`]), and an attempt that only kept saved files is the
+/// last: the next one would keep them again.
+async fn sync_with_retries<Attempt, Run>(
+    cli: &Cli,
+    max_attempts: u32,
+    cancelled: &AtomicBool,
+    mut attempt_once: Attempt,
+) -> i32
+where
+    Attempt: FnMut() -> Run,
+    Run: std::future::Future<Output = SyncCycleStats>,
+{
+    let run = Arc::new(SyncRun::default());
+    SYNC_RUN
+        .scope(
+            run.clone(),
+            retry_transfer_command(
+                cli,
+                max_attempts,
+                parse_retry_sleep(&cli.retries_sleep),
+                resolve_max_transfer(cli),
+                cancelled,
+                || {
+                    run.only_kept.store(false, Ordering::Relaxed);
+                    let attempt = attempt_once();
+                    async move { attempt.await.exit_code }
+                },
+                || run.only_kept.load(Ordering::Relaxed),
+            ),
+        )
+        .await
 }
 
 /// Attempt budget for the dispatch-level retry loops (get/put/pget/sync).
@@ -94177,6 +94506,31 @@ mod tests {
         assert_eq!(profile_effective_total(&zero), None);
     }
 
+    /// CodeRabbit on #1796: a manual total left on a profile whose provider reads
+    /// its own quota was counted as a storage before any reading. One set with
+    /// `--manual-total` still wins in the row and, after a reading, in the summary.
+    #[test]
+    fn a_manual_total_alone_is_not_a_storage_where_the_provider_has_its_quota() {
+        let profile = |protocol: &str, quota: serde_json::Value| {
+            json!({
+                "id": "a", "protocol": protocol, "username": "ada", "lastQuota": quota,
+                "options": { "manualTotalBytes": 1000 }
+            })
+        };
+        let counted = |p: serde_json::Value| {
+            assert_eq!(profile_effective_total(&p), Some(1000), "the row");
+            let summary = ftp_client_gui_lib::storage_dedup::aggregate(&build_profile_views(&[p]));
+            (summary.total_total, summary.deduped_quota_count)
+        };
+        assert_eq!(counted(profile("googledrive", json!(null))), (0, 0));
+        let read = json!({ "used": 10, "total": 5000 });
+        assert_eq!(counted(profile("googledrive", read)), (1000, 1));
+        // The server left the used space out.
+        let total_only = json!({ "total": 5000 });
+        assert_eq!(counted(profile("googledrive", total_only)), (1000, 1));
+        assert_eq!(counted(profile("sftp", json!(null))), (1000, 1));
+    }
+
     #[test]
     fn redact_url_strips_password_for_well_formed_inputs() {
         assert_eq!(
@@ -94733,9 +95087,6 @@ mod tests {
 
     #[test]
     fn a_provider_without_an_address_never_gets_another_ones() {
-        let others = serde_json::json!({"providers": [
-            {"type": "openai", "isEnabled": true, "baseUrl": "https://openai.example/v1"},
-        ]});
         for provider in [
             "neon",
             "custom",
@@ -94747,67 +95098,78 @@ mod tests {
         ] {
             let known = known_ai_base_url(provider);
             assert_eq!(known, "", "{provider}");
-            let reason = agent_ai_address(&others, provider, known, false).unwrap_err();
-            assert!(reason.contains(provider) && reason.contains("Base URL"));
+            for saved_key in [true, false] {
+                let reason = agent_ai_address(provider, known, saved_key).unwrap_err();
+                assert!(reason.contains("Base URL"), "{reason}");
+            }
         }
         let openai = known_ai_base_url("openai");
         assert_eq!(openai, "https://api.openai.com/v1");
-        assert_eq!(
-            agent_ai_address(&others, "openai", openai, false).unwrap(),
-            openai
-        );
+        assert_eq!(agent_ai_address("openai", openai, false).unwrap(), openai);
     }
 
-    /// The key goes with the address, so two of them are never mixed.
+    /// A Neon token without an address has nowhere to go: it must not take the
+    /// place of the Ollama that would have answered.
+    #[test]
+    fn a_neon_token_is_picked_only_with_its_address() {
+        let picked = |variables: &[(&str, &str)], ollama: bool| {
+            let read = |name: &str| {
+                let of = variables.iter().find(|(variable, _)| *variable == name);
+                of.map(|(_, value)| value.to_string())
+            };
+            ai_provider_from(read, ollama)
+        };
+        let token = ("NEON_AI_GATEWAY_TOKEN", "FIXTURE-TOKEN");
+        let address = |value| ("NEON_AI_GATEWAY_BASE_URL", value);
+        let host = ("OLLAMA_HOST", "127.0.0.1");
+        for blank in ["", " ", "\t\n"] {
+            for (variables, ollama) in [
+                (vec![token, address(blank)], true),
+                (vec![token, address(blank), host], false),
+            ] {
+                let (name, key, _) = picked(&variables, ollama).unwrap();
+                assert_eq!((name.as_str(), key.as_str()), ("ollama", ""), "{blank:?}");
+            }
+            assert!(picked(&[token, address(blank)], false).is_none());
+        }
+        assert_eq!(picked(&[token], true).unwrap().0, "ollama");
+        let (name, key, base_url) =
+            picked(&[token, address("https://neon.test/v1")], true).unwrap();
+        assert_eq!((name.as_str(), key.as_str()), ("neon", "FIXTURE-TOKEN"));
+        assert_eq!(base_url, "https://neon.test/v1");
+        // The key of another provider comes first.
+        let openai = ("OPENAI_API_KEY", "FIXTURE-OTHER");
+        let both = [token, address("https://neon.test/v1"), openai];
+        assert_eq!(picked(&both, true).unwrap().0, "openai");
+    }
+
+    /// The key goes with the address, so two of them are never mixed: a key from
+    /// the environment does not take an address saved in the desktop app.
     #[test]
     fn a_key_is_sent_only_to_an_address_that_is_surely_its_own() {
-        let two = |kind: &str, second: &str| {
-            serde_json::json!({"providers": [
-                {"id": "off", "type": kind, "isEnabled": false, "baseUrl": "https://off.example/v1"},
-                {"id": "empty", "type": kind, "isEnabled": true, "baseUrl": " "},
-                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "https://a.example/v1"},
-                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": second},
-            ]})
-        };
-        for kind in ["neon", "custom"] {
-            let different = two(kind, "https://b.example/v1");
-            let same = two(kind, "https://a.example/v1/");
-            // A saved key whose provider has no address stops there.
-            for settings in [&different, &same] {
-                let reason = agent_ai_address(settings, kind, "", true).unwrap_err();
-                assert!(reason.contains("No address is set"), "{reason}");
-                assert!(!reason.contains("NEON_AI"), "{reason}");
+        for (kind, variable) in [
+            ("neon", "NEON_AI_GATEWAY_TOKEN"),
+            ("custom", "CUSTOM_API_KEY"),
+        ] {
+            for empty in ["", "  "] {
+                // A saved key whose provider has no address stops there.
+                let reason = agent_ai_address(kind, empty, true).unwrap_err();
+                assert!(reason.contains(&format!("'{kind}'")), "{reason}");
+                assert!(!reason.contains(variable), "{reason}");
+                // One from the environment says how to go on.
+                let reason = agent_ai_address(kind, empty, false).unwrap_err();
+                assert!(reason.contains(&format!("nset {variable}")), "{reason}");
+                assert_eq!(reason.contains("NEON_AI_GATEWAY_BASE_URL"), kind == "neon");
             }
-            // One from the environment takes the address only when it is one.
-            let reason = agent_ai_address(&different, kind, "", false).unwrap_err();
-            assert!(reason.contains("2 addresses"), "{reason}");
-            assert_eq!(reason.contains("NEON_AI_GATEWAY_BASE_URL"), kind == "neon");
-            assert_eq!(
-                agent_ai_address(&same, kind, "", false).unwrap(),
-                "https://a.example/v1"
-            );
-            // Two ways of writing one address are one, and it stays as written.
-            let local = serde_json::json!({"providers": [
-                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "http://LocalHost:9/v1"},
-                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": "http://127.0.0.1:9/v1"},
-            ]});
-            assert_eq!(
-                agent_ai_address(&local, kind, "", false).unwrap(),
-                "http://LocalHost:9/v1"
-            );
-            // An address of its own is never replaced.
+            // An address of its own is taken, for either key.
             for saved_key in [true, false] {
-                let own = "https://own.example/v1";
                 assert_eq!(
-                    agent_ai_address(&different, kind, own, saved_key).unwrap(),
-                    own
+                    agent_ai_address(kind, " https://own.example/v1 ", saved_key).unwrap(),
+                    "https://own.example/v1"
                 );
             }
         }
-        // Another type is saved, or nothing is.
-        for settings in [two("openai", ""), serde_json::json!({})] {
-            assert!(agent_ai_address(&settings, "neon", "", false).is_err());
-        }
+        assert_eq!(ai_key_variable("bedrock"), "AWS_BEARER_TOKEN_BEDROCK");
     }
 
     #[test]
@@ -112128,7 +112490,7 @@ mod tests {
             .open(&segmented)
             .unwrap();
         live.try_lock().unwrap();
-        discard_partial_sidecars(&local_str).await;
+        discard_partial_sidecars(&local_str, &Default::default()).await;
         assert!(
             segmented.exists(),
             "the discard removed a live transfer's segmented temporary"
@@ -112142,12 +112504,91 @@ mod tests {
         let inherited = live.try_clone().unwrap();
         live.unlock().unwrap();
         drop(live);
-        discard_partial_sidecars(&local_str).await;
+        discard_partial_sidecars(&local_str, &Default::default()).await;
         assert!(
             !segmented.exists(),
             "the discard kept a temporary no transfer holds"
         );
         drop(inherited);
+    }
+
+    /// A folder with `report` + `suffix` in it, and the path of `report`.
+    fn beside_report(suffix: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("report{suffix}"));
+        std::fs::write(&file, b"the only copy").unwrap();
+        let local = dir.path().join("report").to_string_lossy().into_owned();
+        (dir, file, local)
+    }
+
+    const PART_SUFFIXES: [&str; 4] = [".aerotmp", ".aerosrctmp", ".aerosegtmp", ".aeroardtmp"];
+
+    /// CodeRabbit on 8d0e48634 (#1795): with a local folder profile, clearing
+    /// the row of a refused copy of `report.aerotmp` to `report` removed the
+    /// source, which has the name of a part of the destination.
+    #[tokio::test]
+    async fn clearing_a_row_keeps_the_source_of_a_copy_from_this_computer() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for suffix in PART_SUFFIXES {
+            for source in [ProviderType::Local, ProviderType::Mtp, ProviderType::Peer] {
+                let (dir, file, local) = beside_report(suffix);
+                let mut parts = TuiDownloadParts::default();
+                parts.started(source, &local);
+                if suffix == ".aerosrctmp" {
+                    // The copy was cancelled with a part of its own there.
+                    std::fs::write(dir.path().join("report.aerotmp"), b"half").unwrap();
+                }
+                parts.discard(&local).await;
+                assert!(file.exists(), "{source:?}: the source {suffix} is gone");
+                // A later row of the same destination, from a server.
+                parts.started(ProviderType::Sftp, &local);
+                parts.discard(&local).await;
+                assert!(file.exists(), "a later row removed the source {suffix}");
+            }
+        }
+    }
+
+    /// A finished download has no part left, and an upload never had one.
+    #[tokio::test]
+    async fn clearing_a_finished_row_or_an_upload_removes_nothing() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for suffix in PART_SUFFIXES {
+            let (_dir, file, local) = beside_report(suffix);
+            let mut parts = TuiDownloadParts::default();
+            parts.discard(&local).await;
+            assert!(file.exists(), "an upload's row removed {suffix}");
+            parts.started(ProviderType::Sftp, &local);
+            parts.completed(&local);
+            parts.discard(&local).await;
+            assert!(file.exists(), "a finished row removed {suffix}");
+        }
+    }
+
+    /// The parts of an unfinished download still go with its row: those a
+    /// server's download went on from, and those a local copy made itself.
+    #[tokio::test]
+    async fn clearing_an_unfinished_row_still_removes_its_parts() {
+        use ftp_client_gui_lib::providers::ProviderType;
+        for (source, there_before) in [(ProviderType::Sftp, true), (ProviderType::Local, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("report").to_string_lossy().into_owned();
+            let mut parts = TuiDownloadParts::default();
+            if !there_before {
+                parts.started(source, &local);
+            }
+            for suffix in PART_SUFFIXES {
+                std::fs::write(format!("{local}{suffix}"), b"half").unwrap();
+            }
+            if there_before {
+                parts.started(source, &local);
+            }
+            parts.discard(&local).await;
+            let left: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(left.is_empty(), "{source:?} left {left:?}");
+        }
     }
 
     /// m4 (review of #951): the transfer task of `get -r` and of a glob keeps
@@ -112286,6 +112727,7 @@ mod tests {
                     cancelled.store(true, Ordering::Relaxed);
                     async { 1 }
                 },
+                || false,
             ));
         assert_eq!((code, attempts.get()), (130, 1));
     }
@@ -112307,6 +112749,7 @@ mod tests {
                         attempts.fetch_add(1, Ordering::Relaxed);
                         async { 1 }
                     },
+                    || false,
                 )
                 .await
             }
@@ -113371,6 +113814,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         cancel_on_transfer: Option<Arc<AtomicBool>>,
         /// A download, once its first chunk has arrived, never ends.
         hang_download: bool,
+        /// What the user saves on this computer during the first download.
+        saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
+        /// What the user saves on this computer when a download fails.
+        saved_on_failure: Vec<(std::path::PathBuf, Vec<u8>)>,
+        /// By path, which download of it (the first is 1) ends halfway, on the
+        /// destination itself, as `--inplace` writes it.
+        breaks_in_place: HashMap<String, usize>,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
         /// `supports_resume` answers yes while the provider has no append
@@ -113568,9 +114018,18 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             if let Some(progress) = &progress {
                 progress(1, 2);
             }
-            self.record(remote_path)?;
+            if let Err(failed) = self.record(remote_path) {
+                let saves = std::mem::take(&mut self.state.lock().unwrap().saved_on_failure);
+                for (path, bytes) in saves {
+                    std::fs::write(path, bytes).expect("setup: the user's save");
+                }
+                return Err(failed);
+            }
             if self.state.lock().unwrap().hang_download {
                 return std::future::pending().await;
+            }
+            for (path, bytes) in std::mem::take(&mut self.state.lock().unwrap().saved_meanwhile) {
+                std::fs::write(path, bytes).expect("setup: the user's save");
             }
             let bytes = self
                 .state
@@ -113580,6 +114039,16 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 .get(remote_path)
                 .cloned()
                 .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))?;
+            let breaks = {
+                let st = self.state.lock().unwrap();
+                let time = st.served.iter().filter(|(_, p)| p == remote_path).count();
+                st.breaks_in_place.get(remote_path) == Some(&time)
+            };
+            if breaks {
+                std::fs::write(local_path, &bytes[..bytes.len() / 2]).expect("setup: the part");
+                seen_local::written_in_place(Path::new(local_path));
+                return Err(ProviderError::NotFound(remote_path.to_string()));
+            }
             std::fs::write(local_path, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -116936,6 +117405,325 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `sync` scans first and downloads later. A file the user saves while an
+    /// earlier one comes down is not the one the scan saw: it stays, nothing is
+    /// read for it, and the run reports it. The others are replaced.
+    #[test]
+    fn sync_keeps_a_file_saved_while_its_download_waits() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, cli) = local_batch(&dir, 1);
+        // Without an order the queue is that of a map, and f5 can be first.
+        let cli = Cli {
+            order_by: OrderBy::Name,
+            ..cli
+        };
+        let at = |i: usize| std::path::Path::new(&local_dir).join(format!("f{i}.txt"));
+        for i in 1..=5 {
+            std::fs::write(at(i), b"old").unwrap();
+        }
+        let state = WorkerFake::state();
+        remote_batch(&state);
+        state.lock().unwrap().saved_meanwhile = vec![(at(5), b"saved by the user".to_vec())];
+        let stats = run_on_fake(&state, || {
+            cmd_sync(
+                "memory://",
+                &local_dir,
+                "/root",
+                "download",
+                false,
+                false,
+                &[],
+                None,
+                0,
+                false,
+                None,
+                None,
+                "",
+                false,
+                None,
+                None,
+                None,
+                SyncPairRule {
+                    conflict_mode: "source",
+                    skip_matching: false,
+                    update: false,
+                    modify_window: None,
+                    checksum: false,
+                },
+                false,
+                &cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+        });
+        let st = state.lock().unwrap();
+        assert_ne!(
+            st.served.first().map(|(_, path)| path.as_str()),
+            Some("/root/f5.txt"),
+            "setup: the save happens during an earlier download"
+        );
+        assert!(st.saved_meanwhile.is_empty(), "setup: nothing was saved");
+        assert_eq!(
+            std::fs::read(at(5)).unwrap(),
+            b"saved by the user",
+            "the saved file was replaced"
+        );
+        assert!(
+            st.served.iter().all(|(_, path)| path != "/root/f5.txt"),
+            "downloaded for nothing: {:?}",
+            st.served
+        );
+        for i in 1..=4 {
+            assert_eq!(
+                std::fs::read(at(i)).unwrap(),
+                format!("file {i}").as_bytes()
+            );
+        }
+        assert_eq!((stats.downloaded, stats.error_count), (4, 1));
+        assert_ne!(stats.exit_code, 0, "the run did not report it");
+    }
+
+    /// The text mode runs a failed sync again, and each attempt compares again.
+    /// What the user saved during the first one was kept there and replaced, or
+    /// deleted, by the second. A failure of another kind still gets its second
+    /// attempt; saved files alone do not ask for one.
+    #[test]
+    fn a_second_attempt_of_a_sync_keeps_what_was_saved_during_the_first() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for other_failure in [true, false] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (local_dir, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                // Without an order the queue is that of a map: any file can be
+                // first, a saved one included.
+                order_by: OrderBy::Name,
+                ..cli
+            };
+            let at = |name: &str| std::path::Path::new(&local_dir).join(name);
+            for i in 1..=5 {
+                std::fs::write(at(&format!("f{i}.txt")), b"old").unwrap();
+            }
+            std::fs::remove_file(at("f4.txt")).unwrap();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            // Saved over an old copy, made where only the server had a file,
+            // and made where neither side had one (`--delete` removes it).
+            let saves = ["f5.txt", "f4.txt", "notes.txt"];
+            {
+                let mut st = state.lock().unwrap();
+                st.saved_meanwhile = saves
+                    .iter()
+                    .map(|name| (at(name), format!("saved {name}").into_bytes()))
+                    .collect();
+                if other_failure {
+                    st.file_errors.insert("/root/f3.txt".to_string());
+                }
+            }
+            let attempts = std::sync::atomic::AtomicU32::new(0);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let code = run_on_fake(&state, || {
+                sync_with_retries(&cli, 3, &cancelled, || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(cmd_sync(
+                        "memory://",
+                        &local_dir,
+                        "/root",
+                        "download",
+                        false,
+                        true,
+                        &[],
+                        None,
+                        0,
+                        false,
+                        Some("100"),
+                        None,
+                        "",
+                        false,
+                        None,
+                        None,
+                        None,
+                        SyncPairRule {
+                            conflict_mode: "source",
+                            skip_matching: false,
+                            update: false,
+                            modify_window: None,
+                            checksum: false,
+                        },
+                        false,
+                        &cli,
+                        OutputFormat::Text,
+                        cancelled.clone(),
+                        None,
+                        false,
+                    ))
+                })
+            });
+            let st = state.lock().unwrap();
+            assert!(st.saved_meanwhile.is_empty(), "setup: nothing was saved");
+            assert_eq!(
+                st.served.first().map(|(_, path)| path.as_str()),
+                Some("/root/f1.txt"),
+                "setup: the saves happen during the first download"
+            );
+            for name in saves {
+                assert_eq!(
+                    std::fs::read(at(name)).ok(),
+                    Some(format!("saved {name}").into_bytes()),
+                    "{name}, with another failure: {other_failure}"
+                );
+            }
+            for i in [1, 2] {
+                assert_eq!(
+                    std::fs::read(at(&format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}").into_bytes()
+                );
+            }
+            assert_eq!(code, 4, "with another failure: {other_failure}");
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                if other_failure { 3 } else { 1 },
+                "with another failure: {other_failure}"
+            );
+        }
+    }
+
+    /// A `get` of several files runs again while one of them fails, and every
+    /// attempt downloads them all. A file that had arrived and that the user then
+    /// changed stays; one nobody touched is downloaded again.
+    #[test]
+    fn a_second_attempt_of_a_get_keeps_a_file_changed_after_it_arrived() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, recursive, source) in [
+            (false, true, "/root"),
+            (false, false, "/root/*.txt"),
+            (true, true, "/root"),
+            (true, false, "/root/*.txt"),
+        ] {
+            let case = format!("{source}, pooled: {pooled}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (_, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                ..cli
+            };
+            let target = dir.path().join("down");
+            std::fs::create_dir(&target).unwrap();
+            let target_dir = target.to_string_lossy().into_owned();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            {
+                let mut st = state.lock().unwrap();
+                st.pooled = pooled;
+                st.file_errors.insert("/root/f3.txt".to_string());
+                st.saved_on_failure =
+                    vec![(target.join("f1.txt"), b"changed by the user".to_vec())];
+            }
+            let code = run_on_fake(&state, || {
+                get_with_retries(
+                    "memory://",
+                    source,
+                    Some(&target_dir),
+                    recursive,
+                    1,
+                    false,
+                    &cli,
+                    OutputFormat::Text,
+                    Arc::new(AtomicBool::new(false)),
+                )
+            });
+            let served: Vec<String> = {
+                let st = state.lock().unwrap();
+                assert!(st.saved_on_failure.is_empty(), "setup, {case}: no save");
+                st.served.iter().map(|(_, path)| path.clone()).collect()
+            };
+            let first = |path: &str| served.iter().position(|served| served == path);
+            assert!(
+                first("/root/f1.txt") < first("/root/f3.txt"),
+                "setup, {case}: changed before it arrived: {served:?}"
+            );
+            assert_eq!(
+                std::fs::read(target.join("f1.txt")).unwrap(),
+                b"changed by the user",
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(target.join("f2.txt")).unwrap(),
+                b"file 2",
+                "{case}"
+            );
+            assert_eq!(code, 4, "{case}");
+            let times = |path: &str| served.iter().filter(|served| *served == path).count();
+            assert_eq!(times("/root/f1.txt"), 1, "{case}: {served:?}");
+            assert_eq!(times("/root/f2.txt"), 3, "{case}: {served:?}");
+        }
+    }
+
+    /// With `--inplace --partial` a download that breaks off leaves its part on
+    /// the file itself. When that file had arrived in an earlier attempt of the
+    /// same `get`, the next attempt took the part for a file the user had changed
+    /// and never finished it.
+    #[test]
+    fn a_later_attempt_of_a_get_finishes_a_part_left_in_place() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for (pooled, recursive, source) in [
+            (false, true, "/root"),
+            (false, false, "/root/*.txt"),
+            (true, true, "/root"),
+            (true, false, "/root/*.txt"),
+        ] {
+            let case = format!("{source}, pooled: {pooled}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (_, cli) = local_batch(&dir, 1);
+            let cli = Cli {
+                retries_sleep: "0s".to_string(),
+                inplace: true,
+                partial: true,
+                ..cli
+            };
+            let target = dir.path().join("down");
+            std::fs::create_dir(&target).unwrap();
+            let target_dir = target.to_string_lossy().into_owned();
+            let state = WorkerFake::state();
+            remote_batch(&state);
+            {
+                let mut st = state.lock().unwrap();
+                st.pooled = pooled;
+                // The first attempt fails for f3, the second for f1, which had
+                // arrived in the first.
+                st.breaks_in_place =
+                    HashMap::from([("/root/f3.txt".to_string(), 1), ("/root/f1.txt".into(), 2)]);
+            }
+            let code = run_on_fake(&state, || {
+                get_with_retries(
+                    "memory://",
+                    source,
+                    Some(&target_dir),
+                    recursive,
+                    1,
+                    false,
+                    &cli,
+                    OutputFormat::Text,
+                    Arc::new(AtomicBool::new(false)),
+                )
+            });
+            for i in 1..=5 {
+                assert_eq!(
+                    std::fs::read(target.join(format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}").into_bytes(),
+                    "{case}"
+                );
+            }
+            assert_eq!(code, 0, "{case}");
+            let served = state.lock().unwrap().served.clone();
+            let times = |path: &str| served.iter().filter(|(_, p)| p == path).count();
+            assert_eq!(times("/root/f1.txt"), 3, "{case}: {served:?}");
+        }
     }
 
     /// A sync's staged downloads end on a bind refused its login before any

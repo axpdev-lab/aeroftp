@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?",
             "badgeServerCopy": "COPIE SERVEUR",
             "serverCopyObjectsProgress": "Objets : {done}/{total}",
-            "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau."
+            "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau.",
+            "resumeOpenServer": "Non démarré : ce transfert a été mis en file d'attente depuis une connexion rapide à {server}. Connectez-vous à ce serveur avec le même identifiant, puis reprenez-le.",
+            "resumeServerUnknown": "Non démarré : ce transfert a été mis en file d'attente depuis une connexion rapide et son serveur n'a pas été enregistré. Relancez-le depuis les panneaux de fichiers.",
+            "restoredRowsRefused": "Transferts non restaurés : {count}. On ne sait pas à quel serveur ou compte ils appartiennent. La restauration elle-même n'a modifié aucun fichier, mais un transfert interrompu a pu en laisser un incomplet : vérifiez avant de les relancer depuis les panneaux de fichiers."
         },
         "settings": {
             "title": "Paramètres",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistant IA",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ce service transfère les fichiers sans chiffrement. Pour préserver leur confidentialité, activez un overlay AeroCrypt ou Rclone Crypt : le contenu est chiffré sur votre ordinateur avant l'envoi. L'overlay ne protège pas le jeton d'accès.",
             "insecureConnectionTitle": "La vérification des certificats est désactivée",
             "update": "Mise à jour",
             "insecureConnectionUnencrypted": "Cette connexion n'est pas chiffrée. Les identifiants sont envoyés en clair.",
             "secureConnectionTitle": "Connexion chiffrée via {protocol}",
-            "usedNoCap": "utilisé (sans limite de quota)",
             "usedScanAction": "Calculer le stockage utilisé",
             "usedScanHint": "Analyser l'arborescence de façon récursive pour calculer l'espace utilisé. Combiné à un total manuel, il affiche utilisé/total/%. S'exécute à la demande ou lorsque le profil enregistré a l'analyse automatique activée.",
             "usedScanRunning": "Analyse du stockage utilisé...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} heure",
             "intervalHoursMany": "{count} heures",
             "resumeNeedsCompare": "Cette synchronisation interrompue ne peut pas être reprise en toute sécurité. Effectuez une nouvelle comparaison avant de synchroniser.",
-            "planStaleAfterBatch": "Une autre opération sur les fichiers s'est terminée après le calcul de ce plan. Effectuez une nouvelle comparaison avant de synchroniser."
+            "planStaleAfterBatch": "Une autre opération sur les fichiers s'est terminée après le calcul de ce plan. Effectuez une nouvelle comparaison avant de synchroniser.",
+            "leftOut": "Non synchronisés, laissés tels quels des deux côtés : {count}. Chaque élément est un lien symbolique, un chemin qui n'a pas pu être lu ou un nom présent plusieurs fois sur le serveur."
         },
         "ui": {
             "syncing": "Synchronisation...",

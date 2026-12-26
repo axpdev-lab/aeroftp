@@ -718,7 +718,10 @@
             "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?",
             "badgeServerCopy": "KÓPIA NA SERVERI",
             "serverCopyObjectsProgress": "Objekty: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikácia bola počas obnovovania prenosov odomknutá alebo bol prepnutý účet. Zostávajúce prenosy neboli spustené. Obnovte ich znova."
+            "resumeEndedByUnlock": "Aplikácia bola počas obnovovania prenosov odomknutá alebo bol prepnutý účet. Zostávajúce prenosy neboli spustené. Obnovte ich znova.",
+            "resumeOpenServer": "Nespustené: tento prenos bol zaradený do frontu z rýchleho pripojenia k {server}. Pripojte sa tam s rovnakým prihlásením a potom ho obnovte.",
+            "resumeServerUnknown": "Nespustené: tento prenos bol zaradený do frontu z rýchleho pripojenia a jeho server nebol uložený. Spustite ho znova z panelov súborov.",
+            "restoredRowsRefused": "Prenosy, ktoré neboli obnovené: {count}. Nie je známe, ku ktorému serveru alebo účtu patria. Samotné obnovenie nezmenilo žiadny súbor, ale prerušený prenos mohol po sebe zanechať neúplný súbor: skontrolujte to, skôr než ich znova spustíte z panelov súborov."
         },
         "settings": {
             "title": "Nastavenia",
@@ -1559,11 +1562,11 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Táto služba prenáša súbory nezašifrované. Ak ich chcete uchovať v súkromí, zapnite overlay AeroCrypt alebo Rclone Crypt: obsah sa zašifruje vo vašom počítači ešte pred nahratím. Overlay nechráni prístupový token.",
             "insecureConnectionTitle": "Overovanie certifikátu je vypnuté",
             "update": "Aktualizácia",
             "insecureConnectionUnencrypted": "Toto pripojenie nie je šifrované. Prihlasovacie údaje sa odosielajú ako obyčajný text.",
             "secureConnectionTitle": "Šifrované pripojenie cez {protocol}",
-            "usedNoCap": "použité (bez limitu kvóty)",
             "usedScanAction": "Vypočítať využité úložisko",
             "usedScanHint": "Rekurzívne prehľadá strom na výpočet využitého miesta. V kombinácii s ručným celkovým objemom zobrazí využité/celkovo/%. Spustí sa na požiadanie alebo keď má uložený profil zapnuté automatické prehľadávanie.",
             "usedScanRunning": "Prehľadávanie využitého úložiska...",
@@ -2636,7 +2639,8 @@
             "intervalHoursOne": "{count} hodina",
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Túto prerušenú synchronizáciu nemožno bezpečne obnoviť. Pred synchronizáciou vykonajte nové porovnanie.",
-            "planStaleAfterBatch": "Po výpočte tohto plánu sa skončila iná operácia so súbormi. Pred synchronizáciou vykonajte nové porovnanie."
+            "planStaleAfterBatch": "Po výpočte tohto plánu sa skončila iná operácia so súbormi. Pred synchronizáciou vykonajte nové porovnanie.",
+            "leftOut": "Nesynchronizované, ponechané bez zmeny na oboch stranách: {count}. Každá položka je symbolický odkaz, cesta, ktorú sa nepodarilo prečítať, alebo názov, ktorý sa na serveri vyskytuje viac ako raz."
         },
         "ui": {
             "syncing": "Synchronizácia...",
