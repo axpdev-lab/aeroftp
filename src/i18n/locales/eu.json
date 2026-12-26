@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Ez da ireki: zerbitzaria aldatu da fitxategia irakurtzen ari zen bitartean. Ireki berriro.",
             "remoteTargetChanged": "Ez da ezer aldatu: zerbitzaria, kontua edo geruza zifratua aldatu da ekintza hasi zenetik, edo oraindik birkonektatzen ari da. Saiatu berriro uneko konexioan.",
             "connectEarlierNotStopped": "Aurreko konexio-saiakera bat ezin izan da gelditu eta oraindik martxan dago, beraz konexio hau ez da hasi. Saiatu berriro amaitzen denean.",
-            "copyStopped": "Kopia geldituta"
+            "copyStopped": "Kopia geldituta",
+            "stillConnectingBrowser": "AeroFTP zain dago zure nabigatzailean saioa hastea amaitu arte. Jarraitu itxaroten edo utzi bertan behera konexioa (Esc ere saka dezakezu).",
+            "stillConnectingEmail": "Baliteke {provider} zain egotea zuk saio-hasiera hau posta elektronikoz onartu arte. Begiratu sarrerako ontzia, freskatu eta onartu mezua jarraitzeko."
         },
         "about": {
             "tagline": "FTP baino gehiago. Garatzaileentzako tresna-sorta osoa.",

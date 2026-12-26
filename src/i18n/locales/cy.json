@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Heb ei agor: newidiodd y gweinydd tra oedd y ffeil yn cael ei darllen. Agorwch hi eto.",
             "remoteTargetChanged": "Ni newidiwyd dim: mae'r gweinydd, y cyfrif neu'r troshaen wedi'i amgryptio wedi newid ers i'r weithred ddechrau, neu mae'n dal i ailgysylltu. Ceisiwch eto ar y cysylltiad cyfredol.",
             "connectEarlierNotStopped": "Nid oedd modd atal ymgais cysylltu gynharach ac mae'n dal i redeg, felly ni ddechreuwyd y cysylltiad hwn. Ceisiwch eto pan fydd wedi gorffen.",
-            "copyStopped": "Copïo wedi'i atal"
+            "copyStopped": "Copïo wedi'i atal",
+            "stillConnectingBrowser": "Mae AeroFTP yn aros i chi orffennu fewngofnodi yn eich porwr. Daliwch i aros, neu canslwch y cysylltiad (gallwch hefyd wasgu Esc).",
+            "stillConnectingEmail": "Efallai bod {provider} yn aros i chi gymeradwyo'r fewngofnodi hwn drwy e-bost. Gwiriwch eich mewnflwch, adnewyddwch ef a chymeradwiwch y neges i barhau."
         },
         "about": {
             "tagline": "Mwy na FTP. Pecyn datblygu cyflawn.",

@@ -620,6 +620,8 @@ import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { isServerCopyStoppedError, serverCopySource, takeServerCopyLogOwner } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
+import { connectWaitOf, duringConnectWait } from './utils/connectWait';
+import { StillConnectingReason } from './components/StillConnectingReason';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
@@ -3258,9 +3260,9 @@ const App: React.FC = () => {
     heldToken?: string | null,
   ): Promise<T> => cancellableConnect<T>((token) => {
     wentOnOverScpRef.current = false;
-    return scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
+    return duringConnectWait(token, connectWaitOf(params), () => scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
       () => invoke<T>(command, { params: { ...params, connectToken: token } })) :
-      invoke<T>(command, { params: { ...params, connectToken: token } });
+      invoke<T>(command, { params: { ...params, connectToken: token } }));
   }, receipt, heldToken ? { token: heldToken } : undefined).then((answer) => {
     if (command === 'provider_connect') {
       noteSavedAccountStamp(params, answer);
@@ -11054,7 +11056,7 @@ const App: React.FC = () => {
                 lower.includes('token expired') ||
                 (lower.includes('token') && lower.includes('refresh'))) {
               logger.debug('[switchSession] OAuth token invalid, re-authenticating...');
-              await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => countedOAuthLogin(oauthLoginKey(protocol, targetSession.savedServerId), () => invoke('oauth2_full_auth', { params: { ...oauthParams, connect_token: token } }))), switchReceipt));
+              await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => countedOAuthLogin(oauthLoginKey(protocol, targetSession.savedServerId), () => invoke('oauth2_full_auth', { params: { ...oauthParams, connect_token: token } }), token)), switchReceipt));
               await connectScope.step(() => cancellableConnect(token => connectScope.cancellable(() => invoke<void>('cancel_connection', { token }), () => invoke('oauth2_connect', { params: { ...oauthParams, connect_token: token } })), switchReceipt));
               switchReplacedAt = switchReceipt.mark!.replacements;
             } else {
@@ -23301,7 +23303,7 @@ const App: React.FC = () => {
                 <Loader2 size={22} className="text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
                 <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">{t('toast.stillConnecting')}</h3>
               </div>
-              <p className="text-sm text-gray-600 dark:text-gray-300 mb-5">{t('toast.stillConnectingHint')}</p>
+              <StillConnectingReason connectToken={() => activeConnectTokenRef.current} />
               <div className="flex justify-end gap-2">
                 <button
                   onClick={() => {

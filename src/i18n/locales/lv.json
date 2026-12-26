@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Nav atvērts: faila lasīšanas laikā serveris mainījās. Atveriet to vēlreiz.",
             "remoteTargetChanged": "Nekas netika mainīts: serveris, konts vai šifrētais slānis ir mainījies kopš darbības sākuma vai vēl savienojas atkārtoti. Mēģiniet vēlreiz pašreizējā savienojumā.",
             "connectEarlierNotStopped": "Iepriekšējo savienojuma mēģinājumu nevarēja apturēt, un tas joprojām darbojas, tāpēc šis savienojums netika sākts. Mēģiniet vēlreiz, kad tas beigsies.",
-            "copyStopped": "Kopēšana apturēta"
+            "copyStopped": "Kopēšana apturēta",
+            "stillConnectingBrowser": "AeroFTP gaida, kamēr jūs pabeidzat pierakstīšanos savā pārlūkprogrammā. Turpiniet gaidīt vai atceliet savienojumu (varat arī nospiest Esc).",
+            "stillConnectingEmail": "Iespējams, {provider} gaida, ka jūs apstiprināsiet šo pierakstīšanos pa e-pastu. Pārbaudiet savu iesūtni, atsvaidziniet to un apstipriniet ziņojumu, lai turpinātu."
         },
         "about": {
             "tagline": "Vairāk nekā FTP. Pilns izstrādātāja rīku komplekts.",

@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Ikke åbnet: serveren blev ændret, mens filen blev læst. Åbn den igen.",
             "remoteTargetChanged": "Intet blev ændret: serveren, kontoen eller det krypterede overlay er ændret, siden handlingen startede, eller genopretter stadig forbindelsen. Prøv igen på den aktuelle forbindelse.",
             "connectEarlierNotStopped": "Et tidligere forbindelsesforsøg kunne ikke stoppes og kører stadig, så denne forbindelse blev ikke startet. Prøv igen, når det er slut.",
-            "copyStopped": "Kopiering stoppet"
+            "copyStopped": "Kopiering stoppet",
+            "stillConnectingBrowser": "AeroFTP venter på, at du afslutter login i din browser. Bliv ved med at vente, eller annuller forbindelsen (du kan også trykke på Esc).",
+            "stillConnectingEmail": "{provider} venter måske på, at du godkender dette login via e-mail. Tjek din indbakke, opdater den, og godkend beskeden for at fortsætte."
         },
         "about": {
             "tagline": "Mere end FTP. Et komplet udviklingsværktøj.",

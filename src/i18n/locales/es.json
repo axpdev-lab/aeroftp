@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "No abierto: el servidor cambió mientras se leía el archivo. Ábrelo de nuevo.",
             "remoteTargetChanged": "No se cambió nada: el servidor, la cuenta o la capa cifrada cambió desde que empezó la acción, o aún se está reconectando. Inténtalo de nuevo en la conexión actual.",
             "connectEarlierNotStopped": "No se pudo detener un intento de conexión anterior y sigue en curso, por lo que esta conexión no se inició. Inténtelo de nuevo cuando termine.",
-            "copyStopped": "Copia detenida"
+            "copyStopped": "Copia detenida",
+            "stillConnectingBrowser": "AeroFTP está esperando a que termines de iniciar sesión en tu navegador. Sigue esperando o cancela la conexión (también puedes pulsar Esc).",
+            "stillConnectingEmail": "Es posible que {provider} esté esperando a que apruebes este inicio de sesión por correo electrónico. Revisa tu bandeja de entrada, actualízala y aprueba el mensaje para continuar."
         },
         "about": {
             "tagline": "Más que FTP. Un toolkit completo para desarrolladores.",

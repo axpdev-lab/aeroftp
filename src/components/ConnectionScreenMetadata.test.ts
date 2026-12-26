@@ -14,6 +14,7 @@ import { scpFallbackConnectParam } from '../utils/scpFallback';
 import { usedScanRoot } from '../utils/protonPaths';
 import { resolveUsernameTemplate } from '../utils/cryptScope';
 import { serverHost } from '../utils/serverHost';
+import { connectWaitOf, duringConnectWait } from '../utils/connectWait';
 import { findActiveModeGroup } from './providerModeGroups';
 import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from '../utils/quotaOwner';
 import { effectiveManualCap, isFourSharedProvider, isOAuthProvider, isSshProtocol, resolveEffectiveQuota, usesProviderApi } from '../types';
@@ -1914,6 +1915,8 @@ async function runAppSlice(source: string, overrides: Record<string, unknown>, r
     // made-up one would answer every check with a truthy promise.
     overrides.ConnectEarlierNotStoppedError ??= ConnectEarlierNotStoppedError;
     overrides.isConnectEarlierNotStoppedError ??= isConnectEarlierNotStoppedError;
+    overrides.connectWaitOf ??= connectWaitOf;
+    overrides.duringConnectWait ??= duringConnectWait;
     overrides.useLatestCallback ??= (fn: unknown) => fn;
     const made = new Map<string | symbol, unknown>();
     const scope = new Proxy(overrides, {

@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Neotevřeno: server se změnil během čtení souboru. Otevřete ho znovu.",
             "remoteTargetChanged": "Nic se nezměnilo: server, účet nebo šifrovaná vrstva se od zahájení akce změnily, nebo se stále znovu připojují. Zkuste to znovu na aktuálním připojení.",
             "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí.",
-            "copyStopped": "Kopírování zastaveno"
+            "copyStopped": "Kopírování zastaveno",
+            "stillConnectingBrowser": "AeroFTP čeká, až dokončíte přihlášení v prohlížeči. Počkejte, nebo zrušte připojení (můžete také stisknout Esc).",
+            "stillConnectingEmail": "{provider} možná čeká na vaše schválení tohoto přihlášení e-mailem. Zkontrolujte svou doručenou poštu, obnovte ji a schvalte zprávu, abyste mohli pokračovat."
         },
         "about": {
             "tagline": "Více než FTP. Kompletní sada nástrojů pro vývojáře.",

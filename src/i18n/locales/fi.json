@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Ei avattu: palvelin vaihtui tiedoston lukemisen aikana. Avaa se uudelleen.",
             "remoteTargetChanged": "Mitään ei muutettu: palvelin, tili tai salattu kerros on muuttunut toiminnon alun jälkeen tai yhdistää vielä uudelleen. Yritä uudelleen nykyisellä yhteydellä.",
             "connectEarlierNotStopped": "Aiempaa yhteydenottoyritystä ei voitu pysäyttää ja se on yhä käynnissä, joten tätä yhteyttä ei aloitettu. Yritä uudelleen, kun se on päättynyt.",
-            "copyStopped": "Kopiointi pysäytetty"
+            "copyStopped": "Kopiointi pysäytetty",
+            "stillConnectingBrowser": "AeroFTP odottaa kirjautumisen viimeistelemistä selaimessasi. Jatka odottamista tai peruuta yhteys (voit myös painaa Esc).",
+            "stillConnectingEmail": "{provider} saattaa odottaa, että hyväksyt tämän kirjautumisen sähköpostitse. Tarkista sähköpostilaatikkosi, päivitä se ja hyväksy viesti jatkaaksesi."
         },
         "about": {
             "tagline": "Enemmän kuin FTP. Täydellinen kehittäjän työkalupakki.",

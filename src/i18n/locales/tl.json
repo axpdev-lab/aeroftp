@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Hindi nabuksan: nagbago ang server habang binabasa ang file. Buksan itong muli.",
             "remoteTargetChanged": "Walang binago: nagbago ang server, account o naka-encrypt na overlay mula nang magsimula ang aksyon, o muling kumokonekta pa rin. Subukan muli sa kasalukuyang koneksyon.",
             "connectEarlierNotStopped": "Hindi naihinto ang naunang pagtatangkang kumonekta at tumatakbo pa rin ito, kaya hindi sinimulan ang koneksyong ito. Subukang muli kapag natapos na ito.",
-            "copyStopped": "Itinigil ang pagkopya"
+            "copyStopped": "Itinigil ang pagkopya",
+            "stillConnectingBrowser": "Hinihintay ng AeroFTP na tapusin mo ang pag-sign in sa iyong browser. Magpatuloy sa paghihintay, o kanselahin ang koneksyon (maaari mo ring pindutin ang Esc).",
+            "stillConnectingEmail": "Maaaring hinihintay ng {provider} na aprubahan mo ang pag-sign in na ito sa pamamagitan ng email. Suriin ang iyong inbox, i-refresh ito, at aprubahan ang mensahe upang magpatuloy."
         },
         "about": {
             "tagline": "Higit pa sa FTP. Isang kumpletong developer toolkit.",

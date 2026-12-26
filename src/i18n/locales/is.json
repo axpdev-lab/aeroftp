@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Ekki opnað: þjóninum var breytt meðan skráin var lesin. Opnaðu hana aftur.",
             "remoteTargetChanged": "Engu var breytt: þjónninn, reikningurinn eða dulkóðaða lagið hefur breyst frá því aðgerðin hófst, eða er enn að tengjast aftur. Reyndu aftur á núverandi tengingu.",
             "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur.",
-            "copyStopped": "Afritun stöðvuð"
+            "copyStopped": "Afritun stöðvuð",
+            "stillConnectingBrowser": "AeroFTP bíður eftir að þú klárir innskráningu í vafranum þínum. Haltu áfram að bíða eða hættu við tenginguna (þú getur líka ýtt á Esc).",
+            "stillConnectingEmail": "{provider} bíður kannski eftir að þú samþykkir þessa innskráningu með tölvupósti. Skoðaðu pósthólfið þitt, endurnýjaðu það og samþykktu skilaboðin til að halda áfram."
         },
         "about": {
             "tagline": "Meira en FTP. Heildarverkfærapakki fyrir þróunaraðila.",

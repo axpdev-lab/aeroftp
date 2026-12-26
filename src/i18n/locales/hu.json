@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Nincs megnyitva: a szerver megváltozott a fájl olvasása közben. Nyissa meg újra.",
             "remoteTargetChanged": "Nem történt módosítás: a szerver, a fiók vagy a titkosított réteg megváltozott a művelet indítása óta, vagy még újracsatlakozik. Próbálja újra az aktuális kapcsolaton.",
             "connectEarlierNotStopped": "Egy korábbi csatlakozási kísérletet nem sikerült leállítani, és még fut, ezért ez a kapcsolat nem indult el. Próbálja újra, amint befejeződött.",
-            "copyStopped": "Másolás leállítva"
+            "copyStopped": "Másolás leállítva",
+            "stillConnectingBrowser": "Az AeroFTP arra vár, hogy befejezze a bejelentkezést a böngészőjében. Várjon tovább, vagy szakítsa meg a kapcsolatot (az Esc billentyűt is megnyomhatja).",
+            "stillConnectingEmail": "Lehetséges, hogy a(z) {provider} arra vár, hogy e-mailben jóváhagyja ezt a bejelentkezést. Ellenőrizze a beérkező üzeneteit, frissítse azokat, és hagyja jóvá az üzenetet a folytatáshoz."
         },
         "about": {
             "tagline": "Több mint FTP. Teljes fejlesztői eszközkészlet.",

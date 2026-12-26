@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Avamata: server muutus faili lugemise ajal. Ava see uuesti.",
             "remoteTargetChanged": "Midagi ei muudetud: server, konto või krüptitud kiht on pärast toimingu algust muutunud või ühendub veel uuesti. Proovige uuesti praeguse ühenduse kaudu.",
             "connectEarlierNotStopped": "Varasemat ühendumiskatset ei õnnestunud peatada ja see on endiselt käimas, seega seda ühendust ei alustatud. Proovige uuesti, kui see on lõppenud.",
-            "copyStopped": "Kopeerimine peatatud"
+            "copyStopped": "Kopeerimine peatatud",
+            "stillConnectingBrowser": "AeroFTP ootab teid, kuni lõpetate sisselogimise oma brauseris. Oodake edasi või tühistage ühendus (võite vajutada ka Esc).",
+            "stillConnectingEmail": "{provider} võib oodata, et kinnitate selle sisselogimise e-posti teel. Kontrollige oma postkasti, värskendage seda ja kinnitage sõnum, et jätkata."
         },
         "about": {
             "tagline": "Rohkem kui FTP. Täielik arendustööriistade komplekt.",

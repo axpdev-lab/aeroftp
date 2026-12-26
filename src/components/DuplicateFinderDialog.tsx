@@ -393,10 +393,10 @@ export const DuplicateFinderDialog: React.FC<DuplicateFinderDialogProps> = ({
   // Show the hash behind each row. Off by default: it is diagnostic, and it is
   // the reason a group exists rather than something to act on.
   const [showHashes, setShowHashes] = useState(false);
-  // 'waste' is the historical order (biggest reclaimable space first).
-  // 'similarity' answers "which of these are really the same file?": exact
-  // groups first, then fuzzy groups from the closest signature to the loosest.
-  const [sortBy, setSortBy] = useState<'waste' | 'similarity' | 'sizeSpread'>('waste');
+  // 'similarity' is the default (Ehud on #347: the order by wasted space puts
+  // first images that only look alike). 'waste' is biggest reclaimable space
+  // first; 'similarity' puts exact groups, then the closest fuzzy groups first.
+  const [sortBy, setSortBy] = useState<'waste' | 'similarity' | 'sizeSpread'>('similarity');
   // Which copy a group starts out keeping. The dialog used to decide this and
   // then refuse to let it be changed; it is now only a starting point, and every
   // row can be ticked. 'shortestName' is the default because " (copy)" and
@@ -869,8 +869,8 @@ export const DuplicateFinderDialog: React.FC<DuplicateFinderDialogProps> = ({
               onChange={(e) => setSortBy(e.target.value as 'waste' | 'similarity' | 'sizeSpread')}
               className="px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-200"
             >
-              <option value="waste">{t('duplicates.sortWasted')}</option>
               <option value="similarity">{t('duplicates.sortSimilarity')}</option>
+              <option value="waste">{t('duplicates.sortWasted')}</option>
               <option value="sizeSpread">{t('duplicates.sortSizeSpread')}</option>
             </select>
           </label>

@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "Haikufunguliwa: seva ilibadilika wakati faili ilikuwa ikisomwa. Ifungue tena.",
             "remoteTargetChanged": "Hakuna kilichobadilishwa: seva, akaunti au safu iliyosimbwa imebadilika tangu kitendo kianze, au bado inaunganisha upya. Jaribu tena kwenye muunganisho wa sasa.",
             "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika.",
-            "copyStopped": "Kunakili kumesimamishwa"
+            "copyStopped": "Kunakili kumesimamishwa",
+            "stillConnectingBrowser": "AeroFTP inasubiri ukamilishe kuingia kwenye kivinjari chako. Endelea kusubiri, au ghairi muunganisho (unaweza pia kubonyeza Esc).",
+            "stillConnectingEmail": "{provider} inaweza kuwa inasubiri uidhinishe kuingia huku kwa barua pepe. Angalia kikasha chako cha barua pepe, fanya upya kikasha hicho na uidhinishe ujumbe ili kuendelea."
         },
         "about": {
             "tagline": "Zaidi ya FTP. Zana kamili za msanidi.",

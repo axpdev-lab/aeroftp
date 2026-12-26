@@ -1689,7 +1689,9 @@
             "openedOnAnotherServer": "未打开：读取文件时服务器已更改。请重新打开。",
             "remoteTargetChanged": "未做任何更改：自操作开始以来，服务器、账户或加密叠加层已发生变化，或仍在重新连接。请在当前连接上重试。",
             "connectEarlierNotStopped": "之前的连接尝试无法停止且仍在运行，因此未启动此次连接。请在其结束后重试。",
-            "copyStopped": "复制已停止"
+            "copyStopped": "复制已停止",
+            "stillConnectingBrowser": "AeroFTP 正在等待您在浏览器中完成登录。请继续等待，或取消连接（也可以按 Esc 键）。",
+            "stillConnectingEmail": "{provider} 可能正在等待您通过电子邮件批准此次登录。请检查您的收件箱并刷新，然后批准该邮件以继续。"
         },
         "about": {
             "tagline": "不仅仅是 FTP。完整的开发者工具包。",
