@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP は復元可能なファイルのバージョンを復元できます。フォルダーは dropbox.com の「削除したファイル」から復元してください。疑問符は、Dropbox が項目の種類を識別できなかったことを示します。",
             "openWithDefaultApp": "既定のアプリで開く",
             "extractHereUncheckedConfirm": "{name} 内のファイル名は展開前に読み取れないため、AeroFTP は「ここに展開」がこのフォルダ内の何を上書きするか確認できません。「フォルダに展開」は何も上書きしません。",
-            "dosyaTrashTitle": "Dosya ゴミ箱"
+            "dosyaTrashTitle": "Dosya ゴミ箱",
+            "trashFolderTakesEarlier": "フォルダを削除すると、以前にそのフォルダ内からゴミ箱に移動した項目も、選択していない場合でも削除されます。"
         },
         "transfer": {
             "transferring": "転送中...",
@@ -4084,6 +4085,7 @@
                 "koofr-proprietary": "Koofr 独自のハッシュです。別の Koofr ハッシュとしか比較できません。",
                 "github-blob-sha": "git blob の SHA-1 で、git ヘッダーと内容の両方から計算されるため、同じファイルの単純な SHA-1 とは一致しません。",
                 "immich-asset-checksum": "Immich がアップロード時に記録するアセットのチェックサムです。",
+                "dosya-multipart": "Dosya が SHA-256 を保存するのは、1 回のリクエストでアップロードされたファイル（50 MiB まで）だけです。分割してアップロードされたファイルにはダイジェストがありません。",
                 "crypt-overlay-ciphertext": "ダイジェストはサーバーに保存された暗号化済みのバイト列を対象とします。",
                 "scp-shell-digests": "リモートホストが SSH チャネル経由で sha256sum または md5sum を使って計算します。バイト列はサーバー上で読み取られ、こちらに送られることはありません。各ダイジェストは、ホストに対応するツールがある場合にのみ提供されます。"
             },

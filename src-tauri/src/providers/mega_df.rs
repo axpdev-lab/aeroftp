@@ -83,7 +83,9 @@ pub(crate) fn is_megacmd_webdav_provider_id(provider_id: Option<&str>) -> bool {
 ///
 /// Returns `(used, total, versioning_bytes)`. `versioning_bytes` is the bytes
 /// consumed by retained file versions ("Total size taken up by file versions"
-/// in `mega-df` output), or `None` when the line is absent.
+/// in `mega-df` output), or `None` when the line is absent. A command that
+/// does not start is an error: `NotSupported` is remembered as "this account
+/// has no quota" and replaces the figure saved on the profile.
 pub async fn mega_df_query() -> Result<(u64, u64, Option<u64>), ProviderError> {
     let resolved_cmd = resolve_mega_cmd("mega-df");
     let mut cmd = Command::new(&resolved_cmd);
@@ -100,7 +102,7 @@ pub async fn mega_df_query() -> Result<(u64, u64, Option<u64>), ProviderError> {
     .await
     .map_err(|_| ProviderError::Timeout)?
     .map_err(|e| {
-        ProviderError::NotSupported(format!(
+        ProviderError::ServerError(format!(
             "mega-df is not available (resolved: {}): {}",
             resolved_cmd, e
         ))
@@ -671,6 +673,20 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         use_test_commands(Some(dir));
+    }
+
+    /// Without the command the quota is unknown, not absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_mega_df_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_commands(Some(dir.path()));
+        let read = mega_df_query().await;
+        use_test_commands(None);
+        assert!(
+            matches!(&read, Err(ProviderError::ServerError(m)) if m.contains("mega-df is not available")),
+            "{read:?}"
+        );
     }
 
     /// A version still sending its progress lines is not cut, however long

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from '../../i18n';
 
 interface TrashConfirmDialogProps {
@@ -27,6 +27,7 @@ interface TrashConfirmDialogProps {
  */
 export function TrashConfirmDialog({ message, confirmLabel, onCancel, onConfirm, confirmDisabled }: TrashConfirmDialogProps) {
   const t = useTranslation();
+  const messageId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
 
@@ -49,9 +50,9 @@ export function TrashConfirmDialog({ message, confirmLabel, onCancel, onConfirm,
   };
 
   return (
-    <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" aria-label={confirmLabel} onClick={e => { e.stopPropagation(); onCancel(); }} onKeyDown={holdFocus}>
+    <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" aria-label={confirmLabel} aria-describedby={messageId} onClick={e => { e.stopPropagation(); onCancel(); }} onKeyDown={holdFocus}>
       <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
-        <div className="text-gray-900 dark:text-gray-100 mb-4">{message}</div>
+        <div id={messageId} className="text-gray-900 dark:text-gray-100 mb-4">{message}</div>
         <div className="flex justify-end gap-2">
           <button ref={cancelRef} onClick={onCancel} className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100">
             {t('common.cancel')}

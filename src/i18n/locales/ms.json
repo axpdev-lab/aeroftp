@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP boleh memulihkan versi fail yang masih boleh dipulihkan. Pulihkan folder daripada Fail dipadam di dropbox.com. Tanda soal bermaksud Dropbox tidak mengenal pasti jenis item.",
             "openWithDefaultApp": "Buka dengan apl lalai",
             "extractHereUncheckedConfirm": "Nama di dalam {name} tidak boleh dibaca sebelum pengekstrakan, jadi AeroFTP tidak dapat menyemak apa yang akan ditulis ganti oleh “Ekstrak Di Sini” dalam folder ini. “Ekstrak ke Folder” tidak pernah menulis ganti apa-apa.",
-            "dosyaTrashTitle": "Tong Sampah Dosya"
+            "dosyaTrashTitle": "Tong Sampah Dosya",
+            "trashFolderTakesEarlier": "Memadam folder turut memadam item yang sebelum ini dialihkan dari dalam folder itu ke tong sampah, walaupun item tersebut tidak dipilih."
         },
         "transfer": {
             "transferring": "Memindahkan...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Hash milik Koofr sendiri. Ia hanya boleh dibandingkan dengan hash Koofr yang lain.",
                 "github-blob-sha": "SHA-1 blob git, dikira ke atas pengepala git serta kandungannya, jadi ia tidak sepadan dengan SHA-1 biasa bagi fail yang sama.",
                 "immich-asset-checksum": "Checksum aset yang direkodkan Immich semasa muat naik.",
+                "dosya-multipart": "Dosya menyimpan SHA-256 hanya untuk fail yang dimuat naik dalam satu permintaan (sehingga 50 MiB). Fail yang dimuat naik secara berbahagian tiada cernaan.",
                 "crypt-overlay-ciphertext": "Hash meliputi bait disulitkan yang disimpan pada pelayan.",
                 "scp-shell-digests": "Dikira oleh hos jauh dengan sha256sum atau md5sum melalui saluran SSH: bait dibaca di pelayan dan tidak pernah dihantar kepada anda. Setiap digest hanya ditawarkan jika hos mempunyai alat yang berkaitan."
             },

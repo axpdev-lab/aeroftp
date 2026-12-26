@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP pode restaurar versións recuperables de ficheiros. Restaura os cartafoles desde Ficheiros eliminados en dropbox.com. Un signo de interrogación indica que Dropbox non identificou o tipo de elemento.",
             "openWithDefaultApp": "Abrir coa aplicación predeterminada",
             "extractHereUncheckedConfirm": "Os nomes dentro de {name} non se poden ler antes de extraer, así que AeroFTP non pode comprobar o que sobrescribiría «Extraer aquí» neste cartafol. «Extraer nun cartafol» nunca sobrescribe.",
-            "dosyaTrashTitle": "Papeleira de Dosya"
+            "dosyaTrashTitle": "Papeleira de Dosya",
+            "trashFolderTakesEarlier": "Ao eliminar un cartafol tamén se eliminan os elementos que antes se moveran ao lixo desde o seu interior, aínda que non estean seleccionados."
         },
         "transfer": {
             "transferring": "Transferindo...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "O hash propio de Koofr. Só se compara con outro hash de Koofr.",
                 "github-blob-sha": "O SHA-1 do blob de git, calculado sobre unha cabeceira git máis o contido, polo que non coincide cun SHA-1 simple do mesmo ficheiro.",
                 "immich-asset-checksum": "A suma de verificación do recurso que Immich rexistra ao subilo.",
+                "dosya-multipart": "Dosya garda o SHA-256 só dos ficheiros subidos nunha única petición (ata 50 MiB). Un ficheiro subido por partes non ten resumo.",
                 "crypt-overlay-ciphertext": "O hash cobre os bytes cifrados gardados no servidor.",
                 "scp-shell-digests": "Calcúlao o host remoto con sha256sum ou md5sum a través dunha canle SSH: os bytes lense no servidor e nunca se che envían. Cada resumo só se ofrece cando o host ten a ferramenta correspondente."
             },

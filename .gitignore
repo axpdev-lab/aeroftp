@@ -233,6 +233,7 @@ bun.lock
 
 # Native MSI association regression, run against packaged MSI on Windows CI.
 !/scripts/test-windows-msi-associations.ps1
+!/scripts/test-windows-msi-after-setup.ps1
 # MSIX packager for the Microsoft Store package, run on the Windows CI leg.
 !/scripts/build-msix.ps1
 /msi-association-evidence/

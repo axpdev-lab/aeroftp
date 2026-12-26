@@ -4018,16 +4018,20 @@ mod cli_sequence_tests {
             size: 14,
         }];
         let mut p = provider(&shim);
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            p.download_bulk(&items, None)
-        )
-        .await
-        .is_err());
-        let pid: i32 = std::fs::read_to_string(dir.path().join("transfer.pid"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        // Dropped once the native child runs, however long it takes to start.
+        let started = async {
+            loop {
+                let pid = std::fs::read_to_string(dir.path().join("transfer.pid"));
+                if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse::<i32>().ok()) {
+                    break pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let pid = tokio::select! {
+            outcome = p.download_bulk(&items, None) => panic!("ended on its own: {outcome:?}"),
+            pid = started => pid,
+        };
         // tokio reaps the killed child asynchronously.
         for _ in 0..40 {
             // SAFETY: signal 0 is valid and only probes existence; pid is the native child's id read from transfer.pid just above.

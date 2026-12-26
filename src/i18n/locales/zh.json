@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP 可以还原可恢复的文件版本。请在 dropbox.com 的“已删除文件”中还原文件夹。问号表示 Dropbox 未能识别项目类型。",
             "openWithDefaultApp": "使用默认应用打开",
             "extractHereUncheckedConfirm": "在解压之前无法读取 {name} 中的文件名，所以 AeroFTP 无法检查“解压到此处”会覆盖此文件夹中的哪些文件。“解压到文件夹”从不会覆盖任何文件。",
-            "dosyaTrashTitle": "Dosya 回收站"
+            "dosyaTrashTitle": "Dosya 回收站",
+            "trashFolderTakesEarlier": "删除文件夹时，之前从该文件夹中移至回收站的项目也会一并删除，即使这些项目未被选中。"
         },
         "transfer": {
             "transferring": "传输中...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofr 自有的哈希。只能与另一个 Koofr 哈希比对。",
                 "github-blob-sha": "git blob 的 SHA-1，基于 git 头部加内容计算，因此与同一文件的普通 SHA-1 并不相同。",
                 "immich-asset-checksum": "Immich 在上传时记录的资源校验和。",
+                "dosya-multipart": "Dosya 仅为通过单个请求上传的文件（最大 50 MiB）存储 SHA-256。分段上传的文件没有摘要。",
                 "crypt-overlay-ciphertext": "摘要覆盖的是存储在服务器上的加密字节。",
                 "scp-shell-digests": "由远程主机通过 SSH 通道用 sha256sum 或 md5sum 计算：字节在服务器上读取，绝不会发送给您。仅当主机具有相应工具时，才会提供对应的摘要。"
             },

@@ -25,6 +25,8 @@ on:
       - 'src-tauri/Cargo.lock'
       - '.github/workflows/proton-native.yml'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
+      - 'scripts/before-job-deadline.sh'
   pull_request:
     branches: [main]
     paths:
@@ -37,6 +39,8 @@ on:
       - 'src-tauri/Cargo.lock'
       - '.github/workflows/proton-native.yml'
       - '.github/actions/add-swap/**'
+      - '.github/scripts/with-memory-cap.sh'
+      - 'scripts/before-job-deadline.sh'
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
@@ -64,12 +68,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Read by scripts/before-job-deadline.sh: the heavy steps stop 3 minutes
+      # before this job's cap (45), so a hang fails its step with the log kept
+      # instead of the whole job being cancelled without one. First, before the
+      # checkout: the deadline counts from the job's start.
+      - name: Record the job deadline
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G, as coverage: the build below is capped, and
+      # what does not fit under the cap goes to swap.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -108,11 +122,22 @@ jobs:
       # small test, so that the dependencies, which `-j 1` would slow down on an
       # empty cache, and the lib alone are checked with every CPU. The second one
       # finds them done: cargo's build plan leaves it only our own targets.
+      # Both run under the memory cap and the deadline: 11.73 GiB is close to
+      # the cap, and one of these jobs went silent in this step (2026-12-22).
       - name: cargo clippy (lib + tests, -D warnings)
         working-directory: src-tauri
         run: |
-          cargo clippy --test http_limits_override --features proton-native -- -D warnings
-          cargo clippy -j 1 --lib --tests --features proton-native -- -D warnings
+          ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo clippy --test http_limits_override --features proton-native -- -D warnings
+          ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo clippy -j 1 --lib --tests --features proton-native -- -D warnings
+      # The whole lib in test profile needs more than the runner's 16 GB (see
+      # `check` in aerorsync-protocol.yml). From 2026-12-20 to 25 six of these
+      # jobs went silent in the unit suite, which did this build, and were
+      # cancelled 10 minutes past their cap with no log: memory is the likely
+      # cause, not a proven one. Under the cap only the build swaps, and one
+      # that outgrows cap and swap fails here with its cause.
+      - name: Compile the unit suite
+        working-directory: src-tauri
+        run: ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo test --lib --features proton-native --no-run
       # `proton_native` is a substring filter: a rename would make this step
       # compile the crate, run nothing and exit 0. 40 is what it runs today
       # (the two live tests are #[ignore] and need a person at a browser);
@@ -121,6 +146,6 @@ jobs:
         working-directory: src-tauri
         run: |
           set -o pipefail
-          cargo test --lib --features proton-native proton_native | tee /tmp/proton-native-unit.log
+          ../scripts/before-job-deadline.sh cargo test --lib --features proton-native proton_native | tee /tmp/proton-native-unit.log
           ../scripts/assert-tests-ran.sh /tmp/proton-native-unit.log 40 \
             "proton_native unit suite"

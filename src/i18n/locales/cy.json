@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "Gall AeroFTP adfer fersiynau o ffeiliau y gellir eu hadfer. Adferwch ffolderi o Ffeiliau wedi'u dileu ar dropbox.com. Mae marc cwestiwn yn golygu nad yw Dropbox wedi adnabod math yr eitem.",
             "openWithDefaultApp": "Agor gyda'r ap rhagosodedig",
             "extractHereUncheckedConfirm": "Ni ellir darllen yr enwau y tu mewn i {name} cyn echdynnu, felly ni all AeroFTP wirio beth fyddai “Echdynnu Yma” yn ei drosysgrifennu yn y ffolder hon. Nid yw “Echdynnu i Ffolder” byth yn trosysgrifennu.",
-            "dosyaTrashTitle": "Sbwriel Dosya"
+            "dosyaTrashTitle": "Sbwriel Dosya",
+            "trashFolderTakesEarlier": "Mae dileu ffolder hefyd yn dileu'r eitemau a symudwyd o'r ffolder honno i'r sbwriel yn gynharach, hyd yn oed os nad ydynt wedi'u dewis."
         },
         "transfer": {
             "transferring": "Yn trosglwyddo...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Hash Koofr ei hun. Dim ond â hash Koofr arall y mae'n cymharu.",
                 "github-blob-sha": "SHA-1 blob git, wedi'i gyfrifo ar sail pennawd git ynghyd â'r cynnwys, felly nid yw'n cyfateb i SHA-1 syml yr un ffeil.",
                 "immich-asset-checksum": "Y swm gwirio ar gyfer yr eitem y mae Immich yn ei gofnodi adeg ei lwytho.",
+                "dosya-multipart": "Dim ond ar gyfer ffeiliau a lwythwyd i fyny mewn un cais (hyd at 50 MiB) y mae Dosya yn cadw'r SHA-256. Nid oes crynodeb gan ffeil a lwythwyd i fyny mewn rhannau.",
                 "crypt-overlay-ciphertext": "Mae'r crynodeb yn cwmpasu'r beitiau wedi'u hamgryptio sydd wedi'u cadw ar y gweinydd.",
                 "scp-shell-digests": "Caiff ei gyfrifo gan y gwesteiwr pell â sha256sum neu md5sum dros sianel SSH: darllenir y beitiau ar y gweinydd, ac ni chânt byth eu hanfon atoch. Cynigir pob crynodeb dim ond pan fydd gan y gwesteiwr yr offeryn cyfatebol."
             },

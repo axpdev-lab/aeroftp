@@ -1894,6 +1894,38 @@ struct ListedState {
     facts: ObjectFacts,
 }
 
+impl ListedState {
+    /// `now` is this object, or an older copy of it: the same ETag and size,
+    /// and no later date. FileLu can hold two copies of one name, and a delete
+    /// then takes the newer one and shows the other, dated before it (measured
+    /// live, 2026-12-26). A missing answer says nothing, so it is a no.
+    fn is_copy_or_older(&self, now: &Self) -> bool {
+        let (Some(tag), Some(tag_now)) = (&self.etag, &now.etag) else {
+            return false;
+        };
+        let (Some(then), Some(date_now)) = (self.facts.modified, now.facts.modified) else {
+            return false;
+        };
+        let tag = tag.trim_matches('"');
+        !tag.is_empty()
+            && tag == tag_now.trim_matches('"')
+            && self.facts.size.is_some()
+            && self.facts.size == now.facts.size
+            && date_now <= then
+    }
+}
+
+/// When a request reached the server at the latest, on the server's own clock:
+/// the `Date` of its answer less the time the request took, rounded up.
+fn sent_on_server_clock(
+    headers: &reqwest::header::HeaderMap,
+    took: std::time::Duration,
+) -> Option<i64> {
+    let answered = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+    let took = i64::try_from(took.as_secs()).ok()?;
+    Some(crate::parse_remote_mtime(answered)? - took - 1)
+}
+
 impl SourceValidation {
     /// The validation of a source copied by CopyObject, from the HEAD that
     /// came before the copy. The date of a folder marker is left out: a
@@ -3939,6 +3971,15 @@ impl S3Provider {
             .marker_source_validations
             .get(key)
             .and_then(SourceValidation::size);
+        self.check_size_of_copy(key, source, copied)
+    }
+
+    fn check_size_of_copy(
+        &self,
+        key: &str,
+        source: Option<u64>,
+        copied: Option<u64>,
+    ) -> Result<(), ProviderError> {
         match (source, copied) {
             (Some(size), Some(copied)) if size != copied => Err(ProviderError::Other(format!(
                 "the copy of {} does not have the size of its source ({copied} bytes, the source \
@@ -3951,24 +3992,23 @@ impl S3Provider {
     }
 
     /// [`Self::check_copy_size`] for a folder rename, before any original is
-    /// deleted: one listing of the destination answers for every copied key,
-    /// and a copy it does not show with the size expected is read by HEAD.
+    /// deleted, and again before a second delete: `sources` are the copied
+    /// keys with the size each had. One listing of the destination answers for
+    /// all of them, and a copy it does not show with the size expected is read
+    /// by HEAD.
     async fn check_folder_copies(
         &self,
-        keys: &[String],
+        sources: Vec<(String, Option<u64>)>,
         prefix: &str,
         to_prefix: &str,
     ) -> Result<(), ProviderError> {
         let mut copies = Vec::new();
-        for key in keys {
-            let size = self
-                .marker_source_validations
-                .get(key)
-                .and_then(SourceValidation::size);
+        for (key, size) in sources {
             // An empty marker holds nothing to lose, and some servers never
             // show the copy of one.
             if !(key.ends_with('/') && size == Some(0)) {
-                copies.push((key, key.replacen(prefix, to_prefix, 1), size));
+                let copy = key.replacen(prefix, to_prefix, 1);
+                copies.push((key, copy, size));
             }
         }
         if copies.is_empty() {
@@ -3985,7 +4025,7 @@ impl S3Provider {
                 continue;
             }
             let copied = self.verify_copy_target_exists(&copy).await?;
-            self.check_copy_size(key, copied)?;
+            self.check_size_of_copy(&key, size, copied)?;
         }
         Ok(())
     }
@@ -5411,9 +5451,11 @@ impl S3Provider {
     /// Account usage on Tigris: `GET /?IncludeStats=true` with
     /// `Accept: application/json`, signed with the profile's own key, answers
     /// `Stats.TotalStorageBytes`. The call is in the vendor SDKs but not in the
-    /// published API pages, so it is feature-detected (C12): any answer that
-    /// does not carry the figure is `NotSupported`, which every surface
-    /// already shows as "no usage available", and nothing else depends on it.
+    /// published API pages, so it is feature-detected (C12): a good answer
+    /// without the figure, or a gateway that does not know the request (404,
+    /// 405, 501), is `NotSupported`, which every surface already shows as "no
+    /// usage available" and which replaces the figure saved on the profile.
+    /// A refused key or a failing service says nothing of the usage: an error.
     /// It is billed like a listing, so it runs on demand only, never on a
     /// timer. There is no quota to report (paid accounts are unlimited), so
     /// `total` and `free` stay 0 and the caller shows used bytes alone.
@@ -5450,19 +5492,16 @@ impl S3Provider {
                 })
             })?;
         if !status.is_success() {
-            // A throttled or failing service is a failure the caller can tell
-            // from a key or a gateway that does not offer the extension. 501
-            // is the gateway saying it does not offer it.
-            if status == StatusCode::TOO_MANY_REQUESTS
-                || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
-            {
-                return Err(ProviderError::ServerError(format!(
-                    "Tigris usage request failed (HTTP {status})"
-                )));
-            }
-            return Err(ProviderError::NotSupported(format!(
-                "Tigris did not report account usage for this key (HTTP {status})"
-            )));
+            let message = format!("Tigris usage request failed (HTTP {status})");
+            return Err(match status {
+                StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED => ProviderError::NotSupported(message),
+                StatusCode::UNAUTHORIZED => ProviderError::AuthenticationFailed(message),
+                StatusCode::FORBIDDEN => ProviderError::PermissionDenied(message),
+                // A 400 is here too: S3 answers it to an expired session token.
+                _ => ProviderError::ServerError(message),
+            });
         }
         let used =
             parse_tigris_total_storage_bytes(&String::from_utf8_lossy(&body)).ok_or_else(|| {
@@ -5828,6 +5867,9 @@ impl S3Provider {
                 })?;
             }
 
+            // What a second delete of a file that FileLu kept is checked on.
+            let mut second_try: HashMap<String, SourceValidation> = HashMap::new();
+
             // A delete that fails leaves the folder under both names: that is
             // a failed rename, never a success. A marker whose copy fell
             // back to a marker PUT is not in the batch: its delete carries
@@ -5849,7 +5891,14 @@ impl S3Provider {
             // Before all of this every copy is checked to be there, with the
             // size of its source.
             if !to_delete.is_empty() {
-                self.check_folder_copies(&to_delete, &prefix, &to_prefix)
+                let sources = to_delete
+                    .iter()
+                    .map(|key| {
+                        let validation = self.marker_source_validations.get(key);
+                        (key.clone(), validation.and_then(SourceValidation::size))
+                    })
+                    .collect();
+                self.check_folder_copies(sources, &prefix, &to_prefix)
                     .await
                     .map_err(|e| {
                         let sent = self.sent_secrets();
@@ -5867,7 +5916,11 @@ impl S3Provider {
                 let mut copied: Vec<(String, SourceValidation)> = Vec::new();
                 let mut confirmed: HashMap<String, SourceValidation> = HashMap::new();
                 for key in to_delete.iter() {
-                    match self.marker_source_validations.remove(key) {
+                    let validation = self.marker_source_validations.remove(key);
+                    if let (true, Some(validation)) = (filelu, &validation) {
+                        second_try.insert(key.clone(), validation.clone());
+                    }
+                    match validation {
                         Some(
                             validation @ (SourceValidation::Copied(_)
                             | SourceValidation::CopiedUntagged(_)),
@@ -5969,14 +6022,47 @@ impl S3Provider {
             // stays, and shows what is still in it.
             if filelu {
                 let copied: std::collections::HashSet<&String> = to_delete.iter().collect();
-                let left = self
-                    .list_keys_with_prefix(&prefix)
-                    .await
-                    .map_err(|e| self.filelu_source_unread(from, to, &e))?
-                    .iter()
-                    .filter(|key| copied.contains(key))
-                    .count();
-                if left > 0 {
+                loop {
+                    let left: Vec<String> = self
+                        .list_keys_with_prefix(&prefix)
+                        .await
+                        .map_err(|e| self.filelu_source_unread(from, to, &e))?
+                        .into_iter()
+                        .filter(|key| copied.contains(key))
+                        .collect();
+                    if left.is_empty() {
+                        break;
+                    }
+                    // Each file gets one more delete, on the checks of the
+                    // first: a file written since is kept, and so is one whose
+                    // copy is gone, which would be the only one left.
+                    let again: Vec<(String, SourceValidation)> = left
+                        .iter()
+                        .filter_map(|key| second_try.remove_entry(key))
+                        .collect();
+                    if !again.is_empty() {
+                        let sources = again.iter().map(|(k, v)| (k.clone(), v.size())).collect();
+                        self.check_folder_copies(sources, &prefix, &to_prefix)
+                            .await
+                            .map_err(|e| {
+                                let sent = self.sent_secrets();
+                                ProviderError::Other(format!(
+                                    "every file of {from} was copied to {to}, but {left} of them \
+                                     are still in {from} after the server answered that they were \
+                                     deleted, and they were not deleted again because a copy could \
+                                     not be confirmed: compare the two folders before deleting \
+                                     either: {e}",
+                                    from = shown_path(from, &sent),
+                                    to = shown_path(to, &sent),
+                                    left = left.len(),
+                                    e = listed_key_cause_text(&e, &sent)
+                                ))
+                            })?;
+                        self.delete_rename_sources(again, to_delete.len(), to)
+                            .await?;
+                        continue;
+                    }
+                    let left = left.len();
                     let sent = self.sent_secrets();
                     return Err(ProviderError::Other(format!(
                         "every file of {from} was copied to {to}, but {left} of them are still in \
@@ -6124,21 +6210,26 @@ impl S3Provider {
                 "the answer to an upload does not prove it",
             )
             .await?;
-        self.delete_validated_source(
-            from_key,
-            &SourceValidation::Transferred(
-                TaggedSource {
-                    etag,
-                    size: Some(size),
-                },
-                copy,
-            ),
-        )
-        .await?;
-        let left = self
+        let source = SourceValidation::Transferred(
+            TaggedSource {
+                etag,
+                size: Some(size),
+            },
+            copy,
+        );
+        self.delete_validated_source(from_key, &source).await?;
+        let mut left = self
             .filelu_name(from)
             .await
             .map_err(|e| self.filelu_source_unread(from, to, &e))?;
+        if let FileluName::EmptyObject | FileluName::File = left {
+            // One more delete, on the checks of the first.
+            self.delete_validated_source(from_key, &source).await?;
+            left = self
+                .filelu_name(from)
+                .await
+                .map_err(|e| self.filelu_source_unread(from, to, &e))?;
+        }
         if let FileluName::EmptyObject | FileluName::File = left {
             let sent = self.sent_secrets();
             return Err(ProviderError::Other(format!(
@@ -9304,12 +9395,23 @@ impl S3Provider {
 
     /// Whether the DELETE of `path` that FileLu answered with a success did
     /// remove it: a 204 also comes for a name that only a folder has, and once
-    /// came for a file that stayed (measured live, 2026-12-26).
-    async fn confirm_filelu_delete(&self, path: &str) -> Result<(), ProviderError> {
+    /// came for a file that stayed (measured live, 2026-12-26). That file is
+    /// deleted once more. `sent` is when that DELETE was sent, on the server's
+    /// clock.
+    async fn confirm_filelu_delete(
+        &self,
+        path: &str,
+        sent: Option<i64>,
+    ) -> Result<(), ProviderError> {
         if !self.is_filelu_s3_endpoint() {
             return Ok(());
         }
-        let left = match self.filelu_name(path).await? {
+        let mut found = self.filelu_name(path).await?;
+        if let FileluName::EmptyObject | FileluName::File = found {
+            self.delete_filelu_file_again(path, sent).await;
+            found = self.filelu_name(path).await?;
+        }
+        let left = match found {
             FileluName::Absent => return Ok(()),
             FileluName::Folder(_) => {
                 "no file has this name now, but a folder has: remove it as a folder"
@@ -9322,6 +9424,21 @@ impl S3Provider {
             "{}: {left}",
             shown_path(path, &self.sent_secrets())
         )))
+    }
+
+    /// The second DELETE of a file that stayed after the first, only when it is
+    /// older than that first one: a file written since is another client's. The
+    /// caller reads the name again, so no failure here is lost.
+    async fn delete_filelu_file_again(&self, path: &str, sent: Option<i64>) {
+        let key = path.trim_start_matches('/');
+        let Ok(head) = self.s3_request(Method::HEAD, key, None, None).await else {
+            return;
+        };
+        let stored = ObjectFacts::of_head(head.headers()).modified;
+        let older = matches!((stored, sent), (Some(stored), Some(sent)) if stored < sent);
+        if head.status() == StatusCode::OK && older {
+            let _ = self.s3_request(Method::DELETE, key, None, None).await;
+        }
     }
 
     /// A file already stored at the folder's slashless name blocks the prefix
@@ -10665,11 +10782,13 @@ impl StorageProvider for S3Provider {
         if self.is_dosya_folder(&folder).await? {
             return Err(dosya_keeps_folders(path, "nothing was changed"));
         }
+        let started = std::time::Instant::now();
         let response = self.s3_request(Method::DELETE, key, None, None).await?;
+        let sent = sent_on_server_clock(response.headers(), started.elapsed());
 
         match response.status() {
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => {
-                self.confirm_filelu_delete(path).await
+                self.confirm_filelu_delete(path, sent).await
             }
             StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
             status => Err(ProviderError::ServerError(format!(
@@ -10730,9 +10849,10 @@ impl StorageProvider for S3Provider {
         }
 
         let prefix = format!("{}/", path.trim_matches('/'));
+        let listed = self.list_tagged_keys_with_prefix(&prefix).await?;
         let mut keys = crate::sync_core::keys_under_prefix(
             &prefix,
-            self.list_keys_with_prefix(&prefix).await?,
+            listed.iter().map(|(key, _)| key.clone()).collect(),
             "delete",
         )?;
 
@@ -10761,7 +10881,26 @@ impl StorageProvider for S3Provider {
         self.batch_delete_objects(&objects).await?;
         // A gateway can expose previously hidden children after deletion of
         // a conflicting object. Never report a complete purge with leftovers.
-        if !self.list_keys_with_prefix(&prefix).await?.is_empty() {
+        let mut left = self.list_tagged_keys_with_prefix(&prefix).await?;
+        if self.is_filelu_s3_endpoint() && !left.is_empty() {
+            // The files FileLu kept get one more delete; one written since the
+            // first listing is not among them.
+            let before: HashMap<String, ListedState> = listed.into_iter().collect();
+            let again: Vec<(String, Option<String>)> = left
+                .iter()
+                .filter(|(key, now)| {
+                    before
+                        .get(key)
+                        .is_some_and(|then| then.is_copy_or_older(now))
+                })
+                .map(|(key, _)| (key.clone(), None))
+                .collect();
+            if !again.is_empty() {
+                self.batch_delete_objects(&again).await?;
+                left = self.list_tagged_keys_with_prefix(&prefix).await?;
+            }
+        }
+        if !left.is_empty() {
             return Err(ProviderError::TransferFailed(format!(
                 "Directory '{}' still contains objects after recursive deletion",
                 path
@@ -24030,8 +24169,22 @@ mod tests {
         slash_folders: bool,
         /// A delete of this object answers success and leaves it.
         keeps: Option<&'static str>,
+        /// What the first delete of this object does.
+        first_delete: Option<(&'static str, FirstDelete)>,
         /// Once something was deleted, every read answers 403.
         unread_after_delete: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum FirstDelete {
+        /// It answers success, and an older copy of the object, one second
+        /// before it, takes its place (measured live, 2026-12-26).
+        ShowsAnOlderCopy,
+        /// The same, and another client removes `moved/a.txt` meanwhile.
+        ShowsAnOlderCopyAndLosesTheMovedOne,
+        /// It removes the object, and another client writes `newer` there at
+        /// once.
+        IsFollowedByAWrite,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -24060,10 +24213,12 @@ mod tests {
         }
         let store = std::sync::Arc::clone(&objects);
         let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
                 let store = std::sync::Arc::clone(&store);
                 let deleted = std::sync::Arc::clone(&deleted);
+                let first_done = std::sync::Arc::clone(&first_done);
                 async move {
                     let (head, body) = req.into_parts();
                     let method = head.method.clone();
@@ -24108,6 +24263,26 @@ mod tests {
                             .body(axum::body::Body::from(body))
                             .unwrap()
                     };
+                    // When the object was stored, as HEAD and listings say it.
+                    let stored_at = |name: &str, data: &[u8]| {
+                        let seeded = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+                            .unwrap()
+                            .with_timezone(&Utc);
+                        let older = double.first_delete
+                            == Some((name, FirstDelete::ShowsAnOlderCopy))
+                            && first_done.load(std::sync::atomic::Ordering::SeqCst);
+                        match data == b"newer" {
+                            true => Utc::now(),
+                            false => seeded - chrono::Duration::seconds(older.into()),
+                        }
+                    };
+                    let first_delete_of = |name: &str| {
+                        double
+                            .first_delete
+                            .filter(|(key, _)| *key == name)
+                            .filter(|_| !first_done.swap(true, std::sync::atomic::Ordering::SeqCst))
+                            .map(|(_, does)| does)
+                    };
                     let mut store = store.lock().unwrap();
                     let folder = format!("{key}/");
                     let names_a_folder =
@@ -24145,10 +24320,11 @@ mod tests {
                                         let row = format!(
                                             "<Contents><Key>{name}</Key><Size>{}</Size>\
                                              <ETag>{}</ETag>\
-                                             <LastModified>2026-12-20T10:00:00.000Z</LastModified>\
+                                             <LastModified>{}</LastModified>\
                                              </Contents>",
                                             data.len(),
-                                            quick_xml::escape::escape(etag(data))
+                                            quick_xml::escape::escape(etag(data)),
+                                            stored_at(name, data).format("%Y-%m-%dT%H:%M:%S.000Z")
                                         );
                                         rows.insert(name.clone(), row);
                                     }
@@ -24180,10 +24356,26 @@ mod tests {
                                 return answer(501, "<Error><Code>NotImplemented</Code></Error>".into());
                             }
                             let body = String::from_utf8_lossy(&body).into_owned();
-                            store.retain(|name, _| {
-                                double.keeps == Some(name.as_str())
-                                    || !body.contains(&format!("<Key>{name}</Key>"))
-                            });
+                            let named: Vec<String> = store
+                                .keys()
+                                .filter(|name| body.contains(&format!("<Key>{name}</Key>")))
+                                .filter(|name| double.keeps != Some(name.as_str()))
+                                .cloned()
+                                .collect();
+                            for name in named {
+                                match first_delete_of(&name) {
+                                    Some(FirstDelete::ShowsAnOlderCopy) => {}
+                                    Some(FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne) => {
+                                        store.remove("moved/a.txt");
+                                    }
+                                    Some(FirstDelete::IsFollowedByAWrite) => {
+                                        store.get_mut(&name).unwrap().1 = b"newer".to_vec();
+                                    }
+                                    None => {
+                                        store.remove(&name);
+                                    }
+                                }
+                            }
                             answer(200, "<DeleteResult/>".into())
                         }
                         Method::PUT => {
@@ -24231,6 +24423,22 @@ mod tests {
                                     _ => {}
                                 }
                             }
+                            match first_delete_of(&key) {
+                                Some(FirstDelete::ShowsAnOlderCopy) => {
+                                    return answer(204, String::new());
+                                }
+                                Some(FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne) => {
+                                    store.remove("moved/a.txt");
+                                    return answer(204, String::new());
+                                }
+                                Some(FirstDelete::IsFollowedByAWrite) => {
+                                    if let Some((_, data)) = store.get_mut(&key) {
+                                        *data = b"newer".to_vec();
+                                    }
+                                    return answer(204, String::new());
+                                }
+                                None => {}
+                            }
                             let holds = key.ends_with('/')
                                 && store.keys().any(|name| *name != key && name.starts_with(&key));
                             if !holds && double.keeps != Some(key.as_str()) {
@@ -24251,7 +24459,12 @@ mod tests {
                                 .header("Content-Type", content_type)
                                 .header("Content-Length", data.len())
                                 .header("ETag", etag(&data))
-                                .header("Last-Modified", "Sun, 20 Dec 2026 10:00:00 GMT")
+                                .header(
+                                    "Last-Modified",
+                                    stored_at(&key, &data)
+                                        .format("%a, %d %b %Y %H:%M:%S GMT")
+                                        .to_string(),
+                                )
                                 .body(axum::body::Body::from(sent))
                                 .unwrap()
                         }
@@ -24825,6 +25038,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The four ways a file of FileLu is deleted: alone, with its folder, and
+    /// as the source of a move of the file or of the folder.
+    const FILELU_DELETES: [&str; 4] = ["rm", "rm -r", "mv file", "mv folder"];
+
+    async fn filelu_delete(provider: &mut S3Provider, how: &str) -> Result<(), ProviderError> {
+        match how {
+            "rm" => provider.delete("/docs/a.txt").await,
+            "rm -r" => provider.rmdir_recursive("/docs").await,
+            "mv file" => provider.rename("/docs/a.txt", "/moved/a.txt").await,
+            _ => provider.rename("/docs", "/moved").await,
+        }
+    }
+
+    /// FileLu answers that a file is deleted and an older copy of it shows up
+    /// (7 of 309, live, 2026-12-26): one more delete removes it.
+    #[tokio::test]
+    async fn a_filelu_file_kept_by_its_delete_is_deleted_once_more() {
+        for refuse_batch in [false, true] {
+            for how in FILELU_DELETES {
+                let case = format!("{how}, no batch {refuse_batch}");
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders: true,
+                        refuse_batch,
+                        first_delete: Some(("docs/a.txt", FirstDelete::ShowsAnOlderCopy)),
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs/", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = filelu_delete(&mut provider, how).await;
+                server.abort();
+                assert!(done.is_ok(), "{case}: {done:?}");
+                let store = objects.lock().unwrap();
+                assert!(!store.contains_key("docs/a.txt"), "{case}");
+                let moved = store.get("moved/a.txt").map(|(_, data)| data.as_slice());
+                let expected = how.starts_with("mv").then_some(b"a".as_slice());
+                assert_eq!(moved, expected, "{case}");
+            }
+        }
+    }
+
+    /// The file there after the delete is one that another client wrote since:
+    /// it is not deleted, and the removal or the move is not a success.
+    #[tokio::test]
+    async fn a_filelu_file_written_after_its_delete_is_not_deleted_again() {
+        for refuse_batch in [false, true] {
+            for how in FILELU_DELETES {
+                let case = format!("{how}, no batch {refuse_batch}");
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders: true,
+                        refuse_batch,
+                        first_delete: Some(("docs/a.txt", FirstDelete::IsFollowedByAWrite)),
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs/", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = filelu_delete(&mut provider, how).await;
+                server.abort();
+                assert!(done.is_err(), "{case}");
+                let store = objects.lock().unwrap();
+                assert_eq!(store["docs/a.txt"].1, b"newer", "{case}");
+                assert_eq!(
+                    store.contains_key("moved/a.txt"),
+                    how.starts_with("mv"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The file is still there after its delete, and another client has
+    /// removed the copy: the original is the only one left, and it stays.
+    #[tokio::test]
+    async fn a_filelu_file_whose_copy_is_gone_is_not_deleted_again() {
+        for refuse_batch in [false, true] {
+            for how in ["mv file", "mv folder"] {
+                let case = format!("{how}, no batch {refuse_batch}");
+                let (mut provider, objects, server) = spawn_filelu_s3(
+                    FileluDouble {
+                        slash_folders: true,
+                        refuse_batch,
+                        first_delete: Some((
+                            "docs/a.txt",
+                            FirstDelete::ShowsAnOlderCopyAndLosesTheMovedOne,
+                        )),
+                        ..FileluDouble::default()
+                    },
+                    &[
+                        ("docs/", FILELU_FOLDER, b""),
+                        ("docs/a.txt", FILELU_PLAIN, b"a"),
+                    ],
+                )
+                .await;
+                let done = filelu_delete(&mut provider, how).await;
+                server.abort();
+                assert!(done.is_err(), "{case}");
+                let store = objects.lock().unwrap();
+                assert_eq!(store["docs/a.txt"].1, b"a", "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_filelu_retry_requires_both_sizes_even_when_both_are_missing() {
+        let listed = |size| ListedState {
+            etag: Some("same".to_string()),
+            facts: ObjectFacts {
+                size,
+                modified: Some(123),
+            },
+        };
+        let missing = listed(None);
+        let empty = listed(Some(0));
+        assert!(!missing.is_copy_or_older(&missing));
+        assert!(!missing.is_copy_or_older(&empty));
+        assert!(!empty.is_copy_or_older(&missing));
+        assert!(empty.is_copy_or_older(&empty));
+    }
+
+    /// Only the same object, or an older copy of it, is deleted a second time.
+    /// The same bytes written later, and a listing that does not say, are not.
+    #[test]
+    fn a_later_write_of_the_same_bytes_is_not_an_older_copy() {
+        let state = |etag: &str, size: &str, modified: &str| ListedState {
+            etag: Some(etag.to_string()).filter(|etag| !etag.is_empty()),
+            facts: ObjectFacts::of_listing(size, modified),
+        };
+        let before = state("\"a\"", "1", "2026-12-26T04:54:15.000Z");
+        for (now, same) in [
+            (state("\"a\"", "1", "2026-12-26T04:54:15.000Z"), true),
+            (state("a", "1", "2026-12-26T04:54:14.000Z"), true),
+            (state("\"a\"", "1", "2026-12-26T04:54:16.000Z"), false),
+            (state("\"b\"", "1", "2026-12-26T04:54:14.000Z"), false),
+            (state("\"a\"", "2", "2026-12-26T04:54:14.000Z"), false),
+            (state("", "1", "2026-12-26T04:54:14.000Z"), false),
+            (state("\"a\"", "1", ""), false),
+        ] {
+            assert_eq!(before.is_copy_or_older(&now), same, "{now:?}");
+        }
+        assert!(!state("", "1", "2026-12-26T04:54:15.000Z").is_copy_or_older(&before));
     }
 
     /// The files have moved and the old name cannot be read again: the error
@@ -25449,6 +25813,7 @@ mod tests {
                     let query = req.uri().query().unwrap_or("").to_string();
                     requests.lock().unwrap().push(format!("{method} {query}"));
                     let starts = query.starts_with("uploads");
+                    let copies = req.headers().contains_key("x-amz-copy-source");
                     let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
                     let reply = axum::http::Response::builder();
                     let body = match method.as_str() {
@@ -25499,6 +25864,7 @@ mod tests {
                             ""
                         }
                         "PUT" if matches!(ending, Ending::NoPart) => std::future::pending().await,
+                        "PUT" if copies => "<CopyPartResult><ETag>\"copy\"</ETag></CopyPartResult>",
                         _ => "",
                     };
                     reply
@@ -25638,20 +26004,55 @@ mod tests {
     /// A Stop, or a timeout, drops the upload of a file. While its parts are
     /// sent the upload is aborted. Once its end was asked, and while the object
     /// is looked for after a lost answer, the server may be making it: nothing
-    /// is aborted, and the session says so until the next upload.
+    /// is aborted, and the session says so until the next upload. The same for
+    /// a delta, which copies the part of the file that did not change.
     #[tokio::test]
     async fn a_stop_while_an_upload_in_parts_ends_aborts_nothing() {
-        for (ending, reached, aborted) in [
+        const COPIED: u64 = 10 << 20;
+        let endings = [
             (Ending::NoPart, "PUT", true),
             (Ending::Silence, "POST uploadId", false),
             (Ending::Answer(504, "<html>late</html>"), "HEAD", false),
-        ] {
+        ];
+        for (delta, (ending, reached, aborted)) in [false, true]
+            .into_iter()
+            .flat_map(|d| endings.map(|e| (d, e)))
+        {
+            let case = format!("{ending:?}, delta {delta}");
             let (mut provider, aborts, log) = logged_ending_uploads(ending, Shown::Nothing).await;
+            let size = if delta { COPIED + 4 } else { 4 };
             let local = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(local.path(), b"data").unwrap();
+            std::fs::write(local.path(), vec![b'd'; size as usize]).unwrap();
+            // A delta reads the time of the file twice, and refuses a change.
+            let written = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+            filetime::set_file_mtime(local.path(), written).unwrap();
             let path = local.path().to_str().unwrap();
-            let upload = provider.upload_multipart_streaming("small", path, 4, None, None);
+            let upload = async {
+                if !delta {
+                    return provider
+                        .upload_multipart_streaming("small", path, size, None, None)
+                        .await;
+                }
+                let grid = crate::providers::s3_delta_plan::S3_PART_MIN;
+                let same = [(0, 0, COPIED)];
+                let sent = provider
+                    .upload_delta_multipart("small", path, size, &same, grid, "old", None, None)
+                    .await?;
+                assert!(sent.is_some(), "setup: no delta was planned");
+                Ok(())
+            };
             stopped_at(upload, &log, reached).await;
+            // One part copied and one sent: the end asked is that of a delta.
+            let parts = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("PUT"))
+                .count();
+            assert!(
+                aborted || parts == if delta { 2 } else { 1 },
+                "{case}: {parts}"
+            );
             // An abort is spawned when the upload is dropped.
             let mut waited = 0;
             while aborts.load(std::sync::atomic::Ordering::SeqCst) == 0 && waited < 100 {
@@ -25661,22 +26062,22 @@ mod tests {
             assert_eq!(
                 aborts.load(std::sync::atomic::Ordering::SeqCst),
                 usize::from(aborted),
-                "{ending:?}: {:?}",
+                "{case}: {:?}",
                 log.lock().unwrap()
             );
-            assert_eq!(provider.finish_was_in_flight(), !aborted, "{ending:?}");
+            assert_eq!(provider.finish_was_in_flight(), !aborted, "{case}");
             assert!(
                 !provider
                     .clone_for_transfer()
                     .unwrap()
                     .finish_was_in_flight(),
-                "{ending:?}: another session has an end of its own"
+                "{case}: another session has an end of its own"
             );
             provider
                 .begin_multipart_upload("/next", 4, None, None)
                 .await
                 .unwrap();
-            assert!(!provider.finish_was_in_flight(), "{ending:?}: next upload");
+            assert!(!provider.finish_was_in_flight(), "{case}: next upload");
         }
     }
 
@@ -27647,9 +28048,6 @@ mod tests {
     async fn tigris_storage_info_without_the_extension_is_not_supported() {
         for stats in [
             None,
-            Some((400, "{}")),
-            Some((401, "{}")),
-            Some((403, "{}")),
             Some((404, "{}")),
             Some((405, "{}")),
             Some((501, "{}")),
@@ -27669,11 +28067,11 @@ mod tests {
         }
     }
 
-    /// A throttled or failing usage endpoint is an operational error, never
-    /// "this account has no usage report".
+    /// A refused key, or a throttled or failing usage endpoint, is an error,
+    /// never "this account has no usage report".
     #[tokio::test]
-    async fn tigris_storage_info_keeps_throttling_and_server_errors_distinct() {
-        for status in [429_u16, 503] {
+    async fn tigris_storage_info_keeps_refusals_and_failures_distinct() {
+        for status in [400_u16, 401, 403, 429, 503] {
             let config = TigrisDoubleConfig {
                 stats: Some((status, "{}")),
                 ..Default::default()
@@ -27681,7 +28079,14 @@ mod tests {
             let (mut provider, _, _) = tigris_double(&[], config).await;
             let outcome = provider.storage_info().await;
             assert!(
-                matches!(outcome, Err(ProviderError::ServerError(ref m)) if m.contains(&status.to_string())),
+                match &outcome {
+                    Err(ProviderError::AuthenticationFailed(m)) =>
+                        status == 401 && m.contains("401"),
+                    Err(ProviderError::PermissionDenied(m)) => status == 403 && m.contains("403"),
+                    Err(ProviderError::ServerError(m)) =>
+                        ![401, 403].contains(&status) && m.contains(&status.to_string()),
+                    _ => false,
+                },
                 "{status}: {outcome:?}"
             );
         }

@@ -155,6 +155,39 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     }
   });
 
+  it('saves the workspace of a Dosya link with the profile and finds it again', async () => {
+    // The request as the desktop reads it from the link: the Rust test of
+    // `parse_remote_url` pins this line.
+    const rust = readFileSync(resolve(__dirname, '../../src-tauri/src/open_request.rs'), 'utf8');
+    const read = /const DOSYA_LINK_REQUEST: &str = r#"(.+)"#;/.exec(rust);
+    const link = JSON.parse(read![1]) as OpenRequest;
+
+    let profiles: ServerProfile[] = [];
+    vi.doMock('@tauri-apps/api/core', () => ({
+      invoke: async (_command: string, args: { profiles: ServerProfile[] }) => (profiles = args.profiles),
+    }));
+    vi.doMock('./serverProfileStore', () => ({
+      readSavedServerProfilesForWrite: async () => ({ profiles, userId: 1, revision: 'r1' }),
+    }));
+    try {
+      const { saveLaunchUrlProfile } = await import('./connectUrlSave');
+      const team = await saveLaunchUrlProfile(link, 'Team', 'dos_key');
+      expect(team).toMatchObject({ protocol: 'dosya', host: 'api.dosya.dev', port: 443, options: { bucket: 'ws_team' } });
+      expect(savedProfileMatchesLaunch(team, link)).toBe(true);
+
+      // The same link is the same profile. One of another workspace is not.
+      const otherLink = { ...link, options: { ...link.options, bucket: 'ws_other' } };
+      expect(savedProfileMatchesLaunch(team, otherLink)).toBe(false);
+      const again = await saveLaunchUrlProfile(link, '', undefined);
+      const other = await saveLaunchUrlProfile(otherLink, 'Other', 'dos_key');
+      expect(again.id).toBe(team.id);
+      expect(profiles.map((p) => [p.id, p.options?.bucket])).toEqual([[team.id, 'ws_team'], [other.id, 'ws_other']]);
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.doUnmock('./serverProfileStore');
+    }
+  });
+
   it('treats an empty Dosya user in a link as api-key for profiles and open tabs', () => {
     const link = (over: Partial<OpenRequest> = {}) =>
       req({ protocol: 'dosya', server: 'api.dosya.dev', port: 443, username: '', options: { bucket: 'ws_team' }, ...over });

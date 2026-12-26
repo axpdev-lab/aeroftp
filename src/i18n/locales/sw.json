@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP inaweza kurejesha matoleo ya faili yanayoweza kurejeshwa. Rejesha folda kutoka sehemu ya Faili zilizofutwa kwenye dropbox.com. Alama ya kuuliza inamaanisha kuwa Dropbox haikutambua aina ya kipengee.",
             "openWithDefaultApp": "Fungua kwa programu chaguomsingi",
             "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe.",
-            "dosyaTrashTitle": "Tupio la Dosya"
+            "dosyaTrashTitle": "Tupio la Dosya",
+            "trashFolderTakesEarlier": "Kufuta folda pia hufuta vipengele vilivyohamishwa awali kutoka ndani yake kwenda kwenye takataka, hata kama havijachaguliwa."
         },
         "transfer": {
             "transferring": "Inahamisha...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Hash ya Koofr yenyewe. Hulinganishwa tu na hash nyingine ya Koofr.",
                 "github-blob-sha": "SHA-1 ya blob ya git, iliyokokotolewa kutokana na kichwa cha git pamoja na maudhui, hivyo hailingani na SHA-1 ya kawaida ya faili hiyo hiyo.",
                 "immich-asset-checksum": "Checksum ya rasilimali ambayo Immich huirekodi wakati wa kupakia.",
+                "dosya-multipart": "Dosya huhifadhi SHA-256 kwa faili zilizopakiwa kwa ombi moja tu (hadi 50 MiB). Faili iliyopakiwa kwa sehemu haina muhtasari wa hashi.",
                 "crypt-overlay-ciphertext": "Muhtasari unahusu baiti zilizosimbwa zilizohifadhiwa kwenye seva.",
                 "scp-shell-digests": "Huhesabiwa na mwenyeji wa mbali kwa sha256sum au md5sum kupitia njia ya SSH: baiti husomwa kwenye seva na hazitumwi kwako kamwe. Kila muhtasari hutolewa tu iwapo mwenyeji ana zana husika."
             },

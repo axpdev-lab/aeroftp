@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP lahko obnovi obnovljive različice datotek. Mape obnovite v razdelku Izbrisane datoteke na dropbox.com. Vprašaj pomeni, da Dropbox ni prepoznal vrste elementa.",
             "openWithDefaultApp": "Odpri s privzeto aplikacijo",
             "extractHereUncheckedConfirm": "Imen znotraj {name} ni mogoče prebrati pred razširjanjem, zato AeroFTP ne more preveriti, kaj bi „Razširi sem“ prepisalo v tej mapi. „Razširi v mapo“ nikoli ničesar ne prepiše.",
-            "dosyaTrashTitle": "Koš Dosya"
+            "dosyaTrashTitle": "Koš Dosya",
+            "trashFolderTakesEarlier": "Z izbrisom mape se izbrišejo tudi elementi, ki so bili prej iz nje premaknjeni v smeti, tudi če niso izbrani."
         },
         "transfer": {
             "transferring": "Prenašanje...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofrova lastna kontrolna vsota. Primerja se le z drugo Koofrovo kontrolno vsoto.",
                 "github-blob-sha": "SHA-1 gitovega bloba, izračunan nad glavo git in vsebino, zato se ne ujema z navadnim SHA-1 iste datoteke.",
                 "immich-asset-checksum": "Kontrolna vsota gradiva, ki jo Immich zabeleži ob nalaganju.",
+                "dosya-multipart": "Dosya hrani SHA-256 samo za datoteke, naložene z eno zahtevo (do 50 MiB). Datoteka, naložena po delih, nima zgoščene vrednosti.",
                 "crypt-overlay-ciphertext": "Kontrolna vsota zajema šifrirane bajte, shranjene na strežniku.",
                 "scp-shell-digests": "Izračuna ga oddaljeni gostitelj z ukazom sha256sum ali md5sum prek kanala SSH: bajti se berejo na strežniku in vam nikoli niso poslani. Vsak povzetek je na voljo le, če ima gostitelj ustrezno orodje."
             },

@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP는 복구 가능한 파일 버전을 복원할 수 있습니다. 폴더는 dropbox.com의 삭제된 파일에서 복원하세요. 물음표는 Dropbox가 항목 유형을 식별하지 못했음을 의미합니다.",
             "openWithDefaultApp": "기본 앱으로 열기",
             "extractHereUncheckedConfirm": "{name} 안의 이름은 압축을 풀기 전에는 읽을 수 없으므로, AeroFTP는 “여기에 압축 해제”가 이 폴더에서 무엇을 덮어쓸지 확인할 수 없습니다. “폴더에 압축 해제”는 아무것도 덮어쓰지 않습니다.",
-            "dosyaTrashTitle": "Dosya 휴지통"
+            "dosyaTrashTitle": "Dosya 휴지통",
+            "trashFolderTakesEarlier": "폴더를 삭제하면 이전에 그 폴더 안에서 휴지통으로 이동한 항목도 선택 여부와 관계없이 함께 삭제됩니다."
         },
         "transfer": {
             "transferring": "전송 중...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofr 자체 해시입니다. 다른 Koofr 해시와만 비교할 수 있습니다.",
                 "github-blob-sha": "git blob의 SHA-1로, git 헤더와 내용을 대상으로 계산되므로 같은 파일의 단순 SHA-1과는 일치하지 않습니다.",
                 "immich-asset-checksum": "Immich가 업로드 시점에 기록하는 자산 체크섬입니다.",
+                "dosya-multipart": "Dosya는 한 번의 요청으로 업로드한 파일(최대 50 MiB)에 대해서만 SHA-256을 저장합니다. 여러 부분으로 나누어 업로드한 파일에는 다이제스트가 없습니다.",
                 "crypt-overlay-ciphertext": "다이제스트는 서버에 저장된 암호화된 바이트를 대상으로 합니다.",
                 "scp-shell-digests": "원격 호스트가 SSH 채널을 통해 sha256sum 또는 md5sum으로 계산합니다. 바이트는 서버에서 읽히며 사용자에게 전송되지 않습니다. 각 다이제스트는 호스트에 해당 도구가 있을 때만 제공됩니다."
             },

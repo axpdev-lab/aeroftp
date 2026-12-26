@@ -29617,19 +29617,13 @@ fn resolve_mode_password(
         };
     }
     if password_stdin {
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_err() {
-            print_error(format, "failed to read password from stdin", 5);
-            return Err(5);
-        }
-        let password = line.trim_end_matches(['\r', '\n']).to_string();
-        if let Err(message) =
-            check_mode_password_nonempty(&password, "password from --password-stdin")
-        {
-            print_error(format, &message, 5);
-            return Err(5);
-        }
-        return Ok(Some(password));
+        return match read_mode_password(&mut std::io::stdin().lock()) {
+            Ok(password) => Ok(Some(password)),
+            Err(message) => {
+                print_error(format, &message, 5);
+                Err(5)
+            }
+        };
     }
     if let Some(p) = inline {
         if let Err(message) = check_mode_password_nonempty(p, "--password") {
@@ -29642,6 +29636,18 @@ fn resolve_mode_password(
         return Ok(Some(p.to_string()));
     }
     Ok(None)
+}
+
+/// The mode replacement password of `--password-stdin`: the first line of
+/// `input`. A blank line and an input that is already over are refused.
+fn read_mode_password(input: &mut impl std::io::BufRead) -> Result<String, String> {
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|_| "failed to read password from stdin".to_string())?;
+    let password = line.trim_end_matches(['\r', '\n']);
+    check_mode_password_nonempty(password, "password from --password-stdin")?;
+    Ok(password.to_string())
 }
 
 /// Pure non-empty check for a mode replacement password, testable without stdin.
@@ -92158,6 +92164,24 @@ mod tests {
             resolve_mode_password(None, None, false, OutputFormat::Text),
             Ok(None)
         );
+        // An empty variable, and one with a key. No other test reads the name.
+        let var = "AEROFTP_TEST_MODE_PASSWORD_SOURCE";
+        for (value, expected) in [("", Err(5)), ("dos_key", Ok(Some("dos_key".to_string())))] {
+            std::env::set_var(var, value);
+            let read = resolve_mode_password(None, Some(var), false, OutputFormat::Text);
+            std::env::remove_var(var);
+            assert_eq!(read, expected, "{value:?}");
+        }
+        // Standard input at its end, a blank line, and a key.
+        for (input, expected) in [
+            ("", None),
+            ("\n", None),
+            ("\r\n", None),
+            ("dos_key\r\nnext\n", Some("dos_key")),
+        ] {
+            let read = read_mode_password(&mut input.as_bytes());
+            assert_eq!(read.as_deref().ok(), expected, "{input:?}: {read:?}");
+        }
     }
 
     #[test]

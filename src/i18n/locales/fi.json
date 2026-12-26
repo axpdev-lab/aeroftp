@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP voi palauttaa palautettavissa olevia tiedostoversioita. Palauta kansiot dropbox.com-sivuston Poistetut tiedostot -osiosta. Kysymysmerkki tarkoittaa, ettei Dropbox tunnistanut kohteen tyyppiä.",
             "openWithDefaultApp": "Avaa oletussovelluksella",
             "extractHereUncheckedConfirm": "Tiedoston {name} sisällä olevia nimiä ei voi lukea ennen purkamista, joten AeroFTP ei voi tarkistaa, mitä ”Pura tähän” ylikirjoittaisi tässä kansiossa. ”Pura kansioon” ei koskaan ylikirjoita mitään.",
-            "dosyaTrashTitle": "Dosya roskakori"
+            "dosyaTrashTitle": "Dosya roskakori",
+            "trashFolderTakesEarlier": "Kansion poistaminen poistaa myös kohteet, jotka on aiemmin siirretty sen sisältä roskakoriin, vaikka niitä ei olisi valittu."
         },
         "transfer": {
             "transferring": "Siirretään...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofrin oma tiiviste. Sitä voi verrata vain toiseen Koofr-tiivisteeseen.",
                 "github-blob-sha": "git-blobin SHA-1, joka lasketaan git-otsakkeesta ja sisällöstä, joten se ei täsmää saman tiedoston tavallisen SHA-1:n kanssa.",
                 "immich-asset-checksum": "Kohteen tarkistussumma, jonka Immich kirjaa lähetyshetkellä.",
+                "dosya-multipart": "Dosya tallentaa SHA-256-tiivisteen vain tiedostoille, jotka on lähetetty yhdellä pyynnöllä (enintään 50 MiB). Osissa lähetetyllä tiedostolla ei ole tiivistettä.",
                 "crypt-overlay-ciphertext": "Tiiviste kattaa palvelimelle tallennetut salatut tavut.",
                 "scp-shell-digests": "Etäkone laskee sen sha256sum- tai md5sum-komennolla SSH-kanavan yli: tavut luetaan palvelimella eikä niitä koskaan lähetetä sinulle. Kukin tiiviste tarjotaan vain, jos koneessa on vastaava komento."
             },

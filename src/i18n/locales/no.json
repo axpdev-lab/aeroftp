@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan gjenopprette filversjoner som kan gjenopprettes. Gjenopprett mapper fra Slettede filer på dropbox.com. Et spørsmålstegn betyr at Dropbox ikke har identifisert elementtypen.",
             "openWithDefaultApp": "Åpne med standardapp",
             "extractHereUncheckedConfirm": "Navnene inni {name} kan ikke leses før utpakking, så AeroFTP kan ikke sjekke hva «Pakk ut her» ville overskrive i denne mappen. «Pakk ut til mappe» overskriver aldri noe.",
-            "dosyaTrashTitle": "Dosya papirkurv"
+            "dosyaTrashTitle": "Dosya papirkurv",
+            "trashFolderTakesEarlier": "Når du sletter en mappe, slettes også elementene som tidligere er flyttet fra den til papirkurven, selv om de ikke er valgt."
         },
         "transfer": {
             "transferring": "Overfører...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofrs egen hash. Den kan bare sammenlignes med en annen Koofr-hash.",
                 "github-blob-sha": "SHA-1 for git-bloben, beregnet over et git-hode pluss innholdet, så den stemmer ikke med en vanlig SHA-1 av samme fil.",
                 "immich-asset-checksum": "Kontrollsummen for elementet som Immich registrerer ved opplasting.",
+                "dosya-multipart": "Dosya lagrer SHA-256 bare for filer som er lastet opp i én forespørsel (opptil 50 MiB). En fil som er lastet opp i deler, har ingen kontrollsum.",
                 "crypt-overlay-ciphertext": "Kontrollsummen dekker de krypterte bytene som ligger på serveren.",
                 "scp-shell-digests": "Beregnes av fjernverten med sha256sum eller md5sum over en SSH-kanal: bytene leses på serveren og sendes aldri til deg. Hver kontrollsum tilbys bare hvis verten har det tilhørende verktøyet."
             },

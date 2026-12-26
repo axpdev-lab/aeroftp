@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP có thể khôi phục các phiên bản tệp còn khôi phục được. Khôi phục thư mục từ mục Tệp đã xóa trên dropbox.com. Dấu hỏi có nghĩa là Dropbox chưa xác định được loại mục.",
             "openWithDefaultApp": "Mở bằng ứng dụng mặc định",
             "extractHereUncheckedConfirm": "Không thể đọc tên bên trong {name} trước khi giải nén, nên AeroFTP không thể kiểm tra “Giải nén tại đây” sẽ ghi đè lên những gì trong thư mục này. “Giải nén vào thư mục” không bao giờ ghi đè.",
-            "dosyaTrashTitle": "Thùng rác Dosya"
+            "dosyaTrashTitle": "Thùng rác Dosya",
+            "trashFolderTakesEarlier": "Khi xóa một thư mục, các mục trước đó đã được chuyển từ bên trong thư mục này vào thùng rác cũng bị xóa, ngay cả khi chúng không được chọn."
         },
         "transfer": {
             "transferring": "Đang truyền...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Mã băm riêng của Koofr. Nó chỉ so sánh được với một mã băm Koofr khác.",
                 "github-blob-sha": "SHA-1 của git blob, tính trên phần đầu git cộng với nội dung, nên nó không khớp với SHA-1 thông thường của cùng tệp đó.",
                 "immich-asset-checksum": "Tổng kiểm tra của tài nguyên mà Immich ghi lại lúc tải lên.",
+                "dosya-multipart": "Dosya chỉ lưu SHA-256 cho các tệp được tải lên trong một yêu cầu (tối đa 50 MiB). Tệp được tải lên theo từng phần không có mã băm.",
                 "crypt-overlay-ciphertext": "Mã băm bao trùm các byte đã mã hoá được lưu trên máy chủ.",
                 "scp-shell-digests": "Do máy chủ từ xa tính bằng sha256sum hoặc md5sum qua một kênh SSH: các byte được đọc trên máy chủ và không bao giờ gửi tới bạn. Mỗi giá trị băm chỉ được cung cấp khi máy chủ có công cụ tương ứng."
             },

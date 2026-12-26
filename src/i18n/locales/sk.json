@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP môže obnoviť obnoviteľné verzie súborov. Priečinky obnovte v časti Odstránené súbory na dropbox.com. Otáznik znamená, že Dropbox nerozpoznal typ položky.",
             "openWithDefaultApp": "Otvoriť predvolenou aplikáciou",
             "extractHereUncheckedConfirm": "Názvy v archíve {name} nie je možné pred rozbalením prečítať, takže AeroFTP nemôže skontrolovať, čo by „Rozbaliť tu“ v tomto priečinku prepísalo. „Rozbaliť do priečinka“ nikdy nič neprepisuje.",
-            "dosyaTrashTitle": "Kôš Dosya"
+            "dosyaTrashTitle": "Kôš Dosya",
+            "trashFolderTakesEarlier": "Vymazaním priečinka sa vymažú aj položky, ktoré boli z neho predtým presunuté do koša, aj keď nie sú vybrané."
         },
         "transfer": {
             "transferring": "Prenáša sa...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Vlastný hash služby Koofr. Porovnáva sa len s iným hashom služby Koofr.",
                 "github-blob-sha": "SHA-1 objektu git blob, vypočítaná z hlavičky objektu a z jeho obsahu, takže sa nezhoduje s obyčajnou SHA-1 toho istého súboru.",
                 "immich-asset-checksum": "Kontrolný súčet položky, ktorý si Immich zaznamená pri nahraní.",
+                "dosya-multipart": "Dosya ukladá SHA-256 len pri súboroch nahraných jednou požiadavkou (do 50 MiB). Súbor nahraný po častiach žiadny odtlačok nemá.",
                 "crypt-overlay-ciphertext": "Odtlačok pokrýva zašifrované bajty uložené na serveri.",
                 "scp-shell-digests": "Vypočíta vzdialený hostiteľ pomocou sha256sum alebo md5sum cez SSH kanál: bajty sa čítajú na serveri a nikdy sa vám neposielajú. Každý odtlačok sa ponúka len vtedy, ak hostiteľ má príslušný nástroj."
             },

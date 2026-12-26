@@ -555,7 +555,8 @@
             "dropboxRestoreLimit": "AeroFTP kan återställa återställningsbara filversioner. Återställ mappar från Raderade filer på dropbox.com. Ett frågetecken betyder att Dropbox inte har identifierat objekttypen.",
             "openWithDefaultApp": "Öppna med standardapp",
             "extractHereUncheckedConfirm": "Namnen i {name} kan inte läsas före extrahering, så AeroFTP kan inte kontrollera vad ”Extrahera här” skulle skriva över i den här mappen. ”Extrahera till mapp” skriver aldrig över något.",
-            "dosyaTrashTitle": "Dosya papperskorg"
+            "dosyaTrashTitle": "Dosya papperskorg",
+            "trashFolderTakesEarlier": "När du tar bort en mapp tas även de objekt bort som tidigare har flyttats från den till papperskorgen, även om de inte är markerade."
         },
         "transfer": {
             "transferring": "Överför...",
@@ -4109,6 +4110,7 @@
                 "koofr-proprietary": "Koofrs egen hash. Den går bara att jämföra med en annan Koofr-hash.",
                 "github-blob-sha": "git-blobbens SHA-1, beräknad över ett git-huvud plus innehållet, så den stämmer inte med en vanlig SHA-1 av samma fil.",
                 "immich-asset-checksum": "Kontrollsumman för objektet som Immich registrerar vid uppladdning.",
+                "dosya-multipart": "Dosya sparar SHA-256 endast för filer som laddats upp i en enda begäran (upp till 50 MiB). En fil som laddats upp i delar har ingen kontrollsumma.",
                 "crypt-overlay-ciphertext": "Kontrollsumman täcker de krypterade bytena som lagras på servern.",
                 "scp-shell-digests": "Beräknas av fjärrvärden med sha256sum eller md5sum över en SSH-kanal: bytena läses på servern och skickas aldrig till dig. Varje kontrollsumma erbjuds bara om värden har motsvarande verktyg."
             },
