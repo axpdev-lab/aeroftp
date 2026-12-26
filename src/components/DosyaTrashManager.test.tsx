@@ -134,7 +134,8 @@ describe('the Dosya trash manager', () => {
     });
 
     // The purge of a folder also takes what was trashed from inside it before,
-    // selected or not: the question says so when a folder is among the items.
+    // selected or not: the question says so when a folder is among the items,
+    // and the button does not say that only the selected ones go.
     it('says before a delete that a folder takes what was trashed from inside it', async () => {
         const folder = { ...entry('fld_1'), name: 'docs', path: '/docs', is_dir: true, metadata: { id: 'fld_1', kind: 'folder' } };
         tauri.invoke.mockImplementation((cmd: string) =>
@@ -150,11 +151,14 @@ describe('the Dosya trash manager', () => {
             await flush();
             return question;
         };
+        const hint = () => button('contextMenu.permanentDelete').title;
         click(row('file:file_1'));
+        expect(hint()).toBe('contextMenu.permanentDeleteHint');
         const ofFile = await asked();
         expect(ofFile).toContain('contextMenu.permanentDeleteConfirm:{"count":1}');
         expect(ofFile).not.toContain('contextMenu.trashFolderTakesEarlier');
         act(() => { row('folder:fld_1').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+        expect(hint()).toBe('contextMenu.trashFolderTakesEarlier');
         const ofBoth = await asked();
         expect(ofBoth).toContain('contextMenu.permanentDeleteConfirm:{"count":2}');
         expect(ofBoth).toContain('contextMenu.trashFolderTakesEarlier');
