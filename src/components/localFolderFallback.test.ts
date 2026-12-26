@@ -223,6 +223,13 @@ describe('the local folder of a new tab on Windows', () => {
     expect(panel.updateAppSettings).not.toHaveBeenCalled();
   });
 
+  it('starts on the share when the home folder and Downloads both moved', async () => {
+    system.home = async () => '\\\\server\\homes\\me';
+    system.downloads = async () => { throw new Error('no Downloads'); };
+    const panel = await start({}, ['\\\\server\\homes']);
+    expect(panel.folder()).toBe('\\\\server\\homes');
+  });
+
   it('opens the share when a home folder on a server cannot be listed', async () => {
     system.home = async () => '\\\\server\\homes\\me';
     const panel = await start({}, ['\\\\server\\homes']);

@@ -8186,8 +8186,11 @@ const App: React.FC = () => {
       if (await taken() || (home && await loadLocalFiles(home)) || await taken()) return;
       try {
         const downloads = await downloadDir();
-        if (!await taken()) await loadLocalFiles(downloads);
+        if (await taken() || await loadLocalFiles(downloads)) return;
       } catch { }
+      // A Windows home and Downloads can both have moved within a share.
+      const share = home && localRootOf(home);
+      if (share && /^[\\/]{2}/.test(share) && share !== home && !await taken()) await loadLocalFiles(share);
     })().finally(started);
   }, [loadLocalFiles, signalAppReady]);
 
