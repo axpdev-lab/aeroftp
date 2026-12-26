@@ -980,7 +980,7 @@ fn switch_storage_mode_at(
 }
 
 /// Reject shell-metacharacter and newline injection vectors in fields that
-/// later land in a shell-parsed command line (Windows `schtasks /TR <str>`)
+/// later land in a command line (the login task of Windows)
 /// or in line-oriented config files (Linux systemd `ExecStart=` is a single
 /// line, a stray `\n` breaks unit parsing). The Windows autostart path used
 /// to interpolate these strings via three no-op `.replace('"', "\"")` calls
@@ -2233,7 +2233,7 @@ async fn stop_all_with_starting_wait(
 // ── Autostart (Phase B) ────────────────────────────────────────────────────
 
 /// Install an OS-level autostart entry that mounts on user login. On Linux
-/// uses a systemd-user service; on Windows uses Task Scheduler ONLOGON.
+/// uses a systemd-user service; on Windows a Task Scheduler task of this user.
 ///
 /// Master-password vault mode is incompatible with unattended autostart since
 /// the daemon cannot prompt for a password. The caller must surface this to
@@ -2406,6 +2406,7 @@ fn render_systemd_unit(cli: &std::path::Path, cfg: &MountConfig) -> String {
 fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
     let slot = unique_autostart_slot_key(&cfg.id);
     let path = unit_path_for_slot(&slot);
+    let first = !path.exists();
     let unit = render_systemd_unit(cli, cfg);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -2413,14 +2414,27 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     }
     std::fs::write(&path, unit).map_err(|e| format!("Cannot write systemd unit: {}", e))?;
 
-    run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&[
-        "--user",
-        "enable",
-        "--now",
-        &format!("aeroftp-mount-{}.service", slot),
-    ])?;
-    Ok(())
+    let unit_name = format!("aeroftp-mount-{}.service", slot);
+    let enabled = run_systemctl(&["--user", "daemon-reload"])
+        .and_then(|()| run_systemctl(&enable_unit_args(&unit_name, first)));
+    if enabled.is_err() && first {
+        // The caller is told that there is no login entry: leave none.
+        let _ = uninstall_autostart_slot_platform(&slot);
+    }
+    enabled
+}
+
+/// A mount starts right away with its first login entry. A later save only
+/// changes what starts at the next login: the mount may be stopped on purpose,
+/// or already open from the app.
+#[cfg(target_os = "linux")]
+fn enable_unit_args(unit_name: &str, first: bool) -> Vec<&str> {
+    let mut args = vec!["--user", "enable"];
+    if first {
+        args.push("--now");
+    }
+    args.push(unit_name);
+    args
 }
 
 #[cfg(target_os = "linux")]
@@ -2456,7 +2470,7 @@ fn task_name_for_slot(slot: &str) -> String {
     format!("AeroFTP-Mount-{}", slot)
 }
 
-/// The exe path written into the schtasks /TR action. In a packaged (MSIX)
+/// The exe path written into the login task. In a packaged (MSIX)
 /// build the install folder under WindowsApps changes at every Store update
 /// and is read-only, so the task must point at the stable execution alias
 /// created by the manifest (%LOCALAPPDATA%\Microsoft\WindowsApps\aeroftp-cli.exe).
@@ -2485,42 +2499,121 @@ pub(crate) fn autostart_cli_display(
 
 #[cfg(windows)]
 fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
-    // Defense-in-depth: `upsert_config` already rejects shell-metachars in
-    // these fields via `validate_no_shell_specials`. Strip any `"` that
-    // somehow survives the validation gate (rather than re-emit it into
-    // the schtasks /TR command line and risk breaking out of the quoting
-    // context). Z.4.3.f2.
-    let safe_profile = cfg.profile.replace('"', "");
-    let safe_mountpoint = cfg.mountpoint.replace('"', "");
-    let safe_remote_path = cfg.remote_path.replace('"', "");
     let cli_display = autostart_cli_display(
         crate::windows_packaging::is_packaged(),
         cli,
         std::env::var("LOCALAPPDATA").ok().as_deref(),
     )?;
-    let mut tr = format!(
-        "\"{}\" --profile \"{}\" mount \"{}\" _ \"{}\" --cache-ttl {}",
-        cli_display, safe_profile, safe_mountpoint, safe_remote_path, cfg.cache_ttl,
+    let mut arguments = format!(
+        "--profile {} mount {} _ {} --cache-ttl {}",
+        quoted_argument(&cfg.profile),
+        quoted_argument(&cfg.mountpoint),
+        quoted_argument(&cfg.remote_path),
+        cfg.cache_ttl,
     );
     if cfg.read_only {
-        tr.push_str(" --read-only");
+        arguments.push_str(" --read-only");
     }
     let task = task_name_for_slot(&unique_autostart_slot_key(&cfg.id));
+    create_login_task(&task, &cli_display, &arguments)
+}
+
+/// `value` as one argument of a Windows command line. `upsert_config` refuses a
+/// `"` in these fields; one that got here anyway is dropped, so that it cannot
+/// end the argument. A `\` before the closing quote is doubled for the same reason.
+#[cfg(any(windows, test))]
+fn quoted_argument(value: &str) -> String {
+    let value = value.replace('"', "");
+    let ends_with = value.len() - value.trim_end_matches('\\').len();
+    format!("\"{value}{}\"", "\\".repeat(ends_with))
+}
+
+/// The login task of a mount, for Task Scheduler. It starts when `user` signs in,
+/// and only then: a task for the sign-in of anyone can be made only by an
+/// administrator. It has the rights of a normal program, and keeps running for
+/// longer than three days and on battery, which the defaults of Windows stop.
+#[cfg(any(windows, test))]
+fn render_login_task(user: &str, command: &str, arguments: &str) -> String {
+    use quick_xml::escape::escape;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user = escape(user),
+        command = escape(command),
+        arguments = escape(arguments),
+    )
+}
+
+/// Make the login task `task` of the current user, or replace it.
+#[cfg(windows)]
+fn create_login_task(task: &str, command: &str, arguments: &str) -> Result<(), String> {
+    use std::io::Write;
+    let user = crate::cloud_filter_packaged::current_user_sid()?;
+    let xml = render_login_task(&user, command, arguments);
+    let sidecar = sidecar_path();
+    let folder = sidecar.parent().unwrap_or_else(|| Path::new("."));
+    let not_written = |e: std::io::Error| format!("Cannot write the login task {task}: {e}");
+    std::fs::create_dir_all(folder).map_err(not_written)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(LOGIN_TASK_FILE_PREFIX)
+        .suffix(".xml")
+        .tempfile_in(folder)
+        .map_err(not_written)?;
+    let utf16: Vec<u8> = std::iter::once(0xFEFF)
+        .chain(xml.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    file.write_all(&utf16).map_err(not_written)?;
+    // Closed for schtasks, which cannot read a file open for writing. It is
+    // deleted when `file` goes, whatever happens below.
+    let file = file.into_temp_path();
     // #351: hidden_command avoids a console window flash on Windows.
     let output = crate::hidden_command("schtasks")
-        .args([
-            "/Create", "/TN", &task, "/SC", "ONLOGON", "/RL", "LIMITED", "/F", "/TR", &tr,
-        ])
+        .args(["/Create", "/TN", task, "/F", "/XML"])
+        .arg(&file)
         .output()
         .map_err(|e| format!("schtasks invocation failed: {}", e))?;
-    if !output.status.success() {
-        return Err(format!(
-            "schtasks /Create failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    if output.status.success() {
+        return Ok(());
     }
-    Ok(())
+    let earlier = match std::fs::metadata(login_task_file(task)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "",
+        _ => " An earlier one is still there and starts the mount as it was before. If AeroFTP made it while running as administrator, open AeroFTP as administrator to change it, or delete it in Task Scheduler.",
+    };
+    Err(format!(
+        "Windows did not create the login task {task}, so this change does not apply when you sign in.{earlier} {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
+
+#[cfg(windows)]
+const LOGIN_TASK_FILE_PREFIX: &str = ".aeroftp-login-task-";
 
 #[cfg(windows)]
 fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
@@ -2629,14 +2722,7 @@ mod tests {
         let slot = format!("test-{}", uuid::Uuid::new_v4());
         let task = task_name_for_slot(&slot);
         uninstall_autostart_slot_platform(&slot).expect("nothing to remove");
-        let made = crate::hidden_command("schtasks")
-            .args([
-                "/Create", "/TN", &task, "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
-            ])
-            .args(["/TR", "cmd /c exit"])
-            .output()
-            .expect("setup: schtasks runs");
-        assert!(made.status.success(), "setup: {made:?}");
+        create_login_task(&task, "cmd", "/c exit").expect("setup: the task is made");
         let there = login_task_file(&task).exists();
         let removed = uninstall_autostart_slot_platform(&slot);
         assert!(
@@ -5240,30 +5326,100 @@ mod tests {
             .remove(id_none);
     }
 
+    #[test]
+    fn an_argument_of_a_login_task_cannot_end_early() {
+        for (value, expected) in [
+            ("My Profile", r#""My Profile""#),
+            (r"/srv/data\", r#""/srv/data\\""#),
+            (r#"a" --read-only ""#, r#""a --read-only ""#),
+            ("", r#""""#),
+        ] {
+            assert_eq!(quoted_argument(value), expected, "{value}");
+        }
+    }
+
+    /// Task Scheduler made the old task only for an administrator, stopped it
+    /// after three days and did not start it on battery.
+    #[test]
+    fn a_login_task_is_for_one_user_and_has_no_limits() {
+        let arguments = r#"--profile "Città & <casa>" mount "Z:""#;
+        let xml = render_login_task("S-1-5-21-1", r"C:\Più file\aeroftp-cli.exe", arguments);
+        let value = |tag: &str| {
+            let (_, rest) = xml.split_once(&format!("<{tag}>")).expect(tag);
+            let (value, _) = rest.split_once(&format!("</{tag}>")).expect(tag);
+            quick_xml::escape::unescape(value).unwrap().into_owned()
+        };
+        assert!(value("LogonTrigger").contains("<UserId>S-1-5-21-1</UserId>"));
+        assert!(value("Principals").contains("<UserId>S-1-5-21-1</UserId>"));
+        for (tag, expected) in [
+            ("LogonType", "InteractiveToken"),
+            ("RunLevel", "LeastPrivilege"),
+            ("DisallowStartIfOnBatteries", "false"),
+            ("StopIfGoingOnBatteries", "false"),
+            ("ExecutionTimeLimit", "PT0S"),
+            ("Command", r"C:\Più file\aeroftp-cli.exe"),
+            ("Arguments", arguments),
+        ] {
+            assert_eq!(value(tag), expected, "{tag}");
+        }
+        assert!(!xml.contains("Città & <casa>"), "written as it is");
+    }
+
+    /// What Windows keeps of the task, and that nothing else is left behind.
     #[cfg(windows)]
     #[test]
-    fn windows_autostart_tr_strings_have_no_quote() {
-        let cfg = MountConfig {
-            id: "test-id".into(),
-            name: "Test Mount".into(),
-            profile: "My Profile".into(),
-            mountpoint: "Z:".into(),
-            remote_path: "/srv/data".into(),
-            cache_ttl: 60,
-            read_only: false,
-            allow_other: false,
-            auto_start: false,
-            created_at: String::new(),
+    fn windows_keeps_a_login_task_as_it_was_made() {
+        let slot = format!("test-{}", uuid::Uuid::new_v4());
+        let task = task_name_for_slot(&slot);
+        let leftovers = || {
+            let sidecar = sidecar_path();
+            let folder = std::fs::read_dir(sidecar.parent().unwrap()).unwrap();
+            folder
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with(LOGIN_TASK_FILE_PREFIX)
+                })
+                .count()
         };
-        // Sanity: the three sanitized fields never produce a `"` in the
-        // composed /TR string. Re-do the composition manually since the
-        // production install_autostart_platform also invokes schtasks.
-        let safe_profile = cfg.profile.replace('"', "");
-        let safe_mountpoint = cfg.mountpoint.replace('"', "");
-        let safe_remote_path = cfg.remote_path.replace('"', "");
-        assert!(!safe_profile.contains('"'));
-        assert!(!safe_mountpoint.contains('"'));
-        assert!(!safe_remote_path.contains('"'));
+        create_login_task(&task, "cmd", "/c rem first").expect("the task is made");
+        let replaced = create_login_task(&task, "cmd", "/c rem Città & casa");
+        let kept = std::fs::read(login_task_file(&task));
+        let removed = uninstall_autostart_slot_platform(&slot);
+        replaced.expect("the task is replaced");
+        removed.expect("the task goes");
+        let kept: Vec<u16> = kept
+            .expect("the file of the task")
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let kept = String::from_utf16(&kept).unwrap();
+        for expected in [
+            "<LogonTrigger>",
+            "<LogonType>InteractiveToken</LogonType>",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<Arguments>/c rem Città &amp; casa</Arguments>",
+        ] {
+            assert!(kept.contains(expected), "{expected} in {kept}");
+        }
+        assert!(!kept.contains("HighestAvailable"), "{kept}");
+        assert_eq!(leftovers(), 0);
+        // Refused: an administrator cannot make it either.
+        let refused = create_login_task("AeroFTP-Mount-test-a/b*", "cmd", "");
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(leftovers(), 0, "after a refusal");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saving_a_mount_again_does_not_start_it() {
+        let unit = "aeroftp-mount-a.service";
+        assert_eq!(
+            enable_unit_args(unit, true),
+            ["--user", "enable", "--now", unit]
+        );
+        assert_eq!(enable_unit_args(unit, false), ["--user", "enable", unit]);
     }
 
     /// Delete attempts the shared lock in the pre-insert window of a start

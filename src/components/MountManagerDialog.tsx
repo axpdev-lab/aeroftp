@@ -375,23 +375,25 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         setDraftSaving(true);
         try {
             const saved = await invoke<MountConfig>('mount_save_config', { config: draft });
-            // Sync autostart with the persisted state. If the user toggled it,
-            // install or uninstall the OS-level entry. Errors here are
-            // surfaced but do not block the save.
+            // The login entry follows the saved mount. It is written again at
+            // every save, because it holds the profile, the folder and the
+            // drive, and an earlier attempt may have failed. An error does not
+            // block the save.
             let autostartError: string | null = null;
-            const previous = rows.find(r => r.config.id === saved.id)?.config;
-            const wasAutostart = !!previous?.auto_start;
-            if (saved.auto_start && !wasAutostart) {
+            const wasAutostart = !!rows.find(r => r.config.id === saved.id)?.config.auto_start;
+            const command = saved.auto_start
+                ? (autostartBlocked ? null : 'mount_install_autostart')
+                : (wasAutostart ? 'mount_uninstall_autostart' : null);
+            if (command) {
                 try {
-                    await invoke('mount_install_autostart', { id: saved.id });
+                    await invoke(command, { id: saved.id });
                 } catch (e) {
                     autostartError = String(e);
-                }
-            } else if (!saved.auto_start && wasAutostart) {
-                try {
-                    await invoke('mount_uninstall_autostart', { id: saved.id });
-                } catch (e) {
-                    autostartError = String(e);
+                    // The switch goes back to what is true of the system, so
+                    // that it can be tried again.
+                    if (saved.auto_start !== wasAutostart) {
+                        await invoke('mount_save_config', { config: { ...saved, auto_start: wasAutostart } });
+                    }
                 }
             }
             setDraft(null);

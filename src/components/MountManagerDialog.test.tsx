@@ -159,19 +159,23 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
     });
 
     it.each([
-        ['made', false, 'mount_install_autostart'],
-        ['removed', true, 'mount_uninstall_autostart'],
-    ])('says that the login entry of a saved mount was not %s', async (_what, before, command) => {
+        ['made', false, true, 'mount_install_autostart', false],
+        ['removed', true, false, 'mount_uninstall_autostart', true],
+        ['changed', true, true, 'mount_install_autostart', true],
+    ])('says that the login entry of a saved mount was not %s', async (_what, before, wanted, command, after) => {
         // jsdom has no layout: the list of the profiles scrolls when the form opens.
         Element.prototype.scrollTo ??= () => {};
         const calls: string[] = [];
         const mount = (auto_start: boolean) => ({ ...SAMPLE_MOUNT, config: { ...SAMPLE_MOUNT.config, auto_start } });
         let current = mount(before);
-        mockedInvoke.mockImplementation(async (cmd: string) => {
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
             calls.push(cmd);
             if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [current] };
             if (cmd === 'mount_autostart_blocked') return null;
-            if (cmd === 'mount_save_config') return (current = mount(!before)).config;
+            if (cmd === 'mount_save_config') {
+                const { config } = args as { config: typeof SAMPLE_MOUNT.config };
+                return (current = { ...current, config }).config;
+            }
             if (cmd === command) throw new Error('Windows refused the task');
             return undefined;
         });
@@ -185,6 +189,14 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         await act(async () => {
             button('common.edit').click();
         });
+        if (wanted !== before) {
+            const label = [...container.querySelectorAll('label')].find((l) =>
+                l.textContent?.includes('mountManager.fieldAutoStart')
+            );
+            await act(async () => {
+                (label?.querySelector('input, button, [role="checkbox"]') as HTMLElement).click();
+            });
+        }
         await act(async () => {
             button('common.save').click();
         });
@@ -194,6 +206,7 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         });
         expect(calls, 'setup: the login entry was asked for').toContain(command);
         expect(container.textContent).toContain('Windows refused the task');
+        expect(current.config.auto_start, 'the switch says what is there').toBe(after);
     });
 
     it('7AX0Qr: keeps retry unmount button visible after refresh when mount status is unmounting', async () => {
