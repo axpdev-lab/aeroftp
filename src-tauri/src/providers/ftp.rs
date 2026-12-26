@@ -7107,6 +7107,10 @@ mod tests {
                 "return ProviderError::ServerError(Self::doing(operation, target, err));",
                 "classify_cwd_failure: let-else, not a reply",
             ),
+            (
+                "let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)",
+                "denies_access: decision only",
+            ),
             ("let text = response.to_string();", "decision only"),
             (
                 "ProviderError::TransferFailed(Self::doing(operation, path, err))",
