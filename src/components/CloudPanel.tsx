@@ -23,6 +23,7 @@ import { WatcherStatus } from './WatcherStatus';
 import { SelectiveSyncTree } from './Sync/SelectiveSyncTree';
 import { VersionBrowser } from './Sync/VersionBrowser';
 import { CloudPairsEditor } from './CloudPairsEditor';
+import type { CloudPathPair } from '../types';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
 import { ConfirmOverlay } from './common/ConfirmOverlay';
 import { MODAL_Z } from '../utils/modalLayers';
@@ -378,6 +379,25 @@ const CloudDashboard: React.FC<{
     );
 };
 
+/**
+ * Whether `scope`, the `review_scope` of a cycle (its profile and folders, see
+ * `CloudService::completion_payload`), is of one of `setups`. The cycle of a
+ * setup saved with a `~/docs` folder names the one it opened, `/home/u/docs`.
+ */
+const isScopeOf = (
+    scope: string,
+    setups: { server_profile_id?: string | null; server_profile: string; local_folder: string; remote_folder: string }[],
+): boolean => {
+    let named: unknown;
+    try { named = JSON.parse(scope); } catch { return true; }
+    if (!Array.isArray(named)) return true;
+    const [profileId, profile, local, remote] = named;
+    return setups.some(setup => (setup.server_profile_id ?? null) === profileId
+        && setup.server_profile === profile && setup.local_folder === local
+        && (setup.remote_folder === remote || (setup.remote_folder.startsWith('~')
+            && String(remote).endsWith(setup.remote_folder.slice(1).replace(/\/+$/u, '')))));
+};
+
 // Main CloudPanel Component
 export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenServers }) => {
     const t = useTranslation();
@@ -400,6 +420,14 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const reviewFiles = Object.values(reviewByScope).flat();
     const [errorsByScope, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
+    // No cycle of a pair that is gone, or of the setup before, clears what its
+    // last one reported.
+    const keepScopes = (keep: (scope: string) => boolean) => {
+        const kept = <T,>(previous: Record<string, T>): Record<string, T> =>
+            Object.fromEntries(Object.entries(previous).filter(([scope]) => keep(scope)));
+        setReviewByScope(kept);
+        setErrorsByScope(kept);
+    };
     // Why the last Disable was refused. Not the status, which the next cycle
     // replaces and which would hide Resume while paused.
     const [disableError, setDisableError] = useState<string | null>(null);
@@ -657,9 +685,16 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             const disowned = () => superseded() || installed !== configGeneration.current;
             // Pair-specific settings own Update whenever pairs exist. Failure
             // to read them must not expose an ineffective legacy checkbox.
-            const pairs = await invoke<{ pairs: unknown[] }>('get_cloud_pairs_config').catch(() => null);
+            const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config').catch(() => null);
             if (disowned()) return;
             setHasCloudPairs(pairs ? pairs.pairs.length > 0 : null);
+            if (pairs) {
+                // The configuration syncs only while there are no pairs.
+                const setups = pairs.pairs.length === 0 ? [cfg] : pairs.pairs.map(pair => ({
+                    server_profile: pair.server_profile, local_folder: pair.local_path, remote_folder: pair.remote_path,
+                }));
+                keepScopes(scope => isScopeOf(scope, setups));
+            }
 
             if (cfg.enabled) {
                 const sts = await invoke<CloudSyncStatus>('get_cloud_status');
@@ -776,6 +811,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             await invoke('disable_aerocloud');
             if (asked !== configIdentity.current) return;
             replaceConfig(null);
+            keepScopes(() => false);
             setStatus({ type: 'not_configured' });
             logger.debug('AeroCloud disabled');
         } catch (error) {

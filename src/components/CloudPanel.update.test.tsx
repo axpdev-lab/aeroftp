@@ -902,6 +902,63 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.textContent).not.toContain('blocked 20 deletes');
     });
 
+    /** A cycle of the setup `of`, named as the backend names it. */
+    const cycleOf = (of: unknown[], more: Record<string, unknown> = {}) => React.act(async () => {
+        mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: [], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
+            review_scope: JSON.stringify(of), review_inventory_complete: true, ...more,
+        } });
+        mocks.listeners.get('cloud_status_change')!({ payload: { type: 'idle' } });
+    });
+    const leftOut = (path: string) => ({ skipped_details: [{ path, is_dir: false, reason: '', left_out: true }] });
+    const icon = () => host.querySelector('.status-indicator')!.className;
+    const mountSynced = async (pairs: unknown[]) => {
+        await mount(pairs);
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return { enabled: true, server_profile: 'nas', local_folder: '/local', remote_folder: '/remote', exclude_patterns: [], excluded_folders: [] };
+            if (command === 'get_cloud_status') return { type: 'idle' };
+            return command === 'get_cloud_pairs_config' ? { pairs } : [];
+        });
+    };
+
+    it('drops what a removed pair reported, and keeps what the others did', async () => {
+        const pair = (name: string, remote_path = `/${name}`) => ({ id: name, server_profile: 'nas', local_path: '/same', remote_path });
+        const pairs = [pair('a'), pair('b'), pair('c', '~/c')];
+        await mountSynced(pairs);
+        const scope = (remote: string) => [null, 'nas', '/same', remote];
+        await cycleOf(scope('/a'), { ...leftOut('of-a'), errors: ['refused in a'] });
+        await cycleOf(scope('/b'));
+        // Its cycle names the folder that `~` stands for.
+        await cycleOf(scope('/home/u/c'), leftOut('of-c'));
+        expect(host.textContent).toContain('of-a');
+        expect(host.textContent).toContain('refused in a');
+        expect(host.textContent).toContain('of-c');
+
+        pairs.shift();
+        await React.act(async () => mocks.closePairsEditor!());
+        await cycleOf(scope('/b'));
+        expect(host.textContent).not.toContain('of-a');
+        expect(host.textContent).not.toContain('refused in a');
+        expect(host.textContent, 'its pair is still there').toContain('of-c');
+        expect(icon()).not.toContain('status-idle');
+
+        await cycleOf(scope('/home/u/c'));
+        expect(icon()).toContain('status-idle');
+        expect(host.querySelector('.status-text')!.textContent).toContain('cloud.synced');
+    });
+
+    it('drops what the main folder reported once pairs sync in its place', async () => {
+        const pairs: unknown[] = [];
+        await mountSynced(pairs);
+        const mainScope = [null, 'nas', '/local', '/remote'];
+        await cycleOf(mainScope, leftOut('of-main'));
+        await cycleOf(mainScope, { ...leftOut('of-main'), review_inventory_complete: false });
+        expect(host.textContent, 'still the setup that syncs').toContain('of-main');
+        pairs.push({ id: 'a', server_profile: 'nas', local_path: '/other', remote_path: '/a' });
+        await React.act(async () => mocks.closePairsEditor!());
+        expect(host.textContent).not.toContain('of-main');
+    });
+
     it('keeps the settings view mounted while the post-sync refresh is in flight', async () => {
         let resolveRefresh!: (v: unknown) => void;
         const refreshPromise = new Promise(res => { resolveRefresh = res; });
@@ -1606,7 +1663,7 @@ describe('every reply applied belongs to the operation that asked', () => {
 
     it('CloudPanel', () => expectEveryAwaitGuarded('CloudPanel', panelSource, [
         ["cfg = await invoke<CloudConfig>('get_cloud_config');", 'if (superseded()) return;'],
-        ["const pairs = await invoke<{ pairs: unknown[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
+        ["const pairs = await invoke<{ pairs: CloudPathPair[] }>('get_cloud_pairs_config')", 'if (disowned()) return;'],
         ["const sts = await invoke<CloudSyncStatus>('get_cloud_status');", 'if (disowned()) return;'],
         ['await startBackgroundSync();', ASKED],
         ["const result = await invoke<string>('trigger_cloud_sync');", ASKED],
