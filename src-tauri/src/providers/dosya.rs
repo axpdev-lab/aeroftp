@@ -4234,6 +4234,12 @@ impl StorageProvider for DosyaProvider {
             body.insert("password".into(), password.clone().into());
         }
         let body = serde_json::Value::Object(body);
+        // Not a refusal: a link may exist, without what was asked checked.
+        let unconfirmed = |why: String| {
+            super::applied_unconfirmed(format!(
+                "the request for a share link of {abs} was sent, but {why}: a link may exist, so check the share links of the item, and remove one you do not want, before trying again"
+            ))
+        };
         let resp = self
             .send(
                 Method::POST,
@@ -4242,10 +4248,35 @@ impl StorageProvider for DosyaProvider {
                 true,
                 false,
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // The key could not be put in a header: nothing was sent.
+                ProviderError::AuthenticationFailed(_) => e,
+                e => unconfirmed(format!("no answer came ({e})")),
+            })?;
+        let status = resp.status();
+        if status.is_server_error() {
+            return Err(unconfirmed(format!(
+                "Dosya answered HTTP {}",
+                status.as_u16()
+            )));
+        }
         // A refusal may repeat the password it was sent.
         let sent: Vec<String> = options.password.iter().cloned().collect();
-        let created: ShareCreated = Self::json_hiding(resp, &abs, &sent).await?;
+        let created: ShareCreated =
+            Self::json_hiding(resp, &abs, &sent)
+                .await
+                .map_err(|e| match e {
+                    // A success whose body was cut short or is not Dosya's.
+                    ProviderError::Timeout
+                    | ProviderError::TransferFailed(_)
+                    | ProviderError::ParseError(_)
+                        if status.is_success() =>
+                    {
+                        unconfirmed(format!("its answer could not be read ({e})"))
+                    }
+                    e => e,
+                })?;
         let not_as_asked = asked_until
             .and_then(|(asked_at, until)| {
                 share_expiry_refusal(created.link.expires_at, asked_at, until)
@@ -7349,6 +7380,107 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// A link whose answer is lost, cut short, not Dosya's or a server error
+    /// may exist without the password or the expiry asked: it is asked once,
+    /// and the error sends to the links of the item. A refusal stays one.
+    #[tokio::test]
+    async fn a_share_link_without_a_readable_answer_is_unconfirmed() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        let asked = ShareLinkOptions {
+            expires_in_secs: Some(3600),
+            password: Some("secret-pass".into()),
+            ..Default::default()
+        };
+        for (status, body, known) in [
+            (201, r#"{"ok":true,"link":{"id":"sl_1""#, false),
+            (201, "secret-pass", false),
+            (200, r#"{"ok":true}"#, false),
+            (502, "Bad Gateway", false),
+            (500, r#"{"ok":false,"error":"secret-pass"}"#, false),
+            (400, r#"{"ok":false,"error":"no"}"#, true),
+            (200, r#"{"ok":false,"error":"no"}"#, true),
+        ] {
+            state.lock().unwrap().share_refusal = Some((status, body.into()));
+            let before = state.lock().unwrap().share_requests.len();
+            let error = provider
+                .create_share_link("/a.txt", asked.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::providers::was_applied(&error),
+                !known,
+                "{status} {body}: {error}"
+            );
+            let said = error.to_string();
+            assert_eq!(said.contains("check the share links"), !known, "{said}");
+            assert!(!said.contains("secret-pass"), "{said}");
+            assert_eq!(
+                state.lock().unwrap().share_requests.len(),
+                before + 1,
+                "{status} {body}: asked once"
+            );
+        }
+    }
+
+    /// The same when the connection ends without an answer.
+    #[tokio::test]
+    async fn a_share_link_whose_answer_never_comes_is_unconfirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        // Every request reaches the double but the one that makes the link.
+        let double = provider.api_base.clone();
+        let double = double
+            .trim_start_matches("http://")
+            .trim_end_matches("/api")
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.api_base = format!("http://{}/api", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (seen, double) = (Arc::clone(&seen), double.clone());
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(double).await.unwrap();
+                    let (mut request, mut answer) = ([0u8; 8192], [0u8; 8192]);
+                    loop {
+                        tokio::select! {
+                            read = client.read(&mut request) => {
+                                let read = read.unwrap_or(0);
+                                if request[..read].starts_with(b"POST ") {
+                                    seen.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                }
+                                if read == 0 || server.write_all(&request[..read]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            read = server.read(&mut answer) => {
+                                let read = read.unwrap_or(0);
+                                if read == 0 || client.write_all(&answer[..read]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let error = provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .unwrap_err();
+        assert!(crate::providers::was_applied(&error), "{error}");
+        assert!(
+            error.to_string().contains("check the share links"),
+            "{error}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once");
     }
 
     /// The password of a link never shows in an error, however the server
