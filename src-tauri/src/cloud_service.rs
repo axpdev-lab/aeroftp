@@ -24847,7 +24847,7 @@ mod walk_scope_tests {
                 let mut locals = scanned.clone();
                 assert_eq!(
                     deletes(&locals, &remotes),
-                    [photo.clone()],
+                    std::slice::from_ref(&photo),
                     "setup, {case}: unbounded, the local copy reads as deleted"
                 );
                 CloudService::bound_scan_paths(
