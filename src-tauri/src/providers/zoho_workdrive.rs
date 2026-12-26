@@ -5280,9 +5280,10 @@ impl StorageProvider for ZohoWorkdriveProvider {
                     break;
                 }
             }
-            // Refused the limit, the used bytes stand without one. With no
-            // figure at all there is nothing to report.
-            if let (None, Some(status)) = (used, refused) {
+            // Refused the limit, the used bytes stand without one. With none
+            // there is nothing to report, and an answer of zeros would read as
+            // an account without a quota.
+            if let Some(status) = refused.filter(|_| total == 0 && used.unwrap_or(0) == 0) {
                 return Err(ProviderError::PermissionDenied(format!(
                     "Storage info refused: {status}"
                 )));
@@ -9067,11 +9068,15 @@ mod tests {
             let both = read(Some(26), [refusal, refusal]).await;
             assert_eq!(both.unwrap(), (26, 0, 0), "{refusal:?}");
         }
-        let nothing = read(None, [REFUSED, REFUSED]).await;
-        assert!(
-            matches!(nothing, Err(ProviderError::PermissionDenied(_))),
-            "{nothing:?}"
-        );
+        for used in [None, Some(0)] {
+            let nothing = read(used, [REFUSED, REFUSED]).await;
+            assert!(
+                matches!(nothing, Err(ProviderError::PermissionDenied(_))),
+                "{nothing:?}"
+            );
+            let limit = read(used, [REFUSED, LISTED]).await;
+            assert_eq!(limit.unwrap(), (0, 100, 100), "the limit is known");
+        }
     }
 
     /// The first figure of the answer was read when this team was not in the

@@ -2513,6 +2513,11 @@ fn quota_from_account(
 ) -> Result<(u64, u64), ProviderError> {
     match (account, published) {
         (Ok((used, Some(quota))), _) => Ok((used, quota)),
+        // Nothing used and the limit refused is no figure: as an answer of
+        // zeros it would read as a server without a quota.
+        (Err(refused @ ProviderError::PermissionDenied(_)), None) if container_used == 0 => {
+            Err(refused)
+        }
         // Blomp refuses the account to its users, as any server may do to a
         // user of one container: what the container said still holds.
         (Ok((_, None)) | Err(ProviderError::PermissionDenied(_)), published) => {
@@ -2655,6 +2660,11 @@ mod tests {
         let open: HeadAnswer = (204, "23", &[]);
         let refused = quota_against(OWN, open, (403, "0", &[])).await;
         assert_eq!(refused.unwrap(), (23, 0, 0));
+        let empty = quota_against(OWN, (204, "0", &[]), (403, "0", &[])).await;
+        assert!(
+            matches!(empty, Err(ProviderError::PermissionDenied(_))),
+            "{empty:?}"
+        );
 
         for (login, expected) in [(200, Some((23, 0))), (403, None)] {
             let app = axum::Router::new().fallback(axum::routing::any(

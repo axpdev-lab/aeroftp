@@ -8040,13 +8040,16 @@ impl StorageProvider for WebDavProvider {
         match limit_failed {
             None => read,
             // The limit alone is refused: the used bytes stand without one.
-            Some(status) => read
-                .map(|info| super::StorageInfo {
+            // Nothing used is then no figure, and as an answer of zeros it
+            // would read as a server without a quota.
+            Some(status) => match read {
+                Ok(info) if info.used > 0 => Ok(super::StorageInfo {
                     total: 0,
                     free: 0,
                     ..info
-                })
-                .map_err(|_| quota_refusal(status)),
+                }),
+                _ => Err(quota_refusal(status)),
+            },
         }
     }
 
@@ -9350,11 +9353,14 @@ mod tests {
         let limit_refused = propstat("<d:quota-available-bytes/>", "403 Forbidden");
         let read = answer(propstat(USED, "200 OK") + &limit_refused).await;
         assert_eq!(read.unwrap(), (5, 0, 0));
-        let neither = answer(limit_refused).await;
-        assert!(
-            matches!(&neither, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
-            "{neither:?}"
-        );
+        let nothing_used = propstat("<d:quota-used-bytes>0</d:quota-used-bytes>", "200 OK");
+        for xml in [limit_refused.clone(), nothing_used + &limit_refused] {
+            let read = answer(xml).await;
+            assert!(
+                matches!(&read, Err(ProviderError::NotSupported(m)) if m.contains("refused")),
+                "{read:?}"
+            );
+        }
         // The limit alone failed: "5 used, no limit" would replace a saved one.
         let half = propstat(USED, "200 OK")
             + &propstat("<d:quota-available-bytes/>", "500 Internal Server Error");
