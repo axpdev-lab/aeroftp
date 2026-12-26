@@ -1136,8 +1136,15 @@ fn place_calls(deltas: &mut CallPieces) -> Result<(), String> {
                 .filter(|place| *place < calls.len())
                 .filter(|place| by_index.values().all(|used| used != place));
             let same_id = match own[..] {
-                _ if bound.is_some_and(|place| own.contains(&place)) => bound,
+                // An inferred call must not take over a place the server already
+                // gave to another. Conflicting identities cannot be reconciled.
                 [] => None,
+                _ if bound
+                    .is_some_and(|place| own.contains(&place) || calls[place].ids.is_empty()) =>
+                {
+                    bound
+                }
+                _ if bound.is_some() => return undecided(),
                 [one] => Some(one),
                 [first, ..] if text.is_none() => Some(first),
                 // The id says nothing here. With a name it can only be one said
