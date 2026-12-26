@@ -47,6 +47,12 @@ describe('native foreground continuation', () => {
         for (const changed of [{ turn_scope: 'branch-b' }, { model: 'other' }, { provider_type: 'custom' }, { base_url: 'https://another.test/v1' }, { use_responses_api: true }]) {
             expect(nativeTurnMatches(turn, { ...request, ...changed })).toBe(false);
         }
+        // A bare Neon host is asked on its /v1; elsewhere the two are different addresses.
+        const neon = { ...turn, provider: 'neon', endpoint: 'https://br-one.test/v1' };
+        const bare = { ...request, provider_type: 'neon', base_url: 'https://br-one.test/' };
+        expect(nativeTurnMatches(neon, bare)).toBe(true);
+        expect(nativeTurnMatches(neon, { ...bare, base_url: 'https://br-two.test' })).toBe(false);
+        expect(nativeTurnMatches({ ...neon, provider: 'custom' }, { ...bare, provider_type: 'custom' })).toBe(false);
     });
 
     it('requires native completion before running modern-provider tools', () => {

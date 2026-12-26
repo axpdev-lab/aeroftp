@@ -83531,6 +83531,16 @@ DISCONNECT\n";
 
 /// Detect AI provider from environment variables
 fn detect_ai_provider() -> Option<(String, String, String)> {
+    let ollama = std::path::Path::new("/usr/local/bin/ollama").exists();
+    ai_provider_from(|name| std::env::var(name).ok(), ollama)
+}
+
+/// The provider that the variables `read` gives choose. Without one it is the
+/// `ollama` of this machine.
+fn ai_provider_from(
+    read: impl Fn(&str) -> Option<String>,
+    ollama: bool,
+) -> Option<(String, String, String)> {
     // Returns (provider_name, api_key, base_url)
     let providers = [
         (
@@ -83571,23 +83581,20 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
         ),
     ];
     for (name, env_key, base_url) in &providers {
-        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(std::env::var(env_key).ok()) {
+        if let Some(key) = ftp_client_gui_lib::ai::clean_api_key(read(env_key)) {
             return Some((name.to_string(), key, base_url.to_string()));
         }
     }
-    // Neon is picked by itself only with both variables: a token alone, whose
-    // address would have to come from the desktop settings, must not take the
-    // place of a local Ollama. `--provider neon` takes it.
-    if let (Some(key), Ok(base_url)) = (
-        ftp_client_gui_lib::ai::clean_api_key(std::env::var("NEON_AI_GATEWAY_TOKEN").ok()),
-        std::env::var("NEON_AI_GATEWAY_BASE_URL"),
+    // Neon is picked by itself only with both variables: a token alone has no
+    // address to go to, and must not take the place of a local Ollama.
+    if let (Some(key), Some(base_url)) = (
+        ftp_client_gui_lib::ai::clean_api_key(read("NEON_AI_GATEWAY_TOKEN")),
+        read("NEON_AI_GATEWAY_BASE_URL").filter(|address| !address.trim().is_empty()),
     ) {
         return Some(("neon".to_string(), key, base_url));
     }
     // Check Ollama (no API key needed)
-    if std::env::var("OLLAMA_HOST").is_ok()
-        || std::path::Path::new("/usr/local/bin/ollama").exists()
-    {
+    if ollama || read("OLLAMA_HOST").is_some() {
         return Some((
             "ollama".to_string(),
             String::new(),
@@ -83752,65 +83759,37 @@ fn ai_server(provider: &str, address: &str) -> String {
     ftp_client_gui_lib::ai::address_to_compare(&provider_type_from_name(provider), address)
 }
 
-/// The different Base URLs saved in the desktop app for the enabled providers
-/// of this same type. Never another type's: the key would go to the wrong
-/// provider.
-fn saved_ai_addresses(settings: &serde_json::Value, provider: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for entry in settings["providers"].as_array().into_iter().flatten() {
-        let same_type = entry["type"].as_str() == Some(saved_provider_type(provider));
-        let address = entry["baseUrl"].as_str().unwrap_or("").trim();
-        let address = address.trim_end_matches('/');
-        if same_type
-            && entry["isEnabled"] == true
-            && !address.is_empty()
-            && !found
-                .iter()
-                .any(|known| ai_server(provider, known) == ai_server(provider, address))
-        {
-            found.push(address.to_string());
-        }
+/// The environment variable the agent reads the key of a provider from.
+fn ai_key_variable(provider: &str) -> String {
+    match provider {
+        "bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+        "neon" => "NEON_AI_GATEWAY_TOKEN".to_string(),
+        _ => format!("{}_API_KEY", provider.to_uppercase()),
     }
-    found
 }
 
 /// The address the agent's key goes to, or why there is none. A key of the
 /// desktop app goes only to the address of its own provider. A key from the
-/// environment names no provider: it takes the saved address when the enabled
-/// providers of its type have a single one, and never picks between two.
-fn agent_ai_address(
-    settings: &serde_json::Value,
-    provider: &str,
-    address: &str,
-    saved_key: bool,
-) -> Result<String, String> {
+/// environment goes only to the public address of its provider or to the one the
+/// environment gives with it: nothing says that an address saved in the desktop
+/// app, even the only one, is that of this key.
+fn agent_ai_address(provider: &str, address: &str, saved_key: bool) -> Result<String, String> {
     if !address.trim().is_empty() {
         return Ok(address.trim().to_string());
     }
-    let mut saved = if saved_key {
-        Vec::new()
-    } else {
-        saved_ai_addresses(settings, provider)
-    };
-    if saved.len() == 1 {
-        return Ok(saved.remove(0));
+    if saved_key {
+        return Err(format!(
+            "No address is set for provider '{provider}'. Save its Base URL in AeroFTP desktop (Settings > AI)."
+        ));
     }
-    let problem = if saved.is_empty() {
-        format!("No address is set for provider '{provider}'.")
+    let key = ai_key_variable(provider);
+    let set = if provider == "neon" {
+        "Set NEON_AI_GATEWAY_BASE_URL too, or unset"
     } else {
-        format!(
-            "{} addresses are saved for provider '{provider}', and the key does not say which one is its own.",
-            saved.len()
-        )
-    };
-    let fix = match (provider, saved_key, saved.is_empty()) {
-        ("neon", false, true) => "Set NEON_AI_GATEWAY_BASE_URL, or save the Base URL",
-        ("neon", false, false) => "Set NEON_AI_GATEWAY_BASE_URL, or leave one provider enabled",
-        (_, _, true) => "Save its Base URL",
-        (_, _, false) => "Leave one provider enabled",
+        "Unset"
     };
     Err(format!(
-        "{problem} {fix} in AeroFTP desktop (Settings > AI)."
+        "No address is known for the key in {key}. {set} {key} to use the key and the Base URL saved in AeroFTP desktop (Settings > AI)."
     ))
 }
 
@@ -85429,12 +85408,14 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
             self.streamed.clone(),
         );
         ftp_client_gui_lib::ai_stream::ai_chat_stream_with_sink(&sink, request, &stream_id).await?;
-        if sink.inner.lock().is_ok_and(|state| state.tools_refused)
-            && !self.cfg.tools_refused.swap(true, Ordering::Relaxed)
-        {
-            eprintln!(
-                "Warning: this model does not support tools, so it answered without them and did nothing on your files or servers."
-            );
+        if sink.inner.lock().is_ok_and(|state| state.tools_refused) {
+            self.cfg.tools_refused.store(true, Ordering::Relaxed);
+            // Of this answer only: an earlier step may have run a tool.
+            if !self.cfg.tools_warned.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "Warning: this model does not support tools. It wrote its answer without them, and that answer did nothing on your files or servers."
+                );
+            }
         }
         Ok(sink.into_response(&self.cfg.model))
     }
@@ -85649,6 +85630,7 @@ async fn agent_run(
     use ftp_client_gui_lib::ai::{AIRequest, ChatMessage};
     use ftp_client_gui_lib::ai_core::runner::{run, RunnerOptions};
     let cfg = adapter.cfg;
+    cfg.tools_refused.store(false, Ordering::Relaxed);
     let request = AIRequest {
         turn_scope: None,
         reasoning_effort: None,
@@ -85723,11 +85705,7 @@ async fn cmd_agent(
     // The id of a provider of the desktop app, when the key is one of its own.
     let mut saved_provider: Option<String> = None;
     let (prov_name, api_key, base_url) = if let Some(ref name) = provider_name {
-        let env_key = match name.as_str() {
-            "bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
-            "neon" => "NEON_AI_GATEWAY_TOKEN".to_string(),
-            _ => format!("{}_API_KEY", name.to_uppercase()),
-        };
+        let env_key = ai_key_variable(name);
         // Neon has one address per branch: there is no default to fall back to.
         let neon_url = std::env::var("NEON_AI_GATEWAY_BASE_URL").unwrap_or_default();
         let key =
@@ -85777,12 +85755,7 @@ async fn cmd_agent(
         .and_then(|store| vault_ai_settings(&store))
         .unwrap_or_default();
 
-    let base_url = match agent_ai_address(
-        &ai_settings,
-        &prov_name,
-        &base_url,
-        saved_provider.is_some(),
-    ) {
+    let base_url = match agent_ai_address(&prov_name, &base_url, saved_provider.is_some()) {
         Ok(address) => address,
         // The MCP server sends no request to a provider.
         Err(_) if mcp => String::new(),
@@ -85895,6 +85868,7 @@ async fn cmd_agent(
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
         tools_refused: AtomicBool::new(false),
+        tools_warned: AtomicBool::new(false),
     };
 
     // MCP server mode
@@ -85953,8 +85927,10 @@ struct AgentConfig {
     context_tokens: Option<u32>,
     token_limit: Option<u64>,
     usage: Arc<Mutex<AgentUsage>>,
-    /// The model answered without the tools it was offered.
+    /// In the last run, the model answered without the tools it was offered.
     tools_refused: AtomicBool,
+    /// The warning about it was printed: once is enough for a conversation.
+    tools_warned: AtomicBool,
 }
 
 /// The agent's tokens, as the providers reported them. AeroFTP does not
@@ -86034,6 +86010,16 @@ async fn cmd_agent_oneshot(message: &str, cfg: &AgentConfig, format: OutputForma
         print_text,
         tools_refused,
     )
+}
+
+/// The result of `agent/chat`, for the run that just ended.
+fn agent_chat_result(cfg: &AgentConfig, response: &str, messages: usize) -> serde_json::Value {
+    serde_json::json!({
+        "status": "ok",
+        "response": response,
+        "messages": messages,
+        "tools_refused": cfg.tools_refused.load(Ordering::Relaxed),
+    })
 }
 
 /// Print a one-shot agent outcome and return its exit code. `print_text` is
@@ -86463,11 +86449,7 @@ async fn cmd_agent_orchestrate(cfg: &AgentConfig) -> i32 {
                             "{}",
                             serde_json::json!({
                                 "jsonrpc": "2.0", "id": id,
-                                "result": {
-                                    "status": "ok",
-                                    "response": response,
-                                    "messages": conversation.len(),
-                                }
+                                "result": agent_chat_result(cfg, &response, conversation.len()),
                             })
                         );
                     }
@@ -95017,9 +94999,6 @@ mod tests {
 
     #[test]
     fn a_provider_without_an_address_never_gets_another_ones() {
-        let others = serde_json::json!({"providers": [
-            {"type": "openai", "isEnabled": true, "baseUrl": "https://openai.example/v1"},
-        ]});
         for provider in [
             "neon",
             "custom",
@@ -95031,67 +95010,78 @@ mod tests {
         ] {
             let known = known_ai_base_url(provider);
             assert_eq!(known, "", "{provider}");
-            let reason = agent_ai_address(&others, provider, known, false).unwrap_err();
-            assert!(reason.contains(provider) && reason.contains("Base URL"));
+            for saved_key in [true, false] {
+                let reason = agent_ai_address(provider, known, saved_key).unwrap_err();
+                assert!(reason.contains("Base URL"), "{reason}");
+            }
         }
         let openai = known_ai_base_url("openai");
         assert_eq!(openai, "https://api.openai.com/v1");
-        assert_eq!(
-            agent_ai_address(&others, "openai", openai, false).unwrap(),
-            openai
-        );
+        assert_eq!(agent_ai_address("openai", openai, false).unwrap(), openai);
     }
 
-    /// The key goes with the address, so two of them are never mixed.
+    /// A Neon token without an address has nowhere to go: it must not take the
+    /// place of the Ollama that would have answered.
+    #[test]
+    fn a_neon_token_is_picked_only_with_its_address() {
+        let picked = |variables: &[(&str, &str)], ollama: bool| {
+            let read = |name: &str| {
+                let of = variables.iter().find(|(variable, _)| *variable == name);
+                of.map(|(_, value)| value.to_string())
+            };
+            ai_provider_from(read, ollama)
+        };
+        let token = ("NEON_AI_GATEWAY_TOKEN", "FIXTURE-TOKEN");
+        let address = |value| ("NEON_AI_GATEWAY_BASE_URL", value);
+        let host = ("OLLAMA_HOST", "127.0.0.1");
+        for blank in ["", " ", "\t\n"] {
+            for (variables, ollama) in [
+                (vec![token, address(blank)], true),
+                (vec![token, address(blank), host], false),
+            ] {
+                let (name, key, _) = picked(&variables, ollama).unwrap();
+                assert_eq!((name.as_str(), key.as_str()), ("ollama", ""), "{blank:?}");
+            }
+            assert!(picked(&[token, address(blank)], false).is_none());
+        }
+        assert_eq!(picked(&[token], true).unwrap().0, "ollama");
+        let (name, key, base_url) =
+            picked(&[token, address("https://neon.test/v1")], true).unwrap();
+        assert_eq!((name.as_str(), key.as_str()), ("neon", "FIXTURE-TOKEN"));
+        assert_eq!(base_url, "https://neon.test/v1");
+        // The key of another provider comes first.
+        let openai = ("OPENAI_API_KEY", "FIXTURE-OTHER");
+        let both = [token, address("https://neon.test/v1"), openai];
+        assert_eq!(picked(&both, true).unwrap().0, "openai");
+    }
+
+    /// The key goes with the address, so two of them are never mixed: a key from
+    /// the environment does not take an address saved in the desktop app.
     #[test]
     fn a_key_is_sent_only_to_an_address_that_is_surely_its_own() {
-        let two = |kind: &str, second: &str| {
-            serde_json::json!({"providers": [
-                {"id": "off", "type": kind, "isEnabled": false, "baseUrl": "https://off.example/v1"},
-                {"id": "empty", "type": kind, "isEnabled": true, "baseUrl": " "},
-                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "https://a.example/v1"},
-                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": second},
-            ]})
-        };
-        for kind in ["neon", "custom"] {
-            let different = two(kind, "https://b.example/v1");
-            let same = two(kind, "https://a.example/v1/");
-            // A saved key whose provider has no address stops there.
-            for settings in [&different, &same] {
-                let reason = agent_ai_address(settings, kind, "", true).unwrap_err();
-                assert!(reason.contains("No address is set"), "{reason}");
-                assert!(!reason.contains("NEON_AI"), "{reason}");
+        for (kind, variable) in [
+            ("neon", "NEON_AI_GATEWAY_TOKEN"),
+            ("custom", "CUSTOM_API_KEY"),
+        ] {
+            for empty in ["", "  "] {
+                // A saved key whose provider has no address stops there.
+                let reason = agent_ai_address(kind, empty, true).unwrap_err();
+                assert!(reason.contains(&format!("'{kind}'")), "{reason}");
+                assert!(!reason.contains(variable), "{reason}");
+                // One from the environment says how to go on.
+                let reason = agent_ai_address(kind, empty, false).unwrap_err();
+                assert!(reason.contains(&format!("nset {variable}")), "{reason}");
+                assert_eq!(reason.contains("NEON_AI_GATEWAY_BASE_URL"), kind == "neon");
             }
-            // One from the environment takes the address only when it is one.
-            let reason = agent_ai_address(&different, kind, "", false).unwrap_err();
-            assert!(reason.contains("2 addresses"), "{reason}");
-            assert_eq!(reason.contains("NEON_AI_GATEWAY_BASE_URL"), kind == "neon");
-            assert_eq!(
-                agent_ai_address(&same, kind, "", false).unwrap(),
-                "https://a.example/v1"
-            );
-            // Two ways of writing one address are one, and it stays as written.
-            let local = serde_json::json!({"providers": [
-                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "http://LocalHost:9/v1"},
-                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": "http://127.0.0.1:9/v1"},
-            ]});
-            assert_eq!(
-                agent_ai_address(&local, kind, "", false).unwrap(),
-                "http://LocalHost:9/v1"
-            );
-            // An address of its own is never replaced.
+            // An address of its own is taken, for either key.
             for saved_key in [true, false] {
-                let own = "https://own.example/v1";
                 assert_eq!(
-                    agent_ai_address(&different, kind, own, saved_key).unwrap(),
-                    own
+                    agent_ai_address(kind, " https://own.example/v1 ", saved_key).unwrap(),
+                    "https://own.example/v1"
                 );
             }
         }
-        // Another type is saved, or nothing is.
-        for settings in [two("openai", ""), serde_json::json!({})] {
-            assert!(agent_ai_address(&settings, "neon", "", false).is_err());
-        }
+        assert_eq!(ai_key_variable("bedrock"), "AWS_BEARER_TOKEN_BEDROCK");
     }
 
     #[test]

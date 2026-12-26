@@ -2356,6 +2356,146 @@ pub(crate) fn redact_values(text: &str, values: &[String], placeholder: &str) ->
     }
 }
 
+/// The password and the secret `extra` values of a connection config, for
+/// [`redact_secret_values`]. Does not include non-secret options.
+pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
+    config
+        .password
+        .iter()
+        .chain(
+            config
+                .extra
+                .iter()
+                .filter(|(key, _)| crate::ai_tools::is_secret_approval_key(key))
+                .map(|(_, value)| value),
+        )
+        .cloned()
+        .collect()
+}
+
+/// `text` without the credentials a pattern can find, and without each of
+/// `secrets` of at least four characters, in its exact or percent-encoded
+/// spelling. A shorter one can be in ordinary words, and marking them would show
+/// it: a text that has it as a word of its own is not shown.
+pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
+    if holds_a_short_secret(text, secrets) {
+        return withheld_error(text, SHORT_SECRET_IN_ERROR);
+    }
+    let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() >= 4)
+            .cloned()
+            .collect(),
+    );
+    let known = |text: &str| match spellings_of(&values) {
+        Some(Ok(spellings)) => spellings
+            .find_iter(text)
+            .map(|found| found.range())
+            .collect(),
+        // `redact_values` then shows nothing of the text.
+        Some(Err(_)) | None => Vec::new(),
+    };
+    let labelled = crate::ai::sanitize_around(text, known);
+    without_cut_secrets(&redact_values(&labelled, &values, "[REDACTED]"), &values)
+}
+
+/// `text` without the first characters of one of `secrets`, eight or more, right
+/// before a `...`: [`sanitize_plain_error`] can have cut the text of a provider
+/// inside it, and what is left is no longer the secret.
+fn without_cut_secrets(text: &str, secrets: &[String]) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("...") {
+        let before = &rest[..at];
+        let held = |secret: &String| {
+            let ends = secret.char_indices().skip(8).map(|(end, _)| end);
+            ends.filter(|end| before.ends_with(&secret[..*end])).last()
+        };
+        match secrets.iter().filter_map(held).max() {
+            Some(cut) => {
+                clean.push_str(&before[..at - cut]);
+                clean.push_str("[REDACTED]");
+            }
+            None => clean.push_str(before),
+        }
+        clean.push_str("...");
+        rest = &rest[at + 3..];
+    }
+    clean.push_str(rest);
+    clean
+}
+
+/// `reason` in place of `text`, which cannot be shown. A refused sign-in still says
+/// that it is one: a caller, or `ai::safe_tool_error`, tells it apart.
+fn withheld_error(text: &str, reason: &str) -> String {
+    if crate::ai::sign_in_refused(text) {
+        format!("Authentication failed: {reason}")
+    } else {
+        reason.to_string()
+    }
+}
+
+/// Shown in place of the error of a connection whose secrets are not known.
+const UNREAD_SECRETS_IN_ERROR: &str = "the error text is not shown because the saved credentials could not be read again to keep them out of it.";
+
+/// [`redact_secret_values`] for the error of a connection. `None` when its
+/// secrets could not be read: nobody can then tell whether the text has one.
+pub(crate) fn redact_connection_secrets(text: &str, secrets: Option<&[String]>) -> String {
+    match secrets {
+        Some(secrets) => redact_secret_values(text, secrets),
+        None => withheld_error(text, UNREAD_SECRETS_IN_ERROR),
+    }
+}
+
+/// Shown in place of an error that has a short password in it.
+const SHORT_SECRET_IN_ERROR: &str = "the error text is not shown because it may contain the saved password. Only one of 4 or more characters can be cut out of it.";
+
+/// Whether one of `secrets` of fewer than four characters stands in `text` on its
+/// own, in any spelling: inside a longer word nobody can tell it from the word.
+fn holds_a_short_secret(text: &str, secrets: &[String]) -> bool {
+    let short: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() < 4)
+            .cloned()
+            .collect(),
+    );
+    let spellings = match spellings_of(&short) {
+        Some(Ok(spellings)) => spellings,
+        Some(Err(_)) => return true,
+        None => return false,
+    };
+    let joined = |left: Option<char>, right: Option<char>| {
+        left.is_some_and(char::is_alphanumeric) && right.is_some_and(char::is_alphanumeric)
+    };
+    let mut from = 0;
+    while let Some(found) = spellings.find_at(text, from) {
+        let word = found.as_str();
+        let before = joined(
+            text[..found.start()].chars().next_back(),
+            word.chars().next(),
+        );
+        let after = joined(word.chars().next_back(), text[found.end()..].chars().next());
+        if !before && !after {
+            return true;
+        }
+        // The next one can begin inside this one.
+        from = found.start() + word.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// The error of a connection as [`sanitize_api_error`] shows it, without the
+/// `secrets` of the connection. They go from the whole text: cut to its first
+/// line or to its length, it could end in half of one.
+pub(crate) fn sanitize_connect_error(error: &str, secrets: &[String]) -> String {
+    match fully_unescaped(error) {
+        Some(decoded) => sanitize_plain_error(&redact_secret_values(&decoded, secrets)),
+        None => deeply_escaped_reply(error.len()),
+    }
+}
+
 /// Whether `text` holds any of `values` in any spelling `redact_values`
 /// would remove. An unbuildable pattern counts as present, so a caller that
 /// withholds on a match withholds.
@@ -2705,20 +2845,20 @@ mod error_body_excerpt_tests {
 /// pipeline without performing a second XML entity decode.
 pub(crate) fn sanitize_plain_error(body: &str) -> String {
     let first_line = body.lines().next().unwrap_or("unknown error");
-    let truncated = if first_line.len() > 200 {
-        let boundary = first_line
-            .char_indices()
-            .take_while(|&(i, _)| i <= 200)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(200);
-        format!("{}...", &first_line[..boundary])
-    } else {
-        first_line.to_string()
-    };
     // Apply the same regex-based sanitization used by the AI pipeline
-    // (covers sk-*, Bearer tokens, x-api-key, Google key= params)
-    crate::ai::sanitize_error_message(&truncated)
+    // (covers sk-*, Bearer tokens, x-api-key, Google key= params), before the
+    // cut: half a key no longer looks like one.
+    let clean = crate::ai::sanitize_error_message(first_line);
+    if clean.len() <= 200 {
+        return clean;
+    }
+    let boundary = clean
+        .char_indices()
+        .take_while(|&(i, _)| i <= 200)
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(200);
+    format!("{}...", &clean[..boundary])
 }
 
 pub fn sanitize_api_error(body: &str) -> String {
@@ -10267,6 +10407,164 @@ mod http_timeout_class_tests {
             misplaced.is_empty(),
             "map_http_err where nothing was sent yet (use `map_err`): {misplaced:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_secret_is_removed_in_plain_and_percent_encoded_form() {
+        let secrets = vec!["fixture-pw-9911".to_string(), "fixture+pw/99".to_string()];
+        let text = "421 fixture-pw-9911 and fixture%2Bpw%2F99 and fixture%2Bpw/99 are all echoes";
+        let clean = redact_secret_values(text, &secrets);
+        assert_eq!(
+            clean,
+            "421 [REDACTED] and [REDACTED] and [REDACTED] are all echoes"
+        );
+    }
+
+    /// CodeRabbit on #1794: a password of up to three characters stayed in the
+    /// error. Its letters in other words are no sign of it.
+    #[test]
+    fn an_error_with_a_short_password_in_it_is_not_shown() {
+        let shown = |text: &str, secret: &str| {
+            let secrets = [secret.to_string(), "fixture-pw-9911".to_string()];
+            let clean = redact_secret_values(text, &secrets);
+            assert_eq!(sanitize_connect_error(text, &secrets), clean, "{text}");
+            clean
+        };
+        for (text, secret) in [
+            ("421 go away abc", "abc"),
+            ("421 abc: go away", "abc"),
+            ("421 abcabc and 'abc'", "abc"),
+            ("421 go away a%2Fb", "a/b"),
+            ("421 go away xa-a-a", "a-a"),
+            ("421 go away p$$", "$$"),
+        ] {
+            assert_eq!(shown(text, secret), SHORT_SECRET_IN_ERROR, "{text}");
+        }
+        let refused = shown("Authentication failed: 530 no abc", "abc");
+        assert!(!refused.contains("abc") && !refused.contains("530"));
+        assert!(crate::ai::safe_tool_error(&refused).contains("refused the sign-in"));
+        for (text, secret) in [
+            ("421 abcd is no word of it", "abc"),
+            ("421 go away", ""),
+            ("421 ABC", "abc"),
+        ] {
+            assert_eq!(shown(text, secret), text, "{secret}");
+        }
+        assert_eq!(shown("421 abcfixture-pw-9911", "abc"), "421 abc[REDACTED]");
+    }
+
+    /// Greptile and CodeRabbit on #1794: a secret that is part of a label took
+    /// the label apart, and the credential behind it stayed.
+    #[test]
+    fn a_secret_in_a_label_does_not_hide_the_credential_behind_it() {
+        for (secret, text) in [
+            ("api-key", "401 x-api-key: FIXTURE-TOKEN refused"),
+            ("authorization", "401 Authorization: Basic FIXTURE-TOKEN"),
+            ("Bearer", "401 Bearer FIXTURE-TOKEN-0123456789 refused"),
+            ("key=", "GET /list?key=FIXTURE-TOKEN refused"),
+        ] {
+            let secrets = [secret.to_string()];
+            for clean in [
+                redact_secret_values(text, &secrets),
+                sanitize_connect_error(text, &secrets),
+            ] {
+                assert!(!clean.contains("FIXTURE-TOKEN"), "{secret}: {clean}");
+                assert!(clean.contains("[REDACTED]"), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// A rule ends at a space or at `&`, and a password can have both.
+    #[test]
+    fn a_secret_a_rule_would_cut_goes_whole() {
+        for (secret, text) in [
+            (
+                "first second third",
+                "401 x-api-key: first second third refused",
+            ),
+            ("a?key=b&second third", "530 no a?key=b&second third here"),
+            (
+                "first sk-0123456789abcdefghijklm second",
+                "530 first sk-0123456789abcdefghijklm second",
+            ),
+        ] {
+            let clean = redact_secret_values(text, &[secret.to_string()]);
+            for word in ["first", "second", "third"] {
+                assert!(!clean.contains(word), "{secret}: {clean}");
+            }
+        }
+    }
+
+    /// The cut to the first line and to its length comes last.
+    #[test]
+    fn a_connection_error_is_cut_after_its_secrets() {
+        let secret = "FIXTURE-first\nFIXTURE-second".to_string();
+        let error = format!("{} {secret} end", "x".repeat(20));
+        let clean = sanitize_connect_error(&error, &[secret]);
+        assert_eq!(clean, format!("{} [REDACTED] end", "x".repeat(20)));
+
+        let long = format!("{} FIXTURE-PASSWORD-0123456789 end", "x".repeat(190));
+        let clean = sanitize_connect_error(&long, &["FIXTURE-PASSWORD-0123456789".to_string()]);
+        assert!(!clean.contains("FIXTURE"), "{clean}");
+        let long = format!("{} sk-0123456789abcdefghijklmnop end", "x".repeat(190));
+        assert!(!sanitize_api_error(&long).contains("sk-"));
+    }
+
+    #[test]
+    fn text_without_a_known_secret_is_identical() {
+        let text = "421 service unavailable, retry after 30 seconds";
+        assert_eq!(
+            redact_secret_values(text, &["fixture-pw-9911".to_string()]),
+            text
+        );
+        assert_eq!(redact_secret_values(text, &[]), text);
+    }
+
+    #[test]
+    fn config_secrets_cover_the_password_and_secret_extra_values_only() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("session_token".to_string(), "session-value-77".to_string());
+        extra.insert("bucket".to_string(), "ordinary-bucket".to_string());
+        let config = ProviderConfig {
+            name: "fixture".to_string(),
+            provider_type: ProviderType::S3,
+            host: "127.0.0.1".to_string(),
+            port: Some(9000),
+            username: Some("user".to_string()),
+            password: Some("fixture-pw-9911".to_string()),
+            initial_path: None,
+            extra,
+        };
+        let values = config_secret_values(&config);
+        let clean = redact_secret_values(
+            "echo fixture-pw-9911, session-value-77, ordinary-bucket",
+            &values,
+        );
+        assert_eq!(clean, "echo [REDACTED], [REDACTED], ordinary-bucket");
+    }
+
+    /// CodeRabbit on #1794: Google Drive cuts what the server said to 200
+    /// characters before anyone compares it with the token.
+    #[test]
+    fn a_token_the_provider_cut_in_half_is_not_shown() {
+        let token = "opaque-token-0123456789".repeat(4);
+        let secrets = [token.clone()];
+        for shown in [8, 60] {
+            let body = format!("{} {token}", "a".repeat(200 - shown));
+            let cut = sanitize_api_error(&body);
+            assert!(cut.contains(&token[..8]), "setup: {cut}");
+            let error = format!("About failed 500: {cut} [retry]");
+            let clean = redact_secret_values(&error, &secrets);
+            assert!(clean.ends_with(" [REDACTED]... [retry]"), "{clean}");
+            assert!(!clean.contains("opaque"), "{clean}");
+        }
+        let text = "opaque... reading the folder...";
+        assert_eq!(redact_secret_values(text, &secrets), text);
     }
 }
 

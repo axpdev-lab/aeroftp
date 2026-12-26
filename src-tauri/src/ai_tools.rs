@@ -2230,10 +2230,20 @@ pub(crate) async fn create_temp_provider_expecting(
         user_id,
     };
     if let Some(mut provider) = crate::profile_auth::provider_for_profile(&scope, profile).await? {
-        provider
-            .connect()
-            .await
-            .map_err(|e| format!("Connection to '{}' failed: {}", server.name, e))?;
+        let before = crate::profile_auth::saved_sign_in_secrets(&scope, profile).ok();
+        if let Err(e) = provider.connect().await {
+            // It signs in on its own, but the profile can have a password too.
+            let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile);
+            let secrets = secrets.and_then(|mut secrets| {
+                let password = scope.read_profile(&server.id, &format!("server_{}", server.id))?;
+                secrets.extend(password);
+                Ok(secrets)
+            });
+            let secrets = crate::mcp::pool::with_renewed_secrets(before, secrets);
+            let clean =
+                crate::providers::redact_connection_secrets(&e.to_string(), secrets.as_deref());
+            return Err(format!("Connection to '{}' failed: {clean}", server.name));
+        }
         return crate::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
             provider, profile, &scope,
         )
@@ -2318,7 +2328,12 @@ pub(crate) async fn create_temp_provider_expecting(
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connect_result = provider.connect().await;
+    let connect_result = provider.connect().await.map_err(|e| {
+        crate::providers::redact_secret_values(
+            &e.to_string(),
+            &crate::providers::config_secret_values(&provider_config),
+        )
+    });
     provider_config.zeroize_password();
     let provider = connect_result
         .map(|()| provider)

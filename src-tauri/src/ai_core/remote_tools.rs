@@ -4273,6 +4273,9 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     }
 
     let mut hash_errors: u32 = 0;
+    // Left out for their size, not for an error: too large, or empty where
+    // similarity needs content.
+    let mut skipped: u32 = 0;
     let mut duplicate_groups: Vec<Vec<(String, u64, Option<String>)>> = Vec::new();
     let mut total_duplicates: u32 = 0;
     let mut wasted_bytes: u64 = 0;
@@ -4301,7 +4304,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
 
         for (orig_path, sz, mtime) in &files {
             if *sz == 0 || *sz > MAX_DEDUPE_FILE_BYTES {
-                hash_errors += 1;
+                skipped += 1;
                 continue;
             }
             let p = std::path::Path::new(orig_path);
@@ -4385,7 +4388,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         for (size, candidates) in candidate_groups {
             if size > MAX_DEDUPE_FILE_BYTES {
                 // Skip oversize files: would blow the agent memory budget.
-                hash_errors += candidates.len() as u32;
+                skipped += candidates.len() as u32;
                 continue;
             }
             let mut hash_map: std::collections::HashMap<
@@ -4485,6 +4488,7 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         "scanned": files.len(),
         "scan_errors": scan_errors,
         "hash_errors": hash_errors,
+        "skipped": skipped,
         "groups": groups_json,
         "duplicates_found": total_duplicates,
         "wasted_bytes": wasted_bytes,
@@ -8352,6 +8356,40 @@ mod tests {
         let report = dedupe(&ctx, &args).await.expect("dedupe runs");
         assert_eq!(report["duplicates_found"], 1, "{report}");
         assert_eq!(backend.deleted.lock().unwrap().len(), 1, "{report}");
+    }
+
+    /// A file left out for its size is not a failure: AeroAgent stops a plan
+    /// on `hash_errors`, and one empty file was enough to count as one.
+    #[tokio::test]
+    async fn dedupe_counts_a_file_left_out_for_its_size_apart_from_an_error() {
+        let big = MAX_DEDUPE_FILE_BYTES + 1;
+        for (similarity, size, errors) in [
+            ("exact", big, 0),
+            ("non-identical", big, 0),
+            ("non-identical", 0, 0),
+            // Files that should be read and cannot: the download is missing.
+            ("exact", 4, 2),
+            ("non-identical", 4, 2),
+        ] {
+            let tree = std::collections::HashMap::from([(
+                "/root".to_string(),
+                vec![
+                    entry("/root/a.txt", false, size),
+                    entry("/root/b.txt", false, size),
+                ],
+            )]);
+            let backend = Arc::new(FakeBackend {
+                tree,
+                downloads: std::collections::HashMap::new(),
+                ..FakeBackend::sample()
+            });
+            let ctx = test_ctx(Arc::clone(&backend));
+            let args = json!({"server": "srv", "path": "/root", "similarity": similarity});
+            let report = dedupe(&ctx, &args).await.expect("dedupe runs");
+            let case = format!("{similarity}, {size} bytes: {report}");
+            assert_eq!(report["hash_errors"], errors, "{case}");
+            assert_eq!(report["skipped"], 2 - errors, "{case}");
+        }
     }
 
     /// The same two listings sent cleanup through the same orphan once per

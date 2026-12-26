@@ -66,6 +66,18 @@ pub(crate) fn truncate_safe(s: &str, max_bytes: usize) -> &str {
 /// password, so the scheme is not enough): see `authorization_redaction`.
 /// Those rules come first, so `Authorization: Bearer sk-...` is one marker.
 pub fn sanitize_error_message(msg: &str) -> String {
+    sanitize_around(msg, |_| Vec::new())
+}
+
+/// [`sanitize_error_message`] for a text that can hold secrets no pattern can
+/// find, whose places `known` gives. They have to go after this, because one can
+/// be part of a label (`api-key` in `x-api-key: ...`) and without the label the
+/// credential behind it would stay. What a rule takes out grows to the whole of
+/// each secret it touches, so none is left cut in half.
+pub(crate) fn sanitize_around(
+    msg: &str,
+    known: impl Fn(&str) -> Vec<std::ops::Range<usize>>,
+) -> String {
     static RULES: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
         [
             (
@@ -83,6 +95,10 @@ pub fn sanitize_error_message(msg: &str) -> String {
             (r"nvapi-[A-Za-z0-9_\-]{20,}", "[REDACTED]"),  // NVIDIA API keys
             (r"xai-[A-Za-z0-9_\-]{20,}", "[REDACTED]"),    // xAI API keys
             (r"nt_live_[A-Za-z0-9_\-]{20,}", "[REDACTED]"), // Neon AI Gateway tokens
+            (
+                r"\b(?:gh[oprsu]|github_pat)_[A-Za-z0-9._\-]{20,}",
+                "[REDACTED]",
+            ), // GitHub tokens
             (r"(?i)Bearer\s+[A-Za-z0-9._\-/+=]{20,}", "[REDACTED]"), // Bearer tokens in error bodies
             (r"(?i)x-api-key:\s*\S+", "[REDACTED]"),                 // x-api-key header reflections
         ]
@@ -98,38 +114,95 @@ pub fn sanitize_error_message(msg: &str) -> String {
 
     let mut result = msg.to_string();
     for (re, replacement) in RULES.iter() {
-        result = re.replace_all(&result, *replacement).into_owned();
+        // In order and apart, so that a match is compared only with those near it:
+        // a provider can repeat a key thousands of times.
+        let mut found = known(&result);
+        found.sort_unstable_by_key(|place| (place.start, place.end));
+        let mut places: Vec<std::ops::Range<usize>> = Vec::with_capacity(found.len());
+        for place in found {
+            match places.last_mut() {
+                Some(last) if place.start < last.end => last.end = last.end.max(place.end),
+                _ => places.push(place),
+            }
+        }
+        let mut near = 0;
+        let (mut clean, mut done) = (String::new(), 0);
+        for found in re.captures_iter(&result) {
+            let whole = found.get(0).expect("a match has a whole").range();
+            let mut taken = whole.clone();
+            while places
+                .get(near)
+                .is_some_and(|place| place.end <= whole.start)
+            {
+                near += 1;
+            }
+            for place in places[near..]
+                .iter()
+                .take_while(|place| place.start < whole.end)
+            {
+                taken = taken.start.min(place.start)..taken.end.max(place.end);
+            }
+            // In what the match before it took.
+            if taken.start >= done {
+                clean.push_str(&result[done..taken.start]);
+                found.expand(replacement, &mut clean);
+            }
+            done = done.max(taken.end);
+        }
+        clean.push_str(&result[done..]);
+        result = clean;
     }
     result
 }
 
+/// Shown in place of an error that has a short key in it.
+const SHORT_KEY_IN_ERROR: &str = "the error text is not shown because it may contain the API key. Only a key of 8 or more characters can be cut out of it.";
+
 /// The start of a provider's error text, without the key that was sent to it:
-/// some keys have no prefix a pattern could find, and a provider can repeat what
-/// it received. The scrub comes before the cut, because a key cut in half no
-/// longer looks like one. A key of fewer than eight characters is made up (the
-/// app sends `ollama`, a local server takes anything), and its letters are in
-/// ordinary words and in the HTTP status.
+/// some keys have no prefix a pattern could find, and a provider can repeat
+/// what it received. The scrub comes before the cut, because a key cut in half
+/// no longer looks like one, and before the key, which can be in a label it
+/// reads. The letters of a key of fewer than eight characters can be in
+/// ordinary words, and marking them would show it: the text that has them is
+/// left out, but for the HTTP status. `ollama` is no key: the app sends it
+/// where none is needed.
 pub(crate) fn provider_error_text(text: &str, key: Option<&str>, max_bytes: usize) -> String {
     let mut text = text.to_string();
     let key = key.map(str::trim);
-    if let Some(key) = key.filter(|key| key.chars().count() >= 8) {
-        // As sent, as JSON may escape it, and as a URL carries it.
-        for form in [
-            key.to_string(),
-            key.replace('/', "\\/"),
-            urlencoding::encode(key).into_owned(),
-        ] {
-            text = text.replace(&form, "[REDACTED]");
+    if let Some(key) = key.filter(|key| !key.is_empty() && *key != "ollama") {
+        // As sent, also with any of its characters as a URL carries them, and as
+        // JSON may escape it.
+        let forms = [key.to_string(), key.replace('/', "\\/")];
+        if key.chars().count() >= 8 {
+            text = crate::providers::redact_secret_values(&text, &forms);
+        } else if crate::providers::contains_any_spelling(&text, &forms) {
+            text = match leading_http_status(&text) {
+                Some(status) => format!("HTTP {status}: {SHORT_KEY_IN_ERROR}"),
+                None => SHORT_KEY_IN_ERROR.to_string(),
+            };
         }
     }
     truncate_safe(&sanitize_error_message(&text), max_bytes).to_string()
+}
+
+/// The status an error of this module starts with, as `HTTP 401 ...` or
+/// `[401 ...]`. Only the number is read: what follows can be the provider's.
+fn leading_http_status(error: &str) -> Option<reqwest::StatusCode> {
+    let error = error.strip_prefix("API error: ").unwrap_or(error);
+    let status = error
+        .strip_prefix("HTTP ")
+        .or_else(|| error.strip_prefix('['))?;
+    let status: u16 = status.get(..3)?.parse().ok()?;
+    (100..600)
+        .contains(&status)
+        .then(|| reqwest::StatusCode::from_u16(status).ok())?
 }
 
 /// Whether a server refused the sign-in. Its own words can then repeat the
 /// password (`530 Login incorrect: hunter2`), where no pattern can tell it from
 /// the rest. The app asks the same in `signInRefused`
 /// (`src/components/DevTools/aiChatToolOutcome.ts`): change both.
-fn sign_in_refused(reason: &str) -> bool {
+pub(crate) fn sign_in_refused(reason: &str) -> bool {
     static REFUSALS: LazyLock<regex::RegexSet> = LazyLock::new(|| {
         regex::RegexSet::new([
             r"(?i)(?:authentication|log-?in|sign-?in) (?:failed|incorrect|rejected|refused)|AuthenticationFailed",
@@ -669,7 +742,6 @@ mod gemini {
     pub struct GeminiCandidate {
         pub content: GeminiContentResponse,
         #[serde(rename = "finishReason")]
-        #[allow(dead_code)]
         pub finish_reason: Option<String>,
     }
 
@@ -833,7 +905,7 @@ mod gemini {
             tokens_used: total_tokens,
             input_tokens,
             output_tokens,
-            finish_reason: None,
+            finish_reason: candidate.finish_reason,
             tool_calls,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
@@ -896,6 +968,7 @@ mod openai_compat {
 
     #[derive(Deserialize)]
     pub struct OpenAIToolCallResponse {
+        #[serde(default)]
         pub id: String,
         pub function: OpenAIFunctionCallResponse,
     }
@@ -903,7 +976,8 @@ mod openai_compat {
     #[derive(Deserialize)]
     pub struct OpenAIFunctionCallResponse {
         pub name: String,
-        pub arguments: String,
+        #[serde(default)]
+        pub arguments: serde_json::Value,
     }
 
     #[derive(Deserialize)]
@@ -1096,13 +1170,20 @@ mod openai_compat {
             )));
         }
 
-        let openai_response: OpenAIResponse = serde_json::from_str(&body).map_err(|e| {
+        let unreadable = |e: serde_json::Error| {
             AIError::InvalidResponse(format!(
                 "JSON parse error: {}: body: {}",
                 e,
                 provider_error_text(&body, request.api_key.as_deref(), 200)
             ))
-        })?;
+        };
+        let mut whole: serde_json::Value = serde_json::from_str(&body).map_err(unreadable)?;
+        // A call that says nothing lacks the fields the others must have.
+        let calls = whole.pointer_mut("/choices/0/message/tool_calls");
+        if let Some(calls) = calls.and_then(serde_json::Value::as_array_mut) {
+            calls.retain(|call| !crate::ai_native::empty_call(call));
+        }
+        let openai_response = OpenAIResponse::deserialize(&whole).map_err(unreadable)?;
 
         if let Some(error) = openai_response.error {
             return Err(AIError::Api(error.message));
@@ -1114,14 +1195,15 @@ mod openai_compat {
             .ok_or_else(|| AIError::InvalidResponse("No choices in response".to_string()))?;
 
         // Parse native tool calls if present
-        let tool_calls = choice
+        let mut tool_calls = choice
             .message
             .tool_calls
             .map(|calls| {
                 calls
                     .into_iter()
                     .map(|call| {
-                        let (name, raw) = (call.function.name, call.function.arguments);
+                        let (name, sent) = (call.function.name, call.function.arguments);
+                        let raw = crate::ai_native::arguments_text(&name, "", &sent)?;
                         crate::ai_native::whole_arguments(&name, &raw).map(|arguments| AIToolCall {
                             id: call.id,
                             name,
@@ -1132,9 +1214,11 @@ mod openai_compat {
             })
             .transpose()
             .map_err(AIError::InvalidResponse)?;
+        let mut turn = crate::ai_native::ChatTurn::default();
+        turn.add_whole(&whole["choices"][0]["message"]);
 
         Ok(AIResponse {
-            native_turn: None,
+            native_turn: turn.finish(request, tool_calls.as_mut()),
             content: choice.message.content.unwrap_or_default(),
             model: request.model.clone(),
             tokens_used: openai_response.usage.as_ref().and_then(|u| u.total_tokens),
@@ -1307,7 +1391,13 @@ mod anthropic {
             .send()
             .await?;
 
-        let anthropic_response: AnthropicResponse = response.json().await?;
+        let mut whole: serde_json::Value = response.json().await?;
+        let blocks = whole["content"].as_array_mut().into_iter().flatten();
+        for block in blocks.filter(|block| block["type"] == "tool_use") {
+            crate::ai_native::claude_input(block, "").map_err(AIError::InvalidResponse)?;
+        }
+        let anthropic_response = AnthropicResponse::deserialize(&whole)
+            .map_err(|e| AIError::InvalidResponse(format!("JSON parse error: {e}")))?;
 
         if let Some(error) = anthropic_response.error {
             return Err(AIError::Api(error.message));
@@ -1370,8 +1460,13 @@ mod anthropic {
             _ => None,
         };
 
+        let native_turn = match whole["content"].take() {
+            serde_json::Value::Array(blocks) => crate::ai_native::claude_turn(request, blocks),
+            _ => None,
+        };
+
         Ok(AIResponse {
-            native_turn: None,
+            native_turn,
             content,
             model: request.model.clone(),
             tokens_used: total,
@@ -1528,6 +1623,19 @@ pub async fn call_ai(request: AIRequest) -> Result<AIResponse, AIError> {
 }
 
 async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
+    let mut answer = call_adapter(&mut request).await?;
+    let cut = crate::ai_native::cut_short(answer.finish_reason.as_deref());
+    answer.tool_calls =
+        crate::ai_native::uncut_calls(cut, answer.tool_calls).map_err(AIError::InvalidResponse)?;
+    crate::ai_native::fits_history(
+        &request,
+        answer.native_turn.as_ref(),
+        answer.tool_calls.as_ref(),
+    )?;
+    Ok(answer)
+}
+
+async fn call_adapter(request: &mut AIRequest) -> Result<AIResponse, AIError> {
     // Clamp top_p to [0.0, 1.0], top_k to [1, 500], and thinking_budget to [0, 128000]
     request.top_p = request.top_p.map(|v| v.clamp(0.0, 1.0));
     request.top_k = request.top_k.map(|v| v.clamp(1, 500));
@@ -1535,21 +1643,21 @@ async fn call_provider(mut request: AIRequest) -> Result<AIResponse, AIError> {
 
     validate_provider_endpoint(&request.provider_type, &request.base_url)?;
     request.base_url = provider_base_url(&request.provider_type, &request.base_url);
-    crate::ai_native::validate_history(&request)?;
+    crate::ai_native::validate_history(request)?;
     let client = &*AI_REPLY_CLIENT;
-    if crate::ai_native::modern_anthropic(&request) || crate::ai_native::modern_chat(&request) {
-        return crate::ai_native::call(client, &request).await;
+    if crate::ai_native::modern_anthropic(request) || crate::ai_native::modern_chat(request) {
+        return crate::ai_native::call(client, request).await;
     }
 
     match request.provider_type {
-        AIProviderType::Google => gemini::call(client, &request).await,
-        AIProviderType::Anthropic => anthropic::call(client, &request).await,
+        AIProviderType::Google => gemini::call(client, request).await,
+        AIProviderType::Anthropic => anthropic::call(client, request).await,
         AIProviderType::OpenAI if request.use_responses_api.unwrap_or(false) => {
-            crate::openai_responses::call(client, &request).await
+            crate::openai_responses::call(client, request).await
         }
-        AIProviderType::Ollama => crate::ai_ollama::call(client, &request).await,
+        AIProviderType::Ollama => crate::ai_ollama::call(client, request).await,
         // OpenAI-compatible providers: OpenAI, xAI, OpenRouter, Kimi, Qwen, DeepSeek, Custom
-        _ => openai_compat::call(client, &request, "/chat/completions").await,
+        _ => openai_compat::call(client, request, "/chat/completions").await,
     }
 }
 
@@ -2019,12 +2127,15 @@ mod api_key_tests {
             concat!("nt_live_", "Fake0fake_Fake1fake_Fake2fake_Fake3fake"),
             "nvapi-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z_-Ab3dEf6hIj9kLm2nOp5",
             "xai-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z",
+            // The token of a GitHub App is made for the connection and kept nowhere.
+            concat!("ghs_", "Fake0fakeFake1fakeFake2fakeFake3fake"),
+            concat!("github_pat_", "Fake0fake_Fake1fake_Fake2fake"),
         ] {
             let message = sanitize_error_message(&format!("401: invalid key {key} for this model"));
             assert_eq!(message, "401: invalid key [REDACTED] for this model");
         }
         // Model names that merely start the same way are not keys.
-        let names = "model xai-grok-4.7 on nvapi-docs";
+        let names = "model xai-grok-4.7 on nvapi-docs, branch ghs_notes";
         assert_eq!(sanitize_error_message(names), names);
     }
 
