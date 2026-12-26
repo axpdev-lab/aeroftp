@@ -39723,6 +39723,19 @@ fn vault_value(
     }
 }
 
+/// The pCloud region the user chose for a profile. The default `us` is not a
+/// choice: a sign-in tries both hosts, so a profile left on it can hold an
+/// account of the other, and the region exported beside its token then knows
+/// better.
+fn chosen_pcloud_region(options: Option<&serde_json::Value>) -> Option<&str> {
+    let options = options?;
+    ["pcloudRegion", "region"]
+        .iter()
+        .find_map(|key| options.get(key)?.as_str())
+        .map(str::trim)
+        .filter(|region| !region.is_empty() && *region != "us")
+}
+
 /// The per-profile secrets of `servers`, the profiles the import stores: each
 /// one's credential and the `provider_secrets` kept under its id, under the same
 /// vault keys the connect paths read. A secret whose protocol gives it no key, or
@@ -39773,15 +39786,16 @@ pub(crate) fn import_secret_writes(
             if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
                 // pCloud: a file written before the region was recorded with
                 // the token carries it beside. It goes into this token, never
-                // where the other accounts read theirs. Whatever the profile
-                // says: a sign-in tries both hosts and that value names the one
-                // that answered, and every connection reads it before the
-                // profile's (`pcloud_connect_region`).
-                let oauth_json = match (&secrets.oauth_region, protocol.as_str()) {
-                    (Some(region), "pcloud") => {
-                        providers::oauth2::token_json_with_region(oauth_json, region)
-                    }
-                    _ => oauth_json.clone(),
+                // where the other accounts read theirs.
+                let beside = if protocol == "pcloud" {
+                    chosen_pcloud_region(server.options.as_ref())
+                        .or(secrets.oauth_region.as_deref())
+                } else {
+                    None
+                };
+                let oauth_json = match beside {
+                    Some(region) => providers::oauth2::token_json_with_region(oauth_json, region),
+                    None => oauth_json.clone(),
                 };
                 writes.push(SecretWrite::new(
                     providers::oauth2::oauth_token_key(slug, id),

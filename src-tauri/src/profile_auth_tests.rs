@@ -2771,8 +2771,8 @@ fn a_pcloud_export_and_import_keep_the_region_of_the_token() {
 
         // The file names the token's region, and a file from before it was
         // recorded puts the one beside it into the token, also when the
-        // profile names the other: the sign-in may have been answered by the
-        // host the profile does not say.
+        // profile is on the default: the sign-in may have been answered by the
+        // other host.
         let server = crate::profile_export::ServerProfileExport {
             id: "mine".into(),
             name: "pcloud".into(),
@@ -2795,6 +2795,29 @@ fn a_pcloud_export_and_import_keep_the_region_of_the_token() {
             assert_eq!(
                 oauth2::token_json_region(&write.value).as_deref(),
                 Some("eu")
+            );
+        }
+
+        // A region the profile chose wins over the one beside an old token,
+        // which another account may have written: the CLI already connects
+        // there, and the app does too once the token names it.
+        for option in ["pcloudRegion", "region"] {
+            let chosen = crate::profile_export::ServerProfileExport {
+                options: Some(json!({option: "eu"})),
+                ..server.clone()
+            };
+            let mut beside = secrets.clone();
+            beside.oauth = Some(old.to_string());
+            beside.oauth_region = Some("us".into());
+            let writes = crate::import_secret_writes(
+                &[chosen],
+                &std::collections::HashMap::from([("mine".to_string(), beside)]),
+            );
+            let write = writes.iter().find(|write| write.key == key).unwrap();
+            assert_eq!(
+                oauth2::token_json_region(&write.value).as_deref(),
+                Some("eu"),
+                "{option}"
             );
         }
 
