@@ -5787,7 +5787,10 @@ impl FtpProvider {
                         tracing::debug!("FTP MFMT failed (non-fatal): {}", ftp_error_text(&e))
                     }
                     Err(_) => {
+                        // The next command, whichever it is, redials to the
+                        // folder this session was in.
                         self.stream = None;
+                        self.abandoned_command.store(true, Ordering::Relaxed);
                         tracing::debug!("FTP MFMT timed out (non-fatal)");
                     }
                 }

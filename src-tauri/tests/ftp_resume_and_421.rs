@@ -332,7 +332,8 @@ async fn silent_mfmt_finishes_and_the_next_command_redials() {
     .await
     .unwrap()
     .unwrap();
-    provider.size("/resume.bin").await.unwrap();
+    // A command that only talks to the session, as a listing after an upload.
+    provider.pwd().await.unwrap();
     let commands = server.commands.lock().unwrap();
     assert!(commands.iter().any(|c| c.starts_with("MFMT ")));
     assert_eq!(

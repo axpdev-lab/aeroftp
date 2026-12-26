@@ -190,6 +190,9 @@ describe('a tab whose folder was deleted meanwhile', () => {
     it('does not interpret FTP access refusals as absence', () => {
         expect(isFolderGone('Failed to change directory: Invalid path: FTP status 550: access to the folder is denied (while opening /x)')).toBe(false);
         expect(isFolderGone('FTP status 550')).toBe(false);
+        // What a silent reconnect at a missing start folder says.
+        expect(isFolderGone("Failed to reconnect: Invalid path: the start folder '/gone' could not be opened: FTP status 550")).toBe(true);
+        expect(isFolderGone('Failed to reconnect: Invalid path: FTP status 550: access to the folder is denied (while opening /x)')).toBe(false);
     });
 
     it('opens the login folder, and names it, when the profile has no start folder', async () => {

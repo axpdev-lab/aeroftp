@@ -13,7 +13,7 @@ import { profileStartAndScope, providerRootsAtInitialPath } from './legacyStartF
  * those. Only the beginning is read, because a path can contain error text.
  */
 export const isFolderGone = (error: unknown): boolean =>
-    /^(?:(?:failed to (?:list files|change directory)(?: after reconnect)?|connection failed): )*(?:path not found: |invalid path: (?!FTP status 550: access to the folder is denied))/i.test(String((error as { message?: unknown })?.message ?? error ?? ''));
+    /^(?:(?:failed to (?:list files|change directory|reconnect)(?: after reconnect)?|connection failed): )*(?:path not found: |invalid path: (?!FTP status 550: access to the folder is denied))/i.test(String((error as { message?: unknown })?.message ?? error ?? ''));
 
 /** The start folder a tab goes back to: the saved profile's as it is now, else the one the tab was opened with. */
 export const tabStartFolder = (
