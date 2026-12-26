@@ -6758,12 +6758,25 @@ impl HttpResume {
         (offset > 0).then(|| format!("bytes={}-", offset - 1))
     }
 
-    /// Judge `response`, the answer to a request with [`Self::range`], and
-    /// write it. `what` names the file in a not-found error.
+    /// [`Self::accept_sized`] of a file whose size is not known.
+    #[cfg(test)]
     async fn accept(
         self,
         response: reqwest::Response,
         what: &str,
+        on_progress: &mut ProgressCallback,
+    ) -> Result<HttpResumeStep, ProviderError> {
+        self.accept_sized(response, what, None, on_progress).await
+    }
+
+    /// Judge `response`, the answer to a request with [`Self::range`], and
+    /// write it. `what` names the file in a not-found error. A whole file sent
+    /// without its length must hold `listed` bytes, when the caller knows them.
+    async fn accept_sized(
+        self,
+        response: reqwest::Response,
+        what: &str,
+        listed: Option<u64>,
         on_progress: &mut ProgressCallback,
     ) -> Result<HttpResumeStep, ProviderError> {
         use reqwest::StatusCode;
@@ -6817,7 +6830,7 @@ impl HttpResume {
                 if let Some(answer) = answer.as_ref() {
                     part.record_source(answer).await;
                 }
-                let total = response.content_length();
+                let total = response.content_length().or(listed);
                 if let Err(error) =
                     stream_answer_to_part(response, &mut part, total, None, on_progress).await
                 {
@@ -6910,6 +6923,24 @@ where
     S: Fn(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
 {
+    resume_http_download_sized(local_path, what, source, None, send, on_progress).await
+}
+
+/// [`resume_http_download`] of a file the server lists with `listed` bytes: an
+/// answer that does not give its length and ends at another size is an error,
+/// not the file.
+pub async fn resume_http_download_sized<S, Fut>(
+    local_path: &str,
+    what: &str,
+    source: &atomic_write::ResumeSource,
+    listed: Option<u64>,
+    send: S,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), ProviderError>
+where
+    S: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
+{
     let mut on_progress = on_progress;
     let mut download = HttpResume::open(local_path, source).await?;
     loop {
@@ -6918,7 +6949,10 @@ where
             Ok(response) => response,
             Err(error) => return keep_failed_download(download.part, error).await,
         };
-        match download.accept(response, what, &mut on_progress).await? {
+        match download
+            .accept_sized(response, what, listed, &mut on_progress)
+            .await?
+        {
             HttpResumeStep::Done => return Ok(()),
             HttpResumeStep::StartOver(next) if resuming => download = *next,
             HttpResumeStep::StartOver(_) => {

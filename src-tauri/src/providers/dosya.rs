@@ -3386,10 +3386,11 @@ impl StorageProvider for DosyaProvider {
                     report(done, total);
                 }) as Box<dyn Fn(u64, u64) + Send>
             });
-            let result = super::resume_http_download(
+            let result = super::resume_http_download_sized(
                 local_path,
                 local_path,
                 &source,
+                Some(listed),
                 |range| {
                     // The presigned URL alone: no key, no workspace hint.
                     let mut req = self.client.get(url.clone());
@@ -3402,7 +3403,9 @@ impl StorageProvider for DosyaProvider {
                             ProviderError::NetworkError(e.without_url().to_string())
                         })?;
                         // The whole file or the rest of it: both give the
-                        // size of the whole, which must be the listed one.
+                        // size of the whole, which must be the listed one. A
+                        // whole file sent without its length is counted as it
+                        // is written.
                         let whole =
                             matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT)
                                 .then(|| {
@@ -4576,6 +4579,8 @@ mod tests {
         /// The storage holds only this many bytes of every file, and answers
         /// as if they were the whole of it.
         storage_cut: Option<usize>,
+        /// The storage does not give the length of what it sends.
+        storage_chunked: bool,
         /// The array left out of listing, tree and search answers.
         omit_array: Option<&'static str>,
     }
@@ -5135,6 +5140,11 @@ mod tests {
                 data[start..=end].to_vec(),
             )
                 .into_response();
+        }
+        if fs.storage_chunked {
+            let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(data)]);
+            let body = axum::body::Body::from_stream(sent);
+            return (AxStatus::OK, [("etag", tag)], body).into_response();
         }
         (AxStatus::OK, [("etag", tag)], data).into_response()
     }
@@ -9058,7 +9068,8 @@ mod tests {
     }
 
     /// The storage sends fewer bytes than Dosya lists, in an answer that
-    /// agrees with itself: nothing is saved, and the local file stays.
+    /// agrees with itself, with its length or without: nothing is saved, and
+    /// the local file stays.
     #[tokio::test]
     async fn a_download_shorter_than_the_listed_size_replaces_nothing() {
         let (state, mut provider) = connected().await;
@@ -9066,8 +9077,12 @@ mod tests {
         state.lock().unwrap().files[0].versions = vec![(7, b"seven bytes".to_vec())];
         state.lock().unwrap().storage_cut = Some(5);
         let dir = tempfile::tempdir().unwrap();
-        for how in ["download", "resume", "version", "memory"] {
-            let out = dir.path().join(how);
+        for (how, chunked) in ["download", "resume", "version", "memory"]
+            .into_iter()
+            .flat_map(|how| [(how, false), (how, true)])
+        {
+            state.lock().unwrap().storage_chunked = chunked;
+            let out = dir.path().join(format!("{how}-{chunked}"));
             std::fs::write(&out, b"kept").unwrap();
             let out_path = out.to_str().unwrap();
             let refused = match how {
@@ -9082,10 +9097,14 @@ mod tests {
             };
             assert!(
                 matches!(refused, Err(ProviderError::TransferFailed(ref m))
-                    if m.contains("lists 11 bytes")),
-                "{how}: {refused:?}"
+                    if m.contains("lists 11 bytes") || m.contains("ended at 5 of 11 bytes")),
+                "{how}, chunked {chunked}: {refused:?}"
             );
-            assert_eq!(std::fs::read(&out).unwrap(), b"kept", "{how}");
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                b"kept",
+                "{how}, chunked {chunked}"
+            );
         }
     }
 
