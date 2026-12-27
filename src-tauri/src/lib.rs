@@ -5535,7 +5535,7 @@ async fn list_files(
     let mut ftp_manager = state.ftp_manager.lock().await;
 
     let files = ftp_manager
-        .list_files()
+        .list_files_for_display()
         .await
         .map_err(|e| format!("Failed to list files: {}", e))?;
 
@@ -5563,7 +5563,7 @@ async fn change_directory(
         .map_err(|e| format!("Failed to change directory: {}", e))?;
 
     let files = ftp_manager
-        .list_files()
+        .list_files_for_display()
         .await
         .map_err(|e| format!("Failed to list files: {}", e))?;
 
@@ -7781,16 +7781,23 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
             }
 
             if ftp_manager.change_dir(remote_dir).await.is_ok() {
-                if let Ok(entries) = ftp_manager.list_files().await {
-                    for entry in entries {
-                        if !entry.is_dir {
-                            let remote_file_path =
-                                format!("{}/{}", remote_dir.trim_end_matches('/'), entry.name);
-                            let modified_dt =
-                                entry.modified.as_deref().and_then(parse_remote_datetime);
-                            remote_index
-                                .insert(remote_file_path, (entry.size.unwrap_or(0), modified_dt));
-                        }
+                let entries = match ftp_manager.list_files().await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        ftp_manager
+                            .return_to_folder(&saved_path)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        return Err(error.to_string());
+                    }
+                };
+                for entry in entries {
+                    if !entry.is_dir {
+                        let remote_file_path =
+                            format!("{}/{}", remote_dir.trim_end_matches('/'), entry.name);
+                        let modified_dt = entry.modified.as_deref().and_then(parse_remote_datetime);
+                        remote_index
+                            .insert(remote_file_path, (entry.size.unwrap_or(0), modified_dt));
                     }
                 }
             }
@@ -8911,10 +8918,7 @@ async fn collect_ftp_delete_tree(
                 continue;
             }
 
-            let files = match ftp_manager.list_files().await {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
+            let files = ftp_manager.list_files().await.map_err(|e| e.to_string())?;
 
             for file in files {
                 let file_path = format!("{}/{}", current_dir, file.name);

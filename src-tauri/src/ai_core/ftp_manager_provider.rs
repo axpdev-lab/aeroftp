@@ -57,13 +57,23 @@ impl FtpManagerProvider {
         path: &str,
         include_hidden: bool,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
+        self.read_folder(path, include_hidden, false).await
+    }
+
+    async fn read_folder(
+        &mut self,
+        path: &str,
+        include_hidden: bool,
+        display: bool,
+    ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let previous = self.0.current_path();
         self.0.change_dir(path).await.map_err(failed)?;
-        let listed = self
-            .0
-            .list_files_for_probe(include_hidden)
-            .await
-            .map_err(failed);
+        let listed = if display {
+            self.0.list_files_for_display().await
+        } else {
+            self.0.list_files_for_probe(include_hidden).await
+        }
+        .map_err(failed);
         self.0.return_to_folder(&previous).await.map_err(failed)?;
         Ok(listed?
             .into_iter()
@@ -146,6 +156,10 @@ impl StorageProvider for FtpManagerProvider {
                 }
             }
         }
+    }
+
+    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        self.read_folder(path, false, true).await
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {

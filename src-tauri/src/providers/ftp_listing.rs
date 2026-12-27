@@ -160,21 +160,8 @@ fn mark_size_unreadable(entry: &mut RemoteEntry, size_read: bool) {
 
 /// Why a line produced no entry.
 ///
-/// The distinction between the last two is the whole point. A server's listing
-/// carries lines that are not entries and never were (the `total 12` header of
-/// `ls`, the `path:` headers of a recursive listing, the `.` and `..` rows),
-/// and it can also carry a row we simply could not read. Today both vanish
-/// identically: `parse_listing` returns `None` and both callers drop it, so a
-/// server whose dialect we do not understand produces a short listing and no
-/// signal at all. That is the same shape as a missing directory listing as an
-/// empty one, one level down.
-///
-/// Reporting both would be as bad in the other direction: every `total 12` and
-/// every `.` would become a warning, and a recursive listing would turn into a
-/// wall of noise about lines that are not entries. So there are two outcomes,
-/// and the classification lives here rather than in each caller, because
-/// leaving each caller to filter for itself is exactly what the shared module
-/// was extracted to stop.
+/// Skip structural lines. A lost entry makes a scan incomplete even if
+/// every other entry in the directory was readable.
 pub(crate) enum LineProblem {
     /// Not a listing row: skipped, not counted, not reported.
     NotARow,
@@ -184,10 +171,14 @@ pub(crate) enum LineProblem {
 
 /// Read one line, saying which of the three it was.
 pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProblem> {
+    // A long header can itself have nine words and pass the Unix parser.
+    if is_listing_header(line) {
+        return Err(LineProblem::NotARow);
+    }
     if let Some(entry) = parse_listing(line, base_path) {
         return Ok(entry);
     }
-    if is_not_a_listing_row(line) {
+    if is_dot_row(line) {
         Err(LineProblem::NotARow)
     } else {
         Err(LineProblem::Unreadable)
@@ -199,13 +190,19 @@ pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEnt
 /// Kept beside the parsers, not in the callers: the legacy caller had three
 /// hand-rolled versions of these checks and the provider had none, which is how
 /// the two sides came to disagree about what a listing contains.
-fn is_not_a_listing_row(line: &str) -> bool {
+fn is_listing_header(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if matches!(trimmed, "" | "." | "..") {
         return true;
     }
-    // `ls` writes a block-count header before the entries.
-    if trimmed.starts_with("total ") || trimmed.starts_with("Total ") {
+    // Block counts and the "Status of ..." heading seen by lftp.
+    if trimmed
+        .split_once(char::is_whitespace)
+        .is_some_and(|(key, rest)| {
+            key.eq_ignore_ascii_case("total") && rest.trim().parse::<u64>().is_ok()
+        })
+        || (trimmed.starts_with("Status of ") && trimmed.ends_with(':'))
+    {
         return true;
     }
     // A recursive listing announces each directory as `/path/to/dir:`.
@@ -229,11 +226,20 @@ fn is_not_a_listing_row(line: &str) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_dot_row(line: &str) -> bool {
+    let trimmed = line.trim();
     // The `.` and `..` rows that `LIST -a` adds. They parse as far as the name
     // and are then dropped inside the parsers, so the name has to be recovered
     // the same way the parser would have built it.
     let first = trimmed.split_whitespace().next().unwrap_or("");
-    let name_field = if is_dos_date(first) { 3 } else { 8 };
+    let name_field = if is_dos_date(first) {
+        3
+    } else {
+        unix_size_field(&trimmed.split_whitespace().take(7).collect::<Vec<_>>()) + 4
+    };
     matches!(field_tail(trimmed, name_field), Some("." | ".."))
 }
 
@@ -264,6 +270,21 @@ pub(crate) fn read_listing<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     base_path: &str,
 ) -> Listing {
+    read_rows(lines, base_path, read_listing_line)
+}
+
+pub(crate) fn read_mlsd_listing<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    base_path: &str,
+) -> Listing {
+    read_rows(lines, base_path, read_mlsd_line)
+}
+
+fn read_rows<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    base_path: &str,
+    parse: fn(&str, &str) -> Result<RemoteEntry, LineProblem>,
+) -> Listing {
     let mut out = Listing {
         entries: Vec::new(),
         unreadable: 0,
@@ -271,7 +292,7 @@ pub(crate) fn read_listing<'a>(
         unreadable_sizes: 0,
     };
     for line in lines {
-        match read_listing_line(line, base_path) {
+        match parse(line, base_path) {
             Ok(entry) => {
                 if entry.metadata.contains_key(SIZE_UNREADABLE) {
                     out.unreadable_sizes += 1;
@@ -288,6 +309,38 @@ pub(crate) fn read_listing<'a>(
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ListingUse<'a> {
+    Complete,
+    Display,
+    /// A positive match is still evidence. A missing row is not.
+    Lookup(&'a str),
+}
+
+impl Listing {
+    pub(crate) fn entries_for(
+        self,
+        purpose: ListingUse<'_>,
+        verb: &str,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        if self.unreadable > 0 {
+            warn_unreadable_rows(&self, verb);
+            // No raw server text in errors or UI warnings. A filename can
+            // contain "550" or "no such file" and change error classification.
+            let message = format!(
+                "FTP {verb}: {} unreadable row(s), listing incomplete",
+                self.unreadable
+            );
+            match purpose {
+                ListingUse::Display if !self.entries.is_empty() => super::report_warning(message),
+                ListingUse::Lookup(name) if self.entries.iter().any(|e| e.name == name) => {}
+                _ => return Err(message),
+            }
+        }
+        Ok(self.entries)
+    }
 }
 
 /// One line per listing, never one per row.
@@ -345,6 +398,28 @@ pub(crate) fn normalize_mlsd_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+// Rumpus and Stingray omit the owner and group. Require their distinctive
+// marker or repeated byte count and a month. HostedFTP also has a zero
+// link count, but keeps both owner and group.
+fn unix_size_field(parts: &[&str]) -> usize {
+    match parts {
+        [mode, "folder", "0", month, ..]
+            if mode.starts_with('d') && month_number(month).is_some() =>
+        {
+            2
+        }
+        [mode, "0", a, b, month, ..]
+            if mode.starts_with('-')
+                && a == b
+                && a.parse::<u64>().is_ok()
+                && month_number(month).is_some() =>
+        {
+            3
+        }
+        _ => 4,
+    }
+}
+
 /// Parse Unix-style listing (ls -l format)
 pub(crate) fn parse_unix_listing(
     line: &str,
@@ -352,7 +427,9 @@ pub(crate) fn parse_unix_listing(
     now: NaiveDateTime,
 ) -> Option<RemoteEntry> {
     let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 8 {
+    let size_field = unix_size_field(&parts);
+    let name_field = size_field + 4;
+    if parts.len() < name_field {
         return None;
     }
 
@@ -361,18 +438,21 @@ pub(crate) fn parse_unix_listing(
     let is_symlink = permissions.starts_with('l');
 
     // Get size (might be in different position depending on format)
-    let (size, size_read) = read_size(parts[4]);
+    let (size, size_read) = read_size(parts[size_field]);
+    let date = &parts[size_field + 1..name_field];
+    let modified = unix_list_date(date[0], date[1], date[2], now);
+    if size_field != 4 && modified.is_none() {
+        return None;
+    }
 
     // Sliced from the original line rather than rejoined from tokens, so a
     // name containing runs of spaces keeps them.
-    let name = match field_tail(line, 8) {
+    let name = match field_tail(line, name_field) {
         Some(name) => name.to_string(),
         // Only spaces after the date: a name of spaces, which begins one
         // separator after the time or the year, as `ls -l` writes the row.
         // The date has to read as one, or this is another row.
-        None if unix_list_date(parts[5], parts[6], parts[7], now).is_some() => {
-            name_of_spaces(line)?
-        }
+        None if modified.is_some() => name_of_spaces(line, name_field - 1)?,
         None => return None,
     };
 
@@ -394,19 +474,15 @@ pub(crate) fn parse_unix_listing(
 
     let path = join_remote_path(base_path, &actual_name);
 
-    // parts[5..8]: month, day, and a time (recent) or a year (older).
-    let modified = unix_list_date(parts[5], parts[6], parts[7], now)
-        .or_else(|| Some(format!("{} {} {}", parts[5], parts[6], parts[7])));
-
     let mut entry = RemoteEntry {
         name: actual_name,
         path,
         is_dir,
         size,
-        modified,
+        modified: modified.or_else(|| Some(date.join(" "))),
         permissions: Some(permissions.to_string()),
-        owner: Some(parts[2].to_string()),
-        group: Some(parts[3].to_string()),
+        owner: (size_field == 4).then(|| parts[2].to_string()),
+        group: (size_field == 4).then(|| parts[3].to_string()),
         is_symlink,
         link_target,
         mime_type: None,
@@ -420,10 +496,10 @@ pub(crate) fn parse_unix_listing(
     Some(entry)
 }
 
-/// The name of spaces that ends a Unix row after its eighth field: what follows
+/// The name of spaces that ends a Unix row after its date: what follows
 /// the one separator after the time or the year.
-fn name_of_spaces(line: &str) -> Option<String> {
-    let start = field_start(line, 7)?;
+fn name_of_spaces(line: &str, last_date_field: usize) -> Option<String> {
+    let start = field_start(line, last_date_field)?;
     let end = line[start..]
         .find(char::is_whitespace)
         .map_or(line.len(), |len| start + len);
@@ -468,7 +544,21 @@ pub(crate) fn parse_dos_listing(line: &str, base_path: &str) -> Option<RemoteEnt
         // bogus DOS file, which recursive delete then tried to DELE. The
         // dispatch now decides on `is_dos_date`, so a Unix row cannot arrive
         // here and the strict check is no longer holding that door shut.
-        let (value, read) = read_size(parts[2]);
+        let token = parts[2];
+        let (value, read) = if let Some((head, tail)) = token.split_once(',') {
+            if (1..=3).contains(&head.len())
+                && head.bytes().all(|b| b.is_ascii_digit())
+                && tail
+                    .split(',')
+                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            {
+                read_size(&token.replace(',', ""))
+            } else {
+                (0, false)
+            }
+        } else {
+            read_size(token)
+        };
         size_read = read;
         value
     };
@@ -634,19 +724,29 @@ pub(crate) fn name_as_asked(entry: &mut RemoteEntry, asked: &str) {
 /// Parse MLSD/MLST line (RFC 3659 machine-readable format)
 /// Format: "fact1=val1;fact2=val2; filename"
 pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntry> {
-    // Split on first space after semicolons to get facts and filename
-    let (facts_str, name) = line.split_once(' ')?;
+    read_mlsd_line(line, base_path).ok()
+}
+
+fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProblem> {
+    // With no facts, the initial separator is followed by a legal filename,
+    // even if that name resembles a LIST heading.
+    if !(line.starts_with([' ', '\t']) && line.len() > 1) && is_listing_header(line) {
+        return Err(LineProblem::NotARow);
+    }
+    // Some servers use a tab in place of the single RFC 3659 space.
+    let (facts_str, name) = line.split_once([' ', '\t']).unwrap_or((line, ""));
     // The name is all that follows that one space (RFC 3659 7.2), its own
     // spaces included; suppaftp hands the line without its CRLF.
     let raw_name = name;
     let name = normalize_mlsd_name(raw_name);
 
     if name == "." || name == ".." {
-        return None;
+        return Err(LineProblem::NotARow);
     }
 
     let mut is_dir = false;
     let mut is_symlink = false;
+    let mut link_target = None;
     let mut type_confirmed = false;
     let mut size: u64 = 0;
     // A file whose facts carry no size says nothing about it (RFC 3659 makes
@@ -663,15 +763,22 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
             continue;
         }
         let (key, value) = match fact.split_once('=') {
-            Some((k, v)) => (k.to_lowercase(), v),
-            None => continue,
+            Some((k, v)) if !k.is_empty() => (k.to_lowercase(), v),
+            _ => return Err(LineProblem::Unreadable),
         };
 
         match key.as_str() {
             "type" => {
                 let v_lower = value.to_lowercase();
-                is_dir = v_lower == "dir" || v_lower == "cdir" || v_lower == "pdir";
-                is_symlink = v_lower == "os.unix=symlink" || v_lower == "os.unix=slink";
+                if matches!(v_lower.as_str(), "cdir" | "pdir") {
+                    return Err(LineProblem::NotARow);
+                }
+                is_dir = v_lower == "dir";
+                // ProFTPD FactsOptions UseSlink embeds the case-sensitive target.
+                link_target = value.split_once(':')
+                    .filter(|(kind, target)| kind.eq_ignore_ascii_case("os.unix=slink") && !target.is_empty())
+                    .map(|(_, target)| target.to_string());
+                is_symlink = link_target.is_some() || v_lower == "os.unix=symlink" || v_lower == "os.unix=slink";
                 type_confirmed = is_dir || is_symlink || v_lower == "file";
             }
             "size" | "sizd" => {
@@ -679,7 +786,7 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
                 size = parsed;
                 size_read = read;
             }
-            "modify" => {
+            "modify" if value.is_ascii() => {
                 // YYYYMMDDHHMMSS[.sss] → format nicely
                 modified = Some(format_mlsd_time(value));
             }
@@ -701,11 +808,8 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
         }
     }
 
-    // Skip cdir/pdir (current/parent directory entries)
-    if facts_str.to_lowercase().contains("type=cdir")
-        || facts_str.to_lowercase().contains("type=pdir")
-    {
-        return None;
+    if raw_name.is_empty() {
+        return Err(LineProblem::Unreadable);
     }
 
     let path = join_remote_path(base_path, raw_name);
@@ -720,13 +824,13 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
         owner,
         group,
         is_symlink,
-        link_target: None,
+        link_target,
         mime_type: None,
         metadata: Default::default(),
     };
     mark_size_unreadable(&mut entry, size_read || is_dir);
     mark_type_unconfirmed(&mut entry, type_confirmed);
-    Some(entry)
+    Ok(entry)
 }
 
 /// Format MLSD timestamp (YYYYMMDDHHMMSS) to readable form.
@@ -752,6 +856,154 @@ pub(crate) fn format_mlsd_time(ts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmless_listing_lines_do_not_make_a_walk_incomplete() {
+        let list = read_listing(
+            [
+                "",
+                "  ",
+                "total 8",
+                "Total 0",
+                "TOTAL\t42",
+                "Status of /pub:",
+                "/a very long path that could look like a file:",
+                "subdir:",
+                ".",
+                "..",
+                "drwxr-xr-x 2 u g 0 May 01 2024 .",
+                "drwxr-xr-x 2 u g 0 May 01 2024 ..",
+                "2026-09-24 19:41 <DIR> ..",
+                "01-23-24 10:30AM <DIR> .",
+                "-rw-r--r-- 1 u g 3 Jan 01 2024 notes:",
+            ],
+            "/",
+        );
+        let mlsd = read_mlsd_listing(
+            [
+                "",
+                "total 0",
+                ".",
+                "..",
+                "type=dir; .",
+                "type=dir; ..",
+                "TyPe=Cdir; /pub",
+                "TYPE=pDir; /",
+                "type=cdir;",
+                "type=file;size=3;x.type=cdir; notes:",
+            ],
+            "/",
+        );
+        let names = read_mlsd_listing([" total 0", " notes:", "   "], "/");
+        assert_eq!(names.entries.len(), 3);
+        for listing in [list, mlsd] {
+            let entries = listing.entries_for(ListingUse::Complete, "FTP").unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "notes:");
+        }
+    }
+
+    #[test]
+    fn unreadable_rows_never_prove_absence() {
+        for (verb, rows) in [
+            (
+                "LIST",
+                read_listing(
+                    ["-rw-r--r-- 1 u g 3 Jan 01 2024 good", "550 no such file"],
+                    "/",
+                ),
+            ),
+            (
+                "MLSD",
+                read_mlsd_listing(
+                    ["type=file;size=3; good", "550 no such file", "type=file;"],
+                    "/",
+                ),
+            ),
+        ] {
+            assert_eq!(rows.entries.len(), 1);
+            assert_eq!(rows.entries[0].name, "good");
+            let message = rows.entries_for(ListingUse::Complete, verb).unwrap_err();
+            assert!(message.contains("incomplete") && !message.contains("550"));
+        }
+        let probe = || read_mlsd_listing(["type=file; good", "broken"], "/");
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("missing"), "MLSD")
+            .is_err());
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("good"), "MLSD")
+            .is_ok());
+        assert!(read_mlsd_listing(["broken"], "/")
+            .entries_for(ListingUse::Display, "MLSD")
+            .is_err());
+    }
+
+    #[test]
+    fn compact_rumpus_rows_keep_the_whole_name() {
+        let rows = read_listing(
+            [
+                "drwxr-xr-x folder 0 Oct 18 13:02 Photos",
+                "drwxr-xr-x folder 0 Oct 18 13:02 ..",
+                "-rw-r--r-- 0 589878 589878 Oct 15 13:03 WebDAV  SS.bmp",
+                "-r-------- 0 user group 65222236 Feb 24 00:39 RegularFile",
+            ],
+            "/pub",
+        );
+        assert_eq!(rows.unreadable, 0);
+        assert_eq!(rows.entries.len(), 3);
+        assert!(rows.entries[0].is_dir);
+        assert_eq!(rows.entries[0].path, "/pub/Photos");
+        assert_eq!(rows.entries[1].path, "/pub/WebDAV  SS.bmp");
+        assert_eq!(rows.entries[1].size, 589878);
+        assert!(rows.entries[1].owner.is_none() && rows.entries[1].group.is_none());
+        assert_eq!(rows.entries[2].size, 65222236);
+    }
+
+    #[test]
+    fn dos_sizes_accept_only_complete_thousands_groups() {
+        for (token, size) in [("9,730", 9730), ("123,456,789", 123456789)] {
+            let e = parse_listing(&format!("2002-09-02 19:06 {token} file"), "/").unwrap();
+            assert_eq!(e.size, size);
+            assert!(!size_is_unreadable(&e) && !type_is_unconfirmed(&e));
+        }
+        for token in [
+            ",123",
+            "12,34",
+            "1234,567",
+            "1,23a",
+            "1,,234",
+            "18,446,744,073,709,551,616",
+        ] {
+            let e = parse_listing(&format!("2002-09-02 19:06 {token} file"), "/").unwrap();
+            assert!(size_is_unreadable(&e) && type_is_unconfirmed(&e));
+        }
+    }
+
+    #[test]
+    fn mlsd_accepts_a_tab_separator_without_trimming_the_name() {
+        for (tail, name) in [
+            ("\tclip", "clip"),
+            ("\tclip  one", "clip  one"),
+            (" \tclip", "\tclip"),
+        ] {
+            let e = parse_mlsd_entry(&format!("type=file;size=7;{tail}"), "/pub").unwrap();
+            assert_eq!(e.path, format!("/pub/{name}"));
+            assert_eq!(e.size, 7);
+        }
+    }
+
+    #[test]
+    fn mlsd_recognises_proftpd_use_slink() {
+        let e = parse_mlsd_entry("type=OS.unix=slink:/Data/A:B;size=7; link", "/pub").unwrap();
+        assert!(e.is_symlink && !type_is_unconfirmed(&e));
+        assert_eq!(e.link_target.as_deref(), Some("/Data/A:B"));
+        assert_eq!(e.path, "/pub/link");
+        assert!(
+            !parse_mlsd_entry("type=OS.unix=slinkx:/a; x", "/")
+                .unwrap()
+                .is_symlink
+        );
+    }
 
     /// The two outcomes are the whole point of D3(b), and they are what makes
     /// removing the caller-side filters safe. Without the distinction, every
@@ -799,9 +1051,7 @@ mod tests {
              that would turn every empty folder into an error"
         );
 
-        // And the partial case, which the caller deliberately does NOT refuse:
-        // one row read, one not. It is recorded here so the untested half is
-        // visible rather than absent.
+        // Partial results may be displayed but cannot prove absence.
         let partial = read_listing(
             [
                 "-rw-r--r--    1 user     group         123 Jan 20 10:00 real.txt",

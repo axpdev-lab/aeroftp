@@ -239,7 +239,7 @@ impl FtpManager {
         let mut stream = stream;
         // Data connections go to the control peer unless the profile trusts
         // the PASV address (#1506 Requested 188).
-        stream.set_passive_nat_workaround(!self.trust_pasv_address);
+        crate::providers::ftp::configure_passive(&mut stream, self.trust_pasv_address).await;
 
         self.stream = Some(stream);
         // A new control connection owes nothing.
@@ -334,8 +334,12 @@ impl FtpManager {
         Ok(())
     }
 
-    /// List files in current directory
+    /// Walks and comparisons need every row, including on the legacy session.
     pub async fn list_files(&mut self) -> Result<Vec<RemoteFile>> {
+        self.list_files_opts(false, true).await
+    }
+
+    pub(crate) async fn list_files_for_display(&mut self) -> Result<Vec<RemoteFile>> {
         self.list_files_opts(false, false).await
     }
 
@@ -442,34 +446,15 @@ impl FtpManager {
             files.iter().map(String::as_str),
             &self.current_path,
         );
-        crate::providers::ftp_listing::warn_unreadable_rows(
-            &listing,
-            &format!("LIST {}", self.current_path),
-        );
-
-        // The same refusal the provider makes, in the second place the class
-        // lives. A listing whose every row failed to parse is not an empty
-        // directory, and handing one over as empty is a value meaning "we do
-        // not know" dressed as a specific answer.
-        //
-        // Putting it only in the provider would have been this branch's own
-        // lesson ignored: a defence belongs where the class is, not where it
-        // was noticed. There is no design reason for the two implementations to
-        // disagree about this, and they were extracted onto a shared parser
-        // precisely so they would stop deciding such things separately.
-        //
-        // The offending row is left to the warning above and kept out of the
-        // error: it is raw server text, and `sync::classify_sync_error` reads
-        // error messages by searching them for words.
-        if listing.unreadable > 0 && (require_complete || listing.entries.is_empty()) {
-            return Err(FtpManagerError::OperationFailed(format!(
-                "LIST {}: {} row(s) could not be read (see the log for the first)",
-                self.current_path, listing.unreadable
-            ))
-            .into());
-        }
-
-        Ok(listing.entries)
+        use crate::providers::ftp_listing::ListingUse;
+        let purpose = if require_complete {
+            ListingUse::Complete
+        } else {
+            ListingUse::Display
+        };
+        Ok(listing
+            .entries_for(purpose, "LIST")
+            .map_err(FtpManagerError::OperationFailed)?)
     }
 
     fn definitive_refusal(error: &FtpError) -> bool {

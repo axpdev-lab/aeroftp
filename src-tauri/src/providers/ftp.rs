@@ -28,6 +28,19 @@ type FtpTransfer = TransferStream<FtpsStream>;
 /// The control connection, plain or over TLS.
 type FtpControl = ImplAsyncFtpStream<FtpsStream>;
 
+/// Choose from the connected peer, including when a hostname resolves to
+/// both families. PASV cannot describe an IPv6 endpoint.
+pub(crate) async fn configure_passive<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    trust_pasv_address: bool,
+) {
+    stream.set_passive_nat_workaround(!trust_pasv_address);
+    let peer = stream.get_ref().await.peer_addr();
+    if matches!(peer, Ok(std::net::SocketAddr::V6(a)) if a.ip().to_ipv4_mapped().is_none()) {
+        stream.set_mode(suppaftp::Mode::ExtendedPassive);
+    }
+}
+
 /// suppaftp's rustls stream, except that a TLS close that fails is kept
 /// aside instead of returned.
 ///
@@ -143,6 +156,7 @@ impl AsyncTlsConnector for FtpsConnector {
 }
 
 use super::checksum_matrix;
+use super::ftp_listing::ListingUse;
 use super::ftp_site;
 use super::multi_thread::{
     parallel_refused, range_source_changed_through, read_range_source_through,
@@ -910,10 +924,6 @@ impl FtpProvider {
         self.restore_working_directory(&previous_path).await
     }
 
-    async fn list_inner(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.list_inner_opts(path, false).await
-    }
-
     /// List a directory, optionally including hidden (dotfile) entries.
     ///
     /// `include_hidden` is opt-in and currently used only by recursive delete.
@@ -930,6 +940,7 @@ impl FtpProvider {
         &mut self,
         path: &str,
         include_hidden: bool,
+        purpose: ListingUse<'_>,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let list_path = if path.is_empty() || path == "." {
             None
@@ -1038,11 +1049,12 @@ impl FtpProvider {
             };
             match mlsd_result {
                 Ok(lines) => {
-                    let entries: Vec<RemoteEntry> = lines
-                        .iter()
-                        .filter_map(|line| self.parse_mlsd_entry(line, &base_path))
-                        .collect();
-                    return Ok(entries);
+                    return super::ftp_listing::read_mlsd_listing(
+                        lines.iter().map(String::as_str),
+                        &base_path,
+                    )
+                    .entries_for(purpose, "MLSD")
+                    .map_err(ProviderError::ParseError);
                 }
                 Err(err) => {
                     let provider_err = ftp_failure(&err);
@@ -1121,56 +1133,11 @@ impl FtpProvider {
 
         let listing =
             super::ftp_listing::read_listing(lines.iter().map(String::as_str), &base_path);
-        super::ftp_listing::warn_unreadable_rows(&listing, &format!("LIST {base_path}"));
-        let entries = listing.entries;
-
-        // A listing whose every row was unreadable is not an empty directory,
-        // and saying so is the same defect as the one below with the sides
-        // swapped: there, "missing" and "empty" arrived identical; here, "we
-        // could not read a single row" would be handed over as "there is
-        // nothing here". A value that means "we do not know" must not be
-        // returned as an ordinary, specific answer.
-        //
-        // It also fixes what the safety net SAYS. A fully unreadable source
-        // listing is already refused by `sync::orphan_delete_guard_over`,
-        // through the arm for a source that is empty while the destination is
-        // not, so no delete goes through. But that arm reports "source side is
-        // empty", sending the reader to look for a remote that has been wiped
-        // instead of at a listing format we cannot parse. The guard was right
-        // and its diagnosis was wrong. Failing here instead makes the scan
-        // count a listing error, so the guard refuses through its FIRST arm and
-        // names the real reason.
-        //
-        // That counter is the third thing this repairs. `ScanCompleteness`
-        // increments `list_errors` only on an `Err`, so a listing that returned
-        // `Ok` with every row discarded was counted as complete: the
-        // bookkeeping was blind exactly where the reading had been blindest.
-        // The principle is already written one level up, at the directory
-        // granularity, in `sync_core::scan`: a listing that did not happen
-        // leaves its files "simply absent from results, which reads exactly
-        // like a deletion downstream, so count it instead of only warning".
-        // Rows dropped from a listing that did happen are the same sentence a
-        // level down.
-        //
-        // Only when NOTHING was read. If a single row parsed, the listing is
-        // returned as before, with the count logged. That case is not covered
-        // and is not safe, and it is recorded rather than half-solved: a
-        // partially unreadable listing keeps a non-empty result, so neither arm
-        // of the guard fires and the missing rows read downstream as deletions.
-        // Closing it needs the provider to report completeness alongside its
-        // entries, which is a change to a trait 31 providers implement.
-        //
-        // The offending row is deliberately NOT in this message. It is raw
-        // server text, `classify_sync_error` reads error messages by searching
-        // them for words, and a stray "550" or "no such file" inside a row we
-        // failed to parse would steer the classification. It is in the warning
-        // above, which nothing classifies.
-        if entries.is_empty() && listing.unreadable > 0 {
-            return Err(ProviderError::ParseError(format!(
-                "LIST {base_path}: none of the {} row(s) could be read (see the log for the first)",
-                listing.unreadable
-            )));
-        }
+        // Any omitted row can turn a local file into a false orphan. Only
+        // interactive display and a positive lookup can use partial results.
+        let entries = listing
+            .entries_for(purpose, "LIST")
+            .map_err(ProviderError::ParseError)?;
 
         // FTP answers a LIST against a directory that does not exist with a
         // successful, empty listing, so "missing" and "empty" arrive identical.
@@ -1215,11 +1182,12 @@ impl FtpProvider {
     /// case-insensitive server a stat of the new spelling finds the source
     /// itself. There the parent listing decides, since it names each entry
     /// as stored: only an entry spelled exactly like `to` is another item.
-    async fn holds_another_item_at(&mut self, from: &str, to: &str) -> bool {
+    async fn holds_another_item_at(&mut self, from: &str, to: &str) -> Result<bool, ProviderError> {
         if from.to_lowercase() != to.to_lowercase() {
             return match self.stat(to).await {
-                Ok(_) => true,
-                Err(_) => self.size(to).await.is_ok(),
+                Ok(_) => Ok(true),
+                Err(e @ ProviderError::ParseError(_)) => Err(e),
+                Err(_) => Ok(self.size(to).await.is_ok()),
             };
         }
         let (parent, name) = match to.rsplit_once('/') {
@@ -1228,8 +1196,9 @@ impl FtpProvider {
             None => ("", to),
         };
         match self.list(parent).await {
-            Ok(entries) => entries.iter().any(|entry| entry.name == name),
-            Err(_) => false,
+            Ok(entries) => Ok(entries.iter().any(|entry| entry.name == name)),
+            Err(e @ ProviderError::ParseError(_)) => Err(e),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1705,11 +1674,11 @@ impl FtpProvider {
     /// Enumerate a directory for recursive deletion, including hidden dotfiles.
     /// Mirrors the stale-connection retry of the public `list()`.
     async fn list_for_delete(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        match self.list_inner_opts(path, true).await {
+        match self.list_inner_opts(path, true, ListingUse::Complete).await {
             Ok(entries) => Ok(entries),
             Err(err) if Self::read_may_redial(&err) => {
                 self.reconnect_after_data_error("LIST", path, &err).await?;
-                self.list_inner_opts(path, true).await
+                self.list_inner_opts(path, true, ListingUse::Complete).await
             }
             Err(err) => Err(err),
         }
@@ -1745,7 +1714,10 @@ impl FtpProvider {
             .map(|n| n.to_string_lossy().to_string())
             .ok_or_else(|| ProviderError::InvalidPath(path.to_string()))?;
 
-        let entries = match self.list_inner(&parent).await {
+        let entries = match self
+            .list_inner_opts(&parent, false, ListingUse::Lookup(&name))
+            .await
+        {
             Ok(entries) => entries,
             Err(ProviderError::NotFound(_)) => {
                 return Err(ProviderError::NotFound(path.to_string()))
@@ -1755,6 +1727,7 @@ impl FtpProvider {
             // listing error cannot say which. The parent's own stat can: when
             // it is not there, neither is the path. Anything else keeps the
             // listing error, which says nothing about the path.
+            Err(error @ ProviderError::ParseError(_)) => return Err(error),
             Err(error) if parent != "/" => {
                 return match Box::pin(self.stat_inner(&parent)).await {
                     Err(ProviderError::NotFound(_)) => {
@@ -1786,7 +1759,7 @@ impl FtpProvider {
             // on. Read as NotFound, it let `crypt init` write a new config
             // over an `.aerocrypt.tsv` that was there.
             None if name.starts_with('.') => self
-                .list_inner_opts(&parent, true)
+                .list_inner_opts(&parent, true, ListingUse::Lookup(&name))
                 .await?
                 .into_iter()
                 .find(|e| e.name == name),
@@ -1904,10 +1877,14 @@ impl Drop for AbandonGuard {
 /// methods of the same name wrap them in an [`AbandonGuard`].
 impl FtpProvider {
     /// The body of `list`: the listing, redialed once on a stale data connection.
-    async fn list_command(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+    async fn list_command(
+        &mut self,
+        path: &str,
+        purpose: ListingUse<'_>,
+    ) -> Result<Vec<RemoteEntry>, ProviderError> {
         Self::refuse_line_breaks("listing", path)?;
         self.redial_if_a_reply_is_pending().await?;
-        match self.list_inner(path).await {
+        match self.list_inner_opts(path, false, purpose).await {
             Ok(entries) => Ok(entries),
             Err(err)
                 if Self::read_may_redial(&err)
@@ -1917,7 +1894,7 @@ impl FtpProvider {
                     ) =>
             {
                 self.reconnect_after_data_error("LIST", path, &err).await?;
-                self.list_inner(path).await
+                self.list_inner_opts(path, false, purpose).await
             }
             Err(err) => Err(err),
         }
@@ -2223,7 +2200,7 @@ impl StorageProvider for FtpProvider {
         // connection's peer, never to the address the 227 reply names, unless
         // the profile says this server serves data elsewhere (#1506 Requested
         // 188). EPSV always uses the peer.
-        stream.set_passive_nat_workaround(!self.config.trust_pasv_address);
+        configure_passive(&mut stream, self.config.trust_pasv_address).await;
 
         // Login
         use secrecy::ExposeSecret;
@@ -2405,7 +2382,14 @@ impl StorageProvider for FtpProvider {
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         let guard = AbandonGuard::arm(&self.abandoned_command);
-        let outcome = self.list_command(path).await;
+        let outcome = self.list_command(path, ListingUse::Complete).await;
+        guard.disarm();
+        outcome
+    }
+
+    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        let guard = AbandonGuard::arm(&self.abandoned_command);
+        let outcome = self.list_command(path, ListingUse::Display).await;
         guard.disarm();
         outcome
     }
@@ -2933,7 +2917,7 @@ impl StorageProvider for FtpProvider {
             if from == to {
                 return Ok(());
             }
-            if self.holds_another_item_at(from, to).await {
+            if self.holds_another_item_at(from, to).await? {
                 return Err(ProviderError::AlreadyExists(to.to_string()));
             }
             self.rename_on_server(from, to).await
@@ -9344,6 +9328,80 @@ mod late_reply_guard_tests {
 }
 
 #[cfg(test)]
+mod passive_peer_tests {
+    use super::configure_passive;
+    use suppaftp::tokio::AsyncFtpStream;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn list_and_retr_use_epsv_only_on_ipv6() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let control = match TcpListener::bind(bind).await {
+                Ok(l) => l,
+                Err(e)
+                    if bind.starts_with('[')
+                        && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
+                {
+                    eprintln!("no IPv6 loopback: {e}");
+                    continue;
+                }
+                Err(e) => panic!("bind {bind}: {e}"),
+            };
+            let addr = control.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = control.accept().await.unwrap();
+                let (read, mut write) = socket.split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 Ready\r\n").await.unwrap();
+                for (command, bytes) in [("LIST", &b"file\r\n"[..]), ("RETR file", &b"abc"[..])] {
+                    let mode = lines.next_line().await.unwrap().unwrap();
+                    let listener = TcpListener::bind(bind).await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let reply = match (addr.is_ipv6(), mode.as_str()) {
+                        (true, "EPSV") => {
+                            format!("229 Entering Extended Passive Mode (|||{port}|)\r\n")
+                        }
+                        (false, "PASV") => format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+                            port / 256,
+                            port % 256
+                        ),
+                        _ => {
+                            write
+                                .write_all(b"522 Wrong address family\r\n")
+                                .await
+                                .unwrap();
+                            panic!("unexpected {mode} for {addr}");
+                        }
+                    };
+                    write.write_all(reply.as_bytes()).await.unwrap();
+                    assert_eq!(lines.next_line().await.unwrap().unwrap(), command);
+                    write.write_all(b"150 Opening\r\n").await.unwrap();
+                    let (mut data, _) = listener.accept().await.unwrap();
+                    data.write_all(bytes).await.unwrap();
+                    data.shutdown().await.unwrap();
+                    write.write_all(b"226 Complete\r\n").await.unwrap();
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut client = AsyncFtpStream::connect(addr).await.unwrap();
+                configure_passive(&mut client, false).await;
+                assert_eq!(client.list(None).await.unwrap(), ["file"]);
+                let mut data = client.retr_as_stream("file").await.unwrap();
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes).await.unwrap();
+                data.finish().await.unwrap();
+                assert_eq!(bytes, b"abc");
+                server.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod rename_contract_tests {
     #[tokio::test]
     async fn probe_contract_ftp_list_distinguishes_absence_from_denial() {
@@ -9417,6 +9475,8 @@ mod rename_contract_tests {
         /// No MLST/MLSD: listings go through LIST over a PASV data
         /// connection, one Unix row per file.
         list_only: bool,
+        /// A successful data transfer with one unreadable row.
+        partial_listing: bool,
         /// A bare LIST hides dotfiles, as vsftpd does; `LIST -a` shows them.
         hides_dotfiles: bool,
         /// RNTO onto an existing file is refused with the reply IIS gives,
@@ -9731,6 +9791,9 @@ mod rename_contract_tests {
                     if let Some(listener) = data.take() {
                         if let Ok((mut socket, _)) = listener.accept().await {
                             let _ = socket.write_all(listing.as_bytes()).await;
+                            if quirks.partial_listing {
+                                let _ = socket.write_all(b"unreadable row\r\n").await;
+                            }
                             let _ = socket.shutdown().await;
                         }
                     }
@@ -9777,6 +9840,9 @@ mod rename_contract_tests {
                                 })
                                 .collect();
                             let _ = socket.write_all(listing.as_bytes()).await;
+                            if quirks.partial_listing {
+                                let _ = socket.write_all(b"unreadable row\r\n").await;
+                            }
                             let _ = socket.shutdown().await;
                         }
                     }
@@ -9883,6 +9949,61 @@ mod rename_contract_tests {
             .await
             .expect("connect to the scripted server");
         (provider, log, held)
+    }
+
+    #[tokio::test]
+    async fn partial_ftp_listings_allow_browsing_but_block_orphan_deletes() {
+        use crate::sync_core::{scan_remote_tree_checked, ScanOptions, SyncDirection};
+        for list_only in [true, false] {
+            let (mut p, log) = provider_on_server_with(
+                &["/visible"],
+                Quirks {
+                    list_only,
+                    partial_listing: true,
+                    log_commands: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(matches!(
+                p.list("/").await,
+                Err(ProviderError::ParseError(_))
+            ));
+            let warnings = crate::providers::CallWarnings::default();
+            let shown = warnings.scope(p.list_for_display("/")).await.unwrap();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].name, "visible");
+            let messages = warnings.take();
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].contains(if list_only { "FTP LIST:" } else { "FTP MLSD:" }));
+            assert!(messages[0].contains("incomplete"));
+            assert_eq!(p.stat("/visible").await.unwrap().size, 3);
+            assert!(matches!(
+                p.stat("/missing").await,
+                Err(ProviderError::ParseError(_))
+            ));
+            assert!(p.list_for_delete("/").await.is_err());
+            assert!(p.rename("/visible", "/missing").await.is_err());
+            assert!(!log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd.starts_with("RNFR ")));
+
+            let mut provider: Box<dyn StorageProvider> = Box::new(p);
+            let (_, health, _) =
+                scan_remote_tree_checked(&mut provider, "/", &ScanOptions::default()).await;
+            assert!(health.list_errors > 0);
+            // Even with a readable sibling elsewhere the source is incomplete.
+            assert!(crate::sync::orphan_delete_guard_over(
+                SyncDirection::Download,
+                false,
+                false,
+                &Default::default(),
+                &health
+            )
+            .is_err());
+        }
     }
 
     /// The post-login `PWD` is the login folder: a relative `initial_path`

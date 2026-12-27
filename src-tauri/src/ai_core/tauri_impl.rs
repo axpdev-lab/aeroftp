@@ -475,7 +475,13 @@ impl RemoteBackend for TauriRemoteBackend {
                 }
                 let app_state = app.state::<AppState>();
                 let mut manager = app_state.ftp_manager.lock().await;
-                legacy_ftp_list(&mut manager, path).await
+                let mut lease =
+                    super::ftp_manager_provider::FtpManagerProvider::borrow(&mut manager);
+                lease
+                    .provider
+                    .list_for_display(path)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             TauriRemoteBackend::Temp { provider } => provider
                 .lock()
