@@ -386,15 +386,20 @@ impl ImmichProvider {
         // somewhere else in the library answered for this one, and `download`,
         // `download_to_bytes` and `delete` all act on the id it returned. A
         // name that is not in this folder is absent from this folder.
-        let asset = items
+        let mut named = items
             .into_iter()
-            .find(|a| {
-                a.original_file_name
-                    .as_deref()
-                    .map(|f| f == filename)
-                    .unwrap_or(false)
-            })
+            .filter(|a| !a.is_trashed && a.original_file_name.as_deref() == Some(filename));
+        let asset = named
+            .next()
             .ok_or_else(|| ProviderError::NotFound(format!("{}/{}", folder_name, filename)))?;
+        // Immich keeps photos by id and allows two of the same name: taking the
+        // first would open, share or delete one the caller may not mean.
+        if named.next().is_some() {
+            return Err(ProviderError::Other(format!(
+                "{folder_name} holds more than one photo named {filename}: \
+                 rename or remove one of them in Immich first"
+            )));
+        }
 
         Ok((album_id, asset))
     }
@@ -431,6 +436,10 @@ impl ImmichProvider {
             .into_iter()
             .filter_map(|a| a.exif_info.map(|e| (a.id, e)))
             .collect();
+        // A photo added while the pages are read moves the others down: the last
+        // of one page comes back as the first of the next.
+        let mut listed = std::collections::HashSet::new();
+        all.retain(|asset| listed.insert(asset.id.clone()));
         for asset in &mut all {
             if let Some(info) = exif.remove(&asset.id) {
                 asset.exif_info = Some(info);
@@ -2133,6 +2142,44 @@ mod tests {
             "a name absent from this album must not be resolved from elsewhere, got {:?}",
             result.map(|(_, a)| a.id)
         );
+    }
+
+    #[tokio::test]
+    async fn one_of_two_photos_of_the_same_name_is_not_picked() {
+        let same = [("a1", "IMG_0001.jpg"), ("a2", "IMG_0001.jpg")];
+        let mut trashed = immich3::page_named(&same, None);
+        trashed["assets"]["items"][0]["isTrashed"] = serde_json::json!(true);
+        for (page, wanted) in [
+            (immich3::page_named(&same, None), None),
+            (trashed, Some("a2")),
+        ] {
+            let srv = immich3::spawn(2, vec![Some(page)]).await;
+            let mut provider = ImmichProvider::new(ImmichConfig::new(&srv.base, "KEY"));
+            provider
+                .album_cache
+                .insert("Probe Album".to_string(), "album-1".to_string());
+            let found = provider.resolve_asset("Probe Album/IMG_0001.jpg").await;
+            match wanted {
+                Some(id) => assert_eq!(found.unwrap().1.id, id),
+                None => assert!(matches!(found, Err(ProviderError::Other(_))), "{found:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_photo_that_moved_to_the_next_page_is_listed_once() {
+        let mut first = immich3::page(&["a", "b"], Some("2"));
+        first["assets"]["items"][1]["exifInfo"] = serde_json::json!({"fileSizeInByte": 7});
+        let moved = immich3::page(&["b", "c"], None);
+        let srv = immich3::spawn(3, vec![Some(first), Some(moved)]).await;
+        let provider = ImmichProvider::new(ImmichConfig::new(&srv.base, "KEY"));
+
+        let assets = provider.get_album_assets("album-1").await.unwrap();
+
+        let ids: Vec<_> = assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        let size = assets[1].exif_info.as_ref().and_then(|e| e.file_size);
+        assert_eq!(size, Some(7));
     }
 
     /// A photo whose metadata Immich has not read yet has no size to give. It is
