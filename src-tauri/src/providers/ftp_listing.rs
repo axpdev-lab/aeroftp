@@ -440,6 +440,13 @@ struct UnreadRows {
     seen: Vec<String>,
 }
 
+impl UnreadRows {
+    fn may_hide(&self, name: &str) -> bool {
+        !self.seen.iter().any(|read| read == name)
+            && self.rows.iter().any(|row| row_may_hold(row, name))
+    }
+}
+
 /// Record what the listing of `folder` could not read. A complete listing
 /// clears the folder's rows, and is itself recorded once the account has a
 /// folder with gaps: a folder that was listed is known to be there.
@@ -458,9 +465,18 @@ pub(crate) fn note_unread_rows(account: &str, folder: &str, listing: &Listing) {
             .map(|entry| entry.name.clone())
             .collect(),
     };
-    all.entry(account.to_string())
-        .or_default()
-        .insert(crate::sync_core::walk_path_key(folder), unread);
+    let folder = crate::sync_core::walk_path_key(folder);
+    let folders = all.entry(account.to_string()).or_default();
+    // What was known below a folder this listing may hide is older than the
+    // listing: the server may hold another folder there by now.
+    folders.retain(|known, _| {
+        let below = known
+            .strip_prefix(folder.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').next());
+        !below.is_some_and(|name| unread.may_hide(name))
+    });
+    folders.insert(folder, unread);
 }
 
 /// Whether `path`, or a folder above it that was not listed, may be in a row
@@ -474,9 +490,8 @@ pub(crate) fn may_be_in_an_unread_row(account: &str, path: &str) -> bool {
     let mut path = path.as_str();
     while let Some((folder, name)) = path.rsplit_once('/') {
         let key = if folder.is_empty() { "/" } else { folder };
-        if let Some(UnreadRows { rows, seen }) = folders.get(key) {
-            return !seen.iter().any(|read| read == name)
-                && rows.iter().any(|row| row_may_hold(row, name));
+        if let Some(unread) = folders.get(key) {
+            return unread.may_hide(name);
         }
         if folder.is_empty() {
             break;
@@ -1077,6 +1092,33 @@ mod tests {
             row_shape("-rw-r--r-- 7 payroll-2026.xlsx\tpass: Zè1\u{1b}[0m"),
             "-xx-x--x-- 0 xxxxxxx-0000.xxxx?xxxx: xx0?[0x"
         );
+    }
+
+    /// A folder listed before its parent stopped showing it may be another
+    /// folder by now: its old listing says nothing until it is listed again.
+    #[test]
+    fn an_older_listing_does_not_answer_for_a_folder_its_parent_may_hide() {
+        const ACCOUNT: &str = "older-listing@example.test:21";
+        let note = |folder: &str, rows: &[&str]| {
+            note_unread_rows(
+                ACCOUNT,
+                folder,
+                &read_mlsd_listing(rows.iter().copied(), folder),
+            )
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, path);
+        note("/gaps", &["broken"]);
+        for folder in ["/x", "/x/d", "/xy"] {
+            note(folder, &[]);
+        }
+        assert!(!held("/x/f.txt") && !held("/x/d/f.txt"));
+
+        note("/", &["type=file; a.txt", "broken x"]);
+        assert!(held("/x/f.txt") && held("/x/d/f.txt"));
+        assert!(!held("/xy/f.txt") && !held("/a.txt"));
+
+        note("/x", &[]);
+        assert!(!held("/x/f.txt"), "listed again after its parent");
     }
 
     #[test]
