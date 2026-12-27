@@ -241,6 +241,31 @@ export function addItems(items: TransferItem[], entries: AddItemsEntry[]): Trans
     return [...items, ...entries.map(newQueueRow)];
 }
 
+/** Files of a folder enter the queue one after the other: a pause this short
+ *  between two rows is still the same group of transfers. */
+const SAME_GROUP_GAP_MS = 10_000;
+
+/** When the latest group of transfers in the queue began, and when it ended
+ *  (`null` while a row waits or runs). Finished groups before it do not count,
+ *  and neither do rows waiting for the user's Start or Resume. */
+export function queueElapsedSpan(
+    items: ReadonlyArray<Pick<TransferItem, 'status' | 'startTime' | 'endTime' | 'restored'>>,
+): { startedAt: number | null; endedAt: number | null } {
+    const spans: { start: number; end: number }[] = [];
+    for (const { status, startTime, endTime, restored } of items) {
+        if (startTime === undefined || status === 'staged' || (status === 'pending' && restored)) continue;
+        spans.push({ start: startTime, end: isSettled(status) ? endTime ?? startTime : Infinity });
+    }
+    spans.sort((a, b) => a.start - b.start);
+    let startedAt: number | null = null;
+    let end = -Infinity;
+    for (const span of spans) {
+        if (startedAt === null || span.start > end + SAME_GROUP_GAP_MS) startedAt = span.start;
+        end = Math.max(end, span.end);
+    }
+    return { startedAt, endedAt: Number.isFinite(end) ? end : null };
+}
+
 /** The title counter uses a run's complete plan when one is active. Other
  * folder batches keep the fixed total supplied by their backend snapshot. */
 export function queueDisplayCounts(
@@ -375,7 +400,8 @@ export function clearRestoredFlags(
         if (!item.restored) return item;
         if (only && !only.has(item.id)) return item;
         changed = true;
-        return { ...item, restored: false };
+        // It starts now, not when the app opened: the elapsed time counts from here.
+        return { ...item, restored: false, startTime: Date.now() };
     });
     return changed ? next : items;
 }

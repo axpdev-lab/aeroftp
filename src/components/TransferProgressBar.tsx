@@ -79,6 +79,8 @@ export interface TransferProgressBarProps {
     currentFile?: number;
     /** Total files in batch */
     totalFiles?: number;
+    /** Shown between the batch counter and the percentage, below the bar */
+    batchCenter?: React.ReactNode;
 
     /** Bar height: sm=4px, md=6px, lg=8px */
     size?: 'sm' | 'md' | 'lg';
@@ -143,6 +145,7 @@ export const TransferProgressBar: React.FC<TransferProgressBarProps> = ({
     totalBytes,
     currentFile,
     totalFiles,
+    batchCenter,
     size = 'md',
     variant = 'gradient',
     animated = true,
@@ -261,6 +264,7 @@ export const TransferProgressBar: React.FC<TransferProgressBarProps> = ({
             {hasBatch && !hasDetails && (
                 <div className="flex justify-between text-[10px] mt-0.5">
                     <span className="tpb-batch-label">{currentFile}/{totalFiles}</span>
+                    {batchCenter}
                     <span className="tpb-pct-label">{pctLabel}%</span>
                 </div>
             )}

@@ -5,7 +5,7 @@ import { TID } from '../utils/testIds';
 import * as React from 'react';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Upload, Download, Check, X, Clock, Loader2, Folder, RotateCcw, Trash2, Copy, Square, ChevronDown, Zap, AlertTriangle, Play, Minus, Plus } from 'lucide-react';
-import { formatBytes, formatSpeed } from '../utils/formatters';
+import { formatBytes, formatClock, formatSpeed } from '../utils/formatters';
 import { useLiveSpeed } from '../utils/liveSpeed';
 import { useTranslation } from '../i18n';
 import { TransferProgressBar } from './TransferProgressBar';
@@ -23,6 +23,7 @@ import {
     startStaged as startStagedHelper,
     computeFooterPercentage,
     queueDisplayCounts,
+    queueElapsedSpan,
     updateTransferStatus,
     cancelTransfer as cancelTransferHelper,
     stopItems as stopItemsHelper,
@@ -128,6 +129,23 @@ const formatTime = (ms: number): string => {
     if (ms < 1000) return `${ms}ms`;
     if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
     return `${Math.floor(ms / 60000)}m ${Math.floor((ms % 60000) / 1000)}s`;
+};
+
+/** Time since the current group of transfers began, as hh:mm:ss. Its own
+ *  component, so the tick redraws one line and not the whole list. It stops at
+ *  the last row's end, and rows still staged or restored do not start it. */
+export const QueueElapsed: React.FC<{ items: ReadonlyArray<TransferItem> }> = ({ items }) => {
+    const { startedAt, endedAt } = useMemo(() => queueElapsedSpan(items), [items]);
+    const running = startedAt !== null && endedAt === null;
+    const [now, setNow] = useState(() => Date.now());
+    useEffect(() => {
+        if (!running) return;
+        setNow(Date.now());
+        const clock = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(clock);
+    }, [running, startedAt]);
+    if (startedAt === null) return null;
+    return <span className="tabular-nums" data-testid="queue-elapsed">{formatClock((endedAt ?? now) - startedAt)}</span>;
 };
 
 // ============ Context Menu for Queue Items ============
@@ -820,6 +838,7 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                         size="md"
                         variant={transferringCount > 0 ? 'gradient' : 'default'}
                         animated={transferringCount > 0}
+                        batchCenter={<QueueElapsed items={items} />}
                     />
                 </div>
                 </>
