@@ -37435,7 +37435,27 @@ async fn served_webdav_delete(
     }
 }
 
+/// One request, and on stderr what the provider had to say about it: a
+/// listing with rows it could not read, a copy it had to leave behind.
+/// What a request reports is kept for it: one served at the same time does
+/// not show it, nor it theirs.
 async fn webdav_dispatch(
+    state: ServeHttpState,
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let shown = state.warnings.clone();
+    let call_warnings = ftp_client_gui_lib::providers::CallWarnings::default();
+    let response = call_warnings
+        .scope(webdav_answer(state, method, path, headers, body))
+        .await;
+    shown.show(call_warnings.take());
+    response
+}
+
+async fn webdav_answer(
     state: ServeHttpState,
     method: Method,
     path: String,
@@ -37657,21 +37677,14 @@ async fn webdav_dispatch(
             // stays one call on every backend. Only a refusal with
             // `Overwrite: T` goes on to `replace`, the verb that is allowed to
             // put one item over another.
-            // What this MOVE reports is kept for it: a request served at the
-            // same time does not show it, nor it theirs.
-            let call_warnings = ftp_client_gui_lib::providers::CallWarnings::default();
-            let outcome = call_warnings
-                .scope(async {
-                    match provider.rename(&remote_path, &dest_remote).await {
-                        Err(ProviderError::AlreadyExists(_)) if overwrite => {
-                            provider.replace(&remote_path, &dest_remote).await
-                        }
-                        other => other,
-                    }
-                })
-                .await;
-            // A replace that left its set-aside copy behind says so here.
-            state.warnings.show(call_warnings.take());
+            // A replace that left its set-aside copy behind reports it, and
+            // `webdav_dispatch` shows it.
+            let outcome = match provider.rename(&remote_path, &dest_remote).await {
+                Err(ProviderError::AlreadyExists(_)) if overwrite => {
+                    provider.replace(&remote_path, &dest_remote).await
+                }
+                other => other,
+            };
             match outcome {
                 Ok(()) => {
                     let mut response = Response::new(Body::empty());
@@ -111010,6 +111023,9 @@ mod tests {
         /// still sees them: a directory that holds one is refused, as the
         /// server refuses it.
         hidden: std::collections::HashSet<String>,
+        /// Folders whose `list_with_gaps` keeps the readable rows and reports
+        /// `gaps = true`.
+        gapped_dirs: std::collections::HashSet<String>,
         /// Opt-in: every `rmdir` is refused for want of permission.
         rmdir_denied: bool,
         /// File bodies `download_to_bytes` and `download` answer with, by full
@@ -111137,6 +111153,13 @@ mod tests {
                 .ok_or_else(|| ProviderError::NotFound(path.clone()))?;
             listing.retain(|entry| !self.hidden.contains(&entry.path));
             Ok(listing)
+        }
+        async fn list_with_gaps(
+            &mut self,
+            path: &str,
+        ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+            let entries = self.list(path).await?;
+            Ok((entries, self.gapped_dirs.contains(path)))
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
             Ok(self.cwd.clone().unwrap_or_else(|| "/".to_string()))
@@ -122410,6 +122433,64 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// A child listing that returns readable rows with gaps refuses a filtered
+    /// `rm -r` before any `delete` or `rmdir`; the complete listing control runs.
+    #[tokio::test]
+    async fn a_filtered_rm_with_gaps_in_a_child_listing_removes_nothing() {
+        for gaps in [true, false] {
+            let mut remote = listed_remote(
+                &[
+                    (
+                        "/root",
+                        &[
+                            ("a.txt", "/root/a.txt", Some(4)),
+                            ("sub", "/root/sub", None),
+                        ],
+                    ),
+                    ("/root/sub", &[("b.txt", "/root/sub/b.txt", Some(4))]),
+                ],
+                &[],
+            );
+            remote.stat_listed = true;
+            if gaps {
+                remote.gapped_dirs.insert("/root/sub".to_string());
+            }
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let rmdirs = Arc::clone(&remote.rmdir_attempts);
+            let mut provider: Box<dyn StorageProvider> = Box::new(remote);
+            let filter = RmFilter {
+                predicate: Some(Box::new(|_name, _size, _mtime| true)),
+                files_from: None,
+                root: "/root".to_string(),
+            };
+            let code = run_filtered_rm(
+                &mut provider,
+                "/root",
+                true,
+                false,
+                &filter,
+                &quiet_cli(),
+                OutputFormat::Json,
+            )
+            .await;
+            if gaps {
+                assert_ne!(code, 0, "a listing with gaps must fail the filtered rm");
+                assert!(deletes.lock().unwrap().is_empty(), "delete was called");
+                assert!(rmdirs.lock().unwrap().is_empty(), "rmdir was called");
+            } else {
+                assert_eq!(code, 0, "complete listings must succeed");
+                assert_eq!(
+                    *deletes.lock().unwrap(),
+                    ["/root/a.txt".to_string(), "/root/sub/b.txt".to_string()]
+                );
+                assert_eq!(
+                    *rmdirs.lock().unwrap(),
+                    ["/root/sub".to_string(), "/root".to_string()]
+                );
+            }
+        }
+    }
+
     /// The listing fallback of `find` reported each file once per level of a
     /// looping listing, and searched the account root through a folder
     /// listed as `/`. It reports each path under the root once, and names
@@ -128579,6 +128660,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// When set, a replace that succeeds leaves this warning, as a
         /// set-aside replace does when it cannot delete the old copy.
         replace_leaves_warning: Option<String>,
+        /// When set, `list` leaves this warning, as FTP does for a row it
+        /// cannot read.
+        list_leaves_warning: Option<String>,
         /// Unix mode per path, reported by `stat` as `-rw-r--r--`, the way
         /// SFTP reports it. A new path gets 0644, the server default, and a
         /// replace moves the mode of the file it moves, as posix-rename does.
@@ -128618,6 +128702,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 sets_aside: false,
                 stat_fails_with: None,
                 replace_leaves_warning: None,
+                list_leaves_warning: None,
                 modes: HashMap::new(),
                 links: HashMap::new(),
                 chmod_supported: false,
@@ -128657,6 +128742,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
 
         async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            if let Some(warning) = &self.list_leaves_warning {
+                ftp_client_gui_lib::providers::report_warning(warning.clone());
+            }
             Ok(Vec::new())
         }
 
@@ -129211,6 +129299,35 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             line,
             serde_json::json!({ "status": "warning", "warning": "left /.b.txt.aeroftp-replaced-1" })
         );
+    }
+
+    /// A listing with rows the server sent in a form that cannot be read is
+    /// answered with the other files, and stderr says it is not complete
+    /// while the server runs, not when it ends.
+    #[tokio::test]
+    async fn a_served_listing_shows_the_warning_of_its_unread_rows() {
+        let mut fake = CliEditFakeProvider::new();
+        fake.list_leaves_warning = Some("FTP LIST: 1 unreadable row(s)".to_string());
+        let shown: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(Box::new(fake))),
+            provider_label: "fake".to_string(),
+            base_path: "/".to_string(),
+            auth_token: None,
+            warnings: ServedWarnings {
+                format: OutputFormat::Text,
+                out: shown.clone(),
+            },
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("Depth", HeaderValue::from_static("1"));
+        let method = Method::from_bytes(b"PROPFIND").unwrap();
+        let response = webdav_dispatch(state, method, String::new(), headers, Bytes::new()).await;
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        let shown = String::from_utf8(shown.lock().unwrap().clone()).unwrap();
+        assert!(shown.contains("1 unreadable row(s)"), "{shown:?}");
     }
 
     /// One served WebDAV request `method` for `path` (as axum's `Path`

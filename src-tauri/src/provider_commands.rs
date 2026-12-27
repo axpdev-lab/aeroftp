@@ -22325,6 +22325,61 @@ mod tests {
         assert!(error.contains(crate::SCAN_INCOMPLETE_MARKER), "{error}");
     }
 
+    #[tokio::test]
+    async fn compare_serial_walk_refuses_gaps_in_root_and_child_listings() {
+        use crate::providers::ftp::walk_scope_tests::{provider_on_tree, Listings};
+
+        const ROOT_GAP: Listings = &[("/root", &["visible\r\nbroken"])];
+        const CHILD_GAP: Listings = &[
+            ("/root", &["visible", "d/"]),
+            ("/root/d", &["nested\r\nbroken"]),
+        ];
+        for (case, listings, gap_path) in
+            [("root", ROOT_GAP, "/root"), ("child", CHILD_GAP, "/root/d")]
+        {
+            let (tree, _) = provider_on_tree(listings).await;
+            let provider: Mutex<Option<Box<dyn StorageProvider>>> =
+                Mutex::new(Some(Box::new(tree)));
+            let warnings = crate::providers::CallWarnings::default();
+            let outcome = warnings
+                .scope(walk_compare_remote_serially(
+                    &provider,
+                    "/root",
+                    &[],
+                    usize::MAX,
+                    &AtomicBool::new(false),
+                    &|| true,
+                    &mut |_, _, _| {},
+                ))
+                .await;
+            let error = outcome.expect_err(case);
+            assert!(
+                error.contains(crate::SCAN_INCOMPLETE_MARKER)
+                    && error.contains(gap_path)
+                    && error.contains("could not be read"),
+                "{case}: {error}"
+            );
+        }
+
+        const COMPLETE: Listings = &[("/root", &["visible", "d/"]), ("/root/d", &["nested"])];
+        let (tree, _) = provider_on_tree(COMPLETE).await;
+        let provider: Mutex<Option<Box<dyn StorageProvider>>> = Mutex::new(Some(Box::new(tree)));
+        let (rows, _) = walk_compare_remote_serially(
+            &provider,
+            "/root",
+            &[],
+            usize::MAX,
+            &AtomicBool::new(false),
+            &|| true,
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("the same rows without an unreadable line list completely");
+        let mut paths: Vec<_> = rows.keys().cloned().collect();
+        paths.sort();
+        assert_eq!(paths, ["d", "d/nested", "visible"]);
+    }
+
     /// The serial compare walk holds no more entries than the cap the shared
     /// walk applies: a tree beyond it, skipped links included, is refused as an
     /// incomplete scan instead of growing its rows and links without bound.

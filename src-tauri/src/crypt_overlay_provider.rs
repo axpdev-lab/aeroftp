@@ -7808,6 +7808,46 @@ pub(crate) mod tests {
         );
     }
 
+    /// The only readable wire row is `dirIV`, plus a LIST line FTP cannot parse.
+    /// Without the rclone gap guard the overlay deletes `dirIV` and issues `RMD`.
+    #[tokio::test]
+    async fn rclone_rmdir_refuses_a_gapped_listing_without_dele_or_rmd() {
+        use crate::providers::ftp::walk_scope_tests::provider_on_tree;
+
+        for gaps in [true, false] {
+            let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");
+            let enc_dir = keys.encode_name("sub", true).unwrap();
+            let wire_dir = format!("/AeroCryptTest/{enc_dir}");
+            let listing_dir: &'static str = Box::leak(wire_dir.clone().into_boxed_str());
+            let rows: &'static [&'static str] = if gaps {
+                &["dirIV\r\nbroken"]
+            } else {
+                &["dirIV"]
+            };
+            let listings: &'static [(&'static str, &'static [&'static str])] =
+                Box::leak(Box::new([(listing_dir, rows)]));
+            let (ftp, log) = provider_on_tree(listings).await;
+            let mut overlay = CryptOverlayProvider::new(Box::new(ftp), keys, "/AeroCryptTest");
+            let warnings = crate::providers::CallWarnings::default();
+            let result = warnings.scope(overlay.rmdir("/AeroCryptTest/sub")).await;
+            let sent = log.lock().unwrap().clone();
+            if gaps {
+                assert!(
+                    matches!(result, Err(ProviderError::ParseError(_))),
+                    "gapped listing must refuse rmdir: {result:?}"
+                );
+                assert!(sent.is_empty(), "no DELE or RMD may be sent: {sent:?}");
+                assert!(!warnings.take().is_empty(), "the gap warning is captured");
+            } else {
+                result.expect("complete sentinel-only listing removes the folder");
+                assert_eq!(
+                    sent,
+                    [format!("DELE {wire_dir}/dirIV"), format!("RMD {wire_dir}")]
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn list_decrypts_strictly_below_anchor_and_hides_sentinels() {
         let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");

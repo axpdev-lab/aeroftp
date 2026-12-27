@@ -483,6 +483,45 @@ impl FtpProvider {
         }
     }
 
+    /// The account the record of unread rows is kept under.
+    fn rows_account(&self) -> String {
+        format!(
+            "{}@{}:{}",
+            self.config.username,
+            self.config.host.to_lowercase(),
+            self.config.port
+        )
+    }
+
+    /// Keep the rows a scan or a panel could not read, for
+    /// [`Self::refuse_an_unread_name`]. A lookup of one name answers for
+    /// itself, and a listing for a delete refuses as a whole.
+    fn note_unread_rows(&self, purpose: ListingUse<'_>, folder: &str, rows: &[String]) {
+        if matches!(purpose, ListingUse::Display) {
+            super::ftp_listing::note_unread_rows(
+                &self.rows_account(),
+                &self.absolute_remote_path(folder),
+                rows,
+            );
+        }
+    }
+
+    /// Refuse to upload over a file the listing may have hidden. The caller
+    /// saw no such file (its row could not be read), so neither a comparison
+    /// nor a question came before this upload, and `STOR` would replace it.
+    fn refuse_an_unread_name(&self, remote_path: &str) -> Result<(), ProviderError> {
+        if super::ftp_listing::may_be_in_an_unread_row(
+            &self.rows_account(),
+            &self.absolute_remote_path(remote_path),
+        ) {
+            return Err(ProviderError::AlreadyExists(format!(
+                "{remote_path}: not uploaded, because the server's listing has a row that cannot \
+                 be read and may be this file or its folder. Nothing was replaced."
+            )));
+        }
+        Ok(())
+    }
+
     /// Run the parallel download and publish it only if the object did not
     /// move while the windows were reading it.
     ///
@@ -1057,6 +1096,7 @@ impl FtpProvider {
                         &base_path,
                     );
                     self.listing_has_gaps = listing.unreadable > 0;
+                    self.note_unread_rows(purpose, &base_path, &listing.unreadable_rows);
                     return listing
                         .entries_for(purpose, "MLSD")
                         .map_err(ProviderError::ParseError);
@@ -1141,6 +1181,7 @@ impl FtpProvider {
         // Any omitted row can turn a local file into a false orphan:
         // `list_with_gaps` tells it to the scans that delete.
         self.listing_has_gaps = listing.unreadable > 0;
+        self.note_unread_rows(purpose, &base_path, &listing.unreadable_rows);
         let entries = listing
             .entries_for(purpose, "LIST")
             .map_err(ProviderError::ParseError)?;
@@ -2678,6 +2719,7 @@ impl StorageProvider for FtpProvider {
         let guard = AbandonGuard::arm(&self.abandoned_command);
         let outcome: Result<(), ProviderError> = async {
             Self::refuse_line_breaks("uploading", remote_path)?;
+            self.refuse_an_unread_name(remote_path)?;
             self.redial_if_a_reply_is_pending().await?;
             // PD-FTP-1: a `clone_for_transfer()` pool worker starts unconnected
             // and carries only the spec; it must dial its own control+data
@@ -2887,21 +2929,45 @@ impl StorageProvider for FtpProvider {
             // A LIST row whose name is absolute is taken as the path itself, and
             // a name with `..` resolves above the folder: every entry must be
             // inside the folder before any of them is deleted.
-            let entries =
-                crate::sync_core::listing_to_remove(path, self.list_for_delete(path).await?)?;
-
-            // Delete contents first
-            for entry in entries {
-                if entry.is_walkable_dir() {
-                    // Use Box::pin for recursive async call
-                    Box::pin(self.rmdir_recursive(&entry.path)).await?;
-                } else {
-                    self.delete(&entry.path).await?;
+            //
+            // The whole tree is listed before the first delete: a subfolder
+            // with a row that cannot be read refuses the delete while nothing
+            // is gone yet.
+            // A folder is followed once: names that lead back to one already
+            // listed would never end.
+            let mut scope = crate::sync_core::WalkScope::new(path);
+            let mut folders = vec![path.to_string()];
+            let mut files = Vec::new();
+            let mut listed = 0;
+            while let Some(folder) = folders.get(listed).cloned() {
+                listed += 1;
+                let entries = self.list_for_delete(&folder).await?;
+                for entry in crate::sync_core::listing_to_remove(&folder, entries)? {
+                    if entry.is_walkable_dir() {
+                        match scope.admit(&folder, &entry.path) {
+                            crate::sync_core::WalkStep::Follow => folders.push(entry.path),
+                            crate::sync_core::WalkStep::AlreadyListed => {}
+                            step => {
+                                return Err(crate::sync_core::refused_removal(
+                                    path,
+                                    &entry.path,
+                                    step,
+                                ))
+                            }
+                        }
+                    } else {
+                        files.push(entry.path);
+                    }
                 }
             }
-
-            // Now delete the empty directory
-            self.rmdir(path).await
+            for file in &files {
+                self.delete(file).await?;
+            }
+            // A folder is always after its parent, so the last ones go first.
+            for folder in folders.iter().rev() {
+                self.rmdir(folder).await?;
+            }
+            Ok(())
         }
         .await;
         guard.disarm();
@@ -9961,67 +10027,77 @@ mod rename_contract_tests {
     #[tokio::test]
     async fn partial_ftp_listings_allow_browsing_but_block_orphan_deletes() {
         use crate::sync_core::{scan_remote_tree_checked, ScanOptions, SyncDirection};
-        for list_only in [true, false] {
-            let (mut p, log) = provider_on_server_with(
-                &["/visible"],
-                Quirks {
-                    list_only,
-                    partial_listing: true,
-                    log_commands: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-            assert!(p.list_with_gaps("/").await.unwrap().1);
-            let warnings = crate::providers::CallWarnings::default();
-            let shown = warnings.scope(p.list("/")).await.unwrap();
-            assert_eq!(shown.len(), 1);
-            assert_eq!(shown[0].name, "visible");
-            let messages = warnings.take();
-            assert_eq!(messages.len(), 1);
-            assert!(messages[0].contains(if list_only { "FTP LIST:" } else { "FTP MLSD:" }));
-            assert!(messages[0].contains("incomplete"));
-            assert_eq!(p.stat("/visible").await.unwrap().size, 3);
-            // A name the unread row holds may be there; another one is not.
-            assert!(matches!(
-                p.stat("/row").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(matches!(
-                p.stat("/missing").await,
-                Err(ProviderError::NotFound(_))
-            ));
-            assert!(p.list_for_delete("/").await.is_err());
-            assert!(p.rename("/visible", "/row").await.is_err());
-            assert!(!log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|cmd| cmd.starts_with("RNFR ")));
+        // The warnings of every call stay in this test.
+        let every_call = crate::providers::CallWarnings::default();
+        every_call
+            .scope(async {
+                for list_only in [true, false] {
+                    let (mut p, log) = provider_on_server_with(
+                        &["/visible"],
+                        Quirks {
+                            list_only,
+                            partial_listing: true,
+                            log_commands: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    assert!(p.list_with_gaps("/").await.unwrap().1);
+                    let warnings = crate::providers::CallWarnings::default();
+                    let shown = warnings.scope(p.list("/")).await.unwrap();
+                    assert_eq!(shown.len(), 1);
+                    assert_eq!(shown[0].name, "visible");
+                    let messages = warnings.take();
+                    assert_eq!(messages.len(), 1);
+                    assert!(messages[0].contains(if list_only {
+                        "FTP LIST:"
+                    } else {
+                        "FTP MLSD:"
+                    }));
+                    assert!(messages[0].contains("incomplete"));
+                    assert_eq!(p.stat("/visible").await.unwrap().size, 3);
+                    // A name the unread row holds may be there; another one is not.
+                    assert!(matches!(
+                        p.stat("/row").await,
+                        Err(ProviderError::ParseError(_))
+                    ));
+                    assert!(matches!(
+                        p.stat("/missing").await,
+                        Err(ProviderError::NotFound(_))
+                    ));
+                    assert!(p.list_for_delete("/").await.is_err());
+                    assert!(p.rename("/visible", "/row").await.is_err());
+                    assert!(!log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|cmd| cmd.starts_with("RNFR ")));
 
-            let mut provider: Box<dyn StorageProvider> = Box::new(p);
-            let (_, health, _) =
-                scan_remote_tree_checked(&mut provider, "/", &ScanOptions::default()).await;
-            assert!(health.list_errors > 0);
-            let config = crate::cloud_config::CloudConfig {
-                remote_folder: "/".into(),
-                ..Default::default()
-            };
-            let scan = crate::cloud_service::CloudService::new()
-                .scan_remote_folder_with_provider(&mut *provider, &config)
-                .await
-                .unwrap();
-            assert!(!scan.complete && scan.files.contains_key("visible"));
-            // Even with a readable sibling elsewhere the source is incomplete.
-            assert!(crate::sync::orphan_delete_guard_over(
-                SyncDirection::Download,
-                false,
-                false,
-                &Default::default(),
-                &health
-            )
-            .is_err());
-        }
+                    let mut provider: Box<dyn StorageProvider> = Box::new(p);
+                    let (_, health, _) =
+                        scan_remote_tree_checked(&mut provider, "/", &ScanOptions::default()).await;
+                    assert!(health.list_errors > 0);
+                    let config = crate::cloud_config::CloudConfig {
+                        remote_folder: "/".into(),
+                        ..Default::default()
+                    };
+                    let scan = crate::cloud_service::CloudService::new()
+                        .scan_remote_folder_with_provider(&mut *provider, &config)
+                        .await
+                        .unwrap();
+                    assert!(!scan.complete && scan.files.contains_key("visible"));
+                    // Even with a readable sibling elsewhere the source is incomplete.
+                    assert!(crate::sync::orphan_delete_guard_over(
+                        SyncDirection::Download,
+                        false,
+                        false,
+                        &Default::default(),
+                        &health
+                    )
+                    .is_err());
+                }
+            })
+            .await;
     }
 
     /// The post-login `PWD` is the login folder: a relative `initial_path`
@@ -13299,7 +13375,7 @@ pub(crate) mod walk_scope_tests {
     /// `listings`: each folder with the names its LIST rows carry (a name
     /// ending in `/` is a folder, the slash dropped). Paths are resolved
     /// against the working directory with `.` and `..` read as a server reads
-    /// them; every DELE and RMD is logged with the path it reached.
+    /// them; every DELE, RMD and STOR is logged with the path it reached.
     async fn serve_tree(
         stream: TcpStream,
         listings: Listings,
@@ -13413,6 +13489,20 @@ pub(crate) mod walk_scope_tests {
                         if let Ok((mut socket, _)) = listener.accept().await {
                             let _ = socket.write_all(listing.as_bytes()).await;
                             let _ = socket.shutdown().await;
+                        }
+                    }
+                    "226 Transfer complete\r\n".to_string()
+                }
+                "STOR" => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("STOR {}", resolve(&cwd, &argument)));
+                    if write.write_all(b"150 Send it\r\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(listener) = data.take() {
+                        if let Ok((mut socket, _)) = listener.accept().await {
+                            let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                         }
                     }
                     "226 Transfer complete\r\n".to_string()
@@ -13551,6 +13641,78 @@ pub(crate) mod walk_scope_tests {
                 "{listings:?}: {log:?}"
             );
         }
+    }
+
+    /// A row that cannot be read may be the file about to be uploaded: the
+    /// scan saw no such file, and `STOR` would replace it. Only the names such
+    /// a row may hold are refused, whichever session of the account uploads.
+    #[tokio::test]
+    async fn an_upload_does_not_replace_a_file_the_listing_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[
+            ("/", &["a.txt\r\nd broken lost.txt", "ok/"]),
+            ("/ok", &["b.txt"]),
+        ])
+        .await;
+        // A name nobody listed is uploaded as before.
+        provider.upload(local, "/lost.txt", None).await.unwrap();
+        let (rows, gaps) = provider.list_with_gaps("/").await.unwrap();
+        assert!(gaps && !rows.iter().any(|row| row.name == "lost.txt"));
+        assert!(!provider.list_with_gaps("/ok").await.unwrap().1);
+        log.lock().unwrap().clear();
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        for held in ["/lost.txt", "/broken/new.txt"] {
+            for session in [&mut provider as &mut dyn StorageProvider, worker.as_mut()] {
+                let refused = session.upload(local, held, None).await;
+                assert!(
+                    matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                    "{held}: {refused:?}"
+                );
+            }
+        }
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+        for free in ["/a.txt", "/Lost.txt", "/ok/lost.txt"] {
+            worker.upload(local, free, None).await.unwrap();
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["STOR /a.txt", "STOR /Lost.txt", "STOR /ok/lost.txt"]
+        );
+    }
+
+    /// A row that cannot be read deep in the tree refuses the delete while
+    /// every file is still there; the same tree without it goes, children first.
+    #[tokio::test]
+    async fn an_unread_row_in_a_subfolder_refuses_the_delete_before_the_first_file() {
+        const UNREAD: Listings = &[
+            ("/", &["x/"]),
+            ("/x", &["a.txt", "d/"]),
+            ("/x/d", &["b.txt\r\nbroken"]),
+        ];
+        const READ: Listings = &[
+            ("/", &["x/"]),
+            ("/x", &["a.txt", "d/"]),
+            ("/x/d", &["b.txt"]),
+        ];
+        let (mut provider, log) = provider_on_tree(UNREAD).await;
+        let warnings = crate::providers::CallWarnings::default();
+        let outcome = warnings.scope(provider.rmdir_recursive("/x")).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::ParseError(_))),
+            "{outcome:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "{log:?}");
+
+        let (mut provider, log) = provider_on_tree(READ).await;
+        provider.rmdir_recursive("/x").await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["DELE /x/a.txt", "DELE /x/d/b.txt", "RMD /x/d", "RMD /x"]
+        );
     }
 
     /// A subfolder that is gone leaves the rest of the search. A server that

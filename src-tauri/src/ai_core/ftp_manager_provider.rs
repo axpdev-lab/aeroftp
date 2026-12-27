@@ -60,6 +60,33 @@ impl FtpManagerProvider {
         self.read_folder(path, include_hidden, false).await
     }
 
+    /// One folder, with the reason when it cannot be listed.
+    async fn list_folder(
+        &mut self,
+        path: &str,
+        display: bool,
+    ) -> Result<Vec<RemoteEntry>, ProviderError> {
+        match self.read_folder(path, false, display).await {
+            Ok(entries) => Ok(entries),
+            Err(error) => {
+                // stat uses list_probe directly, so this does not recurse
+                // into list. Only an independent exact parent lookup can
+                // turn an ambiguous refused CWD into a missing directory.
+                match (self.stat(path).await, error) {
+                    (Err(ProviderError::NotFound(_)), _) => {
+                        Err(ProviderError::NotFound(path.into()))
+                    }
+                    // The folder is there and the session still answers: what
+                    // failed is this folder, and a search goes on without it.
+                    (Ok(_), ProviderError::ServerError(message)) => {
+                        Err(ProviderError::PermissionDenied(message))
+                    }
+                    (_, error) => Err(error),
+                }
+            }
+        }
+    }
+
     async fn read_folder(
         &mut self,
         path: &str,
@@ -137,29 +164,11 @@ impl StorageProvider for FtpManagerProvider {
     /// The manager lists only its current folder: it goes there, lists, and
     /// comes back to the folder it was in, whatever the listing answered.
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        match self.list_probe(path, false).await {
-            Ok(entries) => Ok(entries),
-            Err(error) => {
-                // stat uses list_probe directly, so this does not recurse
-                // into list. Only an independent exact parent lookup can
-                // turn an ambiguous refused CWD into a missing directory.
-                match (self.stat(path).await, error) {
-                    (Err(ProviderError::NotFound(_)), _) => {
-                        Err(ProviderError::NotFound(path.into()))
-                    }
-                    // The folder is there and the session still answers: what
-                    // failed is this folder, and a search goes on without it.
-                    (Ok(_), ProviderError::ServerError(message)) => {
-                        Err(ProviderError::PermissionDenied(message))
-                    }
-                    (_, error) => Err(error),
-                }
-            }
-        }
+        self.list_folder(path, false).await
     }
 
     async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.read_folder(path, false, true).await
+        self.list_folder(path, true).await
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -396,6 +405,36 @@ mod probe_contract_tests {
             .await
             .expect("an unambiguous dot name is looked up");
         assert_eq!(found.name, ".env");
+    }
+
+    #[tokio::test]
+    async fn display_keeps_readable_rows_while_probe_refuses_and_both_restore_the_folder() {
+        let (port, _) = crate::providers::ftp::walk_scope_tests::tree_server(&[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible\r\nbroken"]),
+        ])
+        .await;
+        let mut manager = FtpManager::new();
+        manager.connect(&format!("127.0.0.1:{port}")).await.unwrap();
+        manager.login("u", "p").await.unwrap();
+        manager.change_dir("/shown").await.unwrap();
+        let mut provider = FtpManagerProvider(manager);
+        let warnings = crate::providers::CallWarnings::default();
+
+        let displayed = warnings
+            .scope(provider.list_for_display("/x"))
+            .await
+            .expect("display keeps the readable row");
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].name, "visible");
+        assert!(provider.0.is_connected());
+        assert_eq!(provider.0.current_path(), "/shown");
+
+        let refused = provider.list("/x").await;
+        assert!(refused.is_err(), "a probe accepted an incomplete listing");
+        assert!(provider.0.is_connected());
+        assert_eq!(provider.0.current_path(), "/shown");
     }
 
     #[tokio::test]

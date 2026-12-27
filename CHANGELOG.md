@@ -104,6 +104,7 @@ The complete change record, one row per change with its pull request, is in the 
 - **A sync no longer deletes the local copy of a file that an FTP server lists in a form AeroFTP cannot read.** The run copies as usual and holds the deletions back; deleting such a folder on the server is refused.
 - **With an encrypted folder active, browsing Filen and FileLu works even when some entries cannot be read,** with the same warning as without it.
 - **FTP folders are read in more forms:** the year first and sizes with thousands separators on Windows servers, the short rows of Rumpus, a tab before the name, and the links of ProFTPD.
+- **An FTP upload no longer replaces a file the listing could not show.** When the server lists a file in a form AeroFTP cannot read, that file looked absent, and AeroCloud, a sync or an upload from the file panel could replace it without asking. Such a file is now left as it is, with the reason, also when "overwrite" was chosen, and the others go on. AeroCloud keeps it for review. A recursive delete now reads the whole tree before it removes the first file.
 - **FTP works with a server reached over IPv6** that accepts only the extended passive mode.
 - **FTPS no longer hangs on a command left waiting in the encrypted channel** (#1750).
 - **A file of yours named `<file>.aerotmp` is left alone** (#1795, #1805).

@@ -14,6 +14,7 @@
 
 use super::types::RemoteEntry;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
+use std::collections::HashMap;
 
 /// Byte offset where whitespace-separated field `n` (0-based) begins.
 ///
@@ -366,7 +367,10 @@ impl Listing {
                 ListingUse::Lookup(name)
                     if self.entries.iter().any(|e| e.name == name)
                         || !(self.entries.is_empty()
-                            || self.unreadable_rows.iter().any(|row| row.contains(name))) => {}
+                            || self
+                                .unreadable_rows
+                                .iter()
+                                .any(|row| row_may_hold(row, name))) => {}
                 _ => return Err(message),
             }
         }
@@ -382,9 +386,81 @@ impl Listing {
 pub(crate) fn warn_unreadable_rows(listing: &Listing, context: &str) {
     if let (n, Some(first)) = (listing.unreadable, listing.unreadable_rows.first()) {
         if n > 0 {
-            tracing::warn!("{context}: {n} listing row(s) could not be parsed; first was: {first}");
+            let shape = row_shape(first);
+            tracing::warn!(
+                "{context}: {n} listing row(s) could not be parsed; first was like: {shape}"
+            );
         }
     }
+}
+
+/// The form of a row without its content: every letter is `x`, every digit is
+/// `0`. Enough to tell which server dialect it is, and no name reaches the log.
+fn row_shape(row: &str) -> String {
+    row.chars()
+        .take(200)
+        .map(|c| match c {
+            c if c.is_numeric() => '0',
+            c if c.is_alphanumeric() => 'x',
+            c if c.is_control() || !c.is_ascii() => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether an unread row may hold the file `name`: the name stands in it as a
+/// whole word, so `txt` is not found in `other.txt`.
+fn row_may_hold(row: &str, name: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "/;\"'".contains(c));
+    !name.is_empty()
+        && row.match_indices(name).any(|(at, _)| {
+            edge(row[..at].chars().next_back()) && edge(row[at + name.len()..].chars().next())
+        })
+}
+
+/// The rows that could not be read, by account and folder, from the last
+/// listing of each folder a scan or a panel took as its picture of the server.
+/// One record for the process: the session that uploads is often not the one
+/// that listed (a transfer worker, a pool). Kept in memory, never logged.
+static UNREAD_ROWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, FolderRows>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Folder, then the rows of its last listing that could not be read.
+type FolderRows = HashMap<String, Vec<String>>;
+
+/// Record what the listing of `folder` could not read. A complete listing
+/// clears the folder's rows, and is itself recorded once the account has a
+/// folder with gaps: a folder that was listed is known to be there.
+pub(crate) fn note_unread_rows(account: &str, folder: &str, rows: &[String]) {
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if rows.is_empty() && !all.contains_key(account) {
+        return;
+    }
+    all.entry(account.to_string())
+        .or_default()
+        .insert(crate::sync_core::walk_path_key(folder), rows.to_vec());
+}
+
+/// Whether `path`, or a folder above it that was not listed, may be in a row
+/// the last listing could not read.
+pub(crate) fn may_be_in_an_unread_row(account: &str, path: &str) -> bool {
+    let all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(folders) = all.get(account) else {
+        return false;
+    };
+    let path = crate::sync_core::walk_path_key(path);
+    let mut path = path.as_str();
+    while let Some((folder, name)) = path.rsplit_once('/') {
+        let key = if folder.is_empty() { "/" } else { folder };
+        if let Some(rows) = folders.get(key) {
+            return rows.iter().any(|row| row_may_hold(row, name));
+        }
+        if folder.is_empty() {
+            break;
+        }
+        path = folder;
+    }
+    false
 }
 
 /// The leading date of a DOS-style listing row as `(year, month, day)` text:
@@ -971,6 +1047,15 @@ mod tests {
         );
     }
 
+    /// The log says how a row is made, never what it says.
+    #[test]
+    fn the_logged_shape_of_a_row_holds_none_of_its_text() {
+        assert_eq!(
+            row_shape("-rw-r--r-- 7 payroll-2026.xlsx\tpass: Zè1\u{1b}[0m"),
+            "-xx-x--x-- 0 xxxxxxx-0000.xxxx?xxxx: xx0?[0x"
+        );
+    }
+
     #[test]
     fn unreadable_rows_never_prove_absence() {
         for (verb, rows) in [
@@ -1002,6 +1087,11 @@ mod tests {
         assert!(probe()
             .entries_for(ListingUse::Lookup("new.txt"), "MLSD")
             .is_ok());
+        // Nor one whose name is only a piece of the unread one.
+        for piece in ["txt", "lost", "ost.txt"] {
+            let found = probe().entries_for(ListingUse::Lookup(piece), "MLSD");
+            assert!(found.is_ok(), "{piece}");
+        }
         assert!(probe()
             .entries_for(ListingUse::Lookup("good"), "MLSD")
             .is_ok());

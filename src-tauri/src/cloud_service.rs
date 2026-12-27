@@ -6803,10 +6803,22 @@ impl CloudService {
                             remote_path
                         );
                         self.revoke_cloud_receipt(comparison);
-                        provider
-                            .upload(&local_info.path, &remote_path, None)
-                            .await
-                            .map_err(|e| format!("Upload failed: {}", e))?;
+                        match provider.upload(&local_info.path, &remote_path, None).await {
+                            Ok(()) => {}
+                            // FTP: the listing may have hidden this file. It
+                            // is kept for review, and the other files still
+                            // save what this cycle synced.
+                            Err(ProviderError::AlreadyExists(reason))
+                                if matches!(
+                                    provider.provider_type(),
+                                    ProviderType::Ftp | ProviderType::Ftps
+                                ) =>
+                            {
+                                self.withhold_review_update(comparison, &reason);
+                                return Ok(SyncAction::Skip);
+                            }
+                            Err(e) => return Err(format!("Upload failed: {e}")),
+                        }
                         self.note_upload_ended(&comparison.relative_path, Utc::now());
 
                         // After upload, stat the remote file to get the server-assigned mtime,
@@ -23443,6 +23455,52 @@ pub(crate) mod baseline_tests {
             assert!(svc.withheld_updates.lock().unwrap().is_empty());
         }
         assert_eq!(std::fs::read(local.path().join("folder")).unwrap(), b"mine");
+    }
+
+    /// The server lists `lost.txt` in a row that cannot be read, so the plan
+    /// has it on this side only. It is not uploaded over the server's copy,
+    /// the user is asked to look, and the file with another name goes up.
+    #[test]
+    fn a_file_an_ftp_listing_may_hide_is_kept_for_review_not_overwritten() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            for name in ["lost.txt", "new.txt"] {
+                std::fs::write(local.path().join(name), name).unwrap();
+            }
+            let (mut provider, log) = crate::providers::ftp::walk_scope_tests::provider_on_tree(&[
+                ("/", &["pair/"]),
+                ("/pair", &["seen.txt\r\nd broken lost.txt"]),
+            ])
+            .await;
+            let mut config = setup_config(local.path(), Some("one"));
+            config.remote_folder = "/pair".to_string();
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            for (name, action) in [
+                ("lost.txt", SyncAction::Skip),
+                ("new.txt", SyncAction::Upload),
+            ] {
+                let row = plan
+                    .comparisons
+                    .iter()
+                    .find(|row| row.relative_path == name)
+                    .unwrap();
+                let policy = plan.update_policy;
+                assert_eq!(svc.resolve_action(&config, row, policy), SyncAction::Upload);
+                let done = svc
+                    .process_comparison_with_provider(&mut provider, &config, row, policy)
+                    .await;
+                assert_eq!(done, Ok(action), "{name}");
+            }
+            let held = svc.withheld_updates.lock().unwrap().clone();
+            assert_eq!(held.keys().collect::<Vec<_>>(), ["lost.txt"]);
+            assert!(held["lost.txt"].1, "asks for review");
+            assert_eq!(*log.lock().unwrap(), ["STOR /pair/new.txt"]);
+        });
     }
 
     /// The scan listed the file, and its folder can no longer be entered: that

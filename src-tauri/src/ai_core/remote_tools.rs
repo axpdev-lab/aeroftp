@@ -5113,6 +5113,7 @@ mod tests {
         stat_fails_with: Option<String>,
         list_fails_with: Option<String>,
         listing_authoritative: bool,
+        listing_gaps: bool,
         conditional_result: Option<Result<bool, String>>,
         /// When set, `mkdir` fails with this message instead of the default
         /// "unused", so a test can hand the walk the wording a real server
@@ -5221,6 +5222,7 @@ mod tests {
                 stat_fails_with: None,
                 list_fails_with: None,
                 listing_authoritative: true,
+                listing_gaps: false,
                 conditional_result: None,
                 mkdir_fails_with: None,
                 mkdir_calls: Mutex::new(Vec::new()),
@@ -5293,6 +5295,9 @@ mod tests {
             self.tree.get(path).cloned().ok_or_else(|| {
                 crate::providers::ProviderError::NotFound(path.to_string()).to_string()
             })
+        }
+        async fn list_with_gaps(&self, path: &str) -> Result<(Vec<RemoteEntry>, bool), String> {
+            Ok((self.list(path).await?, self.listing_gaps))
         }
         async fn stat(&self, path: &str) -> Result<RemoteEntry, String> {
             self.stat_calls.lock().unwrap().push(path.to_string());
@@ -9303,6 +9308,49 @@ mod tests {
             reconciled["summary"]["remote_scan_errors"], 1,
             "{reconciled}"
         );
+    }
+
+    /// A listing that returns rows with `gaps = true` still keeps those rows,
+    /// but counts a scan error so the doctor and reconcile report it. With
+    /// `gaps = false` the same rows scan as complete.
+    #[tokio::test]
+    async fn scans_keep_readable_entries_from_gapped_listings_and_flag_the_scan() {
+        for gaps in [false, true] {
+            let mut tree = std::collections::HashMap::new();
+            tree.insert("/root".to_string(), vec![entry("/root/a.txt", false, 4)]);
+            let backend = Arc::new(FakeBackend {
+                tree,
+                listing_gaps: gaps,
+                ..FakeBackend::sample()
+            });
+            let exclude = crate::sync_exclude::ExcludeMatcher::default();
+            let ctx = test_ctx(Arc::clone(&backend));
+            let (files, completeness) =
+                scan_remote_files(&ctx, backend.as_ref(), "/root", &exclude, "sync_doctor")
+                    .await
+                    .expect("scan runs");
+            assert_eq!(files.len(), 1, "gaps={gaps}: entry count");
+            assert!(files.contains_key("a.txt"), "gaps={gaps}: a.txt retained");
+            assert_eq!(completeness.list_errors, usize::from(gaps), "gaps={gaps}");
+            assert_eq!(completeness.is_complete(), !gaps, "gaps={gaps}");
+
+            let local = tempfile::tempdir().expect("tempdir");
+            let args = json!({
+                "server": "srv",
+                "local_dir": local.path().to_string_lossy(),
+                "remote_dir": "/root",
+            });
+            let doctor = sync_doctor(&ctx, &args).await.expect("the doctor runs");
+            let reconciled = reconcile(&ctx, &args).await.expect("reconcile runs");
+            if gaps {
+                assert_eq!(doctor["status"], "attention", "{doctor}");
+                assert_eq!(doctor["summary"]["remote_files"], 1, "{doctor}");
+                assert_eq!(reconciled["status"], "partial", "{reconciled}");
+            } else {
+                assert_eq!(doctor["status"], "ok", "{doctor}");
+                assert_eq!(reconciled["status"], "differences_found", "{reconciled}");
+            }
+        }
     }
 
     /// The same for a local folder the walk cannot read: its files are not

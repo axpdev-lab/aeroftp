@@ -52279,6 +52279,45 @@ mod legacy_ftp_walk_tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_incomplete_ftp_sync_scan_is_refused_and_restores_the_session() {
+        const INCOMPLETE: Listings = &[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible\r\nbroken"]),
+        ];
+        const COMPLETE: Listings = &[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible"]),
+        ];
+        for (listings, expected_errors) in [(INCOMPLETE, 1), (COMPLETE, 0)] {
+            let mut session = session_on(listings).await;
+            session.change_dir("/shown").await.unwrap();
+            let warnings = crate::providers::CallWarnings::default();
+            let (rows, scan) = warnings
+                .scope(get_remote_files_recursive_with_progress(
+                    &mut session,
+                    "/x",
+                    &[],
+                    None,
+                    &|_, _, _| {},
+                ))
+                .await
+                .expect("a listing gap is scan metadata, not a transport error");
+            assert_eq!(scan.list_errors, expected_errors, "{scan:?}");
+            assert_eq!(session.current_path(), "/shown");
+            if expected_errors == 0 {
+                assert_eq!(keys(rows.keys()), ["/visible"]);
+                ensure_scan_complete("remote", "/x", &scan).unwrap();
+            } else {
+                assert!(rows.is_empty(), "a strict listing returns no partial rows");
+                let error = ensure_scan_complete("remote", "/x", &scan).unwrap_err();
+                assert!(error.contains(crate::SCAN_INCOMPLETE_MARKER), "{error}");
+            }
+        }
+    }
+
     /// AeroCloud leaves a link to a folder out of the sync, so the picker does
     /// not offer it, nor what it leads to.
     #[tokio::test]
