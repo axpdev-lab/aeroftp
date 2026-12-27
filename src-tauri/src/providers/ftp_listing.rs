@@ -14,7 +14,7 @@
 
 use super::types::RemoteEntry;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Byte offset where whitespace-separated field `n` (0-based) begins.
 ///
@@ -435,15 +435,14 @@ type FolderRows = HashMap<String, UnreadRows>;
 #[derive(Default)]
 struct UnreadRows {
     rows: Vec<String>,
-    /// Names those rows seem to hold that were also read: an entry the caller
-    /// saw is not a hidden one.
-    seen: Vec<String>,
+    /// The names that were read beside them: a row may hold one of these too,
+    /// and an entry the caller saw is not a hidden one.
+    seen: HashSet<String>,
 }
 
 impl UnreadRows {
     fn may_hide(&self, name: &str) -> bool {
-        !self.seen.iter().any(|read| read == name)
-            && self.rows.iter().any(|row| row_may_hold(row, name))
+        !self.seen.contains(name) && self.rows.iter().any(|row| row_may_hold(row, name))
     }
 }
 
@@ -456,15 +455,11 @@ pub(crate) fn note_unread_rows(account: &str, folder: &str, listing: &Listing) {
     if rows.is_empty() && !all.contains_key(account) {
         return;
     }
-    let unread = UnreadRows {
-        rows: rows.clone(),
-        seen: listing
-            .entries
-            .iter()
-            .filter(|entry| rows.iter().any(|row| row_may_hold(row, &entry.name)))
-            .map(|entry| entry.name.clone())
-            .collect(),
-    };
+    let mut unread = UnreadRows::default();
+    if !rows.is_empty() {
+        unread.rows = rows.clone();
+        unread.seen = listing.entries.iter().map(|e| e.name.clone()).collect();
+    }
     let folder = crate::sync_core::walk_path_key(folder);
     let folders = all.entry(account.to_string()).or_default();
     // What was known below a folder this listing may hide is older than the

@@ -483,6 +483,16 @@ impl FtpProvider {
         }
     }
 
+    /// `path` as the record of unread rows names it. The current folder and a
+    /// drive-qualified path (`C:/x`) are whole already.
+    fn rows_path(&self, path: &str) -> String {
+        if path == self.current_path || names_one_folder(path) {
+            server_path(path.to_string())
+        } else {
+            self.absolute_remote_path(path)
+        }
+    }
+
     /// The account the record of unread rows is kept under.
     fn rows_account(&self) -> String {
         format!(
@@ -505,7 +515,7 @@ impl FtpProvider {
         if matches!(purpose, ListingUse::Display) {
             super::ftp_listing::note_unread_rows(
                 &self.rows_account(),
-                &self.absolute_remote_path(folder),
+                &self.rows_path(folder),
                 listing,
             );
         }
@@ -517,7 +527,7 @@ impl FtpProvider {
     fn refuse_an_unread_name(&self, remote_path: &str) -> Result<(), ProviderError> {
         if super::ftp_listing::may_be_in_an_unread_row(
             &self.rows_account(),
-            &self.absolute_remote_path(remote_path),
+            &self.rows_path(remote_path),
         ) {
             return Err(ProviderError::AlreadyExists(format!(
                 "{remote_path}: not uploaded, because the server's listing has a row that cannot \
@@ -13697,6 +13707,27 @@ pub(crate) mod walk_scope_tests {
             *log.lock().unwrap(),
             ["STOR /a.txt", "STOR /Lost.txt", "STOR /ok/lost.txt"]
         );
+    }
+
+    /// A server that answers `PWD` with a drive (`C:/Users/u`): the listing of
+    /// the current folder and an upload into it name the same folder.
+    #[tokio::test]
+    async fn an_unread_row_is_found_again_under_a_drive_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[("/", &["a.txt\r\nd broken lost.txt"])]).await;
+        provider.current_path = "C:/Users/u".to_string();
+        assert!(provider.list_with_gaps(".").await.unwrap().1);
+        for held in ["lost.txt", "C:/Users/u/lost.txt", "C:\\Users\\u\\lost.txt"] {
+            let refused = provider.upload(local, held, None).await;
+            assert!(
+                matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                "{held}: {refused:?}"
+            );
+        }
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     /// A worker dials on its first transfer and lands in the profile's start

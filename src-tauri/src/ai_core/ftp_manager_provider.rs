@@ -71,6 +71,11 @@ impl FtpManagerProvider {
         match self.read_folder(path, false, display).await {
             Ok(entries) => Ok(entries),
             Err(error) => {
+                // The folder was entered and listed: it is there, whatever
+                // its parent's listing says.
+                if let Some(FtpManagerError::IncompleteListing(message)) = error.downcast_ref() {
+                    return Err(ProviderError::ParseError(message.clone()));
+                }
                 // stat uses list_probe directly, so this does not recurse
                 // into list. Only an independent exact parent lookup can
                 // turn an ambiguous refused CWD into a missing directory.
@@ -82,9 +87,6 @@ impl FtpManagerProvider {
                     // failed is this folder, and a search goes on without it.
                     (Ok(_), Some(FtpManagerError::Refused { code: 500..=599 })) => {
                         Err(ProviderError::PermissionDenied(error.to_string()))
-                    }
-                    (Ok(_), Some(FtpManagerError::IncompleteListing(message))) => {
-                        Err(ProviderError::ParseError(message.clone()))
                     }
                     // A temporary refusal (`425`) says nothing about access.
                     _ => Err(failed(error)),
@@ -410,6 +412,25 @@ mod probe_contract_tests {
             .await
             .expect("an unambiguous dot name is looked up");
         assert_eq!(found.name, ".env");
+    }
+
+    /// The folder was listed, so its unread rows are its own failure also when
+    /// the listing of its parent has some.
+    #[tokio::test]
+    async fn an_incomplete_folder_under_an_incomplete_parent_says_so() {
+        let (port, _) = crate::providers::ftp::walk_scope_tests::tree_server(&[
+            ("/", &["x/", "a.txt\r\nbroken"]),
+            ("/x", &["visible\r\nbroken"]),
+        ])
+        .await;
+        let mut manager = FtpManager::new();
+        manager.connect(&format!("127.0.0.1:{port}")).await.unwrap();
+        manager.login("u", "p").await.unwrap();
+        let refused = FtpManagerProvider(manager).list("/x").await;
+        assert!(
+            matches!(refused, Err(ProviderError::ParseError(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
