@@ -1,6 +1,6 @@
 # Universal Credential Vault - Technical Documentation
 
-> AeroFTP v4.2.9 - reviewed 17 December 2026
+> AeroFTP v4.3.0 - reviewed 28 December 2026
 
 ---
 

@@ -20718,9 +20718,9 @@ mod tests {
     /// save stands between its vault value and its row: it finds the lock taken,
     /// and the value saved stays in both places.
     #[test]
-    fn a_retired_profile_secret_waits_for_a_save_in_another_process() {
+    fn a_profile_secret_is_not_retired_during_a_save_in_another_process() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
-            "user_partitions::tests::a_retired_profile_secret_waits_for_a_save_in_another_process",
+            "user_partitions::tests::a_profile_secret_is_not_retired_during_a_save_in_another_process",
         ) {
             return;
         }

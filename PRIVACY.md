@@ -1,6 +1,6 @@
 # AeroFTP Privacy Policy
 
-*Last updated: 2026-12-17*
+*Last updated: 2026-12-28*
 
 ## Overview
 

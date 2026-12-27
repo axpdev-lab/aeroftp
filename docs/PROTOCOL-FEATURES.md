@@ -1,7 +1,7 @@
 # AeroFTP Protocol Features Matrix
 
-> Last Updated: 17 December 2026
-> Version: v4.2.9
+> Last Updated: 28 December 2026
+> Version: v4.3.0
 >
 > **Note**: AeroFTP organizes integrations on three tiers:
 >
@@ -957,7 +957,7 @@ and the model registry for current transport/model boundaries.
 | GPU Monitoring | N/A | N/A | N/A | N/A | N/A | **Yes** | N/A | N/A | N/A | N/A |
 | Model Family Templates | N/A | N/A | N/A | N/A | N/A | **8 families** | N/A | N/A | N/A | N/A |
 
-### AeroAgent tool surfaces (v4.2.9)
+### AeroAgent tool surfaces (v4.3.0)
 
 The GUI has 86 built-in tools (30 safe, 43 medium, 13 high), plus discovered
 MCP/plugin/macro tools. The CLI agent has 39 tools. The native MCP server has

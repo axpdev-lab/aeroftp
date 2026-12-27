@@ -85,7 +85,7 @@ The complete change record, one row per change with its pull request, is in the 
 - **A download that keeps failing no longer fills the disk with old versions** (#1805).
 - **Several files with the same name in one folder of Google Drive or MEGA are left alone,** and named among what the sync left out (#1795).
 - **AeroCloud no longer follows a link to a folder on the server,** and a folder left out there is not deleted here because its accents are written differently (#1795).
-- **After a switch of account the window keeps nothing of the one before:** settings, AeroCloud panel and notices. Unsaved changes in a server form are asked about first (#1806).
+- **After a switch of account the window drops the settings, the AeroCloud panel and the notices of the one before.** A switch or a lock from the menu asks first when a server form has unsaved changes (#1806).
 - **`Foo.txt` and `foo.txt` stay two files** on disks that tell them apart (#1795).
 - **A broken download leaves the old file whole** also from a local folder, a phone, an AeroShare drive, Drime, OpenStack Swift and GitLab (#1789, #1795), and what a crash leaves behind no longer blocks the next download (#1789).
 
@@ -96,11 +96,12 @@ The complete change record, one row per change with its pull request, is in the 
 - **An S3 rename or copy above 5 GiB keeps metadata, headers and tags,** and a rename deletes the original only once the copy is there (#1771, #1772).
 - **FileLu over S3 lists, renames and deletes folders as folders,** and a file FileLu keeps after a delete is no longer reported as deleted (#1772, #1798).
 - **A copy Immich did not make is refused with the reason,** instead of being reported as made (#1804).
-- **Immich lists the real size of each photo,** and two photos of the same name in an album are no longer confused when one is opened, shared or deleted (#1807).
+- **Immich lists the size of each photo it has read,** and two photos of the same name in an album are no longer confused when one is opened, shared or deleted (#1807).
 - **An Internxt file stored in several parts is refused with the reason,** instead of being saved cut short (#1806).
 - **An AeroShare recipient is told as soon as the file has arrived** (#1806).
 - **Rename and folder move work on S3 services that cannot copy by themselves** (#1771), and on Azure a file and a folder with the same name are both copied and both deleted (#1752).
 - **Folders copy on FTP servers that hide why they refuse one,** such as vsftpd (#1804).
+- **Folders open on FTP servers for Windows that write the year first in a listing.**
 - **FTPS no longer hangs on a command left waiting in the encrypted channel** (#1750).
 - **A file of yours named `<file>.aerotmp` is left alone** (#1795, #1805).
 
@@ -118,14 +119,14 @@ The complete change record, one row per change with its pull request, is in the 
 - **The actions of a provider work on encrypted items,** and GitHub and GitLab receive the commit message you type (#1792).
 - **A server that refuses remote commands no longer leaves AeroFTP waiting** (#1768).
 - **The SSH shell reaches a server given as an IPv6 address** (#1806).
-- **`profile-convert-mode` keeps the encrypted folder of the profile usable,** and an rclone export of a Custom S3 profile on a known vendor writes what that vendor needs (#1806).
+- **`profile-convert-mode` keeps the encrypted folder of the profile usable,** and an rclone export of a Custom S3 profile on a known vendor such as Dosya, Telnyx or Scaleway writes what that vendor needs (#1806).
 - **The keys generated for the S3 server of Filen Desktop use only characters Filen accepts** (@EhudKirsh, #1799, #1803).
 
 **AeroAgent**
 
 - **Every tool result reaches the model,** with every OpenAI-compatible provider, Gemini and the older Claude models, and a failed tool gives its real error (#1790, #1793, #1794).
 - **A tool call that arrives incomplete does not run,** and a plan stops after a step that failed in part (#1790, #1794).
-- **Only a tool that changes nothing is repeated by itself.** For any other the model is told that the call may have run already (#1806).
+- **Only a tool that changes nothing is repeated by itself.** When another one times out, the model is told that the call may have run already (#1806).
 - **Stop names the tools that were still running,** and a saved chat remembers which ones ran and which were refused (#1802).
 - **Chats and their branches keep their messages** (#1792).
 - **The text is readable in the light theme** (#1790, #1794).
@@ -138,9 +139,9 @@ The complete change record, one row per change with its pull request, is in the 
 - **AeroFile no longer shakes in folders of more than 100 items with Large icons** (@EhudKirsh, #1801, #1803).
 - **AeroImage saves a cropped PNG in the smallest form it finds,** where a crop could make the file bigger (@EhudKirsh, #1800, #1803).
 - **Run in the terminal no longer adds its command to a line you typed** (#1791).
-- **A mounted drive opens in Windows Explorer whatever the dates of the server look like.** One file with a date in another form was enough for "The parameter is incorrect" on the whole folder.
+- **A mounted drive opens in Windows Explorer also when the server gives dates in another form.** One such file was enough for "The parameter is incorrect" on the whole folder.
 - **The MSI no longer installs over the setup version,** and an update says which command or drive stops it before it starts (#1791).
-- **The close button of the window makes the same checks as Quit,** and Quit asks before it discards a connection form (#1806).
+- **The close button makes the same checks as Quit when it ends the app,** and Quit asks before it discards a connection form (#1806).
 - **A refused certificate is named in every language of Windows** (#1791).
 - **Importing a backup no longer damages a database in use** (#1792).
 - **The titles of a failed import are translated** in the 47 languages (#1807).
