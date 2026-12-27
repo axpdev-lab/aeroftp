@@ -151,11 +151,10 @@ async fn connect(cwd: &Path, path: &str) -> Shared {
     let key =
         russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
             .expect("ed25519 key");
-    let config = Arc::new(russh::server::Config {
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.keys = vec![key];
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (cwd, path) = (cwd.to_path_buf(), path.to_string());

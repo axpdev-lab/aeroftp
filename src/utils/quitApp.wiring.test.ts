@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
+import { FormDraft } from '../components/IntroHub/formDraft';
+import desktop from '../../src-tauri/capabilities/default.json';
 import { act, createElement } from 'react';
 import { unlockCount, unlocksSettled } from './unlockCount';
 import { createRoot, type Root } from 'react-dom/client';
@@ -165,8 +167,12 @@ async function compileHandleQuit(deps: {
     previewDirtyRef: { current: false },
     devToolsDirtyRef: { current: false },
     localTransferCountRef: { current: 0 },
+    formsGuardRef: { current: () => null },
     quitPendingRef: { current: false },
     setQuitPending: vi.fn(),
+    setFormsLocked: vi.fn(),
+    setLockedRefusal: vi.fn(),
+    quitLocked: () => false,
     prepareQuitApp: deps.prepareQuitApp ?? vi.fn(async () => undefined),
     cancelPreparedQuit: deps.cancelPreparedQuit ?? vi.fn(async () => undefined),
     t: deps.t ?? ((key: string) => key),
@@ -297,6 +303,10 @@ async function compileAppPreviewOnDirtyChange(previewDirtyRef: { current: boolea
 }
 
 describe('quit wiring guards', () => {
+  it('can restore the minimized window before asking whether to discard edits', () => {
+    expect(desktop.permissions).toContain('core:window:allow-unminimize');
+  });
+
   it('onQuit in App.tsx is the guarded handleQuit, never a window close', () => {
     const line = APP.split('\n').find((l) => l.includes('onQuit={'));
     expect(line, 'App.tsx passes an onQuit prop').toBeDefined();
@@ -343,6 +353,93 @@ describe('quit wiring guards', () => {
 });
 
 describe('quit guard behavioral regressions', () => {
+  function formQuit() {
+    const draft = new FormDraft();
+    draft.interact();
+    draft.update({ server: 'one' }, { settled: true, editing: true });
+    const show = vi.fn(async () => undefined);
+    const deps = {
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      setShowActivityLog: vi.fn(),
+      formsGuardRef: { current: (include?: (version: symbol) => boolean) => draft.guard(include) },
+      quitLocked: vi.fn(() => false),
+      setFormsLocked: vi.fn(),
+      setLockedRefusal: vi.fn(),
+      getCurrentWindow: () => ({ isVisible: async () => false, show, unminimize: vi.fn(), setFocus: vi.fn() }),
+      mayLeaveAccount: vi.fn(async () => true),
+      prepareQuitApp: vi.fn(async () => undefined),
+      cancelPreparedQuit: vi.fn(async () => undefined),
+      quitApp: vi.fn(async () => undefined),
+    };
+    return { draft, deps, show };
+  }
+
+  it('reveals the tray window and asks only once before preparing, then respects Keep editing', async () => {
+    const { deps, show } = formQuit();
+    deps.mayLeaveAccount.mockResolvedValue(false);
+    const quit = await compileHandleQuit(deps);
+    await Promise.all([quit(), quit()]);
+    expect(deps.mayLeaveAccount).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledBefore(deps.mayLeaveAccount);
+    expect(deps.prepareQuitApp).not.toHaveBeenCalled();
+    deps.mayLeaveAccount.mockResolvedValue(true);
+    await quit();
+    expect(deps.mayLeaveAccount).toHaveBeenCalledTimes(2);
+    expect(deps.quitApp).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a locked window with a draft instead of awaiting an invisible question', async () => {
+    const { deps } = formQuit();
+    deps.quitLocked.mockReturnValue(true);
+    await (await compileHandleQuit(deps))();
+    expect(deps.prepareQuitApp).not.toHaveBeenCalled();
+    expect(deps.mayLeaveAccount).not.toHaveBeenCalled();
+    expect(deps.setShowActivityLog).toHaveBeenCalledWith(true);
+    // The lock screen covers the toast: it says so itself.
+    expect(deps.setLockedRefusal).toHaveBeenCalledWith('modalGuard.dirtyTitle');
+    expect(APP.match(/lockFeedback=\{lockFeedback\}/g)).toHaveLength(2);
+  });
+
+  it('refuses while a server form is being saved, and asks nothing', async () => {
+    const { deps } = formQuit();
+    const saving = { ...deps, formsGuardRef: { current: () => 'busy' } };
+    await (await compileHandleQuit(saving))();
+    expect(deps.mayLeaveAccount).not.toHaveBeenCalled();
+    expect(deps.prepareQuitApp).not.toHaveBeenCalled();
+    expect(deps.quitApp).not.toHaveBeenCalled();
+  });
+
+  it('takes no edit in a server form from the last question on, until a quit that fails', async () => {
+    const { deps } = formQuit();
+    const seen: string[] = [];
+    deps.setFormsLocked.mockImplementation((locked: boolean) => { seen.push(`locked ${locked}`); });
+    deps.mayLeaveAccount.mockImplementation(async () => { seen.push('asked'); return true; });
+    deps.prepareQuitApp.mockImplementation(async () => { seen.push('prepared'); });
+    deps.quitApp.mockImplementationOnce(async () => { seen.push('quit'); });
+    const quit = await compileHandleQuit(deps);
+    await quit();
+    expect(seen).toEqual(['asked', 'locked true', 'prepared', 'quit']);
+    deps.quitApp.mockRejectedValueOnce(new Error('Active file transfer'));
+    await (await compileHandleQuit({ ...deps, quitPendingRef: { current: false } }))();
+    expect(seen[seen.length - 1]).toBe('locked false');
+    expect(APP).toMatch(/\{\.\.\.\(formsLocked \? \{ inert: '' \} : \{\}\)\}>\s*<IntroHub/);
+  });
+
+  it.each([false, true])('cancels preparation for an edit during the wait, already dirty = %s', async dirty => {
+    const { deps, draft } = formQuit();
+    if (!dirty) draft.update({}, { settled: true, editing: true });
+    deps.prepareQuitApp.mockImplementation(async () => {
+      draft.update({ server: 'two' }, { settled: true, editing: true });
+    });
+    await (await compileHandleQuit(deps))();
+    expect(deps.cancelPreparedQuit).toHaveBeenCalledOnce();
+    expect(deps.quitApp).not.toHaveBeenCalled();
+    expect(deps.mayLeaveAccount).toHaveBeenCalledTimes(dirty ? 1 : 0);
+  });
+
   let root: Root | null = null;
   let host: HTMLDivElement | null = null;
 

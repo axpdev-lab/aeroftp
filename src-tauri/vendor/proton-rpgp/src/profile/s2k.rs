@@ -72,7 +72,7 @@ impl StringToKeyOption {
             StringToKeyOption::Argon2 {
                 sym_alg, aead_mode, ..
             } => {
-                let mut nonce = vec![0_u8; aead_mode.nonce_size()];
+                let mut nonce = vec![0_u8; aead_mode.nonce_size().unwrap_or_default()];
                 rng.fill_bytes(&mut nonce);
 
                 S2kParams::Aead {

@@ -148,6 +148,11 @@ fn per_profile_key(base: &str, profile_id: &str) -> String {
     }
 }
 
+/// The name under `target_id` of the secret `key` of `source_id`.
+pub fn copied_key(key: &str, source_id: &str, target_id: &str) -> Option<String> {
+    per_profile_key_base(key, source_id).map(|base| per_profile_key(base, target_id))
+}
+
 /// Copy the secrets named by `source_keys` (each `<base>_<source_id>`) onto
 /// `<base>_<target_id>`, all or nothing.
 ///

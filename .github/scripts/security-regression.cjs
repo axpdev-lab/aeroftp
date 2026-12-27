@@ -243,10 +243,10 @@ function checkPluginSandboxConstraints() {
   }
 }
 
-// RUSTSEC-2026-0620 is ignored by ID in src-tauri/.cargo/audit.toml for the two
-// copies that have no patched release (4.1.3, and 5.0.0-rc.0 in the standalone
-// peer-l0 lock). An ID ignore would also hide a 5.x copy below 5.1.0 coming back,
-// so the lockfiles are checked by version here.
+// RUSTSEC-2026-0620 is ignored by ID in src-tauri/.cargo/audit.toml: the advisory
+// lists only >= 5.1.0 as patched, although 4.1.4 carries the fix. An ID ignore
+// would also hide an affected copy coming back, so the lockfiles are checked by
+// version here.
 function lockedVersions(content, crate) {
   const versions = [];
   const re = /\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"/g;
@@ -264,13 +264,16 @@ function isPatchedCurve25519(version) {
   if (!m || m[4]) {
     return false;
   }
-  const [major, minor] = [Number(m[1]), Number(m[2])];
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major === 4) {
+    return minor > 1 || (minor === 1 && patch >= 4);
+  }
   return major > 5 || (major === 5 && minor >= 1);
 }
 
 const CURVE25519_LOCKS = [
-  { file: 'src-tauri/Cargo.lock', documented: ['4.1.3'] },
-  { file: 'src-tauri/peer-l0/Cargo.lock', documented: ['4.1.3', '5.0.0-rc.0'] },
+  { file: 'src-tauri/Cargo.lock', documented: [] },
+  { file: 'src-tauri/peer-l0/Cargo.lock', documented: [] },
 ];
 
 function checkCurve25519Lock(file, content, documented) {
@@ -279,7 +282,7 @@ function checkCurve25519Lock(file, content, documented) {
   for (const version of versions) {
     assert(
       documented.includes(version) || isPatchedCurve25519(version),
-      `curve25519-dalek lock guard: ${file} locks ${version}, affected by RUSTSEC-2026-0620 (patched in >= 5.1.0) and not one of the copies documented in src-tauri/.cargo/audit.toml (${documented.join(', ')})`
+      `curve25519-dalek lock guard: ${file} locks ${version}, affected by RUSTSEC-2026-0620 (patched in 4.1.4 and >= 5.1.0) and not one of the copies documented in src-tauri/.cargo/audit.toml (${documented.join(', ') || 'none'})`
     );
   }
 }

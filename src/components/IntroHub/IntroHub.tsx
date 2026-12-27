@@ -11,7 +11,8 @@ import { PortableIsolationBanner } from './PortableIsolationBanner';
 // CommandPalette removed: search is redundant with filter chips
 import { ConnectionScreen } from '../ConnectionScreen';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
-import { useFormTabClose } from './useFormTabClose';
+import type { FormsGuard } from './formDraft';
+import { isSaving, useFormTabClose } from './useFormTabClose';
 import { ExportImportDialog } from '../ExportImportDialog';
 import { getTotalServiceCount } from './discoverData';
 import { getProviderById } from '../../providers';
@@ -97,6 +98,8 @@ export interface IntroHubProps {
     onOpenMtpDeviceProfile?: (device: MtpDeviceInfo, profile: ServerProfile, scope?: ConnectScope) => void | Promise<void>;
     /** Puts the live session tab aside before a connect replaces its backend. */
     onParkActiveSession?: () => void;
+    /** Receives how to ask whether an open form tab has unsaved changes. */
+    formsGuardRef?: React.MutableRefObject<FormsGuard>;
 }
 
 function generateTabId(): string {
@@ -335,6 +338,16 @@ export function IntroHub(props: IntroHubProps) {
     const formTabIds = useMemo(() => formTabs.map(ft => ft.id), [formTabs]);
     const tabClose = useFormTabClose({ tabIds: formTabIds, close: handleCloseFormTab, activate: setActiveTab });
     const requestCloseFormTabs = tabClose.requestClose;
+    const { draftOf } = tabClose;
+    const { formsGuardRef } = props;
+    useEffect(() => {
+        if (!formsGuardRef) return;
+        formsGuardRef.current = include => {
+            const guards = formTabIds.map(id => isSaving(id) ? 'busy' : draftOf(id).guard(include));
+            return guards.includes('dirty') ? 'dirty' : guards.includes('busy') ? 'busy' : null;
+        };
+        return () => { formsGuardRef.current = () => null; };
+    }, [formsGuardRef, formTabIds, draftOf]);
 
     // Drag-to-reorder form tabs (Ehud #347). The header's FormTab type does
     // not carry connectionParams, so map the reordered ids back onto the

@@ -227,7 +227,11 @@ pub async fn run_send_file_with_progress(
     // Bind OUR endpoint with our identity so remote_node_id == our AFID ed.
     cfg.identity_secret_key = Some(ed_seed_of(my_secret)?);
     let ep = PeerEndpoint::new(cfg).await?;
-    send_on_endpoint_with_progress(&ep, recipient_afid, my_secret, file_path, progress).await
+    let sent =
+        send_on_endpoint_with_progress(&ep, recipient_afid, my_secret, file_path, progress).await;
+    // The recipient reports the file as received when this connection closes.
+    ep.close().await;
+    sent
 }
 
 /// Send `file_path` to `recipient_afid` over an ALREADY-BOUND identity endpoint.

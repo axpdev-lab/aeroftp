@@ -31,7 +31,7 @@ import { redactCredentials } from '../../utils/redactSensitive';
 import { acceptsTextToolCalls, appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
 import { accountHistory, createTurnTargets, reviewedPlans } from './aiChatTurnTarget';
-import { analyzeToolError } from './aiChatToolRetry';
+import { analyzeToolError, errorForModel } from './aiChatToolRetry';
 import { buildExecutionLevels, executePipeline } from './aiChatToolPipeline';
 import { createToolRuns, keepLateOutcome, stoppedToolsMessage, withKeptOutcomes, withLateOutcome } from './aiChatStoppedTools';
 import { toolOutputBelongsToActiveTurn } from './aiChatToolOutput';
@@ -1955,7 +1955,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
                 // A coding result keeps its source text as it is, like a successful one.
                 if (codingToolResultData) return { content: formattedResult, status: 'reported' };
-                return { content: signInRefused(reported) ? softError : redactCredentials(formattedResult), status: 'reported' };
+                return { content: errorForModel(signInRefused(reported) ? softError : redactCredentials(formattedResult), strategy), status: 'reported' };
             }
 
             const resultMessage: Message = {
@@ -2070,7 +2070,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
             // Non-retryable error
             if (options.macroState) options.macroState.failed = true;
-            const outcome = failTool(errorStr, `Tool failed: ${errorStr}\n\n**Suggestion**: ${strategy.suggestion}`);
+            const outcome = failTool(errorForModel(errorStr, strategy), `Tool failed: ${errorStr}\n\n**Suggestion**: ${strategy.suggestion}`);
             if (outcome === TOOL_CANCELLED) return outcome;
 
             // Inject suggestion into multi-step context

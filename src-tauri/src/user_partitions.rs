@@ -10992,6 +10992,51 @@ pub fn delete_credential_for_user_dual(
     })
 }
 
+/// Remove `credential_id` of the profile `profile_id`, which has just left the
+/// list of `user_id`. The vault copy goes too, unless another account holds a
+/// profile of that id (an import keeps ids) and the copy is not the secret
+/// `user_id` has: then it may be that account's. One that is, is not left to
+/// an account that has no secret of its own and would read it from the vault.
+///
+/// `copied_to` names the secret of the new profile it was copied to: one that a
+/// save changed since then stays, and is an error. Saves wait for the lock.
+pub fn delete_replaced_profile_secret(
+    store: &CredentialStore,
+    user_id: i64,
+    profile_id: &str,
+    credential_id: &str,
+    copied_to: Option<&str>,
+) -> Result<(), String> {
+    let _publish = CredentialPublishLock::acquire_exclusive()?;
+    if let Some(copy) = copied_to {
+        let read = |key: &str| resolve_credential_for_user_owner_aware(store, user_id, key);
+        if let Some(secret) = read(credential_id)? {
+            if read(copy)?.as_ref() != Some(&secret) {
+                return Err(
+                    "it was saved again during the conversion; enter it on the new profile".into(),
+                );
+            }
+        }
+    }
+    let conn = open_or_init_cli()?;
+    let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
+    if accounts_with_profile(&conn, &root_key, profile_id)?
+        .iter()
+        .any(|account| *account != user_id)
+    {
+        let read_secret = |key: &str| get_optional_secret(store, key);
+        if let CheckedRow::Value(own) =
+            read_checked_row_with(&conn, &root_key, user_id, credential_id, &read_secret)?
+        {
+            store
+                .delete_secret_if_unchanged(credential_id, &own)
+                .map_err(|e| format!("Delete credential from vault: {e}"))?;
+        }
+        return delete_user_credential_for(&conn, user_id, credential_id);
+    }
+    delete_credential_for_user_dual(store, user_id, credential_id)
+}
+
 /// `Some(user)` when deleting `credential_id` for `user` must leave the vault
 /// alone: a private token of an account other than the legacy owner, whose
 /// vault key of that name is the owner's ([`vault_copy_is_another_accounts`]).

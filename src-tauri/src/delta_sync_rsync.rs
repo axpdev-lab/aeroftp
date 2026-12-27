@@ -3586,11 +3586,12 @@ mod tests {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .unwrap();
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-            auth_rejection_time: std::time::Duration::ZERO,
-            keys: vec![host_key],
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+            config.auth_rejection_time = std::time::Duration::ZERO;
+            config.keys = vec![host_key];
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -1350,10 +1350,11 @@ mod tests {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            window_size,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = window_size;
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

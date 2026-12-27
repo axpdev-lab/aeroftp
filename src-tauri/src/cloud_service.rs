@@ -1888,6 +1888,7 @@ impl CloudService {
             return;
         };
         let preserved = self.merged_preserved_backups(config);
+        let account = crate::cloud_account::told_to(config);
         if !preserved.is_empty() {
             let items: Vec<serde_json::Value> = preserved
                 .iter()
@@ -1900,13 +1901,14 @@ impl CloudService {
                 .collect();
             let _ = app.emit(
                 "cloud-sync-recovery-backup",
-                serde_json::json!({ "preservedBackups": items }),
+                serde_json::json!({ "preservedBackups": items, "account": account }),
             );
         }
         let mut payload = self
             .cycle_payload(config, result, complete, all_compared, &preserved)
             .await;
         payload["settled_paths"] = settled.into();
+        payload["account"] = account;
         let _ = app.emit("cloud_sync_complete", payload);
     }
 

@@ -5694,7 +5694,7 @@ test('THIRD-PARTY-NOTICES.md contains expected critical crates and packages with
   assert.match(content, /## Standard License Texts for Dependencies that Need Them/);
   const standardSection = content.slice(content.indexOf('## Standard License Texts for Dependencies that Need Them'));
   assert.match(standardSection, /- `@tauri-apps\/plugin-dialog@[^`]+` - SPDX:/);
-  assert.match(standardSection, /- `iroh-relay@1\.2\.0` - SPDX: `MIT OR Apache-2\.0`/);
+  assert.match(standardSection, /- `iroh-relay@1\.7\.0` - SPDX: `MIT OR Apache-2\.0`/);
   assert.doesNotMatch(content, /Components without Dedicated License Files|The following crates declare/);
   assert.match(content, /Authors for the following components as listed in package manifests or reviewed attributions:/);
   assert.doesNotMatch(committedNoticesWithVerbatim().generated, /The copyright holders for (?:the following|these) components are the authors/);
@@ -6846,7 +6846,7 @@ test('hasCopyrightHolderInFiles: distinguishes true holders from CC0-1.0 non-hol
   // Also verify in THIRD-PARTY-NOTICES.md that the 5 CC0 crates have "No copyright notice is shipped in the package"
   const noticesFile = path.join(ROOT, 'THIRD-PARTY-NOTICES.md');
   const noticesContent = fs.readFileSync(noticesFile, 'utf8');
-  for (const crate of ['async_io_stream@0.3.3', 'ws_stream_wasm@0.7.5', 'dunce@1.0.5', 'notify@9.0.0', 'whisper-rs@0.16.0']) {
+  for (const crate of ['async_io_stream@0.3.3', 'ws_stream_wasm@0.7.5', 'dunce@1.0.5', 'notify@9.0.1', 'whisper-rs@0.16.0']) {
     assert.match(
       noticesContent,
       new RegExp(`- \`${crate.replace('+', '\\+')}\`[^\n]*\n\\s+- No copyright notice is shipped in the package`)

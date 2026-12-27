@@ -1951,7 +1951,10 @@ impl StorageProvider for InternxtProvider {
             let atomic = super::atomic_write::AtomicFile::new(local_path)
                 .await
                 .map_err(|e| ProviderError::Other(format!("Failed to create file: {}", e)))?;
-            atomic.commit().await.ok();
+            atomic
+                .commit()
+                .await
+                .map_err(|e| ProviderError::Other(format!("Failed to finalize download: {}", e)))?;
             return Ok(());
         }
 
@@ -1968,10 +1971,14 @@ impl StorageProvider for InternxtProvider {
             &bucket_info.index,
         )?;
 
-        // Single-shard download. Multi-shard files (very large, typically >5GB) would need
-        // sequential shard download and concatenation. Not implemented yet.
-        // TODO: Multi-shard download support for very large files
-        let shard = &bucket_info.shards[0];
+        // A file stored in several parts cannot be put together yet: the first
+        // one alone would pass for the whole file.
+        let [shard] = bucket_info.shards.as_slice() else {
+            return Err(ProviderError::NotSupported(format!(
+                "{filename} is stored in {} parts on Internxt, and AeroFTP can only download files stored in one",
+                bucket_info.shards.len()
+            )));
+        };
         let dl_resp = self.send_retryable(self.client.get(&shard.url)).await?;
 
         if !dl_resp.status().is_success() {
@@ -1992,6 +1999,13 @@ impl StorageProvider for InternxtProvider {
 
         // Decrypt
         let decrypted = Self::decrypt_file_content(&encrypted_data, &key, &iv)?;
+        if decrypted.len() as i64 != bucket_info.size {
+            return Err(ProviderError::TransferFailed(format!(
+                "Internxt sent {} bytes of {filename}, which holds {}: nothing was written",
+                decrypted.len(),
+                bucket_info.size
+            )));
+        }
 
         // Write to file atomically
         let mut atomic = super::atomic_write::AtomicFile::new(local_path)
@@ -5321,5 +5335,60 @@ mod tests {
         let upload = provider.upload(local.path().to_str().unwrap(), "/new.txt", None);
         stoppable(seen.as_ref(), upload).await.expect("published");
         assert_eq!(seen.count("POST /drive/files "), 2);
+    }
+
+    /// A file in several parts, or one that arrives short, never takes the
+    /// place of the local copy; a whole one does.
+    #[tokio::test]
+    async fn a_download_that_is_not_the_whole_file_leaves_the_local_copy() {
+        use crate::providers::copy_stop::fixture;
+        for (parts, size, whole) in [(1, 8, true), (2, 16, false), (1, 9, false), (0, 0, true)] {
+            let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+            let shard = std::sync::Arc::clone(&origin);
+            let (base, _seen) = fixture::serve(move |request, _| {
+                if request.contains("/info ") {
+                    let url = shard.get().unwrap();
+                    let shards: Vec<_> = (0..parts)
+                        .map(|index| serde_json::json!({"index": index, "hash": "h", "url": format!("{url}/shard")}))
+                        .collect();
+                    let info = serde_json::json!({"index": "ab".repeat(32), "size": size, "shards": shards});
+                    return fixture::reply(200, info.to_string());
+                }
+                if request.contains("/shard ") {
+                    return fixture::reply(200, "8 bytes!");
+                }
+                let file = serde_json::json!({"uuid": "F", "fileId": "ID", "bucket": "b0", "plainName": "big", "type": "bin", "size": size.to_string()});
+                fixture::reply(200, serde_json::json!({"files": [file]}).to_string())
+            })
+            .await;
+            origin.set(base.clone()).unwrap();
+            let mut provider = test_provider();
+            provider.connected = true;
+            provider.root_folder_id = "R".into();
+            provider.api_base = base.clone();
+            provider.network_base_override = Some(base);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("big.bin");
+            std::fs::write(&local, b"the local copy").unwrap();
+            let result = provider
+                .download("/big.bin", local.to_str().unwrap(), None)
+                .await;
+            let kept = std::fs::read(&local).unwrap() == b"the local copy";
+            assert_eq!(
+                (result.is_ok(), kept),
+                (whole, !whole),
+                "{parts} parts: {result:?}"
+            );
+            if size == 0 {
+                // A folder in its place: the empty file cannot be put there.
+                let taken = dir.path().join("taken");
+                std::fs::create_dir(&taken).unwrap();
+                std::fs::write(taken.join("inside"), b"kept").unwrap();
+                let result = provider
+                    .download("/big.bin", taken.to_str().unwrap(), None)
+                    .await;
+                assert!(result.is_err(), "an empty file that was not written");
+            }
+        }
     }
 }

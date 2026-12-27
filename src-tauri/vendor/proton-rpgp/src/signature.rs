@@ -84,14 +84,13 @@ impl SignatureExt for Signature {
             return Err(SignatureError::FutureSignature(unix_creation_time));
         }
         if let Some(expire_delta) = self.signature_expiration_time() {
-            if expire_delta.as_secs() == 0 {
-                // If the signature expiration delta is zero, it means that the signature has
-                // no expiration time, and is thus not expired.
+            // If the signature expiration delta is zero, it means that the signature has
+            // no expiration time, and is thus not expired.
+            let Some(expiration_secs) = expire_delta.as_secs() else {
                 return Ok(());
-            }
-            let expiration_date = UnixTime::new(
-                u64::from(creation_time.as_secs()) + u64::from(expire_delta.as_secs()),
-            );
+            };
+            let expiration_date =
+                UnixTime::new(u64::from(creation_time.as_secs()) + u64::from(expiration_secs));
             if expiration_date < date {
                 return Err(SignatureError::Expired {
                     date,

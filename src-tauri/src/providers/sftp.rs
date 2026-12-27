@@ -15,6 +15,7 @@ use super::{
     ChecksumCapability, ProviderConfig, ProviderError, ProviderTransferExecutorKind, ProviderType,
     RemoteEntry, SftpConfig, StorageProvider,
 };
+use crate::host_key_check::{known_hosts_name, saved_key_matches};
 use crate::ssh_exec::ssh_exec_collect;
 use async_trait::async_trait;
 use russh::client::AuthResult;
@@ -225,15 +226,14 @@ const SFTP_SSH_CHANNEL_WINDOW: u32 = 8 * 1024 * 1024;
 /// measurable; over a faster one, a probe that set the same option from outside
 /// the process roughly halved one connection's time (2026-10-04, 300 MiB).
 fn sftp_ssh_client_config(timeout_secs: u64, preferred: Preferred) -> Config {
-    Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(timeout_secs * 2)),
-        keepalive_interval: Some(std::time::Duration::from_secs(15)), // Send keepalive every 15s
-        keepalive_max: 3, // Allow 3 missed keepalives before disconnect
-        preferred,
-        nodelay: true,
-        window_size: SFTP_SSH_CHANNEL_WINDOW,
-        ..Default::default()
-    }
+    let mut config = Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(timeout_secs * 2));
+    config.keepalive_interval = Some(std::time::Duration::from_secs(15)); // Send keepalive every 15s
+    config.keepalive_max = 3; // Allow 3 missed keepalives before disconnect
+    config.preferred = preferred;
+    config.nodelay = true;
+    config.window_size = SFTP_SSH_CHANNEL_WINDOW;
+    config
 }
 
 /// What russh-sftp 4 answers a request whose reply can no longer come: its
@@ -1022,10 +1022,19 @@ impl HostKeyRefusal {
     /// what to do about it.
     fn into_error(self, host: &str, port: u16) -> ProviderError {
         // How known_hosts writes the host, which is what `ssh-keygen -R` takes.
-        let entry = if port == 22 {
-            host.to_string()
+        let name = known_hosts_name(host);
+        let remove = |name: &str| {
+            if port == 22 {
+                format!("`ssh-keygen -R '{name}'`")
+            } else {
+                format!("`ssh-keygen -R '[{name}]:{port}'`")
+            }
+        };
+        // A key saved by an older version is under the bracketed name.
+        let commands = if name == host {
+            remove(name)
         } else {
-            format!("[{host}]:{port}")
+            format!("{} and {}", remove(name), remove(host))
         };
         ProviderError::HostKeyRejected(match self {
             Self::Changed { line } => format!(
@@ -1033,7 +1042,7 @@ impl HostKeyRefusal {
                  ~/.ssh/known_hosts (line {line}). The server may have been reinstalled or \
                  given a new key, or the connection may be intercepted: confirm the new key \
                  with whoever runs the server, then remove the old one with \
-                 `ssh-keygen -R '{entry}'` and connect again"
+                 {commands} and connect again"
             ),
             Self::NotSaved => format!(
                 "{host}:{port} has no key saved in ~/.ssh/known_hosts yet. Check its \
@@ -1094,13 +1103,16 @@ impl SshHandler {
 fn check_saved_host_key(host: &str, port: u16, key: &PublicKey) -> Result<bool, keys::Error> {
     #[cfg(test)]
     if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
-        return known_hosts::check_known_hosts_path(host, port, key, path);
+        return saved_key_matches(host, |host| {
+            known_hosts::check_known_hosts_path(host, port, key, &path)
+        });
     }
-    known_hosts::check_known_hosts(host, port, key)
+    saved_key_matches(host, |host| known_hosts::check_known_hosts(host, port, key))
 }
 
 /// Save the key of a server trusted on first use in `~/.ssh/known_hosts`.
 fn save_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), keys::Error> {
+    let host = known_hosts_name(host);
     #[cfg(test)]
     if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
         return known_hosts::learn_known_hosts_path(host, port, key, path);
@@ -7614,6 +7626,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// The advice removes the saved key under each name it can have.
+    #[test]
+    fn a_changed_host_key_names_every_entry_to_remove() {
+        let advice = |host: &str, port: u16| {
+            HostKeyRefusal::Changed { line: 3 }
+                .into_error(host, port)
+                .to_string()
+        };
+        assert!(advice("example.com", 22).contains("`ssh-keygen -R 'example.com'` and connect"));
+        assert!(advice("[::1]", 2222)
+            .contains("`ssh-keygen -R '[::1]:2222'` and `ssh-keygen -R '[[::1]]:2222'`"));
+        assert!(advice("[::1]", 22).contains("`ssh-keygen -R '::1'` and `ssh-keygen -R '[::1]'`"));
+    }
     use tokio::io::AsyncWriteExt;
 
     /// Characterisation: what makes the `find` walk safe today is not the

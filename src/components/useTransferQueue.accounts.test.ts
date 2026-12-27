@@ -1106,7 +1106,7 @@ describe('App', () => {
             backendReplacementSeqRef: { current: 4 }, remoteConnectPhaseVersionRef: { current: 1 }, remoteConnectPhaseRef: { current: 'connect' },
             providerCapsVersionRef: { current: 0 }, fileClipboardRef: { current: {} }, overlayReloadedVaultRef: { current: 'v' },
             closeUniversalPreview: vi.fn(), contextMenu: { hide: vi.fn() }, leaveQuestion: null, overwriteDialog: { resolve: vi.fn() },
-            overlayUnlockInFlightRef: { current: true }, devToolsDirtyRef: { current: true }, INITIAL_SCANNING_STATE: {},
+            overlayUnlockInFlightRef: { current: true }, devToolsDirtyRef: { current: true }, closeSettings: vi.fn(), INITIAL_SCANNING_STATE: {},
             supersedeOlderConnects: vi.fn(), takeOverActiveSession: vi.fn(), forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
             dispatchTransferToast: vi.fn(), activityLog: { clear: vi.fn() }, logger: { warn: vi.fn() }, aeroVaultOverlaySession: null,
             confirmDialog: { onCancel: vi.fn() }, deltaEligibilityPrompt: null, gitHubSyncWarning: null, hostKeyDialog: { resolve: vi.fn() }, folderOverwriteDialog: {},
@@ -1304,7 +1304,7 @@ describe('App', () => {
         const unsaved = { current: true };
         const context: Record<string, unknown> = {
             useState, useEffect, useRef, useLatestCallback, useLockNow, LEAVE_ACCOUNT_EVENT,
-            previewDirtyRef: { current: false }, devToolsDirtyRef: unsaved,
+            previewDirtyRef: { current: false }, devToolsDirtyRef: unsaved, formsGuardRef: { current: () => null },
             isAppLocked: false, vaultBootComplete: true, accountLockState: 'ready', masterPasswordSet: false, setIsAppLocked: vi.fn(),
         };
         const use = await build(block('  const [leaveQuestion, setLeaveQuestion]', '  // === Core hooks (must be'), '{ leaveQuestion, lockFromWindow }', Object.keys(context));

@@ -137,6 +137,10 @@ describe('the OAuth keys while Settings is saving', () => {
         expect(p.scope.onClose).not.toHaveBeenCalled();
     });
 
+    it('counts the panel of an account that left as closed, whose delayed close would shut the next one', () => {
+        expect(PANEL).toMatch(/useEffect\(\(\) => \(\) => \{ panelOpening\.current\+\+; \}, \[\]\);/);
+    });
+
     it('leaves the panel on what was asked for just after the save', async () => {
         const p = panel(KEYS);
         const saving = p.save();

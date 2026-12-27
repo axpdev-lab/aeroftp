@@ -1555,6 +1555,7 @@ fn start_folder_to_enter_later(
             | ProviderType::KDrive
             | ProviderType::Internxt
             | ProviderType::FileLu
+            | ProviderType::Dosya
     );
     if profile.is_some() || !refused_when_missing {
         return None;
@@ -4568,6 +4569,7 @@ mod tests {
             ProviderType::KDrive,
             ProviderType::Internxt,
             ProviderType::FileLu,
+            ProviderType::Dosya,
         ] {
             let mut named = config(provider_type);
             assert_eq!(

@@ -242,7 +242,7 @@ mime_guess = "2"
 
 # SFTP Support (Sprint 3 - v1.3.0)
 # SFTP channel writes: see sftp-upload-0byte-bug.md in memory
-# 0.66 keeps default features (aws-lc-rs plus the algorithm set). `ring` stays
+# 0.67 keeps default features (aws-lc-rs plus the algorithm set). `ring` stays
 # enabled beside them, as on 0.65. cipher-3des and key-dsa stay off: they were
 # already opt-in on 0.65 and are legacy.
 # kex-sntrup is ON: `sntrup761x25519-sha512` is the post-quantum hybrid that
@@ -261,7 +261,7 @@ mime_guess = "2"
 # one RustCrypto's CI tests (x86_64 and big-endian powerpc). The in-process
 # round trip `a_server_offering_only_sntrup761_is_reached` exercises it in
 # our unit suite.
-russh = { version = "0.66.1", features = ["ring", "kex-sntrup"] }
+russh = { version = "0.67.1", features = ["ring", "kex-sntrup"] }
 russh-sftp = "4.0"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
 
@@ -586,6 +586,16 @@ undocumented_unsafe_blocks = "warn"
 # manifest does not opt in. The default host-key list gains ML-DSA, which
 # the shared client policy advertises because it starts from
 # `Preferred::default()` and only rewrites `kex`.
+#
+# 0.67.0 (yanked) and 0.67.1 close ten more, published 2026-12-22 without a
+# RustSec entry. Ours on the CLIENT: GHSA-m769-ww2m-fh88 (a server grows the
+# client's memory by opening channels the default `Handler` accepted) and
+# GHSA-2g9f-8rqf-xc75 (the host key was not compared again on a rekey). Ours in
+# `aeroftp-cli serve sftp`: the pre-auth key exchange and channel limits
+# (GHSA-h769-3ghw-f874, GHSA-p6g7-g6hw-gpm6, GHSA-3fp6-2rcf-ph5j,
+# GHSA-hh72-x7wx-rm77). 0.67 also stops offering DH groups 15 to 18: the shared
+# client policy puts them back (`ssh_client_config::with_larger_dh_groups`), the
+# server does not. The receive window is now given back as a channel is read.
 #
 # There is no backport on the 0.62 line, and that is arithmetic rather than a
 # reading of a changelog: 0.62.7 was published 2026-08-17, four days BEFORE

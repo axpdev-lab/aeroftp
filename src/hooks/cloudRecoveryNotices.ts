@@ -115,6 +115,13 @@ export interface RecoveryNoticeSession {
     ackFn: AckRecoveryNoticesFn
   ) => Promise<FlushAckResult>;
 
+  /**
+   * Another account came into the window and the log was cleared for it: its
+   * notices have the whole budget. What was not acknowledged stays pending in
+   * SQLite for the account that left.
+   */
+  startOver: () => void;
+
   /** Snapshot helper for diagnostics and unit tests. */
   getStateSnapshot: () => {
     displayedCount: number;
@@ -379,6 +386,12 @@ export function createRecoveryNoticeSession(
 
   return {
     ingest,
+    startOver: () => {
+      displayedByKey.clear();
+      pendingAckByKey.clear();
+      overflowKeys.clear();
+      overflowSummary = null;
+    },
     flushCommittedAcks: (committedEntries, ackFn) =>
       flushInternal(committedEntries, ackFn, true),
     retryCommittedAcks: (committedEntries, ackFn) =>

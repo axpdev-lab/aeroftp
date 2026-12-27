@@ -165,12 +165,11 @@ async fn start_server(key: PrivateKey) -> u16 {
 }
 
 async fn start_server_with_preferred(key: PrivateKey, preferred: russh::Preferred) -> u16 {
-    let config = Arc::new(russh::server::Config {
-        methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
-        keys: vec![key],
-        preferred,
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.methods = russh::MethodSet::from(&[russh::MethodKind::Password][..]);
+    config.keys = vec![key];
+    config.preferred = preferred;
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {

@@ -396,6 +396,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     // Which opening, or request while open, this is: a save closes only the one
     // it was started in.
     const panelOpening = useRef(0);
+    // Another account mounts the panel anew: a save of this one closes no other.
+    useEffect(() => () => { panelOpening.current++; }, []);
     useLayoutEffect(() => {
         panelOpen.current = isOpen;
         if (isOpen) panelOpening.current++;

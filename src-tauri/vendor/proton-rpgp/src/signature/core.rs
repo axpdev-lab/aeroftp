@@ -4,7 +4,7 @@ use pgp::{
     packet::{
         KeyFlags, Notation, SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
     },
-    types::{Duration, KeyVersion, SigningKey, VerifyingKey},
+    types::{ExpirationDuration, KeyVersion, SigningKey, VerifyingKey},
 };
 use rand::{CryptoRng, Rng};
 
@@ -225,7 +225,7 @@ where
     // Let the certification expire after the given lifetime.
     if let Some(lifetime) = lifetime {
         hashed_subpackets.push(
-            Subpacket::critical(SubpacketData::SignatureExpirationTime(Duration::from(
+            Subpacket::critical(SubpacketData::SignatureExpirationTime(ExpirationDuration::from(
                 lifetime,
             )))
             .map_err(SigningError::Sign)?,

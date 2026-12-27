@@ -52,7 +52,7 @@ afterEach(async () => {
     mocks.startBackgroundSync = async () => {}; mocks.isStopping = false; mocks.closePairsEditor = null; mocks.profiles = async () => [];
 });
 
-async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), configReadable: () => boolean = () => true) {
+async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), configReadable: () => boolean = () => true, account?: number) {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     mocks.invoke.mockImplementation(async (command: string) => {
         if (command === 'get_cloud_config' && !configReadable()) throw new Error('permission denied');
@@ -62,7 +62,7 @@ async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), con
         return [];
     });
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-    await React.act(async () => root!.render(<CloudPanel isOpen onClose={onClose} />));
+    await React.act(async () => root!.render(<CloudPanel isOpen onClose={onClose} account={account} />));
 }
 
 describe('AeroCloud Update settings and cycle reporting', () => {
@@ -91,6 +91,17 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         } }));
         expect(host.textContent).toContain('cloud.conflictsCount');
         expect(host.querySelector('[role="alert"]')?.textContent).toContain('blocked 20 deletes');
+    });
+    it('shows nothing of a cycle of the account that left the window', async () => {
+        await mount([], vi.fn(), () => true, 2);
+        const ended = (account: number) => React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: ['private.txt: refused'], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [], account,
+        } }));
+        await ended(1);
+        await ended(-1);
+        expect(host.textContent).not.toContain('private.txt');
+        await ended(2);
+        expect(host.textContent).toContain('private.txt');
     });
     it('shows no green check nor "Synced" while the last scan left something out', async () => {
         await mount([]);
@@ -1632,6 +1643,8 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: locked,
+            windowLocked: locked,
+            account: null,
         });
         return null;
     };
@@ -1672,6 +1685,82 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         } finally {
             locked = true;
         }
+    });
+
+    it('records what is told behind the lock screen only once the account is back', async () => {
+        const backup = { originalPath: '/a/x', backupPath: '/a/x.bak' };
+        let who: number | null = 1;
+        const logs: string[] = [];
+        const Locked = () => {
+            const log = React.useRef({ entries: [], updateEntry: vi.fn(), log: (...args: unknown[]) => { logs.push(JSON.stringify(args)); return 'id'; } });
+            useCloudSync({
+                activityLog: log.current as never, humanLog: { logRaw: vi.fn() } as never, t: (key: string) => key,
+                checkForUpdate: vi.fn(), isAppLocked: locked, windowLocked: locked, account: who,
+            });
+            return null;
+        };
+        const show = () => React.act(async () => root!.render(<Locked />));
+        const tell = () => React.act(async () => mocks.listeners.get('cloud-sync-recovery-backup')!({ payload: { preservedBackups: [backup], account: 1 } }));
+        await mountProbe(() => null);
+        let active = 1;
+        mocks.invoke.mockImplementation(async (command: string, args?: { account: number }) =>
+            command === 'list_pending_cloud_recovery_backup_notices' && args!.account === active ? [] : null);
+        // The window unlocks first, and learns which account came in after.
+        const unlockAs = async (id: number) => {
+            active = id; locked = false; await show(); await settle();
+            who = id; await show(); await settle();
+        };
+        try {
+            await show();
+            await tell();
+            expect(logs).toEqual([]);
+            await unlockAs(2);
+            expect(logs).toEqual([]);
+            locked = true; await show();
+            await unlockAs(1);
+            expect(logs).toHaveLength(1);
+        } finally {
+            locked = true;
+        }
+    });
+
+    it('tells a kept file only to the account whose cycle it was, whatever the window knows yet', async () => {
+        const kept = (name: string) => ({ originalPath: `/${name}`, backupPath: `/${name}.bak` });
+        let active = 1;
+        let who: number | null = 1;
+        // The first account has filled the rows a window gives to notices.
+        const pending: Record<number, unknown[]> = { 1: Array.from({ length: 200 }, (_, i) => kept(`old${i}`)), 2: [] };
+        const logs: string[] = [];
+        const Window = () => {
+            const log = React.useRef({ entries: [], updateEntry: vi.fn(), log: (...args: unknown[]) => { logs.push(JSON.stringify(args)); return `id${logs.length}`; } });
+            useCloudSync({
+                activityLog: log.current as never, humanLog: { logRaw: vi.fn() } as never, t: (key: string) => key,
+                checkForUpdate: vi.fn(), isAppLocked: false, windowLocked: false, account: who,
+            });
+            return null;
+        };
+        const show = async () => { await React.act(async () => root!.render(<Window />)); await settle(); };
+        const send = (event: string, payload: unknown) => React.act(async () => mocks.listeners.get(event)!({ payload }));
+        await mountProbe(() => null);
+        mocks.invoke.mockImplementation(async (command: string, args?: { account: number }) =>
+            command !== 'list_pending_cloud_recovery_backup_notices' ? null : args!.account === active ? pending[active] : null);
+        await show();
+        expect(logs.filter(line => line.includes('/old'))).toHaveLength(200);
+        // The backend is on the second account, the window not yet.
+        active = 2;
+        await send('cloud-sync-recovery-backup', { preservedBackups: [kept('two')], account: 2 });
+        await send('cloud_sync_complete', {
+            errors: [], uploaded: 1, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
+            file_details: [{ path: 'two.txt', direction: 'upload', size: 1 }], preserved_backups: [kept('two')], account: 2,
+        });
+        // How many files moved is said to anyone, their names are not.
+        expect(logs.join()).not.toContain('two');
+        pending[2] = [kept('two')];
+        who = 2; await show();
+        expect(logs.filter(line => line.includes('/two'))).toHaveLength(1);
+        // One of the first account that ended late is not for the second.
+        await send('cloud-sync-recovery-backup', { preservedBackups: [kept('one')], account: 1 });
+        expect(logs.join()).not.toContain('/one');
     });
 
     it('keeps a disable from being undone by a read that started before it', async () => {
@@ -1716,6 +1805,8 @@ describe('the AeroCloud identity is set by one function per source', () => {
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: true,
+            windowLocked: true,
+            account: null,
         });
         return null;
     };
@@ -1743,6 +1834,8 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string) => key,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                windowLocked: true,
+                account: null,
                 filePanels: { isConnected, refreshRemote, refreshLocal },
             });
             return null;
@@ -1774,6 +1867,8 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string, args?: Record<string, unknown>) => `${key} ${Object.values(args ?? {}).join(' ')}`,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                windowLocked: true,
+                account: null,
             });
             return null;
         };

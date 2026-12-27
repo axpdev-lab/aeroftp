@@ -147,6 +147,6 @@ describe('Settings > OAuth Providers', () => {
     it('is taken off the page while the app is locked', () => {
         const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
         expect(read('src/components/SettingsPanel.tsx')).toMatch(/activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps/);
-        expect(read('src/App.tsx')).toMatch(/<SettingsPanel\s+isOpen=\{showSettingsPanel\}\s+isAppLocked=\{isAppLocked \|\| accountLockState === 'needed'\}/);
+        expect(read('src/App.tsx')).toMatch(/<SettingsPanel\s+key=\{`settings-\$\{windowMount\}`\}\s+isOpen=\{showSettingsPanel\}\s+isAppLocked=\{isAppLocked \|\| accountLockState === 'needed'\}/);
     });
 });

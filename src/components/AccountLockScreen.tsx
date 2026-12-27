@@ -266,7 +266,6 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
             aria-label={t('accountLock.title')}
             data-focus-lock="true"
         >
-            {lockFeedback}
             {/* Background pattern overlay. This screen reuses the lock screen's
                 always-dark backdrop (theme-independent) so the chosen lock
                 pattern stays visible in every theme: a theme-variable gradient
@@ -517,6 +516,8 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
                 onClose={handleManagePanelClose}
                 onChanged={handleManagePanelChanged}
             />
+            {/* Last: it covers the panel above, and the focus trap follows the order. */}
+            {lockFeedback}
         </div>
     );
 };

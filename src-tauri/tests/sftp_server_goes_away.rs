@@ -355,11 +355,10 @@ async fn start_server(source: Vec<u8>, at: GoAwayAt) -> u16 {
     let key =
         russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
             .expect("ed25519 key");
-    let config = Arc::new(russh::server::Config {
-        methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.methods = russh::MethodSet::from(&[russh::MethodKind::Password][..]);
+    config.keys = vec![key];
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -5234,6 +5234,23 @@ pub fn list_all_pending_recovery_backup_notices() -> Result<Vec<(String, String)
     list_pending_recovery_backup_notices_in(&conn, None)
 }
 
+/// The unacknowledged notices of `pairs`, as `(local, remote)`.
+pub(crate) fn list_pending_recovery_backup_notices_of(
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let conn = intent_connection()?;
+    let mut out = Vec::new();
+    for (local, remote) in pairs {
+        let pair = index_filename(local, remote);
+        for notice in list_pending_recovery_backup_notices_in(&conn, Some(&pair))? {
+            if !out.contains(&notice) {
+                out.push(notice);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Mark matching recovery backup notice rows as acknowledged (`acked = 1`) and
 /// return the exact `(original_path, backup_path)` identities confirmed present
 /// with `acked = 1` in SQLite (covering both newly updated rows and rows that

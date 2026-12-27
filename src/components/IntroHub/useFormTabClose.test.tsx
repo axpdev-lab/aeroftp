@@ -109,8 +109,9 @@ describe('closing connection form tabs', () => {
         show('stored', '', false);
         await act(async () => {
             host.querySelector('[data-form-tab-id="a"]')!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+            // In the task of the event, as the form shows it.
+            show('typed', '', false);
         });
-        show('typed', '', false);
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
         // Closed before the reading ends, then after it.
         await close('a');
@@ -197,6 +198,8 @@ describe('closing connection form tabs', () => {
         expect(header).not.toMatch(/onCloseFormTab\b|onCloseAllFormTabs/);
         expect(introHub).toContain('onCloseFormTabs={requestCloseFormTabs}');
         expect(introHub).toContain('requestCloseFormTabs([activeTab]);');
+        // A form being saved keeps the app from quitting under it.
+        expect(introHub).toContain("isSaving(id) ? 'busy' : draftOf(id).guard(include)");
         // The only direct closes are after a connect and after a save.
         expect(introHub.match(/handleCloseFormTab\(/g)).toHaveLength(2);
         // Every button that runs the form's save can be found by the dialog.

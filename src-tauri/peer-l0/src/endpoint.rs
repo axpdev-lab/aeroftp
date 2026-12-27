@@ -279,12 +279,11 @@ impl PeerEndpoint {
         Ok(Some(conn))
     }
 
-    pub fn close(&self) {
-        // Endpoint::close returns a future in this iroh version. This is a sync,
-        // best-effort fire-and-forget teardown (callers that need a graceful close
-        // drop the owning task instead), so we deliberately do not await it.
-        #[allow(clippy::let_underscore_future)]
-        let _ = self.endpoint.close();
+    /// Close the endpoint and let the peers know, for at most five seconds.
+    /// A dropped endpoint tells them nothing: they wait for the idle timeout.
+    pub async fn close(&self) {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.endpoint.close()).await;
     }
 }
 

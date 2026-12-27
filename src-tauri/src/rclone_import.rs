@@ -6393,6 +6393,27 @@ pub fn export_rclone(
                 let provider_id = crate::connection_manifest::canonical_preset_id(
                     server.provider_id.as_deref().unwrap_or("custom-s3"),
                 );
+                // A Custom S3 profile on the host of one of these vendors needs
+                // what their preset writes: rclone cannot sign for them without.
+                let provider_id = match provider_id {
+                    "custom-s3" => s3_export_endpoint(provider_id, &server.host, options)
+                        .map(|endpoint| {
+                            crate::bridge_shared::map_s3_provider_from_endpoint(&endpoint)
+                        })
+                        .filter(|preset| {
+                            matches!(
+                                *preset,
+                                "dosya-s3"
+                                    | "strg"
+                                    | "telnyx"
+                                    | "edge-storage"
+                                    | "altare-u3"
+                                    | "scaleway"
+                            )
+                        })
+                        .unwrap_or(provider_id),
+                    preset => preset,
+                };
                 // rclone S3 backend providers: see `rclone help backend s3`.
                 // Names are case-sensitive; "Other" forces the generic
                 // signature path which works for unknown S3-compatible
@@ -10990,11 +11011,15 @@ region = pl-waw
             let conf = section(id, "https://api.dosya.dev/s3");
             assert!(conf.contains("upload_cutoff = 64Mi\n"), "{conf}");
             assert!(conf.contains("chunk_size = 16Mi\n"), "{conf}");
+            assert!(conf.contains("sign_accept_encoding = false\n"), "{conf}");
+            assert!(conf.contains("no_check_bucket = true\n"), "{conf}");
+            assert!(conf.contains("region = "), "{conf}");
         }
         for id in ["telnyx", "custom-s3"] {
             let conf = section(id, "https://eu-central-1.telnyxcloudstorage.com");
             assert!(conf.contains("upload_cutoff = 5Gi\n"), "{conf}");
             assert!(conf.contains("use_multipart_uploads = false\n"), "{conf}");
+            assert!(conf.contains("region = eu-central-1\n"), "{conf}");
             // The other regions have multipart, and rclone's defaults fit.
             let conf = section(id, "https://us-central-1.telnyxcloudstorage.com");
             assert!(!conf.contains("upload_cutoff"), "{conf}");
@@ -11002,6 +11027,7 @@ region = pl-waw
         }
         let conf = section("custom-s3", "https://s3.example.com");
         assert!(!conf.contains("upload_cutoff"), "{conf}");
+        assert!(!conf.contains("region = "), "{conf}");
     }
 
     /// STRG on its `.com` domain: the endpoint names the region, which an

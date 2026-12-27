@@ -52,7 +52,7 @@ optional = true
 version = "8.0"
 
 [dependencies.pgp]
-version = "0.21.0"
+version = "0.22.1"
 features = [
     "malformed-artifact-compat",
     "draft-wussler-openpgp-forwarding",
@@ -88,7 +88,7 @@ version = "1.8.0"
 features = ["zeroize_derive"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.pgp]
-version = "0.21.0"
+version = "0.22.1"
 features = [
     "malformed-artifact-compat",
     "draft-wussler-openpgp-forwarding",

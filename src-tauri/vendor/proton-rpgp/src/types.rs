@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::{
     borrow::Cow,
     fmt::{self, Display},
@@ -161,29 +162,30 @@ impl From<UnixTime> for Timestamp {
 
 /// `OpenPGP` liftime specification in seconds.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Default)]
-pub struct Lifetime(pgp::types::Duration);
+pub struct Lifetime(u32);
 
 impl From<Lifetime> for std::time::Duration {
     fn from(value: Lifetime) -> Self {
-        value.0.into()
+        Self::from_secs(value.0.into())
     }
 }
 
-impl From<Lifetime> for pgp::types::Duration {
+impl From<Lifetime> for pgp::types::ExpirationDuration {
+    /// Zero seconds means no expiration, as in the packet format.
     fn from(value: Lifetime) -> Self {
-        value.0
+        NonZeroU32::new(value.0).map_or(Self::NoExpiration, Self::from_secs)
     }
 }
 
 impl Lifetime {
     /// Returns the number of seconds.
     pub fn as_secs(self) -> u32 {
-        self.0.as_secs()
+        self.0
     }
 
     /// Creates a new [`Lifetime`] from seconds.
     pub fn from_secs(secs: u32) -> Self {
-        Self(pgp::types::Duration::from_secs(secs))
+        Self(secs)
     }
 }
 

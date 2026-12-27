@@ -923,11 +923,12 @@ mod tests {
         host_key: keys::PrivateKey,
         answers: Answers,
     ) -> std::net::SocketAddr {
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
             // A refused credential is answered at once.
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
+            config.auth_rejection_time = Duration::ZERO;
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1092,9 +1093,10 @@ mod tests {
         }
         let host_key =
             keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

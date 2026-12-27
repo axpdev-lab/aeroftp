@@ -6,6 +6,8 @@
  * Analyzes errors by tool type and suggests context-aware recovery actions.
  */
 
+import { isSafeTool } from '../../types/tools';
+
 export interface RetryStrategy {
     /** Whether the error is retryable at all */
     canRetry: boolean;
@@ -15,10 +17,25 @@ export interface RetryStrategy {
     suggestedTool?: string;
     /** Pre-filled args for the suggested tool */
     suggestedArgs?: Record<string, unknown>;
+    /** The call may have run: whoever decides the next step must be told. */
+    mayHaveRun?: boolean;
     /** If true, auto-retry with exponential backoff (transient errors only) */
     autoRetry?: boolean;
     /** Max retry attempts (default 3) */
     maxRetries?: number;
+}
+
+/** Tools marked `medium` for what they read, that change nothing. */
+const READ_ONLY_TOOLS = new Set([
+    'local_list', 'local_read', 'local_search', 'local_grep', 'local_head', 'local_tail', 'local_tree', 'rag_search',
+    'local_stat_batch', 'local_diff', 'clipboard_read',
+]);
+
+/** Whether running the call a second time cannot repeat a change. A tool this
+ *  list does not know (a plugin, a macro, an MCP tool) is taken as one that can. */
+function repeatsNothing(toolName: string): boolean {
+    // A second `set_theme` would go over a choice the user made meanwhile.
+    return READ_ONLY_TOOLS.has(toolName) || (isSafeTool(toolName) && toolName !== 'set_theme');
 }
 
 /**
@@ -75,6 +92,15 @@ export function analyzeToolError(
     // Rate limit / timeout - auto-retry
     if (errLower.includes('rate limit') || errLower.includes('timeout') ||
         errLower.includes('429') || errLower.includes('503') || errLower.includes('502')) {
+        // A command, an upload or an edit whose answer got lost may have run
+        // already: the model or the user decides, after looking.
+        if (!repeatsNothing(toolName)) {
+            return {
+                canRetry: false,
+                mayHaveRun: true,
+                suggestion: `No confirmed answer from "${toolName}": it may have run already. Check the result before running it again.`,
+            };
+        }
         return {
             canRetry: true,
             autoRetry: true,
@@ -112,4 +138,10 @@ export function analyzeToolError(
         canRetry: false,
         suggestion: `Tool "${toolName}" failed: ${error}`,
     };
+}
+
+/** The error of a failed call as the model reads it. Of the suggestions, only
+ *  the one that keeps it from running a change a second time goes with it. */
+export function errorForModel(error: string, { mayHaveRun, suggestion }: RetryStrategy): string {
+    return mayHaveRun ? `${error}\n\n${suggestion}` : error;
 }

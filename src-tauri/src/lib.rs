@@ -30414,19 +30414,63 @@ struct RecoveryBackupNoticeDto {
     backup_path: String,
 }
 
-/// Return all unacknowledged durable recovery backup notices persisted in SQLite.
+/// The notices the window may show to `account`, the one it has in front:
+/// with several accounts, only those of its own pairs. Those of a pair that
+/// waits for another account stay for it, and those of a pair that is gone or
+/// cannot be told are shown to nobody: they name files. `None` when `account`
+/// is not the active one, or no longer is: the window asks again for the one
+/// that came in. Accounts or pairs that cannot be read are an error, never
+/// "one account".
+fn pending_recovery_backup_notices(
+    account: Option<i64>,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let conn = user_partitions::open_or_init_cli()?;
+    if user_partitions::active_user_id(&conn)? != account {
+        return Ok(None);
+    }
+    let notices = if user_partitions::list_users(&conn)?.len() > 1 {
+        let store = credential_store::CredentialStore::from_cache()
+            .ok_or_else(|| "The vault is locked".to_string())?;
+        let mut own = Vec::new();
+        for config in cloud_account::all_entries_strict()? {
+            // For `account`, not for whoever is active at this moment.
+            if cloud_account::belongs_to(&conn, &store, &config, account)? {
+                let local = config.local_folder.to_string_lossy().to_string();
+                own.push((local, config.remote_folder));
+            }
+        }
+        crate::sync::list_pending_recovery_backup_notices_of(&own)
+    } else {
+        crate::sync::list_all_pending_recovery_backup_notices()
+    };
+    // Asked again: an account that came in meanwhile is not told these.
+    if user_partitions::active_user_id(&conn)? != account {
+        return Ok(None);
+    }
+    // Without its database the window still shows what a cycle told it.
+    Ok(Some(notices.unwrap_or_else(|error| {
+        tracing::warn!("AeroCloud: the pending notices could not be read: {error}");
+        Vec::new()
+    })))
+}
+
+/// Return the unacknowledged durable recovery backup notices persisted in SQLite
+/// that `account`, the one in the window, may see; `null` when it is not active.
 /// Reading notices never deletes them; removal requires explicit UI acknowledgement.
 #[tauri::command]
-async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBackupNoticeDto>, String>
-{
-    tokio::task::spawn_blocking(|| {
-        crate::sync::list_all_pending_recovery_backup_notices().map(|rows| {
-            rows.into_iter()
-                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
-                    original_path,
-                    backup_path,
-                })
-                .collect()
+async fn list_pending_cloud_recovery_backup_notices(
+    account: Option<i64>,
+) -> Result<Option<Vec<RecoveryBackupNoticeDto>>, String> {
+    tokio::task::spawn_blocking(move || {
+        pending_recovery_backup_notices(account).map(|notices| {
+            notices.map(|rows| {
+                rows.into_iter()
+                    .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                        original_path,
+                        backup_path,
+                    })
+                    .collect()
+            })
         })
     })
     .await
@@ -31177,15 +31221,11 @@ fn build_cloud_sync_status_payload(
                 })
             })
             .collect();
-        let summary = preserved_backups
-            .iter()
-            .map(|(orig, bak)| format!("{orig} -> {bak}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // Which files is for their account: this line ends in the tray tooltip.
         serde_json::json!({
             "status": status,
             "message": format!(
-                "{base_message} (recovered with {} preserved backup(s): {summary})",
+                "{base_message} (recovered with {} preserved backup(s))",
                 preserved_backups.len()
             ),
             "preservedBackups": items
@@ -31332,19 +31372,32 @@ fn cycle_end_message(result: &cloud_service::SyncOperationResult) -> String {
     }
 }
 
-/// Report a visible background cycle: log, badges, tray, events. `stopped`:
-/// the worker was asked to stop while it ran.
+/// What a visible background cycle ended with.
+struct CycleEnd<'a> {
+    result: &'a cloud_service::SyncOperationResult,
+    preserved_backups: &'a [(String, String)],
+    /// The account its files are for ([`cloud_account::told_to_all`]).
+    account: serde_json::Value,
+    /// The worker was asked to stop while it ran.
+    stopped: bool,
+}
+
+/// Report a visible background cycle: log, badges, tray, events.
 /// Returns `true` when packaged CFAPI badge commit detected a version/USN
 /// divergence and requires follow-up reconciliation.
 async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
-    result: &cloud_service::SyncOperationResult,
-    preserved_backups: &[(String, String)],
+    cycle: CycleEnd<'_>,
     worker_epoch: u64,
     pre_cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
-    stopped: bool,
 ) -> bool {
+    let CycleEnd {
+        result,
+        preserved_backups,
+        account,
+        stopped,
+    } = cycle;
     if !result.errors.is_empty() {
         warn!(
             "Background sync had errors ({}): first={:?}",
@@ -31445,10 +31498,11 @@ async fn finish_background_cycle(
                 .collect();
             let _ = app.emit(
                 "cloud-sync-recovery-backup",
-                serde_json::json!({ "preservedBackups": items }),
+                serde_json::json!({ "preservedBackups": items, "account": account }),
             );
         }
-        let complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        let mut complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        complete_payload["account"] = account;
         let _ = app.emit("cloud_sync_complete", &complete_payload);
     });
     needs_badge_reconciliation
@@ -31488,6 +31542,12 @@ enum PairRun {
     Settled,
     /// Nothing this cycle.
     Idle,
+}
+
+/// Whether the report of the cycle speaks of a pair: one whose scan failed or
+/// was partial is left [`PairRun::Idle`] for its backlog, and still ran.
+fn pair_has_report(run: &PairRun, ran: bool) -> bool {
+    ran || !matches!(run, PairRun::Idle)
 }
 
 /// Background sync worker: evaluate, run, wait.
@@ -31912,6 +31972,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                 // connection opened, which a `~/...` folder placed during
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
+                // The folders this cycle has something to say about.
+                let mut reported: Vec<bool> = Vec::with_capacity(runs.len());
                 // Per-primary-root run summary: `(placed_key, ran_full_scan, wrote_local_files)`.
                 let mut primary_run_summaries: Vec<(String, bool, bool)> = Vec::new();
 
@@ -32160,6 +32222,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                         ));
                     }
                     cycle_keys.push(placed_key_for_run);
+                    reported.push(pair_has_report(run, outcome.is_some()));
                     match outcome {
                         Some(Ok(report)) => {
                             if let Some(traits) = report.traits {
@@ -32316,11 +32379,20 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     let needs_reconcile = finish_background_cycle(
                         app.as_ref(),
                         &config,
-                        &agg,
-                        &agg_preserved_backups,
+                        CycleEnd {
+                            result: &agg,
+                            preserved_backups: &agg_preserved_backups,
+                            // Of the folders that ran, not of `config`: the
+                            // first folder may be waiting for its account.
+                            account: cloud_account::told_to_all(
+                                runs.iter()
+                                    .zip(&reported)
+                                    .filter_map(|((cfg, _), reported)| reported.then_some(cfg)),
+                            ),
+                            stopped,
+                        },
                         worker_epoch,
                         pre_cycle_scope,
-                        stopped,
                     )
                     .await;
                     if needs_reconcile {
@@ -36501,14 +36573,20 @@ mod background_sync_quit_guard_tests {
                 ..Default::default()
             };
             let result = empty_sync_result();
+            let end = |stopped| CycleEnd {
+                result: &result,
+                preserved_backups: &[],
+                account: serde_json::Value::Null,
+                stopped,
+            };
             let first = CloudSyncGuard::acquire().expect("setup: no other sync");
             let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
-            finish_background_cycle(None, &config, &result, &[], 0, None, true).await;
+            finish_background_cycle(None, &config, end(true), 0, None).await;
             assert!(!a_later_run_reported(stopped_run), "its own end");
             drop(first);
             let second = CloudSyncGuard::acquire().expect("setup: free again");
             assert!(!a_later_run_reported(stopped_run), "still running");
-            finish_background_cycle(None, &config, &result, &[], 0, None, false).await;
+            finish_background_cycle(None, &config, end(false), 0, None).await;
             drop(second);
             assert!(a_later_run_reported(stopped_run), "a newer end is lost");
         });
@@ -36960,8 +37038,64 @@ mod background_sync_quit_guard_tests {
             };
             bench.activate(bench.second);
             assert_eq!(shown(), [scope(&two)], "the panel of the second account");
+            // The same for the notices of kept files: each account finds its
+            // own, still unacknowledged; those of a pair that is gone name files
+            // of an account that cannot be told, so nobody is shown them.
+            let written = |id: &str| (format!("/{id}/a.txt"), format!("/{id}/a.txt.bak"));
+            for pair in [&one, &two] {
+                sync::record_recovery_backup_notices(
+                    &pair.local_path.to_string_lossy(),
+                    &pair.remote_path,
+                    &[written(&pair.id)],
+                )
+                .unwrap();
+            }
+            sync::record_recovery_backup_notices("/gone", "/gone", &[written("gone")]).unwrap();
+            let of_this_test = |account: i64| -> Vec<(String, String)> {
+                let all = [written("one"), written("two"), written("gone")];
+                let mut seen = pending_recovery_backup_notices(Some(account))
+                    .unwrap()
+                    .expect("the account is active");
+                seen.retain(|notice| all.contains(notice));
+                seen.sort();
+                seen
+            };
+            assert_eq!(of_this_test(bench.second), [written("two")]);
+            // The window still has the first account, or none, in front.
+            for behind in [Some(bench.first), None] {
+                assert_eq!(pending_recovery_backup_notices(behind), Ok(None));
+            }
+            let told =
+                |pair: &cloud_pairs::CloudPathPair| cloud_account::told_to(&pair.to_cloud_config());
+            assert_eq!(told(&two), serde_json::json!(bench.second));
+            assert_eq!(told(&one), serde_json::json!(-1), "nobody in the window");
+            // The report of a cycle follows the folders that ran, a scan that
+            // failed or was partial included; an idle pair says nothing.
+            assert!(pair_has_report(&PairRun::Idle, true));
+            assert!(pair_has_report(&PairRun::Settled, false));
+            assert!(!pair_has_report(&PairRun::Idle, false));
+            let (first, second) = (one.to_cloud_config(), two.to_cloud_config());
+            let all = |ran: &[&CloudConfig]| cloud_account::told_to_all(ran.iter().copied());
+            assert_eq!(all(&[&second]), serde_json::json!(bench.second));
+            assert_eq!(all(&[&second, &first]), serde_json::json!(-1));
             bench.activate(bench.first);
+            assert_eq!(of_this_test(bench.first), [written("one")]);
+            // Pairs that cannot be read are not "no pairs": nobody is told.
+            let pairs_file = cloud_pairs::get_pairs_path();
+            let readable = std::fs::read(&pairs_file).unwrap();
+            std::fs::write(&pairs_file, b"{").unwrap();
+            assert!(pending_recovery_backup_notices(Some(bench.first)).is_err());
+            std::fs::write(&pairs_file, readable).unwrap();
             assert_eq!(shown(), [scope(&one)], "the panel of the first account");
+            // Folders that both accounts sync: the notice is of both.
+            let mut shared = two.clone();
+            shared.local_path = one.local_path.clone();
+            shared.remote_path = one.remote_path.clone();
+            save_pairs(vec![one.clone(), shared]);
+            bench.activate(bench.second);
+            assert!(of_this_test(bench.second).contains(&written("one")));
+            save_pairs(vec![one.clone(), two.clone()]);
+            bench.activate(bench.first);
             let ended = sync_now(None).await.expect("the pair of the first account");
             assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");
             assert_eq!(sent(&bench.first_server), ["one.txt"]);
@@ -38051,8 +38185,9 @@ mod background_sync_quit_guard_tests {
 
         let status = build_cloud_sync_status_payload(&res, &backups, "active");
         let msg = status["message"].as_str().unwrap();
-        assert!(msg.contains("a_first.txt -> /cloud/.aeroftp_bak_first.aerotmp"));
-        assert!(msg.contains("z_second.txt -> /cloud/.aeroftp_bak_second.aerotmp"));
+        // The tray shows it to whoever is there: how many, not which.
+        assert!(msg.contains("2 preserved backup(s)"), "{msg}");
+        assert!(!msg.contains("a_first.txt"), "{msg}");
         let status_list = status["preservedBackups"].as_array().unwrap();
         assert_eq!(status_list.len(), 2);
         assert_eq!(status_list[0]["originalPath"], "a_first.txt");
@@ -44284,7 +44419,7 @@ pub fn run() {
                 let tray_available = TRAY_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
                 // Only hide to tray if a tray actually exists. On distros without
                 // libappindicator (#362) the tray is skipped, so hiding here would
-                // strand the window with no way to bring it back: close normally.
+                // strand the window with no way to bring it back: request Quit instead.
                 if (cloud_config.enabled || close_to_tray) && tray_available {
                     let reason = if close_to_tray {
                         "close-to-tray setting"
@@ -44295,20 +44430,11 @@ pub fn run() {
                     let _ = window.hide();
                     api.prevent_close();
                 } else {
-                    // P1-5: Cleanup Cloud Filter root registrations on app exit
-                    #[cfg(windows)]
-                    {
-                        if crate::windows_packaging::is_packaged() {
-                            if let Err(e) =
-                                crate::cloud_filter_packaged::disconnect_all_packaged_roots()
-                            {
-                                warn!("Cloud Filter packaged disconnect on exit: {}", e);
-                            }
-                        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
-                            warn!("Cloud Filter cleanup on exit: {}", e);
-                        }
-                    }
-                    info!("Window close requested, AeroCloud not enabled, exiting");
+                    // Keep the webview alive for the same guards as menu Quit.
+                    // Cloud Filter cleanup belongs to finish_exit_on_main_thread.
+                    // app.exit sends ExitRequested, not another window close.
+                    api.prevent_close();
+                    exit_app(window.app_handle());
                 }
             }
         })
