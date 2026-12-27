@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Não aberto: o servidor mudou durante a leitura do ficheiro. Abra-o novamente.",
             "remoteTargetChanged": "Nada foi alterado: o servidor, a conta ou a camada cifrada mudou desde que a ação começou, ou ainda está a reconectar. Tente novamente na ligação atual.",
             "connectEarlierNotStopped": "Não foi possível parar uma tentativa de ligação anterior e ela ainda está em execução, por isso esta ligação não foi iniciada. Tente novamente quando terminar.",
-            "copyStopped": "Cópia interrompida"
+            "copyStopped": "Cópia interrompida",
+            "stillConnectingBrowser": "O AeroFTP está aguardando você terminar o início de sessão no seu navegador. Continue aguardando ou cancele a conexão (também pode pressionar Esc).",
+            "stillConnectingEmail": "O {provider} pode estar aguardando você aprovar este início de sessão por e-mail. Verifique sua caixa de entrada, atualize-a e aprove a mensagem para continuar."
         },
         "about": {
             "tagline": "Mais que FTP. Um kit de ferramentas completo para desenvolvedores.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP sobre SSH, para servidores sem SFTP.",
             "scpOnlyNote": "Use SCP apenas para servidores sem SFTP, por exemplo roteadores OpenWrt.",
             "allowScpFallback": "Permitir SCP como alternativa",
-            "allowScpFallbackHint": "Se o servidor não tiver SFTP, a conexão continua por SCP, como faz o WinSCP.",
+            "allowScpFallbackHint": "Se o servidor não tiver SFTP, a conexão continua por SCP.",
             "discoverScp": "Cópia de arquivos via SSH para servidores sem SFTP",
             "discoverTigris": "Tigris: armazenamento distribuído globalmente compatível com S3, sem taxas de saída de dados (5 GB grátis)",
             "trustPasvAddress": "Usar o endereço passivo indicado pelo servidor",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Continuar editando",
             "discardAndClose": "Descartar e fechar",
             "busyBodyKeepsRunning": "Há uma operação em curso. Continua depois de fechar esta janela e o seu resultado não é mostrado aqui. Fechar mesmo assim?",
-            "closeAnyway": "Fechar mesmo assim"
+            "closeAnyway": "Fechar mesmo assim",
+            "dirtyBodySave": "Você tem alterações não salvas. Salvar antes de fechar?",
+            "dirtyBodySaveBlocked": "Estas alterações ainda não podem ser salvas: falta algo no formulário ou algo não é válido. Descartar e fechar?"
         },
         "modalView": {
             "listView": "Visualização de lista",

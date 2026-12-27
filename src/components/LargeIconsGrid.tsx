@@ -8,7 +8,7 @@
  * similar to Finder's icon view or Windows Explorer's Large Icons.
  */
 
-import React, { useCallback, useRef } from 'react';
+import React, { useCallback, useMemo, useRef } from 'react';
 import { TID, type GuiPanelId } from '../utils/testIds';
 import { VirtuosoGrid } from 'react-virtuoso';
 import { Lock, LockOpen } from 'lucide-react';
@@ -25,6 +25,18 @@ const IMAGE_EXTENSIONS = /\.(jpg|jpeg|png|gif|svg|webp|bmp|ico)$/i;
 
 /** Minimum item count before enabling virtualization. */
 const VIRTUALIZE_THRESHOLD = 100;
+
+/**
+ * Height of every card of the virtualized grid. VirtuosoGrid measures the first
+ * card it renders and takes all rows to be that tall. With a taller row and a
+ * shorter one near the same scroll position, each measure moved the first card
+ * to the other row, and the view shook without end (issue 1801). It holds the
+ * tallest card the folder can have: the icon, or a thumbnail if there is an
+ * image, two lines of name, the size and, where the panel has it, the
+ * same-name badge.
+ */
+const cardHeight = (withImages: boolean, withBadge: boolean) =>
+  `calc(${(withImages ? 10.1875 : 8.1875) + (withBadge ? 0.125 : 0)}rem + ${withBadge ? 28 : 16}px)`;
 
 interface LargeIconsGridProps {
   files: LocalFile[];
@@ -112,6 +124,8 @@ interface LargeIconCardProps {
   sameNameLeak?: boolean;
   sameNameLeakLabel?: string;
   sameNameLeakTooltip?: string;
+  /** Set in the virtualized grid, where every card has the same height. */
+  height?: string;
 }
 
 const LargeIconCard = React.memo<LargeIconCardProps>(({
@@ -145,6 +159,7 @@ const LargeIconCard = React.memo<LargeIconCardProps>(({
   sameNameLeak = false,
   sameNameLeakLabel,
   sameNameLeakTooltip,
+  height,
 }) => {
   const renameRef = useRef<HTMLInputElement>(null);
   const isRenaming = inlineRename?.path === file.path;
@@ -194,6 +209,7 @@ const LargeIconCard = React.memo<LargeIconCardProps>(({
       : isSelected
         ? 'bg-blue-600/20 ring-1 ring-blue-500/50'
         : 'hover:bg-gray-700/30',
+    height ? 'overflow-hidden' : '',
   ].join(' ');
 
   // Render the icon/thumbnail area
@@ -237,6 +253,7 @@ const LargeIconCard = React.memo<LargeIconCardProps>(({
       data-file-name={file.name}
       data-file-index={cardIndex}
       className={cardClasses}
+      style={height ? { height } : undefined}
       title={tooltip}
       draggable={file.name !== '..' && !isRenaming}
       onClick={handleClick}
@@ -355,6 +372,10 @@ export function LargeIconsGrid({
   }, [isAtRoot, onNavigateUp]);
 
   const shouldVirtualize = files.length > VIRTUALIZE_THRESHOLD;
+  const hasNameBadge = Boolean(sameNameLeakOf);
+  const virtualHeight = useMemo(() => shouldVirtualize
+    ? cardHeight(files.some(file => !file.is_dir && IMAGE_EXTENSIONS.test(file.name)), hasNameBadge)
+    : undefined, [files, shouldVirtualize, hasNameBadge]);
 
   const GoUpItem = (
     <div
@@ -406,6 +427,7 @@ export function LargeIconsGrid({
         sameNameLeak={sameNameLeakOf ? sameNameLeakOf(file) : false}
         sameNameLeakLabel={sameNameLeakLabel}
         sameNameLeakTooltip={sameNameLeakTooltip}
+        height={virtualHeight}
       />
     );
   }, [files, selectedFiles, dragOverTarget, currentPath, panelKey, isRemote, thumbnailScope, getFileIcon, onFileClick,
@@ -413,7 +435,7 @@ export function LargeIconsGrid({
     onDragEnd, inlineRename, onInlineRenameChange, onInlineRenameCommit,
     onInlineRenameCancel, formatBytes, showFileExtensions, decrypting,
     archiveLockOf, lockedLabel, unlockedLabel,
-    sameNameLeakOf, sameNameLeakLabel, sameNameLeakTooltip]);
+    sameNameLeakOf, sameNameLeakLabel, sameNameLeakTooltip, virtualHeight]);
 
   // Non-virtualized path for small directories (<=100 items)
   if (!shouldVirtualize) {

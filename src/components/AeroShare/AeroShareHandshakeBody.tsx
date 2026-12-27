@@ -241,13 +241,13 @@ export function AeroShareHandshakeBody({
     || localFolder !== (editConnection?.localFolder ?? defaultLocalPath ?? '')
     || customIcon !== editConnection?.customIconUrl
   );
-  const shareFormDirty = sharePhase !== 'done' && (
+  const shareFormDirty = showTabs && sharePhase !== 'done' && (
     shareFolder !== (prefillShareFolder ?? '')
     || !recipientPickerClean
     || recipientAfid !== (prefillAfid ?? '')
     || recipientAlias !== (prefillAlias ?? '')
     || driveName !== ''
-    || customIcon !== editConnection?.customIconUrl
+    || customIcon !== undefined
   );
   const closeGuard: GuardKind | null = recvPhase === 'working' || sharePhase === 'working'
     ? 'busy'
@@ -547,8 +547,9 @@ export function AeroShareHandshakeBody({
                       {t('common.cancel')}
                     </button>
                     <button
+                      data-form-save
                       onClick={submitReceive}
-                      disabled={recvPhase === 'working'}
+                      disabled={recvPhase === 'working' || !localFolder.trim()}
                       className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm bg-violet-600 text-white rounded-lg hover:bg-violet-700 transition-colors disabled:opacity-60"
                     >
                       {recvPhase === 'working' ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}

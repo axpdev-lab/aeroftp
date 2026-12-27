@@ -15,6 +15,7 @@ import { scpFallbackConnectParam } from '../utils/scpFallback';
 import { usedScanRoot } from '../utils/protonPaths';
 import { resolveUsernameTemplate } from '../utils/cryptScope';
 import { serverHost } from '../utils/serverHost';
+import { connectWaitOf, duringConnectWait } from '../utils/connectWait';
 import { findActiveModeGroup } from './providerModeGroups';
 import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from '../utils/quotaOwner';
 import { effectiveManualCap, isFourSharedProvider, isOAuthProvider, isSshProtocol, resolveEffectiveQuota, usesProviderApi } from '../types';
@@ -524,19 +525,21 @@ describe('An address the user completes', () => {
 });
 
 describe('IntroHub form drafts across tab switches', () => {
-    async function openHub() {
+    const hub = () => React.createElement(IntroHub, {
+        vaultReady: true,
+        connectionParams: { server: '', username: '', password: '' },
+        quickConnectDirs: { remoteDir: '', localDir: '' }, loading: false,
+        onConnectionParamsChange: vi.fn(), onQuickConnectDirsChange: vi.fn(), onConnect: vi.fn(),
+        onSavedServerConnect: vi.fn(async () => {}), onSkipToFileManager: vi.fn(),
+    });
+    async function openHub(change: Record<string, unknown> = {}) {
         profiles = ['First', 'Second'].map((name, index) => ({
             id: `profile-${index}`, name, host: `${index}.example.test`, port: 21,
             username: `user-${index}`, protocol: 'ftp', password: 'fixture-password',
             initialPath: `/remote-${index}`, localInitialPath: `/local-${index}`, customIconUrl: icon,
+            ...(index === 0 ? change : {}),
         }));
-        await act(async () => root.render(React.createElement(IntroHub, {
-            vaultReady: true,
-            connectionParams: { server: '', username: '', password: '' },
-            quickConnectDirs: { remoteDir: '', localDir: '' }, loading: false,
-            onConnectionParamsChange: vi.fn(), onQuickConnectDirsChange: vi.fn(), onConnect: vi.fn(),
-            onSavedServerConnect: vi.fn(async () => {}), onSkipToFileManager: vi.fn(),
-        })));
+        await act(async () => root.render(hub()));
     }
     const activeForm = () => container.querySelector<HTMLElement>('[data-form-tab-id]:not([hidden])')!;
     async function selectTab(label: string) {
@@ -550,6 +553,25 @@ describe('IntroHub form drafts across tab switches', () => {
             input.dispatchEvent(new Event('input', { bubbles: true }));
         });
     }
+
+    async function closeTab(label: string) {
+        const tab = [...container.querySelectorAll('span')].find(element => element.textContent === label)!.parentElement!;
+        await act(async () => tab.querySelector<HTMLButtonElement>('button[title="common.close"]')!.click());
+    }
+    async function answer(label: string) {
+        const choice = [...container.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(element => element.textContent === label);
+        expect(choice, label).toBeDefined();
+        await act(async () => choice!.click());
+    }
+
+    it('blurs behind the page, not on it: a blurred page would hold the dialogs opened from it', async () => {
+        await openHub();
+        const page = container.firstElementChild!;
+        expect(page.querySelector(':scope > [class*="backdrop-blur"]')).not.toBeNull();
+        for (let holder: Element | null = button('Edit First'); holder && holder !== container; holder = holder.parentElement) {
+            expect(holder.className).not.toMatch(/backdrop-blur/);
+        }
+    });
 
     it('preserves independent edit drafts and revealed passwords across two tabs and My Servers', async () => {
         await openHub();
@@ -613,7 +635,147 @@ describe('IntroHub form drafts across tab switches', () => {
         // Closing releases the form and all its transient secret state.
         const tab = [...container.querySelectorAll('span')].find(element => element.textContent === 'New backup')!.parentElement!;
         await act(async () => tab.querySelector<HTMLButtonElement>('button[title="common.close"]')!.click());
+        // Not without asking: what was typed is not saved yet.
+        expect(draft.isConnected).toBe(true);
+        expect(activeForm()).toBe(draft);
+        await answer('modalGuard.discardAndClose');
         expect(draft.isConnected).toBe(false);
+    });
+
+    it('closes an edit at once when nothing was changed', async () => {
+        await openHub();
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        const eye = form.querySelector<HTMLInputElement>('input[type="password"]')!.parentElement!.querySelector<HTMLButtonElement>('button')!;
+        await act(async () => {
+            eye.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+            eye.click();
+        });
+        await closeTab('First');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(form.isConnected).toBe(false);
+    });
+
+    it.each([
+        ['ftp'], ['ftps'], ['sftp'], ['webdav', 'koofr'], ['webdav', 'nextcloud'], ['s3', 'cloudflare-r2'], ['s3', 'aws-s3'], ['s3', 'telnyx'],
+        ['azure'], ['swift', 'blomp'], ['mega'], ['filen'], ['internxt'], ['proton'], ['github'], ['gitlab'], ['koofr'], ['filelu'], ['fourshared'],
+        ['googledrive'], ['dropbox'], ['onedrive'], ['box'], ['pcloud'], ['zohoworkdrive'], ['twake'], ['peer'], ['mtp'], ['imagekit'], ['uploadcare'],
+    ])('does not ask about a %s %s profile that was only looked at', async (protocol, providerId?: string) => {
+        await openHub({ protocol, providerId, password: undefined, hasStoredCredential: true });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        await act(async () => { form.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        await closeTab('First');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(form.isConnected).toBe(false);
+    });
+
+    it('asks about an AeroShare friend whose icon was removed', async () => {
+        await openHub({ protocol: 'peer', password: undefined, options: { peerLocalFolder: '/shared' } });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        const remove = form.querySelector<HTMLButtonElement>('button[title="settings.removeIcon"]');
+        expect(remove).not.toBeNull();
+        await act(async () => remove!.click());
+        await closeTab('First');
+        expect(form.isConnected).toBe(true);
+        await answer('common.save');
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(form.isConnected).toBe(false);
+        expect(profiles[0].customIconUrl).toBeUndefined();
+    });
+
+    it('offers to save an edit when its tab is closed, and saves it', async () => {
+        await openHub();
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        const name = [...form.querySelectorAll('input')].find(input => input.value === 'First')!;
+        await type(name, 'Renamed');
+        await selectTab('introHub.tab.myServers');
+        await closeTab('Renamed');
+        expect(activeForm()).toBe(form);
+        await answer('modalGuard.keepEditing');
+        expect(form.isConnected).toBe(true);
+        expect(name.value).toBe('Renamed');
+        expect(profiles[0].name).toBe('First');
+        await closeTab('Renamed');
+        await answer('common.save');
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(form.isConnected).toBe(false);
+        expect(profiles.map(profile => profile.name)).toEqual(['Renamed', 'Second']);
+    });
+
+    it('does not ask about the GitHub App IDs that the form reads by itself', async () => {
+        let read = (_: unknown) => {};
+        const answered = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string, args?: unknown) =>
+            command === 'github_get_app_credentials' ? new Promise(resolve => { read = resolve; }) : answered(command, args));
+        await openHub({ protocol: 'github', password: undefined, options: { githubAuthMode: 'app' } });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        await act(async () => { form.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        await act(async () => { read({ app_id: '1', installation_id: '2' }); await new Promise(resolve => setTimeout(resolve, 20)); });
+        await closeTab('First');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(form.isConnected).toBe(false);
+    });
+
+    it('takes no change to a form while its save runs', async () => {
+        await openHub();
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        const name = [...form.querySelectorAll('input')].find(input => input.value === 'First')!;
+        await type(name, 'Renamed');
+        let write = (_: 'ok' | 'refused') => {};
+        const answered = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+            if (command === 'user_partitions_save_active_server_profiles') {
+                await new Promise<void>((resolve, reject) => { write = how => how === 'ok' ? resolve() : reject(new Error('refused')); });
+            }
+            return answered(command, args);
+        });
+        const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        const closed = () => !!name.closest('[inert]');
+        await closeTab('Renamed');
+        await answer('common.save');
+        await settle();
+        expect(closed()).toBe(true);
+        // Closing the tab again asks nothing, and a second save does not start.
+        const saves = () => mocks.invoke.mock.calls.filter(([command]) => command === 'user_partitions_save_active_server_profiles').length;
+        const started = saves();
+        await closeTab('Renamed');
+        expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+        await act(async () => form.querySelector<HTMLButtonElement>('button[data-form-save]')!.click());
+        await settle();
+        expect(saves()).toBe(started);
+        expect(closed()).toBe(true);
+        // A save that fails gives the form back, with what was typed.
+        await act(async () => write('refused'));
+        await settle();
+        expect(closed()).toBe(false);
+        expect(name.value).toBe('Renamed');
+        await act(async () => [...container.querySelectorAll('button')].find(b => b.textContent === 'common.ok')?.click());
+        await closeTab('Renamed');
+        await answer('common.save');
+        await settle();
+        await act(async () => write('ok'));
+        await settle();
+        expect(form.isConnected).toBe(false);
+        expect(profiles[0].name).toBe('Renamed');
+    });
+
+    it('asks about a 4shared key that was typed, and offers no Save, which would not store it', async () => {
+        await openHub({ protocol: 'fourshared', password: undefined, hasStoredCredential: true });
+        await act(async () => button('Edit First').click());
+        const form = activeForm();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        await type(form.querySelector<HTMLInputElement>('input[placeholder="connection.fourshared.enterConsumerKey"]')!, 'typed-key');
+        await closeTab('First');
+        expect(form.isConnected).toBe(true);
+        const choices = [...container.querySelectorAll('[role="alertdialog"] button')].map(element => element.textContent);
+        expect(choices).toEqual(['modalGuard.keepEditing', 'modalGuard.discardAndClose']);
     });
 });
 
@@ -803,6 +965,17 @@ describe('a preset text names the controls its form renders', () => {
             port.dispatchEvent(new Event('input', { bubbles: true }));
         });
         expect(handedUp?.port).toBe(1901);
+    });
+
+    it('shows what the Filen S3 server refuses in the access key and in the secret', async () => {
+        mocks.t = ((key: string, values?: { rejected?: string }) => values?.rejected ? `[${key}] ${values.rejected}` : `[${key}]`) as typeof mocks.t;
+        await renderPreset(PROVIDERS.find(provider => provider.id === 'filen-desktop-s3')!);
+        const rules = [...container.querySelectorAll('p')].map(p => p.textContent!).filter(text => text.startsWith(label('connection.filenBridgeCredentialRules')));
+        expect(rules).toHaveLength(2);
+        for (const symbol of '/+=') {
+            expect(rules[0]).toContain(symbol);
+            expect(rules[1]).not.toContain(symbol);
+        }
     });
 
     it('asks for the Filen S3 bucket with the Fetch button the form shows', async () => {
@@ -1915,6 +2088,8 @@ async function runAppSlice(source: string, overrides: Record<string, unknown>, r
     // made-up one would answer every check with a truthy promise.
     overrides.ConnectEarlierNotStoppedError ??= ConnectEarlierNotStoppedError;
     overrides.isConnectEarlierNotStoppedError ??= isConnectEarlierNotStoppedError;
+    overrides.connectWaitOf ??= connectWaitOf;
+    overrides.duringConnectWait ??= duringConnectWait;
     overrides.useLatestCallback ??= (fn: unknown) => fn;
     const made = new Map<string | symbol, unknown>();
     const scope = new Proxy(overrides, {

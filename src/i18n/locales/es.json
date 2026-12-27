@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "No abierto: el servidor cambió mientras se leía el archivo. Ábrelo de nuevo.",
             "remoteTargetChanged": "No se cambió nada: el servidor, la cuenta o la capa cifrada cambió desde que empezó la acción, o aún se está reconectando. Inténtalo de nuevo en la conexión actual.",
             "connectEarlierNotStopped": "No se pudo detener un intento de conexión anterior y sigue en curso, por lo que esta conexión no se inició. Inténtelo de nuevo cuando termine.",
-            "copyStopped": "Copia detenida"
+            "copyStopped": "Copia detenida",
+            "stillConnectingBrowser": "AeroFTP está esperando a que termines de iniciar sesión en tu navegador. Sigue esperando o cancela la conexión (también puedes pulsar Esc).",
+            "stillConnectingEmail": "Es posible que {provider} esté esperando a que apruebes este inicio de sesión por correo electrónico. Revisa tu bandeja de entrada, actualízala y aprueba el mensaje para continuar."
         },
         "about": {
             "tagline": "Más que FTP. Un toolkit completo para desarrolladores.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP sobre SSH, para servidores sin SFTP.",
             "scpOnlyNote": "Usa SCP solo para servidores sin SFTP, por ejemplo routers OpenWrt.",
             "allowScpFallback": "Permitir SCP como alternativa",
-            "allowScpFallbackHint": "Si el servidor no tiene SFTP, continúa por SCP en la misma conexión, como hace WinSCP.",
+            "allowScpFallbackHint": "Si el servidor no tiene SFTP, continúa por SCP en la misma conexión.",
             "discoverScp": "Copia de archivos por SSH para servidores sin SFTP",
             "discoverTigris": "Tigris: almacenamiento distribuido globalmente compatible con S3, sin cargos por salida de datos (5 GB gratis)",
             "trustPasvAddress": "Usar la dirección pasiva indicada por el servidor",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Seguir editando",
             "discardAndClose": "Descartar y cerrar",
             "busyBodyKeepsRunning": "Hay una operación en curso. Continúa después de cerrar esta ventana y su resultado no se muestra aquí. ¿Cerrar de todos modos?",
-            "closeAnyway": "Cerrar de todos modos"
+            "closeAnyway": "Cerrar de todos modos",
+            "dirtyBodySave": "Tienes cambios sin guardar. ¿Guardarlos antes de cerrar?",
+            "dirtyBodySaveBlocked": "Estos cambios aún no se pueden guardar: falta algo en el formulario o no es válido. ¿Descartarlos y cerrar?"
         },
         "modalView": {
             "listView": "Vista de lista",

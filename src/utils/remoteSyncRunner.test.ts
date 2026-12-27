@@ -6,6 +6,7 @@ import { unlockCount, unlocksSettled } from './unlockCount';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import APP from '../App.tsx?raw';
+import { connectWaitOf, duringConnectWait } from './connectWait';
 import {
     readEmptyDirAnswer,
     runRemoteSync,
@@ -3322,6 +3323,7 @@ describe('a connect shows what its provider reported', () => {
         const queue = [...answers];
         const ctx = {
             useCallback: <F>(fn: F) => fn,
+            connectWaitOf, duringConnectWait,
             cancellableConnect: (run: (token: string) => Promise<unknown>) => run('token-1'),
             wentOnOverScpRef: { current: false },
             invoke: vi.fn(async () => queue.shift()),

@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Niet geopend: de server is gewijzigd tijdens het lezen van het bestand. Open het opnieuw.",
             "remoteTargetChanged": "Er is niets gewijzigd: de server, het account of de versleutelde overlay is veranderd sinds de actie begon, of maakt nog opnieuw verbinding. Probeer het opnieuw op de huidige verbinding.",
             "connectEarlierNotStopped": "Een eerdere verbindingspoging kon niet worden gestopt en loopt nog, dus deze verbinding is niet gestart. Probeer het opnieuw zodra die is beëindigd.",
-            "copyStopped": "Kopiëren gestopt"
+            "copyStopped": "Kopiëren gestopt",
+            "stillConnectingBrowser": "AeroFTP wacht tot u het inloggen in uw browser hebt afgerond. Blijf wachten of annuleer de verbinding (u kunt ook op Esc drukken).",
+            "stillConnectingEmail": "{provider} wacht mogelijk op uw goedkeuring van dit inloggen via e-mail. Controleer uw inbox, vernieuw deze en keur het bericht goed om door te gaan."
         },
         "about": {
             "tagline": "Meer dan FTP. Een complete ontwikkelaarstoolkit.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP via SSH, voor servers zonder SFTP.",
             "scpOnlyNote": "Gebruik SCP alleen voor servers zonder SFTP, bijvoorbeeld OpenWrt-routers.",
             "allowScpFallback": "SCP als terugvaloptie toestaan",
-            "allowScpFallbackHint": "Als de server geen SFTP heeft, gaat de verbinding verder via SCP, zoals WinSCP doet.",
+            "allowScpFallbackHint": "Als de server geen SFTP heeft, gaat de verbinding verder via SCP.",
             "discoverScp": "Bestanden kopiëren via SSH voor servers zonder SFTP",
             "discoverTigris": "Tigris: wereldwijd gedistribueerde S3-compatibele opslag, geen egress-kosten (5 GB gratis)",
             "trustPasvAddress": "Het door de server opgegeven passieve adres gebruiken",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Verder bewerken",
             "discardAndClose": "Verwerpen en sluiten",
             "busyBodyKeepsRunning": "Er loopt nog een bewerking. Die gaat door nadat dit venster is gesloten en het resultaat wordt hier niet getoond. Toch sluiten?",
-            "closeAnyway": "Toch sluiten"
+            "closeAnyway": "Toch sluiten",
+            "dirtyBodySave": "U hebt niet-opgeslagen wijzigingen. Opslaan voordat u sluit?",
+            "dirtyBodySaveBlocked": "Deze wijzigingen kunnen nog niet worden opgeslagen: er ontbreekt iets in het formulier of iets is ongeldig. Verwerpen en sluiten?"
         },
         "modalView": {
             "listView": "Lijstweergave",

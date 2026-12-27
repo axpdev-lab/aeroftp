@@ -18,7 +18,12 @@ export interface PasswordForgeSettings {
 
 export const FILEN_BRIDGE_MAX_LENGTH = 32;
 export const FILEN_BRIDGE_REJECTED_CHARACTERS = `.,:;"'\\/|_-`;
-export const FILEN_SAFE_SYMBOLS = '!@#$%^&*()[]{}<>?~+=';
+/**
+ * Filen Desktop 3.0.55 takes only letters and digits in its S3 access key, and
+ * in the secret key also `/`, `+` and `=`. Its WebDAV server takes symbols too.
+ */
+export const FILEN_S3_REJECTED_CHARACTERS = `${FILEN_BRIDGE_REJECTED_CHARACTERS.replace('/', '')}!@#$%^&*()[]{}<>?~\``;
+export const FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS = `${FILEN_S3_REJECTED_CHARACTERS}/+=`;
 
 export const PASSWORD_PRESETS: Record<PasswordPresetId, PasswordForgeSettings> = {
     balanced: {
@@ -53,7 +58,7 @@ export const PASSWORD_PRESETS: Record<PasswordPresetId, PasswordForgeSettings> =
         symbols: false,
         excludeAmbiguous: true,
         symbolGroups: [],
-        customCharacters: FILEN_SAFE_SYMBOLS,
+        customCharacters: '',
         excludedCharacters: FILEN_BRIDGE_REJECTED_CHARACTERS,
         requireEachGroup: true,
     },
@@ -80,9 +85,11 @@ export function entropyCommandArgs(settings: PasswordForgeSettings) {
     return args;
 }
 
-export function filenBridgeCredentialError(value: string): 'tooLong' | 'rejected' | null {
+export function filenBridgeCredentialError(value: string, rejected = FILEN_BRIDGE_REJECTED_CHARACTERS): 'tooLong' | 'rejected' | null {
     if (value.length > FILEN_BRIDGE_MAX_LENGTH) return 'tooLong';
-    return [...value].some(char => FILEN_BRIDGE_REJECTED_CHARACTERS.includes(char))
+    // The S3 server also refuses a space or any character that is not ASCII.
+    const plainOnly = rejected !== FILEN_BRIDGE_REJECTED_CHARACTERS;
+    return [...value].some(char => rejected.includes(char) || (plainOnly && !/[!-~]/.test(char)))
         ? 'rejected'
         : null;
 }

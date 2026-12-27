@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "4962ca7ad9c35da2ea81e61f36912ddfe8717f93bc01c664927cace64f29ab42",
+    "enHash": "66c326ad23dd5ba6b360954c3b6f00cf52fe4df66541d7cb24fb7e510d03ad1c",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -500,6 +500,9 @@
         ],
         "protocol.aerocloudTooltip": [
             "Turn any FTP server into your personal cloud with automatic sync"
+        ],
+        "protocol.allowScpFallbackHint": [
+            "If the server has no SFTP, continue over SCP on the same connection, as WinSCP does."
         ],
         "protocol.blompTooltip": [
             "Blomp - 40GB free cloud storage powered by OpenStack Swift",

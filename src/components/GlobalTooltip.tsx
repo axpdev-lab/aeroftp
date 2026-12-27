@@ -18,7 +18,10 @@ export const GlobalTooltip: React.FC = () => {
     const showTimer = useRef<number>(0);
     const hideTimer = useRef<number>(0);
     const currentTarget = useRef<HTMLElement | null>(null);
-    const storedTitle = useRef<string>('');
+    // The titles taken off while a tooltip is up: the target's and those of the
+    // elements around it. One left on would bring up the native tooltip of the
+    // outer element over ours.
+    const muted = useRef(new Map<Element, string>());
 
     useEffect(() => {
         // Create tooltip element once
@@ -29,7 +32,7 @@ export const GlobalTooltip: React.FC = () => {
         tooltipRef.current = tip;
 
         const show = (target: HTMLElement) => {
-            const title = storedTitle.current;
+            const title = muted.current.get(target);
             if (!title || !title.trim()) return;
 
             const tip = tooltipRef.current!;
@@ -57,31 +60,37 @@ export const GlobalTooltip: React.FC = () => {
             tip.classList.add('visible');
         };
 
+        const restoreTitles = () => {
+            for (const [element, title] of muted.current) {
+                // One set meanwhile is the newer one.
+                if (!element.hasAttribute('title')) element.setAttribute('title', title);
+            }
+            muted.current.clear();
+        };
+
         const hide = () => {
             tooltipRef.current?.classList.remove('visible');
-            // Restore title
-            if (currentTarget.current && storedTitle.current) {
-                currentTarget.current.setAttribute('title', storedTitle.current);
-            }
+            restoreTitles();
             currentTarget.current = null;
-            storedTitle.current = '';
         };
 
         const onMouseEnter = (e: MouseEvent) => {
+            restoreTitles();
             const target = (e.target as HTMLElement).closest?.('[title]') as HTMLElement | null;
             if (!target || !target.getAttribute('title')) return;
 
-            // Restore previous element's title if switching targets
-            if (currentTarget.current && currentTarget.current !== target && storedTitle.current) {
-                currentTarget.current.setAttribute('title', storedTitle.current);
+            // Immediately strip native titles to prevent browser tooltips
+            for (let element: Element | null = target; element; element = element.parentElement?.closest('[title]') ?? null) {
+                muted.current.set(element, element.getAttribute('title')!);
+                element.removeAttribute('title');
             }
-
-            // Immediately strip native title to prevent browser tooltip
-            storedTitle.current = target.getAttribute('title')!;
-            target.removeAttribute('title');
+            clearTimeout(hideTimer.current);
+            // Moving inside the element keeps its tooltip, unless it says something else by now.
+            const tip = tooltipRef.current;
+            if (currentTarget.current === target && tip?.classList.contains('visible') && tip.textContent === muted.current.get(target)) return;
+            tooltipRef.current?.classList.remove('visible');
             currentTarget.current = target;
 
-            clearTimeout(hideTimer.current);
             clearTimeout(showTimer.current);
             showTimer.current = window.setTimeout(() => show(target), SHOW_DELAY);
         };

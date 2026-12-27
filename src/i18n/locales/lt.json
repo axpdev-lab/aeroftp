@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Neatidaryta: skaitant failą serveris pasikeitė. Atidarykite jį iš naujo.",
             "remoteTargetChanged": "Nieko nepakeista: serveris, paskyra ar šifruotas sluoksnis pasikeitė nuo veiksmo pradžios arba dar jungiasi iš naujo. Bandykite dar kartą dabartiniu ryšiu.",
             "connectEarlierNotStopped": "Ankstesnio prisijungimo bandymo nepavyko sustabdyti ir jis vis dar vykdomas, todėl šis prisijungimas nebuvo pradėtas. Bandykite dar kartą, kai jis baigsis.",
-            "copyStopped": "Kopijavimas sustabdytas"
+            "copyStopped": "Kopijavimas sustabdytas",
+            "stillConnectingBrowser": "AeroFTP laukia, kol baiksite prisijungimą naršyklėje. Palaukite arba atšaukite ryšį (taip pat galite paspausti Esc).",
+            "stillConnectingEmail": "{provider} gali laukti, kol patvirtinsite šį prisijungimą el. paštu. Patikrinkite savo gautuosius laiškus, atnaujinkite juos ir patvirtinkite žinutę, kad tęstumėte."
         },
         "about": {
             "tagline": "Daugiau nei FTP. Pilnas kūrėjų įrankių rinkinys.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP per SSH, serveriams be SFTP.",
             "scpOnlyNote": "SCP naudokite tik serveriams be SFTP, pavyzdžiui, OpenWrt maršrutizatoriams.",
             "allowScpFallback": "Leisti atsarginį SCP",
-            "allowScpFallbackHint": "Jei serveris neturi SFTP, ryšys tęsiamas per SCP, kaip tai daro WinSCP.",
+            "allowScpFallbackHint": "Jei serveris neturi SFTP, ryšys tęsiamas per SCP.",
             "discoverScp": "Failų kopijavimas per SSH serveriams be SFTP",
             "discoverTigris": "Tigris: pasauliniu mastu paskirstyta su S3 suderinama saugykla, be išeinančio srauto mokesčių (5 GB nemokamai)",
             "trustPasvAddress": "Naudoti serverio nurodytą pasyvųjį adresą",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Tęsti redagavimą",
             "discardAndClose": "Atmesti ir uždaryti",
             "busyBodyKeepsRunning": "Operacija vis dar vykdoma. Ji tęsis uždarius šį langą, o jos rezultatas čia nebus rodomas. Vis tiek uždaryti?",
-            "closeAnyway": "Vis tiek uždaryti"
+            "closeAnyway": "Vis tiek uždaryti",
+            "dirtyBodySave": "Turite neįrašytų pakeitimų. Įrašyti juos prieš uždarant?",
+            "dirtyBodySaveBlocked": "Šių pakeitimų dar negalima įrašyti: formoje kažko trūksta arba kažkas netinkama. Atmesti ir uždaryti?"
         },
         "modalView": {
             "listView": "Sąrašo rodinys",

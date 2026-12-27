@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Nedeschis: serverul s-a schimbat în timpul citirii fișierului. Deschide-l din nou.",
             "remoteTargetChanged": "Nu s-a modificat nimic: serverul, contul sau stratul criptat s-a schimbat de când a început acțiunea sau se reconectează încă. Încearcă din nou pe conexiunea curentă.",
             "connectEarlierNotStopped": "O încercare de conectare anterioară nu a putut fi oprită și încă rulează, așa că această conexiune nu a fost pornită. Încercați din nou după ce se termină.",
-            "copyStopped": "Copierea a fost oprită"
+            "copyStopped": "Copierea a fost oprită",
+            "stillConnectingBrowser": "AeroFTP așteaptă să finalizați conectarea în browser. Continuați să așteptați sau anulați conexiunea (puteți apăsa și Esc).",
+            "stillConnectingEmail": "{provider} poate aștepta să aprobați această conectare prin e-mail. Verificați-vă căsuța de e-mail, actualizați-o și aprobați mesajul pentru a continua."
         },
         "about": {
             "tagline": "Mai mult decât FTP. Un set complet de instrumente pentru dezvoltatori.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP prin SSH, pentru servere fără SFTP.",
             "scpOnlyNote": "Folosiți SCP doar pentru servere fără SFTP, de exemplu routere OpenWrt.",
             "allowScpFallback": "Permite revenirea la SCP",
-            "allowScpFallbackHint": "Dacă serverul nu are SFTP, conexiunea continuă prin SCP, așa cum face WinSCP.",
+            "allowScpFallbackHint": "Dacă serverul nu are SFTP, conexiunea continuă prin SCP.",
             "discoverScp": "Copiere de fișiere prin SSH pentru servere fără SFTP",
             "discoverTigris": "Tigris: stocare distribuită global, compatibilă cu S3, fără taxe pentru traficul de ieșire (5 GB gratuit)",
             "trustPasvAddress": "Folosește adresa pasivă indicată de server",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Continuați editarea",
             "discardAndClose": "Renunțați și închideți",
             "busyBodyKeepsRunning": "O operațiune este încă în curs. Continuă după închiderea acestei ferestre, iar rezultatul ei nu este afișat aici. Închideți oricum?",
-            "closeAnyway": "Închideți oricum"
+            "closeAnyway": "Închideți oricum",
+            "dirtyBodySave": "Aveți modificări nesalvate. Le salvați înainte de închidere?",
+            "dirtyBodySaveBlocked": "Aceste modificări nu pot fi salvate încă: ceva din formular lipsește sau nu este valid. Renunțați la ele și închideți?"
         },
         "modalView": {
             "listView": "Vizualizare listă",

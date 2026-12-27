@@ -24,17 +24,23 @@ interface GuardedCloseConfirmProps {
    *  operation that cannot be stopped goes on after the close, and the
    *  confirm says so instead of offering to stop it. */
   canAbort?: boolean;
+  /** For 'dirty', where closing can also save: whether the host's Save can run
+   *  now ('ready'), refuses what is there ('blocked'), or is not offered. */
+  saveState?: 'ready' | 'blocked' | 'none';
+  onSave?: () => void;
 }
 
-export const GuardedCloseConfirm: React.FC<GuardedCloseConfirmProps> = ({ kind, onKeep, onConfirm, canAbort = true }) => {
+export const GuardedCloseConfirm: React.FC<GuardedCloseConfirmProps> = ({ kind, onKeep, onConfirm, canAbort = true, saveState = 'none', onSave }) => {
   const t = useTranslation();
   const busy = kind === 'busy';
   const keepsRunning = busy && !canAbort;
+  const canSave = !busy && !!onSave && saveState === 'ready';
+  const saveBlocked = !busy && !!onSave && saveState === 'blocked';
   const rootRef = useRef<HTMLDivElement>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
 
   // The confirm owns the keyboard while open: focus starts on the safe
-  // action, Tab cycles only between its two buttons (a window capture
+  // action, Tab cycles only between its buttons (a window capture
   // listener runs before any host focus trap), and closing hands focus back
   // to whatever had it (Discussion #1527 review pass 2).
   useEffect(() => {
@@ -93,11 +99,11 @@ export const GuardedCloseConfirm: React.FC<GuardedCloseConfirmProps> = ({ kind, 
               {busy ? t('modalGuard.busyTitle') : t('modalGuard.dirtyTitle')}
             </h3>
             <p className="mt-1 text-xs text-gray-600 dark:text-gray-400 leading-relaxed">
-              {keepsRunning ? t('modalGuard.busyBodyKeepsRunning') : busy ? t('modalGuard.busyBody') : t('modalGuard.dirtyBody')}
+              {keepsRunning ? t('modalGuard.busyBodyKeepsRunning') : busy ? t('modalGuard.busyBody') : canSave ? t('modalGuard.dirtyBodySave') : saveBlocked ? t('modalGuard.dirtyBodySaveBlocked') : t('modalGuard.dirtyBody')}
             </p>
           </div>
         </div>
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
           <button
             ref={keepRef}
             type="button"
@@ -113,6 +119,15 @@ export const GuardedCloseConfirm: React.FC<GuardedCloseConfirmProps> = ({ kind, 
           >
             {keepsRunning ? t('modalGuard.closeAnyway') : busy ? t('modalGuard.stopAndClose') : t('modalGuard.discardAndClose')}
           </button>
+          {canSave && (
+            <button
+              type="button"
+              onClick={onSave}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+            >
+              {t('common.save')}
+            </button>
+          )}
         </div>
       </div>
     </div>

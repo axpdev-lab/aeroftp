@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Non ouvert : le serveur a changé pendant la lecture du fichier. Ouvrez-le à nouveau.",
             "remoteTargetChanged": "Rien n'a été modifié : le serveur, le compte ou la couche chiffrée a changé depuis le début de l'action, ou se reconnecte encore. Réessayez sur la connexion actuelle.",
             "connectEarlierNotStopped": "Une tentative de connexion précédente n'a pas pu être arrêtée et est toujours en cours, donc cette connexion n'a pas été lancée. Réessayez une fois qu'elle sera terminée.",
-            "copyStopped": "Copie arrêtée"
+            "copyStopped": "Copie arrêtée",
+            "stillConnectingBrowser": "AeroFTP attend que vous terminiez la connexion dans votre navigateur. Continuez à patienter ou annulez la connexion (vous pouvez aussi appuyer sur Esc).",
+            "stillConnectingEmail": "{provider} attend peut-être que vous validiez cette connexion par e-mail. Vérifiez votre boîte de réception, actualisez-la et validez le message pour continuer."
         },
         "about": {
             "tagline": "Plus que FTP. Une boîte à outils complète pour développeurs.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP via SSH, pour les serveurs sans SFTP.",
             "scpOnlyNote": "N'utilisez SCP que pour les serveurs sans SFTP, par exemple les routeurs OpenWrt.",
             "allowScpFallback": "Autoriser le repli sur SCP",
-            "allowScpFallbackHint": "Si le serveur n'a pas de SFTP, la connexion continue en SCP, comme le fait WinSCP.",
+            "allowScpFallbackHint": "Si le serveur n'a pas de SFTP, la connexion continue en SCP.",
             "discoverScp": "Copie de fichiers via SSH pour les serveurs sans SFTP",
             "discoverTigris": "Tigris : stockage compatible S3 distribué à l'échelle mondiale, sans frais de sortie de données (5 GB gratuits)",
             "trustPasvAddress": "Utiliser l'adresse passive fournie par le serveur",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Continuer l'édition",
             "discardAndClose": "Abandonner et fermer",
             "busyBodyKeepsRunning": "Une opération est en cours. Elle se poursuit après la fermeture de cette fenêtre et son résultat n'est pas affiché ici. Fermer quand même ?",
-            "closeAnyway": "Fermer quand même"
+            "closeAnyway": "Fermer quand même",
+            "dirtyBodySave": "Vous avez des modifications non enregistrées. Les enregistrer avant de fermer ?",
+            "dirtyBodySaveBlocked": "Ces modifications ne peuvent pas encore être enregistrées : un élément du formulaire est manquant ou non valide. Les abandonner et fermer ?"
         },
         "modalView": {
             "listView": "Vue liste",

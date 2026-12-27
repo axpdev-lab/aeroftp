@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { duringConnectWait } from './connectWait';
+
 /**
  * Interactive OAuth logins, counted per token owner: the provider and the
  * saved profile the token belongs to, or the provider's token of a connection
@@ -29,10 +31,11 @@ export function oauthLoginCount(key: string): number {
 
 /** Runs an interactive OAuth login on `key`'s token and counts it, whatever
  *  its outcome: an account may have been switched even by a login that
- *  failed or was cancelled afterwards. */
-export async function countedOAuthLogin<T>(key: string, login: () => Promise<T>): Promise<T> {
+ *  failed or was cancelled afterwards. `connectToken` is the connect attempt
+ *  the login is part of: while it runs, that attempt waits for the browser. */
+export async function countedOAuthLogin<T>(key: string, login: () => Promise<T>, connectToken?: string): Promise<T> {
   try {
-    return await login();
+    return await duringConnectWait(connectToken, 'browser', login);
   } finally {
     logins.set(key, oauthLoginCount(key) + 1);
   }

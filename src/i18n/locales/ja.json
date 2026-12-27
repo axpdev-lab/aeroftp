@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "開けませんでした：ファイルの読み取り中にサーバーが変更されました。もう一度開いてください。",
             "remoteTargetChanged": "変更はありませんでした: 操作の開始後にサーバー、アカウント、または暗号化オーバーレイが変更されたか、まだ再接続中です。現在の接続でもう一度お試しください。",
             "connectEarlierNotStopped": "以前の接続試行を停止できず、まだ実行中のため、今回の接続は開始されませんでした。終了してからもう一度お試しください。",
-            "copyStopped": "コピーを停止しました"
+            "copyStopped": "コピーを停止しました",
+            "stillConnectingBrowser": "AeroFTP は、ブラウザでサインインを完了するのを待っています。このまま待つか、接続をキャンセルしてください（Esc キーでもキャンセルできます）。",
+            "stillConnectingEmail": "{provider} は、このサインインをメールで承認するようお待ちしている可能性があります。受信トレイを確認して更新し、メッセージを承認して続行してください。"
         },
         "about": {
             "tagline": "FTPを超えて。完全な開発者ツールキット。",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SSH経由のSCP。SFTPのないサーバー向けです。",
             "scpOnlyNote": "SCPはSFTPのないサーバー（OpenWrtルーターなど）にのみ使用してください。",
             "allowScpFallback": "SCPへのフォールバックを許可",
-            "allowScpFallbackHint": "サーバーにSFTPがない場合、WinSCPと同様に同じ接続のままSCPで続行します。",
+            "allowScpFallbackHint": "サーバーにSFTPがない場合、同じ接続のままSCPで続行します。",
             "discoverScp": "SFTPのないサーバー向けのSSH経由ファイルコピー",
             "discoverTigris": "Tigris: グローバル分散型の S3 互換ストレージ、エグレス料金なし（5 GB 無料）",
             "trustPasvAddress": "サーバーが示すパッシブアドレスを使用する",
@@ -6379,7 +6381,9 @@
             "keepEditing": "編集を続ける",
             "discardAndClose": "破棄して閉じる",
             "busyBodyKeepsRunning": "操作がまだ実行中です。このウィンドウを閉じても処理は続行され、結果はここには表示されません。それでも閉じますか？",
-            "closeAnyway": "それでも閉じる"
+            "closeAnyway": "それでも閉じる",
+            "dirtyBodySave": "未保存の変更があります。閉じる前に保存しますか？",
+            "dirtyBodySaveBlocked": "この変更はまだ保存できません。フォームに未入力または無効な項目があります。破棄して閉じますか？"
         },
         "modalView": {
             "listView": "リスト表示",

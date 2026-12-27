@@ -4,9 +4,9 @@
 
 import { act, createElement as h, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SSHTerminal } from './SSHTerminal';
-import { sendTerminalCommand } from './terminalCommands';
+import { requestSshShell, sendTerminalCommand } from './terminalCommands';
 
 const backend = vi.hoisted(() => ({
     translate: (key: string, params?: Record<string, string>) => [key, ...Object.values(params ?? {})].join(' '),
@@ -24,6 +24,7 @@ const backend = vi.hoisted(() => ({
     openings: [] as string[],
     closed: [] as string[],
     hosts: [] as string[],
+    keys: [] as Array<string | null | undefined>,
     notices: [] as string[],
     notes: [] as string[],
 }));
@@ -34,9 +35,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     } else if (command.startsWith('ssh_shell_')) backend.steps.push(command);
     if (command === 'ssh_shell_close' || command === 'pty_close') backend.closed.push((args as { sessionId: string }).sessionId);
     if (command === 'ssh_shell_open') {
-        const { openingId, host } = args as { openingId: string; host: string };
+        const { openingId, host, privateKeyPath } = args as { openingId: string; host: string; privateKeyPath?: string | null };
         backend.openings.push(openingId);
         backend.hosts.push(host);
+        backend.keys.push(privateKeyPath);
         await backend.opening;
         if (backend.refuse) throw 'The server refused to open a shell';
         return 'SSH shell opened [session:ssh-shell-7]';
@@ -102,6 +104,7 @@ beforeEach(() => {
     backend.openings = [];
     backend.closed = [];
     backend.hosts = [];
+    backend.keys = [];
     backend.notices = [];
     backend.notes = [];
     host = document.createElement('div');
@@ -127,7 +130,6 @@ const openSshShell = async () => {
     const sshConnection = { host: 'example.test', port: 22, username: 'user' };
     await act(async () => root.render(h(SSHTerminal, { sshConnection })));
     await click('button:has(svg.lucide-globe)');
-    await click('button[title="devtools.terminalPanel.start"]');
 };
 
 it('reports ready only once both listeners are registered and the screen is cleared', async () => {
@@ -190,7 +192,6 @@ it('opens no session for a tab closed while its host key is checked', async () =
     const sshConnection = { host: 'example.test', port: 22, username: 'user' };
     await act(async () => root.render(h(SSHTerminal, { sshConnection, onCheckHostKey })));
     await click('button:has(svg.lucide-globe)');
-    await click('button[title="devtools.terminalPanel.start"]');
     await act(async () => root.render(null));
     await act(async () => accept(true));
     expect(backend.steps).toEqual([]);
@@ -198,12 +199,98 @@ it('opens no session for a tab closed while its host key is checked', async () =
 
 it('starts an SSH tab only on the server it was opened for', async () => {
     const at = (host: string) => ({ host, port: 22, username: 'user' });
+    backend.refuse = true;
     await act(async () => root.render(h(SSHTerminal, { sshConnection: at('one.test') })));
     await click('button:has(svg.lucide-globe)');
     await act(async () => root.render(h(SSHTerminal, { sshConnection: at('two.test') })));
     await click('button[title="devtools.terminalPanel.start"]');
-    expect(backend.hosts).toEqual(['one.test']);
+    expect(backend.hosts).toEqual(['one.test', 'one.test']);
     expect(backend.spawns).toBe(0);
+});
+
+describe('the SSH button of the toolbar', () => {
+    const login = (host: string, privateKeyPath?: string) => ({ host, port: 22, username: 'user', privateKeyPath });
+    const at = (host: string) => h(SSHTerminal, { sshConnection: login(host) });
+    const ask = (host = 'one.test', key?: string) => act(async () => requestSshShell(login(host, key)));
+
+    it('opens a shell and signs in, also as the column opens', async () => {
+        requestSshShell(login('one.test'));
+        await act(async () => root.render(at('one.test')));
+        expect(backend.hosts).toEqual(['one.test']);
+        // The column closed and opened again: asked once, opened once.
+        await act(async () => root.render(null));
+        await act(async () => root.render(at('one.test')));
+        expect(backend.hosts).toEqual(['one.test']);
+    });
+
+    it('goes back to the shell open on this server, and tries again one that was refused', async () => {
+        backend.refuse = true;
+        await act(async () => root.render(at('one.test')));
+        await ask();
+        backend.refuse = false;
+        await ask();
+        expect(backend.hosts).toEqual(['one.test', 'one.test']);
+        await ask();
+        expect(backend.hosts).toHaveLength(2);
+        await act(async () => root.render(at('two.test')));
+        await ask('two.test');
+        expect(backend.hosts).toEqual(['one.test', 'one.test', 'two.test']);
+    });
+
+    it('opens a shell of its own for another key of the same user', async () => {
+        const as = (key: string) => h(SSHTerminal, { sshConnection: login('one.test', key) });
+        await act(async () => root.render(as('/keys/backup')));
+        await ask('one.test', '/keys/backup');
+        await act(async () => root.render(as('/keys/admin')));
+        await ask('one.test', '/keys/admin');
+        expect(backend.hosts).toHaveLength(2);
+        await act(async () => root.render(as('/keys/backup')));
+        await ask('one.test', '/keys/backup');
+        expect(backend.hosts).toHaveLength(2);
+    });
+
+    it('tries a refused tab again with its own key, not the one of the present connection', async () => {
+        const as = (key: string) => h(SSHTerminal, { sshConnection: login('one.test', key) });
+        backend.refuse = true;
+        await act(async () => root.render(as('/keys/backup')));
+        await ask('one.test', '/keys/backup');
+        backend.refuse = false;
+        await act(async () => root.render(as('/keys/admin')));
+        await click('button:has(svg.lucide-play)');
+        expect(backend.keys).toEqual(['/keys/backup', '/keys/backup']);
+    });
+
+    it('opens nothing when the panel moved to another server before the column opened', async () => {
+        requestSshShell(login('one.test'));
+        await act(async () => root.render(at('two.test')));
+        expect(backend.hosts).toEqual([]);
+    });
+
+    it('opens nothing on a server without SSH', async () => {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await ask();
+        expect(backend.hosts).toEqual([]);
+    });
+
+    it.each([[5000, [], 1], [1000, ['one.test'], 0]])('says once that a shell found no column, and does not open it later (%s ms)', async (after, hosts, notices) => {
+        vi.useFakeTimers();
+        const notSent = vi.fn();
+        window.addEventListener('terminal-command-not-sent', notSent);
+        try {
+            // Pressed twice: one request, one notice.
+            requestSshShell(login('one.test'));
+            requestSshShell(login('one.test'));
+            await act(async () => { await vi.advanceTimersByTimeAsync(after); });
+            await act(async () => root.render(at('one.test')));
+            await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+            expect(backend.hosts).toEqual(hosts);
+            expect(notSent).toHaveBeenCalledTimes(notices);
+            if (notices) expect((notSent.mock.calls[0][0] as CustomEvent).detail).toEqual({ shown: false });
+        } finally {
+            window.removeEventListener('terminal-command-not-sent', notSent);
+            vi.useRealTimers();
+        }
+    });
 });
 
 const runCommand = async (detail: { command: string; insertOnly?: boolean; local?: boolean }) => {
@@ -224,7 +311,6 @@ it.each([[false, 'uname\n'], [true, 'uname']])('runs a command in the tab in vie
         let opened = () => {};
         backend.opening = new Promise(resolve => { opened = resolve; });
         await click('button:has(svg.lucide-globe)');
-        await click('button[title="devtools.terminalPanel.start"]');
         await runCommand({ command: 'uname', insertOnly });
         await settle();
         expect(written()).toEqual([]);

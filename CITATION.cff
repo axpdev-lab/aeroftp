@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use AeroFTP in your research, please cite it with the metadata below."
+type: software
+title: AeroFTP
+abstract: >-
+  AeroFTP is a free and open source desktop file manager and transfer client
+  for Linux, Windows and macOS. It browses, transfers, synchronises and
+  encrypts files across FTP, FTPS, SFTP, WebDAV, S3, Azure Blob, OpenStack
+  Swift and native cloud storage services. The same functions are available
+  from a graphical interface, a command line and a Model Context Protocol
+  (MCP) server for AI agents.
+authors:
+  - family-names: "P."
+    given-names: "A."
+    alias: axpnet
+    affiliation: Axpdev Lab
+    orcid: "https://orcid.org/0009-0000-0577-0061"
+repository-code: "https://github.com/axpdev-lab/aeroftp"
+url: "https://aeroftp.app"
+license: GPL-3.0-or-later
+keywords:
+  - file transfer
+  - file synchronisation
+  - cloud storage
+  - client-side encryption
+  - SFTP
+  - WebDAV
+  - S3
+  - Model Context Protocol

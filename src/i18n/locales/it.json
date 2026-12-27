@@ -841,7 +841,7 @@
             "scpTooltip": "SCP su SSH, per i server senza SFTP.",
             "scpOnlyNote": "Usa SCP solo per i server senza SFTP, ad esempio i router OpenWrt.",
             "allowScpFallback": "Consenti il ripiego su SCP",
-            "allowScpFallbackHint": "Se il server non ha SFTP, prosegue con SCP sulla stessa connessione, come fa WinSCP.",
+            "allowScpFallbackHint": "Se il server non ha SFTP, prosegue con SCP sulla stessa connessione.",
             "discoverScp": "Copia di file via SSH per i server senza SFTP",
             "discoverTigris": "Tigris: archiviazione distribuita globalmente compatibile con S3, senza costi di egress (5 GB gratis)",
             "discoverFastly": "Fastly Object Storage: archiviazione compatibile con S3 in 12 regioni (5 GB gratis, carta richiesta)",
@@ -2303,7 +2303,9 @@
             "saveOnAnotherServer": "Non salvato: questo file è stato aperto da un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi salva di nuovo.",
             "openedOnAnotherServer": "Non aperto: il server è cambiato durante la lettura del file. Aprilo di nuovo.",
             "remoteTargetChanged": "Nessuna modifica: il server, l'account o l'overlay cifrato è cambiato da quando l'azione è iniziata, oppure si sta ancora riconnettendo. Riprova sulla connessione attuale.",
-            "connectEarlierNotStopped": "Non è stato possibile interrompere un tentativo di connessione precedente, che è ancora in corso, quindi questa connessione non è stata avviata. Riprova quando sarà terminato."
+            "connectEarlierNotStopped": "Non è stato possibile interrompere un tentativo di connessione precedente, che è ancora in corso, quindi questa connessione non è stata avviata. Riprova quando sarà terminato.",
+            "stillConnectingBrowser": "AeroFTP sta aspettando che tu completi l'accesso nel browser. Attendi ancora, oppure annulla la connessione (puoi anche premere Esc).",
+            "stillConnectingEmail": "{provider} potrebbe essere in attesa che tu approvi questo accesso via email. Controlla la tua casella di posta in arrivo, aggiornala e approva il messaggio per continuare."
         },
         "about": {
             "tagline": "Più che FTP. Un toolkit completo per sviluppatori.",
@@ -6388,7 +6390,9 @@
             "keepEditing": "Continua a modificare",
             "discardAndClose": "Scarta e chiudi",
             "busyBodyKeepsRunning": "C'è ancora un'operazione in corso. Continuerà dopo la chiusura di questa finestra e il suo risultato non verrà mostrato qui. Chiudere comunque?",
-            "closeAnyway": "Chiudi comunque"
+            "closeAnyway": "Chiudi comunque",
+            "dirtyBodySave": "Hai modifiche non salvate. Vuoi salvarle prima di chiudere?",
+            "dirtyBodySaveBlocked": "Queste modifiche non si possono ancora salvare: nel modulo manca qualcosa o un valore non è valido. Scartarle e chiudere?"
         },
         "modalView": {
             "listView": "Vista elenco",

@@ -19,7 +19,13 @@ vi.mock('@tauri-apps/api/webview', () => ({
 }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: vi.fn() }));
 vi.mock('../utils/pickPath', () => ({ pickFile: vi.fn() }));
-vi.mock('./DevTools/CodeEditor', () => ({ CodeEditor: () => createElement('div', { 'data-column': 'editor' }) }));
+const editor = vi.hoisted(() => ({ dirty: (_: boolean) => {} }));
+vi.mock('./DevTools/CodeEditor', () => ({
+    CodeEditor: ({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) => {
+        editor.dirty = onDirtyChange;
+        return createElement('input', { 'data-column': 'editor' });
+    },
+}));
 vi.mock('./DevTools/SSHTerminal', () => ({ SSHTerminal: () => createElement('div', { 'data-column': 'terminal' }) }));
 vi.mock('./DevTools/AIChat', () => ({ AIChat: () => createElement('div', { 'data-column': 'chat' }) }));
 vi.mock('../i18n', async () => {
@@ -130,6 +136,39 @@ describe('AeroTools Security Tools panel', () => {
         await act(async () => { window.dispatchEvent(new CustomEvent('devtools-panel-solo', { detail: 'terminal' })); });
         expect(host.querySelector('[data-native-drop-owner]')).toBeNull();
         expect(isActive(launcher('Security Tools'))).toBe(false);
+    });
+});
+
+describe('an editor with unsaved changes', () => {
+    const text = () => host.querySelector<HTMLInputElement>('[data-column="editor"]');
+    const hidden = () => !!text()?.closest('.hidden');
+
+    it.each([
+        ['the terminal alone', async () => { await act(async () => { window.dispatchEvent(new CustomEvent('devtools-panel-solo', { detail: 'terminal' })); }); }],
+        ['no column', async () => { await click(launcher('Editor')); }],
+    ])('keeps its text while AeroTools shows %s', async (_name, hide) => {
+        const onDirtyChange = vi.fn();
+        await render({ onDirtyChange });
+        const before = text()!;
+        before.value = 'not saved yet';
+        await act(async () => editor.dirty(true));
+        await hide();
+        expect(text()).toBe(before);
+        expect(hidden()).toBe(true);
+        // What asks before the app quits still hears of unsaved text.
+        expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+        await click(launcher('Editor'));
+        expect(text()).toBe(before);
+        expect(hidden()).toBe(false);
+        expect(text()!.value).toBe('not saved yet');
+    });
+
+    it('is removed with its column once saved', async () => {
+        await render();
+        await act(async () => editor.dirty(true));
+        await click(launcher('Editor'));
+        await act(async () => editor.dirty(false));
+        expect(text()).toBeNull();
     });
 });
 

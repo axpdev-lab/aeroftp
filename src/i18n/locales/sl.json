@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Ni odprto: strežnik se je spremenil med branjem datoteke. Odprite jo znova.",
             "remoteTargetChanged": "Nič ni bilo spremenjeno: strežnik, račun ali šifrirana plast so se od začetka dejanja spremenili ali se še ponovno povezujejo. Poskusite znova na trenutni povezavi.",
             "connectEarlierNotStopped": "Prejšnjega poskusa povezave ni bilo mogoče ustaviti in se še izvaja, zato ta povezava ni bila zagnana. Poskusite znova, ko se konča.",
-            "copyStopped": "Kopiranje ustavljeno"
+            "copyStopped": "Kopiranje ustavljeno",
+            "stillConnectingBrowser": "AeroFTP čaka, da dokončate prijavo v brskalniku. Še naprej počakajte ali prekličite povezavo (pritisnete lahko tudi Esc).",
+            "stillConnectingEmail": "{provider} morda čaka, da odobrite to prijavo po e-pošti. Preverite svoj nabiralnik, osvežite ga in odobrite sporočilo, da nadaljujete."
         },
         "about": {
             "tagline": "Več kot FTP. Popolno razvojno orodje.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP prek SSH, za strežnike brez SFTP.",
             "scpOnlyNote": "SCP uporabljajte samo za strežnike brez SFTP, na primer usmerjevalnike OpenWrt.",
             "allowScpFallback": "Dovoli nadomestni SCP",
-            "allowScpFallbackHint": "Če strežnik nima SFTP, se povezava nadaljuje prek SCP, kot to počne WinSCP.",
+            "allowScpFallbackHint": "Če strežnik nima SFTP, se povezava nadaljuje prek SCP.",
             "discoverScp": "Kopiranje datotek prek SSH za strežnike brez SFTP",
             "discoverTigris": "Tigris: globalno porazdeljeno shranjevanje, združljivo s S3, brez stroškov izhodnega prenosa (5 GB brezplačno)",
             "trustPasvAddress": "Uporabi pasivni naslov, ki ga poda strežnik",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Nadaljuj urejanje",
             "discardAndClose": "Zavrzi in zapri",
             "busyBodyKeepsRunning": "Operacija še poteka. Nadaljevala se bo po zaprtju tega okna, njen rezultat pa tu ne bo prikazan. Vseeno zapreti?",
-            "closeAnyway": "Vseeno zapri"
+            "closeAnyway": "Vseeno zapri",
+            "dirtyBodySave": "Imate neshranjene spremembe. Jih želite shraniti pred zapiranjem?",
+            "dirtyBodySaveBlocked": "Teh sprememb še ni mogoče shraniti: v obrazcu nekaj manjka ali ni veljavno. Zavreči in zapreti?"
         },
         "modalView": {
             "listView": "Seznamski pogled",

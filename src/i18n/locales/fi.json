@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Ei avattu: palvelin vaihtui tiedoston lukemisen aikana. Avaa se uudelleen.",
             "remoteTargetChanged": "Mitään ei muutettu: palvelin, tili tai salattu kerros on muuttunut toiminnon alun jälkeen tai yhdistää vielä uudelleen. Yritä uudelleen nykyisellä yhteydellä.",
             "connectEarlierNotStopped": "Aiempaa yhteydenottoyritystä ei voitu pysäyttää ja se on yhä käynnissä, joten tätä yhteyttä ei aloitettu. Yritä uudelleen, kun se on päättynyt.",
-            "copyStopped": "Kopiointi pysäytetty"
+            "copyStopped": "Kopiointi pysäytetty",
+            "stillConnectingBrowser": "AeroFTP odottaa kirjautumisen viimeistelemistä selaimessasi. Jatka odottamista tai peruuta yhteys (voit myös painaa Esc).",
+            "stillConnectingEmail": "{provider} saattaa odottaa, että hyväksyt tämän kirjautumisen sähköpostitse. Tarkista sähköpostilaatikkosi, päivitä se ja hyväksy viesti jatkaaksesi."
         },
         "about": {
             "tagline": "Enemmän kuin FTP. Täydellinen kehittäjän työkalupakki.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP SSH:n kautta palvelimille, joissa ei ole SFTP:tä.",
             "scpOnlyNote": "Käytä SCP:tä vain palvelimille, joissa ei ole SFTP:tä, esimerkiksi OpenWrt-reitittimille.",
             "allowScpFallback": "Salli SCP-varatoiminto",
-            "allowScpFallbackHint": "Jos palvelimella ei ole SFTP:tä, jatketaan SCP:llä samassa yhteydessä, kuten WinSCP tekee.",
+            "allowScpFallbackHint": "Jos palvelimella ei ole SFTP:tä, jatketaan SCP:llä samassa yhteydessä.",
             "discoverScp": "Tiedostojen kopiointi SSH:n kautta palvelimille, joissa ei ole SFTP:tä",
             "discoverTigris": "Tigris: maailmanlaajuisesti hajautettu S3-yhteensopiva tallennustila, ei lähtevän liikenteen maksuja (5 GB ilmaiseksi)",
             "trustPasvAddress": "Käytä palvelimen antamaa passiivista osoitetta",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Jatka muokkausta",
             "discardAndClose": "Hylkää ja sulje",
             "busyBodyKeepsRunning": "Toiminto on yhä käynnissä. Se jatkuu, kun tämä ikkuna on suljettu, eikä sen tulosta näytetä täällä. Suljetaanko silti?",
-            "closeAnyway": "Sulje silti"
+            "closeAnyway": "Sulje silti",
+            "dirtyBodySave": "Sinulla on tallentamattomia muutoksia. Tallennetaanko ne ennen sulkemista?",
+            "dirtyBodySaveBlocked": "Näitä muutoksia ei voi vielä tallentaa: lomakkeesta puuttuu jotain tai jokin ei kelpaa. Hylätäänkö ja suljetaan?"
         },
         "modalView": {
             "listView": "Luettelonäkymä",

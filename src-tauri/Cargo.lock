@@ -119,6 +119,7 @@ dependencies = [
  "open",
  "pbkdf2 0.12.2",
  "percent-encoding",
+ "png 0.18.1",
  "portable-pty",
  "posix-acl",
  "proton-crypto-account",

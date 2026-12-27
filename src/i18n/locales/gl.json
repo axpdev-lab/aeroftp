@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Non aberto: o servidor cambiou mentres se lía o ficheiro. Ábreo de novo.",
             "remoteTargetChanged": "Non se cambiou nada: o servidor, a conta ou a capa cifrada cambiou desde que comezou a acción, ou aínda se está reconectando. Téntao de novo na conexión actual.",
             "connectEarlierNotStopped": "Non se puido deter un intento de conexión anterior e aínda está en curso, polo que esta conexión non se iniciou. Téntao de novo cando remate.",
-            "copyStopped": "Copia detida"
+            "copyStopped": "Copia detida",
+            "stillConnectingBrowser": "AeroFTP está agardando a que remates de iniciar sesión no teu navegador. Continúa agardando ou cancela a conexión (tamén podes premer Esc).",
+            "stillConnectingEmail": "É posible que {provider} estea agardando a que aprobes este inicio de sesión por correo electrónico. Revisa a túa caixa de entrada, actualízaa e aproba a mensaxe para continuar."
         },
         "about": {
             "tagline": "Máis que FTP. Unha caixa de ferramentas completa para desenvolvedores.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP sobre SSH, para servidores sen SFTP.",
             "scpOnlyNote": "Usa SCP só para servidores sen SFTP, por exemplo routers OpenWrt.",
             "allowScpFallback": "Permitir SCP como alternativa",
-            "allowScpFallbackHint": "Se o servidor non ten SFTP, continúa por SCP na mesma conexión, como fai WinSCP.",
+            "allowScpFallbackHint": "Se o servidor non ten SFTP, continúa por SCP na mesma conexión.",
             "discoverScp": "Copia de ficheiros por SSH para servidores sen SFTP",
             "discoverTigris": "Tigris: almacenamento distribuído globalmente compatible con S3, sen custos de saída de datos (5 GB gratis)",
             "trustPasvAddress": "Usar o enderezo pasivo indicado polo servidor",
@@ -6398,7 +6400,9 @@
             "keepEditing": "Continuar a editar",
             "discardAndClose": "Descartar e pechar",
             "busyBodyKeepsRunning": "Hai unha operación en curso. Continúa despois de pechar esta xanela e o seu resultado non se mostra aquí. Pechar igualmente?",
-            "closeAnyway": "Pechar igualmente"
+            "closeAnyway": "Pechar igualmente",
+            "dirtyBodySave": "Tes cambios sen gardar. Gardalos antes de pechar?",
+            "dirtyBodySaveBlocked": "Estes cambios aínda non se poden gardar: falta algo no formulario ou non é válido. Descartalos e pechar?"
         },
         "modalView": {
             "listView": "Vista de lista",

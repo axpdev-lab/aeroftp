@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Avamata: server muutus faili lugemise ajal. Ava see uuesti.",
             "remoteTargetChanged": "Midagi ei muudetud: server, konto või krüptitud kiht on pärast toimingu algust muutunud või ühendub veel uuesti. Proovige uuesti praeguse ühenduse kaudu.",
             "connectEarlierNotStopped": "Varasemat ühendumiskatset ei õnnestunud peatada ja see on endiselt käimas, seega seda ühendust ei alustatud. Proovige uuesti, kui see on lõppenud.",
-            "copyStopped": "Kopeerimine peatatud"
+            "copyStopped": "Kopeerimine peatatud",
+            "stillConnectingBrowser": "AeroFTP ootab teid, kuni lõpetate sisselogimise oma brauseris. Oodake edasi või tühistage ühendus (võite vajutada ka Esc).",
+            "stillConnectingEmail": "{provider} võib oodata, et kinnitate selle sisselogimise e-posti teel. Kontrollige oma postkasti, värskendage seda ja kinnitage sõnum, et jätkata."
         },
         "about": {
             "tagline": "Rohkem kui FTP. Täielik arendustööriistade komplekt.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP üle SSH serveritele, millel pole SFTP-d.",
             "scpOnlyNote": "Kasuta SCP-d ainult serverite puhul, millel pole SFTP-d, näiteks OpenWrt ruuterid.",
             "allowScpFallback": "Luba SCP varulahendusena",
-            "allowScpFallbackHint": "Kui serveril pole SFTP-d, jätkatakse SCP kaudu sama ühendusega, nagu teeb WinSCP.",
+            "allowScpFallbackHint": "Kui serveril pole SFTP-d, jätkatakse SCP kaudu sama ühendusega.",
             "discoverScp": "Failide kopeerimine SSH kaudu serveritele, millel pole SFTP-d",
             "discoverTigris": "Tigris: ülemaailmselt hajutatud S3-ühilduv salvestusruum, ilma väljuva andmeliikluse tasudeta (5 GB tasuta)",
             "trustPasvAddress": "Kasuta serveri antud passiivset aadressi",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Jätka muutmist",
             "discardAndClose": "Hülga ja sulge",
             "busyBodyKeepsRunning": "Toiming on veel pooleli. See jätkub pärast selle akna sulgemist ja selle tulemust siin ei kuvata. Sulgeda ikkagi?",
-            "closeAnyway": "Sulge ikkagi"
+            "closeAnyway": "Sulge ikkagi",
+            "dirtyBodySave": "Teil on salvestamata muudatusi. Kas salvestada need enne sulgemist?",
+            "dirtyBodySaveBlocked": "Neid muudatusi ei saa veel salvestada: vormis on midagi puudu või vigane. Kas hüljata ja sulgeda?"
         },
         "modalView": {
             "listView": "Loendivaade",

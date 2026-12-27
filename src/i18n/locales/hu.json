@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Nincs megnyitva: a szerver megváltozott a fájl olvasása közben. Nyissa meg újra.",
             "remoteTargetChanged": "Nem történt módosítás: a szerver, a fiók vagy a titkosított réteg megváltozott a művelet indítása óta, vagy még újracsatlakozik. Próbálja újra az aktuális kapcsolaton.",
             "connectEarlierNotStopped": "Egy korábbi csatlakozási kísérletet nem sikerült leállítani, és még fut, ezért ez a kapcsolat nem indult el. Próbálja újra, amint befejeződött.",
-            "copyStopped": "Másolás leállítva"
+            "copyStopped": "Másolás leállítva",
+            "stillConnectingBrowser": "Az AeroFTP arra vár, hogy befejezze a bejelentkezést a böngészőjében. Várjon tovább, vagy szakítsa meg a kapcsolatot (az Esc billentyűt is megnyomhatja).",
+            "stillConnectingEmail": "Lehetséges, hogy a(z) {provider} arra vár, hogy e-mailben jóváhagyja ezt a bejelentkezést. Ellenőrizze a beérkező üzeneteit, frissítse azokat, és hagyja jóvá az üzenetet a folytatáshoz."
         },
         "about": {
             "tagline": "Több mint FTP. Teljes fejlesztői eszközkészlet.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP SSH-n keresztül, SFTP nélküli szerverekhez.",
             "scpOnlyNote": "Az SCP-t csak SFTP nélküli szerverekhez használja, például OpenWrt routerekhez.",
             "allowScpFallback": "SCP tartalék engedélyezése",
-            "allowScpFallbackHint": "Ha a szerveren nincs SFTP, a kapcsolat SCP-n folytatódik, ahogy a WinSCP is teszi.",
+            "allowScpFallbackHint": "Ha a szerveren nincs SFTP, a kapcsolat SCP-n folytatódik.",
             "discoverScp": "Fájlmásolás SSH-n keresztül SFTP nélküli szerverekhez",
             "discoverTigris": "Tigris: globálisan elosztott, S3-kompatibilis tárhely, kimenő forgalmi díj nélkül (5 GB ingyenes)",
             "trustPasvAddress": "A szerver által megadott passzív cím használata",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Szerkesztés folytatása",
             "discardAndClose": "Elvetés és bezárás",
             "busyBodyKeepsRunning": "Egy művelet még folyamatban van. Az ablak bezárása után is tovább fut, az eredménye pedig nem jelenik meg itt. Mégis bezárja?",
-            "closeAnyway": "Bezárás mégis"
+            "closeAnyway": "Bezárás mégis",
+            "dirtyBodySave": "Nem mentett változásai vannak. Menti őket bezárás előtt?",
+            "dirtyBodySaveBlocked": "Ezek a változások még nem menthetők: az űrlapon valami hiányzik vagy érvénytelen. Elveti és bezárja?"
         },
         "modalView": {
             "listView": "Listanézet",

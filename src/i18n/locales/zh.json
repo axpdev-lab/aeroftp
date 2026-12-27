@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "未打开：读取文件时服务器已更改。请重新打开。",
             "remoteTargetChanged": "未做任何更改：自操作开始以来，服务器、账户或加密叠加层已发生变化，或仍在重新连接。请在当前连接上重试。",
             "connectEarlierNotStopped": "之前的连接尝试无法停止且仍在运行，因此未启动此次连接。请在其结束后重试。",
-            "copyStopped": "复制已停止"
+            "copyStopped": "复制已停止",
+            "stillConnectingBrowser": "AeroFTP 正在等待您在浏览器中完成登录。请继续等待，或取消连接（也可以按 Esc 键）。",
+            "stillConnectingEmail": "{provider} 可能正在等待您通过电子邮件批准此次登录。请检查您的收件箱并刷新，然后批准该邮件以继续。"
         },
         "about": {
             "tagline": "不仅仅是 FTP。完整的开发者工具包。",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "基于 SSH 的 SCP，适用于没有 SFTP 的服务器。",
             "scpOnlyNote": "仅在服务器没有 SFTP 时使用 SCP，例如 OpenWrt 路由器。",
             "allowScpFallback": "允许回退到 SCP",
-            "allowScpFallbackHint": "如果服务器没有 SFTP，则像 WinSCP 一样在同一连接上改用 SCP 继续。",
+            "allowScpFallbackHint": "如果服务器没有 SFTP，则在同一连接上改用 SCP 继续。",
             "discoverScp": "为没有 SFTP 的服务器通过 SSH 复制文件",
             "discoverTigris": "Tigris：全球分布式 S3 兼容存储，无出站流量费用（5 GB 免费）",
             "trustPasvAddress": "使用服务器提供的被动模式地址",
@@ -6379,7 +6381,9 @@
             "keepEditing": "继续编辑",
             "discardAndClose": "放弃并关闭",
             "busyBodyKeepsRunning": "操作仍在进行。关闭此窗口后它会继续运行，其结果不会在此处显示。仍要关闭吗？",
-            "closeAnyway": "仍然关闭"
+            "closeAnyway": "仍然关闭",
+            "dirtyBodySave": "您有未保存的更改。关闭前要保存吗？",
+            "dirtyBodySaveBlocked": "这些更改暂时无法保存：表单中有内容缺失或无效。放弃并关闭？"
         },
         "modalView": {
             "listView": "列表视图",

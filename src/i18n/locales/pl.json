@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Nie otwarto: serwer zmienił się podczas odczytu pliku. Otwórz go ponownie.",
             "remoteTargetChanged": "Nic nie zostało zmienione: serwer, konto lub szyfrowana nakładka zmieniły się od rozpoczęcia akcji albo wciąż trwa ponowne łączenie. Spróbuj ponownie przy bieżącym połączeniu.",
             "connectEarlierNotStopped": "Nie udało się zatrzymać wcześniejszej próby połączenia i nadal trwa, dlatego to połączenie nie zostało rozpoczęte. Spróbuj ponownie po jej zakończeniu.",
-            "copyStopped": "Kopiowanie zatrzymane"
+            "copyStopped": "Kopiowanie zatrzymane",
+            "stillConnectingBrowser": "AeroFTP czeka, aż dokończysz logowanie w przeglądarce. Poczekaj dalej lub anuluj połączenie (możesz też nacisnąć Esc).",
+            "stillConnectingEmail": "{provider} może czekać na zatwierdzenie tego logowania przez e-mail. Sprawdź skrzynkę odbiorczą, odśwież ją i zatwierdź wiadomość, aby kontynuować."
         },
         "about": {
             "tagline": "Więcej niż FTP. Kompletny zestaw narzędzi dla deweloperów.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP przez SSH, dla serwerów bez SFTP.",
             "scpOnlyNote": "Używaj SCP tylko dla serwerów bez SFTP, na przykład routerów z OpenWrt.",
             "allowScpFallback": "Zezwalaj na awaryjne użycie SCP",
-            "allowScpFallbackHint": "Jeśli serwer nie ma SFTP, połączenie jest kontynuowane przez SCP, tak jak robi to WinSCP.",
+            "allowScpFallbackHint": "Jeśli serwer nie ma SFTP, połączenie jest kontynuowane przez SCP.",
             "discoverScp": "Kopiowanie plików przez SSH dla serwerów bez SFTP",
             "discoverTigris": "Tigris: globalnie rozproszona pamięć masowa zgodna z S3, bez opłat za transfer wychodzący (5 GB za darmo)",
             "trustPasvAddress": "Użyj adresu pasywnego podanego przez serwer",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Kontynuuj edycję",
             "discardAndClose": "Odrzuć i zamknij",
             "busyBodyKeepsRunning": "Operacja wciąż trwa. Będzie trwać po zamknięciu tego okna, a jej wynik nie zostanie tu pokazany. Zamknąć mimo to?",
-            "closeAnyway": "Zamknij mimo to"
+            "closeAnyway": "Zamknij mimo to",
+            "dirtyBodySave": "Masz niezapisane zmiany. Zapisać je przed zamknięciem?",
+            "dirtyBodySaveBlocked": "Tych zmian nie można jeszcze zapisać: w formularzu czegoś brakuje lub coś jest nieprawidłowe. Odrzucić i zamknąć?"
         },
         "modalView": {
             "listView": "Widok listy",

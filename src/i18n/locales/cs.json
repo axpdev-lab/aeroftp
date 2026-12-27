@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Neotevřeno: server se změnil během čtení souboru. Otevřete ho znovu.",
             "remoteTargetChanged": "Nic se nezměnilo: server, účet nebo šifrovaná vrstva se od zahájení akce změnily, nebo se stále znovu připojují. Zkuste to znovu na aktuálním připojení.",
             "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí.",
-            "copyStopped": "Kopírování zastaveno"
+            "copyStopped": "Kopírování zastaveno",
+            "stillConnectingBrowser": "AeroFTP čeká, až dokončíte přihlášení v prohlížeči. Počkejte, nebo zrušte připojení (můžete také stisknout Esc).",
+            "stillConnectingEmail": "{provider} možná čeká na vaše schválení tohoto přihlášení e-mailem. Zkontrolujte svou doručenou poštu, obnovte ji a schvalte zprávu, abyste mohli pokračovat."
         },
         "about": {
             "tagline": "Více než FTP. Kompletní sada nástrojů pro vývojáře.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP přes SSH pro servery bez SFTP.",
             "scpOnlyNote": "SCP používejte jen pro servery bez SFTP, například routery s OpenWrt.",
             "allowScpFallback": "Povolit záložní SCP",
-            "allowScpFallbackHint": "Pokud server nemá SFTP, pokračovat přes SCP na stejném připojení, jako to dělá WinSCP.",
+            "allowScpFallbackHint": "Pokud server nemá SFTP, pokračovat přes SCP na stejném připojení.",
             "discoverScp": "Kopírování souborů přes SSH pro servery bez SFTP",
             "discoverTigris": "Tigris: globálně distribuované úložiště kompatibilní s S3, bez poplatků za odchozí data (5 GB zdarma)",
             "trustPasvAddress": "Použít pasivní adresu zadanou serverem",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Pokračovat v úpravách",
             "discardAndClose": "Zahodit a zavřít",
             "busyBodyKeepsRunning": "Operace stále probíhá. Bude pokračovat i po zavření tohoto okna a její výsledek se zde nezobrazí. Přesto zavřít?",
-            "closeAnyway": "Přesto zavřít"
+            "closeAnyway": "Přesto zavřít",
+            "dirtyBodySave": "Máte neuložené změny. Uložit je před zavřením?",
+            "dirtyBodySaveBlocked": "Tyto změny zatím nelze uložit: ve formuláři něco chybí nebo není platné. Zahodit a zavřít?"
         },
         "modalView": {
             "listView": "Zobrazení seznamu",

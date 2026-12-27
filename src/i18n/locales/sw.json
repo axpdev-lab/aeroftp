@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Haikufunguliwa: seva ilibadilika wakati faili ilikuwa ikisomwa. Ifungue tena.",
             "remoteTargetChanged": "Hakuna kilichobadilishwa: seva, akaunti au safu iliyosimbwa imebadilika tangu kitendo kianze, au bado inaunganisha upya. Jaribu tena kwenye muunganisho wa sasa.",
             "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika.",
-            "copyStopped": "Kunakili kumesimamishwa"
+            "copyStopped": "Kunakili kumesimamishwa",
+            "stillConnectingBrowser": "AeroFTP inasubiri ukamilishe kuingia kwenye kivinjari chako. Endelea kusubiri, au ghairi muunganisho (unaweza pia kubonyeza Esc).",
+            "stillConnectingEmail": "{provider} inaweza kuwa inasubiri uidhinishe kuingia huku kwa barua pepe. Angalia kikasha chako cha barua pepe, fanya upya kikasha hicho na uidhinishe ujumbe ili kuendelea."
         },
         "about": {
             "tagline": "Zaidi ya FTP. Zana kamili za msanidi.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP kupitia SSH, kwa seva zisizo na SFTP.",
             "scpOnlyNote": "Tumia SCP kwa seva zisizo na SFTP pekee, kwa mfano ruta za OpenWrt.",
             "allowScpFallback": "Ruhusu SCP kama mbadala",
-            "allowScpFallbackHint": "Ikiwa seva haina SFTP, muunganisho unaendelea kupitia SCP, kama WinSCP inavyofanya.",
+            "allowScpFallbackHint": "Ikiwa seva haina SFTP, muunganisho unaendelea kupitia SCP.",
             "discoverScp": "Kunakili faili kupitia SSH kwa seva zisizo na SFTP",
             "discoverTigris": "Tigris: hifadhi iliyosambazwa duniani kote inayooana na S3, bila ada za data inayotoka nje (5 GB bila malipo)",
             "trustPasvAddress": "Tumia anwani ya passive inayotolewa na seva",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Endelea kuhariri",
             "discardAndClose": "Tupa na funga",
             "busyBodyKeepsRunning": "Operesheni bado inaendelea. Itaendelea baada ya dirisha hili kufungwa, na matokeo yake hayataonyeshwa hapa. Funga hata hivyo?",
-            "closeAnyway": "Funga hata hivyo"
+            "closeAnyway": "Funga hata hivyo",
+            "dirtyBodySave": "Una mabadiliko ambayo hayajahifadhiwa. Uyahifadhi kabla ya kufunga?",
+            "dirtyBodySaveBlocked": "Mabadiliko haya bado hayawezi kuhifadhiwa: kuna kitu kinachokosekana au kisicho sahihi kwenye fomu. Tupa na funga?"
         },
         "modalView": {
             "listView": "Mwonekano wa orodha",

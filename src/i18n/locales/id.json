@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Tidak dibuka: server berubah saat file sedang dibaca. Buka lagi.",
             "remoteTargetChanged": "Tidak ada yang diubah: server, akun, atau lapisan terenkripsi berubah sejak tindakan dimulai, atau masih menyambung ulang. Coba lagi pada koneksi saat ini.",
             "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai.",
-            "copyStopped": "Penyalinan dihentikan"
+            "copyStopped": "Penyalinan dihentikan",
+            "stillConnectingBrowser": "AeroFTP menunggu Anda menyelesaikan proses masuk di browser Anda. Terus tunggu, atau batalkan koneksi (Anda juga bisa menekan Esc).",
+            "stillConnectingEmail": "{provider} mungkin sedang menunggu Anda menyetujui proses masuk ini melalui email. Periksa kotak masuk Anda, segarkan, dan setujui pesan untuk melanjutkan."
         },
         "about": {
             "tagline": "Lebih dari FTP. Perangkat lengkap untuk pengembang.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP melalui SSH, untuk server tanpa SFTP.",
             "scpOnlyNote": "Gunakan SCP hanya untuk server tanpa SFTP, misalnya router OpenWrt.",
             "allowScpFallback": "Izinkan SCP sebagai cadangan",
-            "allowScpFallbackHint": "Jika server tidak memiliki SFTP, lanjutkan melalui SCP pada koneksi yang sama, seperti yang dilakukan WinSCP.",
+            "allowScpFallbackHint": "Jika server tidak memiliki SFTP, lanjutkan melalui SCP pada koneksi yang sama.",
             "discoverScp": "Salin file melalui SSH untuk server tanpa SFTP",
             "discoverTigris": "Tigris: penyimpanan terdistribusi global yang kompatibel dengan S3, tanpa biaya egress (5 GB gratis)",
             "trustPasvAddress": "Gunakan alamat pasif yang diberikan server",
@@ -6379,7 +6381,9 @@
             "keepEditing": "Lanjut menyunting",
             "discardAndClose": "Buang dan tutup",
             "busyBodyKeepsRunning": "Sebuah operasi masih berjalan. Operasi ini tetap berlanjut setelah jendela ini ditutup, dan hasilnya tidak ditampilkan di sini. Tutup saja?",
-            "closeAnyway": "Tutup saja"
+            "closeAnyway": "Tutup saja",
+            "dirtyBodySave": "Anda punya perubahan yang belum disimpan. Simpan sebelum menutup?",
+            "dirtyBodySaveBlocked": "Perubahan ini belum dapat disimpan: ada isian formulir yang kurang atau tidak valid. Buang dan tutup?"
         },
         "modalView": {
             "listView": "Tampilan daftar",

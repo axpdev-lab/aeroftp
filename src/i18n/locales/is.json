@@ -1690,7 +1690,9 @@
             "openedOnAnotherServer": "Ekki opnað: þjóninum var breytt meðan skráin var lesin. Opnaðu hana aftur.",
             "remoteTargetChanged": "Engu var breytt: þjónninn, reikningurinn eða dulkóðaða lagið hefur breyst frá því aðgerðin hófst, eða er enn að tengjast aftur. Reyndu aftur á núverandi tengingu.",
             "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur.",
-            "copyStopped": "Afritun stöðvuð"
+            "copyStopped": "Afritun stöðvuð",
+            "stillConnectingBrowser": "AeroFTP bíður eftir að þú klárir innskráningu í vafranum þínum. Haltu áfram að bíða eða hættu við tenginguna (þú getur líka ýtt á Esc).",
+            "stillConnectingEmail": "{provider} bíður kannski eftir að þú samþykkir þessa innskráningu með tölvupósti. Skoðaðu pósthólfið þitt, endurnýjaðu það og samþykktu skilaboðin til að halda áfram."
         },
         "about": {
             "tagline": "Meira en FTP. Heildarverkfærapakki fyrir þróunaraðila.",
@@ -2295,7 +2297,7 @@
             "scpTooltip": "SCP um SSH, fyrir netþjóna án SFTP.",
             "scpOnlyNote": "Notaðu SCP aðeins fyrir netþjóna án SFTP, til dæmis OpenWrt-beina.",
             "allowScpFallback": "Leyfa SCP til vara",
-            "allowScpFallbackHint": "Ef netþjónninn hefur ekki SFTP er haldið áfram um SCP á sömu tengingu, eins og WinSCP gerir.",
+            "allowScpFallbackHint": "Ef netþjónninn hefur ekki SFTP er haldið áfram um SCP á sömu tengingu.",
             "discoverScp": "Afritun skráa um SSH fyrir netþjóna án SFTP",
             "discoverTigris": "Tigris: dreifð geymsla á heimsvísu samhæf S3, án gjalda fyrir útgöngugögn (5 GB ókeypis)",
             "trustPasvAddress": "Nota óvirka vistfangið sem þjónninn gefur upp",
@@ -6398,7 +6400,9 @@
             "keepEditing": "Halda áfram að breyta",
             "discardAndClose": "Henda og loka",
             "busyBodyKeepsRunning": "Aðgerð er enn í gangi. Hún heldur áfram eftir að glugganum er lokað og niðurstaðan birtist ekki hér. Loka samt?",
-            "closeAnyway": "Loka samt"
+            "closeAnyway": "Loka samt",
+            "dirtyBodySave": "Þú ert með óvistaðar breytingar. Vista þær áður en lokað er?",
+            "dirtyBodySaveBlocked": "Ekki er hægt að vista þessar breytingar enn: eitthvað vantar í eyðublaðið eða er ógilt. Henda og loka?"
         },
         "modalView": {
             "listView": "Listasýn",
