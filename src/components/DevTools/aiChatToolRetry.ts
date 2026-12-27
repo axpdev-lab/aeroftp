@@ -6,6 +6,8 @@
  * Analyzes errors by tool type and suggests context-aware recovery actions.
  */
 
+import { isSafeTool } from '../../types/tools';
+
 export interface RetryStrategy {
     /** Whether the error is retryable at all */
     canRetry: boolean;
@@ -19,6 +21,17 @@ export interface RetryStrategy {
     autoRetry?: boolean;
     /** Max retry attempts (default 3) */
     maxRetries?: number;
+}
+
+/** Tools marked `medium` for what they read, that change nothing. */
+const READ_ONLY_TOOLS = new Set([
+    'local_list', 'local_read', 'local_search', 'local_grep', 'local_head', 'local_tail', 'local_tree', 'rag_search',
+]);
+
+/** Whether running the call a second time cannot repeat a change. A tool this
+ *  list does not know (a plugin, a macro, an MCP tool) is taken as one that can. */
+function repeatsNothing(toolName: string): boolean {
+    return READ_ONLY_TOOLS.has(toolName) || isSafeTool(toolName);
 }
 
 /**
@@ -75,6 +88,14 @@ export function analyzeToolError(
     // Rate limit / timeout - auto-retry
     if (errLower.includes('rate limit') || errLower.includes('timeout') ||
         errLower.includes('429') || errLower.includes('503') || errLower.includes('502')) {
+        // A command, an upload or an edit whose answer got lost may have run
+        // already: the model or the user decides, after looking.
+        if (!repeatsNothing(toolName)) {
+            return {
+                canRetry: false,
+                suggestion: `No confirmed answer from "${toolName}": it may have run already. Check the result before running it again.`,
+            };
+        }
         return {
             canRetry: true,
             autoRetry: true,
