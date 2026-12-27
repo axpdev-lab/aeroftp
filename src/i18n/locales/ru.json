@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID начинается с AKIA или ASIA и содержит 20 символов",
             "fieldR2AccountId": "ID аккаунта Cloudflare состоит из 32 шестнадцатеричных символов",
             "launchFolderUnavailable": "Не удалось открыть папку ссылки {folder}, поэтому вместо неё показана {shown}.",
-            "tabFolderUnavailable": "Не удалось открыть папку {folder}, поэтому вместо неё показана {shown}."
+            "tabFolderUnavailable": "Не удалось открыть папку {folder}, поэтому вместо неё показана {shown}.",
+            "supportsServerVersion": "Поддержка v{version}"
         },
         "connectUrl": {
             "title": "Подключение к URL",

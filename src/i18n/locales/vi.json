@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID bắt đầu bằng AKIA hoặc ASIA và dài 20 ký tự",
             "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân",
             "launchFolderUnavailable": "Không thể mở thư mục của liên kết {folder}, nên {shown} được hiển thị thay thế.",
-            "tabFolderUnavailable": "Không thể mở thư mục {folder}, nên {shown} được hiển thị thay thế."
+            "tabFolderUnavailable": "Không thể mở thư mục {folder}, nên {shown} được hiển thị thay thế.",
+            "supportsServerVersion": "Hỗ trợ v{version}"
         },
         "connectUrl": {
             "title": "Kết nối tới URL",

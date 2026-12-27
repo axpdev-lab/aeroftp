@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS sarbide-gakoaren IDa AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
             "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu",
             "launchFolderUnavailable": "Esteka honen karpeta ({folder}) ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
-            "tabFolderUnavailable": "{folder} karpeta ezin izan da ireki, beraz {shown} bistaratzen da horren ordez."
+            "tabFolderUnavailable": "{folder} karpeta ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
+            "supportsServerVersion": "v{version} onartzen du"
         },
         "connectUrl": {
             "title": "Konektatu URL batera",

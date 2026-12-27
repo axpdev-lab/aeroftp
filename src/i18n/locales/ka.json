@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS წვდომის გასაღების ID იწყება AKIA-ით ან ASIA-ით და შედგება 20 სიმბოლოსგან",
             "fieldR2AccountId": "Cloudflare-ის ანგარიშის ID შედგება 32 თექვსმეტობითი სიმბოლოსგან",
             "launchFolderUnavailable": "ბმულის საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
-            "tabFolderUnavailable": "საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}."
+            "tabFolderUnavailable": "საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
+            "supportsServerVersion": "უჭერს მხარს v{version}"
         },
         "connectUrl": {
             "title": "URL-ით დაკავშირება",

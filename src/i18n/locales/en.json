@@ -1617,6 +1617,7 @@
             "azureEndpoint": "Endpoint (optional)",
             "resetEndpointToDefault": "Reset to default",
             "connectTo": "Connect to {provider}",
+            "supportsServerVersion": "Supports v{version}",
             "activeSessions": "Active Sessions",
             "aerocloudConfigured": "AeroCloud is already configured and syncing",
             "aerocloudDesc": "Turn any server into your personal cloud with automatic sync",

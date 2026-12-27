@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS एक्सेस कुंजी आईडी AKIA या ASIA से शुरू होती है और इसमें 20 अक्षर होते हैं",
             "fieldR2AccountId": "Cloudflare खाता ID में 32 हेक्साडेसिमल अक्षर होते हैं",
             "launchFolderUnavailable": "लिंक का फ़ोल्डर {folder} नहीं खोला जा सका, इसलिए उसकी जगह {shown} दिखाया गया है।",
-            "tabFolderUnavailable": "फ़ोल्डर {folder} नहीं खोला जा सका, इसलिए उसकी जगह {shown} दिखाया गया है।"
+            "tabFolderUnavailable": "फ़ोल्डर {folder} नहीं खोला जा सका, इसलिए उसकी जगह {shown} दिखाया गया है।",
+            "supportsServerVersion": "समर्थित v{version}"
         },
         "connectUrl": {
             "title": "URL से कनेक्ट करें",

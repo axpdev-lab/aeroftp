@@ -432,7 +432,9 @@ impl ImmichProvider {
         loop {
             let mut body = serde_json::json!({
                 "size": size,
-                "page": page
+                "page": page,
+                // The file size is in there, and nowhere else.
+                "withExif": true
             });
 
             if let Some(fname) = original_filename {
@@ -1829,6 +1831,12 @@ mod tests {
                         let pages = std::sync::Arc::clone(&pages);
                         async move {
                             let req: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                            if req["withExif"] != json!(true) {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    Json(json!({"message": "the sizes were not asked for"})),
+                                );
+                            }
                             let page = req["page"].as_u64().unwrap_or(1) as usize;
                             match pages.get(page.saturating_sub(1)) {
                                 Some(Some(v)) => (axum::http::StatusCode::OK, Json(v.clone())),

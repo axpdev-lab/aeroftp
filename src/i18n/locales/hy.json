@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS մուտքի բանալու ID-ն սկսվում է AKIA կամ ASIA տառերով և ունի 20 նիշ",
             "fieldR2AccountId": "Cloudflare հաշվի ID-ն բաղկացած է 32 տասնվեցական նիշից",
             "launchFolderUnavailable": "Հղման թղթապանակը՝ {folder}, չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։",
-            "tabFolderUnavailable": "{folder} թղթապանակը չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։"
+            "tabFolderUnavailable": "{folder} թղթապանակը չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։",
+            "supportsServerVersion": "Աջակցում է v{version}"
         },
         "connectUrl": {
             "title": "Միանալ URL-ով",

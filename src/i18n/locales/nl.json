@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Een AWS access key ID begint met AKIA of ASIA en heeft 20 tekens",
             "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens",
             "launchFolderUnavailable": "De map van de link {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
-            "tabFolderUnavailable": "De map {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond."
+            "tabFolderUnavailable": "De map {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
+            "supportsServerVersion": "Ondersteunt v{version}"
         },
         "connectUrl": {
             "title": "Verbinden met URL",

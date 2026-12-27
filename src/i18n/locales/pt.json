@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Um access key ID da AWS começa com AKIA ou ASIA e tem 20 caracteres",
             "fieldR2AccountId": "O ID da conta Cloudflare tem 32 caracteres hexadecimais",
             "launchFolderUnavailable": "Não foi possível abrir a pasta do link {folder}, por isso {shown} é mostrada.",
-            "tabFolderUnavailable": "Não foi possível abrir a pasta {folder}, por isso {shown} é mostrada."
+            "tabFolderUnavailable": "Não foi possível abrir a pasta {folder}, por isso {shown} é mostrada.",
+            "supportsServerVersion": "Suporta v{version}"
         },
         "connectUrl": {
             "title": "Conectar a URL",

@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID dimulai dengan AKIA atau ASIA dan 20 karakter",
             "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal",
             "launchFolderUnavailable": "Folder tautan {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
-            "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya."
+            "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
+            "supportsServerVersion": "Mendukung v{version}"
         },
         "connectUrl": {
             "title": "Hubungkan ke URL",

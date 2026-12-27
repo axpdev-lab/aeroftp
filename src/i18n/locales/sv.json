@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Ett AWS access key ID börjar med AKIA eller ASIA och har 20 tecken",
             "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken",
             "launchFolderUnavailable": "Länkens mapp {folder} kunde inte öppnas, så {shown} visas i stället.",
-            "tabFolderUnavailable": "Mappen {folder} kunde inte öppnas, så {shown} visas i stället."
+            "tabFolderUnavailable": "Mappen {folder} kunde inte öppnas, så {shown} visas i stället.",
+            "supportsServerVersion": "Stöder v{version}"
         },
         "connectUrl": {
             "title": "Anslut till URL",
