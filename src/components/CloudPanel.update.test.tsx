@@ -1632,6 +1632,7 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: locked,
+            windowLocked: locked,
             account: null,
         });
         return null;
@@ -1670,6 +1671,37 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
             await settle();
             expect(seen!.isCloudPaused).toBe(true);
             expect(mocks.invoke.mock.calls.filter(([command]) => command === 'start_background_sync')).toHaveLength(starts);
+        } finally {
+            locked = true;
+        }
+    });
+
+    it('records what is told behind the lock screen only once the account is back', async () => {
+        const backup = { originalPath: '/a/x', backupPath: '/a/x.bak' };
+        let who: number | null = 1;
+        const logs: string[] = [];
+        const Locked = () => {
+            const log = React.useRef({ entries: [], updateEntry: vi.fn(), log: (...args: unknown[]) => { logs.push(JSON.stringify(args)); return 'id'; } });
+            useCloudSync({
+                activityLog: log.current as never, humanLog: { logRaw: vi.fn() } as never, t: (key: string) => key,
+                checkForUpdate: vi.fn(), isAppLocked: locked, windowLocked: locked, account: who,
+            });
+            return null;
+        };
+        const show = () => React.act(async () => root!.render(<Locked />));
+        const tell = () => React.act(async () => mocks.listeners.get('cloud-sync-recovery-backup')!({ payload: { preservedBackups: [backup] } }));
+        await mountProbe(() => null);
+        const unlockAs = async (id: number) => { who = id; locked = false; await show(); await settle(); };
+        try {
+            await show();
+            await tell();
+            expect(logs).toEqual([]);
+            await unlockAs(2);
+            expect(logs).toEqual([]);
+            who = 1; locked = true; await show();
+            await tell();
+            await unlockAs(1);
+            expect(logs).toHaveLength(1);
         } finally {
             locked = true;
         }
@@ -1717,6 +1749,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: true,
+            windowLocked: true,
             account: null,
         });
         return null;
@@ -1745,6 +1778,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string) => key,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                windowLocked: true,
                 account: null,
                 filePanels: { isConnected, refreshRemote, refreshLocal },
             });
@@ -1777,6 +1811,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string, args?: Record<string, unknown>) => `${key} ${Object.values(args ?? {}).join(' ')}`,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                windowLocked: true,
                 account: null,
             });
             return null;

@@ -599,7 +599,7 @@ import { usePreview } from './hooks/usePreview';
 import { useOverwriteCheck } from './hooks/useOverwriteCheck';
 import { useDragAndDrop, type RemoteDragTarget } from './hooks/useDragAndDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { isLockScreenShown } from './hooks/useGuardedClose';
+import { isLockScreenShown, type GuardKind } from './hooks/useGuardedClose';
 import { useTransferEvents, TRANSFER_EVENT_BRIDGE, pushPendingFileEntry, removePendingFileEntry } from './hooks/useTransferEvents';
 import type { BatchProgressSnapshot } from './hooks/useTransferEvents';
 import { useCloudSync } from './hooks/useCloudSync';
@@ -1383,7 +1383,7 @@ const App: React.FC = () => {
   const aeroSyncBusyRef = useRef(false);
   const devToolsDirtyRef = useRef(false);
   /** Whether a server form in its tab has unsaved changes: IntroHub answers. */
-  const formsDirtyRef = useRef<() => boolean>(() => false);
+  const formsGuardRef = useRef<() => GuardKind | null>(() => null);
   const handleAeroSyncBusyChange = useCallback((busy: boolean) => {
     aeroSyncBusyRef.current = busy;
     setAeroSyncBusy(busy);
@@ -2712,12 +2712,13 @@ const App: React.FC = () => {
    *  the editors of this one: unsaved edits are asked about first. The lock
    *  shortcut and the automatic lock lock at once and ask nothing: who comes
    *  back to the same account finds the edits still there. */
-  const [leaveQuestion, setLeaveQuestion] = useState<{ answer: (leave: boolean) => void } | null>(null);
+  const [leaveQuestion, setLeaveQuestion] = useState<{ kind: GuardKind; answer: (leave: boolean) => void } | null>(null);
   const mayLeaveAccount = useLatestCallback((): Promise<boolean> => {
-    if (!previewDirtyRef.current && !devToolsDirtyRef.current && !formsDirtyRef.current()) return Promise.resolve(true);
+    const kind = previewDirtyRef.current || devToolsDirtyRef.current ? 'dirty' : formsGuardRef.current();
+    if (!kind) return Promise.resolve(true);
     leaveQuestion?.answer(false);
     return new Promise(resolve => {
-      setLeaveQuestion({ answer: leave => { setLeaveQuestion(null); resolve(leave); } });
+      setLeaveQuestion({ kind, answer: leave => { setLeaveQuestion(null); resolve(leave); } });
     });
   });
   const lockFromWindow = useLatestCallback(async (scope: LockScope) => await mayLeaveAccount() && lockNow.lock(scope));
@@ -2891,7 +2892,7 @@ const App: React.FC = () => {
     cloudPublicUrlBase,
     adoptOpenedCloudFolder,
   } = useCloudSync({
-    activityLog, humanLog, t, checkForUpdate, isAppLocked, account: tabsAccount,
+    activityLog, humanLog, t, checkForUpdate, isAppLocked, windowLocked, account: tabsAccount,
     filePanels: {
       isConnected,
       refreshRemote: () => { void loadRemoteFiles(undefined, true); },
@@ -22383,7 +22384,7 @@ const App: React.FC = () => {
   return (
     <>
       {leaveQuestion && !windowLocked && (
-        <GuardedCloseConfirm kind="dirty" onKeep={() => leaveQuestion.answer(false)} onConfirm={() => leaveQuestion.answer(true)} />
+        <GuardedCloseConfirm kind={leaveQuestion.kind} canAbort={false} onKeep={() => leaveQuestion.answer(false)} onConfirm={() => leaveQuestion.answer(true)} />
       )}
       {lockNow.error && !isAppLocked && accountLockState !== 'needed' && <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />}
       {/* Lock Screen - shown when app is locked with master password */}
@@ -24136,7 +24137,7 @@ const App: React.FC = () => {
             <IntroHub
               visible={showConnectionScreen}
               key={windowMount}
-              formsDirtyRef={formsDirtyRef}
+              formsGuardRef={formsGuardRef}
               vaultReady={vaultBootComplete && !isAppLocked && !showMasterPasswordSetup}
               registerProfileConnector={registerProfileConnector}
               connectionParams={connectionParams}

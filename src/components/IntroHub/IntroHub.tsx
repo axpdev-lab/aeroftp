@@ -11,6 +11,7 @@ import { PortableIsolationBanner } from './PortableIsolationBanner';
 // CommandPalette removed: search is redundant with filter chips
 import { ConnectionScreen } from '../ConnectionScreen';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
+import type { GuardKind } from '../../hooks/useGuardedClose';
 import { useFormTabClose } from './useFormTabClose';
 import { ExportImportDialog } from '../ExportImportDialog';
 import { getTotalServiceCount } from './discoverData';
@@ -98,7 +99,7 @@ export interface IntroHubProps {
     /** Puts the live session tab aside before a connect replaces its backend. */
     onParkActiveSession?: () => void;
     /** Receives how to ask whether an open form tab has unsaved changes. */
-    formsDirtyRef?: React.MutableRefObject<() => boolean>;
+    formsGuardRef?: React.MutableRefObject<() => GuardKind | null>;
 }
 
 function generateTabId(): string {
@@ -338,12 +339,15 @@ export function IntroHub(props: IntroHubProps) {
     const tabClose = useFormTabClose({ tabIds: formTabIds, close: handleCloseFormTab, activate: setActiveTab });
     const requestCloseFormTabs = tabClose.requestClose;
     const { draftOf } = tabClose;
-    const { formsDirtyRef } = props;
+    const { formsGuardRef } = props;
     useEffect(() => {
-        if (!formsDirtyRef) return;
-        formsDirtyRef.current = () => formTabIds.some(id => draftOf(id).isDirty());
-        return () => { formsDirtyRef.current = () => false; };
-    }, [formsDirtyRef, formTabIds, draftOf]);
+        if (!formsGuardRef) return;
+        formsGuardRef.current = () => {
+            const guards = formTabIds.map(id => draftOf(id).guard());
+            return guards.includes('dirty') ? 'dirty' : guards.includes('busy') ? 'busy' : null;
+        };
+        return () => { formsGuardRef.current = () => null; };
+    }, [formsGuardRef, formTabIds, draftOf]);
 
     // Drag-to-reorder form tabs (Ehud #347). The header's FormTab type does
     // not carry connectionParams, so map the reordered ids back onto the

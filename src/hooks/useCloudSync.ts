@@ -32,6 +32,8 @@ interface UseCloudSyncOptions {
   t: (key: string, params?: Record<string, string | number>) => string;
   checkForUpdate: (manual?: boolean) => void;
   isAppLocked: boolean;
+  /** The vault or the account is locked: nobody sees the Activity Log. */
+  windowLocked: boolean;
   /** The account in the window; `undefined` until it is known. */
   account: number | null | undefined;
   /** The file panels a cycle refreshes when it ends: the remote one only
@@ -75,7 +77,7 @@ interface CloudConfigRead {
 }
 
 export function useCloudSync(options: UseCloudSyncOptions) {
-  const { activityLog, humanLog, t, checkForUpdate, isAppLocked, account } = options;
+  const { activityLog, humanLog, t, checkForUpdate, isAppLocked, windowLocked, account } = options;
 
   // Cloud state
   const [showCloudPanel, setShowCloudPanel] = useState(false);
@@ -215,8 +217,23 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     void recoveryAckDriverRef.current.onCommittedEntries(activityLog.entries);
   }, [activityLog.entries]);
 
+  // Told behind a lock screen, with the account that was in the window: they
+  // are recorded, and so acknowledged, once it is back in front of it.
+  const lockedRef = useRef(windowLocked);
+  lockedRef.current = windowLocked;
+  const accountRef = useRef(account);
+  accountRef.current = account;
+  const heldBackups = useRef<{ account: typeof account; backups: RecoveryBackupNotice[] }>({ account, backups: [] });
+
   const recordRecoveryBackups = useCallback((backups: RecoveryBackupNotice[]) => {
     if (!Array.isArray(backups) || backups.length === 0) return;
+    if (lockedRef.current) {
+      const held = heldBackups.current;
+      heldBackups.current = held.account === accountRef.current
+        ? { ...held, backups: [...held.backups, ...backups] }
+        : { account: accountRef.current, backups };
+      return;
+    }
     const { activityLog: al } = callbacksRef.current;
     const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
     // Only retry ACK synchronously for notices ALREADY committed in an
@@ -232,7 +249,11 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   // once the account in the window is known, and again for another one: each
   // sees, and so acknowledges, only its own.
   useEffect(() => {
-    if (account === undefined) return;
+    if (account === undefined || windowLocked) return;
+    const held = heldBackups.current;
+    heldBackups.current = { account, backups: [] };
+    // Those of another account wait for it in the backend.
+    if (held.account === account) recordRecoveryBackups(held.backups);
     let current = true;
     void invoke<RecoveryBackupNotice[]>('list_pending_cloud_recovery_backup_notices')
       .then((pending) => { if (current) recordRecoveryBackups(pending); })
@@ -240,7 +261,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         logger.debug('Failed to list pending cloud recovery backup notices:', err);
       });
     return () => { current = false; };
-  }, [account, recordRecoveryBackups]);
+  }, [account, windowLocked, recordRecoveryBackups]);
 
   useEffect(() => {
     let mounted = true;

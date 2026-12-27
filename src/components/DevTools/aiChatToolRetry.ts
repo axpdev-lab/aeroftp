@@ -26,6 +26,7 @@ export interface RetryStrategy {
 /** Tools marked `medium` for what they read, that change nothing. */
 const READ_ONLY_TOOLS = new Set([
     'local_list', 'local_read', 'local_search', 'local_grep', 'local_head', 'local_tail', 'local_tree', 'rag_search',
+    'local_stat_batch', 'local_diff', 'clipboard_read', 'sync_preview',
 ]);
 
 /** Whether running the call a second time cannot repeat a change. A tool this

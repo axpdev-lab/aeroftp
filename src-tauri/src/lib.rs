@@ -30424,15 +30424,21 @@ fn pending_recovery_backup_notices() -> Result<Vec<(String, String)>, String> {
     let Some(store) = credential_store::CredentialStore::from_cache() else {
         return Ok(Vec::new());
     };
-    let of_others: Vec<(String, String)> = cloud_account::all_entries()
+    let pair = |config: &CloudConfig| {
+        (
+            config.local_folder.to_string_lossy().to_string(),
+            config.remote_folder.clone(),
+        )
+    };
+    // Two accounts may sync the same folders: that pair is of this one too.
+    let (of_others, own): (Vec<_>, Vec<_>) = cloud_account::all_entries()
+        .into_iter()
+        .partition(|config| cloud_account::waits(&store, config));
+    let own: Vec<_> = own.iter().map(pair).collect();
+    let of_others: Vec<_> = of_others
         .iter()
-        .filter(|config| cloud_account::waits(&store, config))
-        .map(|config| {
-            (
-                config.local_folder.to_string_lossy().to_string(),
-                config.remote_folder.clone(),
-            )
-        })
+        .map(pair)
+        .filter(|pair| !own.contains(pair))
         .collect();
     crate::sync::list_pending_recovery_backup_notices_without(&of_others)
 }
@@ -37007,6 +37013,15 @@ mod background_sync_quit_guard_tests {
             bench.activate(bench.first);
             assert_eq!(of_this_test(), [written("gone"), written("one")]);
             assert_eq!(shown(), [scope(&one)], "the panel of the first account");
+            // Folders that both accounts sync: the notice is of both.
+            let mut shared = two.clone();
+            shared.local_path = one.local_path.clone();
+            shared.remote_path = one.remote_path.clone();
+            save_pairs(vec![one.clone(), shared]);
+            bench.activate(bench.second);
+            assert!(of_this_test().contains(&written("one")));
+            save_pairs(vec![one.clone(), two.clone()]);
+            bench.activate(bench.first);
             let ended = sync_now(None).await.expect("the pair of the first account");
             assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");
             assert_eq!(sent(&bench.first_server), ["one.txt"]);

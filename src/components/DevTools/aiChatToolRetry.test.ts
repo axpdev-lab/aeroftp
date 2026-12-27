@@ -8,6 +8,10 @@ describe('automatic retry of a tool after a lost answer', () => {
         expect(analyzeToolError('local_read', { path: '/a' }, error).autoRetry).toBe(true);
     });
 
+    it.each(['local_stat_batch', 'local_diff', 'clipboard_read', 'sync_preview'])('repeats %s, which only reads', tool => {
+        expect(analyzeToolError(tool, {}, 'Request timeout').autoRetry).toBe(true);
+    });
+
     it.each([
         'shell_execute', 'upload_files', 'remote_upload', 'remote_edit', 'local_edit', 'remote_delete',
         'coding_git_commit', 'server_exec', 'remote_versions', 'some_plugin_tool',

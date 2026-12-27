@@ -1304,7 +1304,7 @@ describe('App', () => {
         const unsaved = { current: true };
         const context: Record<string, unknown> = {
             useState, useEffect, useRef, useLatestCallback, useLockNow, LEAVE_ACCOUNT_EVENT,
-            previewDirtyRef: { current: false }, devToolsDirtyRef: unsaved, formsDirtyRef: { current: () => false },
+            previewDirtyRef: { current: false }, devToolsDirtyRef: unsaved, formsGuardRef: { current: () => null },
             isAppLocked: false, vaultBootComplete: true, accountLockState: 'ready', masterPasswordSet: false, setIsAppLocked: vi.fn(),
         };
         const use = await build(block('  const [leaveQuestion, setLeaveQuestion]', '  // === Core hooks (must be'), '{ leaveQuestion, lockFromWindow }', Object.keys(context));

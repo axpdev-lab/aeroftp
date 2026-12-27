@@ -15,7 +15,7 @@ describe('another account in the window', () => {
 
     it('is asked about when a server form has unsaved changes', () => {
         const ask = APP.slice(APP.indexOf('const mayLeaveAccount ='), APP.indexOf('const lockFromWindow ='));
-        expect(ask).toContain('!formsDirtyRef.current()');
-        expect(APP).toContain('formsDirtyRef={formsDirtyRef}');
+        expect(ask).toContain('formsGuardRef.current()');
+        expect(APP).toContain('formsGuardRef={formsGuardRef}');
     });
 });
