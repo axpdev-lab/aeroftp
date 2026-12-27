@@ -15,7 +15,7 @@
 //! - The channel is split into read/write halves. A detached reader task drains
 //!   `ChannelMsg::Data` into a bounded mpsc for stdout and `ChannelMsg::ExtendedData { ext: 1 }`
 //!   into a bounded mpsc for stderr. Exit status is delivered over a oneshot. A full
-//!   stdout queue stops the reader, which stops russh reading the socket, so the server
+//!   stdout queue stops the reader, and russh then gives the server no more window, so it
 //!   waits for a slow consumer instead of the client buffering the stream; stderr past
 //!   its queue is dropped, never waited on.
 //! - stdin is a `'static` `AsyncWrite` obtained from the write half (russh clones the
@@ -189,10 +189,15 @@ const REPLY_LIMIT: Duration = Duration::from_secs(30);
 /// How long a late `exit-status` and `Close` are waited for after `Eof`.
 const EOF_GRACE: Duration = Duration::from_secs(5);
 
-/// Stdout chunks held for a consumer that is behind: about 2 MiB at the
-/// 32 KiB packets SSH servers send. The queue, not the size of the stream,
-/// bounds what a download into a slow sink holds in memory.
+/// Stdout chunks held for a consumer that is behind: about 2 MiB at
+/// [`OUTPUT_CHUNK`] each. The queue, not the size of the stream, bounds what a
+/// download into a slow sink holds in memory.
 const STDOUT_QUEUE: usize = 64;
+
+/// The longest chunk put in either queue, the packet SSH servers send.
+/// russh joins the packets a reader has not taken yet into one message, which
+/// can be as long as the receive window, so a message is not a bound by itself.
+const OUTPUT_CHUNK: usize = 32 * 1024;
 
 /// Stderr chunks held before further stderr is dropped.
 const STDERR_QUEUE: usize = 64;
@@ -279,15 +284,27 @@ where
             // error) tears the reader down.
             let forwarded = match &msg {
                 // Waits while the consumer is behind: the backpressure.
-                ChannelMsg::Data { data } => stdout_tx.send(data.to_vec()).await.is_ok(),
+                ChannelMsg::Data { data } => {
+                    let mut open = true;
+                    for chunk in data.chunks(OUTPUT_CHUNK) {
+                        open = stdout_tx.send(chunk.to_vec()).await.is_ok();
+                        if !open {
+                            break;
+                        }
+                    }
+                    open
+                }
                 // SSH_EXTENDED_DATA_STDERR = 1 per RFC 4254 §5.2. Never
                 // waited on: a consumer reading only stdout must not stall
                 // on diagnostics, so a full queue drops them. Other ext
                 // streams are silently discarded.
-                ChannelMsg::ExtendedData { data, ext: 1 } => !matches!(
-                    stderr_tx.try_send(data.to_vec()),
-                    Err(mpsc::error::TrySendError::Closed(_))
-                ),
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    // The first chunk that does not go in ends the message.
+                    let refused = data
+                        .chunks(OUTPUT_CHUNK)
+                        .find_map(|chunk| stderr_tx.try_send(chunk.to_vec()).err());
+                    !matches!(refused, Some(mpsc::error::TrySendError::Closed(_)))
+                }
                 _ => true,
             };
             if !forwarded {

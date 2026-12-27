@@ -893,8 +893,10 @@ pub struct RusshRawStream {
     ended: Ended,
     /// Surplus bytes from a prior `ChannelMsg::Data` that exceeded the
     /// caller's `read_bytes(max)` allocation. Drained ahead of any new
-    /// `wait()` call.
-    pending: Vec<u8>,
+    /// `wait()` call. A deque, as russh joins unread packets into messages as
+    /// long as the receive window: taking the front of a `Vec` would move the
+    /// rest every time.
+    pending: VecDeque<u8>,
     /// What the server sent while a write waited for room, still to be read.
     early: VecDeque<ChannelMsg>,
     /// True after `ChannelMsg::Eof` / `Close` / `None`. Subsequent
@@ -925,7 +927,7 @@ impl RusshRawStream {
         Self {
             cancel_flag,
             ended,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             early: VecDeque::new(),
             eof: false,
             channel: Some(channel.split()),
@@ -1136,7 +1138,7 @@ impl RawByteStream for RusshRawStream {
                     wire_dump_raw_append("raw_server_to_client.bin", &bytes);
                     if bytes.len() > max {
                         let surplus = bytes[max..].to_vec();
-                        self.pending = surplus;
+                        self.pending = surplus.into();
                         return Ok(bytes[..max].to_vec());
                     }
                     return Ok(bytes);
