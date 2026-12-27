@@ -69,7 +69,7 @@ impl FtpManagerProvider {
         let previous = self.0.current_path();
         self.0.change_dir(path).await.map_err(failed)?;
         let listed = if display {
-            self.0.list_files_for_display().await
+            self.0.list_files().await
         } else {
             self.0.list_files_for_probe(include_hidden).await
         }

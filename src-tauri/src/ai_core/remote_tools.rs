@@ -3538,8 +3538,11 @@ async fn scan_remote_files(
             break;
         }
         crate::ai_core::tools::check_cancelled(ctx)?;
-        let entries = match backend.list(&dir).await {
-            Ok(entries) => entries,
+        let entries = match backend.list_with_gaps(&dir).await {
+            Ok((entries, gaps)) => {
+                completeness.list_errors += usize::from(gaps);
+                entries
+            }
             Err(error) => {
                 completeness.list_errors += 1;
                 tracing::debug!("{tool}: cannot list {dir}: {error}");

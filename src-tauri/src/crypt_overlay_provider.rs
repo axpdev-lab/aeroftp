@@ -696,17 +696,28 @@ impl CryptOverlayProvider {
         path: &str,
         display: bool,
     ) -> Result<(Vec<RemoteEntry>, usize, usize), ProviderError> {
-        self.settle_scope_alias().await?;
-        let enc_path = if path.is_empty() || path == "." {
-            path.to_string()
-        } else {
-            self.map(path, true, AccessKind::Read)?
-        };
+        let enc_path = self.wire_folder(path).await?;
         let raw = if display {
             self.inner.list_for_display(&enc_path).await?
         } else {
             self.inner.list(&enc_path).await?
         };
+        Ok(self.plain_rows(raw))
+    }
+
+    /// The path the server knows the folder `path` by.
+    async fn wire_folder(&mut self, path: &str) -> Result<String, ProviderError> {
+        self.settle_scope_alias().await?;
+        if path.is_empty() || path == "." {
+            Ok(path.to_string())
+        } else {
+            self.map(path, true, AccessKind::Read)
+        }
+    }
+
+    /// The rows of a listing as the overlay shows them, with the counts
+    /// [`Self::list_counting`] returns.
+    fn plain_rows(&self, raw: Vec<RemoteEntry>) -> (Vec<RemoteEntry>, usize, usize) {
         let mut out = Vec::with_capacity(raw.len());
         let (mut encrypted_rows, mut decrypted_rows) = (0usize, 0usize);
         for entry in raw {
@@ -741,7 +752,7 @@ impl CryptOverlayProvider {
                 out.push(entry); // outside/at/above anchor: raw plaintext row, unchanged
             }
         }
-        Ok((out, encrypted_rows, decrypted_rows))
+        (out, encrypted_rows, decrypted_rows)
     }
 
     /// List the overlay's folder once and count the entries whose names do
@@ -1707,6 +1718,15 @@ impl StorageProvider for CryptOverlayProvider {
 
     async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         self.list_counting(path, true).await.map(|(out, _, _)| out)
+    }
+
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        let enc_path = self.wire_folder(path).await?;
+        let (raw, gaps) = self.inner.list_with_gaps(&enc_path).await?;
+        Ok((self.plain_rows(raw).0, gaps))
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -7669,17 +7689,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_partial_ftp_listing_through_the_overlay_is_for_display_only() {
+    async fn a_partial_ftp_listing_through_the_overlays_keeps_its_gap() {
         use crate::providers::ftp::walk_scope_tests::provider_on_tree;
         // The extra line on the wire is not a second readable file.
         let (ftp, _) = provider_on_tree(&[("/", &["visible\r\nbroken"])]).await;
         let mut overlay = CryptOverlayProvider::new(Box::new(ftp), aerocrypt_keys(), "/Vault");
-        assert!(overlay.list("/").await.is_err());
+        assert!(overlay.list_with_gaps("/").await.unwrap().1);
         let warnings = crate::providers::CallWarnings::default();
         let shown = warnings.scope(overlay.list_for_display("/")).await.unwrap();
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].name, "visible");
         assert_eq!(warnings.take().len(), 1);
+        let mut both =
+            crate::compress_overlay_provider::CompressOverlayProvider::new(Box::new(overlay), 3);
+        assert!(both.list_with_gaps("/").await.unwrap().1);
     }
 
     /// When listing the parent of the anchor, the anchor folder's own plaintext

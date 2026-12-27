@@ -280,6 +280,8 @@ pub struct FtpProvider {
     /// when it closed the session it ran on. An explicit `disconnect` clears
     /// it, so a session the user closed stays closed.
     abandoned_command: Arc<AtomicBool>,
+    /// The last listing held rows that could not be read.
+    listing_has_gaps: bool,
     /// The directory the server put the session in right after login, read
     /// with `PWD` before `initial_path` moves it. FTP has no reliable `~`, so
     /// this is the only certain login folder: a relative `initial_path` and a
@@ -371,6 +373,7 @@ impl FtpProvider {
             owed_folder: None,
             restart_unsupported: false,
             abandoned_command: Arc::default(),
+            listing_has_gaps: false,
             login_folder: None,
         }
     }
@@ -1049,12 +1052,14 @@ impl FtpProvider {
             };
             match mlsd_result {
                 Ok(lines) => {
-                    return super::ftp_listing::read_mlsd_listing(
+                    let listing = super::ftp_listing::read_mlsd_listing(
                         lines.iter().map(String::as_str),
                         &base_path,
-                    )
-                    .entries_for(purpose, "MLSD")
-                    .map_err(ProviderError::ParseError);
+                    );
+                    self.listing_has_gaps = listing.unreadable > 0;
+                    return listing
+                        .entries_for(purpose, "MLSD")
+                        .map_err(ProviderError::ParseError);
                 }
                 Err(err) => {
                     let provider_err = ftp_failure(&err);
@@ -1133,8 +1138,9 @@ impl FtpProvider {
 
         let listing =
             super::ftp_listing::read_listing(lines.iter().map(String::as_str), &base_path);
-        // Any omitted row can turn a local file into a false orphan. Only
-        // interactive display and a positive lookup can use partial results.
+        // Any omitted row can turn a local file into a false orphan:
+        // `list_with_gaps` tells it to the scans that delete.
+        self.listing_has_gaps = listing.unreadable > 0;
         let entries = listing
             .entries_for(purpose, "LIST")
             .map_err(ProviderError::ParseError)?;
@@ -1195,7 +1201,7 @@ impl FtpProvider {
             Some((parent, name)) => (parent, name),
             None => ("", to),
         };
-        match self.list(parent).await {
+        match self.list_command(parent, ListingUse::Lookup(name)).await {
             Ok(entries) => Ok(entries.iter().any(|entry| entry.name == name)),
             Err(e @ ProviderError::ParseError(_)) => Err(e),
             Err(_) => Ok(false),
@@ -2382,16 +2388,17 @@ impl StorageProvider for FtpProvider {
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         let guard = AbandonGuard::arm(&self.abandoned_command);
-        let outcome = self.list_command(path, ListingUse::Complete).await;
+        let outcome = self.list_command(path, ListingUse::Display).await;
         guard.disarm();
         outcome
     }
 
-    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        let guard = AbandonGuard::arm(&self.abandoned_command);
-        let outcome = self.list_command(path, ListingUse::Display).await;
-        guard.disarm();
-        outcome
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        let entries = self.list(path).await?;
+        Ok((entries, self.listing_has_gaps))
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -9965,12 +9972,9 @@ mod rename_contract_tests {
                 },
             )
             .await;
-            assert!(matches!(
-                p.list("/").await,
-                Err(ProviderError::ParseError(_))
-            ));
+            assert!(p.list_with_gaps("/").await.unwrap().1);
             let warnings = crate::providers::CallWarnings::default();
-            let shown = warnings.scope(p.list_for_display("/")).await.unwrap();
+            let shown = warnings.scope(p.list("/")).await.unwrap();
             assert_eq!(shown.len(), 1);
             assert_eq!(shown[0].name, "visible");
             let messages = warnings.take();
@@ -9978,12 +9982,17 @@ mod rename_contract_tests {
             assert!(messages[0].contains(if list_only { "FTP LIST:" } else { "FTP MLSD:" }));
             assert!(messages[0].contains("incomplete"));
             assert_eq!(p.stat("/visible").await.unwrap().size, 3);
+            // A name the unread row holds may be there; another one is not.
             assert!(matches!(
-                p.stat("/missing").await,
+                p.stat("/row").await,
                 Err(ProviderError::ParseError(_))
             ));
+            assert!(matches!(
+                p.stat("/missing").await,
+                Err(ProviderError::NotFound(_))
+            ));
             assert!(p.list_for_delete("/").await.is_err());
-            assert!(p.rename("/visible", "/missing").await.is_err());
+            assert!(p.rename("/visible", "/row").await.is_err());
             assert!(!log
                 .lock()
                 .unwrap()
@@ -9994,6 +10003,15 @@ mod rename_contract_tests {
             let (_, health, _) =
                 scan_remote_tree_checked(&mut provider, "/", &ScanOptions::default()).await;
             assert!(health.list_errors > 0);
+            let config = crate::cloud_config::CloudConfig {
+                remote_folder: "/".into(),
+                ..Default::default()
+            };
+            let scan = crate::cloud_service::CloudService::new()
+                .scan_remote_folder_with_provider(&mut *provider, &config)
+                .await
+                .unwrap();
+            assert!(!scan.complete && scan.files.contains_key("visible"));
             // Even with a readable sibling elsewhere the source is incomplete.
             assert!(crate::sync::orphan_delete_guard_over(
                 SyncDirection::Download,

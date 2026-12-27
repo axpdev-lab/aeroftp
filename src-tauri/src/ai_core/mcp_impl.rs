@@ -375,6 +375,12 @@ impl RemoteBackend for McpRemoteBackend {
             .await
     }
 
+    async fn list_with_gaps(&self, path: &str) -> Result<(Vec<RemoteEntry>, bool), String> {
+        let path = path.to_string();
+        self.with_provider(move |p| Box::pin(async move { p.list_with_gaps(&path).await }))
+            .await
+    }
+
     async fn stat(&self, path: &str) -> Result<RemoteEntry, String> {
         let path = path.to_string();
         self.with_provider(move |p| Box::pin(async move { p.stat(&path).await }))

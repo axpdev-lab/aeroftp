@@ -190,8 +190,9 @@ pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEnt
 /// the two sides came to disagree about what a listing contains.
 fn is_listing_header(line: &str) -> bool {
     /// The first word of `ls -l`, which a server that runs `ls` sends in the
-    /// language of the system. The number can carry a unit (`total 4.0K`).
-    const LS_TOTALS: [&str; 12] = [
+    /// language of the system. A unit can follow the number (`total 4.0K`,
+    /// `total 8 blocks`).
+    const LS_TOTALS: [&str; 22] = [
         "total",
         "totale",
         "totaal",
@@ -204,6 +205,16 @@ fn is_listing_header(line: &str) -> bool {
         "合計",
         "总用量",
         "總計",
+        "總用量",
+        "toplam",
+        "합계",
+        "yhteensä",
+        "összesen",
+        "загалом",
+        "celkom",
+        "σύνολο",
+        "ukupno",
+        "skupno",
     ];
     let trimmed = line.trim();
     if matches!(trimmed, "" | "." | "..") {
@@ -214,7 +225,7 @@ fn is_listing_header(line: &str) -> bool {
         .split_once(char::is_whitespace)
         .is_some_and(|(key, rest)| {
             LS_TOTALS.contains(&key.to_lowercase().as_str())
-                && rest.split_whitespace().count() == 1
+                && rest.split_whitespace().count() <= 2
                 && rest.trim().starts_with(|c: char| c.is_ascii_digit())
         })
         || (trimmed.starts_with("Status of ") && trimmed.ends_with(':'))
@@ -272,8 +283,8 @@ pub(crate) struct Listing {
     /// Rows that looked like entries and could not be read. Lines that were
     /// never entries (headers, `.`, `..`) are not counted.
     pub unreadable: usize,
-    /// The first of them, verbatim, so a report can name it.
-    pub first_unreadable: Option<String>,
+    /// Them, verbatim: a report names the first, a lookup searches them all.
+    pub unreadable_rows: Vec<String>,
     /// Entries kept with a size of 0 because the field could not be read. They
     /// are NOT dropped: in a delete-enabled sync a file missing from the source
     /// listing makes its counterpart an orphan, so absence is the dangerous
@@ -304,7 +315,7 @@ fn read_rows<'a>(
     let mut out = Listing {
         entries: Vec::new(),
         unreadable: 0,
-        first_unreadable: None,
+        unreadable_rows: Vec::new(),
         unreadable_sizes: 0,
     };
     for line in lines {
@@ -318,9 +329,7 @@ fn read_rows<'a>(
             Err(LineProblem::NotARow) => {}
             Err(LineProblem::Unreadable) => {
                 out.unreadable += 1;
-                if out.first_unreadable.is_none() {
-                    out.first_unreadable = Some(line.to_string());
-                }
+                out.unreadable_rows.push(line.to_string());
             }
         }
     }
@@ -329,9 +338,12 @@ fn read_rows<'a>(
 
 #[derive(Clone, Copy)]
 pub(crate) enum ListingUse<'a> {
+    /// A folder about to be deleted: every row or nothing.
     Complete,
+    /// The rows that could be read, with a warning. A scan that can delete
+    /// asks for the gaps too (`StorageProvider::list_with_gaps`).
     Display,
-    /// A positive match is still evidence. A missing row is not.
+    /// One name. It is missing unless a row that could not be read holds it.
     Lookup(&'a str),
 }
 
@@ -351,7 +363,10 @@ impl Listing {
             );
             match purpose {
                 ListingUse::Display if !self.entries.is_empty() => super::report_warning(message),
-                ListingUse::Lookup(name) if self.entries.iter().any(|e| e.name == name) => {}
+                ListingUse::Lookup(name)
+                    if self.entries.iter().any(|e| e.name == name)
+                        || !(self.entries.is_empty()
+                            || self.unreadable_rows.iter().any(|row| row.contains(name))) => {}
                 _ => return Err(message),
             }
         }
@@ -365,7 +380,7 @@ impl Listing {
 /// warning for every row of every directory, and a log nobody can read is the
 /// same as no log.
 pub(crate) fn warn_unreadable_rows(listing: &Listing, context: &str) {
-    if let (n, Some(first)) = (listing.unreadable, listing.first_unreadable.as_deref()) {
+    if let (n, Some(first)) = (listing.unreadable, listing.unreadable_rows.first()) {
         if n > 0 {
             tracing::warn!("{context}: {n} listing row(s) could not be parsed; first was: {first}");
         }
@@ -938,12 +953,14 @@ mod tests {
             "insgesamt 1,2M",
             "итого 8",
             "总用量 8",
+            "toplam 8",
+            "total 12 KB",
         ] {
             let listing = read_listing([total, "-rw-r--r-- 1 u g 3 Jan 01 2024 a"], "/");
             let entries = listing.entries_for(ListingUse::Complete, "LIST").unwrap();
             assert_eq!(entries.len(), 1, "{total}");
         }
-        for lost in ["total file.txt", "total 8 files", "photo 12"] {
+        for lost in ["total file.txt", "total 8 of my files", "photo 12"] {
             assert_eq!(read_listing([lost], "/").unreadable, 1, "{lost}");
         }
         let odd = read_mlsd_listing(["type=file;size=3;hidden; a b"], "/");
@@ -977,10 +994,14 @@ mod tests {
             let message = rows.entries_for(ListingUse::Complete, verb).unwrap_err();
             assert!(message.contains("incomplete") && !message.contains("550"));
         }
-        let probe = || read_mlsd_listing(["type=file; good", "broken"], "/");
+        let probe = || read_mlsd_listing(["type=file; good", "broken lost.txt"], "/");
         assert!(probe()
-            .entries_for(ListingUse::Lookup("missing"), "MLSD")
+            .entries_for(ListingUse::Lookup("lost.txt"), "MLSD")
             .is_err());
+        // A new file can be created next to a row that does not name it.
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("new.txt"), "MLSD")
+            .is_ok());
         assert!(probe()
             .entries_for(ListingUse::Lookup("good"), "MLSD")
             .is_ok());
@@ -1179,7 +1200,7 @@ mod tests {
             listing.unreadable, 0,
             "none of the others is an unreadable row: they are not rows at all"
         );
-        assert!(listing.first_unreadable.is_none());
+        assert!(listing.unreadable_rows.is_empty());
     }
 
     /// And a row that did look like one and could not be read is counted and
@@ -1209,7 +1230,7 @@ mod tests {
             "a row one column short is exactly the case this reports"
         );
         assert_eq!(
-            listing.first_unreadable.as_deref(),
+            listing.unreadable_rows.first().map(String::as_str),
             Some("-rw-r--r-- 1 user group 123 Jan 20 10:00"),
             "the report has to name a line someone can look at"
         );
@@ -1523,7 +1544,7 @@ mod tests {
             ],
             "/pub",
         );
-        assert_eq!(listing.unreadable, 0, "{:?}", listing.first_unreadable);
+        assert_eq!(listing.unreadable, 0, "{:?}", listing.unreadable_rows);
         let rows: Vec<_> = listing
             .entries
             .iter()

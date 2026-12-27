@@ -334,12 +334,9 @@ impl FtpManager {
         Ok(())
     }
 
-    /// Walks and comparisons need every row, including on the legacy session.
+    /// List files in current directory: the rows that could be read, with a
+    /// warning for the others. A delete asks `list_files_for_probe`.
     pub async fn list_files(&mut self) -> Result<Vec<RemoteFile>> {
-        self.list_files_opts(false, true).await
-    }
-
-    pub(crate) async fn list_files_for_display(&mut self) -> Result<Vec<RemoteFile>> {
         self.list_files_opts(false, false).await
     }
 

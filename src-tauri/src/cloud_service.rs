@@ -269,9 +269,9 @@ pub struct SyncOperationResult {
 
 /// What the remote walk of a cycle saw: its files, whether it saw the whole
 /// tree, and by name what it did not see.
-struct RemoteScan {
-    files: HashMap<String, FileInfo>,
-    complete: bool,
+pub(crate) struct RemoteScan {
+    pub(crate) files: HashMap<String, FileInfo>,
+    pub(crate) complete: bool,
     boundaries: crate::sync_core::ScanBoundaries,
 }
 
@@ -5981,7 +5981,7 @@ impl CloudService {
     /// `false` completeness flag means at least one directory was skipped (a
     /// failed cd/list, the depth limit, the index cap), so the map understates
     /// the remote and must never drive delete propagation. (CLAUDE-AV-B3-11)
-    async fn scan_remote_folder_with_provider<P: StorageProvider + ?Sized>(
+    pub(crate) async fn scan_remote_folder_with_provider<P: StorageProvider + ?Sized>(
         &self,
         provider: &mut P,
         config: &CloudConfig,
@@ -6030,8 +6030,12 @@ impl CloudService {
             }
 
             // List files using provider
-            let entries = match provider.list(".").await {
-                Ok(list) => list,
+            let entries = match provider.list_with_gaps(".").await {
+                Ok((list, gaps)) => {
+                    // A row left out reads as a file deleted on the server.
+                    complete &= !gaps;
+                    list
+                }
                 Err(_) => {
                     complete = false;
                     boundaries.unseen(&relative_prefix, "list_error", Some(true));
