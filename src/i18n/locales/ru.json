@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "В версии из Microsoft Store автозапуск управляется пакетом (StartupTask).",
             "autostartStoreDisabledByUser": "Автозапуск AeroFTP в Windows отключён. Включите его в Диспетчер задач > Автозагрузка, затем снова откройте Настройки.",
             "autostartStoreDisabledByPolicy": "Автозапуск заблокирован политикой устройства (групповой политикой). Обратитесь к администратору.",
-            "fileAssociationIntegrationStore": "Типы файлов регистрируются пакетом Microsoft Store; измените значения по умолчанию в Настройки > Приложения > Приложения по умолчанию."
+            "fileAssociationIntegrationStore": "Типы файлов регистрируются пакетом Microsoft Store; измените значения по умолчанию в Настройки > Приложения > Приложения по умолчанию.",
+            "importFailed": "Ошибка импорта",
+            "keystorePartitionNotRestored": "Не удалось восстановить базу данных учётных записей. Список серверов из резервной копии не применён."
         },
         "devtools": {
             "title": "AeroTools",

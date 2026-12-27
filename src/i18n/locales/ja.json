@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store 版では、スタートアップはパッケージ (StartupTask) によって管理されます。",
             "autostartStoreDisabledByUser": "Windows で AeroFTP のスタートアップはオフになっています。タスク マネージャー > スタートアップ アプリ でオンにしてから、設定 を開き直してください。",
             "autostartStoreDisabledByPolicy": "スタートアップはデバイス ポリシー (グループ ポリシー) によってブロックされています。管理者にお問い合わせください。",
-            "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は 設定 > アプリ > 既定のアプリ で変更してください。"
+            "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は 設定 > アプリ > 既定のアプリ で変更してください。",
+            "importFailed": "インポートに失敗しました",
+            "keystorePartitionNotRestored": "アカウントのデータベースを復元できませんでした。バックアップ内のサーバー一覧は適用されませんでした。"
         },
         "devtools": {
             "title": "AeroTools",

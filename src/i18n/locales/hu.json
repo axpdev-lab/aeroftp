@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "A Microsoft Store verzióban az indítást a csomag kezeli (StartupTask).",
             "autostartStoreDisabledByUser": "Az indítás ki van kapcsolva az AeroFTP számára a Windowsban. Kapcsolja be a Feladatkezelő > Indítási alkalmazások alatt, majd nyissa meg újra a Beállításokat.",
             "autostartStoreDisabledByPolicy": "Az indítást egy eszközszabályzat (csoportházirend) blokkolja. Forduljon a rendszergazdához.",
-            "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Beállítások > Alkalmazások > Alapértelmezett alkalmazások helyen."
+            "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Beállítások > Alkalmazások > Alapértelmezett alkalmazások helyen.",
+            "importFailed": "Sikertelen importálás",
+            "keystorePartitionNotRestored": "A fiókok adatbázisát nem sikerült visszaállítani. A biztonsági mentésben lévő kiszolgálólista nem lépett érvénybe."
         },
         "devtools": {
             "title": "AeroTools",

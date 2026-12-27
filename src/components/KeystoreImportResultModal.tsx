@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { CheckCircle2, AlertTriangle, RefreshCw, KeyRound, Archive } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
-import { databasesLeftAsTheyWere } from '../utils/keystoreImportSummary';
+import { databasesLeftAsTheyWere, partitionRestoreWarning } from '../utils/keystoreImportSummary';
 import { RELAXATION_LABEL_KEYS } from '../utils/profileSecurity';
 
 /**
@@ -32,6 +32,7 @@ export interface KeystoreImportResult {
     userPartitionsRekeyed?: number;
     userPartitionsUnreadable?: number;
     userPartitionsBackupPath?: string;
+    profileDecisionsError?: string;
     sqliteDbsFailed?: string[];
     sqliteDbsNotKept?: { name: string; detail: string }[];
     securityReset?: { name: string; keys: string[] }[];
@@ -57,7 +58,8 @@ export const KeystoreImportResultModal: React.FC<KeystoreImportResultModalProps>
     const requiresRestart = !!result.requiresRestart;
     const failedDatabases = databasesLeftAsTheyWere(result);
     const notKept = result.sqliteDbsNotKept ?? [];
-    const hasWarning = unreadable > 0 || failedDatabases.length > 0 || notKept.length > 0;
+    const partitionWarning = partitionRestoreWarning(result.profileDecisionsError, t);
+    const hasWarning = !!partitionWarning || unreadable > 0 || failedDatabases.length > 0 || notKept.length > 0;
 
     const handleRestart = async () => {
         setRestarting(true);
@@ -80,7 +82,7 @@ export const KeystoreImportResultModal: React.FC<KeystoreImportResultModalProps>
         >
             <div
                 {...modalDrag.panelProps}
-                className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 max-w-md w-full mx-4 overflow-hidden animate-scale-in"
+                className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 max-w-md w-full mx-4 max-h-[84vh] overflow-y-auto animate-scale-in"
                 onClick={e => e.stopPropagation()}
             >
                 <div className="p-6">
@@ -106,6 +108,10 @@ export const KeystoreImportResultModal: React.FC<KeystoreImportResultModalProps>
                             <KeyRound size={16} className="mt-0.5 flex-shrink-0" />
                             <span>{t('settings.keystoreRekeyedPartitions', { count: rekeyed })}</span>
                         </div>
+                    )}
+
+                    {partitionWarning && (
+                        <p className="mb-3 text-sm break-words text-amber-800 dark:text-amber-200">{partitionWarning}</p>
                     )}
 
                     {failedDatabases.length > 0 && (

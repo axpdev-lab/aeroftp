@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "I Microsoft Store-versionen håndteres opstart af pakken (StartupTask).",
             "autostartStoreDisabledByUser": "Opstart er slået fra for AeroFTP i Windows. Aktivér det i Opgavehåndtering > Startapps, og åbn derefter Indstillinger igen.",
             "autostartStoreDisabledByPolicy": "Opstart er blokeret af en enhedspolitik (gruppepolitik). Kontakt administratoren.",
-            "fileAssociationIntegrationStore": "Filtyper registreres af Microsoft Store-pakken; skift standarder i Indstillinger > Apps > Standardapps."
+            "fileAssociationIntegrationStore": "Filtyper registreres af Microsoft Store-pakken; skift standarder i Indstillinger > Apps > Standardapps.",
+            "importFailed": "Importen mislykkedes",
+            "keystorePartitionNotRestored": "Kontodatabasen kunne ikke gendannes. Serverlisten fra sikkerhedskopien blev ikke anvendt."
         },
         "devtools": {
             "title": "AeroTools",

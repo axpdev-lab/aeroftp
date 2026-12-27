@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "În versiunea Microsoft Store, pornirea este gestionată de pachet (StartupTask).",
             "autostartStoreDisabledByUser": "Pornirea este dezactivată pentru AeroFTP în Windows. Activați-o în Manager de activități > Aplicații de pornire, apoi redeschideți Setări.",
             "autostartStoreDisabledByPolicy": "Pornirea este blocată de o politică a dispozitivului (politică de grup). Contactați administratorul.",
-            "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Setări > Aplicații > Aplicații implicite."
+            "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Setări > Aplicații > Aplicații implicite.",
+            "importFailed": "Importul a eșuat",
+            "keystorePartitionNotRestored": "Baza de date a conturilor nu a putut fi restaurată. Lista de servere din copia de rezervă nu a fost aplicată."
         },
         "devtools": {
             "title": "AeroTools",

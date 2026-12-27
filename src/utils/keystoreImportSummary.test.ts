@@ -16,6 +16,19 @@ const t = (key: string, params?: Record<string, string | number>) => {
 };
 
 describe('keystoreImportSummary', () => {
+    it('translates only the partition restore code and preserves any backend detail', () => {
+        const summary = (profileDecisionsError: string) => keystoreImportSummary(
+            { imported: 3, skipped: 0, profileDecisionsError }, null, t, { reviewed: false },
+        );
+        expect(summary('PARTITION_NOT_RESTORED').text).toBe(
+            'settings.keystoreImported(imported=3,skipped=0). settings.keystorePartitionNotRestored',
+        );
+        const warning = summary('PARTITION_NOT_RESTORED: details changed, failed to restore key_42');
+        expect(warning.type).toBe('info');
+        expect(warning.text).toContain('settings.keystorePartitionNotRestored details changed, failed to restore key_42.');
+        expect(summary('PARTITION_NOT_RESTORED_OTHER').text).toContain('settings.keystoreListMergeFailed(error=PARTITION_NOT_RESTORED_OTHER.)');
+    });
+
     it('reports a clean import as a success', () => {
         expect(keystoreImportSummary({ imported: 12, skipped: 1 }, null, t)).toEqual({
             type: 'success',

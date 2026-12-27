@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store संस्करण में स्वतः प्रारंभ का प्रबंधन पैकेज करता है (StartupTask)।",
             "autostartStoreDisabledByUser": "Windows में AeroFTP के लिए स्वतः प्रारंभ बंद है। इसे कार्य प्रबंधक > स्टार्टअप ऐप्स में चालू करें, फिर सेटिंग्स दोबारा खोलें।",
             "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
-            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।"
+            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।",
+            "importFailed": "आयात विफल रहा",
+            "keystorePartitionNotRestored": "खातों का डेटाबेस बहाल नहीं किया जा सका। बैकअप की सर्वर सूची लागू नहीं की गई।"
         },
         "devtools": {
             "title": "AeroTools",

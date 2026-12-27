@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "In der Microsoft Store-Version wird der Start vom Paket verwaltet (StartupTask).",
             "autostartStoreDisabledByUser": "Der Start ist für AeroFTP in Windows deaktiviert. Aktivieren Sie ihn in Task-Manager > Start-Apps und öffnen Sie dann die Einstellungen erneut.",
             "autostartStoreDisabledByPolicy": "Der Start wird durch eine Geräterichtlinie blockiert (Gruppenrichtlinie). Wenden Sie sich an Ihren Administrator.",
-            "fileAssociationIntegrationStore": "Dateitypen werden vom Microsoft Store-Paket registriert; ändern Sie die Standardeinstellungen unter Einstellungen > Apps > Standard-Apps."
+            "fileAssociationIntegrationStore": "Dateitypen werden vom Microsoft Store-Paket registriert; ändern Sie die Standardeinstellungen unter Einstellungen > Apps > Standard-Apps.",
+            "importFailed": "Import fehlgeschlagen",
+            "keystorePartitionNotRestored": "Die Kontodatenbank konnte nicht wiederhergestellt werden. Die Serverliste aus der Sicherung wurde nicht übernommen."
         },
         "devtools": {
             "title": "AeroTools",

@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Dalam binaan Microsoft Store, permulaan diurus oleh pakej (StartupTask).",
             "autostartStoreDisabledByUser": "Permulaan dimatikan untuk AeroFTP dalam Windows. Dayakan dalam Pengurus Tugas > Aplikasi permulaan, kemudian buka semula Tetapan.",
             "autostartStoreDisabledByPolicy": "Permulaan disekat oleh dasar peranti (dasar grup). Hubungi pentadbir anda.",
-            "fileAssociationIntegrationStore": "Jenis fail didaftarkan oleh pakej Microsoft Store; tukar lalai dalam Tetapan > Aplikasi > Aplikasi lalai."
+            "fileAssociationIntegrationStore": "Jenis fail didaftarkan oleh pakej Microsoft Store; tukar lalai dalam Tetapan > Aplikasi > Aplikasi lalai.",
+            "importFailed": "Import gagal",
+            "keystorePartitionNotRestored": "Pangkalan data akaun tidak dapat dipulihkan. Senarai pelayan daripada sandaran tidak digunakan."
         },
         "devtools": {
             "title": "AeroTools",

@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
             "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Verkefnastjóri > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
             "autostartStoreDisabledByPolicy": "Ræsingu er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
-            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit."
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit.",
+            "importFailed": "Innflutningur mistókst",
+            "keystorePartitionNotRestored": "Ekki tókst að endurheimta gagnagrunn notendareikninga. Listinn yfir netþjóna úr öryggisafritinu var ekki tekinn í notkun."
         },
         "devtools": {
             "title": "AeroTools",

@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "ในเวอร์ชัน Microsoft Store การเริ่มต้นจะถูกจัดการโดยแพคเกจ (StartupTask)",
             "autostartStoreDisabledByUser": "การเริ่มต้นถูกปิดสำหรับ AeroFTP ใน Windows โปรดเปิดใน ตัวจัดการงาน > แอปเริ่มต้น จากนั้นเปิดการตั้งค่าอีกครั้ง",
             "autostartStoreDisabledByPolicy": "การเริ่มต้นถูกบล็อกโดยนโยบายอุปกรณ์ (นโยบายกลุ่ม) โปรดติดต่อผู้ดูแลระบบของคุณ",
-            "fileAssociationIntegrationStore": "ชนิดไฟล์ได้รับการลงทะเบียนโดยแพคเกจ Microsoft Store; เปลี่ยนค่าเริ่มต้นใน การตั้งค่า > แอป > แอปเริ่มต้น"
+            "fileAssociationIntegrationStore": "ชนิดไฟล์ได้รับการลงทะเบียนโดยแพคเกจ Microsoft Store; เปลี่ยนค่าเริ่มต้นใน การตั้งค่า > แอป > แอปเริ่มต้น",
+            "importFailed": "นำเข้าไม่สำเร็จ",
+            "keystorePartitionNotRestored": "ไม่สามารถกู้คืนฐานข้อมูลบัญชีได้ จึงไม่ได้นำรายชื่อเซิร์ฟเวอร์จากข้อมูลสำรองมาใช้"
         },
         "devtools": {
             "title": "AeroTools",

@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Ve sestavení z Microsoft Store spouštění při startu spravuje balíček (StartupTask).",
             "autostartStoreDisabledByUser": "Spuštění při startu je pro AeroFTP ve Windows zakázáno. Povolte ho v Správce úloh > Aplikace při spuštění a pak znovu otevřete Nastavení.",
             "autostartStoreDisabledByPolicy": "Spuštění při startu je blokováno zásadami zařízení (zásady skupiny). Kontaktujte správce.",
-            "fileAssociationIntegrationStore": "Typy souborů jsou registrovány balíčkem Microsoft Store; výchozí aplikace změníte v Nastavení > Aplikace > Výchozí aplikace."
+            "fileAssociationIntegrationStore": "Typy souborů jsou registrovány balíčkem Microsoft Store; výchozí aplikace změníte v Nastavení > Aplikace > Výchozí aplikace.",
+            "importFailed": "Import se nezdařil",
+            "keystorePartitionNotRestored": "Databázi účtů se nepodařilo obnovit. Seznam serverů ze zálohy nebyl použit."
         },
         "devtools": {
             "title": "AeroTools",

@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store -versiossa käynnistyksen hallitsee paketti (StartupTask).",
             "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Tehtävienhallinta > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
             "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
-            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset."
+            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset.",
+            "importFailed": "Tuonti epäonnistui",
+            "keystorePartitionNotRestored": "Tilitietokantaa ei voitu palauttaa. Varmuuskopion palvelinluetteloa ei otettu käyttöön."
         },
         "devtools": {
             "title": "AeroTools",

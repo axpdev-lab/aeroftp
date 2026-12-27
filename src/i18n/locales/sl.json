@@ -1340,7 +1340,9 @@
             "autostartStoreDesc": "V različici Microsoft Store zagon upravlja paket (StartupTask).",
             "autostartStoreDisabledByUser": "Zagon je onemogočen za AeroFTP v sistemu Windows. Omogočite ga v Upravitelj opravil > Zagonske aplikacije, nato znova odprite Nastavitve.",
             "autostartStoreDisabledByPolicy": "Zagon je blokiran s pravilnikom naprave (pravilnik skupine). Obrnite se na skrbnika.",
-            "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Nastavitve > Aplikacije > Privzete aplikacije."
+            "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Nastavitve > Aplikacije > Privzete aplikacije.",
+            "importFailed": "Uvoz ni uspel",
+            "keystorePartitionNotRestored": "Podatkovne zbirke računov ni bilo mogoče obnoviti. Seznam strežnikov iz varnostne kopije ni bil uporabljen."
         },
         "devtools": {
             "title": "AeroTools",
