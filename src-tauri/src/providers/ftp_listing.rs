@@ -303,21 +303,24 @@ pub(crate) fn warn_unreadable_rows(listing: &Listing, context: &str) {
     }
 }
 
-/// Shape check for the leading token of a DOS-style listing row:
-/// `MM-DD-YY` or `MM-DD-YYYY`, all digits.
-pub(crate) fn is_dos_date(token: &str) -> bool {
-    let mut fields = token.split('-');
-    let valid = match (fields.next(), fields.next(), fields.next()) {
-        (Some(month), Some(day), Some(year)) => {
-            [month, day].iter().all(|f| f.len() == 2)
-                && (year.len() == 2 || year.len() == 4)
-                && [month, day, year]
-                    .iter()
-                    .all(|f| f.bytes().all(|b| b.is_ascii_digit()))
-        }
-        _ => false,
+/// The leading date of a DOS-style listing row as `(year, month, day)` text:
+/// `MM-DD-YY`, `MM-DD-YYYY`, or the `YYYY-MM-DD` some Windows servers write.
+/// Only the shape is checked, all digits.
+fn dos_date_fields(token: &str) -> Option<(&str, &str, &str)> {
+    let fields: Vec<&str> = token.split('-').collect();
+    let (year, month, day) = match fields[..] {
+        [year, month, day] if year.len() == 4 => (year, month, day),
+        [month, day, year] if year.len() == 2 || year.len() == 4 => (year, month, day),
+        _ => return None,
     };
-    valid && fields.next().is_none()
+    let digits = |f: &str| f.bytes().all(|b| b.is_ascii_digit());
+    (month.len() == 2 && day.len() == 2 && [year, month, day].into_iter().all(digits))
+        .then_some((year, month, day))
+}
+
+/// Whether a listing row opens with the date of a DOS-style row.
+pub(crate) fn is_dos_date(token: &str) -> bool {
+    dos_date_fields(token).is_some()
 }
 
 pub(crate) fn join_remote_path(base_path: &str, name: &str) -> String {
@@ -439,8 +442,8 @@ pub(crate) fn parse_dos_listing(line: &str, base_path: &str) -> Option<RemoteEnt
         return None;
     }
 
-    // A DOS row always opens with a `MM-DD-YY[YY]` date. Requiring the
-    // shape keeps this parser from resurrecting a Unix line that
+    // A DOS row always opens with a `MM-DD-YY[YY]` or `YYYY-MM-DD` date.
+    // Requiring the shape keeps this parser from resurrecting a Unix line that
     // parse_unix_listing already rejected (e.g. the "." / ".." rows that
     // `LIST -a` adds): a Unix permissions field never looks like a date.
     if !is_dos_date(parts[0]) {
@@ -566,12 +569,11 @@ fn unix_list_date(
 }
 
 /// The DOS date and time: `09-24-26  07:41PM` (also a 4-digit year and a
-/// 24-hour time). A 2-digit year below 70 is in the 2000s, as IIS means it.
+/// 24-hour time, or the year first). A 2-digit year below 70 is in the 2000s,
+/// as IIS means it.
 fn dos_list_date(date: &str, time: &str) -> Option<String> {
-    let mut fields = date.split('-');
-    let month: u32 = fields.next()?.parse().ok()?;
-    let day: u32 = fields.next()?.parse().ok()?;
-    let year_field = fields.next()?;
+    let (year_field, month, day) = dos_date_fields(date)?;
+    let (month, day): (u32, u32) = (month.parse().ok()?, day.parse().ok()?);
     let year: i32 = year_field.parse().ok()?;
     let year = match (year_field.len(), year) {
         (2, y) if y < 70 => 2000 + y,
@@ -1206,6 +1208,47 @@ mod tests {
             dos("01-01-26  13:05PM       12345 f.txt").as_deref(),
             Some("01-01-26 13:05PM")
         );
+    }
+
+    /// Some Windows servers write the year first. Their rows went to the Unix
+    /// parser, and a folder listed that way was refused as unreadable.
+    #[test]
+    fn a_dos_listing_with_the_year_first_is_read_whole() {
+        let listing = read_listing(
+            [
+                "2026-09-24  19:41       <DIR>          my folder",
+                "2026-09-24  07:41               12345 a file with many words in it.txt",
+                "2026-09-24  07:41       <DIR>          ..",
+            ],
+            "/pub",
+        );
+        assert_eq!(listing.unreadable, 0, "{:?}", listing.first_unreadable);
+        let rows: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.is_dir, e.size, e.modified.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("/pub/my folder", true, 0, Some("2026-09-24 19:41")),
+                (
+                    "/pub/a file with many words in it.txt",
+                    false,
+                    12345,
+                    Some("2026-09-24 07:41")
+                ),
+            ]
+        );
+        for not_a_date in [
+            "2026-9-24",
+            "20260924",
+            "2026-09-24T07",
+            "2026-09-2024",
+            "-rw-r--r--",
+        ] {
+            assert!(!is_dos_date(not_a_date), "{not_a_date}");
+        }
     }
 
     /// A `LIST` time is the server's local time with no zone. Read as UTC and
