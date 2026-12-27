@@ -21,7 +21,7 @@ The complete change record, one row per change with its pull request, is in the 
 - **Queued transfers go to the account that has their saved server.** Those of a quick connection must be started again. Going back to 4.2.9 does not show the queue of 4.3.0 (#1796).
 - **With several accounts, AeroCloud may be paused after the update.** Sign in to the account that set it up and press **Resume** (#1792).
 - **Symbolic links to files on SFTP and SCP may be transferred once more,** because they now have the date of the file they point to (#1805).
-- **For scripts:** the MCP storage quota tool answers `null`, no longer `0`, for a limit the server does not report (#1796). `aeroftp-cli agent` with only an API key in the environment and no saved default model needs `--model` (#1793). `profile-convert-mode` for Dosya, FileLu and Filen asks for the new credential (#1772).
+- **For scripts:** the MCP storage quota tool answers `null`, no longer `0`, for a limit the server does not report (#1796). Pass `--model` to `aeroftp-cli agent`: with no saved default it runs only when the provider lists a single model, or on the free router of Kilo (#1793). `profile-convert-mode` for Dosya, FileLu and Filen asks for the new credential (#1772).
 
 #### What changes for you
 
@@ -47,9 +47,9 @@ The complete change record, one row per change with its pull request, is in the 
 
 - **`put -r --partial` resumes each file,** and only from the same version of it (#1804).
 - **`get` and `put` take a file whose name contains `*` or `?`** when it exists with exactly that name. Only the last part of a path is a pattern (#1805).
-- **A two-way `sync` retry sends a cut file again** instead of downloading it over the original. Downloads with `--inplace` are not covered: they write on the file itself. `aerocloud pair sync` ends with exit code 4 when a pair was paused or moved meanwhile, or ended with an error (#1789, #1805).
+- **A two-way `sync` retry sends a cut file again** instead of downloading it over the original. Downloads with `--inplace` are not covered: they write on the file itself. `aerocloud pair sync` ends with exit code 4 when a pair ended with an error; a pause during the run can hold back a deletion without changing the code (#1789, #1805).
 - **`check --checksum`, `reconcile --checksum` and MCP `aeroftp_check_tree` say how many files they could compare only by size** (#1805).
-- **`aeroftp-cli agent` uses the default model saved in the app,** and its tools with Ollama, Gemini, Claude and OpenAI-compatible providers. `tools_refused` in the JSON output says when a model has none (#1793, #1794).
+- **`aeroftp-cli agent` uses the default model saved in the app,** and its tools with Ollama, Gemini, Claude and OpenAI-compatible providers. With Ollama, `tools_refused` in the JSON output says that the model has none and answered without them (#1793, #1794).
 - **`cleanup` and `dedupe` count as failed what they could not do,** and the MCP `aeroftp_dedupe` tool counts under `skipped` the files left out for their size (#1794).
 - **New in JSON:** `quota_known` in `df` and `about`, `profileNames` in `checkpoints list`. `aerocloud pair add --profile` takes the id of a profile (#1784, #1792, #1796).
 
