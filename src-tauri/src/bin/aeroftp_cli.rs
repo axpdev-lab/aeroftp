@@ -37252,6 +37252,19 @@ async fn cmd_serve_http(
 /// Maximum upload size for WebDAV PUT (512 MB).
 const WEBDAV_MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
+/// The `getlastmodified` of a provider's date, in the HTTP form (RFC 1123,
+/// GMT) RFC 4918 wants. One entry with another form is enough for the WebDAV
+/// client of Windows to refuse the whole folder of a mounted drive
+/// (ERROR_INVALID_PARAMETER), and it accepts one with no date: `None`, so no
+/// property, when the date is not an instant (an FTP `LIST` date has no zone)
+/// or its year does not fit in the four digits of the form.
+fn webdav_last_modified(reported: &str) -> Option<String> {
+    let at = ftp_client_gui_lib::parse_remote_datetime(reported)?;
+    (0..=9999)
+        .contains(&chrono::Datelike::year(&at))
+        .then(|| at.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+}
+
 fn webdav_xml_entry(href: &str, entry: &RemoteEntry) -> String {
     let mut props = String::new();
     if entry.is_dir {
@@ -37267,10 +37280,9 @@ fn webdav_xml_entry(href: &str, entry: &RemoteEntry) -> String {
         "<D:displayname>{}</D:displayname>",
         escape_html(&entry.name)
     ));
-    if let Some(ref modified) = entry.modified {
+    if let Some(modified) = entry.modified.as_deref().and_then(webdav_last_modified) {
         props.push_str(&format!(
-            "<D:getlastmodified>{}</D:getlastmodified>",
-            escape_html(modified)
+            "<D:getlastmodified>{modified}</D:getlastmodified>"
         ));
     }
     if !entry.is_dir {
@@ -106156,18 +106168,13 @@ mod tests {
         assert!(read_batch_script("CONNECT share\n").is_err());
     }
 
-    /// The end-to-end the gap was about: a folder served over WebDAV with the
-    /// same routes `serve webdav` answers, driven by AeroFTP's own WebDAV
-    /// client. Each verb lands in the folder, and nothing reaches outside it.
-    #[tokio::test]
-    async fn serve_webdav_of_a_local_folder_works_with_the_aeroftp_webdav_client() {
-        let cli = test_cli();
-        let served = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir().unwrap();
-        std::fs::write(served.path().join("hello.txt"), b"hello served").unwrap();
-
-        let (config, base_path) =
-            url_to_provider_config(served.path().to_str().unwrap(), &cli).unwrap();
+    /// `folder` behind the routes `serve webdav` and a Windows mount answer
+    /// with, on a free local port.
+    async fn serve_local_folder_as_webdav(
+        folder: &Path,
+        cli: &Cli,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let (config, base_path) = url_to_provider_config(folder.to_str().unwrap(), cli).unwrap();
         let mut local = ProviderFactory::create(&config).unwrap();
         local.connect().await.unwrap();
         let state = ServeHttpState {
@@ -106183,6 +106190,20 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, webdav_app(state)).await;
         });
+        (port, server)
+    }
+
+    /// The end-to-end the gap was about: a folder served over WebDAV with the
+    /// same routes `serve webdav` answers, driven by AeroFTP's own WebDAV
+    /// client. Each verb lands in the folder, and nothing reaches outside it.
+    #[tokio::test]
+    async fn serve_webdav_of_a_local_folder_works_with_the_aeroftp_webdav_client() {
+        let cli = test_cli();
+        let served = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(served.path().join("hello.txt"), b"hello served").unwrap();
+
+        let (port, server) = serve_local_folder_as_webdav(served.path(), &cli).await;
 
         let (client_config, _) =
             url_to_provider_config(&format!("webdav://tester:x@127.0.0.1:{port}/"), &cli).unwrap();
@@ -106229,6 +106250,50 @@ mod tests {
         // `..` in a served path stays inside the folder.
         let escape = client.download_to_bytes("/../../etc/hostname").await;
         assert!(escape.is_err(), "{escape:?}");
+
+        let _ = client.disconnect().await;
+        server.abort();
+    }
+
+    /// The served date has whole seconds, a local file has a fraction: a sync
+    /// still reads the two as the same time, also with no tolerance, and a
+    /// GET or HEAD names no other date.
+    #[tokio::test]
+    async fn a_file_served_over_webdav_keeps_its_time_for_a_sync() {
+        let cli = test_cli();
+        let served = tempfile::tempdir().unwrap();
+        let file = served.path().join("dated.txt");
+        std::fs::write(&file, b"dated").unwrap();
+        // 2026-12-17T19:16:34.9Z
+        filetime::set_file_mtime(
+            &file,
+            filetime::FileTime::from_unix_time(1_797_534_994, 900_000_000),
+        )
+        .unwrap();
+        let local = sync_local_mtime(&std::fs::metadata(&file).unwrap()).unwrap();
+        assert_eq!(local, "2026-12-17T19:16:34", "the fixture has its date");
+
+        let (port, server) = serve_local_folder_as_webdav(served.path(), &cli).await;
+        let (client_config, _) =
+            url_to_provider_config(&format!("webdav://tester:x@127.0.0.1:{port}/"), &cli).unwrap();
+        let mut client = ProviderFactory::create(&client_config).unwrap();
+        client.connect().await.unwrap();
+        let listed = client.list("/").await.unwrap();
+        assert_eq!(listed.len(), 1, "the server lists the fixture");
+        let remote = listed[0].modified.as_deref();
+        assert_eq!(remote, Some("Thu, 17 Dec 2026 19:16:34 GMT"));
+        assert_eq!(
+            ModifyWindow::Seconds { secs: 0 }.order_text(Some(&local), remote),
+            Some(std::cmp::Ordering::Equal)
+        );
+
+        let http = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/dated.txt");
+        for request in [http.get(&url), http.head(&url)] {
+            let answer = request.send().await.unwrap();
+            assert!(answer.status().is_success(), "{}", answer.status());
+            assert_eq!(answer.headers().get("last-modified"), None);
+        }
 
         let _ = client.disconnect().await;
         server.abort();
@@ -108004,14 +108069,55 @@ mod tests {
     #[test]
     fn test_webdav_xml_entry_file() {
         let mut entry = RemoteEntry::file("test.txt".to_string(), "/test.txt".to_string(), 1234);
-        entry.modified = Some("2026-04-03".to_string());
+        entry.modified = Some("2026-04-03 10:20:30Z".to_string());
         entry.mime_type = Some("text/plain".to_string());
         let xml = webdav_xml_entry("/test.txt", &entry);
         assert!(xml.contains("<D:href>/test.txt</D:href>"));
         assert!(xml.contains("<D:resourcetype/>"));
         assert!(xml.contains("<D:getcontentlength>1234</D:getcontentlength>"));
         assert!(xml.contains("<D:displayname>test.txt</D:displayname>"));
-        assert!(xml.contains("<D:getlastmodified>2026-04-03</D:getlastmodified>"));
+        assert!(
+            xml.contains("<D:getlastmodified>Fri, 03 Apr 2026 10:20:30 GMT</D:getlastmodified>"),
+            "{xml}"
+        );
+    }
+
+    /// RFC 4918 wants the date of HTTP (RFC 1123, GMT), whatever shape the
+    /// provider reports: the WebDAV client of Windows reads no other.
+    #[test]
+    fn webdav_xml_entry_writes_every_provider_date_in_the_http_form() {
+        const HTTP: &str = "Thu, 17 Dec 2026 19:16:34 GMT";
+        for (reported, expected) in [
+            // A local folder, SFTP, MLSD, an API with an offset, WebDAV.
+            ("2026-12-17T19:16:34.197323500+00:00", Some(HTTP)),
+            ("2026-12-17T20:16:34.999+01:00", Some(HTTP)),
+            ("2026-12-17T19:16:34Z", Some(HTTP)),
+            ("2026-12-17 19:16:34Z", Some(HTTP)),
+            ("2026-12-17 19:16:34", Some(HTTP)),
+            ("Thu, 17 Dec 2026 19:16:34 GMT", Some(HTTP)),
+            ("Thu, 17 Dec 2026 20:16:34 +0100", Some(HTTP)),
+            // An FTP `LIST` date is server-local with no zone: not an instant.
+            ("2026-12-17 19:16", None),
+            ("2026-12-17", None),
+            ("yesterday <&>", None),
+            ("", None),
+            // An unset time, which Windows reads, and a year of five digits,
+            // which the form cannot hold.
+            (
+                "0001-01-01T00:00:00Z",
+                Some("Mon, 01 Jan 0001 00:00:00 GMT"),
+            ),
+            ("+12026-12-17T19:16:34Z", None),
+        ] {
+            let mut entry = RemoteEntry::file("a.txt".to_string(), "/a.txt".to_string(), 1);
+            entry.modified = Some(reported.to_string());
+            let xml = webdav_xml_entry("/a.txt", &entry);
+            let written = xml
+                .split_once("<D:getlastmodified>")
+                .and_then(|(_, rest)| rest.split_once("</D:getlastmodified>"))
+                .map(|(date, _)| date);
+            assert_eq!(written, expected, "provider date {reported:?}");
+        }
     }
 
     #[test]
