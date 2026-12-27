@@ -1706,11 +1706,7 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        let ftp = matches!(
-            self.inner.provider_type(),
-            ProviderType::Ftp | ProviderType::Ftps
-        );
-        self.list_counting(path, ftp).await.map(|(out, _, _)| out)
+        self.list_counting(path, true).await.map(|(out, _, _)| out)
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -5558,7 +5554,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn aerocrypt_keys() -> OverlayKeys {
+    pub(crate) fn aerocrypt_keys() -> OverlayKeys {
         // Test fixture: always per-vault (default salt is an opt-in user choice).
         let salt = overlay::random_salt_v3();
         let tmp = OverlayConfig::v3_bootstrap(salt);
