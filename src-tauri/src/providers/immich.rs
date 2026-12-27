@@ -755,7 +755,9 @@ impl ImmichProvider {
                 let results = add_resp
                     .json::<Vec<serde_json::Value>>()
                     .await
-                    .map_err(|_| ProviderError::ParseError("Invalid Immich album result".into()))?;
+                    .map_http_err(|_| {
+                        ProviderError::ParseError("Invalid Immich album result".into())
+                    })?;
                 // `duplicate` is Immich's word for a photo the album holds already.
                 if !results.iter().any(|r| {
                     r["id"] == upload_result.id
