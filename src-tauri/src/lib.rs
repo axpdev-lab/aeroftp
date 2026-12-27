@@ -51504,6 +51504,47 @@ mod sync_backup_archive_local_tests {
         assert_eq!(std::fs::read(kept).unwrap(), b"abcdef");
     }
 
+    /// A run that used the snapshot of an earlier one, and whose local file is
+    /// removed before Resume: there is nothing left to back up, and the receipt
+    /// of that run still verifies under its own stamp (r5063476462).
+    #[tokio::test]
+    async fn a_reused_snapshot_verifies_on_resume_after_the_file_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        std::fs::write(&file, b"abcdef").unwrap();
+        let seen = crate::providers::seen_local::SeenLocalParam {
+            size: Some(6),
+            server_newer: true,
+            ..Default::default()
+        };
+        let archive = |stamp: &str| {
+            super::sync_backup_archive_local_inner(
+                crate::sync_run_lease::admit(None).unwrap(),
+                root.path().to_string_lossy().into_owned(),
+                ".aeroftp-versions".into(),
+                stamp.into(),
+                "a.txt".into(),
+                Some(seen.clone()),
+            )
+        };
+        let (first, second) = ("20260925T070000Z", "20260925T070001Z");
+        let kept = archive(first).await.unwrap().unwrap();
+        let receipt = archive(second).await.unwrap().unwrap();
+        assert_eq!(receipt, kept, "the snapshot is used again");
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(archive(second).await.unwrap(), None);
+        assert!(crate::sync_backup::archive_receipt_matches(
+            &root.path().to_string_lossy(),
+            &crate::sync_backup::BackupDir::parse(".aeroftp-versions").unwrap(),
+            second,
+            "a.txt",
+            &receipt,
+            true,
+        ));
+        assert!(super::local_sync_receipt_is_file(&receipt).await.unwrap());
+    }
+
     /// The disk may have no hard links (FAT): the copy has the date of the file,
     /// and never takes the place of an earlier backup.
     #[test]
