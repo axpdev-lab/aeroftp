@@ -457,12 +457,17 @@ impl MessageVerificationExt for Message<'_> {
         match self {
             Message::Signed { reader, .. } => {
                 let max_signatures = profile.max_number_of_message_signatures();
-                let signature_count = reader.num_signatures().min(max_signatures);
+                let signature_count = reader
+                    .num_signatures()
+                    .map_err(|_| MessageProcessingError::NotFullyRead)?
+                    .min(max_signatures);
 
                 let verification_results: Result<Vec<_>, _> = (0..signature_count)
                     .map(|index| {
                         let signature = reader
                             .signature(index)
+                            .ok()
+                            .flatten()
                             .ok_or(MessageProcessingError::NotFullyRead)?;
                         Ok(SignatureVerificationResult::create_by_verifying(
                             date,

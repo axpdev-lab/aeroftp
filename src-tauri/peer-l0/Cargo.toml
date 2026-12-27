@@ -33,7 +33,7 @@ path = "src/main.rs"
 # backend now lives in the `pkarr` crate and is wired in via `Builder::add_discovery`
 # (see endpoint.rs `apply_discovery`). The iroh 0.92 -> 1.0 bump clears the 6 Dependabot
 # advisories that iroh 0.92 pinned via hickory-proto (x4) and lru (x2).
-iroh = "1.0"
+iroh = "1.7"
 iroh-blobs = "0.103"
 iroh-docs = "0.101"
 iroh-gossip = "0.101"

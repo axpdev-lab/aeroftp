@@ -896,6 +896,7 @@ where
                     session_key_bytes,
                     symmetric_key_algorithm,
                     &encryption_key.public_key,
+                    false,
                 )
                 .map_err(EncryptionError::PkeskEncryption)?
             }
@@ -904,6 +905,7 @@ where
                     &mut rng,
                     session_key_bytes,
                     &encryption_key.public_key,
+                    false,
                 )
                 .map_err(EncryptionError::PkeskEncryption)?
             }

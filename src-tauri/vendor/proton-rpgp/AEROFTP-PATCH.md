@@ -40,7 +40,23 @@ The post-quantum algorithms become an opt-in `pqc` feature, off by default:
   generate or validate post-quantum keys (one and seven tests) run only with
   `pqc`.
 
-Nothing else differs. With `--features pqc` the crate is upstream 0.9.0.
+The crate also builds on `pgp` 0.22.1 instead of 0.21, which upstream 0.9.0
+still requires, for the rpgp advisories fixed in 0.22.0 and 0.22.1 (among them
+the panics GHSA-26rx-488v-vr84 and GHSA-cr9q-g3mm-67hg, the signature pairing
+of GHSA-4xfx-g5j7-c4cg and the Ed25519 check of GHSA-r837-m2rv-r252). The call
+sites that rpgp 0.22 changed:
+
+- `src/types.rs`, `src/signature/core.rs`: `Lifetime` holds the seconds itself
+  and converts to `ExpirationDuration`, zero still meaning no expiration.
+- `src/signature.rs`, `src/key/selection.rs`: an expiration of `None` seconds
+  is what zero was, so the signature or key does not expire.
+- `src/encrypt.rs`: the recipient stays named in the message
+  (`anonymous: false`), as before.
+- `src/signature/message.rs`: a reader left in its error state is reported as
+  not fully read.
+- `src/profile/s2k.rs`: an AEAD mode without a nonce size yields an empty nonce.
+
+Nothing else differs.
 
 ## What AeroFTP loses
 
@@ -52,7 +68,8 @@ data.
 
 ## Verification
 
-On 2026-10-16, in a standalone copy with the upstream integration tests and
+On 2026-10-16 with rpgp 0.21, and again on 2026-12-27 with rpgp 0.22.1 (the
+first case only), in a standalone copy with the upstream integration tests and
 test data and the package's own `Cargo.lock` (`cargo test --locked`):
 
 - without `pqc`: every test passes except the two post-quantum integration
@@ -67,7 +84,7 @@ signature belongs to another key.
 
 ## Removal condition
 
-A released `proton-rpgp` whose dependency graph resolves next to `ml-kem` 0.3,
+A released `proton-rpgp` on rpgp 0.22.1 or newer whose dependency graph resolves next to `ml-kem` 0.3,
 which needs rpgp's move to `ml-kem` 0.3 (rpgp/rpgp#573, announced in
 rpgp/rpgp#855). Then delete this directory and the `[patch.crates-io]` entry
 and keep `proton-crypto-account` on the registry version. No upstream report
