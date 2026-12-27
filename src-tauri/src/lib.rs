@@ -12121,6 +12121,59 @@ mod linux_acl {
         }
     }
 
+    /// The names of the extended attributes of `file`, none where its file
+    /// system keeps none.
+    fn names(file: &std::fs::File) -> std::io::Result<Vec<std::ffi::CString>> {
+        loop {
+            // SAFETY: `file` owns the descriptor; a null buffer of size 0 asks
+            // only for the size.
+            let size = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+            let mut list = vec![0u8; usize::try_from(size).unwrap_or(0)];
+            let read = if size <= 0 {
+                size
+            } else {
+                // SAFETY: as above, with a writable buffer of `list.len()` bytes.
+                unsafe { libc::flistxattr(file.as_raw_fd(), list.as_mut_ptr().cast(), list.len()) }
+            };
+            let Ok(read) = usize::try_from(read) else {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    // Grown since its size was read: asked again.
+                    Some(libc::ERANGE) => continue,
+                    Some(libc::EOPNOTSUPP) => return Ok(Vec::new()),
+                    _ => return Err(error),
+                }
+            };
+            return Ok(list[..read]
+                .split_inclusive(|byte| *byte == 0)
+                .filter_map(|name| CStr::from_bytes_with_nul(name).ok())
+                .map(CStr::to_owned)
+                .collect());
+        }
+    }
+
+    /// Gives the copy `target` the attributes users and programs put on
+    /// `source`, and its access list or none. The mode is set after it: with a
+    /// list it is what holds the mask. A volume that keeps none takes none.
+    pub(super) fn take_from_file(
+        target: &std::fs::File,
+        source: &std::fs::File,
+    ) -> std::io::Result<()> {
+        let give = |name: &CStr, value: Option<&[u8]>| match put(target, name, value) {
+            Err(e) if e.raw_os_error() != Some(libc::EOPNOTSUPP) => Err(e),
+            _ => Ok(()),
+        };
+        for name in names(source)? {
+            if name.to_bytes().starts_with(b"user.") {
+                // One removed meanwhile is not given.
+                if let Some(value) = get(source, &name)? {
+                    give(&name, Some(&value))?;
+                }
+            }
+        }
+        give(ACCESS, get(source, ACCESS)?.as_deref())
+    }
+
     /// Gives `target`, a file or a folder of a move's copy, what a new one
     /// made next to `probe_at` has there, read from a probe made there and
     /// removed at once: a file its access list, made as the copy makes its
@@ -29023,7 +29076,8 @@ fn is_a_regular_file(path: &std::path::Path) -> bool {
 /// Copy `from` to the new backup `to`, never over an earlier one. It keeps
 /// what the move to the backup folder kept beside the bytes, as the platform
 /// copy does ([`copy_file_cancellable`]): the extended attributes and the
-/// access list on macOS, the streams and the access list on Windows.
+/// access list on macOS, the streams and the access list on Windows. On Linux,
+/// where that copy takes the bytes and the mode only, they are given here.
 #[cfg(not(windows))]
 fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     let failed = |e: sync::IpcError| {
@@ -29045,13 +29099,39 @@ fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Resul
         if std::io::copy(&mut source, &mut copy)? != meta.len() {
             return Err(std::io::Error::other("File changed during backup"));
         }
-        copy.sync_all()?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: both descriptors are open for the call, and it needs no state.
+            if unsafe {
+                libc::fcopyfile(
+                    source.as_raw_fd(),
+                    copy.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    libc::COPYFILE_XATTR,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        linux_acl::take_from_file(&copy, &source)?;
         copy.set_modified(meta.modified()?)?;
         #[cfg(target_os = "macos")]
-        macos_acl::restore(&copy, inherited)?;
+        {
+            let folder = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let permissions = macos_copy_permissions(&source, folder, meta.permissions());
+            secure_macos_copy(&source, &copy, inherited, &permissions)?;
+            copy.sync_all()?;
+            stamp_macos_copy(&source, &copy)
+        }
         #[cfg(not(target_os = "macos"))]
-        let () = inherited;
-        copy.set_permissions(meta.permissions())
+        {
+            let () = inherited;
+            copy.set_permissions(meta.permissions())?;
+            copy.sync_all()
+        }
     })();
     drop(copy);
     if result.is_err() {
@@ -51506,7 +51586,78 @@ mod sync_backup_archive_local_tests {
         assert_ne!(access(&root.path().join("made.txt")), access(&file));
     }
 
-    /// The same for the extended attributes, a resource fork among them.
+    /// The same for the attributes and the access list on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_attributes_and_access() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        // The owner writes, one more user reads.
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, may, who) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 4, 12345),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(may.to_le_bytes());
+            list.extend(who.to_le_bytes());
+        }
+        let given: [(&std::ffi::CStr, &[u8]); 2] = [
+            (c"user.aeroftp.note", b"kept"),
+            (c"system.posix_acl_access", &list),
+        ];
+        let live = std::fs::File::open(&file).unwrap();
+        for (name, value) in given {
+            // SAFETY: an open descriptor, a NUL-terminated name and a buffer
+            // of the length given.
+            let set = unsafe {
+                libc::fsetxattr(
+                    live.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            assert_eq!(set, 0, "{name:?}: {}", std::io::Error::last_os_error());
+        }
+        // Read-only, as a file nobody may write can have attributes too.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+
+        super::keep_in_place(&file, &kept).unwrap();
+        let read = |path: &std::path::Path, name: &std::ffi::CStr| {
+            let open = std::fs::File::open(path).unwrap();
+            let mut value = vec![0u8; 256];
+            // SAFETY: as above, with a writable buffer.
+            let size = unsafe {
+                libc::fgetxattr(
+                    open.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            assert!(size > 0, "{name:?}: {}", std::io::Error::last_os_error());
+            value.truncate(size as usize);
+            value
+        };
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        for (name, _) in given {
+            assert_eq!(read(&kept, name), read(&file, name), "{name:?}");
+        }
+        let of = |path| std::fs::metadata(path).unwrap();
+        assert_eq!(of(&kept).permissions(), of(&file).permissions());
+        assert_eq!(of(&kept).modified().unwrap(), of(&file).modified().unwrap());
+    }
+
+    /// The same for the extended attributes, a resource fork among them, also on
+    /// a volume that cannot publish without replacing (exFAT, FAT).
     #[cfg(target_os = "macos")]
     #[test]
     fn the_backup_of_a_file_that_stays_has_its_extended_attributes() {
@@ -51530,10 +51681,16 @@ mod sync_backup_archive_local_tests {
                 .unwrap();
             assert!(set.success());
         }
-        super::keep_in_place(&file, &kept).unwrap();
-        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
-        for name in ["com.example.note", "com.apple.ResourceFork"] {
-            assert_eq!(xattr(&["-p", name], &kept), "kept", "{name}");
+        for neither in [false, true] {
+            super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(neither));
+            let saved = super::keep_in_place(&file, &kept);
+            super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(false));
+            saved.unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+            for name in ["com.example.note", "com.apple.ResourceFork"] {
+                assert_eq!(xattr(&["-p", name], &kept), "kept", "{name}, {neither}");
+            }
+            std::fs::remove_file(&kept).unwrap();
         }
     }
 
