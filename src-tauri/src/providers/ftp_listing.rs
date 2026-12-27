@@ -6,10 +6,8 @@
 //! file panel all still reach. Each carried its own copy of this parser and the
 //! copies had drifted apart, so a defect fixed in one stayed open in the other.
 //!
-//! Everything here is pure: a line of text and a base path in, an entry out.
-//! No I/O, no connection, no `self`. That is not tidiness, it is the only way
-//! to test the cases a live server cannot be made to produce on demand: DOS
-//! listings, rows with missing columns, servers without MLSD.
+//! Parsing rows is independent of the connection. Listing::entries_for
+//! applies the caller's completeness requirement and reports warnings.
 //!
 //! The three formats are one question with three grammars, so they live
 //! together: `LIST` in its Unix and DOS dialects, and RFC 3659 `MLSD`.
@@ -748,7 +746,8 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
 fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProblem> {
     // With no facts, the initial separator is followed by a legal filename,
     // even if that name resembles a LIST heading.
-    if !(line.starts_with([' ', '\t']) && line.len() > 1) && is_listing_header(line) {
+    let without_facts = line.starts_with([' ', '\t']) && line.len() > 1;
+    if !without_facts && is_listing_header(line) {
         return Err(LineProblem::NotARow);
     }
     // Some servers use a tab in place of the single RFC 3659 space.

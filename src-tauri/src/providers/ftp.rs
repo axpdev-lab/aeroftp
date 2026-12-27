@@ -13453,7 +13453,9 @@ pub(crate) mod walk_scope_tests {
     }
 
     /// A connected provider on a [`serve_tree`] server, and its DELE/RMD log.
-    async fn provider_on_tree(listings: Listings) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn provider_on_tree(
+        listings: Listings,
+    ) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
         provider_on_tree_with_restore_mode(listings, FindFailureMode::Reply421).await
     }
 

@@ -52152,6 +52152,28 @@ mod legacy_ftp_walk_tests {
         session
     }
 
+    #[tokio::test]
+    async fn a_partial_legacy_listing_can_be_shown_but_cannot_plan_a_delete() {
+        let mut session = session_on(&[("/", &["x/"]), ("/x", &["visible\r\nbroken"])]).await;
+        session.change_dir("/x").await.unwrap();
+        let warnings = crate::providers::CallWarnings::default();
+        let files = warnings
+            .scope(session.list_files_for_display())
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "visible");
+        assert_eq!(warnings.take().len(), 1);
+        assert!(session.list_files().await.is_err());
+        session.change_dir("/").await.unwrap();
+        assert!(
+            collect_ftp_delete_tree(&mut session, "/x", &mut |_, _, _| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(session.current_path(), "/");
+    }
+
     fn keys<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut keys: Vec<String> = paths
             .into_iter()

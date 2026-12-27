@@ -694,6 +694,7 @@ impl CryptOverlayProvider {
     async fn list_counting(
         &mut self,
         path: &str,
+        display: bool,
     ) -> Result<(Vec<RemoteEntry>, usize, usize), ProviderError> {
         self.settle_scope_alias().await?;
         let enc_path = if path.is_empty() || path == "." {
@@ -701,7 +702,11 @@ impl CryptOverlayProvider {
         } else {
             self.map(path, true, AccessKind::Read)?
         };
-        let raw = self.inner.list(&enc_path).await?;
+        let raw = if display {
+            self.inner.list_for_display(&enc_path).await?
+        } else {
+            self.inner.list(&enc_path).await?
+        };
         let mut out = Vec::with_capacity(raw.len());
         let (mut encrypted_rows, mut decrypted_rows) = (0usize, 0usize);
         for entry in raw {
@@ -748,7 +753,7 @@ impl CryptOverlayProvider {
         } else {
             self.bound_scope.clone()
         };
-        let (_, rows, decrypted_rows) = self.list_counting(&folder).await.ok()?;
+        let (_, rows, decrypted_rows) = self.list_counting(&folder, false).await.ok()?;
         UndecryptedEntries::from_counts(rows, decrypted_rows)
     }
 
@@ -1697,7 +1702,15 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.list_counting(path).await.map(|(out, _, _)| out)
+        self.list_counting(path, false).await.map(|(out, _, _)| out)
+    }
+
+    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        let ftp = matches!(
+            self.inner.provider_type(),
+            ProviderType::Ftp | ProviderType::Ftps
+        );
+        self.list_counting(path, ftp).await.map(|(out, _, _)| out)
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -7657,6 +7670,20 @@ pub(crate) mod tests {
         );
         assert!(names.contains(&"AeroCryptTest"), "anchor must be visible");
         // the outside file's parent dir is sibling_plain, but when listing root we see the dirs
+    }
+
+    #[tokio::test]
+    async fn a_partial_ftp_listing_through_the_overlay_is_for_display_only() {
+        use crate::providers::ftp::walk_scope_tests::provider_on_tree;
+        // The extra line on the wire is not a second readable file.
+        let (ftp, _) = provider_on_tree(&[("/", &["visible\r\nbroken"])]).await;
+        let mut overlay = CryptOverlayProvider::new(Box::new(ftp), aerocrypt_keys(), "/Vault");
+        assert!(overlay.list("/").await.is_err());
+        let warnings = crate::providers::CallWarnings::default();
+        let shown = warnings.scope(overlay.list_for_display("/")).await.unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "visible");
+        assert_eq!(warnings.take().len(), 1);
     }
 
     /// When listing the parent of the anchor, the anchor folder's own plaintext
