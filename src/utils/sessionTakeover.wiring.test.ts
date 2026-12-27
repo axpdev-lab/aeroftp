@@ -133,6 +133,7 @@ describe('a tab switch from a live tab that is cancelled or fails leaves nothing
             connectScope: { assert: () => { if (opts.scopeCancelled) throw CANCELLED; } },
             isListingCancelled: () => !!opts.listingCancelled,
             isConnectCancelledError: () => !!opts.connectCancelled,
+            isFolderGone: () => false,
             activityLog: { updateEntry: vi.fn() },
             reconnectLogId: 'log',
             logger: { error: vi.fn() },

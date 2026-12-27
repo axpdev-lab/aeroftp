@@ -877,31 +877,21 @@ impl StorageProvider for KoofrProvider {
             self.space_total as f64 / 1_073_741_824.0
         ));
 
-        // 3. Navigate to initial path if specified
         self.current_path = "/".into();
-        if let Some(ref initial) = self.config.initial_path {
-            let normalized = Self::normalize_path(initial);
-            if !normalized.is_empty() && normalized != "/" {
-                // Verify path exists
-                let url = format!(
-                    "{}/mounts/{}/files/info?path={}",
-                    self.api_base(),
-                    self.mount_id,
-                    urlencoding::encode(&normalized)
-                );
-                match self.get(&url).await {
-                    Ok(resp) if resp.status().is_success() => {
-                        self.current_path = normalized;
-                    }
-                    _ => {
-                        koofr_log(&format!("Initial path '{}' not found, using root", initial));
-                    }
+        self.apply_user(&user);
+        self.connected = true;
+
+        // 3. Open the start folder, or do not connect
+        if let Some(initial) = self.config.initial_path.clone() {
+            let folder = Self::normalize_path(&initial);
+            if !folder.is_empty() && folder != "/" {
+                if let Err(error) = self.cd(&folder).await {
+                    let _ = self.disconnect().await;
+                    return Err(super::start_folder_error(&folder, error));
                 }
             }
         }
 
-        self.apply_user(&user);
-        self.connected = true;
         koofr_log("Connected successfully");
         Ok(())
     }
@@ -2516,6 +2506,55 @@ mod tests {
             provider.account_email().as_deref(),
             Some("shared@example.test")
         );
+    }
+
+    /// Requested 265: a start folder that is missing, or is a file, connected
+    /// at the root without a word, and the next write went there.
+    #[tokio::test]
+    async fn a_start_folder_that_does_not_open_refuses_the_connect() {
+        let app =
+            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
+                let asked = uri.query().unwrap_or_default().to_string();
+                let (status, body) = match uri.path() {
+                    "/user" => (200, r#"{"id":"user-a","email":"shared@example.test"}"#),
+                    "/mounts" => (
+                        200,
+                        r#"[{"id":"m","name":"Main","isPrimary":true,"online":true}]"#,
+                    ),
+                    "/mounts/m" => (
+                        200,
+                        r#"{"id":"m","name":"Main","isPrimary":true,"online":true}"#,
+                    ),
+                    "/mounts/m/files/info" if asked == "path=%2Ftarget" => {
+                        (200, r#"{"name":"target","type":"dir"}"#)
+                    }
+                    "/mounts/m/files/info" if asked == "path=%2Fnotes.txt" => {
+                        (200, r#"{"name":"notes.txt","type":"file","size":3}"#)
+                    }
+                    _ => (
+                        404,
+                        r#"{"error":{"code":"NotFound","message":"File not found"}}"#,
+                    ),
+                };
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = identity_test_provider();
+        provider.api_base_override = Some(origin);
+
+        provider.config.initial_path = Some("/target".into());
+        let opened = provider.connect().await;
+        assert!(opened.is_ok(), "setup, a folder that is there: {opened:?}");
+        assert_eq!(provider.current_path, "/target", "setup");
+
+        for folder in ["/missing", "/notes.txt"] {
+            provider.config.initial_path = Some(folder.into());
+            let outcome = provider.connect().await;
+            super::super::assert_start_folder_refused(&outcome, &provider, folder);
+            assert!(provider.account_email().is_none(), "{folder}");
+        }
     }
 
     /// Koofr lists only past versions, oldest first; the versions dialog

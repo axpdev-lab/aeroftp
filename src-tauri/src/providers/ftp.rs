@@ -1400,12 +1400,39 @@ impl FtpProvider {
                 "FTP status 550: no such folder",
             ))
         } else {
-            ProviderError::InvalidPath(Self::doing(
-                operation,
-                target,
-                "FTP status 550: the server refused the folder",
-            ))
+            let reason = if Self::denies_access(target, err) {
+                "FTP status 550: access to the folder is denied"
+            } else {
+                "FTP status 550: the server refused the folder"
+            };
+            ProviderError::InvalidPath(Self::doing(operation, target, reason))
         }
+    }
+
+    /// Whether the reply says that the folder is there and may not be entered.
+    /// Many servers, vsftpd among them, answer a missing folder and a denied
+    /// one with the same words: those say neither.
+    fn denies_access(target: &str, err: &FtpError) -> bool {
+        let FtpError::UnexpectedResponse(response) = err else {
+            return false;
+        };
+        let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)
+            .to_lowercase();
+        ["permission denied", "access denied", "access is denied"]
+            .iter()
+            .any(|words| reason.contains(words))
+    }
+
+    /// Why a connect did not open its start folder. Only a 550 is about the
+    /// folder: a dropped connection and any other status keep their own kind,
+    /// so neither is told as a missing folder. Nor is a folder that is there
+    /// and is denied: a tab must not leave it for another one.
+    fn start_folder_refusal(target: &str, err: &FtpError) -> ProviderError {
+        let refusal = Self::classify_cwd_failure("opening", target, err);
+        if Self::denies_access(target, err) {
+            return refusal;
+        }
+        super::start_folder_error(target, refusal)
     }
 
     /// Put the working directory back, and report it if that fails.
@@ -1933,7 +1960,12 @@ impl FtpProvider {
                 outcome = self.stream_mut()?.cwd(path).await;
             }
         }
-        outcome.map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+        outcome.map_err(|e| match &e {
+            FtpError::UnexpectedResponse(reply) if reply.status == Status::FileUnavailable => {
+                Self::classify_cwd_failure("opening", path, &e)
+            }
+            _ => ProviderError::InvalidPath(ftp_error_text(&e)),
+        })?;
         let reported = self
             .stream_mut()?
             .pwd()
@@ -2273,7 +2305,7 @@ impl StorageProvider for FtpProvider {
                     stream
                         .cwd(&target)
                         .await
-                        .map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+                        .map_err(|e| Self::start_folder_refusal(&target, &e))?;
                 }
             }
         }
@@ -3066,9 +3098,9 @@ impl StorageProvider for FtpProvider {
             let mut dirs_to_scan = vec![search_path];
 
             while let Some(dir) = dirs_to_scan.pop() {
-                // Save current_path, list, restore
+                // `current_path` stays the session's folder: a redial inside the
+                // listing goes back to it, and relative commands act there.
                 let saved = self.current_path.clone();
-                self.current_path = dir.clone();
                 let entries = match self.list(&dir).await {
                     Ok(e) => e,
                     // A folder searched that cannot be read is not an empty result,
@@ -3099,7 +3131,6 @@ impl StorageProvider for FtpProvider {
                         continue;
                     }
                 };
-                self.current_path = saved;
 
                 // A row whose name points outside the folder searched, or back
                 // onto it, is neither followed nor reported: skipped with a
@@ -3141,7 +3172,7 @@ impl StorageProvider for FtpProvider {
         true
     }
 
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         Some(crate::transfer_dag::EndpointIdentity {
             protocol: self.provider_type().to_string(),
             host: format!(
@@ -3309,7 +3340,11 @@ impl StorageProvider for FtpProvider {
             use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
             let mut file = tokio::fs::File::from_std(source);
-            let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+            let local_meta = file.metadata().await.map_err(ProviderError::IoError)?;
+            let total_size = local_meta.len();
+            // As in `upload_single`: the time of the bytes sent, read from the
+            // open file as the resume starts.
+            let local_modified = local_meta.modified().ok();
 
             if offset >= total_size {
                 return Ok(()); // Nothing to upload
@@ -3424,6 +3459,8 @@ impl StorageProvider for FtpProvider {
                      {total_size}: upload it again whole"
                 )));
             }
+            self.preserve_remote_mtime(remote_path, local_modified)
+                .await;
 
             if let Some(progress) = on_progress {
                 progress(total_size, total_size);
@@ -5716,9 +5753,20 @@ impl FtpProvider {
             .await?
             .map_err(Self::transfer_verdict_error)?;
 
-        // Preserve local file's mtime on the remote file via MFMT (draft-somers-ftp-mfxx).
-        // MFMT is a standalone FTP command, NOT a SITE sub-command.
-        // Best practice: FileZilla, WinSCP, lftp all do this after upload.
+        self.preserve_remote_mtime(remote_path, local_modified)
+            .await;
+        Ok(())
+    }
+
+    /// Give the remote file the local one's mtime via MFMT (draft-somers-ftp-mfxx).
+    /// MFMT is a standalone FTP command, NOT a SITE sub-command.
+    /// Best practice: FileZilla, WinSCP, lftp all do this after upload. A
+    /// refusal fails nothing: the bytes are there.
+    async fn preserve_remote_mtime(
+        &mut self,
+        remote_path: &str,
+        local_modified: Option<std::time::SystemTime>,
+    ) {
         if self.mfmt_supported {
             let mfmt_time = local_modified
                 .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
@@ -5727,13 +5775,26 @@ impl FtpProvider {
             if let (Some(mfmt_time), Some(stream)) = (mfmt_time, self.stream.as_mut()) {
                 // MFMT <time-val> <pathname>: expects 213 response
                 let cmd = format!("MFMT {} {}", mfmt_time, remote_path);
-                if let Err(e) = stream.custom_command(&cmd, &[suppaftp::Status::File]).await {
-                    tracing::debug!("FTP MFMT failed (non-fatal): {}", e);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.custom_command(&cmd, &[suppaftp::Status::File]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!("FTP MFMT failed (non-fatal): {}", ftp_error_text(&e))
+                    }
+                    Err(_) => {
+                        // The next command, whichever it is, redials to the
+                        // folder this session was in.
+                        self.stream = None;
+                        self.abandoned_command.store(true, Ordering::Relaxed);
+                        tracing::debug!("FTP MFMT timed out (non-fatal)");
+                    }
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Compute a remote file checksum on the server, never by downloading.
@@ -6967,6 +7028,14 @@ mod tests {
     /// one fails here until it is shown not to.
     #[test]
     fn no_ftp_reply_text_is_formatted_into_an_error() {
+        let mfmt = include_str!("ftp.rs")
+            .split_once("async fn preserve_remote_mtime(")
+            .unwrap()
+            .1
+            .split_once("pub async fn remote_checksum")
+            .unwrap()
+            .0;
+        assert!(mfmt.contains("ftp_error_text(&e)"));
         // The source without its `#[cfg(test)] mod … { … }` blocks (rustfmt
         // closes a top-level module with a `}` alone on its line).
         fn production(source: &str) -> Vec<&str> {
@@ -7039,6 +7108,10 @@ mod tests {
             (
                 "return ProviderError::ServerError(Self::doing(operation, target, err));",
                 "classify_cwd_failure: let-else, not a reply",
+            ),
+            (
+                "let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)",
+                "denies_access: decision only",
             ),
             ("let text = response.to_string();", "decision only"),
             (
@@ -7403,6 +7476,47 @@ mod tests {
             suppaftp::Status::from(code),
             body.as_bytes().to_vec(),
         ))
+    }
+
+    /// DEFECT: a connection dropped while the start folder was being opened was
+    /// told as "Invalid path", so the app said the folder does not exist.
+    /// PATH: the connect's `CWD` to `initial_path`, through its own error map.
+    /// RED WITHOUT THE FIX: both "not about the folder" rows are `InvalidPath`.
+    /// ENVIRONMENT: none, no socket.
+    #[test]
+    fn a_denied_start_folder_is_not_told_as_missing() {
+        let refused = |err: &FtpError| FtpProvider::start_folder_refusal("/gone", err);
+        for body in [
+            "No such file or directory",
+            "Failed to change directory.",
+            "Permission denied",
+        ] {
+            let err = refused(&cwd_reply(550, body));
+            assert!(
+                matches!(&err, ProviderError::InvalidPath(m)
+                    if m.contains("the start folder '/gone' could not be opened") == (body != "Permission denied")),
+                "550 {body}: {err:?}"
+            );
+        }
+        let dropped = refused(&FtpError::ConnectionError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        )));
+        assert!(
+            !matches!(
+                dropped,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "dropped: {dropped:?}"
+        );
+        let closing = refused(&cwd_reply(421, "Service not available"));
+        assert!(
+            !matches!(
+                closing,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "421: {closing:?}"
+        );
     }
 
     /// The retry contract of a refused CWD, one row per status.
@@ -9420,7 +9534,9 @@ mod rename_contract_tests {
                         held.retain(|f| f != &refuse);
                         held.len() != before
                     };
-                    if refused {
+                    if target == "/absent-for-tab" {
+                        "550 No such file or directory\r\n".to_string()
+                    } else if refused {
                         "550 Failed to change directory.\r\n".to_string()
                     } else {
                     let is_dir = target == "/"
@@ -9716,6 +9832,19 @@ mod rename_contract_tests {
         .await;
         assert_eq!(provider.login_folder_hint().as_deref(), Some("/home/u"));
         assert_eq!(provider.pwd().await.unwrap(), "/home/u/docs");
+    }
+
+    #[tokio::test]
+    async fn live_cd_distinguishes_absence_from_refusal() {
+        let (mut provider, _, _) = provider_on_server_holding(&[], Quirks::default(), None).await;
+        assert!(matches!(
+            provider.cd("/absent-for-tab").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(matches!(
+            provider.cd("/refused").await,
+            Err(ProviderError::InvalidPath(_))
+        ));
     }
 
     /// A `~/...` start folder is placed against the recorded login folder
@@ -12771,7 +12900,7 @@ mod transfer_verdict_tests {
                 initial_path: None,
                 trust_pasv_address: false,
             })
-            .resume_target()
+            .resume_target("/file.bin")
             .expect("FTP can append")
         };
         assert_eq!(target(2021, "ann").host, "files.example:2021");

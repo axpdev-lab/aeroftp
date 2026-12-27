@@ -6,6 +6,7 @@ import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
 import { captureIsOf, connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, scanCaptureOf, type ScanCapture } from '../utils/legacyStartFolder';
+import { isFolderGone, startFolderToEnter, tabConnectFolder, tabStartFolder } from '../utils/tabReopenFolder';
 import { connectTlsMode, loadedCertificateCheck, loadedOptionOn, webdavConnectBasePath } from '../utils/profileSecurity';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from '../utils/filenDesktopBridge';
 import { resolveLiveConnectionParams } from '../utils/liveConnection';
@@ -1791,7 +1792,7 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
         // the quota read.
         const sw = APP.slice(APP.indexOf('  const switchSession = async'), APP.indexOf('  const closeSession = useLatestCallback'));
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
-        expect(sw).toContain("? targetSession.remotePath || '/'");
+        expect(sw).toContain("? folder || '/'");
         expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams)');
         expect(sw).toContain('remotePath: response.current_path, scanCapture, connectionParams: tabParams }');
         expect(sw).toContain('tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) });');
@@ -1971,7 +1972,7 @@ describe('Bot-named runs of the backend replacement checks', () => {
             sessions: [target], activeSessionId: 'other-tab', backendReplacementSeqRef: seq, confirmBackendConnection,
             logger, activityLog, invoke, runConnect, remoteFiles: [], localFiles: [],
             isSshProtocol: () => false, isOAuthProvider: () => false, isFourSharedProvider: () => false, usesProviderApi: () => false,
-            probeAliveArgs: () => ({}), loadedOptionOn: () => false, isListingCancelled: () => false, isConnectCancelledError: () => false,
+            probeAliveArgs: () => ({}), loadedOptionOn: () => false, isListingCancelled: () => false, isConnectCancelledError: () => false, isFolderGone,
             withRemoteListSpinner: (fn: () => unknown) => fn(), t: (key: string) => key, humanLog: { logRaw: () => 'log' },
         }, 'switchSession');
         await switchSession('ftp-tab', connectScope());
@@ -2223,6 +2224,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             isFilenDesktopBridge, withFilenBridgeCredentialDefaults, scpFallbackConnectParam,
             connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
             providerRootsAtInitialPath, scanCaptureAfterReconnect, resolveProfileS3Location,
+            isFolderGone, startFolderToEnter, tabConnectFolder, tabStartFolder,
             isMegaCmdQuotaProfile: () => false,
             connectionSupportsStorageQuota: () => quota !== 'none',
             // The MEGAcmd bridge preflight runs its command under a token.

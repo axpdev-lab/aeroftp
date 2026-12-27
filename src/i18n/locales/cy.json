@@ -375,7 +375,8 @@
             "fieldNotEmail": "Defnyddiwch eich enw defnyddiwr yma, nid cyfeiriad e-bost",
             "fieldAwsAccessKeyId": "Mae ID allwedd mynediad AWS yn dechrau gydag AKIA neu ASIA ac mae ganddo 20 nod",
             "fieldR2AccountId": "Mae ID cyfrif Cloudflare yn 32 nod hecsadegol",
-            "launchFolderUnavailable": "Nid oedd modd agor ffolder y ddolen {folder}, felly dangosir {shown} yn lle hynny."
+            "launchFolderUnavailable": "Nid oedd modd agor ffolder y ddolen {folder}, felly dangosir {shown} yn lle hynny.",
+            "tabFolderUnavailable": "Nid oedd modd agor y ffolder {folder}, felly dangosir {shown} yn lle hynny."
         },
         "connectUrl": {
             "title": "Cysylltu ag URL",

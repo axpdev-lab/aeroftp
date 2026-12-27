@@ -375,7 +375,8 @@
             "fieldNotEmail": "Brug dit brugernavn her, ikke din e-mail",
             "fieldAwsAccessKeyId": "Et AWS access key ID starter med AKIA eller ASIA og har 20 tegn",
             "fieldR2AccountId": "Cloudflare-konto-ID'et har 32 hexadecimale tegn",
-            "launchFolderUnavailable": "Linkets mappe {folder} kunne ikke åbnes, så {shown} vises i stedet."
+            "launchFolderUnavailable": "Linkets mappe {folder} kunne ikke åbnes, så {shown} vises i stedet.",
+            "tabFolderUnavailable": "Mappen {folder} kunne ikke åbnes, så {shown} vises i stedet."
         },
         "connectUrl": {
             "title": "Forbind til URL",

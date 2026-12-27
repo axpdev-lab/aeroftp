@@ -60,10 +60,23 @@ fn record_wait() -> Duration {
 pub(crate) static QUEUED_WRITE_IN_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// How long a write queued under [`QUEUED_WRITE_IN_TEST`] waits for the
+/// profile list: the app's own minute, not the 300 ms of the other tests.
+/// The test decides when the list is free, so on a loaded runner the write
+/// must not give up before the test releases it.
+#[cfg(test)]
+pub(crate) const QUEUED_LOCK_WAIT: Duration = Duration::from_secs(60);
+
 /// How long the [`RECORD_WAIT`] timeout path may spend reading the stored
 /// profile for a winning answer ([`winning_answer`]): the write it races is
 /// already late, so the check stays short and a miss is the safe answer.
-const WINNER_CHECK_WAIT: Duration = Duration::from_millis(300);
+/// No unit test expects a miss for lack of time, so there it has the time a
+/// loaded runner needs.
+const WINNER_CHECK_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_millis(300)
+};
 
 /// Whether a saved profile keeps its written start folder: an encrypted
 /// folder is bound, or the server said the account has a real `dav` folder.
@@ -1593,8 +1606,8 @@ mod tests {
     /// (`users::PROFILE_LIST_LOCK_BLOCKED` says so), and the
     /// GUI's settle wait (`settle_detached`) ends at the cancel instead of at
     /// the lock. Once the lock is free the certain answer still lands, in the
-    /// background (review on #1712). The test lock wait is 300 ms, so a
-    /// cancel that waited for the write would take at least that.
+    /// background (review on #1712). The queued write waits up to
+    /// [`QUEUED_LOCK_WAIT`], so a cancel that waited for it would take that.
     #[test]
     fn escape_during_the_answers_lock_wait_ends_the_settle_and_the_write_still_lands() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
@@ -1665,7 +1678,7 @@ mod tests {
                 Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
             );
             assert!(
-                cancelled_at.elapsed() < Duration::from_millis(200),
+                cancelled_at.elapsed() < QUEUED_LOCK_WAIT / 2,
                 "the cancel waited for the write: {:?}",
                 cancelled_at.elapsed()
             );
@@ -1933,10 +1946,10 @@ mod tests {
             let started = std::time::Instant::now();
             let settled = settle_on(&mut provider, &store, None, &mut mine).await;
             let waited = started.elapsed();
-            // The test lock wait is 300 ms; the connect waited the record
-            // wait only.
+            // The queued write waits up to `QUEUED_LOCK_WAIT`; the connect
+            // waited the record wait only.
             assert!(
-                waited >= RECORD_WAIT && waited < Duration::from_millis(250),
+                waited >= RECORD_WAIT && waited < QUEUED_LOCK_WAIT / 2,
                 "{waited:?}"
             );
             // No generation moved while the write waited, so the order is
@@ -2114,11 +2127,14 @@ mod tests {
             let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
             profiles[0].get(FIELD).cloned().unwrap_or(Value::Null)
         };
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let rt = runtime();
         rt.block_on(async {
             // Probe B records "absent" first; probe A read the profile
             // before that write, saw "present", and its write is held past
@@ -2141,10 +2157,15 @@ mod tests {
             assert_eq!(settled.answer, Some(false));
             assert_eq!(mine[FIELD], Value::from("absent"));
             drop(held);
-            // A's queued write lands as Superseded; the stored answer stays.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(stored_field(&store), Value::from("absent"));
+        });
+        // A's queued write ends as Superseded; the stored answer stays.
+        // Dropping the runtime joins that write, so it cannot reach the
+        // profile laid down next either.
+        drop(rt);
+        assert_eq!(stored_field(&store), Value::from("absent"));
 
+        let rt = runtime();
+        rt.block_on(async {
             // No winner: the stored generation never moved, so the order
             // is not established and A's uncommitted "present" is not
             // applied - the profile keeps the answer it was read with.
@@ -2591,7 +2612,7 @@ mod tests {
             let started = std::time::Instant::now();
             CredentialStore::clear_cache();
             assert!(
-                started.elapsed() < Duration::from_millis(100),
+                started.elapsed() < QUEUED_LOCK_WAIT / 2,
                 "the vault lock waited for the queued write"
             );
         });

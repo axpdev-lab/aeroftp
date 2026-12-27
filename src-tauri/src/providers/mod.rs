@@ -40,6 +40,8 @@ pub mod filelu;
 pub mod filen;
 pub mod fourshared;
 pub mod ftp;
+#[cfg(test)]
+mod ftp_folder_copy_tests;
 pub mod ftp_listing;
 pub mod ftp_site;
 pub mod ftp_site_template;
@@ -102,6 +104,7 @@ pub mod upload_source;
 pub mod uploadcare;
 #[cfg(test)]
 mod url_text_guard;
+pub mod volume_id;
 pub mod webdav;
 pub mod xml_text;
 pub mod yandex_disk;
@@ -3929,6 +3932,48 @@ pub trait StorageProvider: Send + Sync {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError>;
 
+    /// [`Self::upload`] for the second half of a copy, whose bytes the server
+    /// already holds. A provider that stores the same content once answers an
+    /// upload of it with the file it has: right for an upload, which a sync
+    /// repeats, but no copy. It must fail here when `remote_path` is not there
+    /// afterwards.
+    async fn upload_copy(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if self.provider_type() != ProviderType::GooglePhotos {
+            return self.upload(local_path, remote_path, on_progress).await;
+        }
+        // The library keeps one item per content, so only an album can get a
+        // photo that is already there.
+        if !remote_path.trim_matches('/').contains('/') {
+            return Err(ProviderError::NotSupported(
+                "Google Photos copies a photo only into an album, as in /Album/photo.jpg".into(),
+            ));
+        }
+        // batchCreate can acknowledge an existing photo. Confirm that a
+        // previously absent name actually appeared in the requested album.
+        match self.stat(remote_path).await {
+            Err(ProviderError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(ProviderError::NotSupported(
+                    "Google Photos already has this destination".into(),
+                ))
+            }
+        }
+        self.upload(local_path, remote_path, on_progress).await?;
+        match self.stat(remote_path).await {
+            Ok(entry) if !entry.is_dir => Ok(()),
+            Err(ProviderError::NotFound(_)) | Ok(_) => Err(ProviderError::TransferFailed(
+                "Google Photos did not confirm the requested copy".into(),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Optional native multi-file operation. Defaults are unsupported: enabling
     /// a capability is a promise to return positional per-file outcomes and to
     /// stop owned wire work when the future is dropped. Never replay a partially
@@ -4744,13 +4789,18 @@ pub trait StorageProvider: Send + Sync {
     }
 
     /// The exact storage an append would write to, for the record that proves
-    /// a remote partial is this upload's own. Unlike [`Self::endpoint_identity`],
+    /// the partial at `remote_path` is this upload's own. Unlike [`Self::endpoint_identity`],
     /// a key for sharing a transfer budget that folds case and leaves the port
     /// out, two different targets must never answer the same here: the host
     /// with its port, the account as the server reads it, a local folder by
-    /// its real root. `None` (the default) means it cannot be told, and the
+    /// its real root and the volume the file is on. `None` (the default) means it cannot be told, and the
     /// upload goes whole. Every provider that can append overrides it.
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
+    }
+
+    /// Lock-only destination for local storage without durable volume identity.
+    fn local_upload_lock_path(&self, _path: &str) -> Option<String> {
         None
     }
 
@@ -6507,6 +6557,39 @@ fn with_filled_start_folder(
     let mut config = config.clone();
     config.initial_path = Some(filled);
     Ok(std::borrow::Cow::Owned(config))
+}
+
+/// The error a connect ends with when the profile's start folder does not
+/// open. The connect must fail: a session left at the root instead takes the
+/// root for the profile's folder, and writes there. A folder that is missing,
+/// or is no folder, is an `InvalidPath`, as on FTP; any other failure keeps
+/// its kind, so a refused login or a dropped connection still reads as one.
+pub(crate) fn start_folder_error(folder: &str, error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::NotFound(reason) | ProviderError::InvalidPath(reason) => {
+            ProviderError::InvalidPath(format!(
+                "the start folder '{folder}' could not be opened: {reason}"
+            ))
+        }
+        other => other,
+    }
+}
+
+/// What a connect whose start folder does not open must leave: the folder
+/// named in an `InvalidPath`, and no connection standing at the root.
+#[cfg(test)]
+pub(crate) fn assert_start_folder_refused(
+    outcome: &Result<(), ProviderError>,
+    provider: &dyn StorageProvider,
+    folder: &str,
+) {
+    assert!(outcome.is_err(), "{folder}: connected at the root");
+    assert!(
+        matches!(outcome, Err(ProviderError::InvalidPath(m))
+            if m.contains(&format!("the start folder '{folder}' could not be opened"))),
+        "{folder}: {outcome:?}"
+    );
+    assert!(!provider.is_connected(), "{folder}: left connected");
 }
 
 /// Provider factory for creating provider instances
@@ -8464,6 +8547,7 @@ mod non_recursive_delete_tests {
 
     /// Scripted `stat`, `list`, `delete` and `rmdir`; every call is recorded.
     struct Scripted {
+        photos: bool,
         stat: Answer<RemoteEntry>,
         list: Answer<Vec<RemoteEntry>>,
         delete: Answer<()>,
@@ -8475,6 +8559,7 @@ mod non_recursive_delete_tests {
     impl Scripted {
         fn new(stat: Answer<RemoteEntry>, list: Answer<Vec<RemoteEntry>>) -> Self {
             Self {
+                photos: false,
                 stat,
                 list,
                 delete: || Ok(()),
@@ -8509,13 +8594,33 @@ mod non_recursive_delete_tests {
         Err(ProviderError::NotFound("/d".to_string()))
     }
 
+    #[tokio::test]
+    async fn a_photo_copy_must_appear_in_its_album() {
+        let mut p = Scripted::new(not_found, no_child);
+        p.photos = true;
+        assert!(p
+            .upload_copy("local", "/album/photo.jpg", None)
+            .await
+            .is_err());
+        assert_eq!(p.calls, ["stat", "upload", "stat"]);
+
+        p.calls.clear();
+        let outside = p.upload_copy("local", "/photo.jpg", None).await;
+        assert!(matches!(outside, Err(ProviderError::NotSupported(_))));
+        assert!(p.calls.is_empty(), "{:?}", p.calls);
+    }
+
     #[async_trait]
     impl StorageProvider for Scripted {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
         fn provider_type(&self) -> ProviderType {
-            ProviderType::S3
+            if self.photos {
+                ProviderType::GooglePhotos
+            } else {
+                ProviderType::S3
+            }
         }
         fn display_name(&self) -> String {
             "scripted".to_string()
@@ -8562,6 +8667,10 @@ mod non_recursive_delete_tests {
             _remote_path: &str,
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            if self.photos {
+                self.calls.push("upload");
+                return Ok(());
+            }
             Err(ProviderError::NotSupported("upload".to_string()))
         }
         async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {

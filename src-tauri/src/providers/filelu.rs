@@ -2365,9 +2365,16 @@ impl StorageProvider for FileLuProvider {
 
         if let Some(ref init) = self.config.initial_path.clone() {
             if !init.is_empty() && init != "/" {
-                if let Ok(fld_id) = self.resolve_fld_id(init).await {
-                    self.current_path = Self::normalize_path(init);
-                    self.current_fld_id = fld_id;
+                match self.resolve_fld_id(init).await {
+                    Ok(fld_id) => {
+                        self.current_path = Self::normalize_path(init);
+                        self.current_fld_id = fld_id;
+                    }
+                    Err(e) => {
+                        let _ = self.disconnect().await;
+                        self.authenticated_account = None;
+                        return Err(super::start_folder_error(init, e));
+                    }
                 }
             }
         }
@@ -5219,6 +5226,38 @@ mod tests {
             serde_json::from_str(r#"{"code":"V1","size":1,"uploaded":"2026-11-01 05:31:00"}"#)
                 .unwrap();
         assert_eq!(version.uploaded.as_deref(), Some("2026-11-01T10:31:00Z"));
+    }
+
+    /// Requested 265: a start folder that is missing, or is a file, connected
+    /// at the root without a word, and the next write went there.
+    #[tokio::test]
+    async fn a_start_folder_that_does_not_open_refuses_the_connect() {
+        let (mut provider, _) = provider_against(|_, path, query| {
+            let root = query.get("folder_path").map(String::as_str) == Some("/");
+            let page_one = query.get("page").is_none_or(|p| p == "1");
+            match path {
+                "/api/account/info" => {
+                    r#"{"status":200,"result":{"email":"a@example.test"}}"#.to_string()
+                }
+                "/apiv2/folder/list" if root && page_one => r#"{"status":200,"result":{"files":[{"name":"notes.txt","file_code":"N","size":3}],"folders":[{"name":"target","fld_id":7}]}}"#
+                    .to_string(),
+                "/apiv2/folder/list" => {
+                    r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
+                }
+                _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
+            }
+        })
+        .await;
+        provider.config.initial_path = Some("/target".into());
+        let opened = provider.connect().await;
+        assert!(opened.is_ok(), "setup, a folder that is there: {opened:?}");
+        assert_eq!(provider.current_fld_id, 7, "setup");
+        for folder in ["/missing", "/notes.txt"] {
+            provider.config.initial_path = Some(folder.into());
+            let outcome = provider.connect().await;
+            super::super::assert_start_folder_refused(&outcome, &provider, folder);
+            assert!(provider.account_email().is_none(), "{folder}");
+        }
     }
 
     /// `list` and `stat` report the converted instant for a file FileLu lists

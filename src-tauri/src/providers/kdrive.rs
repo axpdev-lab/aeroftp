@@ -1387,7 +1387,8 @@ impl StorageProvider for KDriveProvider {
                         self.current_file_id = id;
                     }
                     Err(e) => {
-                        kdrive_log(&format!("Initial path error (using root): {}", e));
+                        let _ = self.disconnect().await;
+                        return Err(super::start_folder_error(&normalized, e));
                     }
                 }
             }
@@ -3862,6 +3863,43 @@ mod tests {
     }
 
     use super::*;
+
+    /// Requested 265: a start folder that is missing, or is a file, connected
+    /// at the root without a word, and the next write went there.
+    #[tokio::test]
+    async fn a_start_folder_that_does_not_open_refuses_the_connect() {
+        let app =
+            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
+                let data = if uri.path().ends_with("/files/1/files") {
+                    serde_json::json!([
+                        {"id": 7, "name": "target", "type": "dir", "path": "/target"},
+                        {"id": 8, "name": "notes.txt", "type": "file", "size": 3},
+                    ])
+                } else {
+                    serde_json::json!({"id": 987654, "name": "drive"})
+                };
+                axum::Json(serde_json::json!({"result": "success", "data": data}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let connect_at = |folder: &str| {
+            let mut provider = test_provider();
+            provider.api_base_override = Some(format!("http://{addr}"));
+            provider.config.initial_path = Some(folder.to_string());
+            async move {
+                let outcome = provider.connect().await;
+                (outcome, provider)
+            }
+        };
+        let (opened, provider) = connect_at("/target").await;
+        assert!(opened.is_ok(), "setup, a folder that is there: {opened:?}");
+        assert_eq!(provider.current_file_id, 7, "setup");
+        for folder in ["/missing", "/notes.txt"] {
+            let (outcome, provider) = connect_at(folder).await;
+            super::super::assert_start_folder_refused(&outcome, &provider, folder);
+        }
+    }
 
     /// kDrive's move has no documented overwrite, so there is no one-step
     /// replace. The answer is no, so the callers that need one (CLI `edit`, MCP

@@ -4,12 +4,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalSyncSuffixEqual, isWithinSyncFolder, locationProblem, locationRefusal, type LocationProblem, relativeSyncSegments, savedLocationProblem, resolveSyncNavigationPath as resolvePath, type SyncNavigationEntry } from './syncNavigationPath';
+import { canonicalSyncSuffixEqual, isWithinSyncFolder, joinedMirrorPath, locationProblem, locationRefusal, type LocationProblem, relativeSyncSegments, savedLocationProblem, resolveSyncNavigationPath as resolvePath, suffixUnder, type SyncNavigationEntry } from './syncNavigationPath';
 import locationCases from '../shared/path-location-cases.json';
 import syncNavigationSource from './syncNavigationPath.ts?raw';
 import overlayScopeSource from './overlayScope.ts?raw';
 import liveConnectionSource from './liveConnection.ts?raw';
 import wizardSource from '../components/CloudSetupWizard.tsx?raw';
+import appSource from '../App.tsx?raw';
 
 const nfd = 'εσωτερικο\u0301ς';
 const nfc = nfd.normalize('NFC');
@@ -173,6 +174,40 @@ describe('isWithinSyncFolder', () => {
     });
 });
 
+describe('the other panel in Navigation Sync, joined as text', () => {
+    // Requested 134: `/www2/x` was read as `2/x` below `/www`, and the other
+    // panel was sent to a folder named after the leftover.
+    it('reads what follows a folder only at a component boundary', () => {
+        expect(suffixUnder('/www', '/www')).toBe('');
+        expect(suffixUnder('/www/', '/www')).toBe('/');
+        expect(suffixUnder('/www/a/b', '/www/')).toBe('/a/b');
+        expect(suffixUnder('/a', '/')).toBe('/a');
+        expect(suffixUnder('/www2', '/www')).toBeNull();
+        expect(suffixUnder('/wwwroot/a', '/www')).toBeNull();
+        expect(suffixUnder('/www/../etc', '/www')).toBeNull();
+        expect(suffixUnder('/www//a', '/www')).toBe('//a');
+    });
+
+    it('mirrors a folder of the base and keeps the panel at its base for one outside it', () => {
+        expect(joinedMirrorPath('/www/a/b', '/www', '/home/u/site')).toBe('/home/u/site/a/b');
+        expect(joinedMirrorPath('/www', '/www', '/home/u/site/')).toBe('/home/u/site');
+        expect(joinedMirrorPath('/a', '/', '/home/u')).toBe('/home/u/a');
+        expect(joinedMirrorPath('/home/u', '/home/u', '/')).toBe('/');
+        expect(joinedMirrorPath('C:\\site\\a\\b', 'C:\\site', '/www')).toBe('/www/a/b');
+        expect(joinedMirrorPath('/www2/a', '/www', '/home/u/site')).toBe('/home/u/site');
+        expect(joinedMirrorPath('/www', '/www', 'C:/')).toBe('C:/');
+        expect(joinedMirrorPath('/www2', '/www', 'C:/')).toBe('C:/');
+        expect(joinedMirrorPath('/www/a', '/www', 'C:/')).toBe('C:/a');
+    });
+
+    it('is what both panels and the share link use', () => {
+        expect(appSource).toContain('joinedMirrorPath(response.current_path, syncBasePaths.remote, syncBasePaths.local)');
+        expect(appSource).toContain('joinedMirrorPath(path, syncBasePaths.local, syncBasePaths.remote)');
+        expect(appSource).toContain('isWithinSyncFolder(file.path, cloudLocalFolder)');
+        expect(appSource).not.toMatch(/\.startsWith\((?:syncBasePaths|cloudLocalFolder)/u);
+    });
+});
+
 describe('locationProblem', () => {
     // The cases the backend's `location_problem` passes too
     // (`util/path_location.rs`): both sides refuse the same paths.
@@ -220,6 +255,8 @@ describe('every location site checks the path first', () => {
         isLoginRelativeScope: 'tells the `~` form apart, strips nothing',
         loginRelativeForm: 'prefixes `~/`; every caller here checks the text first',
         normalizeLoginRelative: 'a normalizer the checked functions call; keeps `..` as written',
+        suffixUnder: 'checks savedLocationProblem first: a path a server reports keeps its `.` and doubled slashes',
+        joinedMirrorPath: 'drops the closing slash of the base; suffixUnder checks the path it joins',
         hostOf: 'a host name, not a path',
         isWindowsPath: 'tells a Windows path apart, strips nothing; its callers check first',
         profileRoot: 'the starting folder the server reads; aeroCloudBase checks the text it comes from',

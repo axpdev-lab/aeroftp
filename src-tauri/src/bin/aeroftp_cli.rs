@@ -12483,7 +12483,7 @@ async fn upload_transfer_on(
                             offset,
                             proof,
                         } => {
-                            ftp_client_gui_lib::upload_resume::append_and_check(
+                            match ftp_client_gui_lib::upload_resume::append_and_check(
                                 provider,
                                 &local_path,
                                 &remote_path,
@@ -12492,6 +12492,20 @@ async fn upload_transfer_on(
                                 progress_cb,
                             )
                             .await
+                            {
+                                Ok(ftp_client_gui_lib::upload_resume::Appended::Done) => Ok(()),
+                                // Nothing was sent: the whole file, under the
+                                // same record.
+                                Ok(ftp_client_gui_lib::upload_resume::Appended::Refused {
+                                    on_progress,
+                                    ..
+                                }) => {
+                                    provider
+                                        .upload(&local_path, &remote_path, on_progress)
+                                        .await
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                         ftp_client_gui_lib::upload_resume::UploadAction::Whole => {
                             provider
@@ -13878,15 +13892,19 @@ async fn run_shared_provider_upload_batch(
     let sink = Arc::new(CliBatchSink::new());
     let dyn_sink: Arc<dyn TransferEventSink> = sink.clone();
 
-    let executor = Arc::new(ProviderUploadExecutor::new(
-        dyn_sink.clone(),
-        provider_arc.clone(),
-        runtime_settings,
-        None,
-        cancel_token,
-        model,
-        capabilities,
-    ));
+    let executor = Arc::new(
+        ProviderUploadExecutor::new(
+            dyn_sink.clone(),
+            provider_arc.clone(),
+            runtime_settings,
+            None,
+            cancel_token,
+            model,
+            capabilities,
+        )
+        .with_upload_resume_store(cli_upload_resume_store())
+        .with_resume_uploads(cli.partial),
+    );
 
     // `BatchProgressSnapshot.bytes_transferred` is monotonic (sum of
     // succeeded `entry.size`); the observer fires after every task, so the
@@ -36576,8 +36594,12 @@ fn resolve_cli_remote_path_in(
     }
     let base_normalized = base.trim_end_matches('/');
 
-    // User already provided the full path including the initial_path prefix
-    if user_path.starts_with(base_normalized) {
+    // User already provided the full path including the base: the base itself
+    // or something below it, never a sibling (`/wwwroot` beside `/www`).
+    if user_path
+        .strip_prefix(base_normalized)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    {
         return user_path.to_string();
     }
 
@@ -42689,7 +42711,7 @@ async fn cmd_put(
         .unwrap_or_else(|| Err(interrupted_by_user()));
         (provider, result)
     } else {
-        use ftp_client_gui_lib::upload_resume::UploadAction;
+        use ftp_client_gui_lib::upload_resume::{Appended, UploadAction};
         let store = cli_upload_resume_store();
         let reserved = run_until_interrupted(
             &cancelled,
@@ -42747,7 +42769,8 @@ async fn cmd_put(
             Ok(plan) => {
                 // The mark read after a stop is of this upload, not of one before.
                 provider.forget_finish();
-                let (provider, res) = match plan.action {
+                // `Err` holds the callback of a whole upload still to do.
+                let resumed = match plan.action {
                     UploadAction::Resume { offset, proof } => {
                         let res = run_until_interrupted(
                             &cancelled,
@@ -42762,9 +42785,19 @@ async fn cmd_put(
                         )
                         .await
                         .unwrap_or_else(|| Err(interrupted_by_user()));
-                        (provider, res)
+                        match res {
+                            Ok(Appended::Done) => Ok(Ok(())),
+                            // Nothing was sent: the whole file, under the
+                            // same record.
+                            Ok(Appended::Refused { on_progress, .. }) => Err(on_progress),
+                            Err(e) => Ok(Err(e)),
+                        }
                     }
-                    UploadAction::Whole => {
+                    UploadAction::Whole => Err(progress_cb),
+                };
+                let (provider, res) = match resumed {
+                    Ok(res) => (provider, res),
+                    Err(progress_cb) => {
                         cli_run_single_file_dag(
                             provider,
                             ftp_client_gui_lib::transfer_dag::TransferDirection::Upload,
@@ -107543,6 +107576,28 @@ mod tests {
         );
     }
 
+    /// Requested 134: a sibling whose name begins with the base's was taken
+    /// for a path inside it, so the command reached a folder the profile does
+    /// not hold. It is joined under the base, as any other path outside it.
+    #[test]
+    fn test_resolve_cli_remote_path_base_ends_at_a_folder_boundary() {
+        for (base, given, resolved) in [
+            ("/www", "/wwwroot/a", "/www/wwwroot/a"),
+            ("/www/", "/wwwroot", "/www/wwwroot"),
+            ("docs", "docs2/a", "docs/docs2/a"),
+            ("/www", "/www", "/www"),
+            ("/www", "/www/", "/www/"),
+            ("/www/", "/www/a", "/www/a"),
+            ("docs", "docs/a", "docs/a"),
+        ] {
+            assert_eq!(
+                resolve_cli_remote_path(base, given),
+                resolved,
+                "{given} under {base}"
+            );
+        }
+    }
+
     // ── PATH-01: fallible CLI remote-path resolver ─────────────────────
 
     #[test]
@@ -110628,7 +110683,10 @@ mod tests {
         fn supports_resume_upload_append(&self) -> bool {
             self.appends
         }
-        fn resume_target(&self) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
+        fn resume_target(
+            &self,
+            _remote_path: &str,
+        ) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
             Some(self.endpoint_identity())
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
@@ -111357,6 +111415,84 @@ mod tests {
             state.lock().unwrap().files["/f.bin"].as_slice(),
             bytes.as_slice()
         );
+    }
+
+    /// `put -r --partial` goes on from the file an earlier run left halfway,
+    /// as the help says; without the flag the file goes whole. The folder is
+    /// uploaded by the shared batch, where the resume was never asked for.
+    #[test]
+    fn put_recursive_partial_resumes_the_interrupted_file() {
+        for partial in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("store");
+            let folder = dir.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let bytes: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+            std::fs::write(folder.join("big.bin"), &bytes).unwrap();
+            let folder = folder.to_string_lossy().into_owned();
+            let state = WorkerFake::state();
+            {
+                let mut st = state.lock().unwrap();
+                st.pooled = true;
+                st.appends = true;
+                st.partial_on_kill = true;
+                // More often than the engine retries: the first run ends cut.
+                st.session_kills.insert("/up/big.bin".to_string(), u32::MAX);
+            }
+            let put = |partial: bool| {
+                let (store, folder) = (store.clone(), folder.clone());
+                run_on_fake(&state, move || async move {
+                    TEST_UPLOAD_RESUME_DIR.with(|slot| *slot.borrow_mut() = Some(store));
+                    cmd_put(
+                        "memory://",
+                        &folder,
+                        Some("/up"),
+                        true,
+                        false,
+                        false,
+                        None,
+                        &Cli {
+                            partial,
+                            quiet: true,
+                            ..test_cli()
+                        },
+                        OutputFormat::Json,
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                    .await
+                })
+            };
+            assert_ne!(put(false), 0, "setup: the first run is cut");
+            // Its last attempt got further than the one before, whose size is
+            // the one the record holds.
+            let sent = bytes.len() / 2 + 4096;
+            {
+                let mut st = state.lock().unwrap();
+                assert_eq!(
+                    st.files["/up/big.bin"].len(),
+                    bytes.len() / 2,
+                    "setup: a partial is there"
+                );
+                st.files
+                    .insert("/up/big.bin".to_string(), bytes[..sent].to_vec());
+                st.session_kills.clear();
+                st.served.clear();
+            }
+
+            assert_eq!(put(partial), 0, "partial={partial}: the second run");
+            let st = state.lock().unwrap();
+            assert!(
+                st.files["/up/big.bin"] == bytes,
+                "partial={partial}: content"
+            );
+            let (tails, whole) = if partial {
+                (vec![("/up/big.bin".to_string(), sent as u64)], 0)
+            } else {
+                (Vec::new(), 1)
+            };
+            assert_eq!(st.appended, tails, "partial={partial}: tails sent");
+            assert_eq!(st.served.len(), whole, "partial={partial}: whole uploads");
+        }
     }
 
     /// A remote name of spaces only is a name: `versions` list, get, restore
@@ -113827,6 +113963,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// path, the S3 shape: a size-only resume would fail with
         /// NotSupported where a whole upload works.
         advertise_resume: bool,
+        /// The append path is there, as on SFTP and FTP.
+        appends: bool,
+        /// `(remote path, offset)` for every tail appended.
+        appended: Vec<(String, u64)>,
     }
 
     /// A provider without a transfer pool (SFTP type, no `clone_for_transfer`),
@@ -113924,6 +114064,51 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
         fn supports_resume(&self) -> bool {
             self.state.lock().unwrap().advertise_resume
+        }
+        fn supports_resume_upload_append(&self) -> bool {
+            self.state.lock().unwrap().appends
+        }
+        fn resume_target(
+            &self,
+            _remote_path: &str,
+        ) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
+            let appends = self.state.lock().unwrap().appends;
+            appends.then(|| self.endpoint_identity())
+        }
+        async fn read_range(
+            &mut self,
+            path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Vec<u8>, ProviderError> {
+            let st = self.state.lock().unwrap();
+            let bytes = st
+                .files
+                .get(path)
+                .ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
+            let start = (offset as usize).min(bytes.len());
+            let end = ((offset + len) as usize).min(bytes.len());
+            Ok(bytes[start..end].to_vec())
+        }
+        async fn append_tail(
+            &mut self,
+            mut source: std::fs::File,
+            remote_path: &str,
+            offset: u64,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            use std::io::{Read as _, Seek as _};
+            let mut tail = Vec::new();
+            source
+                .seek(std::io::SeekFrom::Start(offset))
+                .and_then(|_| source.read_to_end(&mut tail))
+                .map_err(ProviderError::IoError)?;
+            let mut st = self.state.lock().unwrap();
+            st.appended.push((remote_path.to_string(), offset));
+            let file = st.files.entry(remote_path.to_string()).or_default();
+            file.truncate(offset as usize);
+            file.extend(tail);
+            Ok(())
         }
         async fn upload_if_absent(
             &mut self,

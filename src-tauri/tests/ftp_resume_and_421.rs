@@ -21,9 +21,15 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ftp_client_gui_lib::parse_remote_datetime;
 use ftp_client_gui_lib::providers::types::{FtpConfig, FtpTlsMode, ProviderError};
 use ftp_client_gui_lib::providers::{FtpProvider, StorageProvider};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use ftp_client_gui_lib::sync::{
+    compare_file_pair, get_recommended_action, CompareDirection, CompareOptions, FileInfo,
+    SyncAction,
+};
+use ftp_client_gui_lib::sync_core::mtime::ModifyWindow;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 /// What the fake server does with the command each test is about.
@@ -46,7 +52,14 @@ enum Script {
     /// point where the server considers the channel open, and the reply left on
     /// the control connection is the one the next command would read as its own.
     AcceptAppeThenKillData,
+    /// Take the tail, answer `226` and tell the new length. Lists `MFMT`, and
+    /// tells in `MLST` the time it set, or else its own at the append.
+    StoreAppe,
+    SilentMfmt,
 }
+
+/// The time the server gives the file it appends to, 1 June 2026.
+const APPENDED_AT: &str = "20260601000000";
 
 /// Every control command the fake server received, in order.
 type Commands = Arc<Mutex<Vec<String>>>;
@@ -83,6 +96,11 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
     // The binding is never read: holding it is the whole point, so the name
     // carries an underscore to say so to the unused-variable lints.
     let mut _pasv: Option<TcpListener> = None;
+    // The byte the resumes below start from: a resume asks for it before its
+    // APPE and sends nothing when it differs.
+    let mut size: u64 = 1024;
+    let mut modified = "20260101000000".to_string();
+    let mut folder = "/".to_string();
     while let Ok(Some(line)) = lines.next_line().await {
         commands.lock().unwrap().push(line.clone());
         let verb = line.split_whitespace().next().unwrap_or("").to_uppercase();
@@ -90,11 +108,50 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
             "USER" => reply(&mut write, b"331 Password required\r\n").await,
             "PASS" => reply(&mut write, b"230 Logged in\r\n").await,
             "TYPE" => reply(&mut write, b"200 Type set\r\n").await,
-            "FEAT" => reply(&mut write, b"211-Features:\r\n MLST\r\n211 End\r\n").await,
-            "PWD" => reply(&mut write, b"257 \"/\"\r\n").await,
-            // The byte both resumes below start from: a resume asks for it
-            // before its APPE and sends nothing when it differs.
-            "SIZE" => reply(&mut write, b"213 1024\r\n").await,
+            "FEAT" => match script {
+                Script::StoreAppe | Script::SilentMfmt => {
+                    reply(
+                        &mut write,
+                        b"211-Features:\r\n MLST\r\n MFMT\r\n211 End\r\n",
+                    )
+                    .await
+                }
+                _ => reply(&mut write, b"211-Features:\r\n MLST\r\n211 End\r\n").await,
+            },
+            "PWD" => reply(&mut write, format!("257 \"{folder}\"\r\n").as_bytes()).await,
+            "CWD" if matches!(script, Script::SilentMfmt) => {
+                folder = line.split(' ').nth(1).unwrap_or("/").to_string();
+                reply(&mut write, b"250 Changed\r\n").await
+            }
+            "LIST" if matches!(script, Script::SilentMfmt) => {
+                reply(&mut write, b"150 Opening data connection\r\n").await;
+                if let Some(listener) = _pasv.take() {
+                    if let Ok((mut data, _)) = listener.accept().await {
+                        let row = b"-rw-r--r-- 1 u g 1 Jan 1 00:00 other.txt\r\n";
+                        let _ = data.write_all(row).await;
+                    }
+                }
+                reply(&mut write, b"226 Listed\r\n").await;
+            }
+            "DELE" if matches!(script, Script::SilentMfmt) => {
+                commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("deleted in {folder}"));
+                reply(&mut write, b"250 Deleted\r\n").await
+            }
+            "SIZE" => reply(&mut write, format!("213 {size}\r\n").as_bytes()).await,
+            "MFMT" if matches!(script, Script::SilentMfmt) => continue,
+            "MFMT" => {
+                modified = line.split(' ').nth(1).unwrap_or("").to_string();
+                reply(&mut write, b"213 Modified\r\n").await
+            }
+            "MLST" if matches!(script, Script::StoreAppe) => {
+                let facts = format!(
+                    "250-Listing\r\n type=file;size={size};modify={modified}; /resume.bin\r\n250 End\r\n"
+                );
+                reply(&mut write, facts.as_bytes()).await
+            }
             "PASV" => {
                 let listener = match TcpListener::bind("127.0.0.1:0").await {
                     Ok(l) => l,
@@ -113,6 +170,18 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                 reply(&mut write, msg.as_bytes()).await;
             }
             "APPE" => match script {
+                Script::StoreAppe | Script::SilentMfmt => {
+                    reply(&mut write, b"150 Opening data connection\r\n").await;
+                    if let Some(listener) = _pasv.take() {
+                        if let Ok((mut data, _)) = listener.accept().await {
+                            let mut tail = Vec::new();
+                            let _ = data.read_to_end(&mut tail).await;
+                            size += tail.len() as u64;
+                            modified = APPENDED_AT.to_string();
+                        }
+                    }
+                    reply(&mut write, b"226 Stored\r\n").await;
+                }
                 // Not a reply, not a close: the command is taken and nothing
                 // comes back, which is what leaves an unbounded open waiting.
                 Script::SwallowAppe => {
@@ -166,9 +235,10 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
                     )
                     .await;
                 }
-                Script::SwallowAppe | Script::AcceptAppeThenKillData => {
-                    reply(&mut write, b"550 Not found\r\n").await
-                }
+                Script::SwallowAppe
+                | Script::AcceptAppeThenKillData
+                | Script::StoreAppe
+                | Script::SilentMfmt => reply(&mut write, b"550 Not found\r\n").await,
             },
             "QUIT" => {
                 reply(&mut write, b"221 Goodbye\r\n").await;
@@ -268,6 +338,172 @@ async fn a_resume_whose_append_is_never_answered_gives_up() {
             .any(|c| c.to_uppercase().starts_with("APPE")),
         "the test drove the path it is about: {:?}",
         commands
+    );
+}
+
+#[tokio::test]
+async fn silent_mfmt_finishes_and_the_next_command_redials() {
+    let server = start_fake_ftp(Script::SilentMfmt).await;
+    let mut provider = connected(server.port).await;
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), [42; 4096]).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.resume_upload(local.path().to_str().unwrap(), "/resume.bin", 1024, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // A command that only talks to the session, as a listing after an upload.
+    provider.pwd().await.unwrap();
+    let commands = server.commands.lock().unwrap();
+    assert!(commands.iter().any(|c| c.starts_with("MFMT ")));
+    assert_eq!(
+        commands.iter().filter(|c| c.starts_with("USER ")).count(),
+        2
+    );
+}
+
+/// A search of another folder that redials leaves the session in its own: the
+/// redial went back to the folder searched, and a relative delete acted there.
+#[tokio::test]
+async fn a_search_that_redials_leaves_the_session_in_its_folder() {
+    let server = start_fake_ftp(Script::SilentMfmt).await;
+    let mut provider = connected(server.port).await;
+    provider.cd("/work").await.unwrap();
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), [42; 4096]).unwrap();
+    provider
+        .resume_upload(local.path().to_str().unwrap(), "/resume.bin", 1024, None)
+        .await
+        .unwrap();
+    let found = provider.find("/else", "*").await.unwrap();
+    assert_eq!(found.len(), 1, "setup: the search listed the folder");
+    provider.delete("x").await.unwrap();
+    let commands = server.commands.lock().unwrap();
+    let logins = commands.iter().filter(|c| c.starts_with("USER ")).count();
+    assert_eq!(logins, 2, "setup: the search redialed");
+    assert!(
+        commands.iter().any(|c| c == "deleted in /work"),
+        "{commands:?}"
+    );
+}
+
+/// A resumed upload gives the remote file the time of the local one, as a
+/// whole upload does: without it, whatever compares times sees the remote as
+/// the newer of the two.
+#[tokio::test]
+async fn a_resumed_upload_keeps_the_time_of_the_local_file() {
+    let server = start_fake_ftp(Script::StoreAppe).await;
+    let mut provider = connected(server.port).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("resume.bin");
+    let mut file = std::fs::File::create(&local).unwrap();
+    file.write_all(&vec![b'x'; 4096]).unwrap();
+    // 2026-01-02T03:04:05Z
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_767_323_045))
+        .unwrap();
+    drop(file);
+
+    provider
+        .resume_upload(local.to_str().unwrap(), "/resume.bin", 1024, None)
+        .await
+        .expect("the server took the tail");
+    let commands = server.commands.lock().unwrap().clone();
+    let appended = commands.iter().position(|c| c.starts_with("APPE"));
+    assert!(appended.is_some(), "setup: no append: {commands:?}");
+    let stamped = commands
+        .iter()
+        .position(|c| c == "MFMT 20260102030405 /resume.bin");
+    assert!(
+        stamped > appended,
+        "no time set after the append: {commands:?}"
+    );
+}
+
+/// A 4096 byte file of 2 January, its first 1024 bytes on the server, resumed
+/// on 1 June: the pair that AeroSync compares next, with the window it takes
+/// from this session.
+async fn resumed_pair() -> (FileInfo, FileInfo, CompareOptions) {
+    let server = start_fake_ftp(Script::StoreAppe).await;
+    let mut provider = connected(server.port).await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("resume.bin");
+    std::fs::write(&local, vec![b'x'; 4096]).unwrap();
+    let written = std::time::UNIX_EPOCH + Duration::from_secs(1_767_323_045);
+    std::fs::File::options()
+        .write(true)
+        .open(&local)
+        .and_then(|file| file.set_modified(written))
+        .expect("setup: the local time");
+    provider
+        .resume_upload(local.to_str().unwrap(), "/resume.bin", 1024, None)
+        .await
+        .expect("setup: the server took the tail");
+
+    let entry = provider.stat("/resume.bin").await.expect("setup: MLST");
+    let info = |size, modified| FileInfo {
+        name: "resume.bin".to_string(),
+        path: "/resume.bin".to_string(),
+        size,
+        modified,
+        is_dir: false,
+        checksum: None,
+        checksum_alg: None,
+    };
+    // As `compare_inventory_rows` reads a listed time.
+    let remote = info(
+        entry.size,
+        entry.modified.as_deref().and_then(parse_remote_datetime),
+    );
+    assert!(remote.modified.is_some(), "setup: no remote time");
+    let options = CompareOptions {
+        modify_window: ModifyWindow::against_provider(None, &provider),
+        ..Default::default()
+    };
+    assert!(
+        options.modify_window.compares_times(),
+        "setup: the times are not compared"
+    );
+    (info(4096, Some(written.into())), remote, options)
+}
+
+const DIRECTIONS: [CompareDirection; 3] = [
+    CompareDirection::Bidirectional,
+    CompareDirection::LocalToRemote,
+    CompareDirection::RemoteToLocal,
+];
+
+/// The two copies are the same after a resume, so AeroSync moves nothing: it
+/// must not take the remote for a newer version and download it.
+#[tokio::test]
+async fn a_sync_after_a_resumed_upload_transfers_nothing() {
+    let (local, remote, options) = resumed_pair().await;
+    let status = compare_file_pair(Some(&local), Some(&remote), &options);
+    let actions = DIRECTIONS.map(|direction| get_recommended_action(&status, &direction));
+    assert_eq!(
+        actions,
+        [SyncAction::Skip, SyncAction::Skip, SyncAction::Skip],
+        "after the resume the pair reads {status:?}"
+    );
+}
+
+/// A version of the local file written after the one that was sent, and dated
+/// before the day of the resume, is still the newer one: AeroSync sends it.
+#[tokio::test]
+async fn a_sync_after_a_resumed_upload_sends_the_next_version() {
+    let (mut local, remote, options) = resumed_pair().await;
+    // 1 March 2026, between the two.
+    local.modified = parse_remote_datetime("2026-03-01T00:00:00Z");
+    assert!(local.modified.is_some(), "setup: the time of the version");
+    local.size += 1;
+    let status = compare_file_pair(Some(&local), Some(&remote), &options);
+    let actions = DIRECTIONS.map(|direction| get_recommended_action(&status, &direction));
+    assert_eq!(
+        actions,
+        [SyncAction::Upload, SyncAction::Upload, SyncAction::Skip],
+        "the next version reads {status:?}"
     );
 }
 

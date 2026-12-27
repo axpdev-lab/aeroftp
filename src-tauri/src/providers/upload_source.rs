@@ -22,7 +22,9 @@
 //! changed. The transfer engine's part readers also check that identity on
 //! every open handle, so a path swapped to another file and back between two
 //! parts is refused even though both ends match. A rewrite of the same file
-//! that restores both facts and keeps the same identity is not detected.
+//! that restores both facts and keeps the same identity is not detected. A disk
+//! that gives the file another number by itself is told from a replacement by
+//! the change time, where it keeps one (`transfer_dag::file_mark`).
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -30,6 +32,7 @@
 use std::time::SystemTime;
 
 use super::ProviderError;
+use crate::transfer_dag::FileMark;
 
 /// The phrase every refusal of this kind carries, so a reader of a log or an
 /// error can tell "the local file moved under us" from a transport failure.
@@ -42,7 +45,7 @@ pub struct UploadSource {
     path: String,
     size: u64,
     modified: Option<SystemTime>,
-    file_id: Option<(u64, u64)>,
+    mark: Option<FileMark>,
 }
 
 impl UploadSource {
@@ -59,11 +62,11 @@ impl UploadSource {
         let (file, meta) = Self::open_regular_file(local_path)
             .await
             .map_err(ProviderError::IoError)?;
-        let file_id = crate::transfer_dag::open_file_id(&file)
+        let mark = crate::transfer_dag::open_file_mark(&file)
             .await
             .map_err(ProviderError::IoError)?;
         #[cfg(any(unix, windows))]
-        if file_id.is_none() {
+        if mark.is_none() {
             return Err(ProviderError::IoError(std::io::Error::other(format!(
                 "Cannot establish local file identity for '{local_path}'"
             ))));
@@ -72,7 +75,7 @@ impl UploadSource {
             path: local_path.to_string(),
             size: meta.len(),
             modified: meta.modified().ok(),
-            file_id,
+            mark,
         };
         Ok((source, file))
     }
@@ -103,8 +106,8 @@ impl UploadSource {
 
     /// The identity the file had when it was observed. Part readers pin every
     /// open to it ([`crate::transfer_multipart::DiskSlicePart::pinned_to`]).
-    pub fn file_id(&self) -> Option<(u64, u64)> {
-        self.file_id
+    pub fn mark(&self) -> Option<FileMark> {
+        self.mark
     }
 
     /// Refuse an upload planned for another size: a file that grew before this
@@ -138,16 +141,16 @@ impl UploadSource {
         file: &tokio::fs::File,
         scope: &str,
     ) -> Result<(), ProviderError> {
-        let (now, seen_id) = match (
+        let (now, seen) = match (
             file.metadata().await,
-            crate::transfer_dag::open_file_id(file).await,
+            crate::transfer_dag::open_file_mark(file).await,
         ) {
-            (Ok(meta), Ok(id)) => (meta, id),
+            (Ok(meta), Ok(mark)) => (meta, mark),
             (Err(e), _) | (_, Err(e)) => {
                 return Err(self.changed(scope, &format!("it can no longer be read: {e}")))
             }
         };
-        self.verify_metadata_and_id(scope, &now, seen_id)
+        self.verify_metadata_and_id(scope, &now, seen)
     }
 
     /// Refuse the commit when the file no longer has the facts it had before
@@ -158,18 +161,18 @@ impl UploadSource {
             Ok(opened) => opened,
             Err(e) => return Err(self.changed(scope, &format!("it can no longer be read: {e}"))),
         };
-        let seen_id = match crate::transfer_dag::open_file_id(&file).await {
-            Ok(id) => id,
+        let seen = match crate::transfer_dag::open_file_mark(&file).await {
+            Ok(mark) => mark,
             Err(e) => return Err(self.changed(scope, &format!("it can no longer be read: {e}"))),
         };
-        self.verify_metadata_and_id(scope, &now, seen_id)
+        self.verify_metadata_and_id(scope, &now, seen)
     }
 
     fn verify_metadata_and_id(
         &self,
         scope: &str,
         now: &std::fs::Metadata,
-        seen_id: Option<(u64, u64)>,
+        seen: Option<FileMark>,
     ) -> Result<(), ProviderError> {
         if now.len() != self.size {
             return Err(self.changed(scope, &format!("size {} became {}", self.size, now.len())));
@@ -177,8 +180,8 @@ impl UploadSource {
         if now.modified().ok() != self.modified {
             return Err(self.changed(scope, "its modification time moved"));
         }
-        match (self.file_id, seen_id) {
-            (Some(recorded), Some(seen)) if recorded != seen => {
+        match (self.mark, seen) {
+            (Some(recorded), Some(seen)) if !recorded.is_still(&seen, self.path.as_ref()) => {
                 return Err(self.changed(scope, "it was replaced by another file"));
             }
             (Some(_), None) => {
@@ -350,7 +353,7 @@ mod tests {
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         rewrite_keeping_size(&path, b"AAAAAAAAAA", when);
         let source = UploadSource::observe(path.to_str().unwrap()).await.unwrap();
-        assert!(source.file_id().is_some() || cfg!(not(any(unix, windows))));
+        assert!(source.mark().is_some() || cfg!(not(any(unix, windows))));
         let other = dir.path().join("b.bin");
         rewrite_keeping_size(&other, b"BBBBBBBBBB", when);
         #[cfg(windows)]
@@ -365,6 +368,23 @@ mod tests {
             err.to_string().contains(UPLOAD_SOURCE_CHANGED_MARKER),
             "{err}"
         );
+    }
+
+    /// The commit is not refused for a number the disk changed by itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_file_its_disk_renumbered_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        // A change this recent proves nothing yet.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut source = UploadSource::observe(path.to_str().unwrap()).await.unwrap();
+        source.mark = source.mark.map(FileMark::renumbered);
+        source
+            .ensure_unchanged("test upload")
+            .await
+            .expect("taken for another file");
     }
 
     #[tokio::test]

@@ -87,15 +87,16 @@ export type CliCommandResult =
 
 /**
  * How the CLI resolves a remote path under a profile
- * (`resolve_cli_remote_path_unchecked_with_note`): a path that does not start
- * with the start folder is joined under it, and with no start folder a bare
+ * (`resolve_cli_remote_path_unchecked_with_note`): a path that is not the
+ * start folder or below it is joined under it, and with no start folder a bare
  * `/` means the server's default folder. Either way the CLI would reach a
  * different folder from the one the Plan compared.
  */
 function cliReachesSameRemoteFolder(remotePath: string, initialPath: string | null | undefined): boolean {
     const base = initialPath ?? '';
     if (base === '' || base === '/') return remotePath.replace(/^\/+/, '') !== '';
-    return remotePath.startsWith(base.replace(/\/+$/, ''));
+    const folder = base.replace(/\/+$/, '');
+    return remotePath === folder || remotePath.startsWith(`${folder}/`);
 }
 
 export function buildCliSyncCommand(input: CliCommandInput): CliCommandResult {
