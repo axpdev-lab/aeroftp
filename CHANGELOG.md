@@ -138,6 +138,7 @@ The complete change record, one row per change with its pull request, is in the 
 - **AeroFile no longer shakes in folders of more than 100 items with Large icons** (@EhudKirsh, #1801, #1803).
 - **AeroImage saves a cropped PNG in the smallest form it finds,** where a crop could make the file bigger (@EhudKirsh, #1800, #1803).
 - **Run in the terminal no longer adds its command to a line you typed** (#1791).
+- **A mounted drive opens in Windows Explorer whatever the dates of the server look like.** One file with a date in another form was enough for "The parameter is incorrect" on the whole folder.
 - **The MSI no longer installs over the setup version,** and an update says which command or drive stops it before it starts (#1791).
 - **The close button of the window makes the same checks as Quit,** and Quit asks before it discards a connection form (#1806).
 - **A refused certificate is named in every language of Windows** (#1791).
