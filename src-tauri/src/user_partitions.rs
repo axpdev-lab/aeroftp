@@ -10997,12 +10997,27 @@ pub fn delete_credential_for_user_dual(
 /// profile of that id (an import keeps ids) and the copy is not the secret
 /// `user_id` has: then it may be that account's. One that is, is not left to
 /// an account that has no secret of its own and would read it from the vault.
+///
+/// `copied_to` names the secret of the new profile it was copied to: one that a
+/// save changed since then stays, and is an error. Saves wait for the lock.
 pub fn delete_replaced_profile_secret(
     store: &CredentialStore,
     user_id: i64,
     profile_id: &str,
     credential_id: &str,
+    copied_to: Option<&str>,
 ) -> Result<(), String> {
+    let _publish = CredentialPublishLock::acquire_exclusive()?;
+    if let Some(copy) = copied_to {
+        let read = |key: &str| resolve_credential_for_user_owner_aware(store, user_id, key);
+        if let Some(secret) = read(credential_id)? {
+            if read(copy)?.as_ref() != Some(&secret) {
+                return Err(
+                    "it was saved again during the conversion; enter it on the new profile".into(),
+                );
+            }
+        }
+    }
     let conn = open_or_init_cli()?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     if accounts_with_profile(&conn, &root_key, profile_id)?

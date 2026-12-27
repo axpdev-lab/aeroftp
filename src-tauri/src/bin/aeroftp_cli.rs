@@ -31078,9 +31078,20 @@ fn duplicate_or_convert_mode_in_vault(
     // profile is gone from the list, the credential would orphan). The
     // conversion stands either way; a credential left behind is named.
     if replace_in_slot && !source_id.is_empty() {
-        for key in std::iter::once(source_key).chain(overlay_keys) {
+        use ftp_client_gui_lib::profile_secret_copy;
+        // Another password, or the one of another mode, is not a copy.
+        let login = (shared_credentials && password.is_none()).then_some(new_key);
+        let overlay = overlay_keys.into_iter().map(|key| {
+            let copy = profile_secret_copy::copied_key(&key, &source_id, &new_id);
+            (key, copy)
+        });
+        for (key, copy) in std::iter::once((source_key, login)).chain(overlay) {
             if let Err(error) = ftp_client_gui_lib::user_partitions::delete_replaced_profile_secret(
-                store, target.id, &source_id, &key,
+                store,
+                target.id,
+                &source_id,
+                &key,
+                copy.as_deref(),
             ) {
                 eprintln!(
                     "Warning: the source profile's credential {key} was not removed: {error}"
@@ -104136,6 +104147,19 @@ mod tests {
                         .unwrap()
                         .is_none()
                 );
+                // Saved again after it was copied: the newer one stays.
+                let (key, copy) = ("server_koofr-two", "server_koofr-new");
+                up::store_credential_for_user_dual(&store, other, copy, "copied").unwrap();
+                up::store_credential_for_user_dual(&store, other, key, "newer").unwrap();
+                let retire = || {
+                    up::delete_replaced_profile_secret(&store, other, "koofr-two", key, Some(copy))
+                };
+                assert!(retire().unwrap_err().contains("saved again"));
+                let kept = up::cli_read_credential_with_fallback(&store, other, key).unwrap();
+                assert_eq!(kept.unwrap().as_str(), "newer");
+                up::store_credential_for_user_dual(&store, other, key, "copied").unwrap();
+                retire().unwrap();
+                assert_eq!(listed_and_rows(&store, other, &[key]).1, [0]);
             });
             return;
         }

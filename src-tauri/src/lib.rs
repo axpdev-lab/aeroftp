@@ -31544,6 +31544,12 @@ enum PairRun {
     Idle,
 }
 
+/// Whether the report of the cycle speaks of a pair: one whose scan failed or
+/// was partial is left [`PairRun::Idle`] for its backlog, and still ran.
+fn pair_has_report(run: &PairRun, ran: bool) -> bool {
+    ran || !matches!(run, PairRun::Idle)
+}
+
 /// Background sync worker: evaluate, run, wait.
 ///
 /// Each turn decides what every pair does, runs it, then waits for the next
@@ -31966,6 +31972,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                 // connection opened, which a `~/...` folder placed during
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
+                // The folders this cycle has something to say about.
+                let mut reported: Vec<bool> = Vec::with_capacity(runs.len());
                 // Per-primary-root run summary: `(placed_key, ran_full_scan, wrote_local_files)`.
                 let mut primary_run_summaries: Vec<(String, bool, bool)> = Vec::new();
 
@@ -32214,6 +32222,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                         ));
                     }
                     cycle_keys.push(placed_key_for_run);
+                    reported.push(pair_has_report(run, outcome.is_some()));
                     match outcome {
                         Some(Ok(report)) => {
                             if let Some(traits) = report.traits {
@@ -32377,8 +32386,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             // first folder may be waiting for its account.
                             account: cloud_account::told_to_all(
                                 runs.iter()
-                                    .filter(|(_, run)| !matches!(run, PairRun::Idle))
-                                    .map(|(cfg, _)| cfg),
+                                    .zip(&reported)
+                                    .filter_map(|((cfg, _), reported)| reported.then_some(cfg)),
                             ),
                             stopped,
                         },
@@ -37060,7 +37069,11 @@ mod background_sync_quit_guard_tests {
                 |pair: &cloud_pairs::CloudPathPair| cloud_account::told_to(&pair.to_cloud_config());
             assert_eq!(told(&two), serde_json::json!(bench.second));
             assert_eq!(told(&one), serde_json::json!(-1), "nobody in the window");
-            // The report of a cycle follows the folders that ran.
+            // The report of a cycle follows the folders that ran, a scan that
+            // failed or was partial included; an idle pair says nothing.
+            assert!(pair_has_report(&PairRun::Idle, true));
+            assert!(pair_has_report(&PairRun::Settled, false));
+            assert!(!pair_has_report(&PairRun::Idle, false));
             let (first, second) = (one.to_cloud_config(), two.to_cloud_config());
             let all = |ran: &[&CloudConfig]| cloud_account::told_to_all(ran.iter().copied());
             assert_eq!(all(&[&second]), serde_json::json!(bench.second));

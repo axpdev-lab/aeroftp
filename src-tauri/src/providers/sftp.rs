@@ -1023,10 +1023,18 @@ impl HostKeyRefusal {
     fn into_error(self, host: &str, port: u16) -> ProviderError {
         // How known_hosts writes the host, which is what `ssh-keygen -R` takes.
         let name = known_hosts_name(host);
-        let entry = if port == 22 {
-            name.to_string()
+        let remove = |name: &str| {
+            if port == 22 {
+                format!("`ssh-keygen -R '{name}'`")
+            } else {
+                format!("`ssh-keygen -R '[{name}]:{port}'`")
+            }
+        };
+        // A key saved by an older version is under the bracketed name.
+        let commands = if name == host {
+            remove(name)
         } else {
-            format!("[{name}]:{port}")
+            format!("{} and {}", remove(name), remove(host))
         };
         ProviderError::HostKeyRejected(match self {
             Self::Changed { line } => format!(
@@ -1034,7 +1042,7 @@ impl HostKeyRefusal {
                  ~/.ssh/known_hosts (line {line}). The server may have been reinstalled or \
                  given a new key, or the connection may be intercepted: confirm the new key \
                  with whoever runs the server, then remove the old one with \
-                 `ssh-keygen -R '{entry}'` and connect again"
+                 {commands} and connect again"
             ),
             Self::NotSaved => format!(
                 "{host}:{port} has no key saved in ~/.ssh/known_hosts yet. Check its \
@@ -7618,6 +7626,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// The advice removes the saved key under each name it can have.
+    #[test]
+    fn a_changed_host_key_names_every_entry_to_remove() {
+        let advice = |host: &str, port: u16| {
+            HostKeyRefusal::Changed { line: 3 }
+                .into_error(host, port)
+                .to_string()
+        };
+        assert!(advice("example.com", 22).contains("`ssh-keygen -R 'example.com'` and connect"));
+        assert!(advice("[::1]", 2222)
+            .contains("`ssh-keygen -R '[::1]:2222'` and `ssh-keygen -R '[[::1]]:2222'`"));
+        assert!(advice("[::1]", 22).contains("`ssh-keygen -R '::1'` and `ssh-keygen -R '[::1]'`"));
+    }
     use tokio::io::AsyncWriteExt;
 
     /// Characterisation: what makes the `find` walk safe today is not the
