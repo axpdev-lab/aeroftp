@@ -411,9 +411,13 @@ fn row_shape(row: &str) -> String {
 }
 
 /// Whether an unread row may hold the file `name`: the name stands in it as a
-/// whole word, so `txt` is not found in `other.txt`.
+/// whole word, so `txt` is not found in `other.txt`. A space or a punctuation
+/// mark ends a word (`C:\dir\a.txt`, `name=a.txt,`, `(a.txt)`), except the
+/// three that commonly join the parts of one file name: `.`, `-` and `_`.
 fn row_may_hold(row: &str, name: &str) -> bool {
-    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "/\\;\"'".contains(c));
+    let edge = |c: Option<char>| {
+        c.is_none_or(|c| c.is_whitespace() || (c.is_ascii_punctuation() && !".-_".contains(c)))
+    };
     // Every place is tried: `match_indices` skips one that overlaps the last.
     !name.is_empty()
         && row.char_indices().any(|(at, _)| {
@@ -599,6 +603,18 @@ pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
                 older.append(listings);
                 *listings = older;
             }
+        }
+    }
+}
+
+/// The server removed `folder`, which it does only when it is empty: no row
+/// read there before says anything about a new folder of that name.
+pub(crate) fn forget_folder(account: &str, folder: &str) {
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(account) = all.get_mut(account) {
+        let folder = account.key(folder);
+        for gone in account.below(&folder).into_iter().chain([folder]) {
+            account.folders.remove(&gone);
         }
     }
 }
@@ -1344,6 +1360,21 @@ mod tests {
         for piece in ["txt", "lost", "ost.txt"] {
             let found = probe().entries_for(ListingUse::Lookup(piece), "MLSD");
             assert!(found.is_ok(), "{piece}");
+        }
+        // Each kind of mark that can stand beside a whole name.
+        for row in [
+            r"C:\dir\lost.txt",
+            "/dir/lost.txt",
+            "name=lost.txt, 3",
+            "[lost.txt]",
+            "(lost.txt)",
+            "\"lost.txt\"",
+            "3:lost.txt;",
+        ] {
+            assert!(row_may_hold(row, "lost.txt"), "{row}");
+        }
+        for row in ["old-lost.txt", "my_lost.txt", "a.lost.txt", "lost.txt.bak"] {
+            assert!(!row_may_hold(row, "lost.txt"), "{row}");
         }
         // A piece that overlaps the whole name does not hide it.
         assert!(row_may_hold("broken ax x x", "x x"));

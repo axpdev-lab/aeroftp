@@ -2927,6 +2927,7 @@ impl StorageProvider for FtpProvider {
             // unreadable directory stays a server error (permissions, a lock).
             let refused = self.stream_mut()?.rmdir(path).await;
             let Err(error) = refused else {
+                super::ftp_listing::forget_folder(&self.rows_account(), &self.rows_path(path));
                 return Ok(());
             };
             // Read on the reply before it becomes a typed status (T8).
@@ -13761,6 +13762,21 @@ pub(crate) mod walk_scope_tests {
             "{refused:?}"
         );
         assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A folder removed and made again holds none of the rows read before.
+    #[tokio::test]
+    async fn a_removed_folder_takes_its_unread_rows_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, _log) =
+            provider_on_tree(&[("/", &["x/"]), ("/x", &["a.txt\r\nd broken lost.txt"])]).await;
+        assert!(provider.list_with_gaps("/x").await.unwrap().1);
+        assert!(provider.upload(local, "/x/lost.txt", None).await.is_err());
+        provider.rmdir("/x").await.unwrap();
+        provider.upload(local, "/x/lost.txt", None).await.unwrap();
     }
 
     /// AeroCloud enters its folder and lists `.`, then uploads by the path it
