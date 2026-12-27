@@ -147,13 +147,16 @@ describe('an editor with unsaved changes', () => {
         ['the terminal alone', async () => { await act(async () => { window.dispatchEvent(new CustomEvent('devtools-panel-solo', { detail: 'terminal' })); }); }],
         ['no column', async () => { await click(launcher('Editor')); }],
     ])('keeps its text while AeroTools shows %s', async (_name, hide) => {
-        await render();
+        const onDirtyChange = vi.fn();
+        await render({ onDirtyChange });
         const before = text()!;
         before.value = 'not saved yet';
         await act(async () => editor.dirty(true));
         await hide();
         expect(text()).toBe(before);
         expect(hidden()).toBe(true);
+        // What asks before the app quits still hears of unsaved text.
+        expect(onDirtyChange).toHaveBeenLastCalledWith(true);
         await click(launcher('Editor'));
         expect(text()).toBe(before);
         expect(hidden()).toBe(false);

@@ -1418,6 +1418,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         try {
             const picked = await pickFile({ multiple: false });
             if (typeof picked === 'string' && picked) {
+                draft?.choose({ aeroCryptKeyfilePath: picked });
                 setAeroCryptKeyfilePath(picked);
                 setKeyfileJustGenerated(false);
                 setKeyfileError(null);
@@ -1431,6 +1432,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             const target = await pickSave({ defaultPath: 'aeroftp.keyfile' });
             if (!target) return;
             await invoke('crypt_generate_keyfile', { path: target });
+            draft?.choose({ aeroCryptKeyfilePath: target });
             setAeroCryptKeyfilePath(target);
             setKeyfileJustGenerated(true);
             setKeyfileError(null);
@@ -2752,6 +2754,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 ]
             });
             if (selected && typeof selected === 'string') {
+                draft?.choose({ options: { private_key_path: selected } });
                 onConnectionParamsChange({
                     ...connectionParams,
                     options: { ...connectionParams.options, private_key_path: selected }

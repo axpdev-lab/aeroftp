@@ -50,6 +50,24 @@ describe('FormDraft', () => {
         expect(draft.isDirty()).toBe(false);
     });
 
+    it('keeps a key file chosen in a dialog that answers while the stored values are still being read', async () => {
+        const draft = new FormDraft();
+        const stored = { password: '', options: { region: 'eu' }, aeroCryptKeyfilePath: '' };
+        draft.update({ protocol: 'sftp', loaded: stored }, LOADING);
+        draft.interact();
+        await later();
+        draft.choose({ aeroCryptKeyfilePath: '/mine.key' });
+        const chosen = { ...stored, aeroCryptKeyfilePath: '/mine.key' };
+        draft.update({ protocol: 'sftp', loaded: chosen }, LOADING);
+        draft.update({ protocol: 'sftp', loaded: { ...chosen, password: 'stored' } }, EDIT);
+        expect(draft.isDirty()).toBe(true);
+        draft.choose({ aeroCryptKeyfilePath: '', options: { private_key_path: '/id' } });
+        draft.update({ protocol: 'sftp', loaded: { ...stored, password: 'stored', options: { region: 'eu', private_key_path: '/id' } } }, EDIT);
+        expect(draft.isDirty()).toBe(true);
+        draft.update({ protocol: 'sftp', loaded: { ...stored, password: 'stored' } }, EDIT);
+        expect(draft.isDirty()).toBe(false);
+    });
+
     it('keeps a password typed before a second scan for devices', async () => {
         const draft = new FormDraft();
         draft.update({ protocol: 'mtp', loaded: { password: '' } }, EDIT);

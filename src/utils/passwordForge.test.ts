@@ -26,8 +26,9 @@ describe('passwordForge', () => {
     });
 
     it('refuses in a Filen S3 key the symbols Filen Desktop refuses', () => {
-        for (const symbol of '!@#$%^&*()[]{}<>?~') {
+        for (const symbol of '!@#$%^&*()[]{}<>?~`') {
             expect(filenBridgeCredentialError(`Key${symbol}23`, FILEN_S3_REJECTED_CHARACTERS)).toBe('rejected');
+            expect(filenBridgeCredentialError(`Key${symbol}23`, FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS)).toBe('rejected');
         }
         for (const pasted of ['Key23 ', 'Clé23']) {
             expect(filenBridgeCredentialError(pasted, FILEN_S3_REJECTED_CHARACTERS)).toBe('rejected');

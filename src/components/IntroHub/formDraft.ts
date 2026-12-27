@@ -39,6 +39,12 @@ function withLoaded(start: unknown, before: unknown, now: unknown): unknown {
         .map((key) => [key, withLoaded(from[key], was[key], now[key])]));
 }
 
+/** `values` with the fields of `chosen` in it. */
+const withChosen = (values: unknown, chosen: unknown): unknown => isGroup(chosen)
+    ? { ...(isGroup(values) ? values : {}), ...Object.fromEntries(Object.entries(chosen)
+        .map(([key, value]) => [key, withChosen(isGroup(values) ? values[key] : undefined, value)])) }
+    : chosen;
+
 const modeOf = ({ protocol, providerId }: FormDraftValues): string => `${protocol ?? ''}:${providerId ?? ''}`;
 
 /** What a connection mode keeps for itself. */
@@ -95,6 +101,13 @@ export class FormDraft {
         // The form shows what an event did before the next task runs. After
         // it, a value that arrives was read by the form.
         setTimeout(() => { this.acted = false; }, 0);
+    }
+
+    /** The user chose these loaded values in a dialog of the system: it answers
+     *  long after the press, maybe while the form still reads the stored ones. */
+    choose(loaded: Record<string, unknown>): void {
+        this.touched = true;
+        this.now = { ...this.now, loaded: withChosen(this.now.loaded, loaded) };
     }
 
     /** A part of the form that keeps its own fields says whether they changed

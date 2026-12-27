@@ -22,7 +22,7 @@ export const FILEN_BRIDGE_REJECTED_CHARACTERS = `.,:;"'\\/|_-`;
  * Filen Desktop 3.0.55 takes only letters and digits in its S3 access key, and
  * in the secret key also `/`, `+` and `=`. Its WebDAV server takes symbols too.
  */
-export const FILEN_S3_REJECTED_CHARACTERS = `${FILEN_BRIDGE_REJECTED_CHARACTERS.replace('/', '')}!@#$%^&*()[]{}<>?~`;
+export const FILEN_S3_REJECTED_CHARACTERS = `${FILEN_BRIDGE_REJECTED_CHARACTERS.replace('/', '')}!@#$%^&*()[]{}<>?~\``;
 export const FILEN_S3_ACCESS_KEY_REJECTED_CHARACTERS = `${FILEN_S3_REJECTED_CHARACTERS}/+=`;
 
 export const PASSWORD_PRESETS: Record<PasswordPresetId, PasswordForgeSettings> = {
