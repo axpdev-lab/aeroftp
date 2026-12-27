@@ -215,17 +215,18 @@ mod tests {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .expect("host key");
-        let config = std::sync::Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            preferred: Preferred {
+        let config = std::sync::Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.preferred = Preferred {
                 kex: Cow::Owned(vec![
                     kex,
                     kex::EXTENSION_SUPPORT_AS_SERVER,
                     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
                 ]),
                 ..Preferred::default()
-            },
-            ..Default::default()
+            };
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -234,9 +235,10 @@ mod tests {
                 let _ = russh::server::run_stream(config, stream, AnyServer).await;
             }
         });
-        let client = std::sync::Arc::new(russh::client::Config {
-            preferred: preferred(),
-            ..Default::default()
+        let client = std::sync::Arc::new({
+            let mut config = russh::client::Config::default();
+            config.preferred = preferred();
+            config
         });
         russh::client::connect(client, addr, AcceptAnyHostKey)
             .await

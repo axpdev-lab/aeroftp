@@ -178,10 +178,11 @@ pub async fn sftp_check_host_key(host: String, port: u16) -> Result<HostKeyInfo,
         result: result.clone(),
     };
 
-    let config = Config {
-        inactivity_timeout: Some(Duration::from_secs(10)),
-        preferred: crate::ssh_client_config::preferred(),
-        ..Default::default()
+    let config = {
+        let mut config = Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(10));
+        config.preferred = crate::ssh_client_config::preferred();
+        config
     };
 
     let addr = format!("{}:{}", host, port);

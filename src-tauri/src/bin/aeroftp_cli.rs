@@ -39245,8 +39245,9 @@ mod serve_sftp {
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .expect("generate ed25519 key");
 
-        let config = Arc::new(russh::server::Config {
-            methods: if auth_credentials.is_some() {
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.methods = if auth_credentials.is_some() {
                 russh::MethodSet::from(&[russh::MethodKind::Password][..])
             } else {
                 // russh 0.63 removed `all()` and split it by side. This is a
@@ -39265,9 +39266,9 @@ mod serve_sftp {
                 // behaviour-preserving is with the OLD `all()`, not with the
                 // client side.
                 russh::MethodSet::server_supported()
-            },
-            keys: vec![key],
-            ..Default::default()
+            };
+            config.keys = vec![key];
+            config
         });
 
         let listener = match tokio::net::TcpListener::bind(addr).await {

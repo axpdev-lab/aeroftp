@@ -1369,14 +1369,15 @@ fn commands_unanswered(limit: Duration) -> AerorsyncError {
 ///
 /// The channel window is [`DELTA_SSH_CHANNEL_WINDOW`], not russh's 2 MiB.
 fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
-    Config {
-        inactivity_timeout: Some(Duration::from_millis(io_timeout_ms.max(30_000) * 2)),
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        preferred,
-        nodelay: true,
-        window_size: DELTA_SSH_CHANNEL_WINDOW,
-        ..Default::default()
+    {
+        let mut config = Config::default();
+        config.inactivity_timeout = Some(Duration::from_millis(io_timeout_ms.max(30_000) * 2));
+        config.keepalive_interval = Some(Duration::from_secs(15));
+        config.keepalive_max = 3;
+        config.preferred = preferred;
+        config.nodelay = true;
+        config.window_size = DELTA_SSH_CHANNEL_WINDOW;
+        config
     }
 }
 
@@ -1929,14 +1930,15 @@ mod tests {
     ) -> (u16, Arc<AtomicU32>, Arc<AtomicU32>) {
         let nones = Arc::new(AtomicU32::new(0));
         let passwords = Arc::new(AtomicU32::new(0));
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys,
-            preferred: Preferred {
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            config.keys = keys;
+            config.preferred = Preferred {
                 key: Cow::Owned(offered),
                 ..Preferred::default()
-            },
-            ..Default::default()
+            };
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2029,12 +2031,13 @@ mod tests {
         let key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .expect("host key");
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![key],
-            window_size,
-            maximum_packet_size,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            config.keys = vec![key];
+            config.window_size = window_size;
+            config.maximum_packet_size = maximum_packet_size;
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2168,11 +2171,12 @@ mod tests {
         let key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .expect("host key");
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![key],
-            window_size: 20_000,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            config.keys = vec![key];
+            config.window_size = 20_000;
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2342,9 +2346,10 @@ mod tests {
     /// on this server: what the SFTP session pins for the delta login.
     async fn session_pin(port: u16) -> String {
         let slot = Arc::new(std::sync::Mutex::new(None));
-        let config = Arc::new(Config {
-            preferred: crate::ssh_client_config::preferred(),
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = Config::default();
+            config.preferred = crate::ssh_client_config::preferred();
+            config
         });
         let handle = client::connect(
             config,
@@ -2659,11 +2664,12 @@ mod tests {
         let log = Arc::new(KeyServerLog::default());
         let host_key = keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519)
             .expect("ed25519 key");
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            auth_rejection_time: Duration::ZERO,
-            keys: vec![host_key],
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            config.auth_rejection_time = Duration::ZERO;
+            config.keys = vec![host_key];
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2927,14 +2933,11 @@ mod tests {
             let host_key =
                 russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
             let defaults = russh::server::Config::default();
-            let config = Arc::new(russh::server::Config {
-                keys: vec![host_key],
-                window_size: if self.no_room {
-                    0
-                } else {
-                    defaults.window_size
-                },
-                ..defaults
+            let config = Arc::new({
+                let mut config = defaults;
+                config.keys = vec![host_key];
+                config.window_size = if self.no_room { 0 } else { config.window_size };
+                config
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -3396,10 +3399,11 @@ mod tests {
     async fn output_that_arrives_during_a_write_is_kept() {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            window_size: 1_000,
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 1_000;
+            config
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
