@@ -201,6 +201,7 @@ pub fn archive_receipt_matches(
         .ok()
         .and_then(|below| below.components().next()?.as_os_str().to_str())
         .filter(|name| local && is_run_stamp(name));
+    let own_run = earlier.is_none_or(|earlier| earlier == stamp);
     let stamp = earlier.unwrap_or(stamp);
     if stamp.is_empty()
         || !stamp
@@ -215,8 +216,9 @@ pub fn archive_receipt_matches(
     } else {
         join_remote(root, &base)
     };
-    if expected == receipt {
-        return true;
+    // Only a copy with the plain name is used again.
+    if expected == receipt || !own_run {
+        return expected == receipt;
     }
     let name = base.rsplit('/').next().unwrap_or("");
     let extension = name
@@ -626,7 +628,11 @@ mod tests {
             "/remote/.versions/20261110T140000Z/sub/a.txt",
             "20261111T140000Z"
         ));
-        for (rel, valid) in [("sub/a.txt", true), ("sub/b.txt", false)] {
+        for (rel, valid) in [
+            ("sub/a.txt", true),
+            ("sub/a.1.txt", false),
+            ("sub/b.txt", false),
+        ] {
             let receipt = std::path::Path::new("/local").join(super::archive_rel_path(
                 &dir,
                 "20261110T140000Z",

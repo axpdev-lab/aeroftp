@@ -21208,7 +21208,17 @@ pub(crate) mod baseline_tests {
     /// One full cycle of a service that remembers nothing of an earlier one,
     /// as after a restart.
     async fn full_cycle(provider: &mut MemoryProvider, config: CloudConfig) -> SyncOperationResult {
-        let svc = CloudService::new();
+        full_cycle_as(provider, config, false).await
+    }
+
+    /// [`full_cycle`], with the downloads of the Store version where `packaged`.
+    async fn full_cycle_as(
+        provider: &mut MemoryProvider,
+        config: CloudConfig,
+        packaged: bool,
+    ) -> SyncOperationResult {
+        let mut svc = CloudService::new();
+        svc.force_packaged_download_guard = packaged;
         svc.init(config).await;
         svc.perform_full_sync_with_provider(provider).await.unwrap()
     }
@@ -22986,13 +22996,7 @@ pub(crate) mod baseline_tests {
                     ..setup_config(local.path(), Some("one"))
                 };
 
-                let mut svc = CloudService::new();
-                svc.force_packaged_download_guard = packaged;
-                svc.init(config.clone()).await;
-                let first = svc
-                    .perform_full_sync_with_provider(&mut provider)
-                    .await
-                    .unwrap();
+                let first = full_cycle_as(&mut provider, config.clone(), packaged).await;
                 assert!(first.errors.is_empty(), "{label}: {:?}", first.errors);
                 if !kept {
                     assert_eq!(std::fs::read_to_string(&here).unwrap(), server, "{label}");
@@ -23009,7 +23013,7 @@ pub(crate) mod baseline_tests {
                     "{label}: {:?}",
                     first.skipped_details
                 );
-                let next = full_cycle(&mut provider, config.clone()).await;
+                let next = full_cycle_as(&mut provider, config.clone(), packaged).await;
                 assert_eq!(next.conflicts, 1, "{label}: {:?}", next.errors);
                 assert_eq!(std::fs::read_to_string(&here).unwrap(), WHOLE, "{label}");
                 // The way out: the user says that the local file wins.
@@ -23017,7 +23021,7 @@ pub(crate) mod baseline_tests {
                     conflict_strategy: ConflictStrategy::PreferLocal,
                     ..config
                 };
-                let last = full_cycle(&mut provider, local_wins).await;
+                let last = full_cycle_as(&mut provider, local_wins, packaged).await;
                 assert!(last.errors.is_empty(), "{label}: {:?}", last.errors);
                 assert_eq!(provider.stored[&there].0, WHOLE.as_bytes(), "{label}");
             }

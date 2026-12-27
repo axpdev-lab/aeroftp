@@ -11973,7 +11973,9 @@ mod windows_dacl {
     }
 
     /// Gives the copy `staged` the DACL of the file `source`. Where both read the
-    /// same nothing is set, and a volume that keeps no list has none to give.
+    /// same nothing is set, and a volume that keeps no list has none to give. A
+    /// copy made here is this account's, which can read its list: where that one
+    /// is refused too, it is the volume that has none.
     pub(super) fn take_from_file(
         staged: &std::path::Path,
         source: &std::path::Path,
@@ -13686,8 +13688,7 @@ fn native_copy_windows(
     })
 }
 
-/// [`native_copy_windows`] with the error of the system: a `temp` that was
-/// there already reads as `AlreadyExists`.
+/// [`native_copy_windows`] with the error of the system.
 #[cfg(windows)]
 fn copy_file_windows(
     from: &std::path::Path,
@@ -13789,21 +13790,8 @@ fn native_copy_macos(
     temp: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<(std::fs::File, InheritedAccess), crate::sync::IpcError> {
-    let (target, inherited) = open_local_copy_temp(temp)?;
-    fill_macos_copy(source, &target, permissions, cancel)?;
-    Ok((target, inherited))
-}
-
-/// The data and the extended attributes of [`native_copy_macos`], into the new
-/// owner-only file `target`.
-#[cfg(target_os = "macos")]
-fn fill_macos_copy(
-    source: &std::fs::File,
-    target: &std::fs::File,
-    permissions: &std::fs::Permissions,
-    cancel: &AtomicBool,
-) -> Result<(), crate::sync::IpcError> {
     use std::os::fd::AsRawFd;
+    let (target, inherited) = open_local_copy_temp(temp)?;
     // SAFETY: the state is freed on every path below; the callback and its
     // context (`cancel`) outlive the `fcopyfile` calls that use them; both
     // descriptors are open for the whole call.
@@ -13850,7 +13838,7 @@ fn fill_macos_copy(
         result
     };
     match copied {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok((target, inherited)),
         Err(_) if cancel.load(Ordering::Relaxed) => Err(crate::sync::IpcError::Cancelled),
         Err(error) => Err(local_copy_failed(error)),
     }
@@ -29032,86 +29020,118 @@ fn is_a_regular_file(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// Create the archive exclusively even on a volume without hard links or
-/// exclusive rename. Only return a receipt after the contents and date land,
-/// with what the move to the backup folder kept beside the bytes: the streams
-/// and the access list on Windows, the extended attributes and the access list
-/// on macOS.
+/// Copy `from` to the new backup `to`, never over an earlier one. It keeps
+/// what the move to the backup folder kept beside the bytes, as the platform
+/// copy does ([`copy_file_cancellable`]): the extended attributes and the
+/// access list on macOS, the streams and the access list on Windows.
+#[cfg(not(windows))]
 fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
-    let (mut source, meta) = open_regular_file(from)?;
-    #[cfg(not(windows))]
     let failed = |e: sync::IpcError| {
         std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e))
     };
-    #[cfg(windows)]
-    let result = {
-        let copied = copy_file_windows(from, to, &AtomicBool::new(false));
-        drop(source);
-        // An earlier backup is not ours to remove below.
-        if let Err(e) = &copied {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                return copied;
-            }
+    #[cfg(target_os = "macos")]
+    {
+        let cancel = AtomicBool::new(false);
+        match copy_file_cancellable(from, to, &cancel, LocalPublish::NoReplace) {
+            Ok(()) => return std::fs::File::open(to)?.sync_all(),
+            // exFAT, FAT: created under its name below, which refuses a taken one.
+            Err(e) if format!("{e:?}").contains(NO_REPLACE_UNAVAILABLE_MARKER) => {}
+            Err(e) => return Err(failed(e)),
         }
-        copied.and_then(|()| {
-            // A read-only file cannot be opened to write it to the disk.
-            if meta.permissions().readonly() {
-                let mut writable = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                writable.set_readonly(false);
-                std::fs::set_permissions(to, writable)?;
-            }
-            let copy = std::fs::File::options().write(true).open(to)?;
-            if copy.metadata()?.len() != meta.len() {
-                return Err(std::io::Error::other("File changed during backup"));
-            }
-            copy.sync_all()?;
-            copy.set_modified(meta.modified()?)?;
-            drop(copy);
-            std::fs::set_permissions(to, meta.permissions())?;
-            windows_dacl::take_from_file(to, from)
-        })
-    };
-    #[cfg(not(windows))]
-    let result = {
-        #[cfg_attr(target_os = "macos", allow(unused_mut))]
-        let (mut copy, inherited) = open_local_copy_temp(to).map_err(failed)?;
+    }
+    let (mut source, meta) = open_regular_file(from)?;
+    let (mut copy, inherited) = open_local_copy_temp(to).map_err(failed)?;
+    let result = (|| {
+        if std::io::copy(&mut source, &mut copy)? != meta.len() {
+            return Err(std::io::Error::other("File changed during backup"));
+        }
+        copy.sync_all()?;
+        copy.set_modified(meta.modified()?)?;
         #[cfg(target_os = "macos")]
-        let written = (|| {
-            let permissions = to.parent().map_or_else(
-                || meta.permissions(),
-                |folder| macos_copy_permissions(&source, folder, meta.permissions()),
-            );
-            fill_macos_copy(&source, &copy, &permissions, &AtomicBool::new(false))
-                .map_err(failed)?;
-            if copy.metadata()?.len() != meta.len() {
-                return Err(std::io::Error::other("File changed during backup"));
-            }
-            copy.sync_all()?;
-            secure_macos_copy(&source, &copy, inherited, &permissions)?;
-            stamp_macos_copy(&source, &copy)
-        })();
+        macos_acl::restore(&copy, inherited)?;
         #[cfg(not(target_os = "macos"))]
-        let written = (|| {
-            let () = inherited;
-            if std::io::copy(&mut source, &mut copy)? != meta.len() {
-                return Err(std::io::Error::other("File changed during backup"));
-            }
-            copy.sync_all()?;
-            copy.set_modified(meta.modified()?)?;
-            copy.set_permissions(meta.permissions())
-        })();
-        written
-    };
+        let () = inherited;
+        copy.set_permissions(meta.permissions())
+    })();
+    drop(copy);
     if result.is_err() {
         remove_local_copy_temp(to);
     }
     result
 }
 
+/// The copy is finished in a folder of its own, closed to other accounts where
+/// the volume has access lists, and takes its name in one step that refuses a
+/// taken one: a failure only ever removes what was made here.
+#[cfg(windows)]
+fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let (source, meta) = open_regular_file(from)?;
+    let folder = tempfile::Builder::new()
+        .prefix(".aeroftp-copy-")
+        .tempdir_in(to.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let _ = windows_acl::restrict_new_folder_to_owner(folder.path());
+    let staged = folder.path().join("copy");
+    let result = (|| {
+        copy_file_windows(from, &staged, &AtomicBool::new(false))?;
+        // A read-only file cannot be opened to write it to the disk.
+        if meta.permissions().readonly() {
+            let mut writable = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(&staged, writable)?;
+        }
+        let copy = std::fs::File::options().write(true).open(&staged)?;
+        if copy.metadata()?.len() != meta.len() {
+            return Err(std::io::Error::other("File changed during backup"));
+        }
+        copy.sync_all()?;
+        copy.set_modified(meta.modified()?)?;
+        drop(copy);
+        std::fs::set_permissions(&staged, meta.permissions())?;
+        windows_dacl::take_from_file(&staged, from)?;
+        rename_no_replace(&staged, to)
+    })();
+    drop(source);
+    if result.is_err() {
+        remove_local_copy_temp(&staged);
+    }
+    result
+}
+
+/// When anything of the open file last changed: its bytes, its attributes, its
+/// streams or who may read it. Setting the date back moves it on.
+#[cfg(unix)]
+fn last_change(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata()
+        .map(|meta| (meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(windows)]
+fn last_change(file: &std::fs::File) -> std::io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open for the call, and basic has the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    Ok(basic.ChangeTime)
+}
+
 /// A refused download may be retried on every run. Only reuse a previous
-/// independent archive of the same relative name, date and complete contents.
+/// independent archive of the same relative name, date and complete contents,
+/// made after the last change of the file: what lies beside the bytes, an
+/// attribute or a stream, is not compared.
 /// Never trust a legacy hard link to the current file.
 fn prior_snapshot(
     root: &std::path::Path,
@@ -29146,6 +29166,7 @@ fn prior_snapshot(
     if a.len() != b.len()
         || a.modified().ok()? != b.modified().ok()?
         || a.permissions() != b.permissions()
+        || last_change(&live).ok()? > last_change(&old).ok()?
         || transfer_dag::held_file_id(&old)? == transfer_dag::held_file_id(&live)?
     {
         return None;
@@ -51427,6 +51448,41 @@ mod sync_backup_archive_local_tests {
             assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
             super::remove_local_copy_temp(&kept);
         }
+    }
+
+    /// A change beside the bytes, with the date as before, asks for a new backup.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_backup_older_than_a_change_beside_the_bytes_is_not_used_again() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::sync_backup::BackupDir::parse(".versions").unwrap();
+        let live = root.path().join("a.txt");
+        let archive = root.path().join(".versions/20260925T070000Z/a.txt");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&live, b"unchanged").unwrap();
+        super::keep_in_place(&live, &archive).unwrap();
+        let prior = || super::prior_snapshot(root.path(), &dir, "a.txt");
+        assert!(
+            prior().is_some(),
+            "an unchanged file needs no second backup"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let date = std::fs::metadata(&live).unwrap().modified().unwrap();
+        #[cfg(windows)]
+        std::fs::write(format!("{}:note", live.display()), b"new").unwrap();
+        #[cfg(unix)]
+        {
+            let before = std::fs::metadata(&live).unwrap().permissions();
+            let mut other = before.clone();
+            other.set_readonly(true);
+            std::fs::set_permissions(&live, other).unwrap();
+            std::fs::set_permissions(&live, before).unwrap();
+        }
+        let writable = std::fs::File::options().write(true).open(&live).unwrap();
+        writable.set_modified(date).unwrap();
+        drop(writable);
+        assert!(prior().is_none());
     }
 
     /// CodeRabbit 5063476457 on #1805: the copy left behind what the move kept,
