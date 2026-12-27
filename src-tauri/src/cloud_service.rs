@@ -22962,6 +22962,7 @@ pub(crate) mod baseline_tests {
             .concat()
             {
                 let label = format!("{case}, {strategy:?}, packaged {packaged}");
+                let _store = packaged.then(StoreProofs::hold);
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let names = ["keep.txt", "note.txt"];
