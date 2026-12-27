@@ -444,6 +444,8 @@ struct AccountRows {
     /// A folder as it was asked for, and as the server named it once entered
     /// (`/www` is `/public_html`).
     aliases: BTreeMap<String, String>,
+    /// How many listings were recorded: the place of the next one.
+    listed: u64,
 }
 
 #[derive(Default)]
@@ -453,6 +455,8 @@ struct UnreadRows {
     /// The names that were read beside them: a row may hold one of these too,
     /// and an entry the caller saw is not a hidden one.
     seen: HashSet<String>,
+    /// Its place among the account's listings, for two names of one folder.
+    at: u64,
 }
 
 impl UnreadRows {
@@ -552,6 +556,8 @@ pub(crate) fn note_unread_rows(
         return;
     }
     let account = all.entry(account.to_string()).or_default();
+    account.listed += 1;
+    unread.at = account.listed;
     let folder = account.key(folder);
     // What this session knew below a folder this listing may hide is older than
     // the listing: the server may hold another folder there by now.
@@ -598,10 +604,10 @@ pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
     for folder in moved {
         let key = account.key(&folder);
         if key != folder {
-            if let Some(mut older) = account.folders.remove(&folder) {
+            if let Some(known) = account.folders.remove(&folder) {
                 let listings = account.folders.entry(key).or_default();
-                older.append(listings);
-                *listings = older;
+                listings.extend(known);
+                listings.sort_by_key(|(_, unread)| unread.at);
             }
         }
     }
@@ -1276,6 +1282,22 @@ mod tests {
         assert!(!held("/wwwx/sub/lost.txt"));
         note("/public_html/sub", &[]);
         assert!(!held("/www/sub/lost.txt"), "listed again by its other name");
+
+        // Both names listed before they are known for one: the later one counts.
+        for (asked, named) in [("/a1", "/b1"), ("/b2", "/a2")] {
+            let (first, second) = if asked == "/a1" {
+                (named, asked)
+            } else {
+                (asked, named)
+            };
+            note(first, &["type=file; a.txt", "broken other.txt"]);
+            note(second, &["type=file; a.txt", "broken lost.txt"]);
+            note_folder_name(ACCOUNT, asked, named);
+            for folder in [asked, named] {
+                assert!(held(&format!("{folder}/lost.txt")), "{folder}");
+                assert!(!held(&format!("{folder}/other.txt")), "{folder}");
+            }
+        }
 
         // A name that is the start of the server's own is not read twice.
         note_folder_name(ACCOUNT, "/data", "/data/one");
