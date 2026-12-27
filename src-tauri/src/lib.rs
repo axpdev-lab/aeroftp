@@ -30414,13 +30414,37 @@ struct RecoveryBackupNoticeDto {
     backup_path: String,
 }
 
-/// Return all unacknowledged durable recovery backup notices persisted in SQLite.
+/// The notices the window may show: with several accounts, not those of a pair
+/// that waits for another one, which finds them at its own entry. Behind the
+/// lock screen nobody can be told apart, so there are none.
+fn pending_recovery_backup_notices() -> Result<Vec<(String, String)>, String> {
+    if !cloud_account::several_accounts() {
+        return crate::sync::list_all_pending_recovery_backup_notices();
+    }
+    let Some(store) = credential_store::CredentialStore::from_cache() else {
+        return Ok(Vec::new());
+    };
+    let of_others: Vec<(String, String)> = cloud_account::all_entries()
+        .iter()
+        .filter(|config| cloud_account::waits(&store, config))
+        .map(|config| {
+            (
+                config.local_folder.to_string_lossy().to_string(),
+                config.remote_folder.clone(),
+            )
+        })
+        .collect();
+    crate::sync::list_pending_recovery_backup_notices_without(&of_others)
+}
+
+/// Return the unacknowledged durable recovery backup notices persisted in SQLite
+/// that the account in the window may see.
 /// Reading notices never deletes them; removal requires explicit UI acknowledgement.
 #[tauri::command]
 async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBackupNoticeDto>, String>
 {
     tokio::task::spawn_blocking(|| {
-        crate::sync::list_all_pending_recovery_backup_notices().map(|rows| {
+        pending_recovery_backup_notices().map(|rows| {
             rows.into_iter()
                 .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
                     original_path,
@@ -36960,7 +36984,28 @@ mod background_sync_quit_guard_tests {
             };
             bench.activate(bench.second);
             assert_eq!(shown(), [scope(&two)], "the panel of the second account");
+            // The same for the notices of kept files: each account finds its
+            // own, still unacknowledged, and a pair that is gone is nobody's.
+            let written = |id: &str| (format!("/{id}/a.txt"), format!("/{id}/a.txt.bak"));
+            for pair in [&one, &two] {
+                sync::record_recovery_backup_notices(
+                    &pair.local_path.to_string_lossy(),
+                    &pair.remote_path,
+                    &[written(&pair.id)],
+                )
+                .unwrap();
+            }
+            sync::record_recovery_backup_notices("/gone", "/gone", &[written("gone")]).unwrap();
+            let of_this_test = || -> Vec<(String, String)> {
+                let all = [written("one"), written("two"), written("gone")];
+                let mut seen = pending_recovery_backup_notices().unwrap();
+                seen.retain(|notice| all.contains(notice));
+                seen.sort();
+                seen
+            };
+            assert_eq!(of_this_test(), [written("gone"), written("two")]);
             bench.activate(bench.first);
+            assert_eq!(of_this_test(), [written("gone"), written("one")]);
             assert_eq!(shown(), [scope(&one)], "the panel of the first account");
             let ended = sync_now(None).await.expect("the pair of the first account");
             assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");

@@ -313,19 +313,21 @@ pub(crate) fn several_accounts() -> bool {
         .is_ok_and(|users| users.len() > 1)
 }
 
-/// The enabled entries the worker syncs: the pairs, or the configuration
-/// when there are none.
-fn enabled_entries() -> Vec<CloudConfig> {
+/// Every entry AeroCloud knows, turned off or not: the pairs, or the
+/// configuration when there are none.
+pub(crate) fn all_entries() -> Vec<CloudConfig> {
     let pairs = cloud_pairs::load_cloud_pairs_config().pairs;
     if pairs.is_empty() {
-        let config = cloud_config::load_cloud_config();
-        return if config.enabled { vec![config] } else { vec![] };
+        return vec![cloud_config::load_cloud_config()];
     }
-    pairs
-        .iter()
-        .filter(|pair| pair.enabled)
-        .map(CloudPathPair::to_cloud_config)
-        .collect()
+    pairs.iter().map(CloudPathPair::to_cloud_config).collect()
+}
+
+/// The enabled entries, those the worker syncs.
+fn enabled_entries() -> Vec<CloudConfig> {
+    let mut entries = all_entries();
+    entries.retain(|config| config.enabled);
+    entries
 }
 
 /// Whether anything AeroCloud syncs belongs to the active account.

@@ -109,8 +109,9 @@ describe('closing connection form tabs', () => {
         show('stored', '', false);
         await act(async () => {
             host.querySelector('[data-form-tab-id="a"]')!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+            // In the task of the event, as the form shows it.
+            show('typed', '', false);
         });
-        show('typed', '', false);
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
         // Closed before the reading ends, then after it.
         await close('a');

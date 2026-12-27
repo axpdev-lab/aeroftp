@@ -97,6 +97,8 @@ export interface IntroHubProps {
     onOpenMtpDeviceProfile?: (device: MtpDeviceInfo, profile: ServerProfile, scope?: ConnectScope) => void | Promise<void>;
     /** Puts the live session tab aside before a connect replaces its backend. */
     onParkActiveSession?: () => void;
+    /** Receives how to ask whether an open form tab has unsaved changes. */
+    formsDirtyRef?: React.MutableRefObject<() => boolean>;
 }
 
 function generateTabId(): string {
@@ -335,6 +337,13 @@ export function IntroHub(props: IntroHubProps) {
     const formTabIds = useMemo(() => formTabs.map(ft => ft.id), [formTabs]);
     const tabClose = useFormTabClose({ tabIds: formTabIds, close: handleCloseFormTab, activate: setActiveTab });
     const requestCloseFormTabs = tabClose.requestClose;
+    const { draftOf } = tabClose;
+    const { formsDirtyRef } = props;
+    useEffect(() => {
+        if (!formsDirtyRef) return;
+        formsDirtyRef.current = () => formTabIds.some(id => draftOf(id).isDirty());
+        return () => { formsDirtyRef.current = () => false; };
+    }, [formsDirtyRef, formTabIds, draftOf]);
 
     // Drag-to-reorder form tabs (Ehud #347). The header's FormTab type does
     // not carry connectionParams, so map the reordered ids back onto the

@@ -344,7 +344,7 @@ import {
 } from './utils/sftpDownloadPresets';
 import { connectionProtocolLabel, scpFallbackConnectParam, wentOnOverScpAfter } from './utils/scpFallback';
 import { remoteCopyUrl } from './utils/copyUrl';
-import { serverHost } from './utils/serverHost';
+import { serverHost, sshHost } from './utils/serverHost';
 import {
   TRANSFER_SPEED_PRESETS,
   deriveTransferSpeedPreset,
@@ -1382,6 +1382,8 @@ const App: React.FC = () => {
   const [aeroSyncBusy, setAeroSyncBusy] = useState(false);
   const aeroSyncBusyRef = useRef(false);
   const devToolsDirtyRef = useRef(false);
+  /** Whether a server form in its tab has unsaved changes: IntroHub answers. */
+  const formsDirtyRef = useRef<() => boolean>(() => false);
   const handleAeroSyncBusyChange = useCallback((busy: boolean) => {
     aeroSyncBusyRef.current = busy;
     setAeroSyncBusy(busy);
@@ -2712,7 +2714,7 @@ const App: React.FC = () => {
    *  back to the same account finds the edits still there. */
   const [leaveQuestion, setLeaveQuestion] = useState<{ answer: (leave: boolean) => void } | null>(null);
   const mayLeaveAccount = useLatestCallback((): Promise<boolean> => {
-    if (!previewDirtyRef.current && !devToolsDirtyRef.current) return Promise.resolve(true);
+    if (!previewDirtyRef.current && !devToolsDirtyRef.current && !formsDirtyRef.current()) return Promise.resolve(true);
     leaveQuestion?.answer(false);
     return new Promise(resolve => {
       setLeaveQuestion({ answer: leave => { setLeaveQuestion(null); resolve(leave); } });
@@ -2889,7 +2891,7 @@ const App: React.FC = () => {
     cloudPublicUrlBase,
     adoptOpenedCloudFolder,
   } = useCloudSync({
-    activityLog, humanLog, t, checkForUpdate, isAppLocked,
+    activityLog, humanLog, t, checkForUpdate, isAppLocked, account: tabsAccount,
     filePanels: {
       isConnected,
       refreshRemote: () => { void loadRemoteFiles(undefined, true); },
@@ -5666,7 +5668,7 @@ const App: React.FC = () => {
   const canSendSiteCommand = siteCommandAvailable(isConnected, liveConnectionParams.protocol);
   const canOpenSshShell = isConnected && isSshProtocol(liveConnectionParams.protocol);
   const sshLogin = useMemo(() => canOpenSshShell ? {
-    host: serverHost(liveConnectionParams.server),
+    host: sshHost(liveConnectionParams.server),
     port: liveConnectionParams.port || 22,
     username: liveConnectionParams.username,
     privateKeyPath: liveConnectionParams.options?.private_key_path,
@@ -14059,6 +14061,8 @@ const App: React.FC = () => {
     setShowAzureTrash(false);
     setShowNextcloudTrash(false);
     setShowSiteCommand(false);
+    closeSettings();
+    setShowCloudPanel(false);
     setShowMcpDialog(false);
     setShowExportImport(false);
     setShowConnectUrlModal(false);
@@ -23569,6 +23573,7 @@ const App: React.FC = () => {
         />
         <ShortcutsDialog isOpen={showShortcutsDialog} onClose={() => setShowShortcutsDialog(false)} />
         <SettingsPanel
+          key={`settings-${windowMount}`}
           isOpen={showSettingsPanel}
           isAppLocked={isAppLocked || accountLockState === 'needed'}
           onClose={closeSettings}
@@ -23605,6 +23610,7 @@ const App: React.FC = () => {
           } : undefined}
         />
         <CloudPanel
+          key={`cloud-${windowMount}`}
           isOpen={showCloudPanel}
           onClose={() => setShowCloudPanel(false)}
           onOpenServers={() => setShowConnectionScreen(true)}
@@ -24130,6 +24136,7 @@ const App: React.FC = () => {
             <IntroHub
               visible={showConnectionScreen}
               key={windowMount}
+              formsDirtyRef={formsDirtyRef}
               vaultReady={vaultBootComplete && !isAppLocked && !showMasterPasswordSetup}
               registerProfileConnector={registerProfileConnector}
               connectionParams={connectionParams}

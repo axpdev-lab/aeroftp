@@ -12,7 +12,7 @@
  *   - menu-event listener for tray actions (sync_now, pause, open_folder, check_update)
  */
 
-import { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import { useState, useCallback, useEffect, useRef, useLayoutEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { createTauriListener } from './useTauriListener';
 import { logger } from '../utils/logger';
@@ -32,6 +32,8 @@ interface UseCloudSyncOptions {
   t: (key: string, params?: Record<string, string | number>) => string;
   checkForUpdate: (manual?: boolean) => void;
   isAppLocked: boolean;
+  /** The account in the window; `undefined` until it is known. */
+  account: number | null | undefined;
   /** The file panels a cycle refreshes when it ends: the remote one only
    *  while a server is open, as a cycle needs none. */
   filePanels?: { isConnected: boolean; refreshRemote: () => void; refreshLocal: () => void };
@@ -73,7 +75,7 @@ interface CloudConfigRead {
 }
 
 export function useCloudSync(options: UseCloudSyncOptions) {
-  const { activityLog, humanLog, t, checkForUpdate, isAppLocked } = options;
+  const { activityLog, humanLog, t, checkForUpdate, isAppLocked, account } = options;
 
   // Cloud state
   const [showCloudPanel, setShowCloudPanel] = useState(false);
@@ -212,6 +214,33 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   useEffect(() => {
     void recoveryAckDriverRef.current.onCommittedEntries(activityLog.entries);
   }, [activityLog.entries]);
+
+  const recordRecoveryBackups = useCallback((backups: RecoveryBackupNotice[]) => {
+    if (!Array.isArray(backups) || backups.length === 0) return;
+    const { activityLog: al } = callbacksRef.current;
+    const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
+    // Only retry ACK synchronously for notices ALREADY committed in an
+    // earlier render (`awaitingCommit === false`) when no new log row was
+    // added. Retry timer scheduling is centralized in `recoveryAckDriverRef`.
+    if (ingestResult.requeuedCommittedCount > 0) {
+      void recoveryAckDriverRef.current.onRequeuedCommitted(al.entries);
+    }
+  }, []);
+
+  // Surface any durable recovery backup notices persisted before UI mount or
+  // across a crash between SQLite intent retirement and event delivery. Asked
+  // once the account in the window is known, and again for another one: each
+  // sees, and so acknowledges, only its own.
+  useEffect(() => {
+    if (account === undefined) return;
+    let current = true;
+    void invoke<RecoveryBackupNotice[]>('list_pending_cloud_recovery_backup_notices')
+      .then((pending) => { if (current) recordRecoveryBackups(pending); })
+      .catch((err) => {
+        logger.debug('Failed to list pending cloud recovery backup notices:', err);
+      });
+    return () => { current = false; };
+  }, [account, recordRecoveryBackups]);
 
   useEffect(() => {
     let mounted = true;
@@ -362,18 +391,6 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
     });
 
-    const recordRecoveryBackups = (backups: RecoveryBackupNotice[]) => {
-      if (!Array.isArray(backups) || backups.length === 0) return;
-      const { activityLog: al } = callbacksRef.current;
-      const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
-      // Only retry ACK synchronously for notices ALREADY committed in an
-      // earlier render (`awaitingCommit === false`) when no new log row was
-      // added. Retry timer scheduling is centralized in `recoveryAckDriverRef`.
-      if (ingestResult.requeuedCommittedCount > 0) {
-        void recoveryAckDriverRef.current.onRequeuedCommitted(al.entries);
-      }
-    };
-
     const unlistenRecoveryBackup = createTauriListener<{
       preservedBackups?: { originalPath: string; backupPath: string }[];
     }>('cloud-sync-recovery-backup', (event) => {
@@ -450,19 +467,6 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       if (filePanels?.isConnected) filePanels.refreshRemote();
       filePanels?.refreshLocal();
     });
-
-    // Surface any durable recovery backup notices persisted before UI mount or
-    // across a crash between SQLite intent retirement and event delivery.
-    void invoke<{ originalPath: string; backupPath: string }[]>(
-      'list_pending_cloud_recovery_backup_notices'
-    )
-      .then((pending) => {
-        if (!mounted) return;
-        recordRecoveryBackups(pending);
-      })
-      .catch((err) => {
-        logger.debug('Failed to list pending cloud recovery backup notices:', err);
-      });
 
     const reread = rereadConfig.current;
     return () => {

@@ -1632,6 +1632,7 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: locked,
+            account: null,
         });
         return null;
     };
@@ -1716,6 +1717,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
             t: (key: string) => key,
             checkForUpdate: vi.fn(),
             isAppLocked: true,
+            account: null,
         });
         return null;
     };
@@ -1743,6 +1745,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string) => key,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                account: null,
                 filePanels: { isConnected, refreshRemote, refreshLocal },
             });
             return null;
@@ -1774,6 +1777,7 @@ describe('the AeroCloud identity is set by one function per source', () => {
                 t: (key: string, args?: Record<string, unknown>) => `${key} ${Object.values(args ?? {}).join(' ')}`,
                 checkForUpdate: vi.fn(),
                 isAppLocked: true,
+                account: null,
             });
             return null;
         };
