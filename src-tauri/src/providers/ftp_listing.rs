@@ -595,10 +595,18 @@ pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
     }
     let account = all.entry(account.to_string()).or_default();
     account.aliases.remove(&asked);
-    let mut moved = account.below(&asked);
-    moved.push(asked.clone());
-    if asked != named {
-        account.aliases.insert(asked, named);
+    // Below a folder with two names (`/www/sub`), the listing may be kept under
+    // the other one (`/public_html/sub`): both name the folder entered. Only the
+    // parent is resolved: the folder's own name may have led elsewhere before.
+    let (parent, name) = asked.rsplit_once('/').unwrap_or_default();
+    let resolved = crate::sync_core::walk_path_key(&format!("{}/{name}", account.key(parent)));
+    let mut moved = Vec::new();
+    for name in [resolved, asked] {
+        moved.extend(account.below(&name));
+        moved.push(name.clone());
+        if name != named {
+            account.aliases.insert(name, named.clone());
+        }
     }
     // What was listed before under the name asked for moves with it.
     for folder in moved {
@@ -1282,6 +1290,19 @@ mod tests {
         assert!(!held("/wwwx/sub/lost.txt"));
         note("/public_html/sub", &[]);
         assert!(!held("/www/sub/lost.txt"), "listed again by its other name");
+
+        // A link inside a folder that has two names itself.
+        note("/public_html/link", &["broken lost.txt"]);
+        note_folder_name(ACCOUNT, "/www/link", "/storage");
+        for folder in ["/www/link", "/public_html/link", "/storage"] {
+            assert!(held(&format!("{folder}/lost.txt")), "{folder}");
+        }
+        // Links that lead elsewhere now: the folder one led to keeps its name.
+        note_folder_name(ACCOUNT, "/www/link", "/newer");
+        assert!(held("/storage/lost.txt") && !held("/public_html/link/lost.txt"));
+        note_folder_name(ACCOUNT, "/www", "/new");
+        note("/new", &["broken fresh.txt"]);
+        assert!(held("/www/fresh.txt") && !held("/public_html/fresh.txt"));
 
         // Both names listed before they are known for one: the later one counts.
         for (asked, named) in [("/a1", "/b1"), ("/b2", "/a2")] {
