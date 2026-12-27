@@ -37765,6 +37765,24 @@ fn webdav_app(state: ServeHttpState) -> Router {
         .with_state(state)
 }
 
+/// [`webdav_app`] for the drive of `mount` on Windows. With `--read-only` it
+/// refuses every request that changes something.
+#[cfg(any(windows, test))]
+fn windows_mount_app(state: ServeHttpState, read_only: bool) -> Router {
+    webdav_app(state).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let reads = matches!(
+                request.method().as_str(),
+                "OPTIONS" | "GET" | "HEAD" | "PROPFIND"
+            );
+            if read_only && !reads {
+                return serve_error_response(StatusCode::FORBIDDEN, "The mount is read-only");
+            }
+            next.run(request).await
+        },
+    ))
+}
+
 async fn cmd_serve_webdav(
     url: &str,
     path: &str,
@@ -69277,7 +69295,7 @@ async fn cmd_mount_windows(
         zoneless_dates_as_utc: true,
     };
 
-    let app = webdav_app(state.clone());
+    let app = windows_mount_app(state.clone(), read_only);
 
     let bind_addr: SocketAddr = addr.parse().unwrap();
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
@@ -129014,6 +129032,78 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 );
             }
         }
+    }
+
+    /// The bridge of a Windows mount over a fake with `/a.txt`, on a local port.
+    async fn served_windows_mount(read_only: bool) -> (ServeHttpState, String) {
+        let mut fake = CliEditFakeProvider::new();
+        fake.remote_files
+            .insert("/a.txt".to_string(), b"kept".to_vec());
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(Box::new(fake) as Box<dyn StorageProvider>)),
+            provider_label: "fake".to_string(),
+            base_path: "/".to_string(),
+            auth_token: None,
+            warnings: ServedWarnings::stderr(OutputFormat::Text),
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = windows_mount_app(state.clone(), read_only);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (state, url)
+    }
+
+    async fn windows_asks(
+        method: &str,
+        url: &str,
+        lock: Option<&str>,
+        body: Vec<u8>,
+    ) -> reqwest::Response {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut request = client
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
+            .header("Content-Length", body.len())
+            .body(body);
+        if let Some(lock) = lock {
+            request = request.header("If", format!("({lock})"));
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn held_by_the_mount(state: &ServeHttpState, path: &str) -> Option<Vec<u8>> {
+        let mut guard = state.provider.lock().await;
+        guard
+            .as_any_mut()
+            .downcast_mut::<CliEditFakeProvider>()
+            .expect("the fake")
+            .remote_files
+            .get(path)
+            .cloned()
+    }
+
+    /// `mount --read-only` on Windows only said so: the drive took writes.
+    #[tokio::test]
+    async fn a_read_only_mount_lists_and_refuses_every_change() {
+        let (state, url) = served_windows_mount(true).await;
+        for (method, status) in [
+            ("PROPFIND", 207),
+            ("PUT", 403),
+            ("DELETE", 403),
+            ("MOVE", 403),
+            ("COPY", 403),
+            ("MKCOL", 403),
+            ("PROPPATCH", 403),
+            ("LOCK", 403),
+        ] {
+            let answer = windows_asks(method, &format!("{url}/a.txt"), None, vec![]).await;
+            assert_eq!(answer.status().as_u16(), status, "{method}");
+        }
+        assert_eq!(
+            held_by_the_mount(&state, "/a.txt").await.as_deref(),
+            Some(b"kept".as_slice())
+        );
     }
 
     /// A DELETE of the served root recursed into the whole base path, and a
