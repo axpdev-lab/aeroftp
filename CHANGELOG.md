@@ -101,7 +101,9 @@ The complete change record, one row per change with its pull request, is in the 
 - **An AeroShare recipient is told as soon as the file has arrived** (#1806).
 - **Rename and folder move work on S3 services that cannot copy by themselves** (#1771), and on Azure a file and a folder with the same name are both copied and both deleted (#1752).
 - **Folders copy on FTP servers that hide why they refuse one,** such as vsftpd (#1804).
-- **Folders open on FTP servers for Windows that write the year first in a listing.**
+- **A sync no longer deletes the local copy of a file that an FTP server lists in a form AeroFTP cannot read.** The folder is refused with the reason; browsing it shows the files that could be read, with a warning.
+- **FTP folders are read in more forms:** the year first and sizes with thousands separators on Windows servers, the short rows of Rumpus, a tab before the name, and the links of ProFTPD.
+- **FTP works with a server reached over IPv6** that accepts only the extended passive mode.
 - **FTPS no longer hangs on a command left waiting in the encrypted channel** (#1750).
 - **A file of yours named `<file>.aerotmp` is left alone** (#1795, #1805).
 
