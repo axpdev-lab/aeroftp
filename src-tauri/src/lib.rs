@@ -25771,7 +25771,8 @@ async fn get_remote_files_recursive_with_progress(
                 continue;
             }
 
-            let entries = match ftp_manager.list_files().await {
+            // Strict: a row that could not be read is a file read as deleted.
+            let entries = match ftp_manager.list_files_for_probe(false).await {
                 Ok(e) => e,
                 Err(e) => {
                     info!("Warning: Could not list files in {}: {}", current_dir, e);

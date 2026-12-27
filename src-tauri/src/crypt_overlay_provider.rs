@@ -1997,7 +1997,12 @@ impl StorageProvider for CryptOverlayProvider {
             // the overlay hides (foreign, or one it cannot decrypt) would
             // make the inner rmdir refuse after the sentinel was gone, and
             // the folder would stay without the dirIV its names need.
-            let raw = self.inner.list(&enc).await?;
+            let (raw, gaps) = self.inner.list_with_gaps(&enc).await?;
+            if gaps {
+                return Err(ProviderError::ParseError(format!(
+                    "Some rows of the listing of {path} could not be read: it was not removed"
+                )));
+            }
             if let Some(other) = raw.iter().find(|entry| !self.keys.is_sentinel(&entry.name)) {
                 return Err(ProviderError::DirectoryNotEmpty(format!(
                     "{path} holds {} on the remote, which the encrypted view does not show",

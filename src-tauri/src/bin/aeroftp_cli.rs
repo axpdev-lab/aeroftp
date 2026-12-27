@@ -44234,8 +44234,13 @@ async fn build_rm_dry_run_plan(
             continue;
         }
         let dir = dirs[idx].path.clone();
-        let listing =
-            ftp_client_gui_lib::sync_core::listing_to_remove(&dir, provider.list(&dir).await?)?;
+        let (listing, gaps) = provider.list_with_gaps(&dir).await?;
+        if gaps {
+            return Err(ProviderError::ParseError(format!(
+                "Some rows of the listing of {dir} could not be read: nothing was removed"
+            )));
+        }
+        let listing = ftp_client_gui_lib::sync_core::listing_to_remove(&dir, listing)?;
         if idx == 0 {
             scope.learn_root_listing(&listing);
         }
