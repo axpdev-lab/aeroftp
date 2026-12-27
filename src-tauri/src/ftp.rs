@@ -37,6 +37,11 @@ pub enum FtpManagerError {
     #[error("Operation failed: FTP status {code}: command rejected")]
     Refused { code: u16 },
 
+    /// A listing with rows that could not be read, where every row counts.
+    /// Same text as `OperationFailed`.
+    #[error("Operation failed: {0}")]
+    IncompleteListing(String),
+
     #[error("Timeout occurred")]
     Timeout,
 }
@@ -451,7 +456,7 @@ impl FtpManager {
         };
         Ok(listing
             .entries_for(purpose, "LIST")
-            .map_err(FtpManagerError::OperationFailed)?)
+            .map_err(FtpManagerError::IncompleteListing)?)
     }
 
     fn definitive_refusal(error: &FtpError) -> bool {

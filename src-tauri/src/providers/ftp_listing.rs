@@ -469,13 +469,15 @@ pub(crate) fn note_unread_rows(account: &str, folder: &str, listing: &Listing) {
     let folders = all.entry(account.to_string()).or_default();
     // What was known below a folder this listing may hide is older than the
     // listing: the server may hold another folder there by now.
-    folders.retain(|known, _| {
-        let below = known
-            .strip_prefix(folder.trim_end_matches('/'))
-            .and_then(|rest| rest.strip_prefix('/'))
-            .and_then(|rest| rest.split('/').next());
-        !below.is_some_and(|name| unread.may_hide(name))
-    });
+    if !unread.rows.is_empty() {
+        folders.retain(|known, _| {
+            let below = known
+                .strip_prefix(folder.trim_end_matches('/'))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .and_then(|rest| rest.split('/').next());
+            !below.is_some_and(|name| unread.may_hide(name))
+        });
+    }
     folders.insert(folder, unread);
 }
 

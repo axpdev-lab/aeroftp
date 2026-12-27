@@ -13382,6 +13382,7 @@ pub(crate) mod walk_scope_tests {
     /// ending in `/` is a folder, the slash dropped). Paths are resolved
     /// against the working directory with `.` and `..` read as a server reads
     /// them; every DELE, RMD and STOR is logged with the path it reached.
+    /// A LIST of `/busy` gets a `425`.
     async fn serve_tree(
         stream: TcpStream,
         listings: Listings,
@@ -13471,6 +13472,13 @@ pub(crate) mod walk_scope_tests {
                         "" | "-a" => cwd.clone(),
                         other => resolve(&cwd, other),
                     };
+                    if target == "/busy" {
+                        let reply = b"425 Can't open data connection.\r\n";
+                        if write.write_all(reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let names = listings
                         .iter()
                         .find(|(folder, _)| *folder == target)

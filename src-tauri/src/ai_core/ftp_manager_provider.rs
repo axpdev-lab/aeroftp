@@ -11,7 +11,7 @@
 //! over the file in place. Only what the manager can do is delegated; the
 //! rest answers `NotSupported`.
 
-use crate::ftp::FtpManager;
+use crate::ftp::{FtpManager, FtpManagerError};
 use crate::providers::{ProviderError, ProviderType, RemoteEntry, StorageProvider};
 use async_trait::async_trait;
 
@@ -57,7 +57,9 @@ impl FtpManagerProvider {
         path: &str,
         include_hidden: bool,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.read_folder(path, include_hidden, false).await
+        self.read_folder(path, include_hidden, false)
+            .await
+            .map_err(failed)
     }
 
     /// One folder, with the reason when it cannot be listed.
@@ -72,16 +74,20 @@ impl FtpManagerProvider {
                 // stat uses list_probe directly, so this does not recurse
                 // into list. Only an independent exact parent lookup can
                 // turn an ambiguous refused CWD into a missing directory.
-                match (self.stat(path).await, error) {
+                match (self.stat(path).await, error.downcast_ref()) {
                     (Err(ProviderError::NotFound(_)), _) => {
                         Err(ProviderError::NotFound(path.into()))
                     }
                     // The folder is there and the session still answers: what
                     // failed is this folder, and a search goes on without it.
-                    (Ok(_), ProviderError::ServerError(message)) => {
-                        Err(ProviderError::PermissionDenied(message))
+                    (Ok(_), Some(FtpManagerError::Refused { code: 500..=599 })) => {
+                        Err(ProviderError::PermissionDenied(error.to_string()))
                     }
-                    (_, error) => Err(error),
+                    (Ok(_), Some(FtpManagerError::IncompleteListing(message))) => {
+                        Err(ProviderError::ParseError(message.clone()))
+                    }
+                    // A temporary refusal (`425`) says nothing about access.
+                    _ => Err(failed(error)),
                 }
             }
         }
@@ -92,16 +98,15 @@ impl FtpManagerProvider {
         path: &str,
         include_hidden: bool,
         display: bool,
-    ) -> Result<Vec<RemoteEntry>, ProviderError> {
+    ) -> anyhow::Result<Vec<RemoteEntry>> {
         let previous = self.0.current_path();
-        self.0.change_dir(path).await.map_err(failed)?;
+        self.0.change_dir(path).await?;
         let listed = if display {
             self.0.list_files().await
         } else {
             self.0.list_files_for_probe(include_hidden).await
-        }
-        .map_err(failed);
-        self.0.return_to_folder(&previous).await.map_err(failed)?;
+        };
+        self.0.return_to_folder(&previous).await?;
         Ok(listed?
             .into_iter()
             .map(|file| {
@@ -410,9 +415,10 @@ mod probe_contract_tests {
     #[tokio::test]
     async fn display_keeps_readable_rows_while_probe_refuses_and_both_restore_the_folder() {
         let (port, _) = crate::providers::ftp::walk_scope_tests::tree_server(&[
-            ("/", &["shown/", "x/"]),
+            ("/", &["shown/", "x/", "busy/"]),
             ("/shown", &["keep.txt"]),
             ("/x", &["visible\r\nbroken"]),
+            ("/busy", &[]),
         ])
         .await;
         let mut manager = FtpManager::new();
@@ -432,7 +438,15 @@ mod probe_contract_tests {
         assert_eq!(provider.0.current_path(), "/shown");
 
         let refused = provider.list("/x").await;
-        assert!(refused.is_err(), "a probe accepted an incomplete listing");
+        assert!(
+            matches!(refused, Err(ProviderError::ParseError(_))),
+            "the listing is incomplete, not denied: {refused:?}"
+        );
+        let busy = provider.list_for_display("/busy").await;
+        assert!(
+            matches!(busy, Err(ProviderError::ServerError(_))),
+            "a 425 is not a refused folder: {busy:?}"
+        );
         assert!(provider.0.is_connected());
         assert_eq!(provider.0.current_path(), "/shown");
     }
