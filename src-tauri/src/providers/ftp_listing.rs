@@ -429,20 +429,38 @@ fn row_may_hold(row: &str, name: &str) -> bool {
 static UNREAD_ROWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, FolderRows>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Folder, then the rows of its last listing that could not be read.
-type FolderRows = HashMap<String, Vec<String>>;
+/// Folder, then what its last listing left open.
+type FolderRows = HashMap<String, UnreadRows>;
+
+#[derive(Default)]
+struct UnreadRows {
+    rows: Vec<String>,
+    /// Names those rows seem to hold that were also read: an entry the caller
+    /// saw is not a hidden one.
+    seen: Vec<String>,
+}
 
 /// Record what the listing of `folder` could not read. A complete listing
 /// clears the folder's rows, and is itself recorded once the account has a
 /// folder with gaps: a folder that was listed is known to be there.
-pub(crate) fn note_unread_rows(account: &str, folder: &str, rows: &[String]) {
+pub(crate) fn note_unread_rows(account: &str, folder: &str, listing: &Listing) {
+    let rows = &listing.unreadable_rows;
     let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
     if rows.is_empty() && !all.contains_key(account) {
         return;
     }
+    let unread = UnreadRows {
+        rows: rows.clone(),
+        seen: listing
+            .entries
+            .iter()
+            .filter(|entry| rows.iter().any(|row| row_may_hold(row, &entry.name)))
+            .map(|entry| entry.name.clone())
+            .collect(),
+    };
     all.entry(account.to_string())
         .or_default()
-        .insert(crate::sync_core::walk_path_key(folder), rows.to_vec());
+        .insert(crate::sync_core::walk_path_key(folder), unread);
 }
 
 /// Whether `path`, or a folder above it that was not listed, may be in a row
@@ -456,8 +474,9 @@ pub(crate) fn may_be_in_an_unread_row(account: &str, path: &str) -> bool {
     let mut path = path.as_str();
     while let Some((folder, name)) = path.rsplit_once('/') {
         let key = if folder.is_empty() { "/" } else { folder };
-        if let Some(rows) = folders.get(key) {
-            return rows.iter().any(|row| row_may_hold(row, name));
+        if let Some(UnreadRows { rows, seen }) = folders.get(key) {
+            return !seen.iter().any(|read| read == name)
+                && rows.iter().any(|row| row_may_hold(row, name));
         }
         if folder.is_empty() {
             break;

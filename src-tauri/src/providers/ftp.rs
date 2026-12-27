@@ -496,12 +496,17 @@ impl FtpProvider {
     /// Keep the rows a scan or a panel could not read, for
     /// [`Self::refuse_an_unread_name`]. A lookup of one name answers for
     /// itself, and a listing for a delete refuses as a whole.
-    fn note_unread_rows(&self, purpose: ListingUse<'_>, folder: &str, rows: &[String]) {
+    fn note_unread_rows(
+        &self,
+        purpose: ListingUse<'_>,
+        folder: &str,
+        listing: &super::ftp_listing::Listing,
+    ) {
         if matches!(purpose, ListingUse::Display) {
             super::ftp_listing::note_unread_rows(
                 &self.rows_account(),
                 &self.absolute_remote_path(folder),
-                rows,
+                listing,
             );
         }
     }
@@ -1096,7 +1101,7 @@ impl FtpProvider {
                         &base_path,
                     );
                     self.listing_has_gaps = listing.unreadable > 0;
-                    self.note_unread_rows(purpose, &base_path, &listing.unreadable_rows);
+                    self.note_unread_rows(purpose, &base_path, &listing);
                     return listing
                         .entries_for(purpose, "MLSD")
                         .map_err(ProviderError::ParseError);
@@ -1181,7 +1186,7 @@ impl FtpProvider {
         // Any omitted row can turn a local file into a false orphan:
         // `list_with_gaps` tells it to the scans that delete.
         self.listing_has_gaps = listing.unreadable > 0;
-        self.note_unread_rows(purpose, &base_path, &listing.unreadable_rows);
+        self.note_unread_rows(purpose, &base_path, &listing);
         let entries = listing
             .entries_for(purpose, "LIST")
             .map_err(ProviderError::ParseError)?;
@@ -13654,11 +13659,11 @@ pub(crate) mod walk_scope_tests {
         std::fs::write(&local, b"new").unwrap();
         let local = local.to_str().unwrap();
         let (mut provider, log) = provider_on_tree(&[
-            ("/", &["a.txt\r\nd broken lost.txt", "ok/"]),
+            ("/", &["a.txt\r\nd broken a.txt lost.txt", "ok/"]),
             ("/ok", &["b.txt"]),
         ])
         .await;
-        // A name nobody listed is uploaded as before.
+        // Nothing was listed yet: uploaded as before.
         provider.upload(local, "/lost.txt", None).await.unwrap();
         let (rows, gaps) = provider.list_with_gaps("/").await.unwrap();
         assert!(gaps && !rows.iter().any(|row| row.name == "lost.txt"));
@@ -13676,6 +13681,7 @@ pub(crate) mod walk_scope_tests {
             }
         }
         assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+        // `a.txt` stands in the unread row too, but was read on its own.
         for free in ["/a.txt", "/Lost.txt", "/ok/lost.txt"] {
             worker.upload(local, free, None).await.unwrap();
         }
