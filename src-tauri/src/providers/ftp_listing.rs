@@ -14,7 +14,8 @@
 
 use super::types::RemoteEntry;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 /// Byte offset where whitespace-separated field `n` (0-based) begins.
 ///
@@ -395,7 +396,8 @@ pub(crate) fn warn_unreadable_rows(listing: &Listing, context: &str) {
 }
 
 /// The form of a row without its content: every letter is `x`, every digit is
-/// `0`. Enough to tell which server dialect it is, and no name reaches the log.
+/// `0`. Enough to tell which server dialect it is, and no word or number of the
+/// row reaches the log.
 fn row_shape(row: &str) -> String {
     row.chars()
         .take(200)
@@ -411,7 +413,7 @@ fn row_shape(row: &str) -> String {
 /// Whether an unread row may hold the file `name`: the name stands in it as a
 /// whole word, so `txt` is not found in `other.txt`.
 fn row_may_hold(row: &str, name: &str) -> bool {
-    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "/;\"'".contains(c));
+    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "/\\;\"'".contains(c));
     // Every place is tried: `match_indices` skips one that overlaps the last.
     !name.is_empty()
         && row.char_indices().any(|(at, _)| {
@@ -422,18 +424,27 @@ fn row_may_hold(row: &str, name: &str) -> bool {
         })
 }
 
-/// The rows that could not be read, by account and folder, from the last
-/// listing of each folder a scan or a panel took as its picture of the server.
-/// One record for the process: the session that uploads is often not the one
-/// that listed (a transfer worker, a pool). Kept in memory, never logged.
-static UNREAD_ROWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, FolderRows>>> =
+/// The rows that could not be read, by account, from the listings a scan or a
+/// panel took as its picture of the server. Kept in memory, never logged.
+static UNREAD_ROWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, AccountRows>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Folder, then what its last listing left open.
-type FolderRows = HashMap<String, UnreadRows>;
+/// Names one session and its transfer workers for as long as one of them lives.
+pub(crate) type ListingSession = Arc<()>;
+
+#[derive(Default)]
+struct AccountRows {
+    /// Folder, then what the last listing of each session left open there, the
+    /// latest one last.
+    folders: BTreeMap<String, Vec<(Weak<()>, UnreadRows)>>,
+    /// A folder as it was asked for, and as the server named it once entered
+    /// (`/www` is `/public_html`).
+    aliases: BTreeMap<String, String>,
+}
 
 #[derive(Default)]
 struct UnreadRows {
+    /// In lower case: on some servers `Lost.txt` replaces `lost.txt`.
     rows: Vec<String>,
     /// The names that were read beside them: a row may hold one of these too,
     /// and an entry the caller saw is not a hidden one.
@@ -442,60 +453,178 @@ struct UnreadRows {
 
 impl UnreadRows {
     fn may_hide(&self, name: &str) -> bool {
-        !self.seen.contains(name) && self.rows.iter().any(|row| row_may_hold(row, name))
+        if self.rows.is_empty() || self.seen.contains(name) {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.rows.iter().any(|row| row_may_hold(row, &name))
+    }
+}
+
+/// What follows `folder` in `path`: empty for the folder itself, else from the
+/// slash on. `None` when `path` is not in it.
+fn within<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    path.strip_prefix(folder.trim_end_matches('/'))
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl AccountRows {
+    /// The key of `path`, under the name the server gives its folder.
+    fn key(&self, path: &str) -> String {
+        let path = crate::sync_core::walk_path_key(path);
+        let alias = self
+            .aliases
+            .iter()
+            .filter(|(asked, named)| {
+                within(&path, asked).is_some() && within(&path, named).is_none()
+            })
+            .max_by_key(|(asked, _)| asked.len());
+        match alias {
+            Some((asked, named)) => crate::sync_core::walk_path_key(&format!(
+                "{named}/{}",
+                within(&path, asked).unwrap_or_default()
+            )),
+            None => path,
+        }
+    }
+
+    /// The recorded folders below `folder`, without itself.
+    fn below(&self, folder: &str) -> Vec<String> {
+        let start = format!("{}/", folder.trim_end_matches('/'));
+        self.folders
+            .range(start.clone()..)
+            .map(|(known, _)| known)
+            .take_while(|known| known.starts_with(&start))
+            .filter(|known| known.len() > start.len())
+            .cloned()
+            .collect()
+    }
+
+    /// The nearest folder above `path` with a listing `pick` accepts: whether
+    /// it is the folder `path` is in, and whether it may hide the way there.
+    fn nearest(
+        &self,
+        path: &str,
+        pick: impl Fn(&[(Weak<()>, UnreadRows)]) -> Option<&UnreadRows>,
+    ) -> Option<(bool, bool)> {
+        let mut path = path;
+        let mut direct = true;
+        while let Some((folder, name)) = path.rsplit_once('/') {
+            let key = if folder.is_empty() { "/" } else { folder };
+            if let Some(unread) = self.folders.get(key).and_then(|known| pick(known)) {
+                return Some((direct, unread.may_hide(name)));
+            }
+            if folder.is_empty() {
+                break;
+            }
+            path = folder;
+            direct = false;
+        }
+        None
     }
 }
 
 /// Record what the listing of `folder` could not read. A complete listing
-/// clears the folder's rows, and is itself recorded once the account has a
-/// folder with gaps: a folder that was listed is known to be there.
-pub(crate) fn note_unread_rows(account: &str, folder: &str, listing: &Listing) {
+/// clears the folder's rows for its own session, and is itself recorded once
+/// the account has a folder with gaps: a folder that was listed is known to be
+/// there.
+pub(crate) fn note_unread_rows(
+    account: &str,
+    session: &ListingSession,
+    folder: &str,
+    listing: &Listing,
+) {
     let rows = &listing.unreadable_rows;
-    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    if rows.is_empty() && !all.contains_key(account) {
-        return;
-    }
     let mut unread = UnreadRows::default();
     if !rows.is_empty() {
-        unread.rows = rows.clone();
+        unread.rows = rows.iter().map(|row| row.to_lowercase()).collect();
         unread.seen = listing.entries.iter().map(|e| e.name.clone()).collect();
     }
-    let folder = crate::sync_core::walk_path_key(folder);
-    let folders = all.entry(account.to_string()).or_default();
-    // What was known below a folder this listing may hide is older than the
-    // listing: the server may hold another folder there by now.
-    if !unread.rows.is_empty() {
-        folders.retain(|known, _| {
-            let below = known
-                .strip_prefix(folder.trim_end_matches('/'))
-                .and_then(|rest| rest.strip_prefix('/'))
-                .and_then(|rest| rest.split('/').next());
-            !below.is_some_and(|name| unread.may_hide(name))
-        });
+    let session = Arc::downgrade(session);
+    let of_another =
+        |known: &(Weak<()>, UnreadRows)| !known.0.ptr_eq(&session) && known.0.strong_count() > 0;
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if rows.is_empty() && all.get(account).is_none_or(|a| a.folders.is_empty()) {
+        return;
     }
-    folders.insert(folder, unread);
+    let account = all.entry(account.to_string()).or_default();
+    let folder = account.key(folder);
+    // What this session knew below a folder this listing may hide is older than
+    // the listing: the server may hold another folder there by now.
+    if !unread.rows.is_empty() {
+        for known in account.below(&folder) {
+            let name = within(&known, &folder).and_then(|rest| rest.split('/').nth(1));
+            if name.is_some_and(|name| unread.may_hide(name)) {
+                if let Some(listings) = account.folders.get_mut(&known) {
+                    listings.retain(of_another);
+                    if listings.is_empty() {
+                        account.folders.remove(&known);
+                    }
+                }
+            }
+        }
+    }
+    let listings = account.folders.entry(folder).or_default();
+    listings.retain(of_another);
+    listings.push((session, unread));
+}
+
+/// Record that the server calls the folder entered as `asked` `named`, so a
+/// listing taken under one name answers for an upload under the other.
+pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
+    // `a/..` is not the folder above `a` when `a` is a link.
+    if asked.split('/').any(|segment| segment == "..") {
+        return;
+    }
+    let named = crate::sync_core::walk_path_key(named);
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = all.get(account);
+    let asked = crate::sync_core::walk_path_key(asked);
+    if known.map_or(asked == named, |known| known.key(&asked) == named) {
+        return;
+    }
+    let account = all.entry(account.to_string()).or_default();
+    account.aliases.remove(&asked);
+    let mut moved = account.below(&asked);
+    moved.push(asked.clone());
+    if asked != named {
+        account.aliases.insert(asked, named);
+    }
+    // What was listed before under the name asked for moves with it.
+    for folder in moved {
+        let key = account.key(&folder);
+        if key != folder {
+            if let Some(mut older) = account.folders.remove(&folder) {
+                let listings = account.folders.entry(key).or_default();
+                older.append(listings);
+                *listings = older;
+            }
+        }
+    }
 }
 
 /// Whether `path`, or a folder above it that was not listed, may be in a row
-/// the last listing could not read.
-pub(crate) fn may_be_in_an_unread_row(account: &str, path: &str) -> bool {
+/// the last listing could not read. The session's own listing decides: another
+/// one that read the row does not tell this session what is there. Where it has
+/// none (a session built apart from the one that listed), the latest does.
+pub(crate) fn may_be_in_an_unread_row(account: &str, session: &ListingSession, path: &str) -> bool {
     let all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(folders) = all.get(account) else {
+    let Some(account) = all.get(account) else {
         return false;
     };
-    let path = crate::sync_core::walk_path_key(path);
-    let mut path = path.as_str();
-    while let Some((folder, name)) = path.rsplit_once('/') {
-        let key = if folder.is_empty() { "/" } else { folder };
-        if let Some(unread) = folders.get(key) {
-            return unread.may_hide(name);
-        }
-        if folder.is_empty() {
-            break;
-        }
-        path = folder;
+    let path = account.key(path);
+    let session = Arc::downgrade(session);
+    let own = account.nearest(&path, |known| {
+        let own = known.iter().rev().find(|known| known.0.ptr_eq(&session));
+        own.map(|(_, unread)| unread)
+    });
+    match own {
+        Some((_, true)) => true,
+        Some((true, false)) => false,
+        _ => account
+            .nearest(&path, |known| known.last().map(|(_, unread)| unread))
+            .is_some_and(|(_, hidden)| hidden),
     }
-    false
 }
 
 /// The leading date of a DOS-style listing row as `(year, month, day)` text:
@@ -1091,19 +1220,81 @@ mod tests {
         );
     }
 
+    /// Another session of the account that did read the row does not free the
+    /// name for the one that could not; its own next listing does.
+    #[test]
+    fn another_sessions_listing_does_not_free_a_name() {
+        const ACCOUNT: &str = "two-sessions@example.test:21";
+        let (first, second) = (ListingSession::default(), ListingSession::default());
+        let note = |session: &ListingSession, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), "/docs");
+            note_unread_rows(ACCOUNT, session, "/docs", &listing);
+        };
+        let held =
+            |session: &ListingSession| may_be_in_an_unread_row(ACCOUNT, session, "/docs/lost.txt");
+        note(&first, &["type=file; a.txt", "broken lost.txt"]);
+        assert!(held(&first) && held(&second), "the only listing there is");
+        note(&second, &["type=file; a.txt", "type=file; lost.txt"]);
+        assert!(held(&first) && !held(&second));
+        assert!(!held(&ListingSession::default()), "the latest listing");
+        note(&first, &["type=file; a.txt"]);
+        assert!(!held(&first));
+    }
+
+    /// A folder entered as `/www` that the server calls `/public_html` is one
+    /// folder, whichever name the listing and the upload use.
+    #[test]
+    fn a_folder_with_two_names_is_one_in_the_record() {
+        const ACCOUNT: &str = "two-names@example.test:21";
+        let session = ListingSession::default();
+        let note = |folder: &str, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), folder);
+            note_unread_rows(ACCOUNT, &session, folder, &listing);
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        note("/www/sub", &["broken lost.txt"]);
+        note_folder_name(ACCOUNT, "/www", "/public_html");
+        for path in ["/www/sub/lost.txt", "/public_html/sub/lost.txt"] {
+            assert!(held(path), "{path}");
+        }
+        assert!(!held("/wwwx/sub/lost.txt"));
+        note("/public_html/sub", &[]);
+        assert!(!held("/www/sub/lost.txt"), "listed again by its other name");
+
+        // A name that is the start of the server's own is not read twice.
+        note_folder_name(ACCOUNT, "/data", "/data/one");
+        note("/data/one", &["broken lost.txt"]);
+        assert!(held("/data/one/lost.txt") && held("/data/lost.txt"));
+    }
+
+    /// A server may take `Lost.txt` for `lost.txt`, and a row may hold a
+    /// Windows path.
+    #[test]
+    fn a_hidden_name_is_found_in_any_case_and_after_a_backslash() {
+        const ACCOUNT: &str = "any-case@example.test:21";
+        let session = ListingSession::default();
+        let rows = ["type=file; Read.txt", "broken C:\\dir\\LOST.txt read.txt"];
+        note_unread_rows(ACCOUNT, &session, "/", &read_mlsd_listing(rows, "/"));
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        assert!(held("/lost.txt") && held("/LOST.txt"));
+        assert!(!held("/Read.txt") && !held("/ost.txt"));
+    }
+
     /// A folder listed before its parent stopped showing it may be another
     /// folder by now: its old listing says nothing until it is listed again.
     #[test]
     fn an_older_listing_does_not_answer_for_a_folder_its_parent_may_hide() {
         const ACCOUNT: &str = "older-listing@example.test:21";
+        let session = ListingSession::default();
         let note = |folder: &str, rows: &[&str]| {
             note_unread_rows(
                 ACCOUNT,
+                &session,
                 folder,
                 &read_mlsd_listing(rows.iter().copied(), folder),
             )
         };
-        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, path);
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
         note("/gaps", &["broken"]);
         for folder in ["/x", "/x/d", "/xy"] {
             note(folder, &[]);

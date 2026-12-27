@@ -199,6 +199,9 @@ const FTP_DOWNLOAD_BUFFER_DEFAULT: usize = 64 * 1024;
 /// FTP/FTPS Storage Provider
 pub struct FtpProvider {
     config: FtpConfig,
+    /// What this session and its transfer workers listed, in the record of the
+    /// rows a listing could not read.
+    listing_session: super::ftp_listing::ListingSession,
     stream: Option<FtpControl>,
     current_path: String,
     /// Whether server supports MLSD/MLST (RFC 3659)
@@ -354,6 +357,7 @@ impl FtpProvider {
     pub fn new(config: FtpConfig) -> Self {
         Self {
             config,
+            listing_session: Default::default(),
             stream: None,
             current_path: "/".to_string(),
             mlsd_supported: false,
@@ -515,10 +519,18 @@ impl FtpProvider {
         if matches!(purpose, ListingUse::Display) {
             super::ftp_listing::note_unread_rows(
                 &self.rows_account(),
+                &self.listing_session,
                 &self.rows_path(folder),
                 listing,
             );
         }
+    }
+
+    /// The session stands in `folder` now, entered as `asked`: a link or an
+    /// alias on the server gives one folder two names.
+    fn stand_in(&mut self, asked: &str, folder: String) {
+        super::ftp_listing::note_folder_name(&self.rows_account(), &self.rows_path(asked), &folder);
+        self.current_path = folder;
     }
 
     /// Refuse to upload over a file the listing may have hidden. The caller
@@ -527,11 +539,13 @@ impl FtpProvider {
     fn refuse_an_unread_name(&self, remote_path: &str) -> Result<(), ProviderError> {
         if super::ftp_listing::may_be_in_an_unread_row(
             &self.rows_account(),
+            &self.listing_session,
             &self.rows_path(remote_path),
         ) {
             return Err(ProviderError::AlreadyExists(format!(
                 "{remote_path}: not uploaded, because the server's listing has a row that cannot \
-                 be read and may be this file or its folder. Nothing was replaced."
+                 be read and may be this file or its folder. Nothing was replaced. If the file is no \
+                 longer there, list the folder again and retry."
             )));
         }
         Ok(())
@@ -2024,7 +2038,7 @@ impl FtpProvider {
                 // The caller's folder now: nothing a cancelled redial owed
                 // is restored over it.
                 self.owed_folder = None;
-                self.current_path = folder;
+                self.stand_in(path, folder);
                 Ok(())
             }
             Err(failure) => Err(self.return_to_the_recorded_folder(failure).await),
@@ -2100,7 +2114,7 @@ impl FtpProvider {
         self.owed_folder = None;
         match entered {
             Ok(folder) => {
-                self.current_path = folder;
+                self.stand_in(target, folder);
                 Ok(())
             }
             Err(err) => {
@@ -2329,6 +2343,7 @@ impl StorageProvider for FtpProvider {
         // by the authenticated user and breaks `put`/`mkdir` of relative
         // paths. Profiles that genuinely need a non-home base set a
         // non-"/" `initial_path` explicitly.
+        let mut start_folder = None;
         if let Some(ref initial_path) = self.config.initial_path {
             if !initial_path.is_empty() && initial_path != "/" {
                 let placed = self.place_initial_path(initial_path);
@@ -2354,6 +2369,7 @@ impl StorageProvider for FtpProvider {
                         .cwd(&target)
                         .await
                         .map_err(|e| Self::start_folder_refusal(&target, &e))?;
+                    start_folder = Some(target);
                 }
             }
         }
@@ -2383,7 +2399,15 @@ impl StorageProvider for FtpProvider {
         };
 
         // Get current directory (normalize Windows backslashes from FTP servers)
-        self.current_path = server_path(stream.pwd().await.map_err(|e| ftp_failure(&e))?);
+        let folder = server_path(stream.pwd().await.map_err(|e| ftp_failure(&e))?);
+        // A relative start folder was entered from the login folder.
+        self.current_path = self.login_folder.clone().unwrap_or_default();
+        match start_folder {
+            Some(asked) if names_one_folder(&asked) || self.login_folder.is_some() => {
+                self.stand_in(&asked, folder)
+            }
+            _ => self.current_path = folder,
+        }
 
         self.stream = Some(stream);
         self.abandoned_command.store(false, Ordering::Relaxed);
@@ -3734,6 +3758,7 @@ impl StorageProvider for FtpProvider {
             )
         })?;
         let mut worker = FtpProvider::new(spec.clone());
+        worker.listing_session = Arc::clone(&self.listing_session);
         worker.buffer_size = self.buffer_size;
         worker.connection_spec = Some(spec);
         worker.multi_thread_streams = self.multi_thread_streams;
@@ -13397,7 +13422,7 @@ pub(crate) mod walk_scope_tests {
     /// ending in `/` is a folder, the slash dropped). Paths are resolved
     /// against the working directory with `.` and `..` read as a server reads
     /// them; every DELE, RMD and STOR is logged with the path it reached.
-    /// A LIST of `/busy` gets a `425`.
+    /// A LIST of `/busy` gets a `425`. `/www` is a link to `/public_html`.
     async fn serve_tree(
         stream: TcpStream,
         listings: Listings,
@@ -13419,10 +13444,14 @@ pub(crate) mod walk_scope_tests {
             let cmd = cmd.to_uppercase();
             let argument = argument.trim().to_string();
             let resolve = |cwd: &str, argument: &str| {
-                if argument.starts_with('/') {
+                let path = if argument.starts_with('/') {
                     crate::sync_core::walk_path_key(argument)
                 } else {
                     crate::sync_core::walk_path_key(&format!("{cwd}/{argument}"))
+                };
+                match path.strip_prefix("/www") {
+                    Some(rest) => format!("/public_html{rest}"),
+                    None => path,
                 }
             };
             let reply = match cmd.as_str() {
@@ -13694,7 +13723,7 @@ pub(crate) mod walk_scope_tests {
         log.lock().unwrap().clear();
 
         let mut worker = provider.clone_for_transfer().unwrap();
-        for held in ["/lost.txt", "/broken/new.txt"] {
+        for held in ["/lost.txt", "/Lost.txt", "/broken/new.txt"] {
             for session in [&mut provider as &mut dyn StorageProvider, worker.as_mut()] {
                 let refused = session.upload(local, held, None).await;
                 assert!(
@@ -13705,12 +13734,12 @@ pub(crate) mod walk_scope_tests {
         }
         assert!(log.lock().unwrap().is_empty(), "nothing was sent");
         // `a.txt` stands in the unread row too, but was read on its own.
-        for free in ["/a.txt", "/Lost.txt", "/ok/lost.txt"] {
+        for free in ["/a.txt", "/new.txt", "/ok/lost.txt"] {
             worker.upload(local, free, None).await.unwrap();
         }
         assert_eq!(
             *log.lock().unwrap(),
-            ["STOR /a.txt", "STOR /Lost.txt", "STOR /ok/lost.txt"]
+            ["STOR /a.txt", "STOR /new.txt", "STOR /ok/lost.txt"]
         );
     }
 
@@ -13732,6 +13761,42 @@ pub(crate) mod walk_scope_tests {
             "{refused:?}"
         );
         assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// AeroCloud enters its folder and lists `.`, then uploads by the path it
+    /// was configured with, which can be a link: `/www` for `/public_html`.
+    #[tokio::test]
+    async fn an_unread_row_is_found_under_the_other_name_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let tree: Listings = &[
+            ("/", &["public_html/"]),
+            ("/public_html", &["a.txt\r\nd broken lost.txt"]),
+        ];
+        for start in [None, Some("/www".to_string())] {
+            let (mut provider, log) = provider_on_tree(tree).await;
+            if start.is_some() {
+                provider.disconnect().await.unwrap();
+                provider.config.initial_path = start;
+                provider.connect().await.unwrap();
+            } else {
+                provider.cd("/www").await.unwrap();
+            }
+            assert_eq!(provider.pwd().await.unwrap(), "/public_html");
+            assert!(provider.list_with_gaps(".").await.unwrap().1);
+            let mut worker = provider.clone_for_transfer().unwrap();
+            for held in ["/www/lost.txt", "/public_html/lost.txt"] {
+                let refused = worker.upload(local, held, None).await;
+                assert!(
+                    matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                    "{held}: {refused:?}"
+                );
+            }
+            assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+            worker.upload(local, "/www/new.txt", None).await.unwrap();
+        }
     }
 
     /// A server that answers `PWD` with a drive (`C:/Users/u`): the listing of
