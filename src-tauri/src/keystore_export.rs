@@ -2564,14 +2564,7 @@ fn apply_profile_decisions(
     // written since stays). The other sections stay imported.
     if inputs.targets_restored_partition && !partition_published {
         let failures = put_back_vault_section(store, vault_written, vault_before);
-        return Err(if failures.is_empty() {
-            PARTITION_NOT_RESTORED.to_string()
-        } else {
-            format!(
-                "{PARTITION_NOT_RESTORED}\nThe backup's values of {}, written by the vault section, could not be put back",
-                failures.join(", ")
-            )
-        });
+        return Err(partition_not_restored(&failures));
     }
     // The vault section already committed the backup's values of the plan's
     // keys: any exit from here puts them back like a failed step does.
@@ -2956,9 +2949,20 @@ fn put_back_vault_section(
 }
 
 /// The refusal of a profile step planned for the backup's partition when that
-/// partition was not restored: this device's list and credentials stay. The app
-/// shows its own translation of this line, and what follows on the next lines.
-const PARTITION_NOT_RESTORED: &str = "PARTITION_NOT_RESTORED: the backup's account database was not restored, so the choices made for its server list were not applied; this device's server list and credentials are unchanged";
+/// partition was not restored: this device's list stays, and so do its
+/// credentials but for the keys of `not_put_back`. The app shows its own
+/// translation of the first line, and what follows on the next one.
+fn partition_not_restored(not_put_back: &[String]) -> String {
+    let refusal = "PARTITION_NOT_RESTORED: the backup's account database was not restored, so the choices made for its server list were not applied";
+    if not_put_back.is_empty() {
+        format!("{refusal}; this device's server list and credentials are unchanged")
+    } else {
+        format!(
+            "{refusal}\nThe values this device had before the import could not be put back for {}: those of the backup may be in use",
+            not_put_back.join(", ")
+        )
+    }
+}
 
 /// Phase, current and total, as reported to the import progress callback.
 type ImportProgress<'a> = &'a dyn Fn(&str, u32, u32);
@@ -11007,6 +11011,24 @@ mod tests {
             .profile_decisions_error
             .expect("the decisions were applied");
         assert!(error.starts_with("PARTITION_NOT_RESTORED"), "{error}");
+    }
+
+    /// Credentials that did not go back are named, and nothing says that they
+    /// are unchanged.
+    #[test]
+    fn a_refused_partition_names_the_credentials_that_did_not_go_back() {
+        let kept = partition_not_restored(&[]);
+        assert!(kept.contains("credentials are unchanged"), "{kept}");
+        assert_eq!(kept.lines().count(), 1);
+        let left = partition_not_restored(&["server_a".into(), "server_b".into()]);
+        assert!(left.starts_with("PARTITION_NOT_RESTORED: "), "{left}");
+        assert!(!left.contains("unchanged"), "{left}");
+        let detail = left.lines().nth(1).expect("a line of its own");
+        assert!(detail.contains("server_a, server_b"), "{detail}");
+        assert!(
+            detail.contains("those of the backup may be in use"),
+            "{detail}"
+        );
     }
 
     /// A plan for this device's partition is written for the account it was
