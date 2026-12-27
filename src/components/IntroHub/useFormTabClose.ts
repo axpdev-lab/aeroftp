@@ -81,10 +81,11 @@ export function useFormTabClose({ tabIds, close, activate }: Options) {
     }, [current]);
 
     /** The user acted in the form of `id`. After a save that did not close the
-     *  tab, that ends the request: a later save must not close other tabs. */
+     *  tab, that ends the request: a later save must not close other tabs. The
+     *  answer to a question of the save itself is part of it, and ends nothing. */
     const interact = useCallback((id: string) => {
         draftOf(id).interact();
-        if (saving) {
+        if (saving && !isSaving(id)) {
             setSaving(false);
             setQueue([]);
         }

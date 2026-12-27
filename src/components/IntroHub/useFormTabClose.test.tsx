@@ -17,7 +17,7 @@ vi.mock('../../i18n', () => ({
     ) as string,
 }));
 
-type Save = 'ok' | 'fails' | 'disabled' | 'none';
+type Save = 'ok' | 'fails' | 'asks' | 'disabled' | 'none';
 const texts = english.translations.modalGuard;
 let host: HTMLDivElement;
 let root: Root;
@@ -28,6 +28,7 @@ let saved: string[];
 function Hub({ saves }: { saves: Record<string, Save> }) {
     const [tabs, setTabs] = useState(Object.keys(saves));
     const [front, setFront] = useState('');
+    const [asked, setAsked] = useState('');
     const close = useCallback((id: string) => setTabs((all) => all.filter((x) => x !== id)), []);
     const ids = useMemo(() => tabs, [tabs]);
     api = useFormTabClose({ tabIds: ids, close, activate: setFront });
@@ -36,9 +37,14 @@ function Hub({ saves }: { saves: Record<string, Save> }) {
         <>
             {tabs.map((id) => (
                 <div key={id} data-form-tab-id={id} onPointerDownCapture={() => api.interact(id)}>
+                    {/* The form's own body takes no input while it is saved. */}
+                    {asked === id && <div ref={(body) => body?.setAttribute('inert', '')} />}
                     {saves[id] !== 'none' && (
-                        <button data-form-save disabled={saves[id] === 'disabled'} onClick={() => { saved.push(id); if (saves[id] === 'ok') close(id); }}>form</button>
+                        <button data-form-save disabled={saves[id] === 'disabled'} onClick={() => { saved.push(id); if (saves[id] === 'ok') close(id); if (saves[id] === 'asks') setAsked(id); }}>form</button>
                     )}
+                    {asked === id && [true, false].map((yes) => (
+                        <button key={String(yes)} data-answer={String(yes)} onClick={() => { setAsked(''); if (yes) close(id); }}>answer</button>
+                    ))}
                 </div>
             ))}
             {api.asking && (
@@ -118,6 +124,21 @@ describe('closing connection form tabs', () => {
         await press(texts.discardAndClose);
         expect(open()).toEqual(['b']);
         expect(dialog()).toBeNull();
+    });
+
+    // Save of a Proton Drive profile with another mode asks before it writes.
+    it.each([[true, ['b'], true], [false, ['a', 'b'], false]])('goes on with the other tabs after a save that asked first, if it was confirmed (%s)', async (yes, left, nextAsked) => {
+        await mount({ a: 'asks', b: 'ok' }, ['a', 'b']);
+        await close('a', 'b');
+        await press('Save');
+        expect(dialog()).toBeNull();
+        const answer = host.querySelector<HTMLButtonElement>(`[data-answer="${yes}"]`)!;
+        await act(async () => {
+            answer.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+            answer.click();
+        });
+        expect(open()).toEqual(left);
+        expect(!!dialog()).toBe(nextAsked);
     });
 
     it('says why there is no Save when the form refuses it', async () => {

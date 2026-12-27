@@ -266,16 +266,30 @@ describe('the SSH button of the toolbar', () => {
         expect(backend.hosts).toEqual([]);
     });
 
-    it('opens nothing on a server without SSH, nor long after it was asked', async () => {
+    it('opens nothing on a server without SSH', async () => {
         await act(async () => root.render(h(SSHTerminal, {})));
         await ask();
-        await act(async () => root.render(null));
-        vi.useFakeTimers({ toFake: ['Date'] });
-        requestSshShell(login('one.test'));
-        vi.setSystemTime(Date.now() + 5000);
-        await act(async () => root.render(at('one.test')));
-        vi.useRealTimers();
         expect(backend.hosts).toEqual([]);
+    });
+
+    it.each([[5000, [], 1], [1000, ['one.test'], 0]])('says once that a shell found no column, and does not open it later (%s ms)', async (after, hosts, notices) => {
+        vi.useFakeTimers();
+        const notSent = vi.fn();
+        window.addEventListener('terminal-command-not-sent', notSent);
+        try {
+            // Pressed twice: one request, one notice.
+            requestSshShell(login('one.test'));
+            requestSshShell(login('one.test'));
+            await act(async () => { await vi.advanceTimersByTimeAsync(after); });
+            await act(async () => root.render(at('one.test')));
+            await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+            expect(backend.hosts).toEqual(hosts);
+            expect(notSent).toHaveBeenCalledTimes(notices);
+            if (notices) expect((notSent.mock.calls[0][0] as CustomEvent).detail).toEqual({ shown: false });
+        } finally {
+            window.removeEventListener('terminal-command-not-sent', notSent);
+            vi.useRealTimers();
+        }
     });
 });
 

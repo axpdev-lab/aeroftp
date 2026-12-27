@@ -41,13 +41,22 @@ export interface ShellTarget {
 }
 
 let openShell: ((target: ShellTarget) => void) | null = null;
-let shellAsked: { target: ShellTarget; at: number } | null = null;
+let shellAsked: { target: ShellTarget; expiry: number } | null = null;
 
 /** Open the SSH shell of `target`, the connected server, now or as the column
- *  opens. The column may open on another server: the receiver must compare. */
+ *  opens. The column may open on another server: the receiver must compare. A
+ *  request that found no column is dropped, and the user is told. */
 export function requestSshShell(target: ShellTarget): void {
-    if (openShell) openShell(target);
-    else shellAsked = { target, at: Date.now() };
+    if (openShell) {
+        openShell(target);
+        return;
+    }
+    if (shellAsked) window.clearTimeout(shellAsked.expiry);
+    const expiry = window.setTimeout(() => {
+        shellAsked = null;
+        announceCommandFailure({ shown: false });
+    }, TERMINAL_OPEN_LIMIT_MS);
+    shellAsked = { target, expiry };
 }
 
 /** Receive the requests, one already waiting first. Returns the way to stop. */
@@ -55,7 +64,10 @@ export function receiveSshShellRequests(next: (target: ShellTarget) => void): ()
     openShell = next;
     const waiting = shellAsked;
     shellAsked = null;
-    if (waiting && Date.now() - waiting.at < TERMINAL_OPEN_LIMIT_MS) next(waiting.target);
+    if (waiting) {
+        window.clearTimeout(waiting.expiry);
+        next(waiting.target);
+    }
     return () => {
         if (openShell === next) openShell = null;
     };
