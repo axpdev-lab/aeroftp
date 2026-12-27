@@ -221,12 +221,20 @@ jobs:
     timeout-minutes: 45
     needs: [check]
     steps:
+      # Read by scripts/before-job-deadline.sh, as in `check`: first, before the
+      # checkout, because the deadline counts from the job's start.
+      - name: Record the job deadline
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
       # Extra swap for the whole-lib build: see the action for the measurements.
+      # 12G and not the default 8G, as coverage: the build below is capped, and
+      # what does not fit under the cap goes to swap.
       - name: Add swap
         uses: ./.github/actions/add-swap
+        with:
+          size: 12G
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -277,12 +285,21 @@ jobs:
             fi
             sleep $((attempt * 15))
           done
+      # One build for the two steps below, under the memory cap and the deadline,
+      # as in `check`. The capture script did it, uncapped: on 2026-12-26 one of
+      # these jobs (run 51885560201) went silent in that step and was cancelled 10
+      # minutes past its cap with no log, memory being the likely cause and not a
+      # proven one. Both steps must keep the features of this one, or cargo
+      # builds again, uncapped.
+      - name: Compile the oracle and the live tests
+        working-directory: src-tauri
+        run: ../scripts/before-job-deadline.sh ../.github/scripts/with-memory-cap.sh cargo test --features aerorsync --lib --no-run
       - name: Capture and verify rsync 3.1.3 zlibx tokens
         working-directory: src-tauri/src/aerorsync/capture
         # Keep the 3.1.3 server up for the native step below.
         env:
           KEEP_STACK: "1"
-        run: ./run_deflate_rsync_capture.sh
+        run: ../../../../scripts/before-job-deadline.sh ./run_deflate_rsync_capture.sh
       # The native client against a server that negotiates nothing: rsync
       # 3.1.3 answers compat flags without CF_VARINT_FLIST_FLAGS, sends no
       # algorithm lists and reads -z as legacy zlib. Until 2026-09-24 the
@@ -328,7 +345,7 @@ jobs:
             for t in live_real_rsync_native_delta_download_verifies_whole_file \
                      live_real_rsync_native_upload_verifies_whole_file; do
               cp "$WS/local_dl.basis" "$WS/local_dl.bin"
-              cargo test --features aerorsync --lib "aerorsync::live_tests::$t" \
+              ../scripts/before-job-deadline.sh cargo test --features aerorsync --lib "aerorsync::live_tests::$t" \
                 -- --ignored --exact --nocapture --test-threads=1 | tee "/tmp/legacy-$leg-$t.log"
               ../scripts/assert-tests-ran.sh "/tmp/legacy-$leg-$t.log" =1 \
                 "native vs rsync 3.1.3 over $leg: $t"

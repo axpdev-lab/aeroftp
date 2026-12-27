@@ -1693,7 +1693,7 @@ export interface SyncJournalEntry {
   /** When an upload ended, for the same reason: the index dates it with this. */
   uploaded_at?: string | null;
   /** What the compare saw where this entry writes on this computer (no size: no file). Absent in older journals. `foundAs`: it was found there spelled this way. */
-  seen_destination?: { size: number | null; modifiedMs: number | null; foundAs?: string } | null;
+  seen_destination?: { size: number | null; modifiedMs: number | null; serverNewer?: boolean; foundAs?: string } | null;
 }
 
 export interface SyncJournal {

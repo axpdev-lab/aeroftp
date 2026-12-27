@@ -115,6 +115,7 @@ pub mod bridge_shared;
 mod chat_history;
 pub mod cloud_account;
 pub mod cloud_config;
+mod cloud_open_items;
 pub mod cloud_pairs;
 pub mod cloud_provider_factory;
 mod cloud_scan_schedule;
@@ -11494,8 +11495,12 @@ async fn copy_local_file_unless_changed(
     // back the copy of the one that goes on.
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     let destination = PathBuf::from(&to);
-    // The copy goes on also when this command is dropped, and keeps it too.
-    let seen = seen_local.map(|seen| Arc::new(providers::seen_local::expect(&destination, seen)));
+    // The copy goes on also when this command is dropped, and keeps it too. No
+    // server is involved, so a shorter copy is not taken for a cut upload.
+    let seen = seen_local.map(|seen| {
+        let compared = providers::seen_local::Compared::from(seen).taken_as_newer(false);
+        Arc::new(providers::seen_local::expect(&destination, compared))
+    });
     let result = match providers::seen_local::check(&destination) {
         Ok(()) => {
             copy_local_file_admitted(native_work, cancel, from, to, overwrite, seen.clone()).await
@@ -11964,6 +11969,31 @@ mod windows_dacl {
             removed?;
             read
         };
+        give(&wanted, staged, link)
+    }
+
+    /// Gives the copy `staged` the DACL of the file `source`. Where both read the
+    /// same nothing is set, and a volume that keeps no list has none to give. A
+    /// copy made here is this account's, which can read its list: where that one
+    /// is refused too, it is the volume that has none.
+    pub(super) fn take_from_file(
+        staged: &std::path::Path,
+        source: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let of = |path| read(&open(path, READ_CONTROL, false)?);
+        match (of(source), of(staged)) {
+            (Err(_), Err(_)) => Ok(()),
+            (Ok(wanted), Ok(held)) if access(&wanted)? == access(&held)? => Ok(()),
+            (wanted, _) => give(&wanted?, staged, false),
+        }
+    }
+
+    /// Sets on `staged` the DACL `wanted` holds, and reads it back.
+    fn give(
+        wanted: &(Vec<u64>, usize),
+        staged: &std::path::Path,
+        link: bool,
+    ) -> std::io::Result<()> {
         let target = open(staged, READ_CONTROL | WRITE_DAC, link)?;
         let mut given = wanted.0.clone();
         // SAFETY: `given` holds the self-relative descriptor the kernel
@@ -11976,7 +12006,7 @@ mod windows_dacl {
             )
         }
         .map_err(std::io::Error::from)?;
-        let wanted_access = access(&wanted)?;
+        let wanted_access = access(wanted)?;
         if wanted_access.2 {
             let marked = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
             // SAFETY: `given` is the probe's self-relative descriptor, owned
@@ -12002,7 +12032,7 @@ mod windows_dacl {
         }
         if access(&read(&target)?)? != wanted_access {
             return Err(std::io::Error::other(
-                "its access list does not read back as the one an entry made at its destination has",
+                "its access list does not read back as the one it was given",
             ));
         }
         Ok(())
@@ -12089,6 +12119,59 @@ mod linux_acl {
             (None, Some(libc::ENODATA | libc::EOPNOTSUPP)) => Ok(false),
             _ => Err(error),
         }
+    }
+
+    /// The names of the extended attributes of `file`, none where its file
+    /// system keeps none.
+    fn names(file: &std::fs::File) -> std::io::Result<Vec<std::ffi::CString>> {
+        loop {
+            // SAFETY: `file` owns the descriptor; a null buffer of size 0 asks
+            // only for the size.
+            let size = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
+            let mut list = vec![0u8; usize::try_from(size).unwrap_or(0)];
+            let read = if size <= 0 {
+                size
+            } else {
+                // SAFETY: as above, with a writable buffer of `list.len()` bytes.
+                unsafe { libc::flistxattr(file.as_raw_fd(), list.as_mut_ptr().cast(), list.len()) }
+            };
+            let Ok(read) = usize::try_from(read) else {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    // Grown since its size was read: asked again.
+                    Some(libc::ERANGE) => continue,
+                    Some(libc::EOPNOTSUPP) => return Ok(Vec::new()),
+                    _ => return Err(error),
+                }
+            };
+            return Ok(list[..read]
+                .split_inclusive(|byte| *byte == 0)
+                .filter_map(|name| CStr::from_bytes_with_nul(name).ok())
+                .map(CStr::to_owned)
+                .collect());
+        }
+    }
+
+    /// Gives the copy `target` the attributes users and programs put on
+    /// `source`, and its access list or none. The mode is set after it: with a
+    /// list it is what holds the mask. A volume that keeps none takes none.
+    pub(super) fn take_from_file(
+        target: &std::fs::File,
+        source: &std::fs::File,
+    ) -> std::io::Result<()> {
+        let give = |name: &CStr, value: Option<&[u8]>| match put(target, name, value) {
+            Err(e) if e.raw_os_error() != Some(libc::EOPNOTSUPP) => Err(e),
+            _ => Ok(()),
+        };
+        for name in names(source)? {
+            if name.to_bytes().starts_with(b"user.") {
+                // One removed meanwhile is not given.
+                if let Some(value) = get(source, &name)? {
+                    give(&name, Some(&value))?;
+                }
+            }
+        }
+        give(ACCESS, get(source, ACCESS)?.as_deref())
     }
 
     /// Gives `target`, a file or a folder of a move's copy, what a new one
@@ -13649,19 +13732,34 @@ fn native_copy_windows(
     temp: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<(), crate::sync::IpcError> {
+    copy_file_windows(from, temp, cancel).map_err(|error| {
+        if cancel.load(Ordering::Relaxed) {
+            crate::sync::IpcError::Cancelled
+        } else {
+            local_copy_failed(error)
+        }
+    })
+}
+
+/// [`native_copy_windows`] with the error of the system.
+#[cfg(windows)]
+fn copy_file_windows(
+    from: &std::path::Path,
+    temp: &std::path::Path,
+    cancel: &AtomicBool,
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     // winbase.h: the copy fails rather than replace an existing file.
     const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
     let wide = |path: &std::path::Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
+        let mut wide = win32_long_path(path.as_os_str().encode_wide().collect());
+        wide.push(0);
+        wide
     };
     let (from, temp) = (wide(from), wide(temp));
     // SAFETY: both names are NUL-terminated and outlive the call, and the
     // progress data is `cancel`, borrowed for the whole call.
-    let copied = unsafe {
+    unsafe {
         windows::Win32::Storage::FileSystem::CopyFileExW(
             windows::core::PCWSTR(from.as_ptr()),
             windows::core::PCWSTR(temp.as_ptr()),
@@ -13670,12 +13768,8 @@ fn native_copy_windows(
             None,
             COPY_FILE_FAIL_IF_EXISTS,
         )
-    };
-    match copied {
-        Ok(()) => Ok(()),
-        Err(_) if cancel.load(Ordering::Relaxed) => Err(crate::sync::IpcError::Cancelled),
-        Err(error) => Err(local_copy_failed(win32_io_error(error))),
     }
+    .map_err(win32_io_error)
 }
 
 /// `fcopyfile`'s status callback: called as the data moves, it stops the
@@ -28588,6 +28682,43 @@ fn get_cloud_pairs_config_blocking() -> Result<cloud_pairs::CloudPairsConfig, St
     cloud_pairs::load_cloud_pairs_config_strict()
 }
 
+/// What the last cycles left open, for each pair of this account that is on:
+/// the pair as the event of a cycle names it, and its items.
+#[tauri::command]
+async fn get_cloud_open_items() -> Result<Vec<(String, cloud_open_items::OpenItems)>, String> {
+    tokio::task::spawn_blocking(cloud_open_items_of_this_account)
+        .await
+        .map_err(|err| format!("get_cloud_open_items task failed: {err}"))
+}
+
+/// The body of `get_cloud_open_items`. A pair that waits for another account is
+/// left out: its file names are not for this one.
+fn cloud_open_items_of_this_account() -> Vec<(String, cloud_open_items::OpenItems)> {
+    scoped_open_items(credential_store::CredentialStore::from_cache())
+}
+
+fn scoped_open_items(
+    store: Option<credential_store::CredentialStore>,
+) -> Vec<(String, cloud_open_items::OpenItems)> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let mine = |config: &cloud_config::CloudConfig| !cloud_account::waits(&store, config);
+    let mut read: Vec<_> = enabled_cloud_configs()
+        .into_iter()
+        .filter(mine)
+        .map(|config| {
+            let items = cloud_open_items::load(&config);
+            (config, items)
+        })
+        .collect();
+    // Asked again now that all is read: the account can change meanwhile.
+    read.retain(|(config, _)| mine(config));
+    read.into_iter()
+        .map(|(config, items)| (cloud_service::CloudService::review_scope(&config), items))
+        .collect()
+}
+
 #[tauri::command]
 async fn save_cloud_pairs_config_cmd(
     config: cloud_pairs::CloudPairsConfig,
@@ -28629,7 +28760,9 @@ fn save_cloud_pairs_config_cmd_blocking(
             }
         }
     }
-    cloud_pairs::edit_cloud_pairs(|stored| {
+    let mut known = Vec::new();
+    let saved = cloud_pairs::edit_cloud_pairs(|stored| {
+        known = setups_of(stored);
         let saved = cloud_pairs::pairs_save(stored, &read_as, config)?;
         // A pair whose folder is kept as stored follows the saved rule.
         for pair in &saved.pairs {
@@ -28642,8 +28775,56 @@ fn save_cloud_pairs_config_cmd_blocking(
         }
         *stored = saved;
         Ok(())
-    })
-    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
+    })?;
+    sync_badge::keep_left_out_of(&saved.pairs);
+    ask_for_first_scans(&saved, &known);
+    Ok(saved)
+}
+
+/// The setups of the pairs in `list`.
+fn setups_of(list: &cloud_pairs::CloudPairsConfig) -> Vec<String> {
+    list.pairs
+        .iter()
+        .filter_map(|pair| pair.setup_id.clone())
+        .collect()
+}
+
+/// Wakes the background worker when a pair waits for its first scan.
+static FIRST_SCAN_ASKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Ask the background worker for a full scan of each pair of `saved` that is on
+/// in a setup not in `known`, the setups before the edit: one added, turned on
+/// again, or given another folder or server. Without it the pair waits for the
+/// next interval, up to a day, while AeroCloud shows as synced. One still
+/// without a folder or a server, as the window adds it, is asked for when they
+/// are saved. Nothing while AeroCloud is off; while it is paused no worker runs,
+/// and the scan waits in the ledger for the resume.
+fn ask_for_first_scans(saved: &cloud_pairs::CloudPairsConfig, known: &[String]) {
+    let is_new = |setup: Option<&String>| setup.is_some_and(|id| !known.contains(id));
+    if !saved
+        .pairs
+        .iter()
+        .any(|pair| pair.enabled && is_new(pair.setup_id.as_ref()))
+        || !cloud_config::load_cloud_config().enabled
+    {
+        return;
+    }
+    // Read before the ledger is held: it takes it too.
+    let keys: Vec<String> = enabled_cloud_configs()
+        .iter()
+        .filter(|config| is_new(config.setup_id.as_ref()) && !config.server_profile.is_empty())
+        .map(cloud_scan_schedule::pair_key)
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    {
+        let mut ledger = cloud_scan_schedule::ledger();
+        for key in &keys {
+            ledger.request_first_scan(key);
+        }
+    }
+    FIRST_SCAN_ASKED.notify_one();
 }
 
 #[tauri::command]
@@ -28669,14 +28850,18 @@ fn add_cloud_pair_blocking(
     {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
-    cloud_pairs::edit_cloud_pairs(|config| {
+    let mut known = Vec::new();
+    let saved = cloud_pairs::edit_cloud_pairs(|config| {
+        known = setups_of(config);
         if cloud_pairs::pair_exists(&pair.local_path, &pair.remote_path, &config.pairs) {
             return Err("A pair with the same local and remote path already exists".to_string());
         }
         config.pairs.push(pair);
         Ok(())
-    })
-    .inspect(|saved| sync_badge::keep_left_out_of(&saved.pairs))
+    })?;
+    sync_badge::keep_left_out_of(&saved.pairs);
+    ask_for_first_scans(&saved, &known);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -28884,8 +29069,199 @@ async fn sync_backup_remote_move(
     .to_string())
 }
 
+fn is_a_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Copy `from` to the new backup `to`, never over an earlier one. It keeps
+/// what the move to the backup folder kept beside the bytes, as the platform
+/// copy does ([`copy_file_cancellable`]): the extended attributes and the
+/// access list on macOS, the streams and the access list on Windows. On Linux,
+/// where that copy takes the bytes and the mode only, they are given here.
+#[cfg(not(windows))]
+fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let failed = |e: sync::IpcError| {
+        std::io::Error::other(sync::ipc_error_render("sync_backup_archive_local", &e))
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let cancel = AtomicBool::new(false);
+        match copy_file_cancellable(from, to, &cancel, LocalPublish::NoReplace) {
+            Ok(()) => return std::fs::File::open(to)?.sync_all(),
+            // exFAT, FAT: created under its name below, which refuses a taken one.
+            Err(e) if format!("{e:?}").contains(NO_REPLACE_UNAVAILABLE_MARKER) => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    let (mut source, meta) = open_regular_file(from)?;
+    let (mut copy, inherited) = open_local_copy_temp(to).map_err(failed)?;
+    let result = (|| {
+        if std::io::copy(&mut source, &mut copy)? != meta.len() {
+            return Err(std::io::Error::other("File changed during backup"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: both descriptors are open for the call, and it needs no state.
+            if unsafe {
+                libc::fcopyfile(
+                    source.as_raw_fd(),
+                    copy.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    libc::COPYFILE_XATTR,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        linux_acl::take_from_file(&copy, &source)?;
+        copy.set_modified(meta.modified()?)?;
+        #[cfg(target_os = "macos")]
+        {
+            let folder = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let permissions = macos_copy_permissions(&source, folder, meta.permissions());
+            secure_macos_copy(&source, &copy, inherited, &permissions)?;
+            copy.sync_all()?;
+            stamp_macos_copy(&source, &copy)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let () = inherited;
+            copy.set_permissions(meta.permissions())?;
+            copy.sync_all()
+        }
+    })();
+    drop(copy);
+    if result.is_err() {
+        remove_local_copy_temp(to);
+    }
+    result
+}
+
+/// The copy is finished in a folder of its own, closed to other accounts where
+/// the volume has access lists, and takes its name in one step that refuses a
+/// taken one: a failure only ever removes what was made here.
+#[cfg(windows)]
+fn keep_in_place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let (source, meta) = open_regular_file(from)?;
+    let folder = tempfile::Builder::new()
+        .prefix(".aeroftp-copy-")
+        .tempdir_in(to.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let _ = windows_acl::restrict_new_folder_to_owner(folder.path());
+    let staged = folder.path().join("copy");
+    let result = (|| {
+        copy_file_windows(from, &staged, &AtomicBool::new(false))?;
+        // A read-only file cannot be opened to write it to the disk.
+        if meta.permissions().readonly() {
+            let mut writable = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(&staged, writable)?;
+        }
+        let copy = std::fs::File::options().write(true).open(&staged)?;
+        if copy.metadata()?.len() != meta.len() {
+            return Err(std::io::Error::other("File changed during backup"));
+        }
+        copy.sync_all()?;
+        copy.set_modified(meta.modified()?)?;
+        drop(copy);
+        std::fs::set_permissions(&staged, meta.permissions())?;
+        windows_dacl::take_from_file(&staged, from)?;
+        rename_no_replace(&staged, to)
+    })();
+    drop(source);
+    if result.is_err() {
+        remove_local_copy_temp(&staged);
+    }
+    result
+}
+
+/// When anything of the open file last changed: its bytes, its attributes, its
+/// streams or who may read it. Setting the date back moves it on.
+#[cfg(unix)]
+fn last_change(file: &std::fs::File) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata()
+        .map(|meta| (meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(windows)]
+fn last_change(file: &std::fs::File) -> std::io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open for the call, and basic has the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    Ok(basic.ChangeTime)
+}
+
+/// A refused download may be retried on every run. Only reuse a previous
+/// independent archive of the same relative name, date and complete contents,
+/// made after the last change of the file: what lies beside the bytes, an
+/// attribute or a stream, is not compared.
+/// Never trust a legacy hard link to the current file.
+fn prior_snapshot(
+    root: &std::path::Path,
+    dir: &sync_backup::BackupDir,
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    use std::fs::{self, File};
+    let versions = root.join(dir.as_str());
+    let latest = fs::read_dir(&versions)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|stamp| sync_backup::is_run_stamp(stamp))
+        // Spelled as a new backup is, so that Resume can check it as a receipt.
+        .map(|stamp| root.join(sync_backup::archive_rel_path(dir, &stamp, rel)))
+        .filter(|path| {
+            is_a_regular_file(path)
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| *parent != root)
+                    .all(|parent| fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()))
+        })
+        .max()?;
+    let (mut old, a) = open_regular_file(&latest).ok()?;
+    let (mut live, b) = open_regular_file(root.join(rel)).ok()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&a) != 1 {
+        return None;
+    }
+    if a.len() != b.len()
+        || a.modified().ok()? != b.modified().ok()?
+        || a.permissions() != b.permissions()
+        || last_change(&live).ok()? > last_change(&old).ok()?
+        || transfer_dag::held_file_id(&old)? == transfer_dag::held_file_id(&live)?
+    {
+        return None;
+    }
+    let digest = |file: &mut File| {
+        let mut hash = blake3::Hasher::new();
+        std::io::copy(file, &mut hash).ok()?;
+        Some(hash.finalize())
+    };
+    (digest(&mut old)? == digest(&mut live)?).then_some(latest)
+}
+
 /// Move `<root>/<rel>` into the backup folder on the local disk before the
-/// sync overwrites or deletes it. `None` when there was nothing to keep.
+/// sync overwrites or deletes it. `None` when there was nothing to keep. A file
+/// the server's copy replaces only for being newer stays where it is as well.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn sync_backup_archive_local(
@@ -28929,6 +29305,34 @@ async fn sync_backup_archive_local_inner(
                 .map_err(|e| format!("Backup of {} failed: {}", rel, e))
         };
         match seen_local {
+            // The finished download is compared with the file it would replace
+            // (`Publication::not_a_cut_copy`): moved away first, the beginning a
+            // cut upload left would pass for a new file. A link keeps moving.
+            Some(seen) if seen.server_newer && is_a_regular_file(&root.join(&rel)) => {
+                let file = root.join(&rel);
+                let seen = providers::seen_local::Compared::from(seen);
+                let changed = |_| {
+                    sync::ipc_error_render(
+                        "sync_backup_archive_local",
+                        &sync::IpcError::Marker(providers::seen_local::MARKER),
+                    )
+                };
+                providers::seen_local::unchanged(&file, seen.clone()).map_err(changed)?;
+                if let Some(previous) = prior_snapshot(root, &dir, &rel) {
+                    providers::seen_local::unchanged(&file, seen).map_err(changed)?;
+                    return Ok(Some(previous.to_string_lossy().into_owned()));
+                }
+                let kept = sync_backup::archive_local_with(root, &dir, &stamp, &rel, keep_in_place)
+                    .map_err(|e| format!("Backup of {rel} failed: {e}"))?;
+                if let Err(error) = providers::seen_local::unchanged(&file, seen) {
+                    // Of a file saved meanwhile, which stays where it is.
+                    if let Some(kept) = &kept {
+                        remove_local_copy_temp(kept);
+                    }
+                    return Err(changed(error));
+                }
+                Ok(kept)
+            }
             Some(seen) => archive_the_file_seen(&root.join(&rel), &rel, seen.into(), archive),
             None => archive(),
         }
@@ -29421,6 +29825,7 @@ fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
     // Save configuration. The wizard may overwrite even an unreadable file:
     // setting up AeroCloud from scratch is the explicit intent.
     cloud_config::save_cloud_config_unchecked(config)
+        .inspect(|_| cloud_pairs::commit_setups(&renewed))
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
@@ -29682,6 +30087,7 @@ fn end_setup() -> Result<(), String> {
     };
     // Explicit reset to defaults: may overwrite even an unreadable file.
     cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+        .inspect(|_| cloud_pairs::commit_setups(&renewed))
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
@@ -30153,20 +30559,18 @@ async fn trigger_cloud_sync(
     app: AppHandle,
     _state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    sync_now(Some(app)).await
+}
+
+/// "Sync now": a full scan of what the background worker syncs
+/// ([`enabled_cloud_configs`]), one after the other. One that fails does not
+/// hold the others back, and is named at the end. What a pause cuts short or
+/// skips is scanned when AeroCloud starts again.
+async fn sync_now(app: Option<AppHandle>) -> Result<String, String> {
     // Before the config is read: a stop between the two counts.
-    let stopped = stopped_after_now();
-    let config = cloud_config::load_cloud_config();
-    let running = config.clone();
-    let stop: cloud_service::StopSignal =
-        Arc::new(move || stopped() || !cloud_pairs::main_setup_is_on(&running));
-
+    let stopped = Arc::new(stopped_after_now());
     info!("AeroCloud: manual sync started");
-    info!(
-        "Config - enabled: {}, local: {:?}, remote: {}, protocol: {}",
-        config.enabled, config.local_folder, config.remote_folder, config.protocol_type
-    );
-
-    if !config.enabled {
+    if !cloud_config::load_cloud_config().enabled {
         return Err("AeroCloud is not configured. Please set it up first.".to_string());
     }
 
@@ -30177,94 +30581,170 @@ async fn trigger_cloud_sync(
         None => return Err("A sync is already in progress".to_string()),
     };
 
-    // Resolve protocol (in case legacy single config) and delegate directly to the
-    // unified helper (dead perform_background_* wrappers removed per FIX-4).
+    let mut configs = enabled_cloud_configs();
+    if configs.is_empty() {
+        return Err("No AeroCloud folder pair is on with a folder chosen.".to_string());
+    }
     let store = credential_store::CredentialStore::from_cache();
-    let mut cfg = config;
-    if let Some(ref s) = store {
-        cloud_provider_factory::apply_saved_profile_protocol(s, &mut cfg);
+    if let Some(store) = &store {
+        // A pair of another account waits for it, as in the background. When
+        // none is of this one, each says why it is refused.
+        let mine = |config: &cloud_config::CloudConfig| !cloud_account::waits(store, config);
+        if configs.iter().any(mine) {
+            configs.retain(mine);
+        }
     }
-    // "Sync now" is a full scan, which `sync_one_config_detailed` records for
-    // the background scheduler under the key of the folder it opened.
-    let outcome = cloud_service::sync_one_config_detailed(
-        cfg.clone(),
-        store.as_ref(),
-        Some(app.clone()),
-        false,
-        Some(stop),
-    )
-    .await;
+    let mut total = empty_sync_result();
+    let mut preserved_backups: Vec<(String, String)> = Vec::new();
+    let mut failed = Vec::new();
+    let mut ran = false;
+    let mut left_by_stop = Vec::new();
+    for config in configs {
+        info!(
+            "Config - local: {:?}, remote: {}, protocol: {}",
+            config.local_folder, config.remote_folder, config.protocol_type
+        );
+        let setup = (config.pair_id.clone(), config.setup_id.clone());
+        let stop: cloud_service::StopSignal = {
+            let (stopped, running) = (stopped.clone(), config.clone());
+            Arc::new(move || stopped() || !cloud_pairs::pair_setup_is_on(&running))
+        };
+        // Stopped, or this pair turned off, during the one before.
+        if stop() {
+            left_by_stop.push(setup);
+            continue;
+        }
+        let pair = config
+            .pair_id
+            .is_some()
+            .then(|| config.local_folder.clone());
+        let local_folder = config.local_folder.clone();
+        // "Sync now" is a full scan, which `sync_one_config_detailed` records
+        // for the background scheduler under the key of the folder it opened.
+        match cloud_service::sync_one_config_detailed(
+            config,
+            store.as_ref(),
+            app.clone(),
+            false,
+            Some(stop),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                ran = true;
+                if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
+                    recheck_pairs_sharing_the_folder(&local_folder, &outcome.scheduler_key).await;
+                }
+                for backup in outcome.preserved_backups {
+                    if !preserved_backups.contains(&backup) {
+                        preserved_backups.push(backup);
+                    }
+                }
+                add_sync_result(&mut total, outcome.result);
+            }
+            Err(e) => failed.push(match pair {
+                Some(folder) => format!("{}: {e}", folder.display()),
+                None => e,
+            }),
+        }
+        // The stop came while it ran: it can have left something to do.
+        if stopped() {
+            left_by_stop.push(setup);
+        }
+    }
 
-    match outcome {
-        Ok(outcome) => {
-            let result = outcome.result;
-            // Update global last sync timestamp so watcher cooldown applies
-            LAST_SYNC_EPOCH.store(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                Ordering::SeqCst,
+    // As the background worker does. The request waits in the ledger, which only
+    // that worker reads. A pair turned off since, or of an AeroCloud that was
+    // disabled, is no longer on with the same setup and gets none.
+    if stopped() {
+        let mut left = enabled_cloud_configs();
+        left.retain(|now| left_by_stop.contains(&(now.pair_id.clone(), now.setup_id.clone())));
+        let mut ledger = cloud_scan_schedule::ledger();
+        for config in &left {
+            ledger.request_full_scan(
+                &cloud_scan_schedule::pair_key(config),
+                "AeroCloud was stopped during Sync now",
             );
-            if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
-                let enabled_cfgs = enabled_cloud_configs();
-                let invalidated = {
-                    let mut guard = cloud_scan_schedule::ledger();
-                    invalidate_shared_root_siblings_for_manual_sync(
-                        true,
-                        &mut guard,
-                        &cfg.local_folder,
-                        &outcome.scheduler_key,
-                        &enabled_cfgs,
-                    )
-                };
-                if invalidated {
-                    let _ = sync_badge::update_directory_state_with_scope_for_epoch(
-                        &cfg.local_folder,
-                        sync_badge::SyncBadgeState::New,
-                        Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
-                        None,
-                    )
-                    .await;
-                }
-            }
-            let base_summary = format!(
-                "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
-                result.uploaded,
-                result.downloaded,
-                result.conflicts,
-                result.skipped,
-                result.errors.len()
-            );
-            let summary = if outcome.preserved_backups.is_empty() {
-                base_summary
-            } else {
-                let pairs_text = outcome
-                    .preserved_backups
-                    .iter()
-                    .map(|(orig, bak)| format!("{orig} -> {bak}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "{base_summary} (recovered with {} preserved backup(s): {pairs_text})",
-                    outcome.preserved_backups.len()
-                )
-            };
-            info!("{}", summary);
-            if !result.errors.is_empty() {
-                for err in &result.errors {
-                    warn!("Sync error: {}", err);
-                }
-            }
-            Ok(summary)
-        }
-        Err(e) => {
-            error!("Sync failed: {}", e);
-            Err(format!("Sync failed: {}", e))
         }
     }
-    // _guard drops here on both arms -> store(false). No early return after acquire
-    // without clearing.
+
+    if ran {
+        // Update global last sync timestamp so watcher cooldown applies
+        LAST_SYNC_EPOCH.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            Ordering::SeqCst,
+        );
+    }
+    let mut summary = format!(
+        "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
+        total.uploaded,
+        total.downloaded,
+        total.conflicts,
+        total.skipped,
+        total.errors.len()
+    );
+    if !preserved_backups.is_empty() {
+        let kept: Vec<String> = preserved_backups
+            .iter()
+            .map(|(original, backup)| format!("{original} -> {backup}"))
+            .collect();
+        summary.push_str(&format!(
+            " (recovered with {} preserved backup(s): {})",
+            kept.len(),
+            kept.join(", ")
+        ));
+    }
+    info!("{}", summary);
+    for err in &total.errors {
+        warn!("Sync error: {}", err);
+    }
+    if !failed.is_empty() {
+        let failed = failed.join("; ");
+        error!("Sync failed: {}", failed);
+        return Err(format!("Sync failed: {}", failed));
+    }
+    Ok(summary)
+}
+
+/// "Sync now" wrote files in `local_folder` for the pair `key` (Store build):
+/// the other pairs of that folder are scanned again before it reads as synced.
+async fn recheck_pairs_sharing_the_folder(local_folder: &std::path::Path, key: &str) {
+    let enabled = enabled_cloud_configs();
+    let asked = invalidate_shared_root_siblings_for_manual_sync(
+        true,
+        &mut cloud_scan_schedule::ledger(),
+        local_folder,
+        key,
+        &enabled,
+    );
+    if asked {
+        let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+            local_folder,
+            sync_badge::SyncBadgeState::New,
+            Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
+            None,
+        )
+        .await;
+    }
+}
+
+/// Count the cycle of one pair in the total of its run.
+fn add_sync_result(
+    total: &mut cloud_service::SyncOperationResult,
+    r: cloud_service::SyncOperationResult,
+) {
+    total.uploaded += r.uploaded;
+    total.downloaded += r.downloaded;
+    total.deleted += r.deleted;
+    total.skipped += r.skipped;
+    total.skipped_details.extend(r.skipped_details);
+    total.conflicts += r.conflicts;
+    total.errors.extend(r.errors);
+    total.duration_secs += r.duration_secs;
+    total.file_details.extend(r.file_details);
 }
 // ============ Background Sync & Tray Commands =====
 use std::time::Duration;
@@ -30430,21 +30910,7 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
             warn!("AeroCloud: the accounts of its folders were not recorded: {e}");
         }
     }
-    let pc = cloud_pairs::load_cloud_pairs_config();
-    let mut configs: Vec<cloud_config::CloudConfig> = if pc.pairs.is_empty() {
-        let legacy = cloud_config::load_cloud_config();
-        if legacy.enabled {
-            vec![legacy]
-        } else {
-            vec![]
-        }
-    } else {
-        pc.pairs
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.to_cloud_config())
-            .collect()
-    };
+    let mut configs = saved_enabled_cloud_configs();
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         for config in &mut configs {
             // The active account's list says nothing of a config that waits
@@ -30468,6 +30934,29 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
     configs
 }
 
+/// The pairs that are on, or the main configuration without any, as they are
+/// saved: the vault and the scan ledger are not read.
+pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+    let pc = cloud_pairs::load_cloud_pairs_config();
+    if pc.pairs.is_empty() {
+        let legacy = cloud_config::load_cloud_config();
+        if legacy.enabled {
+            vec![legacy]
+        } else {
+            vec![]
+        }
+    } else {
+        // The window adds a pair before its folder is chosen. Every path is
+        // under the empty one, so it would take the changes and the watcher of
+        // all the others.
+        pc.pairs
+            .iter()
+            .filter(|p| p.enabled && !p.local_path.as_os_str().is_empty())
+            .map(|p| p.to_cloud_config())
+            .collect()
+    }
+}
+
 /// The local folders the watchers cover: those of `configs`, leaving out a
 /// folder inside another (the recursive watch of the outer one covers it).
 fn watched_cloud_folders(configs: &[cloud_config::CloudConfig]) -> Vec<std::path::PathBuf> {
@@ -30481,6 +30970,74 @@ fn watched_cloud_folders(configs: &[cloud_config::CloudConfig]) -> Vec<std::path
             .any(|other| other != folder && folder.starts_with(other))
     });
     folders
+}
+
+/// The filesystem watchers of the background worker, one per synced folder.
+struct FolderWatchers {
+    app: Option<AppHandle>,
+    events: tokio::sync::mpsc::Sender<file_watcher::WatcherEvent>,
+    running: Vec<file_watcher::FileWatcher>,
+    lost_events: Vec<Arc<AtomicBool>>,
+    watched: std::collections::HashSet<std::path::PathBuf>,
+    /// Folders whose watcher did not start: tried once per worker.
+    failed: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl FolderWatchers {
+    fn new(
+        app: Option<AppHandle>,
+        events: tokio::sync::mpsc::Sender<file_watcher::WatcherEvent>,
+    ) -> Self {
+        Self {
+            app,
+            events,
+            running: Vec::new(),
+            lost_events: Vec::new(),
+            watched: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    /// Start a watcher on each folder of `pairs` that has none. One of a pair
+    /// turned off or removed goes on until the worker ends: its events are of no
+    /// pair.
+    fn cover(&mut self, config: &cloud_config::CloudConfig, pairs: &[cloud_config::CloudConfig]) {
+        if !config.sync_on_change {
+            return;
+        }
+        for local_path in watched_cloud_folders(pairs) {
+            if self.watched.contains(&local_path) || self.failed.contains(&local_path) {
+                continue;
+            }
+            let mut fw = file_watcher::FileWatcher::new(self.events.clone())
+                .with_debounce_ms(config.watcher_debounce_ms);
+            match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
+                Ok(()) => {
+                    info!("Filesystem watcher active on {}", local_path.display());
+                    if let Some(app) = &self.app {
+                        let _ = app.emit(
+                            "cloud-watcher-status",
+                            serde_json::json!({
+                                "active": true,
+                                "path": local_path.to_string_lossy(),
+                            }),
+                        );
+                    }
+                    self.lost_events.push(fw.lost_events());
+                    self.running.push(fw);
+                    self.watched.insert(local_path);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to start filesystem watcher on {}: {}",
+                        local_path.display(),
+                        e
+                    );
+                    self.failed.insert(local_path);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -30961,17 +31518,22 @@ async fn background_sync_worker(app: Option<AppHandle>) {
 /// Shared full-scan reconciliation recorder used by both `PairRun::Full` and
 /// `PairRun::Incremental` fallback (`report.ran_full_scan == true`), ensuring
 /// identical reconciliation and retry rules on both paths (Contract B).
+/// `cut_short`: AeroCloud was stopped or the pair turned off while the scan ran.
+/// It answers no request, since a pair turned on again meanwhile waits for a
+/// scan of its own, and it asks for none itself.
 fn record_full_scan_report_in_ledger(
     ledger: &mut cloud_scan_schedule::ScanLedger,
     report: &cloud_service::PairCycleReport,
     started: std::time::Instant,
     completed: std::time::Instant,
     packaged: bool,
+    cut_short: bool,
 ) {
     let has_errors = !report.result.errors.is_empty();
     let has_conflicts = report.result.conflicts > 0;
     let has_failed_paths = !report.failed_paths.is_empty();
-    let fully_reconciled = !has_errors
+    let fully_reconciled = !cut_short
+        && !has_errors
         && !has_conflicts
         && !has_failed_paths
         && !report.has_pending_reconciliation
@@ -30979,7 +31541,8 @@ fn record_full_scan_report_in_ledger(
     // Off the Store build, a scan without errors answers the request that asked
     // for it, as complete as it can be: one that can never read everything
     // would otherwise be asked for again without end.
-    let needs_retry = has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
+    let needs_retry =
+        cut_short || has_errors || has_failed_paths || (packaged && report.needs_retry_full_scan);
     let has_policy_or_non_auth_pending = report.has_pending_reconciliation && !needs_retry;
     ledger.record_full_scan_reconciliation(
         &report.placed_key,
@@ -30987,7 +31550,7 @@ fn record_full_scan_report_in_ledger(
         completed,
         fully_reconciled,
         needs_retry,
-        packaged,
+        packaged && !cut_short,
         has_policy_or_non_auth_pending,
         has_conflicts,
     );
@@ -31009,42 +31572,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     // config's when there are no pairs.
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::channel::<file_watcher::WatcherEvent>(WATCHER_CHANNEL_CAPACITY);
-    let mut watchers: Vec<file_watcher::FileWatcher> = Vec::new();
-    let mut watched_folders: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    {
-        let config = cloud_config::load_cloud_config();
-        if config.sync_on_change {
-            for local_path in watched_cloud_folders(&enabled_cloud_configs()) {
-                let mut fw = file_watcher::FileWatcher::new(watcher_tx.clone())
-                    .with_debounce_ms(config.watcher_debounce_ms);
-                match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
-                    Ok(()) => {
-                        info!("Filesystem watcher active on {}", local_path.display());
-                        if let Some(app) = &app {
-                            let _ = app.emit(
-                                "cloud-watcher-status",
-                                serde_json::json!({
-                                    "active": true,
-                                    "path": local_path.to_string_lossy(),
-                                }),
-                            );
-                        }
-                        watched_folders.insert(local_path);
-                        watchers.push(fw);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to start filesystem watcher on {}: {}",
-                            local_path.display(),
-                            e
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let lost_event_flags: Vec<_> = watchers.iter().map(|w| w.lost_events()).collect();
+    let mut watchers = FolderWatchers::new(app.clone(), watcher_tx);
+    watchers.cover(&cloud_config::load_cloud_config(), &enabled_cloud_configs());
 
     // --- Main event loop ---
     // Restore any watcher changes queued before a Quit-triggered restart so
@@ -31121,11 +31650,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
         if shows_waiting != std::mem::replace(&mut shown_waiting, shows_waiting) {
             show_waiting_for_account(app.as_ref(), shows_waiting);
         }
+        // A pair may have been added, or given another folder, since.
+        watchers.cover(&config, &pair_cfgs);
 
         // Take in what the watchers reported since the last look. A lost
         // event names no path: every pair asks for a full scan.
         let mut lost = std::mem::take(&mut lost_while_waiting);
-        for flag in &lost_event_flags {
+        for flag in &watchers.lost_events {
             lost |= flag.swap(false, Ordering::SeqCst);
         }
         while let Ok(event) = watcher_rx.try_recv() {
@@ -31499,6 +32030,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             let completed = tokio::time::Instant::now().into_std();
                             match &outcome {
                                 Ok(report) => {
+                                    // Read before the ledger is held.
+                                    let cut_short = stop();
                                     let mut guard = ledger();
                                     record_full_scan_report_in_ledger(
                                         &mut guard,
@@ -31506,6 +32039,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                         started,
                                         completed,
                                         crate::windows_packaging::is_packaged(),
+                                        cut_short,
                                     );
                                 }
                                 Err(e) => {
@@ -31559,6 +32093,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     if report.ran_full_scan {
                                         {
                                             let completed = tokio::time::Instant::now().into_std();
+                                            let cut_short = stop();
                                             let mut guard = ledger();
                                             record_full_scan_report_in_ledger(
                                                 &mut guard,
@@ -31566,6 +32101,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                                 started,
                                                 completed,
                                                 crate::windows_packaging::is_packaged(),
+                                                cut_short,
                                             );
                                         }
                                         *run = PairRun::Full;
@@ -31679,16 +32215,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     agg_preserved_backups.push(backup_entry);
                                 }
                             }
-                            let r = report.result;
-                            agg.uploaded += r.uploaded;
-                            agg.downloaded += r.downloaded;
-                            agg.deleted += r.deleted;
-                            agg.skipped += r.skipped;
-                            agg.skipped_details.extend(r.skipped_details);
-                            agg.conflicts += r.conflicts;
-                            agg.errors.extend(r.errors);
-                            agg.duration_secs += r.duration_secs;
-                            agg.file_details.extend(r.file_details);
+                            add_sync_result(&mut agg, report.result);
                         }
                         Some(Err(e)) => {
                             if crate::cloud_filter_packaged_policy::packaged_paths_equal(
@@ -31914,6 +32441,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
         tokio::select! {
             _ = stop_token.cancelled() => break,
             _ = tokio::time::sleep(wait.max(Duration::from_millis(500))) => {}
+            _ = FIRST_SCAN_ASKED.notified() => {}
             Some(event) = watcher_rx.recv() => {
                 lost_while_waiting |= backlog.absorb(event);
             }
@@ -31924,13 +32452,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     while let Ok(event) = watcher_rx.try_recv() {
         lost_while_waiting |= backlog.absorb(event);
     }
-    for mut fw in watchers {
+    for mut fw in watchers.running {
         fw.stop();
     }
     while let Ok(event) = watcher_rx.try_recv() {
         lost_while_waiting |= backlog.absorb(event);
     }
-    for flag in &lost_event_flags {
+    for flag in &watchers.lost_events {
         lost_while_waiting |= flag.swap(false, Ordering::SeqCst);
     }
     // Preserve any unsynced watcher changes across a Quit-triggered stop AND
@@ -31941,7 +32469,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
     finish_watcher_shutdown(
         backlog,
         lost_while_waiting,
-        &watched_folders,
+        &watchers.watched,
         enabled_cloud_configs,
     );
     info!("Filesystem watcher stopped");
@@ -35437,6 +35965,146 @@ mod background_sync_quit_guard_tests {
         });
     }
 
+    /// With the startup scan off and a day between two scans, a pair is synced
+    /// when it is added, and again when it is turned on after a while off. One
+    /// still without a folder asks for nothing, and an edit that keeps the setup
+    /// of a pair does not scan it again. The folder of the new pair is watched
+    /// without a restart of the worker.
+    #[test]
+    fn a_pair_added_or_turned_on_is_scanned_without_waiting_for_the_interval() {
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_new_pair", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let folder = |name: &str| {
+                let folder = dir.path().join(name);
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join(format!("{name}.txt")), b"x").unwrap();
+                folder
+            };
+            let mut config = aerocloud_config(&folder("first"), "/first", "srv_new_pair");
+            config.sync_on_startup = false;
+            config.sync_on_change = true;
+            config.watcher_debounce_ms = 100;
+            config.watcher_cooldown_secs = 0;
+            config.sync_interval_secs = 86_400;
+            config.last_sync = Some(chrono::Utc::now());
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                last_sync: Some(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .unwrap();
+            let pair = |id: &str, local: std::path::PathBuf| cloud_pairs::CloudPathPair {
+                id: id.to_string(),
+                ..cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig {
+                    local_folder: local,
+                    remote_folder: format!("/{id}"),
+                    ..config.clone()
+                })
+            };
+            let first = pair("first", config.local_folder.clone());
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs = vec![first];
+                Ok(())
+            })
+            .unwrap();
+            let names = || -> Vec<String> {
+                let received = ftp.control.received.lock().unwrap();
+                received.iter().map(|(sent, _)| sent.clone()).collect()
+            };
+            // Real time: a paused clock left idle would jump to the interval.
+            let sent = |name: &'static str| async move {
+                for _ in 0..600 {
+                    if names().iter().any(|sent| sent.contains(name))
+                        && !SYNC_IN_PROGRESS.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("{name} was not sent: {:?}", names());
+            };
+
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(names(), Vec::<String>::new(), "setup: the worker waits");
+
+            // Read before the worker takes its next turn on this thread.
+            let asked = |id: &str| {
+                let configs = enabled_cloud_configs();
+                let config = configs.iter().find(|c| c.pair_id.as_deref() == Some(id));
+                let key = cloud_scan_schedule::pair_key(config.expect("the pair is on"));
+                let now = tokio::time::Instant::now().into_std();
+                cloud_scan_schedule::ledger().pending_full_scan_due(&key, now)
+            };
+            add_cloud_pair_blocking(pair("empty", std::path::PathBuf::new())).unwrap();
+            let configs = enabled_cloud_configs();
+            assert_eq!(configs.len(), 1, "a pair with no folder yet syncs nothing");
+
+            add_cloud_pair_blocking(pair("second", folder("second"))).unwrap();
+            sent("second.txt").await;
+            // Its folder is watched from then on, as the others are.
+            std::fs::write(dir.path().join("second").join("edited.txt"), b"z").unwrap();
+            sent("edited.txt").await;
+
+            let edit = |change: &dyn Fn(&mut cloud_pairs::CloudPathPair)| {
+                let read_as = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
+                let mut draft = read_as.clone();
+                change(draft.pairs.iter_mut().find(|p| p.id == "second").unwrap());
+                save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap();
+            };
+            edit(&|pair| pair.name = "renamed".to_string());
+            assert!(!asked("second"), "same setup");
+            edit(&|pair| pair.enabled = false);
+            std::fs::write(dir.path().join("second").join("later.txt"), b"y").unwrap();
+            edit(&|pair| pair.enabled = true);
+            assert!(asked("second"), "turned on");
+            sent("later.txt").await;
+            assert!(
+                !names().iter().any(|sent| sent.contains("first.txt")),
+                "the other pair waits for its interval: {:?}",
+                names()
+            );
+
+            // AeroCloud off: nothing is asked for. Off before the stop, which
+            // asks for a scan of each folder that was watched.
+            cloud_config::with_cloud_config_mut(|c| {
+                c.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs.clear();
+                Ok(())
+            })
+            .unwrap();
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            stop.cancel();
+            worker.await.unwrap();
+            add_cloud_pair_blocking(pair("third", folder("third"))).unwrap();
+            assert!(!asked("third"), "off");
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
     #[test]
     fn the_first_interval_scan_counts_from_the_last_one() {
         let now = chrono::Utc::now();
@@ -36004,6 +36672,7 @@ mod background_sync_quit_guard_tests {
             is_dir: false,
             needs_review: false,
             left_out,
+            deferred: false,
         };
         let mut result = empty_sync_result();
         result.uploaded = 2;
@@ -36043,6 +36712,177 @@ mod background_sync_quit_guard_tests {
         });
     }
 
+    /// Save a main configuration and the folder pairs `pairs`, on or off, each
+    /// with a file named after it. The pair "gone" names a profile not saved.
+    fn save_main_and_pairs(dir: &std::path::Path, pairs: &[(&str, bool)]) {
+        let folder = |name: &str| {
+            let local = dir.join(name);
+            std::fs::create_dir(&local).unwrap();
+            std::fs::write(local.join(format!("{name}.txt")), name).unwrap();
+            local
+        };
+        let main = cloud_service::baseline_tests::aerocloud_config(
+            &folder("main"),
+            "/main",
+            "srv_sync_now",
+        );
+        cloud_config::save_cloud_config(&main).unwrap();
+        let list: Vec<_> = pairs
+            .iter()
+            .map(|(name, on)| {
+                let profile = if *name == "gone" { "gone" } else { "nas" };
+                let mut pair = cloud_pairs::new_cloud_path_pair(
+                    name.to_string(),
+                    name.to_string(),
+                    folder(name),
+                    format!("/{name}"),
+                    profile.into(),
+                );
+                pair.enabled = *on;
+                pair.protocol_type = "ftp".into();
+                pair.connection_params = serde_json::json!({});
+                pair
+            })
+            .collect();
+        cloud_pairs::with_cloud_pairs_mut(|stored| {
+            stored.pairs = list;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Run "Sync now" on `pairs`. With `stop` it is stopped during its first
+    /// upload, and `stop` is what the user does then. Returns how it ended, the
+    /// files sent, the pairs that got a date, those a full scan was asked for
+    /// and the commands the server read.
+    fn run_sync_now(
+        pairs: &[(&str, bool)],
+        stop: Option<fn()>,
+        check: impl FnOnce(Result<String, String>, Vec<String>, Vec<String>, Vec<String>, String),
+    ) {
+        use cloud_service::baseline_tests::{
+            open_test_vault, scripted_ftp_server, seed_ftp_profile, with_isolated_index,
+        };
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            ftp.control
+                .hold_upload_reply
+                .store(stop.is_some(), Ordering::SeqCst);
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_sync_now", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            save_main_and_pairs(dir.path(), pairs);
+            let keys: Vec<_> = enabled_cloud_configs()
+                .into_iter()
+                .map(|c| (cloud_scan_schedule::pair_key(&c), c.pair_id))
+                .collect();
+
+            let stopping = async {
+                if let Some(then) = stop {
+                    ftp.control.uploaded.notified().await;
+                    stop_background_sync_worker(Duration::from_secs(5)).await;
+                    then();
+                    ftp.control.release_upload_reply.notify_one();
+                }
+            };
+            let run = async { tokio::join!(sync_now(None), stopping).0 };
+            let ended = tokio::time::timeout(Duration::from_secs(120), run).await;
+
+            let received = ftp.control.received.lock().unwrap().clone();
+            let sent = received
+                .iter()
+                .map(|(path, _)| path.rsplit('/').next().unwrap().to_string())
+                .collect();
+            let list = cloud_pairs::load_cloud_pairs_config_strict().unwrap();
+            let dated = list.pairs.into_iter().filter(|p| p.last_sync.is_some());
+            let dated = dated.map(|p| p.id).collect();
+            let asked = {
+                let ledger = cloud_scan_schedule::ledger();
+                let asked = keys.iter().filter(|k| ledger.has_pending_full_scan(&k.0));
+                asked.filter_map(|(_, pair)| pair.clone()).collect()
+            };
+            let log = ftp.log.lock().unwrap().join("\n");
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+            check(ended.expect("the sync ends"), sent, dated, asked, log);
+        });
+    }
+
+    /// "Sync now" runs the pairs that are on, as the background worker does. One
+    /// that cannot connect is named at the end and holds no other back, and only
+    /// those that synced get the date.
+    #[test]
+    fn sync_now_runs_every_pair_that_is_on() {
+        let pairs = [
+            ("gone", true),
+            ("off", false),
+            ("first", true),
+            ("second", true),
+        ];
+        run_sync_now(&pairs, None, |ended, sent, dated, asked, _| {
+            let error = ended.unwrap_err();
+            assert!(error.contains("gone: "), "{error}");
+            assert!(!error.contains("first") && !error.contains("second"));
+            assert_eq!(sent, ["first.txt", "second.txt"]);
+            assert_eq!(dated, ["first", "second"]);
+            assert!(asked.is_empty(), "{asked:?}");
+        });
+    }
+
+    /// Without pairs it is the main configuration, as before there were any.
+    #[test]
+    fn sync_now_without_pairs_runs_the_main_configuration() {
+        run_sync_now(&[], None, |ended, sent, _, _, _| {
+            assert!(ended.unwrap().starts_with("Sync complete: 1 uploaded"));
+            assert_eq!(sent, ["main.txt"]);
+        });
+    }
+
+    /// Pairs that are all off leave nothing to sync, and it says so.
+    #[test]
+    fn sync_now_with_every_pair_off_syncs_nothing() {
+        run_sync_now(&[("off", false)], None, |ended, sent, _, _, _| {
+            assert!(ended
+                .unwrap_err()
+                .contains("No AeroCloud folder pair is on"));
+            assert!(sent.is_empty(), "{sent:?}");
+        });
+    }
+
+    /// A stop during a pair does not start the next one, not even its scan. Both
+    /// are scanned when AeroCloud starts again, unless the pair was turned off or
+    /// AeroCloud disabled.
+    #[test]
+    fn a_stop_during_sync_now_does_not_start_the_next_pair() {
+        let paused: fn() = || {};
+        let second_off: fn() = || {
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs[1].enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let disabled: fn() = || end_setup().unwrap();
+        for (then, scanned_later) in [
+            (paused, vec!["first", "second"]),
+            (second_off, vec!["first"]),
+            (disabled, vec![]),
+        ] {
+            run_sync_now(
+                &[("first", true), ("second", true)],
+                Some(then),
+                |_, sent, _, asked, log| {
+                    assert_eq!(sent, ["first.txt"]);
+                    assert!(!log.contains("/second"), "{log}");
+                    assert_eq!(asked, scanned_later);
+                },
+            );
+        }
+    }
+
     /// "Sync now" runs outside the worker: a stop ends its deletes as well,
     /// also when no worker runs, and only a stop that comes after it began.
     #[tokio::test]
@@ -36055,6 +36895,113 @@ mod background_sync_quit_guard_tests {
         stop_background_sync_worker(Duration::from_millis(10)).await;
         assert!(stopped());
         as_at_startup().await;
+    }
+
+    /// "Sync now" runs the pairs of the active account and leaves those of the
+    /// other alone, as the background worker does. When every pair is of the
+    /// other account, it says so for each and contacts nobody.
+    #[test]
+    fn sync_now_leaves_the_pairs_of_another_account_alone() {
+        use cloud_account::tests::{save, Bench};
+        use cloud_service::baseline_tests::{with_isolated_index, ScriptedFtp};
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let bench = Bench::new().await;
+            let main = bench.old_config(Some("srv_a"));
+            save(&main);
+            let pair = |name: &str, user: i64, server: &str| {
+                let mut pair = cloud_pairs::CloudPathPair::from_legacy(&main);
+                pair.id = name.to_string();
+                pair.account = bench.key(user);
+                pair.server_profile_id = Some(server.to_string());
+                pair.local_path = bench.folder.path().join(name);
+                pair.remote_path = format!("/{name}");
+                std::fs::create_dir(&pair.local_path).unwrap();
+                std::fs::write(pair.local_path.join(format!("{name}.txt")), name).unwrap();
+                pair
+            };
+            let one = pair("one", bench.first, "srv_a");
+            let two = pair("two", bench.second, "srv_b");
+            let three = pair("three", bench.first, "srv_a");
+            let save_pairs = |pairs: Vec<cloud_pairs::CloudPathPair>| {
+                cloud_pairs::with_cloud_pairs_mut(|stored| {
+                    stored.pairs = pairs;
+                    Ok(())
+                })
+                .unwrap()
+            };
+            let sent = |server: &ScriptedFtp| -> Vec<String> {
+                let received = server.control.received.lock().unwrap();
+                let names = received.iter().filter_map(|(to, _)| to.rsplit('/').next());
+                names.map(str::to_string).collect()
+            };
+            let logins = |server: &ScriptedFtp| {
+                let log = server.log.lock().unwrap();
+                log.iter().filter(|line| line.starts_with("USER")).count()
+            };
+            let dated = || -> Vec<String> {
+                let pairs = cloud_pairs::load_cloud_pairs_config().pairs;
+                let dated = pairs.into_iter().filter(|p| p.last_sync.is_some());
+                dated.map(|p| p.id).collect()
+            };
+
+            // The waiting pair is the last of the list, then the first.
+            save_pairs(vec![one.clone(), two.clone()]);
+            assert!(scoped_open_items(None).is_empty(), "locked vault");
+            let shown = || -> Vec<String> {
+                let items = cloud_open_items_of_this_account();
+                items.into_iter().map(|(scope, _)| scope).collect()
+            };
+            let scope = |pair: &cloud_pairs::CloudPathPair| {
+                cloud_service::CloudService::review_scope(&pair.to_cloud_config())
+            };
+            bench.activate(bench.second);
+            assert_eq!(shown(), [scope(&two)], "the panel of the second account");
+            bench.activate(bench.first);
+            assert_eq!(shown(), [scope(&one)], "the panel of the first account");
+            let ended = sync_now(None).await.expect("the pair of the first account");
+            assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");
+            assert_eq!(sent(&bench.first_server), ["one.txt"]);
+            assert_eq!(logins(&bench.second_server), 0, "the second one's server");
+            assert_eq!(dated(), ["one"]);
+
+            let before = logins(&bench.first_server);
+            assert!(before > 0, "setup: a login is in the log");
+            bench.activate(bench.second);
+            let ended = sync_now(None)
+                .await
+                .expect("the pair of the second account");
+            assert!(ended.starts_with("Sync complete: 1 uploaded"), "{ended}");
+            assert_eq!(sent(&bench.second_server), ["two.txt"]);
+            assert_eq!(
+                logins(&bench.first_server),
+                before,
+                "the first one's server"
+            );
+            assert_eq!(dated(), ["one", "two"]);
+
+            let folders = [one.local_path.clone(), three.local_path.clone()];
+            save_pairs(vec![one, three]);
+            let logged = [&bench.first_server, &bench.second_server].map(logins);
+            let refused = sync_now(None)
+                .await
+                .expect_err("no pair is of this account");
+            for folder in folders {
+                let named = format!("{}: ", folder.display());
+                assert!(refused.contains(&named), "{refused}");
+            }
+            let reasons = refused.matches(cloud_account::ANOTHER_ACCOUNT).count();
+            assert_eq!(reasons, 2, "{refused}");
+            let now = [&bench.first_server, &bench.second_server].map(logins);
+            assert_eq!(now, logged, "nobody is contacted");
+            assert!(dated().is_empty());
+
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
     }
 
     /// The worker keeps running while another account is active: it contacts
@@ -37439,11 +38386,35 @@ mod background_sync_quit_guard_tests {
             let mut ledger = cloud_scan_schedule::ScanLedger::default();
             ledger.request_full_scan("p", "the watcher lost events");
             for _ in 0..2 {
-                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged);
+                record_full_scan_report_in_ledger(&mut ledger, &report, now, now, packaged, false);
                 assert!(!ledger.full_scan_allowed("p", now), "{packaged}");
             }
             assert_eq!(ledger.has_pending_full_scan("p"), packaged);
             assert!(!ledger.pending_full_scan_due("p", soon), "{packaged}");
+        }
+
+        // A clean scan answers the request, unless it was cut short: a pair
+        // turned off and on again meanwhile waits for its own. One that nobody
+        // waits for asks for none.
+        let clean = cloud_service::PairCycleReport {
+            has_pending_reconciliation: false,
+            needs_retry_full_scan: false,
+            ..report
+        };
+        for (packaged, cut_short, asked) in [false, true]
+            .into_iter()
+            .flat_map(|p| [(p, false, true), (p, true, true), (p, true, false)])
+        {
+            let mut ledger = cloud_scan_schedule::ScanLedger::default();
+            if asked {
+                ledger.request_first_scan("p");
+            }
+            record_full_scan_report_in_ledger(&mut ledger, &clean, now, now, packaged, cut_short);
+            assert_eq!(
+                ledger.has_pending_full_scan("p"),
+                asked && cut_short,
+                "{packaged} {cut_short}"
+            );
         }
     }
 
@@ -43528,6 +44499,7 @@ pub fn run() {
             save_cloud_config_cmd,
             // AeroCloud pairs (Task 4)
             get_cloud_pairs_config,
+            get_cloud_open_items,
             save_cloud_pairs_config_cmd,
             add_cloud_pair,
             remove_cloud_pair,
@@ -50454,6 +51426,271 @@ mod sync_backup_archive_local_tests {
             )
             .await;
             assert!(outcome.is_err(), "{root:?} was accepted: {outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_versioned_backup_keeps_the_original_for_the_cut_upload_check() {
+        use crate::providers::seen_local::{expect, is_refusal, publish, SeenLocalParam};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        let staged = root.path().join("part");
+        std::fs::write(&file, b"abcdef").unwrap();
+        let seen = SeenLocalParam {
+            size: Some(6),
+            server_newer: true,
+            ..Default::default()
+        };
+        let kept = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".to_string(),
+            "20260925T070000Z".to_string(),
+            "a.txt".to_string(),
+            Some(seen.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let of = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
+            assert_ne!(
+                of(std::path::Path::new(&kept)),
+                of(&file),
+                "the archive must be independent"
+            );
+        }
+        let held = expect(&file, seen.clone());
+        std::fs::write(&staged, b"abc").unwrap();
+        assert!(publish(&staged, &file).as_ref().is_err_and(is_refusal));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abcdef");
+        drop(held);
+        let retry = super::sync_backup_archive_local_inner(
+            crate::sync_run_lease::admit(None).unwrap(),
+            root.path().to_string_lossy().into_owned(),
+            ".aeroftp-versions".into(),
+            "20260925T070001Z".into(),
+            "a.txt".into(),
+            Some(seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry, kept);
+        // Resume checks it with the stamp of its own run (5063476462).
+        assert!(crate::sync_backup::archive_receipt_matches(
+            &root.path().to_string_lossy(),
+            &crate::sync_backup::BackupDir::parse(".aeroftp-versions").unwrap(),
+            "20260925T070001Z",
+            "a.txt",
+            &retry,
+            true,
+        ));
+        assert_eq!(
+            std::fs::read_dir(root.path().join(".aeroftp-versions"))
+                .unwrap()
+                .count(),
+            1
+        );
+        std::fs::write(&file, b"edited").unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        let archive = crate::sync_backup::BackupDir::parse(".aeroftp-versions").unwrap();
+        assert!(super::prior_snapshot(root.path(), &archive, "a.txt").is_none());
+        std::fs::write(&staged, b"xyz").unwrap();
+        publish(&staged, &file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"xyz");
+        assert_eq!(std::fs::read(kept).unwrap(), b"abcdef");
+    }
+
+    /// The disk may have no hard links (FAT): the copy has the date of the file,
+    /// and never takes the place of an earlier backup.
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_date() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let writable = std::fs::File::options().write(true).open(&file).unwrap();
+        writable.set_modified(date).unwrap();
+        drop(writable);
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        {
+            let save = super::keep_in_place;
+            save(&file, &kept).unwrap();
+            assert!(std::fs::metadata(&kept).unwrap().permissions().readonly());
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+            assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), date);
+            assert!(save(&file, &kept).is_err(), "an earlier backup is replaced");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+            super::remove_local_copy_temp(&kept);
+        }
+    }
+
+    /// A change beside the bytes, with the date as before, asks for a new backup.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_backup_older_than_a_change_beside_the_bytes_is_not_used_again() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::sync_backup::BackupDir::parse(".versions").unwrap();
+        let live = root.path().join("a.txt");
+        let archive = root.path().join(".versions/20260925T070000Z/a.txt");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&live, b"unchanged").unwrap();
+        super::keep_in_place(&live, &archive).unwrap();
+        let prior = || super::prior_snapshot(root.path(), &dir, "a.txt");
+        assert!(
+            prior().is_some(),
+            "an unchanged file needs no second backup"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let date = std::fs::metadata(&live).unwrap().modified().unwrap();
+        #[cfg(windows)]
+        std::fs::write(format!("{}:note", live.display()), b"new").unwrap();
+        #[cfg(unix)]
+        {
+            let before = std::fs::metadata(&live).unwrap().permissions();
+            let mut other = before.clone();
+            other.set_readonly(true);
+            std::fs::set_permissions(&live, other).unwrap();
+            std::fs::set_permissions(&live, before).unwrap();
+        }
+        let writable = std::fs::File::options().write(true).open(&live).unwrap();
+        writable.set_modified(date).unwrap();
+        drop(writable);
+        assert!(prior().is_none());
+    }
+
+    /// CodeRabbit 5063476457 on #1805: the copy left behind what the move kept,
+    /// the streams of a file and who may read it.
+    #[cfg(windows)]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_streams_and_access() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        let stream = |path: &std::path::Path| format!("{}:note", path.display());
+        std::fs::write(&file, b"abcdef").unwrap();
+        std::fs::write(stream(&file), b"a stream").unwrap();
+        crate::windows_acl::restrict_to_owner(&file);
+        let access = |path| super::windows_dacl::of(path, false).unwrap();
+        super::keep_in_place(&file, &kept).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        assert_eq!(std::fs::read(stream(&kept)).unwrap(), b"a stream");
+        assert_eq!(access(&kept), access(&file));
+        // What a file made there has is wider, or the test proves nothing.
+        std::fs::write(root.path().join("made.txt"), b"").unwrap();
+        assert_ne!(access(&root.path().join("made.txt")), access(&file));
+    }
+
+    /// The same for the attributes and the access list on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_attributes_and_access() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        // The owner writes, one more user reads.
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, may, who) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 4, 12345),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(may.to_le_bytes());
+            list.extend(who.to_le_bytes());
+        }
+        let given: [(&std::ffi::CStr, &[u8]); 2] = [
+            (c"user.aeroftp.note", b"kept"),
+            (c"system.posix_acl_access", &list),
+        ];
+        let live = std::fs::File::open(&file).unwrap();
+        for (name, value) in given {
+            // SAFETY: an open descriptor, a NUL-terminated name and a buffer
+            // of the length given.
+            let set = unsafe {
+                libc::fsetxattr(
+                    live.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            assert_eq!(set, 0, "{name:?}: {}", std::io::Error::last_os_error());
+        }
+        // Read-only, as a file nobody may write can have attributes too.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+
+        super::keep_in_place(&file, &kept).unwrap();
+        let read = |path: &std::path::Path, name: &std::ffi::CStr| {
+            let open = std::fs::File::open(path).unwrap();
+            let mut value = vec![0u8; 256];
+            // SAFETY: as above, with a writable buffer.
+            let size = unsafe {
+                libc::fgetxattr(
+                    open.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            assert!(size > 0, "{name:?}: {}", std::io::Error::last_os_error());
+            value.truncate(size as usize);
+            value
+        };
+        assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+        for (name, _) in given {
+            assert_eq!(read(&kept, name), read(&file, name), "{name:?}");
+        }
+        let of = |path| std::fs::metadata(path).unwrap();
+        assert_eq!(of(&kept).permissions(), of(&file).permissions());
+        assert_eq!(of(&kept).modified().unwrap(), of(&file).modified().unwrap());
+    }
+
+    /// The same for the extended attributes, a resource fork among them, also on
+    /// a volume that cannot publish without replacing (exFAT, FAT).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_backup_of_a_file_that_stays_has_its_extended_attributes() {
+        let root = tempfile::tempdir().unwrap();
+        let (file, kept) = (root.path().join("a.txt"), root.path().join("kept.txt"));
+        std::fs::write(&file, b"abcdef").unwrap();
+        let xattr = |args: &[&str], path: &std::path::Path| {
+            let ran = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{args:?}: {ran:?}");
+            String::from_utf8(ran.stdout).unwrap().trim().to_string()
+        };
+        for name in ["com.example.note", "com.apple.ResourceFork"] {
+            let set = std::process::Command::new("/usr/bin/xattr")
+                .args(["-w", name, "kept"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(set.success());
+        }
+        for neither in [false, true] {
+            super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(neither));
+            let saved = super::keep_in_place(&file, &kept);
+            super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(false));
+            saved.unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"abcdef");
+            for name in ["com.example.note", "com.apple.ResourceFork"] {
+                assert_eq!(xattr(&["-p", name], &kept), "kept", "{name}, {neither}");
+            }
+            std::fs::remove_file(&kept).unwrap();
         }
     }
 

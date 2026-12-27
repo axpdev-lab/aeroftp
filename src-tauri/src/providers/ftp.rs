@@ -255,12 +255,16 @@ pub struct FtpProvider {
     /// the reply came: `list`, `pwd`, `cd` or `cd_up` started and its future
     /// was dropped, which is what a Cancel of the foreground listing does
     /// (`run_cancellable_listing`), and what any timeout around one of them
-    /// does. Only the [`AbandonGuard`] of a dropped command sets it, never a
-    /// command that runs, nested or not. FTP replies carry no command
-    /// identifier: on a channel left like this, the reply to the next command,
-    /// `QUIT` included, can be the abandoned command's own. So the next
-    /// command redials ([`Self::redial_if_a_reply_is_pending`]) and
-    /// `disconnect` closes without QUIT; a new control connection clears it.
+    /// does. The [`AbandonGuard`] of a dropped command sets it. FTP replies
+    /// carry no command identifier: on a channel left like this, the reply to
+    /// the next command, `QUIT` included, can be the abandoned command's own.
+    /// So the next command redials ([`Self::redial_if_a_reply_is_pending`])
+    /// and `disconnect` closes without QUIT; a new control connection clears it.
+    ///
+    /// Two commands that return set it too, for the same redial: `restore_cwd`
+    /// when it could not go back to the session's folder, and `read_range`
+    /// when it closed the session it ran on. An explicit `disconnect` clears
+    /// it, so a session the user closed stays closed.
     abandoned_command: Arc<AtomicBool>,
     /// The directory the server put the session in right after login, read
     /// with `PWD` before `initial_path` moves it. FTP has no reliable `~`, so
@@ -1400,12 +1404,39 @@ impl FtpProvider {
                 "FTP status 550: no such folder",
             ))
         } else {
-            ProviderError::InvalidPath(Self::doing(
-                operation,
-                target,
-                "FTP status 550: the server refused the folder",
-            ))
+            let reason = if Self::denies_access(target, err) {
+                "FTP status 550: access to the folder is denied"
+            } else {
+                "FTP status 550: the server refused the folder"
+            };
+            ProviderError::InvalidPath(Self::doing(operation, target, reason))
         }
+    }
+
+    /// Whether the reply says that the folder is there and may not be entered.
+    /// Many servers, vsftpd among them, answer a missing folder and a denied
+    /// one with the same words: those say neither.
+    fn denies_access(target: &str, err: &FtpError) -> bool {
+        let FtpError::UnexpectedResponse(response) = err else {
+            return false;
+        };
+        let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)
+            .to_lowercase();
+        ["permission denied", "access denied", "access is denied"]
+            .iter()
+            .any(|words| reason.contains(words))
+    }
+
+    /// Why a connect did not open its start folder. Only a 550 is about the
+    /// folder: a dropped connection and any other status keep their own kind,
+    /// so neither is told as a missing folder. Nor is a folder that is there
+    /// and is denied: a tab must not leave it for another one.
+    fn start_folder_refusal(target: &str, err: &FtpError) -> ProviderError {
+        let refusal = Self::classify_cwd_failure("opening", target, err);
+        if Self::denies_access(target, err) {
+            return refusal;
+        }
+        super::start_folder_error(target, refusal)
     }
 
     /// Put the working directory back, and report it if that fails.
@@ -1933,7 +1964,12 @@ impl FtpProvider {
                 outcome = self.stream_mut()?.cwd(path).await;
             }
         }
-        outcome.map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+        outcome.map_err(|e| match &e {
+            FtpError::UnexpectedResponse(reply) if reply.status == Status::FileUnavailable => {
+                Self::classify_cwd_failure("opening", path, &e)
+            }
+            _ => ProviderError::InvalidPath(ftp_error_text(&e)),
+        })?;
         let reported = self
             .stream_mut()?
             .pwd()
@@ -2273,7 +2309,7 @@ impl StorageProvider for FtpProvider {
                     stream
                         .cwd(&target)
                         .await
-                        .map_err(|e| ProviderError::InvalidPath(ftp_error_text(&e)))?;
+                        .map_err(|e| Self::start_folder_refusal(&target, &e))?;
                 }
             }
         }
@@ -3066,9 +3102,9 @@ impl StorageProvider for FtpProvider {
             let mut dirs_to_scan = vec![search_path];
 
             while let Some(dir) = dirs_to_scan.pop() {
-                // Save current_path, list, restore
+                // `current_path` stays the session's folder: a redial inside the
+                // listing goes back to it, and relative commands act there.
                 let saved = self.current_path.clone();
-                self.current_path = dir.clone();
                 let entries = match self.list(&dir).await {
                     Ok(e) => e,
                     // A folder searched that cannot be read is not an empty result,
@@ -3099,7 +3135,6 @@ impl StorageProvider for FtpProvider {
                         continue;
                     }
                 };
-                self.current_path = saved;
 
                 // A row whose name points outside the folder searched, or back
                 // onto it, is neither followed nor reported: skipped with a
@@ -3141,7 +3176,7 @@ impl StorageProvider for FtpProvider {
         true
     }
 
-    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+    fn resume_target(&self, _remote_path: &str) -> Option<crate::transfer_dag::EndpointIdentity> {
         Some(crate::transfer_dag::EndpointIdentity {
             protocol: self.provider_type().to_string(),
             host: format!(
@@ -3309,7 +3344,11 @@ impl StorageProvider for FtpProvider {
             use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
             let mut file = tokio::fs::File::from_std(source);
-            let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+            let local_meta = file.metadata().await.map_err(ProviderError::IoError)?;
+            let total_size = local_meta.len();
+            // As in `upload_single`: the time of the bytes sent, read from the
+            // open file as the resume starts.
+            let local_modified = local_meta.modified().ok();
 
             if offset >= total_size {
                 return Ok(()); // Nothing to upload
@@ -3424,6 +3463,8 @@ impl StorageProvider for FtpProvider {
                      {total_size}: upload it again whole"
                 )));
             }
+            self.preserve_remote_mtime(remote_path, local_modified)
+                .await;
 
             if let Some(progress) = on_progress {
                 progress(total_size, total_size);
@@ -3681,6 +3722,7 @@ impl StorageProvider for FtpProvider {
         // returns: the next command redials instead of reading this
         // one's late reply as its own (M3).
         let guard = AbandonGuard::arm(&self.abandoned_command);
+        let mut had_session = false;
         let outcome: Result<Vec<u8>, ProviderError> = async {
             Self::refuse_line_breaks("reading a range of", path)?;
             self.redial_if_a_reply_is_pending().await?;
@@ -3698,6 +3740,7 @@ impl StorageProvider for FtpProvider {
             // worker, so without this self-dial every segmented download
             // against a clone pool fails with `Not connected`.
             self.ensure_connected().await?;
+            had_session = true;
             // Already refused once on this server: the same REST would cost a
             // passive connection and be refused again. Byte 0 needs no REST.
             if offset > 0 && self.restart_unsupported {
@@ -3791,6 +3834,15 @@ impl StorageProvider for FtpProvider {
         }
         .await;
         guard.disarm();
+        // Several ways out of a range read close the session: the server's word
+        // on an early close, its silence, a refused or a cut transfer. The
+        // caller did not ask for that, and `list` or `mkdir` do not dial by
+        // themselves: after a resumed upload, whose check reads two ranges, the
+        // file panel answered "Not connected". The next command opens the
+        // session again, in its folder.
+        if had_session && self.stream.is_none() {
+            self.abandoned_command.store(true, Ordering::Relaxed);
+        }
         outcome
     }
 }
@@ -4727,9 +4779,10 @@ impl FtpProvider {
     async fn redial_if_a_reply_is_pending(&mut self) -> Result<(), ProviderError> {
         if self.abandoned_command.load(Ordering::Relaxed) {
             // The reply of an abandoned command may still arrive at any time:
-            // nothing on the wire yet does not make the session safe.
+            // nothing on the wire yet does not make the session safe. A range
+            // read that closed its session leaves no reply, only the redial.
             tracing::warn!(
-                "FTP session follows an abandoned command whose reply may still arrive; redialing instead of misattributing it"
+                "FTP session follows a command that was abandoned or that closed it; redialing before the next one"
             );
         } else if !self.reply_pending().await {
             return Ok(());
@@ -5716,9 +5769,20 @@ impl FtpProvider {
             .await?
             .map_err(Self::transfer_verdict_error)?;
 
-        // Preserve local file's mtime on the remote file via MFMT (draft-somers-ftp-mfxx).
-        // MFMT is a standalone FTP command, NOT a SITE sub-command.
-        // Best practice: FileZilla, WinSCP, lftp all do this after upload.
+        self.preserve_remote_mtime(remote_path, local_modified)
+            .await;
+        Ok(())
+    }
+
+    /// Give the remote file the local one's mtime via MFMT (draft-somers-ftp-mfxx).
+    /// MFMT is a standalone FTP command, NOT a SITE sub-command.
+    /// Best practice: FileZilla, WinSCP, lftp all do this after upload. A
+    /// refusal fails nothing: the bytes are there.
+    async fn preserve_remote_mtime(
+        &mut self,
+        remote_path: &str,
+        local_modified: Option<std::time::SystemTime>,
+    ) {
         if self.mfmt_supported {
             let mfmt_time = local_modified
                 .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
@@ -5727,13 +5791,26 @@ impl FtpProvider {
             if let (Some(mfmt_time), Some(stream)) = (mfmt_time, self.stream.as_mut()) {
                 // MFMT <time-val> <pathname>: expects 213 response
                 let cmd = format!("MFMT {} {}", mfmt_time, remote_path);
-                if let Err(e) = stream.custom_command(&cmd, &[suppaftp::Status::File]).await {
-                    tracing::debug!("FTP MFMT failed (non-fatal): {}", e);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.custom_command(&cmd, &[suppaftp::Status::File]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!("FTP MFMT failed (non-fatal): {}", ftp_error_text(&e))
+                    }
+                    Err(_) => {
+                        // The next command, whichever it is, redials to the
+                        // folder this session was in.
+                        self.stream = None;
+                        self.abandoned_command.store(true, Ordering::Relaxed);
+                        tracing::debug!("FTP MFMT timed out (non-fatal)");
+                    }
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Compute a remote file checksum on the server, never by downloading.
@@ -6967,6 +7044,14 @@ mod tests {
     /// one fails here until it is shown not to.
     #[test]
     fn no_ftp_reply_text_is_formatted_into_an_error() {
+        let mfmt = include_str!("ftp.rs")
+            .split_once("async fn preserve_remote_mtime(")
+            .unwrap()
+            .1
+            .split_once("pub async fn remote_checksum")
+            .unwrap()
+            .0;
+        assert!(mfmt.contains("ftp_error_text(&e)"));
         // The source without its `#[cfg(test)] mod … { … }` blocks (rustfmt
         // closes a top-level module with a `}` alone on its line).
         fn production(source: &str) -> Vec<&str> {
@@ -7039,6 +7124,10 @@ mod tests {
             (
                 "return ProviderError::ServerError(Self::doing(operation, target, err));",
                 "classify_cwd_failure: let-else, not a reply",
+            ),
+            (
+                "let reason = super::types::reason_without_the_echoed_path(&response.to_string(), target)",
+                "denies_access: decision only",
             ),
             ("let text = response.to_string();", "decision only"),
             (
@@ -7403,6 +7492,47 @@ mod tests {
             suppaftp::Status::from(code),
             body.as_bytes().to_vec(),
         ))
+    }
+
+    /// DEFECT: a connection dropped while the start folder was being opened was
+    /// told as "Invalid path", so the app said the folder does not exist.
+    /// PATH: the connect's `CWD` to `initial_path`, through its own error map.
+    /// RED WITHOUT THE FIX: both "not about the folder" rows are `InvalidPath`.
+    /// ENVIRONMENT: none, no socket.
+    #[test]
+    fn a_denied_start_folder_is_not_told_as_missing() {
+        let refused = |err: &FtpError| FtpProvider::start_folder_refusal("/gone", err);
+        for body in [
+            "No such file or directory",
+            "Failed to change directory.",
+            "Permission denied",
+        ] {
+            let err = refused(&cwd_reply(550, body));
+            assert!(
+                matches!(&err, ProviderError::InvalidPath(m)
+                    if m.contains("the start folder '/gone' could not be opened") == (body != "Permission denied")),
+                "550 {body}: {err:?}"
+            );
+        }
+        let dropped = refused(&FtpError::ConnectionError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        )));
+        assert!(
+            !matches!(
+                dropped,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "dropped: {dropped:?}"
+        );
+        let closing = refused(&cwd_reply(421, "Service not available"));
+        assert!(
+            !matches!(
+                closing,
+                ProviderError::InvalidPath(_) | ProviderError::NotFound(_)
+            ),
+            "421: {closing:?}"
+        );
     }
 
     /// The retry contract of a refused CWD, one row per status.
@@ -9316,6 +9446,22 @@ mod rename_contract_tests {
         /// STOR stores the bytes and ends with a malformed status line that
         /// suppaftp rejects as `BadResponse` ("Response contains an invalid syntax").
         stor_ends_with_malformed_reply: bool,
+        /// How a `RETR` ends; without it the server does not serve one.
+        retr_end: Option<RetrEnd>,
+    }
+
+    /// The ways a `RETR` ends that make the client close the session.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RetrEnd {
+        /// The client closes the data connection early, and the server answers
+        /// `426`, as vsftpd does.
+        EarlyCloseAnswered,
+        /// The client closes early, and the server never answers.
+        EarlyCloseSilent,
+        /// The server sends 4 bytes, then fails the transfer with `451`.
+        CutShort,
+        /// The server refuses the file with `550`.
+        Refused,
     }
 
     /// One scripted control connection of a server that holds the files
@@ -9420,7 +9566,9 @@ mod rename_contract_tests {
                         held.retain(|f| f != &refuse);
                         held.len() != before
                     };
-                    if refused {
+                    if target == "/absent-for-tab" {
+                        "550 No such file or directory\r\n".to_string()
+                    } else if refused {
                         "550 Failed to change directory.\r\n".to_string()
                     } else {
                     let is_dir = target == "/"
@@ -9483,6 +9631,43 @@ mod rename_contract_tests {
                     } else {
                         "226 Transfer complete\r\n".to_string()
                     }
+                }
+                "RETR" if quirks.retr_end == Some(RetrEnd::Refused) => {
+                    "550 Failed to open file.\r\n".to_string()
+                }
+                "RETR" if quirks.retr_end.is_some() => {
+                    if write.write_all(b"150 Opening data connection\r\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(listener) = data.take() {
+                        if let Ok((mut socket, _)) = listener.accept().await {
+                            if quirks.retr_end == Some(RetrEnd::CutShort) {
+                                let _ = socket.write_all(b"xxxx").await;
+                                let _ = socket.shutdown().await;
+                            } else {
+                                // A file with no end: only the client's early
+                                // close stops it, whatever the buffers hold.
+                                let block = vec![b'x'; 64 * 1024];
+                                while socket.write_all(&block).await.is_ok() {}
+                            }
+                        }
+                    }
+                    match quirks.retr_end {
+                        Some(RetrEnd::EarlyCloseSilent) => continue,
+                        Some(RetrEnd::CutShort) => "451 Local error in processing\r\n".to_string(),
+                        _ => "426 Failure writing network stream.\r\n".to_string(),
+                    }
+                }
+                "MKD" => {
+                    // Created in the folder the session stands in; the log
+                    // records which one that is.
+                    let target = if argument.starts_with('/') {
+                        argument.clone()
+                    } else {
+                        format!("{}/{argument}", cwd.trim_end_matches('/'))
+                    };
+                    log.lock().unwrap().push(format!("created {target}"));
+                    format!("257 \"{target}\" created\r\n")
                 }
                 "LIST" if quirks.list_only && argument == "/missing" => {
                     "550 No such file or directory\r\n".to_string()
@@ -9716,6 +9901,19 @@ mod rename_contract_tests {
         .await;
         assert_eq!(provider.login_folder_hint().as_deref(), Some("/home/u"));
         assert_eq!(provider.pwd().await.unwrap(), "/home/u/docs");
+    }
+
+    #[tokio::test]
+    async fn live_cd_distinguishes_absence_from_refusal() {
+        let (mut provider, _, _) = provider_on_server_holding(&[], Quirks::default(), None).await;
+        assert!(matches!(
+            provider.cd("/absent-for-tab").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(matches!(
+            provider.cd("/refused").await,
+            Err(ProviderError::InvalidPath(_))
+        ));
     }
 
     /// A `~/...` start folder is placed against the recorded login folder
@@ -10417,6 +10615,100 @@ mod rename_contract_tests {
             );
             assert!(!sent.contains(&"CWD /d".to_string()), "{route}: {sent:?}");
         }
+    }
+
+    /// A provider standing in `/d`, whose range read of `b.txt` ended as
+    /// `retr_end` says and closed the session.
+    async fn session_closed_by_a_range_read(
+        retr_end: RetrEnd,
+    ) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
+        let quirks = Quirks {
+            list_only: true,
+            log_commands: true,
+            retr_end: Some(retr_end),
+            ..Quirks::default()
+        };
+        let (mut provider, log) = provider_on_server_with(&["/a.txt", "/d/b.txt"], quirks).await;
+        provider.cd("/d").await.expect("cd");
+        let read = tokio::time::timeout(
+            EARLY_STOP_BUDGET + std::time::Duration::from_secs(5),
+            provider.read_range("b.txt", 0, 8),
+        )
+        .await
+        .expect("the read must end");
+        match retr_end {
+            RetrEnd::EarlyCloseAnswered | RetrEnd::EarlyCloseSilent => {
+                assert_eq!(read.expect("the range is whole"), vec![b'x'; 8]);
+            }
+            RetrEnd::CutShort | RetrEnd::Refused => {
+                assert!(read.is_err(), "{retr_end:?}: {read:?}");
+            }
+        }
+        assert!(
+            !provider.is_connected(),
+            "{retr_end:?}: the session was kept, and the test shows nothing"
+        );
+        log.lock().unwrap().clear();
+        (provider, log)
+    }
+
+    /// The check of a resumed upload reads a range at the start of the file
+    /// and one near its end, and each closes the session when the server
+    /// answers the early close with `426`. `list` and `mkdir` do not dial by
+    /// themselves, so the file panel stayed on its old rows with "Not
+    /// connected to server". They run on a new session, in the same folder,
+    /// however the read closed the old one.
+    #[tokio::test]
+    async fn a_range_read_that_closed_the_session_leaves_the_folder_usable() {
+        for retr_end in [
+            RetrEnd::EarlyCloseAnswered,
+            RetrEnd::EarlyCloseSilent,
+            RetrEnd::CutShort,
+            RetrEnd::Refused,
+        ] {
+            let (mut listing, _) = session_closed_by_a_range_read(retr_end).await;
+            let entries = listing
+                .list(".")
+                .await
+                .unwrap_or_else(|err| panic!("{retr_end:?}: the listing failed: {err}"));
+            let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            assert_eq!(names, ["b.txt"], "{retr_end:?}");
+            assert_eq!(listing.current_path, "/d", "{retr_end:?}");
+
+            let (mut creating, log) = session_closed_by_a_range_read(retr_end).await;
+            creating
+                .mkdir("new")
+                .await
+                .unwrap_or_else(|err| panic!("{retr_end:?}: the mkdir failed: {err}"));
+            let log = log.lock().unwrap();
+            assert!(
+                log.contains(&"created /d/new".to_string()),
+                "{retr_end:?}: {log:?}"
+            );
+        }
+    }
+
+    /// A session the user closes after such a read stays closed: no later
+    /// command opens it again.
+    #[tokio::test]
+    async fn a_disconnect_after_a_range_read_closed_the_session_is_final() {
+        let (mut provider, log) = session_closed_by_a_range_read(RetrEnd::EarlyCloseAnswered).await;
+        provider.disconnect().await.expect("disconnect");
+        let listed = provider.list(".").await;
+        assert!(
+            matches!(listed, Err(ProviderError::NotConnected)),
+            "{listed:?}"
+        );
+        let created = provider.mkdir("new").await;
+        assert!(
+            matches!(created, Err(ProviderError::NotConnected)),
+            "{created:?}"
+        );
+        let log = log.lock().unwrap();
+        assert!(
+            !log.iter().any(|line| line.starts_with("USER")),
+            "the closed session was opened again: {log:?}"
+        );
     }
 
     /// A redial cancelled while it returned to the session's folder (the
@@ -12771,7 +13063,7 @@ mod transfer_verdict_tests {
                 initial_path: None,
                 trust_pasv_address: false,
             })
-            .resume_target()
+            .resume_target("/file.bin")
             .expect("FTP can append")
         };
         assert_eq!(target(2021, "ann").host, "files.example:2021");

@@ -1474,7 +1474,8 @@ impl StorageProvider for DrimeCloudProvider {
                         self.current_folder_id = id;
                     }
                     Err(e) => {
-                        drime_log(&format!("Initial path error (using root): {}", e));
+                        let _ = self.disconnect().await;
+                        return Err(super::start_folder_error(&normalized, e));
                     }
                 }
             }
@@ -3330,6 +3331,39 @@ mod tests {
                 full_disk::keeps_the_file_there(&mut provider, "/a.txt").await;
             },
         );
+    }
+
+    /// Requested 265: a start folder that is missing, or is a file, connected
+    /// at the root without a word, and the next write went there.
+    #[tokio::test]
+    async fn a_start_folder_that_does_not_open_refuses_the_connect() {
+        let app =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                if uri.path().ends_with("/cli/loggedUser") {
+                    return r#"{"user":{"id":1}}"#;
+                }
+                r#"{"data":[{"id":7,"name":"target","type":"folder"},{"id":8,"name":"notes.txt","type":"file"}],"last_page":1}"#
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        TEST_API_BASE.with(|base| *base.borrow_mut() = Some(format!("http://{addr}")));
+        let mut ends = Vec::new();
+        for folder in ["/target", "/missing", "/notes.txt"] {
+            let mut provider = DrimeCloudProvider::new(DrimeCloudConfig {
+                api_token: secrecy::SecretString::from("test-token".to_string()),
+                initial_path: Some(folder.into()),
+            });
+            let outcome = provider.connect().await;
+            ends.push((folder, outcome, provider));
+        }
+        TEST_API_BASE.with(|base| *base.borrow_mut() = None);
+        let (_, opened, provider) = ends.remove(0);
+        assert!(opened.is_ok(), "setup, a folder that is there: {opened:?}");
+        assert_eq!(provider.current_folder_id, "7", "setup");
+        for (folder, outcome, provider) in &ends {
+            super::super::assert_start_folder_refused(outcome, provider, folder);
+        }
     }
 
     #[tokio::test]

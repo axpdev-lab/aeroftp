@@ -78,6 +78,7 @@ const STAT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Default)]
 struct WireCounts {
+    whole: std::sync::Mutex<Vec<u8>>,
     stat: AtomicU32,
     handles: AtomicU32,
     reads: AtomicU32,
@@ -220,7 +221,14 @@ impl TestSftpHandler {
                         w32(&mut r, 0x1); // size flag
                                           // `/under-size.bin` lies about size so the client opens
                                           // and then hits the in-loop cap of download_to_bytes_capped.
-                        let size = if path == "/under-size.bin" {
+                        let size = if path == "/whole.bin" {
+                            let n = self.counts.whole.lock().unwrap().len();
+                            if n == 0 {
+                                content.len() as u64
+                            } else {
+                                n as u64
+                            }
+                        } else if path == "/under-size.bin" {
                             1
                         } else {
                             content.len() as u64
@@ -279,6 +287,14 @@ impl TestSftpHandler {
                 };
                 let path = rstr(data, &mut pos).unwrap_or_default();
                 let pflags = r32(data, &mut pos).unwrap_or(0);
+                if path == "/whole.bin" && pflags == 2 {
+                    self.send(
+                        channel,
+                        status(id, 8, "WRITE without truncation unsupported"),
+                        session,
+                    );
+                    return;
+                }
                 if !self.files.contains_key(&path) && (pflags & SSH_FXF_CREAT) == 0 {
                     self.send(
                         channel,
@@ -384,6 +400,19 @@ impl TestSftpHandler {
                 let Some(id) = r32(data, &mut pos) else {
                     return;
                 };
+                if let Some(handle) = rstr(data, &mut pos) {
+                    if self.handles.get(&handle).is_some_and(|p| p == "/whole.bin") {
+                        let offset = r64(data, &mut pos).unwrap() as usize;
+                        let n = r32(data, &mut pos).unwrap() as usize;
+                        {
+                            let mut bytes = self.counts.whole.lock().unwrap();
+                            assert_eq!(bytes.len(), offset);
+                            bytes.extend_from_slice(&data[pos..pos + n]);
+                        }
+                        self.send(channel, status(id, SSH_FX_OK, ""), session);
+                        return;
+                    }
+                }
                 self.send(
                     channel,
                     status(id, SSH_FX_FAILURE, "write refused"),
@@ -621,6 +650,52 @@ impl ReadaheadCloseHarness {
         self.provider.disconnect().await.ok();
         std::fs::remove_dir_all(&self.home).ok();
     }
+}
+
+#[tokio::test]
+async fn server_refuses_only_the_resume_open() {
+    let _guard = HOME_GUARD.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let _env = ScopedEnv::set("HOME", home.path());
+    let (port, counts) =
+        start_server(HashMap::from([("/whole.bin".into(), b"one".to_vec())])).await;
+    let mut provider = connect(port).await;
+    let local = home.path().join("source");
+    std::fs::write(&local, b"onetwo").unwrap();
+    let name = local.to_str().unwrap();
+    let err = provider
+        .resume_upload(name, "/whole.bin", 3, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ftp_client_gui_lib::providers::types::ProviderError::NotSupported(_)
+    ));
+    provider.upload(name, "/whole.bin", None).await.unwrap();
+    assert_eq!(*counts.whole.lock().unwrap(), b"onetwo");
+}
+
+/// A group uploads each file on a worker that has not dialled yet, and asks
+/// what the server holds before it writes: without an answer the record of
+/// that upload proves nothing, and an interruption can never be resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_never_dialled_tells_the_size() {
+    let _home_guard = HOME_GUARD.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    // Guards the real known_hosts.
+    let _home_env = ScopedEnv::set("HOME", home.path());
+    let (port, _) = start_server(HashMap::from([("/file.bin".to_string(), vec![7u8; 4321])])).await;
+    let mut provider = connect(port).await;
+    assert_eq!(
+        provider.size("/file.bin").await.ok(),
+        Some(4321),
+        "setup: the connected session tells it"
+    );
+
+    let mut worker = provider.clone_for_transfer().expect("a worker");
+    assert!(!worker.is_connected(), "setup: the worker dialled already");
+    let told = worker.size("/file.bin").await;
+    assert!(matches!(told, Ok(4321)), "the worker: {told:?}");
 }
 
 /// One test, sequential phases: HOME is process-wide and the detector flag

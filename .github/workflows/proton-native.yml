@@ -66,14 +66,14 @@ jobs:
   check:
     name: clippy + unit suite (proton-native)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       # Read by scripts/before-job-deadline.sh: the heavy steps stop 3 minutes
-      # before this job's cap (45), so a hang fails its step with the log kept
+      # before this job's cap (60), so a hang fails its step with the log kept
       # instead of the whole job being cancelled without one. First, before the
       # checkout: the deadline counts from the job's start.
       - name: Record the job deadline
-        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false

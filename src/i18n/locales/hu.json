@@ -375,7 +375,8 @@
             "fieldNotEmail": "Itt a felhasználónevét adja meg, ne az e-mail-címét",
             "fieldAwsAccessKeyId": "Az AWS access key ID AKIA vagy ASIA prefixszel kezdődik és 20 karakter hosszú",
             "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter",
-            "launchFolderUnavailable": "A hivatkozás mappáját ({folder}) nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}."
+            "launchFolderUnavailable": "A hivatkozás mappáját ({folder}) nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}.",
+            "tabFolderUnavailable": "A(z) {folder} mappát nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}."
         },
         "connectUrl": {
             "title": "Csatlakozás URL-hez",

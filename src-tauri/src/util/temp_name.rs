@@ -105,6 +105,16 @@ pub fn remote_sibling(path: &str, suffix: &str) -> String {
     }
 }
 
+/// A temporary next to `target` for a writer nobody resumes from: a name of its
+/// own, never the file's name plus a suffix, which can be a file of the user
+/// (a copy of `report.aerotmp` to `report`). It ends like the others, so the
+/// watchers and the cleanup know it, and what is at it goes when the guard is
+/// dropped, on a cancelled await too. Create it with `create_new`.
+pub fn unshared_beside(target: &Path) -> std::io::Result<tempfile::TempPath> {
+    let name = format!(".aeroftp-{}.aerotmp", uuid::Uuid::new_v4());
+    tempfile::TempPath::try_from_path(target.with_file_name(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

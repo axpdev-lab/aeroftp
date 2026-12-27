@@ -375,7 +375,8 @@
             "fieldNotEmail": "Notaðu notandanafnið þitt hér, ekki netfang",
             "fieldAwsAccessKeyId": "Aðgangslykils-ID fyrir AWS byrjar á AKIA eða ASIA og er 20 stafa langt",
             "fieldR2AccountId": "Reikningsauðkenni Cloudflare er 32 stafir í sextándakerfi",
-            "launchFolderUnavailable": "Ekki tókst að opna möppu tengilsins {folder}, því er {shown} sýnd í staðinn."
+            "launchFolderUnavailable": "Ekki tókst að opna möppu tengilsins {folder}, því er {shown} sýnd í staðinn.",
+            "tabFolderUnavailable": "Ekki tókst að opna möppuna {folder}, því er {shown} sýnd í staðinn."
         },
         "connectUrl": {
             "title": "Tengjast URL",

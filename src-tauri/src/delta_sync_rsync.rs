@@ -29,7 +29,7 @@
 #![allow(dead_code)]
 
 use crate::delta_transport::DeltaTransport;
-use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
+use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1148,6 +1148,12 @@ pub async fn try_delta_transfer_with_progress(
         ));
     };
 
+    if direction == SyncDirection::Upload {
+        if let Some(refused) = refuse_upload_over_a_link(sftp, local_path, remote_path).await {
+            return Some(refused);
+        }
+    }
+
     try_delta_transfer_with_transport(
         transport.as_ref(),
         direction,
@@ -1157,6 +1163,23 @@ pub async fn try_delta_transfer_with_progress(
         progress,
     )
     .await
+}
+
+/// The fallback of an upload whose destination is, or may be, a link: every
+/// SFTP upload by delta asks here first. A file below the delta threshold is
+/// not asked about, delta refuses it by itself without a request.
+async fn refuse_upload_over_a_link(
+    sftp: &mut crate::providers::sftp::SftpProvider,
+    local_path: &Path,
+    remote_path: &str,
+) -> Option<DeltaSyncResult> {
+    let local = tokio::fs::symlink_metadata(local_path).await;
+    if local.is_ok_and(|meta| meta.is_file() && meta.len() < DEFAULT_MIN_FILE_SIZE) {
+        return None;
+    }
+    let reason = sftp.delta_upload_obstacle(remote_path).await?;
+    tracing::info!("delta upload of '{remote_path}' left to the ordinary path: {reason}");
+    Some(DeltaSyncResult::fallback(reason))
 }
 
 /// Preserve the existing result surface without reusing the native envelope
@@ -1470,6 +1493,25 @@ pub async fn try_delta_transfer_with_batch(
         }
     };
     attach_owed_metadata(result, owed_metadata)
+}
+
+/// The upload of [`try_delta_transfer_with_batch`], for a batch opened on
+/// `provider`: one whose destination is a link goes the ordinary way.
+pub async fn try_delta_upload_with_batch(
+    provider: &mut dyn crate::providers::StorageProvider,
+    batch: &mut dyn crate::delta_transport::DeltaBatch,
+    local_path: &Path,
+    remote_path: &str,
+) -> DeltaSyncResult {
+    if let Some(sftp) = provider
+        .as_any_mut()
+        .downcast_mut::<crate::providers::sftp::SftpProvider>()
+    {
+        if let Some(refused) = refuse_upload_over_a_link(sftp, local_path, remote_path).await {
+            return refused;
+        }
+    }
+    try_delta_transfer_with_batch(batch, SyncDirection::Upload, local_path, remote_path).await
 }
 
 /// Clear the probe cache. Called on disconnect or explicit user action.

@@ -1039,7 +1039,12 @@ fn save_settings_edit_at(
         // The pairs are written outside the lock of the config, which admits
         // no second one.
         match saved {
-            Ok(Some(saved)) => return Ok(saved),
+            Ok(Some(saved)) => {
+                if let Some(changes) = &renewed {
+                    crate::cloud_pairs::commit_setups(changes);
+                }
+                return Ok(saved);
+            }
             Ok(None) => renewed = Some(crate::cloud_pairs::start_new_setups_at(pairs_path)?),
             Err(e) => {
                 if let Some(renewed) = &renewed {

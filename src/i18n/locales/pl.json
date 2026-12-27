@@ -375,7 +375,8 @@
             "fieldNotEmail": "Wpisz tutaj nazwę użytkownika, nie adres e-mail",
             "fieldAwsAccessKeyId": "AWS access key ID zaczyna się od AKIA lub ASIA i ma 20 znaków",
             "fieldR2AccountId": "ID konta Cloudflare ma 32 znaki szesnastkowe",
-            "launchFolderUnavailable": "Nie udało się otworzyć folderu linku {folder}, więc zamiast niego wyświetlany jest {shown}."
+            "launchFolderUnavailable": "Nie udało się otworzyć folderu linku {folder}, więc zamiast niego wyświetlany jest {shown}.",
+            "tabFolderUnavailable": "Nie udało się otworzyć folderu {folder}, więc zamiast niego wyświetlany jest {shown}."
         },
         "connectUrl": {
             "title": "Połącz z URL",

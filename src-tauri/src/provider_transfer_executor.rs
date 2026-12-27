@@ -83,6 +83,7 @@ use crate::transfer_settings::{
     ResolvedTransferSettings, TransferSettingsInput, DEFAULT_MAX_CONCURRENT, MAX_MAX_CONCURRENT,
     MIN_MAX_CONCURRENT,
 };
+use crate::upload_resume::{append_and_check, Appended, UploadAction, UploadResumeStore};
 
 /// Minimum file size before intra-file range parallelism kicks in
 /// (GTC-1). Below this, the per-stream overhead dominates the WAN gain
@@ -1932,6 +1933,12 @@ pub struct ProviderUploadExecutor {
     /// [`ProviderDownloadExecutor::warm_workers`]. See its doc for the
     /// opt-in + success gating that keeps non-FTP transports untouched.
     warm_workers: WarmWorkerPool,
+    /// Where interrupted uploads are recorded when the caller chose it, `None`
+    /// inside for nowhere. Not chosen: the store of this installation.
+    upload_resume_store: Option<Option<UploadResumeStore>>,
+    /// Go on from an earlier interrupted upload where its record proves the
+    /// partial on the server, instead of only recording this one.
+    resume_uploads: bool,
 }
 
 impl ProviderUploadExecutor {
@@ -1955,7 +1962,22 @@ impl ProviderUploadExecutor {
             session_model,
             attempt_counts: AttemptCounts::default(),
             warm_workers: WarmWorkerPool::default(),
+            upload_resume_store: None,
+            resume_uploads: false,
         }
+    }
+
+    /// Resume the files an earlier run left halfway (`put -r --partial`).
+    /// A partial that is not proved to be ours is still replaced whole.
+    pub fn with_resume_uploads(mut self, resume: bool) -> Self {
+        self.resume_uploads = resume;
+        self
+    }
+
+    /// Record interrupted uploads in `store` instead of the default one.
+    pub fn with_upload_resume_store(mut self, store: Option<UploadResumeStore>) -> Self {
+        self.upload_resume_store = Some(store);
+        self
     }
 
     pub fn with_no_clobber(mut self, no_clobber: bool) -> Self {
@@ -2169,7 +2191,53 @@ impl ProviderUploadExecutor {
                     .upload_if_absent(&local_path, &remote_path, progress)
                     .await
             } else {
-                provider.upload(&local_path, &remote_path, progress).await
+                // Recorded as every other upload, so Resume can go on from an
+                // interruption here. Dropped by a Stop or the timeout, the
+                // ticket keeps the record.
+                let default_store;
+                let store = match &self.upload_resume_store {
+                    Some(chosen) => chosen.as_ref(),
+                    None => {
+                        default_store = UploadResumeStore::default_store();
+                        default_store.as_ref()
+                    }
+                };
+                let plan = crate::upload_resume::plan_upload(
+                    provider,
+                    store,
+                    &local_path,
+                    &remote_path,
+                    self.resume_uploads,
+                )
+                .await?;
+                // `Some` holds the callback of a whole upload still to do.
+                let whole = match plan.action {
+                    UploadAction::Resume { offset, proof } => {
+                        match append_and_check(
+                            provider,
+                            &local_path,
+                            &remote_path,
+                            offset,
+                            &proof,
+                            progress,
+                        )
+                        .await?
+                        {
+                            Appended::Done => None,
+                            // Nothing was sent: the whole file, under the same
+                            // record.
+                            Appended::Refused { on_progress, .. } => Some(on_progress),
+                        }
+                    }
+                    UploadAction::Whole => Some(progress),
+                };
+                if let Some(progress) = whole {
+                    provider.upload(&local_path, &remote_path, progress).await?;
+                }
+                if let Some(ticket) = plan.ticket {
+                    ticket.completed();
+                }
+                Ok(())
             }
         };
         let upload_fut = tokio::time::timeout(

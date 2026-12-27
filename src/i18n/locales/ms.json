@@ -375,7 +375,8 @@
             "fieldNotEmail": "Gunakan nama pengguna anda di sini, bukan e-mel",
             "fieldAwsAccessKeyId": "AWS access key ID bermula dengan AKIA atau ASIA dan 20 aksara",
             "fieldR2AccountId": "ID akaun Cloudflare mempunyai 32 aksara heksadesimal",
-            "launchFolderUnavailable": "Folder pautan {folder} tidak dapat dibuka, jadi {shown} dipaparkan sebagai gantinya."
+            "launchFolderUnavailable": "Folder pautan {folder} tidak dapat dibuka, jadi {shown} dipaparkan sebagai gantinya.",
+            "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, jadi {shown} dipaparkan sebagai gantinya."
         },
         "connectUrl": {
             "title": "Sambung ke URL",

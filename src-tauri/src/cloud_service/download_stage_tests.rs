@@ -415,6 +415,27 @@ fn a_computer_keeps_a_folder_of_its_own() {
     assert_eq!(machine_id(), machine_id(), "asked again");
 }
 
+/// A name that refuses to be read for a moment, as one being removed does on
+/// Windows, is asked again and not given up.
+#[cfg(unix)]
+#[test]
+fn an_identifier_that_is_refused_for_a_moment_is_asked_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let made = computer_id_in(dir.path()).unwrap();
+    let path = dir.path().join("computer-id");
+    let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+    mode(0).unwrap();
+    // Root reads it all the same.
+    let waited = std::cell::Cell::new(std::fs::read(&path).is_ok());
+    let found = computer_id_waiting(dir.path(), || {
+        waited.set(true);
+        mode(0o600).unwrap();
+    });
+    assert_eq!(found.unwrap(), made);
+    assert!(waited.get());
+}
+
 /// Processes that all find no identifier, or a file that holds none, agree on
 /// the one that is made.
 #[test]

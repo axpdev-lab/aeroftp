@@ -473,14 +473,16 @@ impl StorageProvider for ScpProvider {
             .map(|e| {
                 let name = entry_name(e);
                 // A symlink lists as what it points to, as SFTP lists it: a
-                // folder, or a file of the target's size, so a size compared
-                // with a local file is the size of what a read would get.
+                // folder, or a file of the target's size and date, so what is
+                // compared with a local file is what a read would get, and
+                // what `stat` says of the same path.
                 let target = targets.get(&e.name);
                 let is_dir =
                     e.meta.kind == Kind::Dir || target.is_some_and(|t| t.kind == Kind::Dir);
                 let mut entry = remote_entry(name.clone(), join(&dir, &name), &e.meta, is_dir);
                 if let Some(target) = target {
                     entry.size = target.size;
+                    entry.modified = mtime_string(target.mtime);
                 }
                 entry.link_target = e
                     .link_target

@@ -434,31 +434,18 @@ impl CloudService {
             return;
         }
         let members = eligible.as_slice();
-        let versioning = crate::sync_versioning::SyncVersioning::new(
-            &config.local_folder,
-            config.versioning_strategy.clone(),
-        );
         for (_, entry) in members {
-            let local_path = Path::new(&entry.local_path);
-            // The copy a download replaces is kept first, as on the
-            // single-file path; a file that then falls back to a single
-            // download is not kept twice (see below).
-            if local_path.exists() && versioning.is_enabled() {
-                if let Err(e) = versioning.archive(local_path) {
-                    tracing::warn!("Versioning archive failed: {}", e);
-                }
-            }
-            if let Some(parent) = local_path.parent() {
+            if let Some(parent) = Path::new(&entry.local_path).parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     tracing::warn!("Failed to create directory {}: {}", parent.display(), e);
                 }
             }
         }
         #[cfg(test)]
-        if let Some(hook) = &self.after_local_archive {
+        if let Some(hook) = &self.before_download_check {
             hook();
         }
-        // Read last, for the whole run: archiving large files takes time.
+        // Read last, for the whole run.
         let mut current = Vec::with_capacity(members.len());
         for &(index, entry) in members {
             let local_path = Path::new(&entry.local_path);
@@ -541,7 +528,7 @@ impl CloudService {
             let result = match outcome {
                 BulkTransferOutcome::Completed => Ok(()),
                 // Nothing of it was written: one download on its own, the
-                // single-file path's one attempt, its copy already kept.
+                // single-file path's one attempt.
                 other if goes_back_to_single_file(&other) => provider
                     .download_checked(&entry.remote_path, &staged.to_string_lossy(), None, None)
                     .await

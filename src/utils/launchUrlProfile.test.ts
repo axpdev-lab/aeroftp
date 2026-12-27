@@ -785,8 +785,8 @@ describe('launchFolderToOpen', () => {
     const { code } = await transformWithOxc(app.slice(from, to), 'openFolder.ts');
     const make = (hint: { opensOutside: boolean } | null, onHint: () => void, answer: (cmd: string, args: object) => unknown = () => ({ current_path: '/home/u', files: [] })) => {
       const invoke = vi.fn(async (cmd: string, args: object) => answer(cmd, args));
-      const openFolder = new Function('overlaySavedId', 'getProfileOverlayHint', 'withRemoteListSpinner', 'invoke', 'listingReason', 'logger', 'protocol', 'LISTING_CANCELLED', `${code}\nreturn openFolder;`)(
-        'p1', async () => { onHint(); return hint; }, (op: () => Promise<unknown>) => op(), invoke, () => undefined, { debug: () => undefined }, 'webdav', 'LISTING_CANCELLED',
+      const openFolder = new Function('overlaySavedId', 'getProfileOverlayHint', 'withRemoteListSpinner', 'invoke', 'listingReason', 'logger', 'protocol', 'LISTING_CANCELLED', 'startFolderListing', 'providerReplacedAt', `${code}\nreturn openFolder;`)(
+        'p1', async () => { onHint(); return hint; }, (op: () => Promise<unknown>) => op(), invoke, () => undefined, { debug: () => undefined }, 'webdav', 'LISTING_CANCELLED', (_folder: unknown, _protocol: unknown, listing: Promise<unknown>) => listing, {},
       ) as (folder: string | null, pin?: { current: () => boolean; guiTarget: number | null }) => Promise<unknown>;
       return { openFolder, invoke };
     };
@@ -818,7 +818,7 @@ describe('launchFolderToOpen', () => {
     expect(connect).toContain("return await placeStartFolder(ordinaryStart) || await invoke<string>('provider_login_folder').catch(() => '') || '/';");
     expect(connect).toContain('const launchCurrent = () => connectPhase === remoteConnectPhaseVersionRef.current && (!opts?.launchReady || opts.launchReady());');
     expect(connect).toContain("? { current: launchCurrent, guiTarget: await invoke<number>('provider_gui_target_epoch').catch(() => null) }");
-    expect(connect).toMatch(/\? await listLaunchFolder\(\s*launchFolder,\s*ordinaryFolder,\s*path => openFolder\(path, launchPin\),\s*launchCurrent,\s*isListingCancelled,\s*\)\s*: \{ listed: await openFolder\(placedStart\), fellBack: false \};\s*if \(!opening\) return;/);
+    expect(connect).toMatch(/\? await listLaunchFolder\(\s*launchFolder,\s*ordinaryFolder,\s*path => openFolder\(path, launchPin\),\s*launchCurrent,\s*isListingCancelled,\s*\)\s*: \{ listed: await openFolder\(placedStart\), fellBack: false \};\s*if \(!opening\) \{\s*humanLog\.updateEntry\(logId, \{ status: 'cancelled' \}\);\s*return;/);
     expect(connect).toContain("if (launchFellBack) notify.warning(t('connection.launchFolderUnavailable', { folder: launchFolder ?? '', shown: response.current_path }));");
     expect(connect).toMatch(/const providerLanding = launchFellBack\s*\? null/);
     expect(connect).toMatch(/const tabScanCapture: ScanCapture \| null = launchFellBack\s*\? \{ \.\.\.scanCaptureOf\(effectiveParams, startFolder \|\| '\/'\), start: response\.current_path \}/);

@@ -9,6 +9,7 @@ import { QueuedTargetChangedError } from './queuedTarget';
 import { isTargetChangedRefusal } from './targetChanged';
 import { isOverlayOfProfile } from './profileOverlayUnlock';
 import { refusalFor } from './overlayRefusal';
+import { joinedMirrorPath } from './syncNavigationPath';
 
 // The production functions behind AeroAgent's gui_run, on a backend that
 // checks a target only when the command names one, as the Rust side does.
@@ -504,7 +505,7 @@ describe('a local folder AeroAgent opens while Navigation Sync is on', () => {
         const names = scope(server, { invoke, connectionOwner: '1:1', isConnected: true, isSyncNavigation: true, syncBasePaths: { local: '/l', remote: '/r' },
             liveConnectionParams: { protocol }, useLatestCallback: (run: unknown) => run, localNavGate: { enter: () => true, leave: () => {} },
             currentLocalPathRef, loadLocalFiles: async (path: string) => { currentLocalPathRef.current = path; return true; },
-            planProviderSyncMirror: async () => ({ kind: 'legacy' }), setSyncNavDialog, rememberLastFolder: false, isTrashView: false });
+            planProviderSyncMirror: async () => ({ kind: 'legacy' }), setSyncNavDialog, joinedMirrorPath, rememberLastFolder: false, isTrashView: false });
         return load<Local>('changeLocalDirectory', { ...names, turnHoldsConnection: await load('turnHoldsConnection', names) });
     };
 

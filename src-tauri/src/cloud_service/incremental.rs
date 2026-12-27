@@ -29,15 +29,15 @@ use crate::credential_store;
 use crate::providers::{ProviderError, ProviderType, RemoteEntry, StorageProvider};
 use crate::sync::{
     classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
-    timestamps_equal, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
-    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    timestamps_equal, CompareDirection, CompareOptions, ComparedPath, FileComparison, FileInfo,
+    SyncAction, SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
 use crate::sync_core::mtime::ModifyWindow;
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// The most paths that need the remote one incremental pass takes on while a
 /// full scan is allowed. Past it one listing of the folder costs less than a
@@ -935,6 +935,11 @@ pub(super) enum IncrementalRun {
     TooLarge(SyncOperationResult),
 }
 
+struct IncrementalReport {
+    paths: HashSet<String>,
+    settled: Vec<String>,
+}
+
 impl CloudService {
     /// Run `plan` against `provider` and save the baseline it leaves.
     /// Publishes landed/restored KeepBoth rows through the root-checked
@@ -950,7 +955,8 @@ impl CloudService {
         let config = self.config.read().await.clone();
         let captured_root = plan.root_identity;
         let prior_index = plan.index.clone();
-        let (mut run, mut index) = self.execute_incremental(provider, plan, work_limit).await?;
+        let (mut run, mut index, report) =
+            self.stage_incremental(provider, plan, work_limit).await?;
         let root_unchanged = captured_root.is_some()
             && super::LocalRootIdentity::read(&config.local_folder) == captured_root;
         let kb_rels = self
@@ -1112,14 +1118,24 @@ impl CloudService {
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
             save_error = Some(format!("Failed to save AeroCloud sync index: {}", e));
         }
-        if let Some(err) = save_error {
-            match &mut run {
-                IncrementalRun::Done(res, _) | IncrementalRun::TooLarge(res) => {
-                    res.errors.push(err);
-                }
-            }
-        }
+        self.finish_incremental(&config, &mut run, report, save_error)
+            .await;
         Ok(run)
+    }
+
+    // In-memory tests deliberately do not write an index.
+    #[cfg(test)]
+    pub(super) async fn execute_incremental<P: StorageProvider + ?Sized>(
+        &self,
+        provider: &mut P,
+        plan: Box<IncrementalPlan>,
+        work_limit: Option<usize>,
+    ) -> Result<(IncrementalRun, SyncIndex), String> {
+        let config = self.config.read().await.clone();
+        let (mut run, index, report) = self.stage_incremental(provider, plan, work_limit).await?;
+        self.finish_incremental(&config, &mut run, report, None)
+            .await;
+        Ok((run, index))
     }
 
     /// Run `plan` against `provider`: the renames first, then one `stat` per
@@ -1127,12 +1143,12 @@ impl CloudService {
     /// baseline to save: the plan's, with each operation that succeeded
     /// applied and nothing else. A path that failed keeps its old entry, so
     /// the next pass or scan reads it as it read it now.
-    pub(super) async fn execute_incremental<P: StorageProvider + ?Sized>(
+    async fn stage_incremental<P: StorageProvider + ?Sized>(
         &self,
         provider: &mut P,
         plan: Box<IncrementalPlan>,
         work_limit: Option<usize>,
-    ) -> Result<(IncrementalRun, SyncIndex), String> {
+    ) -> Result<(IncrementalRun, SyncIndex, Option<IncrementalReport>), String> {
         let config = self.config.read().await.clone();
         if !config.enabled {
             return Err("AeroCloud is not enabled".to_string());
@@ -1243,7 +1259,7 @@ impl CloudService {
         }
         if work_limit.is_some_and(|limit| work.len() > limit) {
             result.duration_secs = start.elapsed().as_secs();
-            return Ok((IncrementalRun::TooLarge(result), index));
+            return Ok((IncrementalRun::TooLarge(result), index, None));
         }
 
         let mut failed = Vec::new();
@@ -1251,6 +1267,9 @@ impl CloudService {
         let mut locals = HashMap::new();
         let mut remotes = HashMap::new();
         let mut gone_on_both = Vec::new();
+        // Read on both sides by this pass, and the same there or gone from both:
+        // what was open about them is settled.
+        let mut settled = Vec::new();
         // Watcher key -> remote spelling, when the baseline names a different
         // parent than the key the watcher reported. A comparison that still
         // carries the local spelling is pointed here before the upload.
@@ -1287,6 +1306,7 @@ impl CloudService {
                     is_dir: local.as_ref().is_some_and(|info| info.is_dir),
                     needs_review: false,
                     left_out: false,
+                    deferred: true,
                 });
                 continue;
             };
@@ -1367,6 +1387,7 @@ impl CloudService {
                                 is_dir: info.is_dir,
                                 needs_review: false,
                                 left_out: false,
+                                deferred: true,
                             });
                             continue;
                         }
@@ -1396,6 +1417,7 @@ impl CloudService {
                             is_dir: false,
                             needs_review: false,
                             left_out: false,
+                            deferred: true,
                         });
                         continue;
                     }
@@ -1413,6 +1435,7 @@ impl CloudService {
                             &remote_key
                         };
                         gone_on_both.push(baseline.to_string());
+                        settled.push(key.clone());
                     }
                 }
             }
@@ -1457,8 +1480,31 @@ impl CloudService {
             super::log_size_only_window("AeroCloud", &config, options.modify_window);
         }
         self.remember_unsettled(Some(&index));
+        let mut same = Vec::new();
+        for (key, _) in locals.iter().filter(|(_, info)| !info.is_dir) {
+            let remote = projected.get(key).unwrap_or(key);
+            if remotes.get(remote).is_some_and(|info| !info.is_dir) {
+                same.push(ComparedPath {
+                    local_path: key.clone(),
+                    remote_path: remote.clone(),
+                    is_dir: false,
+                });
+            }
+        }
         let report = classify_with_summary(locals, remotes, &options, Some(&index));
         self.record_verified_identical_files(&report.identical_local_files);
+        // The compare gives no row to a file that is the same on both sides,
+        // nor to one it leaves out, which it did not compare.
+        let mut rows: HashSet<&String> = HashSet::new();
+        for row in &report.differences {
+            rows.insert(&row.relative_path);
+            rows.extend(&row.remote_relative_path);
+        }
+        same.retain(|p| !rows.contains(&p.local_path) && !rows.contains(&p.remote_path));
+        let left_out = options.paths_left_out(&same);
+        let left_out = left_out.unwrap_or_else(|_| vec![true; same.len()]);
+        let compared = same.into_iter().zip(left_out).filter(|(_, out)| !out);
+        settled.extend(compared.map(|(path, _)| path.local_path));
         let mut comparisons = report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
@@ -1529,6 +1575,7 @@ impl CloudService {
                 is_dir: c.is_dir,
                 needs_review: false,
                 left_out: false,
+                deferred: true,
             });
         }
 
@@ -1545,7 +1592,7 @@ impl CloudService {
             && Self::update_delete_safety_trips(pending_deletes, pending_deletes)
         {
             if work_limit.is_some() {
-                return Ok((IncrementalRun::TooLarge(result), index));
+                return Ok((IncrementalRun::TooLarge(result), index, None));
             }
             update_policy.allow_orphan_deletes = false;
             result.errors.push("Update deletes deferred: a full destination scan is required to evaluate the mass-delete limit".into());
@@ -1580,6 +1627,7 @@ impl CloudService {
         for comparison in &comparisons {
             self.capture_observed_recovery_backups(&config, comparison);
         }
+        self.clear_conflicts().await;
         let mut done = Vec::with_capacity(total);
         let mut ahead = super::bulk::BulkAhead::new(update_policy);
         for (i, comparison) in comparisons.iter().enumerate() {
@@ -1600,6 +1648,9 @@ impl CloudService {
                     done.push(comparison.clone());
                 }
                 Ok(action) => {
+                    if matches!(action, SyncAction::DeleteLocal | SyncAction::DeleteRemote) {
+                        settled.push(comparison.relative_path.clone());
+                    }
                     self.record_sync_action(&mut result, &config, comparison, &action);
                     self.finalize_completed_action(&config, comparison, &action);
                     if action == SyncAction::Skip {
@@ -1693,6 +1744,45 @@ impl CloudService {
         for path in self.take_unsettled() {
             result.errors.push(Self::unsettled_message(&config, &path));
         }
+        let paths = comparisons
+            .into_iter()
+            .map(|c| c.relative_path)
+            .chain(failed.iter().map(|f| f.key.clone()))
+            .collect();
+        Ok((
+            IncrementalRun::Done(result, failed),
+            saved,
+            Some(IncrementalReport { paths, settled }),
+        ))
+    }
+
+    async fn finish_incremental(
+        &self,
+        config: &CloudConfig,
+        run: &mut IncrementalRun,
+        report: Option<IncrementalReport>,
+        save_error: Option<String>,
+    ) {
+        let result = match run {
+            IncrementalRun::Done(result, _) | IncrementalRun::TooLarge(result) => result,
+        };
+        // Persistence errors describe the cycle, never a file. Keep them out
+        // of the path index but include them in both status and completion.
+        if let Some(report) = &report {
+            let paths = report.paths.iter().map(String::as_str).collect();
+            let conflicts = self.conflicts.read().await.paths.clone();
+            crate::cloud_open_items::record(
+                config,
+                result,
+                &paths,
+                &report.settled,
+                conflicts,
+                false,
+                false,
+            );
+        }
+        result.errors.extend(save_error);
+        let Some(report) = report else { return };
         if result.conflicts > 0 {
             self.set_end_status(CloudSyncStatus::HasConflicts {
                 count: result.conflicts,
@@ -1713,8 +1803,8 @@ impl CloudService {
             })
             .await;
         }
-        self.emit_completion_events(&config, &result, false);
-        Ok((IncrementalRun::Done(result, failed), saved))
+        self.emit_completion_events(config, result, false, false, report.settled)
+            .await;
     }
 
     /// Replay one local rename on the remote. Refuses, leaving the remote as

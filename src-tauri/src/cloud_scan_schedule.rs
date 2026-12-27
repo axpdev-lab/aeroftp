@@ -321,6 +321,17 @@ impl ScanLedger {
         }
     }
 
+    /// [`Self::request_full_scan`] for a pair the user just added, turned on or
+    /// corrected: it does not wait for the retry of one that failed before.
+    pub fn request_first_scan(&mut self, key: &str) {
+        self.request_full_scan(key, "the pair is new or was turned on");
+        if let Some(state) = self.pairs.get_mut(key) {
+            state.retry_after = None;
+            state.failed_scans = 0;
+            state.diverged_badges = 0;
+        }
+    }
+
     /// A full scan of the pair started at `at`: it answers any request.
     #[cfg(test)]
     pub fn record_full_scan(&mut self, key: &str, at: Instant) {
@@ -503,8 +514,9 @@ impl ManualFullScan {
     }
 
     /// The scan read everything and nothing failed. On a packaged build,
-    /// `badges_to_confirm` says that it left files whose Explorer state only a
-    /// background cycle can publish: one is asked for.
+    /// `badges_to_confirm` says that it left Explorer states only a background
+    /// cycle can publish: one is asked for. That cycle answers the request also
+    /// when it finds the same items left out or in conflict.
     pub fn complete(mut self, badges_to_confirm: bool) {
         self.completed = true;
         if self.packaged && badges_to_confirm {
@@ -545,7 +557,7 @@ const BACKLOG_PATH_CAP: usize = 100_000;
 
 /// The first wait before a path whose sync failed is tried again; it doubles
 /// with each failure up to [`RETRY_DELAY_CAP`].
-const RETRY_DELAY_BASE: Duration = Duration::from_secs(30);
+const RETRY_DELAY_BASE: Duration = FAILED_SCAN_RETRY_BACKOFF;
 const RETRY_DELAY_CAP: Duration = Duration::from_secs(30 * 60);
 
 /// The wait before the next try of a path that failed `attempts` times.
@@ -817,6 +829,36 @@ pub fn choose_pair_job(
 mod tests {
     use super::*;
     use crate::file_watcher::WatcherEventKind;
+
+    /// A pair the user corrects or turns on again does not wait for the retry of
+    /// the scan that failed, nor for the one of the Explorer states that did not
+    /// hold, and the next failure waits as the first one does.
+    #[test]
+    fn a_pair_the_user_corrects_is_scanned_without_the_wait_it_had_earned() {
+        let mut ledger = ScanLedger::default();
+        let secs = Duration::from_secs;
+        let fails = |ledger: &mut ScanLedger, at: Instant| {
+            ledger.record_full_scan_reconciliation("p", at, at, false, true, false, false, false)
+        };
+        let mut at = Instant::now();
+        ledger.request_first_scan("p");
+        assert!(ledger.pending_full_scan_due("p", at));
+        for wait in [30, 60, 120] {
+            fails(&mut ledger, at);
+            assert!(!ledger.pending_full_scan_due("p", at + secs(wait - 1)));
+            at += secs(wait);
+            assert!(ledger.pending_full_scan_due("p", at), "{wait}");
+        }
+        fails(&mut ledger, at);
+        ledger.request_full_scan_with_backoff("p", "the states did not hold", at);
+        ledger.request_first_scan("p");
+        assert!(ledger.pending_full_scan_due("p", at), "corrected");
+        fails(&mut ledger, at);
+        assert!(ledger.pending_full_scan_due("p", at + secs(30)));
+        ledger.request_first_scan("p");
+        ledger.request_full_scan_with_backoff("p", "the states did not hold", at);
+        assert!(ledger.pending_full_scan_due("p", at + secs(30)));
+    }
 
     /// A pair whose `~/...` folder was placed on a connect moves to another
     /// key: what the ledger held under the old one follows it, a scan

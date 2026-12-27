@@ -20,6 +20,7 @@ import { loadSavedServerProfiles } from '../utils/serverProfileStore';
 import { pickFile } from '../utils/pickPath';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { useInFlight } from '../hooks/useInFlight';
+import { useTauriListener } from '../hooks/useTauriListener';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 
 const MAX_CLOUD_PAIRS = 32;
@@ -117,7 +118,10 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
     const [saveError, setSaveError] = useState<string | null>(null);
     // A save already sent goes on after a close, and pair edits not yet saved would be lost by one: the backdrop
     // is inert in both cases and the X asks first (Discussion #1527).
-    const pairsChanged = !loading && JSON.stringify(pairs) !== JSON.stringify(persistedPairs);
+    // The date of the last sync is the backend's: a late reply can carry an
+    // older one, which is no edit.
+    const edited = (list: CloudPathPair[]) => JSON.stringify(list.map(pair => ({ ...pair, last_sync: null })));
+    const pairsChanged = !loading && edited(pairs) !== edited(persistedPairs);
     // Add, remove, toggle and the legacy import persist on their own, without
     // Save: they count as busy too, so a stray click cannot close the editor
     // before their result or error shows (Discussion #1527).
@@ -186,6 +190,19 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
         })();
         return () => { opening.current += 1; };
     }, [isOpen]);
+
+    // A sync that ends while the list is open dates its pair. Only the date is
+    // taken in, in the draft and in the list it was read as.
+    useTauriListener('cloud_sync_complete', async () => {
+        const asked = opening.current;
+        const stored = await invoke<CloudPairsConfig>('get_cloud_pairs_config').catch(() => null);
+        if (asked !== opening.current) return;
+        const dated = (list: CloudPathPair[]) => list.map(pair => ({
+            ...pair, last_sync: stored?.pairs.find(now => now.id === pair.id)?.last_sync ?? pair.last_sync,
+        }));
+        setPairs(dated);
+        setPersistedPairs(dated);
+    }, [], { enabled: isOpen });
 
     const handleAdd = async () => {
         // After a failed load an add that also failed would leave a local-only
