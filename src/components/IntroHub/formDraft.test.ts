@@ -68,6 +68,20 @@ describe('FormDraft', () => {
         expect(draft.isDirty()).toBe(false);
     });
 
+    it('keeps a device chosen from the list while a scan is still running', async () => {
+        const draft = new FormDraft();
+        const show = (serial: string, state: typeof EDIT) => draft.update({ protocol: 'mtp', loaded: { password: '', mtpFingerprint: { serial } } }, state);
+        show('stored', LOADING);
+        draft.interact();
+        show('chosen', LOADING);
+        await later();
+        show('chosen', EDIT);
+        expect(draft.isDirty()).toBe(true);
+        draft.interact();
+        show('stored', EDIT);
+        expect(draft.isDirty()).toBe(false);
+    });
+
     it('keeps a password typed before a second scan for devices', async () => {
         const draft = new FormDraft();
         draft.update({ protocol: 'mtp', loaded: { password: '' } }, EDIT);

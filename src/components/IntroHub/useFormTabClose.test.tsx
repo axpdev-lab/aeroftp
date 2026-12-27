@@ -101,6 +101,27 @@ describe('closing connection form tabs', () => {
         expect(saved).toEqual([]);
     });
 
+    it('asks about a password changed while the key file was still being read', async () => {
+        await mount({ a: 'ok' }, []);
+        const draft = api.draftOf('a');
+        const show = (password: string, aeroCryptKeyfilePath: string, settled: boolean) =>
+            draft.update({ protocol: 'sftp', loaded: { password, aeroCryptKeyfilePath } }, { settled, editing: true });
+        show('stored', '', false);
+        await act(async () => {
+            host.querySelector('[data-form-tab-id="a"]')!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        });
+        show('typed', '', false);
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+        // Closed before the reading ends, then after it.
+        await close('a');
+        expect(open()).toEqual(['a']);
+        await press(texts.keepEditing);
+        show('typed', '/key', true);
+        await close('a');
+        expect(open()).toEqual(['a']);
+        expect(dialog()).not.toBeNull();
+    });
+
     it('saves through the Save of the form', async () => {
         await mount({ a: 'ok' }, ['a']);
         await close('a');
