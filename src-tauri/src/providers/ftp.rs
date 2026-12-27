@@ -1196,10 +1196,6 @@ impl FtpProvider {
         // Any omitted row can turn a local file into a false orphan:
         // `list_with_gaps` tells it to the scans that delete.
         self.listing_has_gaps = listing.unreadable > 0;
-        self.note_unread_rows(purpose, &base_path, &listing);
-        let entries = listing
-            .entries_for(purpose, "LIST")
-            .map_err(ProviderError::ParseError)?;
 
         // FTP answers a LIST against a directory that does not exist with a
         // successful, empty listing, so "missing" and "empty" arrive identical.
@@ -1218,11 +1214,20 @@ impl FtpProvider {
         // case. CWD is used rather than a stat because it needs no FEAT support
         // and so behaves the same on servers that advertise MLST, those that
         // advertise MLSD alone, and those that advertise neither.
-        if entries.is_empty() && list_path.is_some() && base_path != "/" {
+        //
+        // Confirmed before the record takes the answer for a complete listing.
+        // With an unread row it is no empty answer, and fails below.
+        if listing.entries.is_empty()
+            && listing.unreadable == 0
+            && list_path.is_some()
+            && base_path != "/"
+        {
             self.confirm_directory_exists(&base_path).await?;
         }
-
-        Ok(entries)
+        self.note_unread_rows(purpose, &base_path, &listing);
+        listing
+            .entries_for(purpose, "LIST")
+            .map_err(ProviderError::ParseError)
     }
 
     /// Whether the server is known to hold an item at `to` other than
@@ -13707,6 +13712,26 @@ pub(crate) mod walk_scope_tests {
             *log.lock().unwrap(),
             ["STOR /a.txt", "STOR /Lost.txt", "STOR /ok/lost.txt"]
         );
+    }
+
+    /// An empty LIST of a folder that cannot be entered proves nothing: the row
+    /// of its parent that may hide the folder still counts.
+    #[tokio::test]
+    async fn an_empty_listing_of_a_refused_folder_does_not_free_its_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let (mut provider, log) = provider_on_tree(&[("/", &["a.txt\r\nd broken x"])]).await;
+        assert!(provider.list_with_gaps("/").await.unwrap().1);
+        assert!(provider.list("/x").await.is_err());
+        let refused = provider
+            .upload(local.to_str().unwrap(), "/x/lost.txt", None)
+            .await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     /// A server that answers `PWD` with a drive (`C:/Users/u`): the listing of
