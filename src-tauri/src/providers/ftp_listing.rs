@@ -191,6 +191,22 @@ pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEnt
 /// hand-rolled versions of these checks and the provider had none, which is how
 /// the two sides came to disagree about what a listing contains.
 fn is_listing_header(line: &str) -> bool {
+    /// The first word of `ls -l`, which a server that runs `ls` sends in the
+    /// language of the system. The number can carry a unit (`total 4.0K`).
+    const LS_TOTALS: [&str; 12] = [
+        "total",
+        "totale",
+        "totaal",
+        "totalt",
+        "insgesamt",
+        "razem",
+        "celkem",
+        "итого",
+        "всего",
+        "合計",
+        "总用量",
+        "總計",
+    ];
     let trimmed = line.trim();
     if matches!(trimmed, "" | "." | "..") {
         return true;
@@ -199,7 +215,9 @@ fn is_listing_header(line: &str) -> bool {
     if trimmed
         .split_once(char::is_whitespace)
         .is_some_and(|(key, rest)| {
-            key.eq_ignore_ascii_case("total") && rest.trim().parse::<u64>().is_ok()
+            LS_TOTALS.contains(&key.to_lowercase().as_str())
+                && rest.split_whitespace().count() == 1
+                && rest.trim().starts_with(|c: char| c.is_ascii_digit())
         })
         || (trimmed.starts_with("Status of ") && trimmed.ends_with(':'))
     {
@@ -757,6 +775,8 @@ fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProble
     let mut owner: Option<String> = None;
     let mut group: Option<String> = None;
 
+    let mut facts_read = 0;
+    let mut unknown_facts = false;
     for fact in facts_str.split(';') {
         let fact = fact.trim();
         if fact.is_empty() {
@@ -764,8 +784,12 @@ fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProble
         }
         let (key, value) = match fact.split_once('=') {
             Some((k, v)) if !k.is_empty() => (k.to_lowercase(), v),
-            _ => return Err(LineProblem::Unreadable),
+            _ => {
+                unknown_facts = true;
+                continue;
+            }
         };
+        facts_read += 1;
 
         match key.as_str() {
             "type" => {
@@ -808,7 +832,9 @@ fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProble
         }
     }
 
-    if raw_name.is_empty() {
+    // Text with no fact at all is a message, not a row. One odd fact next to
+    // readable ones does not hide the file.
+    if raw_name.is_empty() || (unknown_facts && facts_read == 0) {
         return Err(LineProblem::Unreadable);
     }
 
@@ -901,6 +927,32 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].name, "notes:");
         }
+    }
+
+    /// The first row of `ls -l` in the language and the unit of the server is
+    /// not a file, and a fact we do not know does not hide the file it is on.
+    #[test]
+    fn a_translated_total_and_an_odd_fact_lose_no_file() {
+        for total in [
+            "total 4.0K",
+            "totale 8",
+            "insgesamt 1,2M",
+            "итого 8",
+            "总用量 8",
+        ] {
+            let listing = read_listing([total, "-rw-r--r-- 1 u g 3 Jan 01 2024 a"], "/");
+            let entries = listing.entries_for(ListingUse::Complete, "LIST").unwrap();
+            assert_eq!(entries.len(), 1, "{total}");
+        }
+        for lost in ["total file.txt", "total 8 files", "photo 12"] {
+            assert_eq!(read_listing([lost], "/").unreadable, 1, "{lost}");
+        }
+        let odd = read_mlsd_listing(["type=file;size=3;hidden; a b"], "/");
+        assert_eq!(odd.unreadable, 0);
+        assert_eq!(
+            (odd.entries[0].name.as_str(), odd.entries[0].size),
+            ("a b", 3)
+        );
     }
 
     #[test]
