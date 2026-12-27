@@ -48,7 +48,7 @@ export function requestsNonAtomicReplace(call: Pick<AgentToolCall, 'toolName' | 
     return call.toolName === 'remote_edit' && call.args.allow_non_atomic === true;
 }
 
-// Provider-agnostic tool definitions (works with all 21 protocols)
+// Provider-agnostic tool definitions (works with every protocol)
 export const AGENT_TOOLS: AITool[] = [
     // Safe: auto-execute
     {

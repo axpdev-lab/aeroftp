@@ -4444,8 +4444,8 @@ enum PairCommands {
         /// Remote folder
         #[arg(long, value_name = "PATH")]
         remote: String,
-        /// Server profile name (from vault)
-        #[arg(long, value_name = "NAME")]
+        /// Saved server profile, by name or ID
+        #[arg(long, value_name = "NAME_OR_ID")]
         profile: String,
         /// bidirectional | send-only | receive-only (default bidirectional)
         #[arg(long)]

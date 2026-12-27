@@ -146,6 +146,19 @@
   </languages>
 
   <releases>
+    <release version="4.3.0" date="2026-12-28">
+      <description>
+        <p>AeroFTP 4.3.0 keeps your files safe when an upload breaks off or a file is saved during a sync, adds ten storage presets and a native Dosya provider, and keeps the accounts of a shared computer apart.</p>
+        <ul>
+          <li>After an upload that broke off, a two-way sync keeps the local file instead of replacing it with the partial copy on the server.</li>
+          <li>Ten new presets: Altare U3, STRG, Telnyx, Edge Storage, Scaleway, Dosya over S3, WebDAV and SFTP, and in beta GMX and mail.com. Dosya also has a native provider, in beta.</li>
+          <li>The SSH shell opens in one click, and a connection form with unsaved changes asks before it closes.</li>
+          <li>AeroAgent shows the models each provider offers, adds Neon AI Gateway and uses its tools with Ollama.</li>
+          <li>Each account has its own transfer queue, tabs, AeroCloud folders and mounts.</li>
+          <li>Copies made by the server show their progress and can be stopped. Uploads interrupted with an earlier version start again from zero once.</li>
+        </ul>
+      </description>
+    </release>
     <release version="4.2.9" date="2026-12-17">
       <description>
         <p>AeroFTP 4.2.9 lets your system open ftp, sftp, scp, WebDAV and S3 links in AeroFTP, adds File, Connect to URL, uploads large files to kDrive in verified chunks and copies whole folders on S3, pCloud and every other provider. Each account on a shared computer now keeps its own tokens and keys.</p>

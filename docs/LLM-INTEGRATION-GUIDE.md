@@ -2,7 +2,7 @@
 
 > _Last updated: 2026-12-17_
 >
-> AeroFTP reference: v4.2.9
+> AeroFTP reference: v4.3.0
 > Reviewed: 2026-12-17
 > For: LLM/AI agent developers integrating with AeroFTP CLI or MCP server
 
