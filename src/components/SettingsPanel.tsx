@@ -1934,7 +1934,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                 </div>
                             )}
 
-                            {activeTab === 'aerocloud' && <SettingsAeroCloudTab stopping={cloudStopping} onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
+                            {activeTab === 'aerocloud' && <SettingsAeroCloudTab stopping={cloudStopping} storePackage={isMsixInstall(installFormat)} onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
 
                             {/* Not under the lock screen: the keys leave the page while the vault is locked. */}
                             {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps key={`${initialOAuthProvider}:${openRequest}`} openFor={initialOAuthProvider} usedProtocols={servers.map(server => server.protocol ?? '')} apps={oauthSettings} onChange={updateOAuthSetting} />}

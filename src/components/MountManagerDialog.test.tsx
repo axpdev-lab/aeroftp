@@ -137,6 +137,79 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         expect(uninstallIdx).toBeGreaterThan(deleteIdx);
     });
 
+    it('says that the login entry of a deleted mount was not removed', async () => {
+        let deleted = false;
+        mockedInvoke.mockImplementation(async (cmd: string) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: deleted ? [] : [SAMPLE_MOUNT] };
+            if (cmd === 'mount_autostart_available') return null;
+            if (cmd === 'mount_delete_config') deleted = true;
+            if (cmd === 'mount_uninstall_autostart') throw new Error('Windows kept the task');
+            return undefined;
+        });
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        await act(async () => {
+            (container.querySelector('button[title="common.delete"]') as HTMLButtonElement).click();
+        });
+        await vi.waitFor(() => expect(container.querySelector('button[title="common.delete"]')).toBeNull());
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(container.textContent).toContain('Windows kept the task');
+    });
+
+    it.each([
+        ['made', false, true, 'mount_install_autostart', false],
+        ['removed', true, false, 'mount_uninstall_autostart', true],
+        ['changed', true, true, 'mount_install_autostart', true],
+    ])('says that the login entry of a saved mount was not %s', async (_what, before, wanted, command, after) => {
+        // jsdom has no layout: the list of the profiles scrolls when the form opens.
+        Element.prototype.scrollTo ??= () => {};
+        const calls: string[] = [];
+        const mount = (auto_start: boolean) => ({ ...SAMPLE_MOUNT, config: { ...SAMPLE_MOUNT.config, auto_start } });
+        let current = mount(before);
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            calls.push(cmd);
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [current] };
+            if (cmd === 'mount_autostart_blocked') return null;
+            if (cmd === 'mount_save_config') {
+                const { config } = args as { config: typeof SAMPLE_MOUNT.config };
+                return (current = { ...current, config }).config;
+            }
+            if (cmd === command) throw new Error('Windows refused the task');
+            return undefined;
+        });
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        const button = (name: string) =>
+            [...container.querySelectorAll('button')].find(
+                (b) => b.title === name || b.textContent?.trim() === name
+            ) as HTMLButtonElement;
+        await act(async () => {
+            button('common.edit').click();
+        });
+        if (wanted !== before) {
+            const label = [...container.querySelectorAll('label')].find((l) =>
+                l.textContent?.includes('mountManager.fieldAutoStart')
+            );
+            await act(async () => {
+                (label?.querySelector('input, button, [role="checkbox"]') as HTMLElement).click();
+            });
+        }
+        await act(async () => {
+            button('common.save').click();
+        });
+        await vi.waitFor(() => expect(calls[calls.length - 1], 'setup: the list is read again').toBe('mount_list'));
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(calls, 'setup: the login entry was asked for').toContain(command);
+        expect(container.textContent).toContain('Windows refused the task');
+        expect(current.config.auto_start, 'the switch says what is there').toBe(after);
+    });
+
     it('7AX0Qr: keeps retry unmount button visible after refresh when mount status is unmounting', async () => {
         let cleared = false;
         const calls: string[] = [];
@@ -259,6 +332,80 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
             { config: expect.objectContaining({ profile: 'office' }), serverChosen: picked },
             { config: expect.objectContaining({ profile: 'office' }), serverChosen: false },
         ]);
+    });
+
+    // CodeRabbit 5062737545 on #1805: the form kept a mount without an id, and
+    // the next Save made a second one.
+    it('saves the same mount again when neither the login entry nor the way back could be written', async () => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        const saves: { id: string; auto_start: boolean }[] = [];
+        let broken = true;
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: saves.length ? [{ ...SAMPLE_MOUNT, config: { ...saves[0], id: 'mnt-new' } }] : [] };
+            if (cmd === 'mount_suggest_path') return '/tmp/office';
+            if (cmd === 'mount_install_autostart' && broken) throw new Error('systemctl failed');
+            if (cmd === 'mount_save_config') {
+                const { config } = args as { config: { id: string; auto_start: boolean } };
+                saves.push(config);
+                if (broken && saves.length === 2) throw new Error('disk full');
+                return { ...config, id: config.id || 'mnt-new' };
+            }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? ''));
+        await click(button((text) => text === 'mountManager.addMount'));
+        const autostart = [...container.querySelectorAll('[role="checkbox"]')].find((box) => box.parentElement?.textContent === 'mountManager.fieldAutoStart');
+        await click(autostart);
+        await click(button((text) => text === 'common.save'));
+        expect(saves.map((config) => config.id)).toEqual(['', 'mnt-new']);
+        expect(container.textContent).toContain('systemctl failed');
+        broken = false;
+        await click(button((text) => text === 'common.save'));
+        expect(saves[2]).toMatchObject({ id: 'mnt-new', auto_start: true });
+    });
+
+    // CodeRabbit 5063476464 on #1805: the setting said off, the entry was still
+    // there, and the next Save did not try to remove it.
+    it('removes the login entry at the next save when neither it nor the way back could be written', async () => {
+        vi.mocked(loadSavedServerProfiles).mockResolvedValueOnce([{ id: 'srv_b', name: 'office', host: 'h', port: 22, username: 'u', protocol: 'sftp' }] as never);
+        let stored = { ...SAMPLE_MOUNT.config, id: 'mnt-odds', auto_start: true };
+        let broken = true;
+        let saves = 0;
+        const removed: string[] = [];
+        mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+            if (cmd === 'mount_list') return { storage_mode: 'sidecar', mounts: [{ ...SAMPLE_MOUNT, config: stored }] };
+            if (cmd === 'mount_uninstall_autostart') {
+                removed.push((args as { id: string }).id);
+                if (broken) throw new Error('schtasks failed');
+            }
+            if (cmd === 'mount_save_config') {
+                saves += 1;
+                if (saves === 2) throw new Error('disk full');
+                stored = (args as { config: typeof stored }).config;
+                return stored;
+            }
+            return null;
+        });
+        Element.prototype.scrollTo = vi.fn(); // jsdom has none
+        const click = (found: Element | null | undefined) => act(async () => (found as HTMLButtonElement).click());
+        await act(async () => root.render(<MountManagerDialog onClose={() => {}} />));
+        const button = (matches: (text: string) => boolean) => [...container.querySelectorAll('button')].find((b) => matches(b.textContent ?? '') || matches(b.title));
+        await click(button((text) => text === 'common.edit'));
+        const autostart = [...container.querySelectorAll('[role="checkbox"]')].find((box) => box.parentElement?.textContent === 'mountManager.fieldAutoStart');
+        await click(autostart);
+        await click(button((text) => text === 'common.save'));
+        expect(stored.auto_start).toBe(false);
+        expect(container.textContent).toContain('schtasks failed');
+        broken = false;
+        await click(button((text) => text === 'common.save'));
+        expect(removed).toEqual(['mnt-odds', 'mnt-odds']);
+        // Done: a save after it asks for nothing more.
+        await click(button((text) => text === 'common.edit'));
+        await click(button((text) => text === 'common.save'));
+        expect(removed).toHaveLength(2);
     });
 
     it('shows why the login entry was not written', async () => {

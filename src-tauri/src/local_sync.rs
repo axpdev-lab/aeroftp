@@ -145,8 +145,7 @@ async fn copy_file_with_global_bandwidth(src: &Path, temp: &Path) -> std::io::Re
     let mut input = tokio::fs::File::open(src).await?;
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(temp)
         .await?;
     let bandwidth = crate::transfer_dag::governor::global().bandwidth();
@@ -167,6 +166,17 @@ async fn copy_file_with_global_bandwidth(src: &Path, temp: &Path) -> std::io::Re
     output.flush().await?;
     drop(output);
     tokio::fs::set_permissions(temp, permissions).await?;
+    Ok(copied)
+}
+
+/// Copy `src` to a temporary next to `dst`, then rename it onto `dst`, so an
+/// interrupted copy (app killed / power loss) cannot leave a truncated file
+/// where the previous good mirror copy was (CLAUDE-AV-B3-10). The temporary has
+/// a name of its own: `<dst>.aerotmp` can be a file of the mirror, or a link.
+async fn copy_into_place(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    let tmp = crate::util::temp_name::unshared_beside(dst)?;
+    let copied = copy_file_with_global_bandwidth(src, &tmp).await?;
+    tokio::fs::rename(&tmp, dst).await?;
     Ok(copied)
 }
 
@@ -384,20 +394,10 @@ pub async fn local_sync_run(
         }
 
         if !used_delta {
-            // CLAUDE-AV-B3-10: copy to a temp sibling then rename onto the
-            // destination, so an interrupted copy (app killed / power loss)
-            // cannot leave a truncated file where the previous good mirror copy
-            // was. The bounded async copy preserves source permissions; the
-            // delta path already uses kill-safe rename-last writes.
-            let tmp = crate::util::temp_name::sibling(&dst, ".aerotmp");
-            let copy_result = match copy_file_with_global_bandwidth(&src, &tmp).await {
-                Ok(n) => tokio::fs::rename(&tmp, &dst).await.map(|()| n),
-                Err(error) => Err(error),
-            };
-            match copy_result {
+            // The delta path already uses kill-safe rename-last writes.
+            match copy_into_place(&src, &dst).await {
                 Ok(n) => wire_bytes = n,
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp).await;
                     report.errors += 1;
                     report
                         .error_messages
@@ -537,6 +537,69 @@ mod tests {
         std::fs::write(root.join("web/app.js"), b"x").unwrap();
         let excludes = crate::sync::compile_excludes(&[]).unwrap();
         assert_eq!(count_mirror_files(root, &excludes), 1);
+    }
+
+    /// The mirror's temporary was `<dst>.aerotmp`: a file of the user with that
+    /// name was overwritten and renamed away, and the run said it was fine.
+    #[tokio::test]
+    async fn a_copy_keeps_a_file_with_a_staging_name_in_the_mirror() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for name in ["report.aerotmp", "report"] {
+            std::fs::write(from.path().join(name), name).unwrap();
+        }
+        for name in ["report.aerotmp", "report"] {
+            let copied = copy_into_place(&from.path().join(name), &to.path().join(name)).await;
+            assert_eq!(copied.unwrap(), name.len() as u64);
+        }
+        for name in ["report.aerotmp", "report"] {
+            let mirrored = std::fs::read_to_string(to.path().join(name));
+            assert_eq!(mirrored.ok().as_deref(), Some(name), "{name} in the mirror");
+        }
+        assert_eq!(std::fs::read_dir(to.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_never_writes_through_a_link_with_a_staging_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, victim, dst, link] =
+            ["src", "victim", "report", "report.aerotmp"].map(|name| dir.path().join(name));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        copy_into_place(&src, &dst).await.unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(link.is_symlink(), "the link is not a leftover of ours");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(!dst.is_symlink());
+    }
+
+    /// As before: the copy replaces what was there, with the permissions of
+    /// the source, and one that fails leaves the old file and no temporary.
+    #[tokio::test]
+    async fn a_copy_replaces_the_destination_or_leaves_it_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, dst, folder] = ["src", "dst", "folder"].map(|name| dir.path().join(name));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old and longer").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        copy_into_place(&dir.path().join("missing"), &dst)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old and longer");
+        copy_into_place(&src, &folder).await.unwrap_err();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        copy_into_place(&src, &dst).await.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions(),
+            std::fs::metadata(&src).unwrap().permissions()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

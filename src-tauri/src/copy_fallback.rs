@@ -59,6 +59,9 @@ pub enum CopyOutcome {
 ///   reproduce them.
 /// - `PartialCopy`, `CopyRefused`: the provider says that no other way may be
 ///   tried, whatever words of the server its text quotes.
+/// - an error of `providers::applied_unconfirmed`, whatever words of the
+///   server it quotes: the copy may be done, and a second one would write over
+///   it or stand next to it.
 /// - `Cancelled`: user-initiated, never override.
 /// - `Timeout`, `NetworkError`, `ConnectionLost`: transient transport
 ///   errors; the caller's own retry policy handles them.
@@ -67,6 +70,7 @@ pub enum CopyOutcome {
 pub fn should_attempt_copy_fallback(err: &ProviderError) -> bool {
     use ProviderError::*;
     match err {
+        applied if crate::providers::was_applied(applied) => false,
         NotSupported(_) => true,
         ServerError(msg) | Other(msg) | TransferFailed(msg) => {
             message_hints_capability_boundary(msg)
@@ -230,6 +234,18 @@ mod tests {
         assert!(should_attempt_copy_fallback(&err_other(
             "server-side copy not supported across accounts"
         )));
+    }
+
+    /// The copy may be done: the server's words after that do not start another.
+    #[test]
+    fn no_fallback_when_the_copy_may_be_done() {
+        for words in ["HTTP 501 Not Implemented", "server-side copy not supported"] {
+            let done = crate::providers::applied_unconfirmed(words.to_string());
+            assert!(!should_attempt_copy_fallback(&done), "{words}");
+            // The same words without it still go the other way.
+            let refused = ProviderError::TransferFailed(words.to_string());
+            assert!(should_attempt_copy_fallback(&refused), "{words}");
+        }
     }
 
     #[test]

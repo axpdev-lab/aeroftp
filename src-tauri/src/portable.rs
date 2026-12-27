@@ -319,7 +319,7 @@ pub(crate) fn set_test_pending_legacy(path: Option<PathBuf>) {
 }
 
 #[cfg(test)]
-fn test_data_root_override() -> Option<PathBuf> {
+pub(crate) fn test_data_root_override() -> Option<PathBuf> {
     if let Some(root) = THREAD_TEST_DATA_ROOT.with(|root| root.borrow().clone()) {
         return Some(root);
     }

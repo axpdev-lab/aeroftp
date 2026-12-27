@@ -1771,7 +1771,8 @@ pub async fn execute_sync_dag(
         SyncDirection::Download | SyncDirection::Both
     );
     let listed = if downloads { remotes.as_slice() } else { &[] };
-    let sink = &mut crate::sync::ScannedLocalsSink::new(sink, local_root, &locals, listed);
+    let sink =
+        &mut crate::sync::ScannedLocalsSink::new(sink, local_root, &locals, listed, opts.direction);
     if !plan.transfers.is_empty() {
         let endpoint = provider.endpoint_identity();
         // Acquire the entire plan's devices before entering any worker. A
@@ -2640,6 +2641,67 @@ mod tests {
             "nothing is downloaded over a file saved in the queue, nor twice"
         );
         assert_eq!(report.errors.len(), saved.len(), "{:?}", report.errors);
+    }
+
+    /// An upload that was cut left the beginning of the file on the server,
+    /// dated now. A two-way sync, in whatever conflict mode, takes that copy as
+    /// the newer one and keeps the local file; a shorter file with other
+    /// content comes down, and so does either when the user asks for downloads.
+    #[tokio::test]
+    async fn a_two_way_sync_keeps_the_file_the_server_has_only_the_beginning_of() {
+        use crate::providers::seen_local::CHANGED;
+        use crate::sync::ConflictMode;
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        const WHOLE: &[u8] = b"data and the rest of it";
+        for (direction, mode, here, kept) in [
+            (SyncDirection::Both, ConflictMode::Newer, WHOLE, true),
+            (SyncDirection::Both, ConflictMode::Larger, WHOLE, true),
+            (
+                SyncDirection::Both,
+                ConflictMode::Newer,
+                &b"another text"[..],
+                false,
+            ),
+            (SyncDirection::Download, ConflictMode::Newer, WHOLE, false),
+        ] {
+            let case = format!("{direction:?}, {mode:?}, {} bytes", here.len());
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join("a.txt");
+            std::fs::write(&file, here).unwrap();
+            // Every file of this server reads `data`.
+            let mut entry = ProviderRemoteEntry::file("a.txt".into(), "/root/a.txt".into(), 4);
+            entry.modified = Some("2099-01-01T00:00:00Z".into());
+            let mut tree =
+                WalkTreeProvider::new(HashMap::from([("/root".into(), vec![entry])]), false);
+            tree.publishes = true;
+            let events = tree.events.clone();
+            let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+            let mut options = opts(direction);
+            options.delta_policy = DeltaPolicy::Mtime;
+            options.conflict_mode = mode;
+            // The run after a refusal finds the same two copies.
+            for run in 1..=if kept { 2 } else { 1 } {
+                let report = crate::sync::sync_tree_core(
+                    &mut provider,
+                    home.path().to_str().unwrap(),
+                    "/root",
+                    &options,
+                    &mut TestSyncSink::default(),
+                )
+                .await;
+                let asked = |(op, _): &&(String, String)| op == "download";
+                let downloads = events.lock().unwrap().iter().filter(asked).count();
+                assert_eq!(downloads, run, "setup, {case}: one download each run");
+                if kept {
+                    assert_eq!(std::fs::read(&file).unwrap(), WHOLE, "{case}, run {run}");
+                    assert_eq!(report.errors.len(), 1, "{case}: {:?}", report.errors);
+                    assert!(report.errors[0].message.contains(CHANGED), "{case}");
+                } else {
+                    assert_eq!(std::fs::read(&file).unwrap(), b"data", "{case}");
+                    assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+                }
+            }
+        }
     }
 
     /// `Foo.txt` here, `foo.txt` on the server. On Windows and on a Mac the

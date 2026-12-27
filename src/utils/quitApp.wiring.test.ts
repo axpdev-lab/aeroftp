@@ -748,6 +748,8 @@ describe('quit guard behavioral regressions', () => {
       sortedLocalFiles2: [],
       currentLocalPath: '/src',
       currentLocalPath2: '/dst',
+      currentLocalPathRef: { current: '/src' },
+      currentLocalPath2Ref: { current: '/dst' },
       selectedLocalTrees: (rows: unknown[]) => rows,
       localRowNameClashes: () => [],
       asLocalFileEntry: (r: unknown) => r,

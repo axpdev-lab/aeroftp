@@ -234,6 +234,13 @@ const MountProfileCarousel: React.FC<MountProfileCarouselProps> = ({ title, prof
     );
 };
 
+/**
+ * Whether the login entry of a mount is there, by mount, where the saved
+ * setting says otherwise: neither the entry nor the way back could be written.
+ * Kept past the dialog, so that the next Save still puts the two together.
+ */
+const loginEntryAtOdds = new Map<string, boolean>();
+
 export function MountManagerDialog({ onClose, initialProfileId, initialRemotePath }: MountManagerDialogProps) {
     const t = useTranslation();
     const modalDrag = useDraggableModal();
@@ -347,15 +354,18 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         setBusy(id);
         try {
             await invoke('mount_delete_config', { id });
-            // Best-effort autostart cleanup only after deletion succeeds so a
-            // refused teardown preserves login autostart (7AWzYE). The backend
-            // also checks ownership before uninstalling a colliding slot (7Aa1Qo).
+            // Autostart cleanup only after deletion succeeds so a refused
+            // teardown preserves login autostart (7AWzYE). The backend also
+            // checks ownership before uninstalling a colliding slot (7Aa1Qo).
+            let autostartError: string | null = null;
             try {
                 await invoke('mount_uninstall_autostart', { id });
-            } catch {
-                // ignore
+            } catch (e) {
+                autostartError = String(e);
             }
             await refresh();
+            // After the refresh, which clears the message on screen.
+            if (autostartError) setError(autostartError);
         } catch (e) {
             setError(String(e));
         } finally {
@@ -377,24 +387,36 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         setDraftSaving(true);
         try {
             const saved = await invoke<MountConfig>('mount_save_config', { config: draft, serverChosen: serverChosen.current });
-            // Sync autostart with the persisted state. The OS-level entry holds
-            // the folder and the options of the mount, so every save writes it
-            // again; only turning it on starts the mount now. Errors here are
-            // surfaced but do not block the save.
+            // The login entry follows the saved mount. It is written again at
+            // every save, because it holds the profile, the folder and the
+            // drive, and an earlier attempt may have failed; only turning it
+            // on starts the mount now. An error does not block the save.
             let autostartError: string | null = null;
-            const previous = rows.find(r => r.config.id === saved.id)?.config;
-            const wasAutostart = !!previous?.auto_start;
-            if (saved.auto_start) {
+            const wasAutostart = loginEntryAtOdds.get(saved.id)
+                ?? !!rows.find(r => r.config.id === saved.id)?.config.auto_start;
+            if (saved.auto_start ? !autostartBlocked : wasAutostart) {
                 try {
-                    await invoke('mount_install_autostart', { id: saved.id, startNow: !wasAutostart });
+                    if (saved.auto_start) await invoke('mount_install_autostart', { id: saved.id, startNow: !wasAutostart });
+                    else await invoke('mount_uninstall_autostart', { id: saved.id });
+                    loginEntryAtOdds.delete(saved.id);
                 } catch (e) {
                     autostartError = String(e);
-                }
-            } else if (wasAutostart) {
-                try {
-                    await invoke('mount_uninstall_autostart', { id: saved.id });
-                } catch (e) {
-                    autostartError = String(e);
+                    // The switch goes back to what is true of the system, so
+                    // that it can be tried again.
+                    if (saved.auto_start !== wasAutostart) {
+                        try {
+                            await invoke('mount_save_config', { config: { ...saved, auto_start: wasAutostart }, serverChosen: false });
+                            loginEntryAtOdds.delete(saved.id);
+                        } catch {
+                            loginEntryAtOdds.set(saved.id, wasAutostart);
+                            // The mount is saved: the form stays open on it, so
+                            // that Save tries again instead of making another.
+                            await refresh();
+                            setDraft(saved);
+                            setError(autostartError);
+                            return;
+                        }
+                    }
                 }
             }
             setDraft(null);

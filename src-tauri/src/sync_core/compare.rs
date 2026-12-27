@@ -54,6 +54,23 @@ impl DiffReport {
     pub fn has_differences(&self) -> bool {
         !self.differ.is_empty() || !self.missing_local.is_empty() || !self.missing_remote.is_empty()
     }
+    /// The pairs decided on their checksums.
+    pub fn checksum_compared_count(&self) -> usize {
+        self.matches
+            .iter()
+            .chain(&self.differ)
+            .filter(|entry| entry.compare_method == Some("checksum"))
+            .count()
+    }
+    /// The pairs counted as a match on their size alone. After a comparison
+    /// that asked for checksums, these are the files whose content nothing
+    /// verified. A pair of different sizes needs no checksum and is not here.
+    pub fn checksum_unverifiable_count(&self) -> usize {
+        self.matches
+            .iter()
+            .filter(|entry| entry.compare_method == Some("size"))
+            .count()
+    }
 }
 
 /// Compare scanned local and remote entries.
@@ -208,6 +225,36 @@ mod tests {
         let report = compare_trees(&locals, &remotes, false);
         assert_eq!(report.match_count(), 1);
         assert_eq!(report.matches[0].compare_method, Some("size"));
+    }
+
+    /// Only a match on size alone is unverified: a pair compared by checksum
+    /// is decided, a pair of different sizes differs without one, and a file
+    /// on one side has nothing to be compared with.
+    #[test]
+    fn checksum_counts_tell_verified_pairs_from_size_matches() {
+        let report = compare_trees(
+            &[
+                local_sha256("same.txt", 4, "aa"),
+                local_sha256("changed.txt", 4, "bb"),
+                local_sha256("no-remote-hash.txt", 4, "cc"),
+                local_sha256("other-size.txt", 4, "dd"),
+                local_sha256("local-only.txt", 4, "ee"),
+            ],
+            &[
+                remote_sha256("same.txt", 4, "aa"),
+                remote_sha256("changed.txt", 4, "ff"),
+                remote("no-remote-hash.txt", 4),
+                remote("other-size.txt", 5),
+                remote("remote-only.txt", 4),
+            ],
+            false,
+        );
+        assert_eq!(report.checksum_compared_count(), 2);
+        assert_eq!(report.checksum_unverifiable_count(), 1);
+
+        let empty = compare_trees(&[], &[], false);
+        assert_eq!(empty.checksum_compared_count(), 0);
+        assert_eq!(empty.checksum_unverifiable_count(), 0);
     }
 
     #[test]

@@ -2888,10 +2888,10 @@ const App: React.FC = () => {
     adoptOpenedCloudFolder,
   } = useCloudSync({
     activityLog, humanLog, t, checkForUpdate, isAppLocked,
-    onSyncComplete: () => {
-      // Refresh both panels after AeroCloud sync completes
-      loadRemoteFiles(undefined, true);
-      loadLocalFiles(currentLocalPath);
+    filePanels: {
+      isConnected,
+      refreshRemote: () => { void loadRemoteFiles(undefined, true); },
+      refreshLocal: () => { void loadLocalFiles(currentLocalPath); },
     },
   });
 
@@ -13463,6 +13463,9 @@ const App: React.FC = () => {
     // write (see `queuedTargetGuard`); by default the server live at the call.
     onTarget?: () => void,
     targetEpoch?: number,
+    // The answer of a caller that has asked about the conflict itself
+    // (`_skipConflictCheck`): only an explicit "Resume" continues a partial.
+    resume: boolean = false,
   ): Promise<boolean> => {
     const startTime = Date.now();
     // True only when the file or folder actually landed (see downloadFile).
@@ -13591,7 +13594,7 @@ const App: React.FC = () => {
         let targetName = fileName;
         // Continue an interrupted upload from the remote partial instead of
         // re-sending it from zero (backend fail-safes crypt/unsupported to full).
-        let wantResume = false;
+        let wantResume = resume;
         // The intended remote target is known before the fallible preflight
         // (the listing of remoteBase, the ownership check): an early failure
         // still names it, not the bare filename.
@@ -13928,6 +13931,8 @@ const App: React.FC = () => {
           // A late answer from the previous account cannot restore its rows.
           if (load !== queueLoadRef.current) return;
           hydrated.delete(queue.account);
+          // A folder still being read for the account that is gone adds no rows.
+          stopCountRef.current += 1;
           transferQueue.retireRows(queue.account);
           retireTransfers(queue.account);
           // The tabs of another id were closed by its switch already: one that
@@ -15107,8 +15112,9 @@ const App: React.FC = () => {
     // Refresh both panels after the transfer so the source pane drops
     // moved entries and the target pane shows the new ones. Skip the
     // refresh when one side has no current path (panel never opened).
-    if (currentLocalPath) await loadLocalFiles(currentLocalPath);
-    if (currentLocalPath2) await loadLocalFiles2(currentLocalPath2);
+    // A panel moved since the start is reloaded where it is now.
+    if (currentLocalPathRef.current) await loadLocalFiles(currentLocalPathRef.current);
+    if (currentLocalPath2Ref.current) await loadLocalFiles2(currentLocalPath2Ref.current);
     if (ok > 0) {
       // Rich activity-log line: name(s) + sourceDir → targetDir. The
       // previous "1 → /target/path" form was ambiguous about which file
@@ -17860,6 +17866,7 @@ const App: React.FC = () => {
           if (failQueuedRestIfRetargeted(queuedTarget, queueItems, i)) break;
           const item = queueItems[i];
           const remainingInQueue = queueItems.length - i - 1;
+          let resume = false;
 
           if (item.file.is_dir) {
             // Folder: show FolderOverwriteDialog in 'ask' mode
@@ -17902,6 +17909,7 @@ const App: React.FC = () => {
               continue;
             }
 
+            resume = overwriteResult.action === 'resume';
             // Use renamed target if rename was chosen
             if (overwriteResult.newName) {
               item.fileName = overwriteResult.newName;
@@ -17959,7 +17967,7 @@ const App: React.FC = () => {
               transferQueue.startTransfer(item.id);
             }
             try {
-              await uploadFile(item.filePath, item.fileName, item.file?.is_dir || false, item.file?.size || undefined, true, batchCommitMessage, remoteDir, 'throw', undefined, onQueuedDispatch, expectedGuiTarget);
+              await uploadFile(item.filePath, item.fileName, item.file?.is_dir || false, item.file?.size || undefined, true, batchCommitMessage, remoteDir, 'throw', undefined, onQueuedDispatch, expectedGuiTarget, resume);
               if (attempt > 0) transferQueue.retryItem(item.id);
               transferQueue.completeTransfer(item.id);
               circuitBreaker.recordSuccess();
@@ -18011,13 +18019,20 @@ const App: React.FC = () => {
 
     if (files.length > 0) {
       // Issue #591: several picked files go out as one parallel batch.
-      const picked = files.map(filePath => ({
-        name: filePath.replace(/^.*[\\\/]/, ''),
-        sourcePath: filePath,
-        size: 0, // unknown here; the backend reads it from the disk
-        modified: null,
-        is_dir: false,
+      // The size and date a panel row would carry: without them the overwrite
+      // check cannot tell a partial (Resume) nor compare the two files. A file
+      // that cannot be read is left to its own upload to report.
+      const picked = await Promise.all(files.map(async filePath => {
+        const props = await invoke<{ size: number; modified: string | null }>('get_file_properties', { path: filePath }).catch(() => null);
+        return {
+          name: filePath.replace(/^.*[\\\/]/, ''),
+          sourcePath: filePath,
+          size: props?.size ?? 0,
+          modified: props?.modified ?? null,
+          is_dir: false,
+        };
       }));
+      if (stopCountRef.current !== stops) return;
       const { batch: pickedBatch } = splitForFileBatch(picked, fileBatchSessionFlags('upload'));
       if (pickedBatch.length > 0) {
         resetOverwriteSettings();
@@ -18110,8 +18125,8 @@ const App: React.FC = () => {
         // Check for overwrite
         const overwriteResult = await checkOverwrite(
           item.fileName,
-          0, // Size unknown from dialog
-          undefined, // Modified unknown from dialog
+          picked[i].size,
+          picked[i].modified ? new Date(picked[i].modified!) : undefined,
           false, // sourceIsRemote = false for upload
           remainingInQueue,
           destinationFiles,
@@ -18186,7 +18201,7 @@ const App: React.FC = () => {
             transferQueue.startTransfer(item.id);
           }
           try {
-            await uploadFile(item.filePath, item.fileName, false, undefined, true, undefined, remoteDir, 'throw', undefined, onQueuedDispatch, expectedGuiTarget);
+            await uploadFile(item.filePath, item.fileName, false, undefined, true, undefined, remoteDir, 'throw', undefined, onQueuedDispatch, expectedGuiTarget, overwriteResult.action === 'resume');
             if (attempt > 0) transferQueue.retryItem(item.id);
             transferQueue.completeTransfer(item.id);
             circuitBreaker.recordSuccess();

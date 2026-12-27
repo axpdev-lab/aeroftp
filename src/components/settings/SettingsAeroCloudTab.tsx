@@ -50,16 +50,21 @@ interface SettingsAeroCloudTabProps {
   /** Paused or disabled, with the transfers of the running cycle still ending.
    *  From the app, which listens all the time: this tab can open later. */
   stopping: boolean;
+  /** Whether this is the Microsoft Store package: on Windows only there do the
+   *  files get a sync icon in Explorer. False also while it is not known yet. */
+  storePackage?: boolean;
   onClose: () => void;
   onOpenCloudPanel?: () => void;
 }
 
 export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   stopping,
+  storePackage = false,
   onClose,
   onOpenCloudPanel,
 }) => {
   const t = useTranslation();
+  const onWindows = navigator.platform.startsWith('Win');
   const [config, setConfig] = useState<CloudConfig | null>(null);
   // The configuration as the backend last returned it: a save is merged
   // over the file against it, so a folder placed elsewhere since is kept.
@@ -458,83 +463,85 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       </div>
 
       {/* File Manager Badge Integration */}
-      <div className="pt-3 border-t border-gray-200 dark:border-gray-700 space-y-2">
-        <div className="flex items-center gap-2 text-sm font-medium text-sky-700 dark:text-sky-300">
-          <MonitorCheck size={14} />
-          {t('settings.fileManagerIntegration')}
-        </div>
-        {navigator.platform.startsWith('Win') ? (
-          <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.windowsBadgeDesc')}</p>
-        ) : (
-          <>
-            <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.linuxBadgeDesc')}</p>
-            <div className="flex gap-2">
-              <button
-                onClick={async () => {
-                  setBadgeFeedback(null);
-                  try {
-                    const result = await invoke<string>('install_shell_extension_cmd');
-                    setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
-                  } catch (e) {
-                    setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
-                  }
-                }}
-                className="flex-1 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded text-xs font-medium transition-colors flex items-center justify-center gap-1"
-              >
-                <CheckCircle2 size={12} />
-                {t('settings.installBadges')}
-              </button>
-              <button
-                onClick={async () => {
-                  setBadgeFeedback(null);
-                  try {
-                    const result = await invoke<string>('uninstall_shell_extension_cmd');
-                    setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
-                  } catch (e) {
-                    setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
-                  }
-                }}
-                className="py-1.5 px-3 bg-gray-200 hover:bg-gray-300 dark:bg-gray-600 dark:hover:bg-gray-500 text-gray-700 dark:text-gray-200 rounded text-xs font-medium transition-colors"
-              >
-                {t('settings.uninstallBadges')}
-              </button>
-            </div>
-            {badgeFeedback && (
-              <div className={`p-2.5 rounded-lg text-xs space-y-2 ${badgeFeedback.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                : 'bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-700 text-red-700 dark:text-red-300'
-              }`}>
-                <div className="flex items-start gap-2">
-                  {badgeFeedback.type === 'success'
-                    ? <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
-                    : <AlertCircle size={14} className="shrink-0 mt-0.5" />
-                  }
-                  <span className="leading-relaxed flex-1">{badgeFeedback.message}</span>
-                  <button onClick={() => setBadgeFeedback(null)} className="shrink-0 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 transition-colors">
-                    <X size={12} />
-                  </button>
-                </div>
-                {badgeFeedback.type === 'success' && (
-                  <button
-                    onClick={async () => {
-                      try {
-                        const result = await invoke<string>('restart_file_manager_cmd');
-                        setBadgeFeedback({ type: 'success', message: result, shownForMs: 5000 });
-                      } catch (e) {
-                        setBadgeFeedback({ type: 'error', message: String(e) });
-                      }
-                    }}
-                    className="w-full py-1.5 bg-sky-500 hover:bg-sky-600 text-white rounded text-xs font-medium transition-colors flex items-center justify-center gap-1.5"
-                  >
-                    <MonitorCheck size={12} />
-                    {t('settings.restartFileManager')}
-                  </button>
-                )}
+      {(!onWindows || storePackage) && (
+        <div className="pt-3 border-t border-gray-200 dark:border-gray-700 space-y-2">
+          <div className="flex items-center gap-2 text-sm font-medium text-sky-700 dark:text-sky-300">
+            <MonitorCheck size={14} />
+            {t('settings.fileManagerIntegration')}
+          </div>
+          {onWindows ? (
+            <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.windowsBadgeDesc')}</p>
+          ) : (
+            <>
+              <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.linuxBadgeDesc')}</p>
+              <div className="flex gap-2">
+                <button
+                  onClick={async () => {
+                    setBadgeFeedback(null);
+                    try {
+                      const result = await invoke<string>('install_shell_extension_cmd');
+                      setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
+                    } catch (e) {
+                      setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
+                    }
+                  }}
+                  className="flex-1 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded text-xs font-medium transition-colors flex items-center justify-center gap-1"
+                >
+                  <CheckCircle2 size={12} />
+                  {t('settings.installBadges')}
+                </button>
+                <button
+                  onClick={async () => {
+                    setBadgeFeedback(null);
+                    try {
+                      const result = await invoke<string>('uninstall_shell_extension_cmd');
+                      setBadgeFeedback({ type: 'success', message: result, shownForMs: 8000 });
+                    } catch (e) {
+                      setBadgeFeedback({ type: 'error', message: String(e), shownForMs: 8000 });
+                    }
+                  }}
+                  className="py-1.5 px-3 bg-gray-200 hover:bg-gray-300 dark:bg-gray-600 dark:hover:bg-gray-500 text-gray-700 dark:text-gray-200 rounded text-xs font-medium transition-colors"
+                >
+                  {t('settings.uninstallBadges')}
+                </button>
               </div>
-            )}
-          </>
-        )}
-      </div>
+              {badgeFeedback && (
+                <div className={`p-2.5 rounded-lg text-xs space-y-2 ${badgeFeedback.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-700 text-red-700 dark:text-red-300'
+                }`}>
+                  <div className="flex items-start gap-2">
+                    {badgeFeedback.type === 'success'
+                      ? <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                      : <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    }
+                    <span className="leading-relaxed flex-1">{badgeFeedback.message}</span>
+                    <button onClick={() => setBadgeFeedback(null)} className="shrink-0 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 transition-colors">
+                      <X size={12} />
+                    </button>
+                  </div>
+                  {badgeFeedback.type === 'success' && (
+                    <button
+                      onClick={async () => {
+                        try {
+                          const result = await invoke<string>('restart_file_manager_cmd');
+                          setBadgeFeedback({ type: 'success', message: result, shownForMs: 5000 });
+                        } catch (e) {
+                          setBadgeFeedback({ type: 'error', message: String(e) });
+                        }
+                      }}
+                      className="w-full py-1.5 bg-sky-500 hover:bg-sky-600 text-white rounded text-xs font-medium transition-colors flex items-center justify-center gap-1.5"
+                    >
+                      <MonitorCheck size={12} />
+                      {t('settings.restartFileManager')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Save Button */}
       <div className="pt-3 border-t border-gray-200 dark:border-gray-700 space-y-2">
