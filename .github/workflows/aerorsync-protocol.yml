@@ -93,15 +93,17 @@ jobs:
     # 30 was already the runtime: 24-27 minutes on 2026-10-21/22 with apt at
     # about one of them, so a slow mirror could only end as a job cancelled
     # without naming a step. The apt step now owns up to 13 minutes of its
-    # own: 27 + 12 = 39, and 45 keeps the job cap a backstop behind it.
-    timeout-minutes: 45
+    # own: 27 + 12 = 39. A cold cache, after a Cargo.lock update, took the
+    # whole 45 minutes it had, with every test passed (#1806, 2026-12-27). On
+    # main that also loses the cache this job saves, so the next is cold too.
+    timeout-minutes: 60
     steps:
       # Read by scripts/before-job-deadline.sh: the test steps stop 3
-      # minutes before this job's cap (45), so a hang fails its step with
+      # minutes before this job's cap (60), so a hang fails its step with
       # the log kept instead of the whole job being cancelled without one.
       # First, before the checkout: the deadline counts from the job's start.
       - name: Record the job deadline
-        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
