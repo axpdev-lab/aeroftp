@@ -225,15 +225,14 @@ const SFTP_SSH_CHANNEL_WINDOW: u32 = 8 * 1024 * 1024;
 /// measurable; over a faster one, a probe that set the same option from outside
 /// the process roughly halved one connection's time (2026-10-04, 300 MiB).
 fn sftp_ssh_client_config(timeout_secs: u64, preferred: Preferred) -> Config {
-    Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(timeout_secs * 2)),
-        keepalive_interval: Some(std::time::Duration::from_secs(15)), // Send keepalive every 15s
-        keepalive_max: 3, // Allow 3 missed keepalives before disconnect
-        preferred,
-        nodelay: true,
-        window_size: SFTP_SSH_CHANNEL_WINDOW,
-        ..Default::default()
-    }
+    let mut config = Config::default();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(timeout_secs * 2));
+    config.keepalive_interval = Some(std::time::Duration::from_secs(15)); // Send keepalive every 15s
+    config.keepalive_max = 3; // Allow 3 missed keepalives before disconnect
+    config.preferred = preferred;
+    config.nodelay = true;
+    config.window_size = SFTP_SSH_CHANNEL_WINDOW;
+    config
 }
 
 /// What russh-sftp 4 answers a request whose reply can no longer come: its
