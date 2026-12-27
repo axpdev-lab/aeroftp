@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Kitambulisho cha Ufunguo wa Ufikiaji cha AWS huanza na AKIA au ASIA na kina herufi 20",
             "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal",
             "launchFolderUnavailable": "Folda ya kiungo {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake.",
-            "tabFolderUnavailable": "Folda {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake."
+            "tabFolderUnavailable": "Folda {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake.",
+            "supportsServerVersion": "Inasaidia v{version}"
         },
         "connectUrl": {
             "title": "Unganisha kwa URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Katika toleo la Microsoft Store, uanzishaji wakati wa kuingia husimamiwa na kifurushi (StartupTask).",
             "autostartStoreDisabledByUser": "Uanzishaji wa AeroFTP umezimwa katika Windows. Uwashe katika Kidhibiti cha Kazi > Programu za kuanzisha, kisha ufungue Mipangilio tena.",
             "autostartStoreDisabledByPolicy": "Uanzishaji umezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
-            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi."
+            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi.",
+            "importFailed": "Uagizaji umeshindikana",
+            "keystorePartitionNotRestored": "Hifadhidata ya akaunti haikuweza kurejeshwa. Orodha ya seva kutoka kwenye nakala rudufu haikutumika."
         },
         "devtools": {
             "title": "AeroTools",

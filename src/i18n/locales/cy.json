@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Mae ID allwedd mynediad AWS yn dechrau gydag AKIA neu ASIA ac mae ganddo 20 nod",
             "fieldR2AccountId": "Mae ID cyfrif Cloudflare yn 32 nod hecsadegol",
             "launchFolderUnavailable": "Nid oedd modd agor ffolder y ddolen {folder}, felly dangosir {shown} yn lle hynny.",
-            "tabFolderUnavailable": "Nid oedd modd agor y ffolder {folder}, felly dangosir {shown} yn lle hynny."
+            "tabFolderUnavailable": "Nid oedd modd agor y ffolder {folder}, felly dangosir {shown} yn lle hynny.",
+            "supportsServerVersion": "Yn cefnogi v{version}"
         },
         "connectUrl": {
             "title": "Cysylltu ag URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Yn fersiwn Microsoft Store, mae'r pecyn yn rheoli cychwyn wrth fewngofnodi (StartupTask).",
             "autostartStoreDisabledByUser": "Mae cychwyn wedi'i ddiffodd ar gyfer AeroFTP yn Windows. Galluogwch ef yn Rheolwr Tasgau > Apiau cychwyn, yna ailagorwch y Gosodiadau.",
             "autostartStoreDisabledByPolicy": "Mae cychwyn wedi'i rwystro gan bolisi dyfais (polisi grŵp). Cysylltwch â'ch gweinyddwr.",
-            "fileAssociationIntegrationStore": "Mae mathau o ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yng Ngosodiadau > Apiau > Apiau rhagosodedig."
+            "fileAssociationIntegrationStore": "Mae mathau o ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yng Ngosodiadau > Apiau > Apiau rhagosodedig.",
+            "importFailed": "Methodd y mewnforio",
+            "keystorePartitionNotRestored": "Nid oedd modd adfer cronfa ddata'r cyfrifon. Ni ddefnyddiwyd y rhestr o weinyddion o'r copi wrth gefn."
         },
         "devtools": {
             "title": "AeroTools",

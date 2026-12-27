@@ -20356,7 +20356,7 @@ const App: React.FC = () => {
         } catch (err) {
           const message = String(err);
           notify.error(
-            'Import failed',
+            t('settings.importFailed'),
             message.includes('Invalid password') ? (t('settings.invalidPassword') || 'Invalid password') : message,
           );
           return;
@@ -20419,6 +20419,7 @@ const App: React.FC = () => {
             userPartitionsRekeyed?: number;
             userPartitionsUnreadable?: number;
             userPartitionsBackupPath?: string;
+            profileDecisionsError?: string;
             sqliteDbsFailed?: string[];
             sqliteDbsNotKept?: { name: string; detail: string }[];
             securityReset?: { name: string; keys: string[] }[];
@@ -20465,7 +20466,7 @@ const App: React.FC = () => {
         } catch (err) {
           const message = String(err);
           notify.error(
-            'Import failed',
+            t('settings.importFailed'),
             message.includes('Invalid password') || message.includes('decrypt')
               ? (t('settings.invalidPassword') || 'Invalid password')
               : message,

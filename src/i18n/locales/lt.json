@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS prieigos rakto ID prasideda AKIA arba ASIA ir turi 20 simbolių",
             "fieldR2AccountId": "Cloudflare paskyros ID turi 32 šešioliktainius simbolius",
             "launchFolderUnavailable": "Nuorodos aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}.",
-            "tabFolderUnavailable": "Aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}."
+            "tabFolderUnavailable": "Aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}.",
+            "supportsServerVersion": "Palaiko v{version}"
         },
         "connectUrl": {
             "title": "Prisijungti prie URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store versijoje paleidimą prisijungiant valdo paketas (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP paleidimas prisijungiant išjungtas sistemoje Windows. Įjunkite jį skiltyje Užduočių tvarkytuvė > Paleisties programėlės, tada vėl atidarykite Nustatymus.",
             "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio strategija (grupės strategija). Kreipkitės į administratorių.",
-            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite skiltyje Parametrai > Programėlės > Numatytosios programėlės."
+            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite skiltyje Parametrai > Programėlės > Numatytosios programėlės.",
+            "importFailed": "Importuoti nepavyko",
+            "keystorePartitionNotRestored": "Nepavyko atkurti paskyrų duomenų bazės. Serverių sąrašas iš atsarginės kopijos nebuvo pritaikytas."
         },
         "devtools": {
             "title": "AeroTools",

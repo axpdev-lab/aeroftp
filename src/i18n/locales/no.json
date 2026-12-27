@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "En AWS access key ID starter med AKIA eller ASIA og har 20 tegn",
             "fieldR2AccountId": "Cloudflare-konto-IDen har 32 heksadesimale tegn",
             "launchFolderUnavailable": "Lenkens mappe {folder} kunne ikke åpnes, så {shown} vises i stedet.",
-            "tabFolderUnavailable": "Mappen {folder} kunne ikke åpnes, så {shown} vises i stedet."
+            "tabFolderUnavailable": "Mappen {folder} kunne ikke åpnes, så {shown} vises i stedet.",
+            "supportsServerVersion": "Støtter v{version}"
         },
         "connectUrl": {
             "title": "Koble til URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "I Microsoft Store-versjonen håndteres oppstart av pakken (StartupTask).",
             "autostartStoreDisabledByUser": "Oppstart er slått av for AeroFTP i Windows. Aktiver det i Oppgavebehandling > Oppstartsapper, og åpne Innstillinger på nytt.",
             "autostartStoreDisabledByPolicy": "Oppstart er blokkert av en enhetspolicy (gruppepolicy). Kontakt administratoren.",
-            "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Innstillinger > Apper > Standardapper."
+            "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Innstillinger > Apper > Standardapper.",
+            "importFailed": "Importen mislyktes",
+            "keystorePartitionNotRestored": "Kontodatabasen kunne ikke gjenopprettes. Serverlisten fra sikkerhetskopien ble ikke tatt i bruk."
         },
         "devtools": {
             "title": "AeroTools",

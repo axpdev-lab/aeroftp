@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Ang AWS access key ID ay nagsisimula sa AKIA o ASIA at may 20 character",
             "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character",
             "launchFolderUnavailable": "Hindi mabuksan ang folder ng link na {folder}, kaya {shown} ang ipinapakita sa halip.",
-            "tabFolderUnavailable": "Hindi mabuksan ang folder na {folder}, kaya {shown} ang ipinapakita sa halip."
+            "tabFolderUnavailable": "Hindi mabuksan ang folder na {folder}, kaya {shown} ang ipinapakita sa halip.",
+            "supportsServerVersion": "Suportado: v{version}"
         },
         "connectUrl": {
             "title": "Kumonekta sa URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Sa Microsoft Store build, ang startup ay pinamamahalaan ng package (StartupTask).",
             "autostartStoreDisabledByUser": "Naka-off ang startup para sa AeroFTP sa Windows. I-on ito sa Tagapamahala ng Gawain > Mga startup app, pagkatapos buksang muli ang Mga Setting.",
             "autostartStoreDisabledByPolicy": "Naharang ang startup ng patakaran sa device (group policy). Makipag-ugnayan sa iyong administrator.",
-            "fileAssociationIntegrationStore": "Ang mga uri ng file ay nirerehistro ng Microsoft Store package; baguhin ang mga default sa Mga Setting > Mga app > Mga default na app."
+            "fileAssociationIntegrationStore": "Ang mga uri ng file ay nirerehistro ng Microsoft Store package; baguhin ang mga default sa Mga Setting > Mga app > Mga default na app.",
+            "importFailed": "Hindi na-import",
+            "keystorePartitionNotRestored": "Hindi maibalik ang database ng mga account. Hindi ginamit ang listahan ng mga server mula sa backup."
         },
         "devtools": {
             "title": "AeroTools",

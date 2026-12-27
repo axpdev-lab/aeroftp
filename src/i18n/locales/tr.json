@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Bir AWS access key ID AKIA veya ASIA ile başlar ve 20 karakterdir",
             "fieldR2AccountId": "Cloudflare hesap kimliği 32 onaltılık karakterdir",
             "launchFolderUnavailable": "Bağlantının klasörü {folder} açılamadı, bu yüzden bunun yerine {shown} gösteriliyor.",
-            "tabFolderUnavailable": "{folder} klasörü açılamadı, bu yüzden bunun yerine {shown} gösteriliyor."
+            "tabFolderUnavailable": "{folder} klasörü açılamadı, bu yüzden bunun yerine {shown} gösteriliyor.",
+            "supportsServerVersion": "v{version} destekli"
         },
         "connectUrl": {
             "title": "URL'ye bağlan",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store sürümünde başlatma, paket (StartupTask) tarafından yönetilir.",
             "autostartStoreDisabledByUser": "Windows'ta AeroFTP için başlatma kapalı. Görev Yöneticisi > Başlangıç uygulamaları bölümünden açın, sonra Ayarlar'ı yeniden açın.",
             "autostartStoreDisabledByPolicy": "Başlatma bir cihaz ilkesiyle (grup ilkesi) engellendi. Yöneticinizle iletişime geçin.",
-            "fileAssociationIntegrationStore": "Dosya türleri Microsoft Store paketi tarafından kaydedilir; varsayılanları Ayarlar > Uygulamalar > Varsayılan uygulamalar bölümünden değiştirin."
+            "fileAssociationIntegrationStore": "Dosya türleri Microsoft Store paketi tarafından kaydedilir; varsayılanları Ayarlar > Uygulamalar > Varsayılan uygulamalar bölümünden değiştirin.",
+            "importFailed": "İçe aktarma başarısız oldu",
+            "keystorePartitionNotRestored": "Hesap veritabanı geri yüklenemedi. Yedekteki sunucu listesi uygulanmadı."
         },
         "devtools": {
             "title": "AeroTools",

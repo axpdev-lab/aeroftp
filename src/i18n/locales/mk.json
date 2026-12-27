@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID почнува со AKIA или ASIA и има 20 знаци",
             "fieldR2AccountId": "Cloudflare ID на сметка има 32 хексадецимални знаци",
             "launchFolderUnavailable": "Папката на врската {folder} не можеше да се отвори, затоа се прикажува {shown}.",
-            "tabFolderUnavailable": "Папката {folder} не можеше да се отвори, затоа се прикажува {shown}."
+            "tabFolderUnavailable": "Папката {folder} не можеше да се отвори, затоа се прикажува {shown}.",
+            "supportsServerVersion": "Поддржува v{version}"
         },
         "connectUrl": {
             "title": "Поврзи се со URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Во верзијата од Microsoft Store, стартувањето го управува пакетот (StartupTask).",
             "autostartStoreDisabledByUser": "Стартувањето е исклучено за AeroFTP во Windows. Вклучете го во Менаџер на задачи > Стартни апликации, потоа отворете ги повторно Поставки.",
             "autostartStoreDisabledByPolicy": "Стартувањето е блокирано од политика на уредот (групна политика). Контактирајте го администраторот.",
-            "fileAssociationIntegrationStore": "Типовите датотеки се регистрирани од пакетот на Microsoft Store; сменете ги стандардните во Поставки > Апликации > Стандардни апликации."
+            "fileAssociationIntegrationStore": "Типовите датотеки се регистрирани од пакетот на Microsoft Store; сменете ги стандардните во Поставки > Апликации > Стандардни апликации.",
+            "importFailed": "Увозот не успеа",
+            "keystorePartitionNotRestored": "Базата на податоци за сметките не можеше да се врати. Списокот со сервери од резервната копија не беше применет."
         },
         "devtools": {
             "title": "AeroTools",

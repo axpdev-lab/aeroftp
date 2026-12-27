@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS sarbide-gakoaren IDa AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
             "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu",
             "launchFolderUnavailable": "Esteka honen karpeta ({folder}) ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
-            "tabFolderUnavailable": "{folder} karpeta ezin izan da ireki, beraz {shown} bistaratzen da horren ordez."
+            "tabFolderUnavailable": "{folder} karpeta ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
+            "supportsServerVersion": "v{version} onartzen du"
         },
         "connectUrl": {
             "title": "Konektatu URL batera",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store bertsioan, saioa hastean abiaraztea paketeak kudeatzen du (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Ataza-kudeatzailea > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
             "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
-            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean."
+            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean.",
+            "importFailed": "Inportazioak huts egin du",
+            "keystorePartitionNotRestored": "Ezin izan da kontuen datu-basea leheneratu. Ez da aplikatu babeskopiako zerbitzarien zerrenda."
         },
         "devtools": {
             "title": "AeroTools",

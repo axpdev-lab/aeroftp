@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "ID AWS pristupnog ključa počinje s AKIA ili ASIA i ima 20 znakova",
             "fieldR2AccountId": "Cloudflare ID računa ima 32 heksadecimalna znaka",
             "launchFolderUnavailable": "Mapu poveznice {folder} nije bilo moguće otvoriti, pa se umjesto nje prikazuje {shown}.",
-            "tabFolderUnavailable": "Mapu {folder} nije bilo moguće otvoriti, pa se umjesto nje prikazuje {shown}."
+            "tabFolderUnavailable": "Mapu {folder} nije bilo moguće otvoriti, pa se umjesto nje prikazuje {shown}.",
+            "supportsServerVersion": "Podržava v{version}"
         },
         "connectUrl": {
             "title": "Poveži se na URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "U verziji za Microsoft Store pokretanjem pri prijavi upravlja paket (StartupTask).",
             "autostartStoreDisabledByUser": "Pokretanje pri prijavi isključeno je za AeroFTP u sustavu Windows. Uključite ga u Upravitelj zadataka > Aplikacije za pokretanje, a zatim ponovno otvorite Postavke.",
             "autostartStoreDisabledByPolicy": "Pokretanje je blokirano pravilima uređaja (pravila grupe). Obratite se administratoru.",
-            "fileAssociationIntegrationStore": "Vrste datoteka registrira paket Microsoft Storea; zadane postavke promijenite u Postavke > Aplikacije > Zadane aplikacije."
+            "fileAssociationIntegrationStore": "Vrste datoteka registrira paket Microsoft Storea; zadane postavke promijenite u Postavke > Aplikacije > Zadane aplikacije.",
+            "importFailed": "Uvoz nije uspio",
+            "keystorePartitionNotRestored": "Bazu podataka računa nije bilo moguće vratiti. Popis poslužitelja iz sigurnosne kopije nije primijenjen."
         },
         "devtools": {
             "title": "AeroTools",

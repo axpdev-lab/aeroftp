@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID bắt đầu bằng AKIA hoặc ASIA và dài 20 ký tự",
             "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân",
             "launchFolderUnavailable": "Không thể mở thư mục của liên kết {folder}, nên {shown} được hiển thị thay thế.",
-            "tabFolderUnavailable": "Không thể mở thư mục {folder}, nên {shown} được hiển thị thay thế."
+            "tabFolderUnavailable": "Không thể mở thư mục {folder}, nên {shown} được hiển thị thay thế.",
+            "supportsServerVersion": "Hỗ trợ v{version}"
         },
         "connectUrl": {
             "title": "Kết nối tới URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Trong bản Microsoft Store, quá trình khởi động do gói (StartupTask) quản lý.",
             "autostartStoreDisabledByUser": "Khởi động đã bị tắt cho AeroFTP trong Windows. Bật trong Trình quản lý tác vụ > Ứng dụng khởi động, sau đó mở lại Cài đặt.",
             "autostartStoreDisabledByPolicy": "Khởi động bị chặn bởi chính sách thiết bị (chính sách nhóm). Hãy liên hệ quản trị viên của bạn.",
-            "fileAssociationIntegrationStore": "Các loại tệp được đăng ký bởi gói Microsoft Store; thay đổi mặc định trong Cài đặt > Ứng dụng > Ứng dụng mặc định."
+            "fileAssociationIntegrationStore": "Các loại tệp được đăng ký bởi gói Microsoft Store; thay đổi mặc định trong Cài đặt > Ứng dụng > Ứng dụng mặc định.",
+            "importFailed": "Nhập không thành công",
+            "keystorePartitionNotRestored": "Không thể khôi phục cơ sở dữ liệu tài khoản. Danh sách máy chủ từ bản sao lưu chưa được áp dụng."
         },
         "devtools": {
             "title": "AeroTools",

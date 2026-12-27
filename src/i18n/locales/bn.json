@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS অ্যাক্সেস কী আইডি AKIA বা ASIA দিয়ে শুরু হয় এবং 20 অক্ষরের হয়",
             "fieldR2AccountId": "Cloudflare অ্যাকাউন্ট আইডিতে 32টি হেক্সাডেসিমাল অক্ষর থাকে",
             "launchFolderUnavailable": "লিঙ্কের ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।",
-            "tabFolderUnavailable": "ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।"
+            "tabFolderUnavailable": "ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।",
+            "supportsServerVersion": "সমর্থিত v{version}"
         },
         "connectUrl": {
             "title": "URL-এ সংযোগ করুন",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store সংস্করণে স্বয়ংক্রিয়ভাবে চালু হওয়ার বিষয়টি প্যাকেজ নিয়ন্ত্রণ করে (StartupTask)।",
             "autostartStoreDisabledByUser": "Windows-এ AeroFTP-এর স্বয়ংক্রিয়ভাবে চালু হওয়া বন্ধ করা আছে। টাস্ক ম্যানেজার > স্টার্টআপ অ্যাপ থেকে এটি চালু করুন, তারপর সেটিংস আবার খুলুন।",
             "autostartStoreDisabledByPolicy": "ডিভাইস নীতি (গোষ্ঠী নীতি) স্বয়ংক্রিয়ভাবে চালু হওয়া অবরুদ্ধ করেছে। আপনার প্রশাসকের সাথে যোগাযোগ করুন।",
-            "fileAssociationIntegrationStore": "ফাইলের ধরনগুলি Microsoft Store প্যাকেজ নিবন্ধন করে; পূর্বনির্ধারিত অ্যাপ পরিবর্তন করতে সেটিংস > অ্যাপ > পূর্বনির্ধারিত অ্যাপ-এ যান।"
+            "fileAssociationIntegrationStore": "ফাইলের ধরনগুলি Microsoft Store প্যাকেজ নিবন্ধন করে; পূর্বনির্ধারিত অ্যাপ পরিবর্তন করতে সেটিংস > অ্যাপ > পূর্বনির্ধারিত অ্যাপ-এ যান।",
+            "importFailed": "আমদানি ব্যর্থ হয়েছে",
+            "keystorePartitionNotRestored": "অ্যাকাউন্টের ডেটাবেস পুনরুদ্ধার করা যায়নি। ব্যাকআপের সার্ভার তালিকা প্রয়োগ করা হয়নি।"
         },
         "devtools": {
             "title": "AeroTools",

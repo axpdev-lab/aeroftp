@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS մուտքի բանալու ID-ն սկսվում է AKIA կամ ASIA տառերով և ունի 20 նիշ",
             "fieldR2AccountId": "Cloudflare հաշվի ID-ն բաղկացած է 32 տասնվեցական նիշից",
             "launchFolderUnavailable": "Հղման թղթապանակը՝ {folder}, չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։",
-            "tabFolderUnavailable": "{folder} թղթապանակը չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։"
+            "tabFolderUnavailable": "{folder} թղթապանակը չհաջողվեց բացել, ուստի փոխարենը ցուցադրվում է {shown}։",
+            "supportsServerVersion": "Աջակցում է v{version}"
         },
         "connectUrl": {
             "title": "Միանալ URL-ով",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
             "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն խնդիրների կառավարիչը > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
             "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
-            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps (բացեք «Բացել կարգավորումները» կոճակով)։"
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps (բացեք «Բացել կարգավորումները» կոճակով)։",
+            "importFailed": "Ներմուծումը ձախողվեց",
+            "keystorePartitionNotRestored": "Չհաջողվեց վերականգնել հաշիվների տվյալների բազան։ Պահուստային պատճենի սերվերների ցանկը չի կիրառվել։"
         },
         "devtools": {
             "title": "AeroTools",

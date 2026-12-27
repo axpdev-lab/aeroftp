@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID dimulai dengan AKIA atau ASIA dan 20 karakter",
             "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal",
             "launchFolderUnavailable": "Folder tautan {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
-            "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya."
+            "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
+            "supportsServerVersion": "Mendukung v{version}"
         },
         "connectUrl": {
             "title": "Hubungkan ke URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Di build Microsoft Store, startup dikelola oleh paket (StartupTask).",
             "autostartStoreDisabledByUser": "Startup untuk AeroFTP dimatikan di Windows. Aktifkan di Pengelola Tugas > Aplikasi startup, lalu buka lagi Pengaturan.",
             "autostartStoreDisabledByPolicy": "Startup diblokir oleh kebijakan perangkat (kebijakan grup). Hubungi administrator Anda.",
-            "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Pengaturan > Aplikasi > Aplikasi default."
+            "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Pengaturan > Aplikasi > Aplikasi default.",
+            "importFailed": "Impor gagal",
+            "keystorePartitionNotRestored": "Basis data akun tidak dapat dipulihkan. Daftar server dari cadangan tidak diterapkan."
         },
         "devtools": {
             "title": "AeroTools",

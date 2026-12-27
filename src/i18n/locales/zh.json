@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID 以 AKIA 或 ASIA 开头，共 20 个字符",
             "fieldR2AccountId": "Cloudflare 账户 ID 为 32 个十六进制字符",
             "launchFolderUnavailable": "无法打开链接的文件夹 {folder}，因此改为显示 {shown}。",
-            "tabFolderUnavailable": "无法打开文件夹 {folder}，因此改为显示 {shown}。"
+            "tabFolderUnavailable": "无法打开文件夹 {folder}，因此改为显示 {shown}。",
+            "supportsServerVersion": "支持 v{version}"
         },
         "connectUrl": {
             "title": "连接到 URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "在 Microsoft Store 版本中，启动由包 (StartupTask) 管理。",
             "autostartStoreDisabledByUser": "Windows 中已关闭 AeroFTP 的启动。请在 任务管理器 > 启动应用 中启用，然后重新打开设置。",
             "autostartStoreDisabledByPolicy": "启动已被设备策略（组策略）阻止。请联系您的管理员。",
-            "fileAssociationIntegrationStore": "文件类型由 Microsoft Store 包注册；请在 设置 > 应用 > 默认应用 中更改默认设置。"
+            "fileAssociationIntegrationStore": "文件类型由 Microsoft Store 包注册；请在 设置 > 应用 > 默认应用 中更改默认设置。",
+            "importFailed": "导入失败",
+            "keystorePartitionNotRestored": "无法恢复账户数据库。未应用备份中的服务器列表。"
         },
         "devtools": {
             "title": "AeroTools",

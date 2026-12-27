@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID는 AKIA 또는 ASIA로 시작하며 20자입니다",
             "fieldR2AccountId": "Cloudflare 계정 ID는 32자리 16진수입니다",
             "launchFolderUnavailable": "링크의 폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다.",
-            "tabFolderUnavailable": "폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다."
+            "tabFolderUnavailable": "폴더 {folder}을(를) 열 수 없어 대신 {shown}을(를) 표시합니다.",
+            "supportsServerVersion": "v{version} 지원"
         },
         "connectUrl": {
             "title": "URL에 연결",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store 버전에서는 시작을 패키지(StartupTask)가 관리합니다.",
             "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. 작업 관리자 > 시작 앱에서 켠 후 설정을 다시 여세요.",
             "autostartStoreDisabledByPolicy": "장치 정책(그룹 정책)으로 인해 시작이 차단되었습니다. 관리자에게 문의하세요.",
-            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. 설정 > 앱 > 기본 앱에서 기본값을 변경하세요."
+            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. 설정 > 앱 > 기본 앱에서 기본값을 변경하세요.",
+            "importFailed": "가져오기 실패",
+            "keystorePartitionNotRestored": "계정 데이터베이스를 복원할 수 없습니다. 백업의 서버 목록이 적용되지 않았습니다."
         },
         "devtools": {
             "title": "AeroTools",

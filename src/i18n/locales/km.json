@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID ចាប់ផ្តើមដោយ AKIA ឬ ASIA និងមាន 20 តួអក្សរ",
             "fieldR2AccountId": "លេខសម្គាល់គណនី Cloudflare មាន 32 តួអក្សរគោលដប់ប្រាំមួយ",
             "launchFolderUnavailable": "មិនអាចបើកថតរបស់តំណ {folder} បានទេ ដូច្នេះបង្ហាញ {shown} ជំនួសវិញ។",
-            "tabFolderUnavailable": "មិនអាចបើកថត {folder} បានទេ ដូច្នេះបង្ហាញ {shown} ជំនួសវិញ។"
+            "tabFolderUnavailable": "មិនអាចបើកថត {folder} បានទេ ដូច្នេះបង្ហាញ {shown} ជំនួសវិញ។",
+            "supportsServerVersion": "គាំទ្រ v{version}"
         },
         "connectUrl": {
             "title": "ភ្ជាប់ទៅ URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "នៅក្នុងកំណែ Microsoft Store ការចាប់ផ្តើមត្រូវបានគ្រប់គ្រងដោយកញ្ចប់ (StartupTask)។",
             "autostartStoreDisabledByUser": "ការចាប់ផ្តើមត្រូវបានបិទសម្រាប់ AeroFTP នៅក្នុង Windows។ បើកវានៅក្នុង កម្មវិធីគ្រប់គ្រងភារកិច្ច > កម្មវិធីចាប់ផ្តើម បន្ទាប់មកបើកការកំណត់ម្តងទៀត។",
             "autostartStoreDisabledByPolicy": "ការចាប់ផ្តើមត្រូវបានទប់ស្កាត់ដោយគោលការណ៍ឧបករណ៍ (គោលការណ៍ក្រុម)។ ទាក់ទងអ្នកគ្រប់គ្រងរបស់អ្នក។",
-            "fileAssociationIntegrationStore": "ប្រភេទឯកសារត្រូវបានចុះបញ្ជីដោយកញ្ចប់ Microsoft Store; ប្តូរលំនាំដើមនៅក្នុង ការកំណត់ > កម្មវិធី > កម្មវិធីលំនាំដើម។"
+            "fileAssociationIntegrationStore": "ប្រភេទឯកសារត្រូវបានចុះបញ្ជីដោយកញ្ចប់ Microsoft Store; ប្តូរលំនាំដើមនៅក្នុង ការកំណត់ > កម្មវិធី > កម្មវិធីលំនាំដើម។",
+            "importFailed": "ការនាំចូលបានបរាជ័យ",
+            "keystorePartitionNotRestored": "មិនអាចស្ដារមូលដ្ឋានទិន្នន័យគណនីបានទេ។ បញ្ជីម៉ាស៊ីនមេពីច្បាប់ចម្លងបម្រុងមិនត្រូវបានអនុវត្តទេ។"
         },
         "devtools": {
             "title": "AeroTools",

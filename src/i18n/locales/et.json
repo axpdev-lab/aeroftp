@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS access key ID algab AKIA või ASIA ja on 20 tähemärki pikk",
             "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki",
             "launchFolderUnavailable": "Lingi kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}.",
-            "tabFolderUnavailable": "Kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}."
+            "tabFolderUnavailable": "Kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}.",
+            "supportsServerVersion": "Toetab v{version}"
         },
         "connectUrl": {
             "title": "Ühenda URL-iga",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store'i versioonis haldab käivitust pakett (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP käivitus on Windowsis keelatud. Lubage see Tegumihaldur > Käivitusrakendused, seejärel avage Seaded uuesti.",
             "autostartStoreDisabledByPolicy": "Käivitus on seadme poliitikaga (rühmapoliitikaga) blokeeritud. Võtke ühendust administraatoriga.",
-            "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Seaded > Rakendused > Vaikerakendused."
+            "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Seaded > Rakendused > Vaikerakendused.",
+            "importFailed": "Import nurjus",
+            "keystorePartitionNotRestored": "Kontode andmebaasi ei saanud taastada. Varukoopias olevat serverite loendit ei rakendatud."
         },
         "devtools": {
             "title": "AeroTools",

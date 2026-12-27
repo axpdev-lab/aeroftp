@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "ID приступног кључа за AWS почиње са AKIA или ASIA и има 20 знакова",
             "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака",
             "launchFolderUnavailable": "Фасцикла везе {folder} није могла да се отвори, па се уместо ње приказује {shown}.",
-            "tabFolderUnavailable": "Фасцикла {folder} није могла да се отвори, па се уместо ње приказује {shown}."
+            "tabFolderUnavailable": "Фасцикла {folder} није могла да се отвори, па се уместо ње приказује {shown}.",
+            "supportsServerVersion": "Подржава v{version}"
         },
         "connectUrl": {
             "title": "Повежи се на URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "У верзији за Microsoft Store покретањем при пријављивању управља пакет (StartupTask).",
             "autostartStoreDisabledByUser": "Покретање при пријављивању је искључено за AeroFTP у Windows-у. Укључите га у Menadžer zadataka > Aplikacije pri pokretanju, а затим поново отворите Postavke.",
             "autostartStoreDisabledByPolicy": "Покретање је блокирано смерницама уређаја (групне смернице). Обратите се администратору.",
-            "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Postavke > Aplikacije > Podrazumevane aplikacije."
+            "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Postavke > Aplikacije > Podrazumevane aplikacije.",
+            "importFailed": "Увоз није успео",
+            "keystorePartitionNotRestored": "Није могуће вратити базу података налога. Списак сервера из резервне копије није примењен."
         },
         "devtools": {
             "title": "AeroTools",

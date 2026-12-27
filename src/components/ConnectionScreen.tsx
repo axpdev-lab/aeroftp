@@ -65,6 +65,7 @@ import { isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
 import { resolvePresetText } from '../providers/presetText';
+import { supportedServerVersion } from '../providers/serverVersions';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { getMegaConnectionMode, normalizeMegaOptions } from '../utils/providerConnectionMeta';
 import { canonicalOptionsForEdit } from '../utils/profileSecurity';
@@ -4070,7 +4071,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         const docsUrl = getProviderDocsUrl(modeHeader?.providerId || selectedProviderId || pid, protocol)
             || headerProv?.helpUrl
             || PROVIDER_DOCS_INDEX;
-        return { LogoComponent, providerName, shortDesc, cardDesc, showCardBadge, docsUrl };
+        return { LogoComponent, providerName, shortDesc, cardDesc, showCardBadge, docsUrl, serverVersion: supportedServerVersion(logoId) };
     })();
 
     return (
@@ -4122,6 +4123,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             </span>
                                             {LogoComponent && <LogoComponent size={20} />}
                                             <span className="font-medium">{providerName}</span>
+                                            {qcHeader.serverVersion && (
+                                                <span className="inline-flex items-center gap-1 rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-medium text-green-700 dark:bg-green-900/40 dark:text-green-300">
+                                                    <Check size={10} />
+                                                    {t('connection.supportsServerVersion', { version: qcHeader.serverVersion })}
+                                                </span>
+                                            )}
                                         </div>
                                         {qcHeader.shortDesc && (
                                             <span className="text-[11px] text-gray-400 dark:text-gray-500 max-w-md text-right leading-tight">{qcHeader.shortDesc}</span>

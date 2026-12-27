@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS piekļuves atslēgas ID sākas ar AKIA vai ASIA un ir 20 rakstzīmes",
             "fieldR2AccountId": "Cloudflare konta ID ir 32 heksadecimālas rakstzīmes",
             "launchFolderUnavailable": "Saites mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}.",
-            "tabFolderUnavailable": "Mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}."
+            "tabFolderUnavailable": "Mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}.",
+            "supportsServerVersion": "Atbalsta v{version}"
         },
         "connectUrl": {
             "title": "Izveidot savienojumu ar URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store versijā palaišanu pārvalda pakotne (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP palaišana Windows ir izslēgta. Iespējojiet to Uzdevumu pārvaldnieks > Startēšanas lietotnes, pēc tam vēlreiz atveriet Iestatījumi.",
             "autostartStoreDisabledByPolicy": "Palaišana ir bloķēta ar ierīces politiku (grupas politiku). Sazinieties ar administratoru.",
-            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Iestatījumi > Lietotnes > Noklusējuma lietotnes."
+            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Iestatījumi > Lietotnes > Noklusējuma lietotnes.",
+            "importFailed": "Importēšana neizdevās",
+            "keystorePartitionNotRestored": "Neizdevās atjaunot kontu datubāzi. Serveru saraksts no dublējumkopijas netika lietots."
         },
         "devtools": {
             "title": "AeroTools",

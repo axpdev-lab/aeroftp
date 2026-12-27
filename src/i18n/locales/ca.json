@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Un access key ID d'AWS comença per AKIA o ASIA i té 20 caràcters",
             "fieldR2AccountId": "L'ID de compte de Cloudflare té 32 caràcters hexadecimals",
             "launchFolderUnavailable": "No s'ha pogut obrir la carpeta de l'enllaç {folder}, per això es mostra {shown}.",
-            "tabFolderUnavailable": "No s'ha pogut obrir la carpeta {folder}, per això es mostra {shown}."
+            "tabFolderUnavailable": "No s'ha pogut obrir la carpeta {folder}, per això es mostra {shown}.",
+            "supportsServerVersion": "Admet v{version}"
         },
         "connectUrl": {
             "title": "Connecta't a una URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "A la versió de Microsoft Store, l'inici automàtic el gestiona el paquet (StartupTask).",
             "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Gestor de tasques > Aplicacions d'inici i després torneu a obrir Configuració.",
             "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
-            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades."
+            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades.",
+            "importFailed": "Ha fallat la importació",
+            "keystorePartitionNotRestored": "No s'ha pogut restaurar la base de dades dels comptes. No s'ha aplicat la llista de servidors de la còpia de seguretat."
         },
         "devtools": {
             "title": "AeroTools",

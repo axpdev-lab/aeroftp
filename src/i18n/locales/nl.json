@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "Een AWS access key ID begint met AKIA of ASIA en heeft 20 tekens",
             "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens",
             "launchFolderUnavailable": "De map van de link {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
-            "tabFolderUnavailable": "De map {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond."
+            "tabFolderUnavailable": "De map {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
+            "supportsServerVersion": "Ondersteunt v{version}"
         },
         "connectUrl": {
             "title": "Verbinden met URL",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "In de Microsoft Store-versie wordt het opstarten beheerd door het pakket (StartupTask).",
             "autostartStoreDisabledByUser": "Opstarten is uitgeschakeld voor AeroFTP in Windows. Schakel het in via Taakbeheer > Opstart-apps en open Instellingen daarna opnieuw.",
             "autostartStoreDisabledByPolicy": "Opstarten wordt geblokkeerd door een apparaatbeleid (groepsbeleid). Neem contact op met uw beheerder.",
-            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps."
+            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps.",
+            "importFailed": "Importeren mislukt",
+            "keystorePartitionNotRestored": "De accountdatabase kon niet worden hersteld. De serverlijst uit de back-up is niet toegepast."
         },
         "devtools": {
             "title": "AeroTools",

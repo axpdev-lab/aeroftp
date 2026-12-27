@@ -376,7 +376,8 @@
             "fieldAwsAccessKeyId": "AWS წვდომის გასაღების ID იწყება AKIA-ით ან ASIA-ით და შედგება 20 სიმბოლოსგან",
             "fieldR2AccountId": "Cloudflare-ის ანგარიშის ID შედგება 32 თექვსმეტობითი სიმბოლოსგან",
             "launchFolderUnavailable": "ბმულის საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
-            "tabFolderUnavailable": "საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}."
+            "tabFolderUnavailable": "საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
+            "supportsServerVersion": "უჭერს მხარს v{version}"
         },
         "connectUrl": {
             "title": "URL-ით დაკავშირება",
@@ -1339,7 +1340,9 @@
             "autostartStoreDesc": "Microsoft Store-ის ვერსიაში ავტომატურ გაშვებას მართავს პაკეტი (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის Task Manager > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
             "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
-            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps (გახსენით ღილაკით «პარამეტრების გახსნა»)."
+            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps (გახსენით ღილაკით «პარამეტრების გახსნა»).",
+            "importFailed": "იმპორტი ვერ მოხერხდა",
+            "keystorePartitionNotRestored": "ანგარიშების მონაცემთა ბაზის აღდგენა ვერ მოხერხდა. სარეზერვო ასლიდან სერვერების სია არ გამოყენებულა."
         },
         "devtools": {
             "title": "AeroTools",
