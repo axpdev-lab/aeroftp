@@ -44344,7 +44344,7 @@ pub fn run() {
                 let tray_available = TRAY_AVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
                 // Only hide to tray if a tray actually exists. On distros without
                 // libappindicator (#362) the tray is skipped, so hiding here would
-                // strand the window with no way to bring it back: close normally.
+                // strand the window with no way to bring it back: request Quit instead.
                 if (cloud_config.enabled || close_to_tray) && tray_available {
                     let reason = if close_to_tray {
                         "close-to-tray setting"
@@ -44355,20 +44355,11 @@ pub fn run() {
                     let _ = window.hide();
                     api.prevent_close();
                 } else {
-                    // P1-5: Cleanup Cloud Filter root registrations on app exit
-                    #[cfg(windows)]
-                    {
-                        if crate::windows_packaging::is_packaged() {
-                            if let Err(e) =
-                                crate::cloud_filter_packaged::disconnect_all_packaged_roots()
-                            {
-                                warn!("Cloud Filter packaged disconnect on exit: {}", e);
-                            }
-                        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
-                            warn!("Cloud Filter cleanup on exit: {}", e);
-                        }
-                    }
-                    info!("Window close requested, AeroCloud not enabled, exiting");
+                    // Keep the webview alive for the same guards as menu Quit.
+                    // Cloud Filter cleanup belongs to finish_exit_on_main_thread.
+                    // app.exit sends ExitRequested, not another window close.
+                    api.prevent_close();
+                    exit_app(window.app_handle());
                 }
             }
         })
