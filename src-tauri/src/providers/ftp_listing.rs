@@ -442,7 +442,8 @@ struct AccountRows {
     /// latest one last.
     folders: BTreeMap<String, Vec<(Weak<()>, UnreadRows)>>,
     /// A folder as it was asked for, and as the server named it once entered
-    /// (`/www` is `/public_html`).
+    /// (`/www` is `/public_html`). The folder it is in is written under its
+    /// own server name, so a link that leads elsewhere now takes one entry.
     aliases: BTreeMap<String, String>,
     /// How many listings were recorded: the place of the next one.
     listed: u64,
@@ -477,22 +478,60 @@ fn within<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
 }
 
 impl AccountRows {
-    /// The key of `path`, under the name the server gives its folder.
+    /// The key of `path`, under the name the server gives its folder. One name
+    /// may lead to another (`/www/sub`, `/public_html/sub`, `/storage`).
     fn key(&self, path: &str) -> String {
-        let path = crate::sync_core::walk_path_key(path);
-        let alias = self
-            .aliases
-            .iter()
-            .filter(|(asked, named)| {
-                within(&path, asked).is_some() && within(&path, named).is_none()
-            })
-            .max_by_key(|(asked, _)| asked.len());
-        match alias {
-            Some((asked, named)) => crate::sync_core::walk_path_key(&format!(
+        let mut path = crate::sync_core::walk_path_key(path);
+        // As many links as a server follows: two entries recorded at different
+        // times may lead to each other.
+        for _ in 0..40 {
+            let alias = self
+                .aliases
+                .iter()
+                .filter(|(asked, named)| {
+                    within(&path, asked).is_some() && within(&path, named).is_none()
+                })
+                .max_by_key(|(asked, _)| asked.len());
+            let Some((asked, named)) = alias else {
+                break;
+            };
+            path = crate::sync_core::walk_path_key(&format!(
                 "{named}/{}",
                 within(&path, asked).unwrap_or_default()
-            )),
-            None => path,
+            ));
+        }
+        path
+    }
+
+    /// The key of the entry `path` itself: its folder is resolved, its own name
+    /// is not, since it may be a link that leads elsewhere now.
+    fn entry_key(&self, path: &str) -> String {
+        let path = crate::sync_core::walk_path_key(path);
+        let (parent, name) = path.rsplit_once('/').unwrap_or_default();
+        crate::sync_core::walk_path_key(&format!("{}/{name}", self.key(parent)))
+    }
+
+    /// The folder `from` is `to` now: what is recorded in it goes along, the
+    /// links it holds and the ones that lead there too.
+    fn move_folder(&mut self, from: &str, to: &str) {
+        let moved = |path: &str| match within(path, from) {
+            Some(rest) => crate::sync_core::walk_path_key(&format!("{to}/{rest}")),
+            None => path.to_string(),
+        };
+        self.aliases = std::mem::take(&mut self.aliases)
+            .into_iter()
+            .map(|(asked, named)| (moved(&asked), moved(&named)))
+            .collect();
+        self.rekey(moved);
+    }
+
+    /// Record every folder under `key` of its name, in the order they were
+    /// listed.
+    fn rekey(&mut self, key: impl Fn(&str) -> String) {
+        for (folder, known) in std::mem::take(&mut self.folders) {
+            let listings = self.folders.entry(key(&folder)).or_default();
+            listings.extend(known);
+            listings.sort_by_key(|(_, unread)| unread.at);
         }
     }
 
@@ -594,31 +633,60 @@ pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
         return;
     }
     let account = all.entry(account.to_string()).or_default();
-    account.aliases.remove(&asked);
-    // Below a folder with two names (`/www/sub`), the listing may be kept under
-    // the other one (`/public_html/sub`): both name the folder entered. Only the
-    // parent is resolved: the folder's own name may have led elsewhere before.
-    let (parent, name) = asked.rsplit_once('/').unwrap_or_default();
-    let resolved = crate::sync_core::walk_path_key(&format!("{}/{name}", account.key(parent)));
-    let mut moved = Vec::new();
-    for name in [resolved, asked] {
-        moved.extend(account.below(&name));
-        moved.push(name.clone());
-        if name != named {
-            account.aliases.insert(name, named.clone());
-        }
-    }
-    // What was listed before under the name asked for moves with it.
-    for folder in moved {
-        let key = account.key(&folder);
-        if key != folder {
-            if let Some(known) = account.folders.remove(&folder) {
-                let listings = account.folders.entry(key).or_default();
-                listings.extend(known);
-                listings.sort_by_key(|(_, unread)| unread.at);
+    let asked = account.entry_key(&asked);
+    let led_elsewhere = account.aliases.remove(&asked).is_some();
+    // The server says `named` is the folder's own name: a link once recorded
+    // there, or above it, is gone.
+    account
+        .aliases
+        .retain(|link, _| within(&named, link).is_none());
+    if asked != named {
+        // What was recorded in it before it was known for a link moves with it.
+        if !led_elsewhere && asked != "/" {
+            let below: Vec<String> = account
+                .aliases
+                .keys()
+                .filter(|link| within(link, &asked).is_some())
+                .cloned()
+                .collect();
+            for link in below {
+                if let Some(target) = account.aliases.remove(&link) {
+                    let rest = within(&link, &asked).unwrap_or_default();
+                    let link = crate::sync_core::walk_path_key(&format!("{named}/{rest}"));
+                    account.aliases.entry(link).or_insert(target);
+                }
             }
         }
+        account.aliases.insert(asked, named);
     }
+    let aliases = std::mem::take(&mut account.aliases);
+    let names = AccountRows {
+        aliases,
+        ..AccountRows::default()
+    };
+    account.rekey(|folder| names.key(folder));
+    account.aliases = names.aliases;
+}
+
+/// The server renamed `from` to `to`, which was free: the rows read in a folder
+/// go with it.
+pub(crate) fn note_renamed(account: &str, from: &str, to: &str) {
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(account) = all.get_mut(account) else {
+        return;
+    };
+    let (from, to) = (account.entry_key(from), account.entry_key(to));
+    if from == to {
+        return;
+    }
+    // What was there under the new name before is gone.
+    account
+        .aliases
+        .retain(|link, _| within(link, &to).is_none());
+    account
+        .folders
+        .retain(|folder, _| within(folder, &to).is_none());
+    account.move_folder(&from, &to);
 }
 
 /// The server removed `folder`, which it does only when it is empty: no row
@@ -1274,6 +1342,32 @@ mod tests {
     /// A folder entered as `/www` that the server calls `/public_html` is one
     /// folder, whichever name the listing and the upload use.
     #[test]
+    fn a_renamed_folder_takes_its_unread_rows_along() {
+        const ACCOUNT: &str = "renamed@example.test:21";
+        let session = ListingSession::default();
+        let note = |folder: &str, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), folder);
+            note_unread_rows(ACCOUNT, &session, folder, &listing);
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        note("/old", &["broken lost.txt"]);
+        note("/old/sub", &["broken deep.txt"]);
+        note("/new", &["broken before.txt"]);
+        note_folder_name(ACCOUNT, "/link", "/old");
+        note_renamed(ACCOUNT, "/old", "/new");
+        assert!(held("/new/lost.txt") && held("/new/sub/deep.txt"));
+        assert!(!held("/old/lost.txt") && !held("/old/sub/deep.txt"));
+        assert!(!held("/new/before.txt"), "the folder there before is gone");
+        assert!(!held("/newer/lost.txt"));
+
+        // Renaming a link moves the link, not the folder it leads to.
+        note_folder_name(ACCOUNT, "/shortcut", "/new");
+        note_renamed(ACCOUNT, "/shortcut", "/other");
+        assert!(held("/other/lost.txt") && held("/new/lost.txt"));
+        assert!(!held("/shortcut/lost.txt"));
+    }
+
+    #[test]
     fn a_folder_with_two_names_is_one_in_the_record() {
         const ACCOUNT: &str = "two-names@example.test:21";
         let session = ListingSession::default();
@@ -1303,6 +1397,37 @@ mod tests {
         note_folder_name(ACCOUNT, "/www", "/new");
         note("/new", &["broken fresh.txt"]);
         assert!(held("/www/fresh.txt") && !held("/public_html/fresh.txt"));
+        // A link in the folder the first one led to is not in the new one.
+        note("/new/link", &["broken lost.txt"]);
+        assert!(held("/www/link/lost.txt"));
+
+        // The link inside is known under the other name first, or before the
+        // one above it.
+        for (first, second) in [
+            (("/w1", "/p1"), ("/p1/sub", "/s1")),
+            (("/w1/sub", "/s1"), ("/w1", "/p1")),
+        ] {
+            let of = |path: &str, case: &str| path.replace('1', case);
+            let case = if first.0 == "/w1" { "2" } else { "3" };
+            for (asked, named) in [first, second] {
+                note_folder_name(ACCOUNT, &of(asked, case), &of(named, case));
+            }
+            note(&of("/s1", case), &["broken lost.txt"]);
+            for folder in ["/w1/sub", "/p1/sub", "/s1"] {
+                let path = of(&format!("{folder}/lost.txt"), case);
+                assert!(held(&path), "{path}");
+            }
+            // The outer link leads elsewhere: the inner one was in the old folder.
+            note_folder_name(ACCOUNT, &of("/w1", case), &of("/n1", case));
+            note(&of("/n1/sub", case), &["broken fresh.txt"]);
+            assert!(held(&of("/w1/sub/fresh.txt", case)));
+            assert!(held(&of("/p1/sub/lost.txt", case)));
+        }
+
+        // Two entries that lead to each other end.
+        note_folder_name(ACCOUNT, "/n9/x", "/q9/x");
+        note_folder_name(ACCOUNT, "/q9", "/n9");
+        assert!(!held("/q9/x/free.txt"));
 
         // Both names listed before they are known for one: the later one counts.
         for (asked, named) in [("/a1", "/b1"), ("/b2", "/a2")] {

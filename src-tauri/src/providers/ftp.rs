@@ -1291,6 +1291,11 @@ impl FtpProvider {
             .rename(from, to)
             .await
             .map_err(|e| Self::rename_refusal(to, e))?;
+        super::ftp_listing::note_renamed(
+            &self.rows_account(),
+            &self.rows_path(from),
+            &self.rows_path(to),
+        );
         Ok(())
     }
 
@@ -13502,6 +13507,8 @@ pub(crate) mod walk_scope_tests {
                         .push(format!("{cmd} {}", resolve(&cwd, &argument)));
                     "250 Done\r\n".to_string()
                 }
+                "RNFR" => "350 Ready for RNTO\r\n".to_string(),
+                "RNTO" => "250 Renamed\r\n".to_string(),
                 "PASV" => {
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let port = listener.local_addr().unwrap().port();
@@ -13762,6 +13769,26 @@ pub(crate) mod walk_scope_tests {
             "{refused:?}"
         );
         assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A renamed folder keeps the files its listing could not show.
+    #[tokio::test]
+    async fn an_unread_row_follows_a_renamed_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) =
+            provider_on_tree(&[("/", &["old/"]), ("/old", &["a.txt\r\nd broken lost.txt"])]).await;
+        assert!(provider.list_with_gaps("/old").await.unwrap().1);
+        provider.rename("/old", "/new").await.unwrap();
+        let refused = provider.upload(local, "/new/lost.txt", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        provider.upload(local, "/new/free.txt", None).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["STOR /new/free.txt"]);
     }
 
     /// A folder removed and made again holds none of the rows read before.
