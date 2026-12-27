@@ -11,7 +11,7 @@ import { PortableIsolationBanner } from './PortableIsolationBanner';
 // CommandPalette removed: search is redundant with filter chips
 import { ConnectionScreen } from '../ConnectionScreen';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
-import type { GuardKind } from '../../hooks/useGuardedClose';
+import type { FormsGuard } from './formDraft';
 import { useFormTabClose } from './useFormTabClose';
 import { ExportImportDialog } from '../ExportImportDialog';
 import { getTotalServiceCount } from './discoverData';
@@ -99,7 +99,7 @@ export interface IntroHubProps {
     /** Puts the live session tab aside before a connect replaces its backend. */
     onParkActiveSession?: () => void;
     /** Receives how to ask whether an open form tab has unsaved changes. */
-    formsGuardRef?: React.MutableRefObject<() => GuardKind | null>;
+    formsGuardRef?: React.MutableRefObject<FormsGuard>;
 }
 
 function generateTabId(): string {
@@ -342,8 +342,8 @@ export function IntroHub(props: IntroHubProps) {
     const { formsGuardRef } = props;
     useEffect(() => {
         if (!formsGuardRef) return;
-        formsGuardRef.current = () => {
-            const guards = formTabIds.map(id => draftOf(id).guard());
+        formsGuardRef.current = include => {
+            const guards = formTabIds.map(id => draftOf(id).guard(include));
             return guards.includes('dirty') ? 'dirty' : guards.includes('busy') ? 'busy' : null;
         };
         return () => { formsGuardRef.current = () => null; };

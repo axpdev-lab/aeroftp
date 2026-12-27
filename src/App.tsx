@@ -599,6 +599,7 @@ import { usePreview } from './hooks/usePreview';
 import { useOverwriteCheck } from './hooks/useOverwriteCheck';
 import { useDragAndDrop, type RemoteDragTarget } from './hooks/useDragAndDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import type { FormsGuard } from './components/IntroHub/formDraft';
 import { isLockScreenShown, type GuardKind } from './hooks/useGuardedClose';
 import { useTransferEvents, TRANSFER_EVENT_BRIDGE, pushPendingFileEntry, removePendingFileEntry } from './hooks/useTransferEvents';
 import type { BatchProgressSnapshot } from './hooks/useTransferEvents';
@@ -1383,7 +1384,7 @@ const App: React.FC = () => {
   const aeroSyncBusyRef = useRef(false);
   const devToolsDirtyRef = useRef(false);
   /** Whether a server form in its tab has unsaved changes: IntroHub answers. */
-  const formsGuardRef = useRef<() => GuardKind | null>(() => null);
+  const formsGuardRef = useRef<FormsGuard>(() => null);
   const handleAeroSyncBusyChange = useCallback((busy: boolean) => {
     aeroSyncBusyRef.current = busy;
     setAeroSyncBusy(busy);
@@ -3320,6 +3321,7 @@ const App: React.FC = () => {
   const quitPendingRef = useRef(false);
   const [quitPending, setQuitPending] = useState(false);
 
+  const quitLocked = useLatestCallback(() => windowLocked);
   const handleQuit = useLatestCallback(async () => {
     if (quitPendingRef.current) return;
     const refuseQuit = (title: string) => {
@@ -3378,6 +3380,38 @@ const App: React.FC = () => {
     let prepared = false;
     let quitCommitted = false;
     try {
+      const discarded = new Set<symbol>();
+      const remainingRefusal = () => {
+        const kind = formsGuardRef.current(revision => !discarded.has(revision));
+        return refusalTitle() ?? (kind ? t(kind === 'busy' ? 'modalGuard.busyTitle' : 'modalGuard.dirtyTitle') : null);
+      };
+      if (formsGuardRef.current()) {
+        // A tray quit must not wait on a hidden dialog. Re-read lock and
+        // editor state after revealing the window, before asking anything.
+        const win = getCurrentWindow();
+        if (!(await win.isVisible())) await win.show();
+        await win.unminimize();
+        await win.setFocus();
+        const refusal = refusalTitle();
+        if (refusal || quitLocked()) {
+          refuseQuit(refusal ?? t('modalGuard.dirtyTitle'));
+          return;
+        }
+        const kind = formsGuardRef.current(revision => {
+          discarded.add(revision);
+          return true;
+        });
+        if (kind === 'busy') {
+          refuseQuit(t('modalGuard.busyTitle'));
+          return;
+        }
+        if (kind && !(await mayLeaveAccount())) return;
+        const afterQuestion = remainingRefusal();
+        if (afterQuestion) {
+          refuseQuit(afterQuestion);
+          return;
+        }
+      }
       // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
       // without exiting yet.
       await prepareQuitApp();
@@ -3387,7 +3421,7 @@ const App: React.FC = () => {
       // edit started while waiting aborts quit and restores AeroCloud instead
       // of being interrupted or discarded (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng,
       // 7AU0a2).
-      const postWaitRefusal = refusalTitle();
+      const postWaitRefusal = remainingRefusal();
       if (postWaitRefusal) {
         prepared = false;
         try {

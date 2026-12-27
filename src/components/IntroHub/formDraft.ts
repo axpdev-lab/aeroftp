@@ -3,6 +3,9 @@
 
 import type { GuardKind } from '../../hooks/useGuardedClose';
 
+/** Quit can disregard just the draft revisions the user agreed to discard. */
+export type FormsGuard = (include?: (revision: symbol) => boolean) => GuardKind | null;
+
 /** What the user can change in a connection form, as the form holds it. */
 export interface FormDraftValues {
     protocol?: string;
@@ -64,6 +67,8 @@ export class FormDraft {
     private now: FormDraftValues = {};
     /** Each connection mode after the first: as it was entered, and as it was left. */
     private modes = new Map<string, { entered: string; left: string }>();
+    // Allocate only when Quit takes a snapshot. Never retain credentials in it.
+    private revision?: symbol;
     private touched = false;
     /** The user is acting: what changes meanwhile is theirs. */
     private acted = false;
@@ -90,12 +95,14 @@ export class FormDraft {
         else if (!this.acted && (!settled || !this.wasSettled)) {
             this.start = { ...this.start, loaded: withLoaded(this.start.loaded, this.now.loaded, values.loaded) };
         }
+        if (this.revision && canonical(this.now) !== canonical(values)) this.revision = undefined;
         this.now = values;
         this.wasSettled = settled;
     }
 
     /** The user pressed a key or a button in the form. */
     interact(): void {
+        this.revision = undefined;
         this.touched = true;
         this.acted = true;
         // The form shows what an event did before the next task runs. After
@@ -106,6 +113,7 @@ export class FormDraft {
     /** The user chose these loaded values in a dialog of the system: it answers
      *  long after the press, maybe while the form still reads the stored ones. */
     choose(loaded: Record<string, unknown>): void {
+        this.revision = undefined;
         this.touched = true;
         this.now = { ...this.now, loaded: withChosen(this.now.loaded, loaded) };
     }
@@ -113,16 +121,18 @@ export class FormDraft {
     /** A part of the form that keeps its own fields says whether they changed
      *  ('dirty'), or that it is working on them ('busy'). */
     setOwnFields(guard: GuardKind | null): void {
+        if (this.ownFields !== guard) this.revision = undefined;
         this.ownFields = guard;
     }
 
     /** What closing now would interrupt or lose. */
-    guard(): GuardKind | null {
+    guard(include?: (revision: symbol) => boolean): GuardKind | null {
         if (this.ownFields === 'busy') return 'busy';
         const changed = this.ownFields === 'dirty'
             || (this.touched && canonical(this.start) !== canonical(this.now))
             || (!!this.now.persistModeCredentials && [...this.modes].some(([mode, { entered, left }]) => mode !== modeOf(this.now) && entered !== left));
-        return changed ? 'dirty' : null;
+        if (!changed) return null;
+        return !include || include(this.revision ??= Symbol()) ? 'dirty' : null;
     }
 
     isDirty(): boolean {
