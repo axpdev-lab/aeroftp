@@ -412,9 +412,13 @@ fn row_shape(row: &str) -> String {
 /// whole word, so `txt` is not found in `other.txt`.
 fn row_may_hold(row: &str, name: &str) -> bool {
     let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "/;\"'".contains(c));
+    // Every place is tried: `match_indices` skips one that overlaps the last.
     !name.is_empty()
-        && row.match_indices(name).any(|(at, _)| {
-            edge(row[..at].chars().next_back()) && edge(row[at + name.len()..].chars().next())
+        && row.char_indices().any(|(at, _)| {
+            row[at..]
+                .strip_prefix(name)
+                .is_some_and(|after| edge(after.chars().next()))
+                && edge(row[..at].chars().next_back())
         })
 }
 
@@ -1092,6 +1096,9 @@ mod tests {
             let found = probe().entries_for(ListingUse::Lookup(piece), "MLSD");
             assert!(found.is_ok(), "{piece}");
         }
+        // A piece that overlaps the whole name does not hide it.
+        assert!(row_may_hold("broken ax x x", "x x"));
+        assert!(!row_may_hold("broken ax xx", "x x"));
         assert!(probe()
             .entries_for(ListingUse::Lookup("good"), "MLSD")
             .is_ok());

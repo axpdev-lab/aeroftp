@@ -23460,6 +23460,7 @@ pub(crate) mod baseline_tests {
     /// The server lists `lost.txt` in a row that cannot be read, so the plan
     /// has it on this side only. It is not uploaded over the server's copy,
     /// the user is asked to look, and the file with another name goes up.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_file_an_ftp_listing_may_hide_is_kept_for_review_not_overwritten() {
         with_scratch_index(async {

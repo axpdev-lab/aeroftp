@@ -2719,7 +2719,6 @@ impl StorageProvider for FtpProvider {
         let guard = AbandonGuard::arm(&self.abandoned_command);
         let outcome: Result<(), ProviderError> = async {
             Self::refuse_line_breaks("uploading", remote_path)?;
-            self.refuse_an_unread_name(remote_path)?;
             self.redial_if_a_reply_is_pending().await?;
             // PD-FTP-1: a `clone_for_transfer()` pool worker starts unconnected
             // and carries only the spec; it must dial its own control+data
@@ -2728,6 +2727,8 @@ impl StorageProvider for FtpProvider {
             // (folder upload, multi-file batch via the executor) failed with
             // `NotConnected`. A no-op when the provider is already connected.
             self.ensure_connected().await?;
+            // Only now is a relative name read in the folder `STOR` will use.
+            self.refuse_an_unread_name(remote_path)?;
 
             // One reconnect-and-retry on a desynced control connection (same
             // reused-session recovery as download); a fresh CLI connection never
@@ -13682,6 +13683,37 @@ pub(crate) mod walk_scope_tests {
             *log.lock().unwrap(),
             ["STOR /a.txt", "STOR /Lost.txt", "STOR /ok/lost.txt"]
         );
+    }
+
+    /// A worker dials on its first transfer and lands in the profile's start
+    /// folder: a relative name is looked up there, not in the root.
+    #[tokio::test]
+    async fn a_worker_looks_up_a_relative_upload_in_its_start_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[
+            ("/", &["a.txt\r\nd broken free.txt", "ok/"]),
+            ("/ok", &["b.txt\r\nd broken lost.txt"]),
+        ])
+        .await;
+        for folder in ["/", "/ok"] {
+            assert!(provider.list_with_gaps(folder).await.unwrap().1);
+        }
+        provider.connection_spec.as_mut().unwrap().initial_path = Some("/ok".to_string());
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        let refused = worker.upload(local, "lost.txt", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        worker.upload(local, "free.txt", None).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["STOR /ok/free.txt"]);
     }
 
     /// A row that cannot be read deep in the tree refuses the delete while
