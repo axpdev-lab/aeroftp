@@ -9,7 +9,7 @@ use russh::{kex, Preferred};
 /// efficient SHA-2 alternative to finite-field GEX without lowering its floor.
 /// Legacy `ssh-rsa` (SHA-1 signatures) is the last host-key algorithm.
 pub(crate) fn preferred() -> Preferred {
-    with_ssh_rsa_last(with_nist_ecdh(Preferred::default()))
+    with_ssh_rsa_last(with_larger_dh_groups(with_nist_ecdh(Preferred::default())))
 }
 
 /// The legacy `ssh-rsa` host-key algorithm (RSA with SHA-1 signatures).
@@ -31,6 +31,27 @@ fn with_ssh_rsa_last(mut preferred: Preferred) -> Preferred {
         keys.push(LEGACY_SSH_RSA);
     }
     preferred.key = Cow::Owned(keys);
+    preferred
+}
+
+/// Offers `diffie-hellman-group15` to `group18` again, before `group14`. russh
+/// 0.67 took them off its default list because they cost a server much CPU for
+/// each exchange a stranger asks for. A client pays for one exchange with a
+/// server it chose, and some hardened servers accept nothing else that russh
+/// speaks, so without them an upgrade would lose those servers.
+fn with_larger_dh_groups(mut preferred: Preferred) -> Preferred {
+    let mut kex = preferred.kex.to_vec();
+    let groups = [
+        kex::DH_G18_SHA512,
+        kex::DH_G17_SHA512,
+        kex::DH_G16_SHA512,
+        kex::DH_G15_SHA512,
+    ];
+    kex.retain(|name| !groups.contains(name));
+    if let Some(at) = kex.iter().position(|name| *name == kex::DH_G14_SHA256) {
+        kex.splice(at..at, groups);
+    }
+    preferred.kex = Cow::Owned(kex);
     preferred
 }
 
@@ -245,6 +266,22 @@ mod tests {
             refused.is_err(),
             "a kex outside the shared policy was negotiated"
         );
+    }
+
+    /// russh 0.67 no longer offers these by default: a server that accepts only
+    /// one of them must still be reached.
+    #[tokio::test]
+    async fn a_server_offering_only_a_larger_dh_group_is_reached() {
+        for name in [
+            kex::DH_G15_SHA512,
+            kex::DH_G16_SHA512,
+            kex::DH_G17_SHA512,
+            kex::DH_G18_SHA512,
+        ] {
+            handshake_with_a_server_offering_only(name)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", name.as_ref()));
+        }
     }
 
     #[test]
