@@ -184,8 +184,8 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   };
 
   // Refs for callbacks to avoid stale closures without re-subscribing
-  const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels });
-  useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels }; });
+  const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels, windowLocked, account });
+  useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, filePanels: options.filePanels, windowLocked, account }; });
   // Shared per-window recovery notice session and retry driver across
   // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
   // (`preservedBackups`), and mount-time `list_pending_cloud_recovery_backup_notices`.
@@ -219,22 +219,18 @@ export function useCloudSync(options: UseCloudSyncOptions) {
 
   // Told behind a lock screen, with the account that was in the window: they
   // are recorded, and so acknowledged, once it is back in front of it.
-  const lockedRef = useRef(windowLocked);
-  lockedRef.current = windowLocked;
-  const accountRef = useRef(account);
-  accountRef.current = account;
   const heldBackups = useRef<{ account: typeof account; backups: RecoveryBackupNotice[] }>({ account, backups: [] });
 
   const recordRecoveryBackups = useCallback((backups: RecoveryBackupNotice[]) => {
     if (!Array.isArray(backups) || backups.length === 0) return;
-    if (lockedRef.current) {
+    const { activityLog: al, windowLocked: nobodyLooks, account: inWindow } = callbacksRef.current;
+    if (nobodyLooks) {
       const held = heldBackups.current;
-      heldBackups.current = held.account === accountRef.current
+      heldBackups.current = held.account === inWindow
         ? { ...held, backups: [...held.backups, ...backups] }
-        : { account: accountRef.current, backups };
+        : { account: inWindow, backups };
       return;
     }
-    const { activityLog: al } = callbacksRef.current;
     const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
     // Only retry ACK synchronously for notices ALREADY committed in an
     // earlier render (`awaitingCommit === false`) when no new log row was
