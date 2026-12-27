@@ -1,6 +1,6 @@
 // The curve25519-dalek lock guard stands in for an advisory ignore by ID: it must
 // reject every copy affected by RUSTSEC-2026-0620 that audit.toml does not
-// document for that lockfile, and accept the documented copies and >= 5.1.0.
+// document for that lockfile, and accept the documented copies, 4.1.4 and >= 5.1.0.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -33,19 +33,23 @@ test('affected 5.x copies are rejected in both lockfiles', () => {
   }
 });
 
-test('an undocumented 4.x copy is rejected', () => {
-  rejects(MAIN, lockWith('4.1.2'));
-  rejects(PEER, lockWith('4.1.2'));
+test('a 4.x copy below 4.1.4 is rejected in both lockfiles', () => {
+  for (const lock of [MAIN, PEER]) {
+    for (const version of ['4.0.0', '4.1.2', '4.1.3', '4.1.4-rc.1']) {
+      rejects(lock, lockWith(version));
+    }
+  }
 });
 
-test('5.0.0-rc.0 is accepted only in the lockfile that documents it', () => {
-  accepts(PEER, lockWith('5.0.0-rc.0'));
+test('a documented copy is accepted only in the lockfile that documents it', () => {
+  accepts({ ...PEER, documented: ['5.0.0-rc.0'] }, lockWith('5.0.0-rc.0'));
+  rejects(PEER, lockWith('5.0.0-rc.0'));
   rejects(MAIN, lockWith('5.0.0-rc.0'));
 });
 
-test('the documented 4.1.3 copy and patched releases are accepted', () => {
+test('patched releases are accepted', () => {
   for (const lock of [MAIN, PEER]) {
-    accepts(lock, lockWith('4.1.3'));
+    accepts(lock, lockWith('4.1.4'));
     accepts(lock, lockWith('5.1.0'));
     accepts(lock, lockWith('5.2.0'));
     accepts(lock, lockWith('6.0.0'));
@@ -53,8 +57,8 @@ test('the documented 4.1.3 copy and patched releases are accepted', () => {
 });
 
 test('one affected copy next to allowed copies still fails the lockfile', () => {
-  rejects(MAIN, lockWith('4.1.3', '5.1.0', '5.0.0'));
-  rejects(PEER, lockWith('4.1.3', '5.0.0-rc.0', '5.0.1'));
+  rejects(MAIN, lockWith('4.1.4', '5.1.0', '5.0.0'));
+  rejects(PEER, lockWith('4.1.4', '5.1.1', '5.0.1'));
 });
 
 test('a lockfile with no curve25519-dalek entry fails instead of passing silently', () => {
