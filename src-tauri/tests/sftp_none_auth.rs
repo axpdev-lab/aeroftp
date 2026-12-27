@@ -310,16 +310,14 @@ async fn start_server(policy: Policy) -> (u16, Arc<Policy>) {
     let key =
         russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
             .expect("ed25519 key");
-    let config = Arc::new(russh::server::Config {
-        methods: russh::MethodSet::from(
-            &[russh::MethodKind::Password, russh::MethodKind::PublicKey][..],
-        ),
-        // A refused `none` is answered at once, as OpenSSH and Dropbear do;
-        // russh's default would hold it a second.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.methods =
+        russh::MethodSet::from(&[russh::MethodKind::Password, russh::MethodKind::PublicKey][..]);
+    // A refused `none` is answered at once, as OpenSSH and Dropbear do;
+    // russh's default would hold it a second.
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.keys = vec![key];
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {

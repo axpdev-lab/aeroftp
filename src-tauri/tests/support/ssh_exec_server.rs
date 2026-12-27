@@ -368,13 +368,12 @@ impl Handler for Conn {
 
 /// Start a server on loopback; returns its port and what reaches it.
 pub async fn start(opts: Options) -> (u16, Arc<Seen>) {
-    let config = Arc::new(russh::server::Config {
-        // A refused `none` is answered at once, as OpenSSH and Dropbear do.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        auth_rejection_time: Duration::ZERO,
-        keys: vec![opts.host_key.clone()],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    // A refused `none` is answered at once, as OpenSSH and Dropbear do.
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.auth_rejection_time = Duration::ZERO;
+    config.keys = vec![opts.host_key.clone()];
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let opts = Arc::new(opts);
