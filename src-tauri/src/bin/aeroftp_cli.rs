@@ -22770,10 +22770,11 @@ async fn run_cli_tui_worker(
                                     let prev_user = cli.user.replace(identity.user_name.clone());
                                     let prev_profile =
                                         cli.profile.replace(identity.profile_selector.clone());
-                                    persist_scanned_quota_to_profile(
+                                    persist_quota_to_profile(
                                         cli,
                                         info.used,
                                         info.total,
+                                        "api",
                                         Some("api"),
                                     );
                                     cli.user = prev_user;
@@ -29733,11 +29734,23 @@ fn copy_duplicate_secrets(
     new_id: &str,
     protocol: Option<&str>,
 ) -> Result<(), String> {
+    let keys = ftp_client_gui_lib::per_profile_vault_keys(source_id, protocol);
+    copy_named_secrets(store, uid, source_id, new_id, keys)
+}
+
+/// Copy the secrets `keys` of `source_id` names onto `new_id`, all or nothing.
+fn copy_named_secrets(
+    store: &CredentialStore,
+    uid: i64,
+    source_id: &str,
+    new_id: &str,
+    keys: Vec<String>,
+) -> Result<(), String> {
     use ftp_client_gui_lib::profile_secret_copy;
     profile_secret_copy::copy_profile_secret_keys(
         source_id,
         new_id,
-        ftp_client_gui_lib::per_profile_vault_keys(source_id, protocol),
+        keys,
         |key| {
             if profile_secret_copy::is_shared_vault_key(key) {
                 // A key with no partition home is read as its connection reads it.
@@ -31060,13 +31073,28 @@ fn duplicate_or_convert_mode_in_vault(
         }
     }
 
+    // The encrypted folder of the profile stays on in the new mode, so what
+    // opens it goes along whether or not the modes share a login.
+    let mut overlay_keys = ftp_client_gui_lib::per_profile_vault_keys(&source_id, None);
+    overlay_keys.retain(|key| key.starts_with("aerocrypt_overlay_"));
+    if !source_id.is_empty() {
+        if let Err(error) =
+            copy_named_secrets(store, target.id, &source_id, &new_id, overlay_keys.clone())
+        {
+            return Err(fail_credential(error));
+        }
+    }
+
     // Convert: delete the source's profile-level credential too (the
     // profile is gone from the list, the credential would orphan). The
     // conversion stands either way; a credential left behind is named.
     if replace_in_slot && !source_id.is_empty() {
-        let key = format!("server_{}", source_id);
-        if let Err(error) = dual_delete_server_cred(store, scoped_uid, &key) {
-            eprintln!("Warning: the source profile's credential {key} was not removed: {error}");
+        for key in std::iter::once(source_key).chain(overlay_keys) {
+            if let Err(error) = dual_delete_server_cred(store, scoped_uid, &key) {
+                eprintln!(
+                    "Warning: the source profile's credential {key} was not removed: {error}"
+                );
+            }
         }
     }
 
@@ -52769,7 +52797,13 @@ fn resolve_profile_manual_total(cli: &Cli) -> Option<u64> {
 /// `lastQuota` (item 4b) so the GUI My Servers card/row, `profiles` and a
 /// later `df` show it without rescanning. Best-effort: URL-mode runs and
 /// vault failures simply skip persistence.
-fn persist_scanned_quota_to_profile(cli: &Cli, used: u64, total: u64, total_source: Option<&str>) {
+fn persist_quota_to_profile(
+    cli: &Cli,
+    used: u64,
+    total: u64,
+    used_source: &str,
+    total_source: Option<&str>,
+) {
     let Some(profile_name) = cli.profile.as_ref() else {
         return;
     };
@@ -52786,7 +52820,7 @@ fn persist_scanned_quota_to_profile(cli: &Cli, used: u64, total: u64, total_sour
                 q.insert("used".into(), serde_json::json!(used));
                 q.insert("total".into(), serde_json::json!(total));
                 q.insert("fetched_at".into(), serde_json::json!(now));
-                q.insert("usedSource".into(), serde_json::json!("scan"));
+                q.insert("usedSource".into(), serde_json::json!(used_source));
                 q.insert("used_at".into(), serde_json::json!(now));
                 if let Some(src) = total_source {
                     q.insert("totalSource".into(), serde_json::json!(src));
@@ -52937,7 +52971,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             if s.cancelled { ", cancelled" } else { "" }
                         );
                     } else {
-                        persist_scanned_quota_to_profile(cli, used, eff_total, total_source);
+                        persist_quota_to_profile(cli, used, eff_total, "scan", total_source);
                     }
                 }
                 match format {
@@ -103962,6 +103996,14 @@ mod tests {
                     "id": "koofr-api", "name": "k", "protocol": "koofr", "host": "app.koofr.net"
                 });
                 let (owner, other) = two_accounts_one_profile_each(&store, profile);
+                let overlay = |id: &str| format!("aerocrypt_overlay_pw_{id}");
+                dual_store_server_cred_checked(
+                    &store,
+                    Some(owner),
+                    &overlay("koofr-api"),
+                    "folder-secret",
+                )
+                .unwrap();
                 switch_account_midway(other);
                 let (_, new_id, _, _) = duplicate_or_convert_mode_in_vault(
                     &cli,
@@ -103979,6 +104021,11 @@ mod tests {
                     listed_and_rows(&store, owner, &["server_koofr-api", &new_key]),
                     (vec![new_id.clone()], vec![0, 1]),
                     "the converted profile's secret moves inside the account the convert began on"
+                );
+                assert_eq!(
+                    listed_and_rows(&store, owner, &[&overlay("koofr-api"), &overlay(&new_id)]).1,
+                    [0, 1],
+                    "what opens its encrypted folder moves with it"
                 );
                 assert_eq!(
                     ftp_client_gui_lib::user_partitions::cli_read_credential_with_fallback(

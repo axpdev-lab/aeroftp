@@ -908,10 +908,20 @@ pub fn capabilities_block(protocol: &str) -> Value {
 /// branch on misleading zeros: discovered via the 4-Sonnet
 /// agent-friendliness audit (2026-04-26, Battery B).
 pub fn quota_block_ok(used: u64, total: u64, available: u64) -> Value {
-    if total == 0 {
+    if total == 0 && used == 0 {
         return json!({
             "status": "unsupported",
             "reason": "server_returned_zero_total",
+        });
+    }
+    if total == 0 {
+        // Used space without a limit (Swift, B2): the shape of
+        // `aeroftp_storage_quota`.
+        return json!({
+            "status": "ok",
+            "used_bytes": used,
+            "total_bytes": null,
+            "free_bytes": null,
         });
     }
     json!({
@@ -1626,6 +1636,14 @@ mod tests {
             v.get("used_bytes").is_none(),
             "should NOT carry zero counters"
         );
+    }
+
+    #[test]
+    fn quota_block_ok_keeps_the_used_space_of_an_account_without_a_limit() {
+        let v = quota_block_ok(10, 0, 0);
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["used_bytes"], 10);
+        assert!(v["total_bytes"].is_null() && v["free_bytes"].is_null());
     }
 
     #[test]

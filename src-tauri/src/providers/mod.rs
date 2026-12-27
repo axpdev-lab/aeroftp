@@ -2360,8 +2360,24 @@ pub(crate) fn redact_values(text: &str, values: &[String], placeholder: &str) ->
 }
 
 /// The password and the secret `extra` values of a connection config, for
-/// [`redact_secret_values`]. Does not include non-secret options.
+/// [`redact_secret_values`], and the API key a Telnyx profile can hold as its
+/// user name. Does not include non-secret options.
 pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
+    let endpoint = config
+        .extra
+        .get("endpoint")
+        .filter(|e| !e.trim().is_empty());
+    let key_as_name =
+        s3_vendor_limits::S3VendorLimits::for_endpoint(Some(endpoint.unwrap_or(&config.host)))
+            .access_key_is_secret
+            .then(|| {
+                crate::bridge_shared::telnyx_api_key(
+                    config.username.as_deref().unwrap_or_default(),
+                    config.password.as_deref(),
+                )
+                .map(|key| key.to_string())
+            })
+            .flatten();
     config
         .password
         .iter()
@@ -2373,6 +2389,7 @@ pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
                 .map(|(_, value)| value),
         )
         .cloned()
+        .chain(key_as_name)
         .collect()
 }
 
@@ -10655,6 +10672,17 @@ mod connect_secret_tests {
             &values,
         );
         assert_eq!(clean, "echo [REDACTED], [REDACTED], ordinary-bucket");
+
+        // A Telnyx profile saved before its preset holds the API key as its
+        // user name.
+        let telnyx = ProviderConfig {
+            host: "https://us-central-1.telnyxcloudstorage.com".to_string(),
+            username: Some("KEY-FIXTURE-0011".to_string()),
+            password: None,
+            extra: std::collections::HashMap::new(),
+            ..config
+        };
+        assert_eq!(config_secret_values(&telnyx), ["KEY-FIXTURE-0011"]);
     }
 
     /// CodeRabbit on #1794: Google Drive cuts what the server said to 200

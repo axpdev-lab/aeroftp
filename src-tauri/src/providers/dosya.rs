@@ -859,6 +859,17 @@ pub struct DosyaProvider {
 }
 
 impl DosyaProvider {
+    /// Leaves nothing of the session before: a refused connect must not
+    /// answer with its account or its workspace.
+    fn forget_session(&mut self) {
+        self.connected = false;
+        self.workspace_id.clear();
+        self.workspace_name.clear();
+        self.account_email = None;
+        self.paths.clear();
+        self.current_path = "/".into();
+    }
+
     /// Build the provider and its HTTP client, with the limits of
     /// [`crate::providers::http_limits`]. Nothing is sent until `connect`.
     ///
@@ -3200,6 +3211,7 @@ impl StorageProvider for DosyaProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.forget_session();
         let resp = self
             .send(Method::GET, "/workspaces", None, false, true)
             .await
@@ -3255,8 +3267,8 @@ impl StorageProvider for DosyaProvider {
                 if let Err(e) = self.cd(&initial).await {
                     // Refused as a whole: a session left open here would
                     // answer from the root of the workspace.
-                    self.connected = false;
-                    return Err(e);
+                    self.forget_session();
+                    return Err(super::start_folder_error(&initial, e));
                 }
             }
         }
@@ -3264,8 +3276,7 @@ impl StorageProvider for DosyaProvider {
     }
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
-        self.connected = false;
-        self.paths.clear();
+        self.forget_session();
         Ok(())
     }
 
@@ -5879,14 +5890,18 @@ mod tests {
         add_folder(&state, "docs", None);
         provider.config.initial_path = Some("/gone".into());
         let refused = provider.connect().await;
-        assert!(
-            matches!(refused, Err(ProviderError::NotFound(_))),
-            "{refused:?}"
-        );
-        assert!(!provider.is_connected(), "a refused connect stays open");
+        crate::providers::assert_start_folder_refused(&refused, &provider, "/gone");
+        assert_eq!(provider.account_email(), None);
         provider.config.initial_path = Some("/docs".into());
         provider.connect().await.unwrap();
         assert_eq!(provider.pwd().await.unwrap(), "/docs");
+        // A reconnect that is refused does not keep the session before it.
+        assert!(provider.sync_namespace_identity().is_some());
+        provider.config.workspace_id = Some("ws_none".into());
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert_eq!(provider.sync_namespace_identity(), None);
+        assert_eq!(provider.account_email(), None);
     }
 
     #[tokio::test]
