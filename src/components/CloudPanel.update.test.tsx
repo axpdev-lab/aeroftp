@@ -1702,16 +1702,21 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         const show = () => React.act(async () => root!.render(<Locked />));
         const tell = () => React.act(async () => mocks.listeners.get('cloud-sync-recovery-backup')!({ payload: { preservedBackups: [backup], account: 1 } }));
         await mountProbe(() => null);
-        mocks.invoke.mockImplementation(async (command: string) => command === 'list_pending_cloud_recovery_backup_notices' ? [] : null);
-        const unlockAs = async (id: number) => { who = id; locked = false; await show(); await settle(); };
+        let active = 1;
+        mocks.invoke.mockImplementation(async (command: string, args?: { account: number }) =>
+            command === 'list_pending_cloud_recovery_backup_notices' && args!.account === active ? [] : null);
+        // The window unlocks first, and learns which account came in after.
+        const unlockAs = async (id: number) => {
+            active = id; locked = false; await show(); await settle();
+            who = id; await show(); await settle();
+        };
         try {
             await show();
             await tell();
             expect(logs).toEqual([]);
             await unlockAs(2);
             expect(logs).toEqual([]);
-            who = 1; locked = true; await show();
-            await tell();
+            locked = true; await show();
             await unlockAs(1);
             expect(logs).toHaveLength(1);
         } finally {
@@ -1723,7 +1728,8 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         const kept = (name: string) => ({ originalPath: `/${name}`, backupPath: `/${name}.bak` });
         let active = 1;
         let who: number | null = 1;
-        const pending: Record<number, unknown[]> = { 1: [], 2: [] };
+        // The first account has filled the rows a window gives to notices.
+        const pending: Record<number, unknown[]> = { 1: Array.from({ length: 200 }, (_, i) => kept(`old${i}`)), 2: [] };
         const logs: string[] = [];
         const Window = () => {
             const log = React.useRef({ entries: [], updateEntry: vi.fn(), log: (...args: unknown[]) => { logs.push(JSON.stringify(args)); return `id${logs.length}`; } });
@@ -1739,6 +1745,7 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         mocks.invoke.mockImplementation(async (command: string, args?: { account: number }) =>
             command !== 'list_pending_cloud_recovery_backup_notices' ? null : args!.account === active ? pending[active] : null);
         await show();
+        expect(logs.filter(line => line.includes('/old'))).toHaveLength(200);
         // The backend is on the second account, the window not yet.
         active = 2;
         await send('cloud-sync-recovery-backup', { preservedBackups: [kept('two')], account: 2 });

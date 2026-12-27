@@ -403,6 +403,15 @@ describe('quit guard behavioral regressions', () => {
     expect(APP.match(/lockFeedback=\{lockFeedback\}/g)).toHaveLength(2);
   });
 
+  it('refuses while a server form is being saved, and asks nothing', async () => {
+    const { deps } = formQuit();
+    const saving = { ...deps, formsGuardRef: { current: () => 'busy' } };
+    await (await compileHandleQuit(saving))();
+    expect(deps.mayLeaveAccount).not.toHaveBeenCalled();
+    expect(deps.prepareQuitApp).not.toHaveBeenCalled();
+    expect(deps.quitApp).not.toHaveBeenCalled();
+  });
+
   it('takes no edit in a server form from the last question on, until a quit that fails', async () => {
     const { deps } = formQuit();
     const seen: string[] = [];
