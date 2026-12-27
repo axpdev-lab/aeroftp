@@ -313,6 +313,56 @@ pub(crate) fn several_accounts() -> bool {
         .is_ok_and(|users| users.len() > 1)
 }
 
+/// The account an event about `config` is for, as the window names accounts
+/// (`null` for none). `-1`, which no account has, once the account that
+/// `config` belongs to is no longer the active one, or cannot be told.
+pub(crate) fn told_to(config: &CloudConfig) -> serde_json::Value {
+    let account = user_partitions::open_or_init_cli().and_then(|conn| {
+        let user = active_user(&conn)?;
+        let store = CredentialStore::from_cache();
+        Ok((standing_in(&conn, store.as_ref(), config, user)? == Standing::Active).then_some(user))
+    });
+    match account {
+        Ok(Some(user)) => serde_json::json!(user),
+        _ => serde_json::json!(-1),
+    }
+}
+
+/// [`told_to`] for the report of a cycle over several folders: `-1` unless all
+/// of them are the active account's.
+pub(crate) fn told_to_all<'a>(
+    configs: impl IntoIterator<Item = &'a CloudConfig>,
+) -> serde_json::Value {
+    let nobody = serde_json::json!(-1);
+    let mut told = configs.into_iter().map(told_to);
+    let first = told.next().unwrap_or_else(|| nobody.clone());
+    if told.all(|account| account == first) {
+        first
+    } else {
+        nobody
+    }
+}
+
+/// Whether `config` is of the account `user`, whichever is active.
+pub(crate) fn belongs_to(
+    conn: &Connection,
+    store: &CredentialStore,
+    config: &CloudConfig,
+    user: Option<i64>,
+) -> Result<bool, String> {
+    Ok(standing_in(conn, Some(store), config, user)? == Standing::Active)
+}
+
+/// [`all_entries`] for a caller that must not take a file it cannot read for
+/// one without entries.
+pub(crate) fn all_entries_strict() -> Result<Vec<CloudConfig>, String> {
+    let pairs = cloud_pairs::load_cloud_pairs_config_strict()?.pairs;
+    if pairs.is_empty() {
+        return Ok(vec![cloud_config::load_cloud_config_strict()?]);
+    }
+    Ok(pairs.iter().map(CloudPathPair::to_cloud_config).collect())
+}
+
 /// Every entry AeroCloud knows, turned off or not: the pairs, or the
 /// configuration when there are none.
 pub(crate) fn all_entries() -> Vec<CloudConfig> {

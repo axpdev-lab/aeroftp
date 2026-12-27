@@ -169,6 +169,8 @@ interface SyncResult {
     file_details?: { path: string; direction: string; size: number }[];
     /** Files a quick pass read and found the same on both sides, or gone from both. */
     settled_paths?: string[];
+    /** The account whose cycle it was. */
+    account?: number | null;
 }
 
 /** What the cycles of a pair left open, the errors by file and kind (`cloud_open_items` in Rust). */
@@ -206,6 +208,8 @@ interface CloudPanelProps {
     onClose: () => void;
     /** Leaves AeroCloud for My Servers, offered by the setup when no profile can be used. */
     onOpenServers?: () => void;
+    /** The account in the window, once known. */
+    account?: number | null;
 }
 
 // Cloud Dashboard Component
@@ -416,7 +420,7 @@ const CloudDashboard: React.FC<{
 };
 
 // Main CloudPanel Component
-export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenServers }) => {
+export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenServers, account }) => {
     const t = useTranslation();
     const [config, setConfig] = useState<CloudConfig | null>(null);
     const [status, setStatus] = useState<CloudSyncStatus>({ type: 'not_configured' });
@@ -617,6 +621,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
 
     useTauriListener<SyncResult>('cloud_sync_complete', (event) => {
         const result = event.payload;
+        // A cycle may end after its account left the window: its files, errors
+        // and conflicts are not for the one that came in.
+        if (account !== undefined && result.account !== undefined && result.account !== account) return;
         // Only a complete, successful inventory can retire a pair's warnings.
         // Aggregated worker events carry no scope and must not duplicate them.
         // A quick pass that moved a file, or read it and found it the same on

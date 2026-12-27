@@ -92,7 +92,9 @@ impl Handler for ProbeHandler {
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let algorithm = server_public_key.algorithm().as_str().to_string();
 
-        match known_hosts::check_known_hosts(&self.host, self.port, server_public_key) {
+        match saved_key_matches(&self.host, |host| {
+            known_hosts::check_known_hosts(host, self.port, server_public_key)
+        }) {
             Ok(true) => {
                 // Key is already known and matches
                 *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostKeyInfo {
@@ -238,11 +240,33 @@ pub async fn sftp_accept_host_key(host: String, port: u16) -> Result<(), String>
             .ok_or_else(|| format!("No pending key for {}:{}", host, port))?
     };
 
-    known_hosts::learn_known_hosts(&host, port, &pubkey)
+    known_hosts::learn_known_hosts(known_hosts_name(&host), port, &pubkey)
         .map_err(|e| format!("Failed to save host key: {}", e))?;
 
     tracing::info!("Host key accepted and saved for {}:{}", host, port);
     Ok(())
+}
+
+/// `host` as known_hosts names it. An IPv6 address reaches a connection in
+/// brackets, for the port that follows it; known_hosts adds its own.
+pub(crate) fn known_hosts_name(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Whether a saved key matches, by `check` on the name of the host. A key saved
+/// before [`known_hosts_name`] is under the bracketed name, and still counts.
+pub(crate) fn saved_key_matches(
+    host: &str,
+    check: impl Fn(&str) -> Result<bool, keys::Error>,
+) -> Result<bool, keys::Error> {
+    let name = known_hosts_name(host);
+    let known = check(name)?;
+    if known || name == host {
+        return Ok(known);
+    }
+    check(host)
 }
 
 /// The hostname portion of a known_hosts line is what appears before the
@@ -310,7 +334,10 @@ fn rewrite_known_hosts_removing(
         ));
     }
 
-    let host_pattern = known_hosts_host_pattern(host, port);
+    let host_pattern = known_hosts_host_pattern(known_hosts_name(host), port);
+    // The name an IPv6 address was saved under before `known_hosts_name`.
+    let old_pattern = known_hosts_host_pattern(host, port);
+    let is_host = |line_host: &str| line_host == host_pattern || line_host == old_pattern;
 
     // Corruption guard: the russh-pointed line must still be a
     // plaintext entry for our host (hashed entries pass through since
@@ -319,7 +346,7 @@ fn rewrite_known_hosts_removing(
     let target_hashed = target_line.trim_start().starts_with("|1|");
     if !target_hashed {
         match parse_known_hosts_line(target_line) {
-            Some((line_host, _)) if line_host == host_pattern => {}
+            Some((line_host, _)) if is_host(line_host) => {}
             _ => {
                 return Err(format!(
                     "Line {} does not match host {}: file may have been modified",
@@ -342,7 +369,7 @@ fn rewrite_known_hosts_removing(
         }
         if let Some(alg) = pending_alg {
             if let Some((line_host, line_alg)) = parse_known_hosts_line(l) {
-                if line_host == host_pattern && line_alg == alg {
+                if is_host(line_host) && line_alg == alg {
                     removed += 1;
                     continue;
                 }
@@ -477,6 +504,39 @@ mod tests {
             known_hosts_host_pattern("localhost", 2222),
             "[localhost]:2222"
         );
+    }
+
+    /// An address arrives as `[2001:db8::1]`; russh and OpenSSH write it with
+    /// one pair of brackets, and only next to a port of its own.
+    #[test]
+    fn an_ipv6_address_is_saved_under_the_name_openssh_reads() {
+        assert_eq!(known_hosts_name("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(known_hosts_name("2001:db8::1"), "2001:db8::1");
+        assert_eq!(known_hosts_name("example.com"), "example.com");
+        let line = format!("[2001:db8::1]:2222 ssh-ed25519 {KEY_OLD}\n");
+        let old_line = format!("[[2001:db8::1]]:2222 ssh-ed25519 {KEY_OLD}\n");
+        for saved in [line, old_line] {
+            let (left, removed) =
+                rewrite_known_hosts_removing(&saved, "[2001:db8::1]", 2222, 1, None).unwrap();
+            assert_eq!((left.trim(), removed), ("", 1), "{saved}");
+        }
+    }
+
+    /// A key saved under the old name still opens the server, and a changed
+    /// key under the right name is not covered by an old one.
+    #[test]
+    fn a_key_saved_under_the_old_name_still_counts() {
+        let saved_as = |entry: &'static str| {
+            move |host: &str| -> Result<bool, keys::Error> { Ok(host == entry) }
+        };
+        assert!(saved_key_matches("[::1]", saved_as("::1")).unwrap());
+        assert!(saved_key_matches("[::1]", saved_as("[::1]")).unwrap());
+        assert!(!saved_key_matches("[::1]", saved_as("::2")).unwrap());
+        let changed = saved_key_matches("[::1]", |host| match host {
+            "::1" => Err(keys::Error::KeyChanged { line: 1 }),
+            _ => Ok(true),
+        });
+        assert!(matches!(changed, Err(keys::Error::KeyChanged { line: 1 })));
     }
 
     #[test]

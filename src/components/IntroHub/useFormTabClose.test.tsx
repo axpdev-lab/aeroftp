@@ -198,6 +198,8 @@ describe('closing connection form tabs', () => {
         expect(header).not.toMatch(/onCloseFormTab\b|onCloseAllFormTabs/);
         expect(introHub).toContain('onCloseFormTabs={requestCloseFormTabs}');
         expect(introHub).toContain('requestCloseFormTabs([activeTab]);');
+        // A form being saved keeps the app from quitting under it.
+        expect(introHub).toContain("isSaving(id) ? 'busy' : draftOf(id).guard(include)");
         // The only direct closes are after a connect and after a save.
         expect(introHub.match(/handleCloseFormTab\(/g)).toHaveLength(2);
         // Every button that runs the form's save can be found by the dialog.

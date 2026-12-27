@@ -24,6 +24,7 @@ import {
     computeFooterPercentage,
     queueDisplayCounts,
     queueElapsedSpan,
+    dropRows,
     updateTransferStatus,
     cancelTransfer as cancelTransferHelper,
     stopItems as stopItemsHelper,
@@ -61,6 +62,8 @@ export interface TransferItem {
      */
     cancelled?: boolean;
     startTime?: number;
+    /** When its group began, once rows of that group left the list. */
+    groupStart?: number;
     endTime?: number;
     /** Registered upfront from an AeroSync plan, not discovered file by file. */
     isPlannedSync?: boolean;
@@ -1088,7 +1091,7 @@ export const useTransferQueue = () => {
     };
 
     const clearCompleted = () => {
-        setItems(prev => prev.filter(item => item.status !== 'completed' || !isMine(item)));
+        setItems(prev => dropRows(prev, item => item.status === 'completed' && isMine(item), isMine));
     };
 
     // Soft cancel: stop only pending items, let current transfer finish
@@ -1114,7 +1117,7 @@ export const useTransferQueue = () => {
         itemsRef.current.some(item => states.includes(item.status) && isStoppable(item));
 
     const removeItem = (id: string) => {
-        setItems(prev => prev.filter(item => item.id !== id));
+        setItems(prev => dropRows(prev, item => item.id === id, isMine));
     };
     /** Whether the row belongs to the account in the window. */
     const isMineNow = useCallback((id: string) => {
@@ -1126,7 +1129,7 @@ export const useTransferQueue = () => {
     const retryItem = (id: string) => {
         setItems(prev => prev.map(item =>
             item.id === id
-                ? { ...item, status: 'pending' as TransferStatus, restored: false, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), endTime: undefined }
+                ? { ...item, status: 'pending' as TransferStatus, restored: false, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), groupStart: undefined, endTime: undefined }
                 : item
         ));
     };

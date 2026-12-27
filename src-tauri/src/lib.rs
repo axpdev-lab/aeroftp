@@ -30414,49 +30414,63 @@ struct RecoveryBackupNoticeDto {
     backup_path: String,
 }
 
-/// The notices the window may show: with several accounts, not those of a pair
-/// that waits for another one, which finds them at its own entry. Behind the
-/// lock screen nobody can be told apart, so there are none.
-fn pending_recovery_backup_notices() -> Result<Vec<(String, String)>, String> {
-    if !cloud_account::several_accounts() {
-        return crate::sync::list_all_pending_recovery_backup_notices();
+/// The notices the window may show to `account`, the one it has in front:
+/// with several accounts, only those of its own pairs. Those of a pair that
+/// waits for another account stay for it, and those of a pair that is gone or
+/// cannot be told are shown to nobody: they name files. `None` when `account`
+/// is not the active one, or no longer is: the window asks again for the one
+/// that came in. Accounts or pairs that cannot be read are an error, never
+/// "one account".
+fn pending_recovery_backup_notices(
+    account: Option<i64>,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let conn = user_partitions::open_or_init_cli()?;
+    if user_partitions::active_user_id(&conn)? != account {
+        return Ok(None);
     }
-    let Some(store) = credential_store::CredentialStore::from_cache() else {
-        return Ok(Vec::new());
+    let notices = if user_partitions::list_users(&conn)?.len() > 1 {
+        let store = credential_store::CredentialStore::from_cache()
+            .ok_or_else(|| "The vault is locked".to_string())?;
+        let mut own = Vec::new();
+        for config in cloud_account::all_entries_strict()? {
+            // For `account`, not for whoever is active at this moment.
+            if cloud_account::belongs_to(&conn, &store, &config, account)? {
+                let local = config.local_folder.to_string_lossy().to_string();
+                own.push((local, config.remote_folder));
+            }
+        }
+        crate::sync::list_pending_recovery_backup_notices_of(&own)
+    } else {
+        crate::sync::list_all_pending_recovery_backup_notices()
     };
-    let pair = |config: &CloudConfig| {
-        (
-            config.local_folder.to_string_lossy().to_string(),
-            config.remote_folder.clone(),
-        )
-    };
-    // Two accounts may sync the same folders: that pair is of this one too.
-    let (of_others, own): (Vec<_>, Vec<_>) = cloud_account::all_entries()
-        .into_iter()
-        .partition(|config| cloud_account::waits(&store, config));
-    let own: Vec<_> = own.iter().map(pair).collect();
-    let of_others: Vec<_> = of_others
-        .iter()
-        .map(pair)
-        .filter(|pair| !own.contains(pair))
-        .collect();
-    crate::sync::list_pending_recovery_backup_notices_without(&of_others)
+    // Asked again: an account that came in meanwhile is not told these.
+    if user_partitions::active_user_id(&conn)? != account {
+        return Ok(None);
+    }
+    // Without its database the window still shows what a cycle told it.
+    Ok(Some(notices.unwrap_or_else(|error| {
+        tracing::warn!("AeroCloud: the pending notices could not be read: {error}");
+        Vec::new()
+    })))
 }
 
 /// Return the unacknowledged durable recovery backup notices persisted in SQLite
-/// that the account in the window may see.
+/// that `account`, the one in the window, may see; `null` when it is not active.
 /// Reading notices never deletes them; removal requires explicit UI acknowledgement.
 #[tauri::command]
-async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBackupNoticeDto>, String>
-{
-    tokio::task::spawn_blocking(|| {
-        pending_recovery_backup_notices().map(|rows| {
-            rows.into_iter()
-                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
-                    original_path,
-                    backup_path,
-                })
-                .collect()
+async fn list_pending_cloud_recovery_backup_notices(
+    account: Option<i64>,
+) -> Result<Option<Vec<RecoveryBackupNoticeDto>>, String> {
+    tokio::task::spawn_blocking(move || {
+        pending_recovery_backup_notices(account).map(|notices| {
+            notices.map(|rows| {
+                rows.into_iter()
+                    .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                        original_path,
+                        backup_path,
+                    })
+                    .collect()
+            })
         })
     })
     .await
@@ -31207,15 +31221,11 @@ fn build_cloud_sync_status_payload(
                 })
             })
             .collect();
-        let summary = preserved_backups
-            .iter()
-            .map(|(orig, bak)| format!("{orig} -> {bak}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // Which files is for their account: this line ends in the tray tooltip.
         serde_json::json!({
             "status": status,
             "message": format!(
-                "{base_message} (recovered with {} preserved backup(s): {summary})",
+                "{base_message} (recovered with {} preserved backup(s))",
                 preserved_backups.len()
             ),
             "preservedBackups": items
@@ -31362,19 +31372,32 @@ fn cycle_end_message(result: &cloud_service::SyncOperationResult) -> String {
     }
 }
 
-/// Report a visible background cycle: log, badges, tray, events. `stopped`:
-/// the worker was asked to stop while it ran.
+/// What a visible background cycle ended with.
+struct CycleEnd<'a> {
+    result: &'a cloud_service::SyncOperationResult,
+    preserved_backups: &'a [(String, String)],
+    /// The account its files are for ([`cloud_account::told_to_all`]).
+    account: serde_json::Value,
+    /// The worker was asked to stop while it ran.
+    stopped: bool,
+}
+
+/// Report a visible background cycle: log, badges, tray, events.
 /// Returns `true` when packaged CFAPI badge commit detected a version/USN
 /// divergence and requires follow-up reconciliation.
 async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
-    result: &cloud_service::SyncOperationResult,
-    preserved_backups: &[(String, String)],
+    cycle: CycleEnd<'_>,
     worker_epoch: u64,
     pre_cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
-    stopped: bool,
 ) -> bool {
+    let CycleEnd {
+        result,
+        preserved_backups,
+        account,
+        stopped,
+    } = cycle;
     if !result.errors.is_empty() {
         warn!(
             "Background sync had errors ({}): first={:?}",
@@ -31475,10 +31498,11 @@ async fn finish_background_cycle(
                 .collect();
             let _ = app.emit(
                 "cloud-sync-recovery-backup",
-                serde_json::json!({ "preservedBackups": items }),
+                serde_json::json!({ "preservedBackups": items, "account": account }),
             );
         }
-        let complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        let mut complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        complete_payload["account"] = account;
         let _ = app.emit("cloud_sync_complete", &complete_payload);
     });
     needs_badge_reconciliation
@@ -32346,11 +32370,20 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     let needs_reconcile = finish_background_cycle(
                         app.as_ref(),
                         &config,
-                        &agg,
-                        &agg_preserved_backups,
+                        CycleEnd {
+                            result: &agg,
+                            preserved_backups: &agg_preserved_backups,
+                            // Of the folders that ran, not of `config`: the
+                            // first folder may be waiting for its account.
+                            account: cloud_account::told_to_all(
+                                runs.iter()
+                                    .filter(|(_, run)| !matches!(run, PairRun::Idle))
+                                    .map(|(cfg, _)| cfg),
+                            ),
+                            stopped,
+                        },
                         worker_epoch,
                         pre_cycle_scope,
-                        stopped,
                     )
                     .await;
                     if needs_reconcile {
@@ -36531,14 +36564,20 @@ mod background_sync_quit_guard_tests {
                 ..Default::default()
             };
             let result = empty_sync_result();
+            let end = |stopped| CycleEnd {
+                result: &result,
+                preserved_backups: &[],
+                account: serde_json::Value::Null,
+                stopped,
+            };
             let first = CloudSyncGuard::acquire().expect("setup: no other sync");
             let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
-            finish_background_cycle(None, &config, &result, &[], 0, None, true).await;
+            finish_background_cycle(None, &config, end(true), 0, None).await;
             assert!(!a_later_run_reported(stopped_run), "its own end");
             drop(first);
             let second = CloudSyncGuard::acquire().expect("setup: free again");
             assert!(!a_later_run_reported(stopped_run), "still running");
-            finish_background_cycle(None, &config, &result, &[], 0, None, false).await;
+            finish_background_cycle(None, &config, end(false), 0, None).await;
             drop(second);
             assert!(a_later_run_reported(stopped_run), "a newer end is lost");
         });
@@ -36991,7 +37030,8 @@ mod background_sync_quit_guard_tests {
             bench.activate(bench.second);
             assert_eq!(shown(), [scope(&two)], "the panel of the second account");
             // The same for the notices of kept files: each account finds its
-            // own, still unacknowledged, and a pair that is gone is nobody's.
+            // own, still unacknowledged; those of a pair that is gone name files
+            // of an account that cannot be told, so nobody is shown them.
             let written = |id: &str| (format!("/{id}/a.txt"), format!("/{id}/a.txt.bak"));
             for pair in [&one, &two] {
                 sync::record_recovery_backup_notices(
@@ -37002,16 +37042,37 @@ mod background_sync_quit_guard_tests {
                 .unwrap();
             }
             sync::record_recovery_backup_notices("/gone", "/gone", &[written("gone")]).unwrap();
-            let of_this_test = || -> Vec<(String, String)> {
+            let of_this_test = |account: i64| -> Vec<(String, String)> {
                 let all = [written("one"), written("two"), written("gone")];
-                let mut seen = pending_recovery_backup_notices().unwrap();
+                let mut seen = pending_recovery_backup_notices(Some(account))
+                    .unwrap()
+                    .expect("the account is active");
                 seen.retain(|notice| all.contains(notice));
                 seen.sort();
                 seen
             };
-            assert_eq!(of_this_test(), [written("gone"), written("two")]);
+            assert_eq!(of_this_test(bench.second), [written("two")]);
+            // The window still has the first account, or none, in front.
+            for behind in [Some(bench.first), None] {
+                assert_eq!(pending_recovery_backup_notices(behind), Ok(None));
+            }
+            let told =
+                |pair: &cloud_pairs::CloudPathPair| cloud_account::told_to(&pair.to_cloud_config());
+            assert_eq!(told(&two), serde_json::json!(bench.second));
+            assert_eq!(told(&one), serde_json::json!(-1), "nobody in the window");
+            // The report of a cycle follows the folders that ran.
+            let (first, second) = (one.to_cloud_config(), two.to_cloud_config());
+            let all = |ran: &[&CloudConfig]| cloud_account::told_to_all(ran.iter().copied());
+            assert_eq!(all(&[&second]), serde_json::json!(bench.second));
+            assert_eq!(all(&[&second, &first]), serde_json::json!(-1));
             bench.activate(bench.first);
-            assert_eq!(of_this_test(), [written("gone"), written("one")]);
+            assert_eq!(of_this_test(bench.first), [written("one")]);
+            // Pairs that cannot be read are not "no pairs": nobody is told.
+            let pairs_file = cloud_pairs::get_pairs_path();
+            let readable = std::fs::read(&pairs_file).unwrap();
+            std::fs::write(&pairs_file, b"{").unwrap();
+            assert!(pending_recovery_backup_notices(Some(bench.first)).is_err());
+            std::fs::write(&pairs_file, readable).unwrap();
             assert_eq!(shown(), [scope(&one)], "the panel of the first account");
             // Folders that both accounts sync: the notice is of both.
             let mut shared = two.clone();
@@ -37019,7 +37080,7 @@ mod background_sync_quit_guard_tests {
             shared.remote_path = one.remote_path.clone();
             save_pairs(vec![one.clone(), shared]);
             bench.activate(bench.second);
-            assert!(of_this_test().contains(&written("one")));
+            assert!(of_this_test(bench.second).contains(&written("one")));
             save_pairs(vec![one.clone(), two.clone()]);
             bench.activate(bench.first);
             let ended = sync_now(None).await.expect("the pair of the first account");
@@ -38111,8 +38172,9 @@ mod background_sync_quit_guard_tests {
 
         let status = build_cloud_sync_status_payload(&res, &backups, "active");
         let msg = status["message"].as_str().unwrap();
-        assert!(msg.contains("a_first.txt -> /cloud/.aeroftp_bak_first.aerotmp"));
-        assert!(msg.contains("z_second.txt -> /cloud/.aeroftp_bak_second.aerotmp"));
+        // The tray shows it to whoever is there: how many, not which.
+        assert!(msg.contains("2 preserved backup(s)"), "{msg}");
+        assert!(!msg.contains("a_first.txt"), "{msg}");
         let status_list = status["preservedBackups"].as_array().unwrap();
         assert_eq!(status_list.len(), 2);
         assert_eq!(status_list[0]["originalPath"], "a_first.txt");

@@ -5342,7 +5342,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_that_is_not_the_whole_file_leaves_the_local_copy() {
         use crate::providers::copy_stop::fixture;
-        for (parts, size, whole) in [(1, 8, true), (2, 16, false), (1, 9, false)] {
+        for (parts, size, whole) in [(1, 8, true), (2, 16, false), (1, 9, false), (0, 0, true)] {
             let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
             let shard = std::sync::Arc::clone(&origin);
             let (base, _seen) = fixture::serve(move |request, _| {
@@ -5379,6 +5379,16 @@ mod tests {
                 (whole, !whole),
                 "{parts} parts: {result:?}"
             );
+            if size == 0 {
+                // A folder in its place: the empty file cannot be put there.
+                let taken = dir.path().join("taken");
+                std::fs::create_dir(&taken).unwrap();
+                std::fs::write(taken.join("inside"), b"kept").unwrap();
+                let result = provider
+                    .download("/big.bin", taken.to_str().unwrap(), None)
+                    .await;
+                assert!(result.is_err(), "an empty file that was not written");
+            }
         }
     }
 }

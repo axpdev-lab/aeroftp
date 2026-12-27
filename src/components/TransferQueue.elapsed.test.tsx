@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
 
 import { TransferQueue, type TransferItem } from './TransferQueue';
-import { clearRestoredFlags, queueElapsedSpan } from './transferQueueActions';
+import { clearRestoredFlags, dropRows, queueElapsedSpan } from './transferQueueActions';
 import { formatClock } from '../utils/formatters';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -69,4 +69,22 @@ it('always writes the hours', () => {
     expect(formatClock(0)).toBe('00:00:00');
     expect(formatClock(3_661_999)).toBe('01:01:01');
     expect(formatClock(100 * 3_600_000)).toBe('100:00:00');
+});
+
+it('gives no time to a restored row that was stopped before its Resume', () => {
+    for (const status of ['error', 'pending'] as const) {
+        expect(queueElapsedSpan([row('a', { status, restored: true, endTime: START + 1 })])).toEqual({ startedAt: null, endedAt: null });
+    }
+});
+
+it('does not jump back when the first rows of a running group leave the list', () => {
+    const done = row('a', { status: 'completed', endTime: START + 30_000 });
+    const items = [done, row('b', { startTime: START + 30_000 }), row('c', { status: 'pending', startTime: START + 60_000 })];
+    const left = dropRows(items, item => item.status === 'completed');
+    expect(left.map(item => item.id)).toEqual(['b', 'c']);
+    expect(queueElapsedSpan(left)).toEqual({ startedAt: START, endedAt: null });
+    expect(queueElapsedSpan(dropRows(left, item => item.id === 'b')).startedAt).toBe(START);
+    // What another account has running takes no time from this one.
+    const theirs = row('z', { startTime: START + 90_000 });
+    expect(dropRows([done, theirs], item => item.id === 'a', item => item.id !== 'z')).toEqual([theirs]);
 });

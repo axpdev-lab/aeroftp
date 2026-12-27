@@ -170,6 +170,9 @@ async function compileHandleQuit(deps: {
     formsGuardRef: { current: () => null },
     quitPendingRef: { current: false },
     setQuitPending: vi.fn(),
+    setFormsLocked: vi.fn(),
+    setLockedRefusal: vi.fn(),
+    quitLocked: () => false,
     prepareQuitApp: deps.prepareQuitApp ?? vi.fn(async () => undefined),
     cancelPreparedQuit: deps.cancelPreparedQuit ?? vi.fn(async () => undefined),
     t: deps.t ?? ((key: string) => key),
@@ -363,6 +366,8 @@ describe('quit guard behavioral regressions', () => {
       setShowActivityLog: vi.fn(),
       formsGuardRef: { current: (include?: (version: symbol) => boolean) => draft.guard(include) },
       quitLocked: vi.fn(() => false),
+      setFormsLocked: vi.fn(),
+      setLockedRefusal: vi.fn(),
       getCurrentWindow: () => ({ isVisible: async () => false, show, unminimize: vi.fn(), setFocus: vi.fn() }),
       mayLeaveAccount: vi.fn(async () => true),
       prepareQuitApp: vi.fn(async () => undefined),
@@ -393,6 +398,25 @@ describe('quit guard behavioral regressions', () => {
     expect(deps.prepareQuitApp).not.toHaveBeenCalled();
     expect(deps.mayLeaveAccount).not.toHaveBeenCalled();
     expect(deps.setShowActivityLog).toHaveBeenCalledWith(true);
+    // The lock screen covers the toast: it says so itself.
+    expect(deps.setLockedRefusal).toHaveBeenCalledWith('modalGuard.dirtyTitle');
+    expect(APP.match(/lockFeedback=\{lockFeedback\}/g)).toHaveLength(2);
+  });
+
+  it('takes no edit in a server form from the last question on, until a quit that fails', async () => {
+    const { deps } = formQuit();
+    const seen: string[] = [];
+    deps.setFormsLocked.mockImplementation((locked: boolean) => { seen.push(`locked ${locked}`); });
+    deps.mayLeaveAccount.mockImplementation(async () => { seen.push('asked'); return true; });
+    deps.prepareQuitApp.mockImplementation(async () => { seen.push('prepared'); });
+    deps.quitApp.mockImplementationOnce(async () => { seen.push('quit'); });
+    const quit = await compileHandleQuit(deps);
+    await quit();
+    expect(seen).toEqual(['asked', 'locked true', 'prepared', 'quit']);
+    deps.quitApp.mockRejectedValueOnce(new Error('Active file transfer'));
+    await (await compileHandleQuit({ ...deps, quitPendingRef: { current: false } }))();
+    expect(seen[seen.length - 1]).toBe('locked false');
+    expect(APP).toMatch(/\{\.\.\.\(formsLocked \? \{ inert: '' \} : \{\}\)\}>\s*<IntroHub/);
   });
 
   it.each([false, true])('cancels preparation for an edit during the wait, already dirty = %s', async dirty => {

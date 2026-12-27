@@ -22767,18 +22767,7 @@ async fn run_cli_tui_worker(
                             let _ = session.provider_mut().disconnect().await;
                             match info {
                                 Ok(info) => {
-                                    let prev_user = cli.user.replace(identity.user_name.clone());
-                                    let prev_profile =
-                                        cli.profile.replace(identity.profile_selector.clone());
-                                    persist_quota_to_profile(
-                                        cli,
-                                        info.used,
-                                        info.total,
-                                        "api",
-                                        Some("api"),
-                                    );
-                                    cli.user = prev_user;
-                                    cli.profile = prev_profile;
+                                    persist_refreshed_quota(cli, &identity, info.used, info.total);
                                     WorkerEvent::QuotaReady {
                                         profile_id,
                                         used: info.used,
@@ -31090,7 +31079,9 @@ fn duplicate_or_convert_mode_in_vault(
     // conversion stands either way; a credential left behind is named.
     if replace_in_slot && !source_id.is_empty() {
         for key in std::iter::once(source_key).chain(overlay_keys) {
-            if let Err(error) = dual_delete_server_cred(store, scoped_uid, &key) {
+            if let Err(error) = ftp_client_gui_lib::user_partitions::delete_replaced_profile_secret(
+                store, target.id, &source_id, &key,
+            ) {
                 eprintln!(
                     "Warning: the source profile's credential {key} was not removed: {error}"
                 );
@@ -52793,7 +52784,21 @@ fn resolve_profile_manual_total(cli: &Cli) -> Option<u64> {
         .filter(|&t| t > 0)
 }
 
-/// Persist a scanned `used` figure into the active `--profile`'s
+/// Persist the figures the server of `identity` just gave the TUI.
+fn persist_refreshed_quota(
+    cli: &mut Cli,
+    identity: &cli_tui::session::TuiSessionIdentity,
+    used: u64,
+    total: u64,
+) {
+    let user = cli.user.replace(identity.user_name.clone());
+    let profile = cli.profile.replace(identity.profile_selector.clone());
+    persist_quota_to_profile(cli, used, total, "api", Some("api"));
+    cli.user = user;
+    cli.profile = profile;
+}
+
+/// Persist a `used` figure, read from the API or scanned, into the active `--profile`'s
 /// `lastQuota` (item 4b) so the GUI My Servers card/row, `profiles` and a
 /// later `df` show it without rescanning. Best-effort: URL-mode runs and
 /// vault failures simply skip persistence.
@@ -52826,6 +52831,14 @@ fn persist_quota_to_profile(
                     q.insert("totalSource".into(), serde_json::json!(src));
                 }
                 p.insert("lastQuota".into(), serde_json::Value::Object(q));
+                // As the GUI: a scan is our own measure, and says nothing of
+                // what the server answered.
+                if used_source == "api" {
+                    p.insert(
+                        "lastQuotaStatus".into(),
+                        serde_json::json!({ "state": "reported", "checked_at": now }),
+                    );
+                }
             }
             Ok(())
         },
@@ -104046,6 +104059,128 @@ mod tests {
         }
         assert_child_finishes_with_open_stdin(
             "tests::a_mode_convert_stays_on_the_account_it_began_with",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// An import keeps profile ids, so two accounts may hold one. A convert in
+    /// the second takes its own secrets away, and leaves the vault copies the
+    /// first may still read.
+    #[test]
+    fn a_mode_convert_leaves_the_secrets_of_an_account_with_the_same_profile_id() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CONVERT_SHARED_ID_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "koofr-api", "name": "k", "protocol": "koofr", "host": "app.koofr.net"
+                });
+                let (owner, other) = two_accounts_one_profile_each(&store, profile.clone());
+                up::cli_update_server_profiles_for_user(&store, other, |list| {
+                    list.push(profile);
+                    true
+                })
+                .unwrap();
+                let secrets = ["server_koofr-api", "aerocrypt_overlay_pw_koofr-api"];
+                for key in secrets {
+                    up::store_credential_for_user_dual(&store, other, key, "other-secret").unwrap();
+                    // As the vault of the first account from before the accounts.
+                    store.store(key, "owner-secret").unwrap();
+                }
+                up::cli_set_active_user(&store, other).unwrap();
+                duplicate_or_convert_mode_in_vault(
+                    &cli,
+                    &store,
+                    "koofr-api",
+                    "webdav",
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(listed_and_rows(&store, other, &secrets).1, [0, 0]);
+                for key in secrets {
+                    assert_eq!(store.get(key).unwrap().as_str(), "owner-secret", "{key}");
+                }
+                // The same id again, now without a secret of its own in the
+                // other account: the one in the vault is of who converts.
+                let shared = serde_json::json!({
+                    "id": "koofr-two", "name": "k2", "protocol": "koofr", "host": "app.koofr.net"
+                });
+                for user in [owner, other] {
+                    up::cli_update_server_profiles_for_user(&store, user, |list| {
+                        list.push(shared.clone());
+                        true
+                    })
+                    .unwrap();
+                }
+                up::store_credential_for_user_dual(&store, other, "server_koofr-two", "mine")
+                    .unwrap();
+                duplicate_or_convert_mode_in_vault(
+                    &cli,
+                    &store,
+                    "koofr-two",
+                    "webdav",
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert!(
+                    up::cli_read_credential_with_fallback(&store, owner, "server_koofr-two")
+                        .unwrap()
+                        .is_none()
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_mode_convert_leaves_the_secrets_of_an_account_with_the_same_profile_id",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// Figures the server gave are saved as such, and take away an earlier
+    /// "this server has no quota", which would hide them.
+    #[test]
+    fn a_quota_refreshed_in_the_tui_is_saved_as_the_servers() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_TUI_QUOTA_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let (owner, _) = two_accounts_one_profile_each(
+                    &store,
+                    serde_json::json!({
+                        "id": "q", "name": "q", "protocol": "sftp",
+                        "lastQuotaStatus": { "state": "unsupported", "checked_at": "before" }
+                    }),
+                );
+                let user_name = up::cli_get_active_user(&store).unwrap().unwrap().name;
+                let identity = cli_tui::session::TuiSessionIdentity {
+                    user_name,
+                    profile_selector: "q".into(),
+                    profile_name: "q".into(),
+                    protocol: "sftp".into(),
+                    host: String::new(),
+                };
+                persist_refreshed_quota(&mut cli, &identity, 10, 20);
+                let list = up::cli_list_server_profiles_for_user(&store, owner).unwrap();
+                assert_eq!(list[0]["lastQuota"]["usedSource"], "api");
+                assert_eq!(list[0]["lastQuota"]["used"], 10);
+                assert_eq!(list[0]["lastQuotaStatus"]["state"], "reported");
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_quota_refreshed_in_the_tui_is_saved_as_the_servers",
             &[(CHILD, "1")],
         );
     }

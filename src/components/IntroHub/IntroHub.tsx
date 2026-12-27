@@ -12,7 +12,7 @@ import { PortableIsolationBanner } from './PortableIsolationBanner';
 import { ConnectionScreen } from '../ConnectionScreen';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
 import type { FormsGuard } from './formDraft';
-import { useFormTabClose } from './useFormTabClose';
+import { isSaving, useFormTabClose } from './useFormTabClose';
 import { ExportImportDialog } from '../ExportImportDialog';
 import { getTotalServiceCount } from './discoverData';
 import { getProviderById } from '../../providers';
@@ -343,7 +343,7 @@ export function IntroHub(props: IntroHubProps) {
     useEffect(() => {
         if (!formsGuardRef) return;
         formsGuardRef.current = include => {
-            const guards = formTabIds.map(id => draftOf(id).guard(include));
+            const guards = formTabIds.map(id => isSaving(id) ? 'busy' : draftOf(id).guard(include));
             return guards.includes('dirty') ? 'dirty' : guards.includes('busy') ? 'busy' : null;
         };
         return () => { formsGuardRef.current = () => null; };

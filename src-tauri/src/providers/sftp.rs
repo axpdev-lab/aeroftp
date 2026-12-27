@@ -15,6 +15,7 @@ use super::{
     ChecksumCapability, ProviderConfig, ProviderError, ProviderTransferExecutorKind, ProviderType,
     RemoteEntry, SftpConfig, StorageProvider,
 };
+use crate::host_key_check::{known_hosts_name, saved_key_matches};
 use crate::ssh_exec::ssh_exec_collect;
 use async_trait::async_trait;
 use russh::client::AuthResult;
@@ -1021,10 +1022,11 @@ impl HostKeyRefusal {
     /// what to do about it.
     fn into_error(self, host: &str, port: u16) -> ProviderError {
         // How known_hosts writes the host, which is what `ssh-keygen -R` takes.
+        let name = known_hosts_name(host);
         let entry = if port == 22 {
-            host.to_string()
+            name.to_string()
         } else {
-            format!("[{host}]:{port}")
+            format!("[{name}]:{port}")
         };
         ProviderError::HostKeyRejected(match self {
             Self::Changed { line } => format!(
@@ -1093,13 +1095,16 @@ impl SshHandler {
 fn check_saved_host_key(host: &str, port: u16, key: &PublicKey) -> Result<bool, keys::Error> {
     #[cfg(test)]
     if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
-        return known_hosts::check_known_hosts_path(host, port, key, path);
+        return saved_key_matches(host, |host| {
+            known_hosts::check_known_hosts_path(host, port, key, &path)
+        });
     }
-    known_hosts::check_known_hosts(host, port, key)
+    saved_key_matches(host, |host| known_hosts::check_known_hosts(host, port, key))
 }
 
 /// Save the key of a server trusted on first use in `~/.ssh/known_hosts`.
 fn save_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), keys::Error> {
+    let host = known_hosts_name(host);
     #[cfg(test)]
     if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
         return known_hosts::learn_known_hosts_path(host, port, key, path);

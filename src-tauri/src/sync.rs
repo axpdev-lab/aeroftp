@@ -5234,26 +5234,15 @@ pub fn list_all_pending_recovery_backup_notices() -> Result<Vec<(String, String)
     list_pending_recovery_backup_notices_in(&conn, None)
 }
 
-/// [`list_all_pending_recovery_backup_notices`] without those that only the
-/// pairs of `left_out`, as `(local, remote)`, wrote. They stay unacknowledged.
-pub(crate) fn list_pending_recovery_backup_notices_without(
-    left_out: &[(String, String)],
+/// The unacknowledged notices of `pairs`, as `(local, remote)`.
+pub(crate) fn list_pending_recovery_backup_notices_of(
+    pairs: &[(String, String)],
 ) -> Result<Vec<(String, String)>, String> {
-    let left_out: Vec<String> = left_out
-        .iter()
-        .map(|(local, remote)| index_filename(local, remote))
-        .collect();
     let conn = intent_connection()?;
-    let mut stmt = conn
-        .prepare("SELECT DISTINCT pair FROM recovery_backup_notices WHERE acked=0 ORDER BY pair")
-        .map_err(|e| e.to_string())?;
-    let pairs = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for pair in pairs.iter().filter(|pair| !left_out.contains(pair)) {
-        for notice in list_pending_recovery_backup_notices_in(&conn, Some(pair))? {
+    for (local, remote) in pairs {
+        let pair = index_filename(local, remote);
+        for notice in list_pending_recovery_backup_notices_in(&conn, Some(&pair))? {
             if !out.contains(&notice) {
                 out.push(notice);
             }

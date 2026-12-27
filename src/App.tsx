@@ -423,7 +423,7 @@ import { useLockNow } from './hooks/useLockNow';
 import type { LockScope } from './utils/lockNow';
 import { LEAVE_ACCOUNT_EVENT, type LeaveAccountDetail } from './components/UserDropdown';
 import { GuardedCloseConfirm } from './components/GuardedCloseConfirm';
-import { LockNowError } from './components/LockNowError';
+import { LockNotice, LockNowError } from './components/LockNowError';
 import { LockScreen } from './components/LockScreen';
 import { AccountLockScreen } from './components/AccountLockScreen';
 import {
@@ -3322,10 +3322,19 @@ const App: React.FC = () => {
   const [quitPending, setQuitPending] = useState(false);
 
   const quitLocked = useLatestCallback(() => windowLocked);
+  /** Why a quit asked from the lock screen, which covers the toasts, was refused. */
+  const [lockedRefusal, setLockedRefusal] = useState<string | null>(null);
+  useEffect(() => { if (!windowLocked) setLockedRefusal(null); }, [windowLocked]);
+  const lockFeedback = lockNow.error
+    ? <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />
+    : lockedRefusal && <LockNotice title={lockedRefusal} onClose={() => setLockedRefusal(null)} />;
+  /** From the last question to the exit, a server form takes no more edits. */
+  const [formsLocked, setFormsLocked] = useState(false);
   const handleQuit = useLatestCallback(async () => {
     if (quitPendingRef.current) return;
     const refuseQuit = (title: string) => {
       setShowActivityLog(true);
+      if (quitLocked()) setLockedRefusal(title);
       window.dispatchEvent(
         new CustomEvent('aeroftp-toast', {
           detail: {
@@ -3394,7 +3403,7 @@ const App: React.FC = () => {
         await win.setFocus();
         const refusal = refusalTitle();
         if (refusal || quitLocked()) {
-          refuseQuit(refusal ?? t('modalGuard.dirtyTitle'));
+          refuseQuit(refusal ?? t(formsGuardRef.current() === 'busy' ? 'modalGuard.busyTitle' : 'modalGuard.dirtyTitle'));
           return;
         }
         const kind = formsGuardRef.current(revision => {
@@ -3412,6 +3421,7 @@ const App: React.FC = () => {
           return;
         }
       }
+      setFormsLocked(true);
       // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
       // without exiting yet.
       await prepareQuitApp();
@@ -3464,6 +3474,7 @@ const App: React.FC = () => {
       if (!quitCommitted) {
         quitPendingRef.current = false;
         setQuitPending(false);
+        setFormsLocked(false);
       }
     }
   });
@@ -22425,7 +22436,7 @@ const App: React.FC = () => {
       {isAppLocked && (masterPasswordSet || autoKeyringTotpRequired) && (
         <LockScreen
           mode={autoKeyringTotpRequired ? 'totp' : 'master'}
-          lockFeedback={lockNow.error && <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />}
+          lockFeedback={lockFeedback}
           onUnlock={() => {
             setIsAppLocked(false);
             setAutoKeyringTotpRequired(false);
@@ -22441,7 +22452,7 @@ const App: React.FC = () => {
           renders nothing and lets the main app boot through. */}
       {vaultBootComplete && !isAppLocked && accountLockState === 'needed' && (
         <AccountLockScreen
-          lockFeedback={lockNow.error && <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />}
+          lockFeedback={lockFeedback}
           onContinue={() => {
             setAccountLockState('ready');
             setServersRefreshKey(k => k + 1);
@@ -23649,6 +23660,7 @@ const App: React.FC = () => {
           isOpen={showCloudPanel}
           onClose={() => setShowCloudPanel(false)}
           onOpenServers={() => setShowConnectionScreen(true)}
+          account={tabsAccount}
         />
         {showVaultPanel && <VaultPanel onClose={() => setShowVaultPanel(false)} initialMode={showVaultPanel.mode} initialContainerKind={showVaultPanel.containerKind} initialPath={showVaultPanel.path} initialFiles={showVaultPanel.files} initialFolderPath={showVaultPanel.folderPath} initialOutputDir={showVaultPanel.outputDir} isConnected={isConnected} iconProvider={iconProvider} onOverlaySessionChange={handleAeroVaultOverlaySessionChange} onVaultCreated={(dir) => {
           // Refresh whichever local panel is showing the folder the new vault was
@@ -24167,7 +24179,7 @@ const App: React.FC = () => {
               the Home button or '+' tab. Hidden via CSS when a session is in
               the foreground: zero remount = zero flash of the empty state.
               Only another account mounts it anew (see `windowMount`). */}
-          <div className={showConnectionScreen ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          <div className={showConnectionScreen ? 'flex-1 min-h-0 flex flex-col' : 'hidden'} {...(formsLocked ? { inert: '' } : {})}>
             <IntroHub
               visible={showConnectionScreen}
               key={windowMount}

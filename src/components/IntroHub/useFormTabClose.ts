@@ -24,7 +24,7 @@ const saveButton = (id: string): HTMLButtonElement | null =>
     document.querySelector<HTMLButtonElement>(`[data-form-tab-id="${id}"] button[data-form-save]`);
 
 /** A save under way closes the tab itself, or gives the form back. */
-const isSaving = (id: string): boolean => !!document.querySelector(`[data-form-tab-id="${id}"] [inert]`);
+export const isSaving = (id: string): boolean => !!document.querySelector(`[data-form-tab-id="${id}"] [inert]`);
 
 /**
  * Closes form tabs, asking first for each one with unsaved changes. Saving goes
