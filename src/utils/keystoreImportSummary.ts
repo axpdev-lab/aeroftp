@@ -48,11 +48,11 @@ const asSentence = (error: string): string => {
     return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 };
 
-/** The text after the code can also list vault values that could not be
- * put back. Keep it whole: the backend provides no separate detail field. */
+/** The code's own line says in English what the translation says; the lines
+ * after it, when present, name vault values that could not be put back. */
 export function partitionRestoreWarning(error: string | undefined, t: TranslationFunction): string | null {
     if (!error || !/^PARTITION_NOT_RESTORED(?::|$)/.test(error)) return null;
-    const detail = error.slice('PARTITION_NOT_RESTORED:'.length).trim();
+    const detail = error.split('\n').slice(1).join(' ').trim();
     const warning = t('settings.keystorePartitionNotRestored');
     return detail ? `${warning} ${asSentence(detail)}` : warning;
 }

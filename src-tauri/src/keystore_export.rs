@@ -2568,7 +2568,7 @@ fn apply_profile_decisions(
             PARTITION_NOT_RESTORED.to_string()
         } else {
             format!(
-                "{PARTITION_NOT_RESTORED}, but for the backup's values of {} the vault section wrote, which could not be put back",
+                "{PARTITION_NOT_RESTORED}\nThe backup's values of {}, written by the vault section, could not be put back",
                 failures.join(", ")
             )
         });
@@ -2956,7 +2956,8 @@ fn put_back_vault_section(
 }
 
 /// The refusal of a profile step planned for the backup's partition when that
-/// partition was not restored: this device's list and credentials stay.
+/// partition was not restored: this device's list and credentials stay. The app
+/// shows its own translation of this line, and what follows on the next lines.
 const PARTITION_NOT_RESTORED: &str = "PARTITION_NOT_RESTORED: the backup's account database was not restored, so the choices made for its server list were not applied; this device's server list and credentials are unchanged";
 
 /// Phase, current and total, as reported to the import progress callback.

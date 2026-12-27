@@ -410,6 +410,35 @@ impl ImmichProvider {
             .await
     }
 
+    /// Every asset of a `POST /search/metadata`, with its size where known.
+    ///
+    /// Immich gives the size only with `withExif`, and then leaves out every
+    /// asset whose metadata it has not read yet (seen on 4.0.1). A photo
+    /// missing from a listing is one `sync --delete` would remove, so the list
+    /// comes from a walk without it and the second walk only adds the sizes.
+    async fn search_metadata_paged(
+        &self,
+        original_filename: Option<&str>,
+        is_favorite: Option<bool>,
+        album_id: Option<&str>,
+        size: u32,
+    ) -> Result<Vec<ImmichAsset>, ProviderError> {
+        let (mut all, sized) = tokio::try_join!(
+            self.walk_metadata(original_filename, is_favorite, album_id, size, false),
+            self.walk_metadata(original_filename, is_favorite, album_id, size, true),
+        )?;
+        let mut exif: HashMap<String, ImmichExif> = sized
+            .into_iter()
+            .filter_map(|a| a.exif_info.map(|e| (a.id, e)))
+            .collect();
+        for asset in &mut all {
+            if let Some(info) = exif.remove(&asset.id) {
+                asset.exif_info = Some(info);
+            }
+        }
+        Ok(all)
+    }
+
     /// Walk `POST /search/metadata` to the end and return everything.
     ///
     /// The previous form sent `page: 1` and ignored `nextPage`, so any library
@@ -417,12 +446,13 @@ impl ImmichProvider {
     /// a partial list that looks whole is what makes `sync --delete` treat the
     /// files missing from it as orphans. A page that cannot be read is an
     /// error, never a shorter list.
-    async fn search_metadata_paged(
+    async fn walk_metadata(
         &self,
         original_filename: Option<&str>,
         is_favorite: Option<bool>,
         album_id: Option<&str>,
         size: u32,
+        with_exif: bool,
     ) -> Result<Vec<ImmichAsset>, ProviderError> {
         let url = self.api_url("/search/metadata");
         let mut all: Vec<ImmichAsset> = Vec::new();
@@ -432,10 +462,11 @@ impl ImmichProvider {
         loop {
             let mut body = serde_json::json!({
                 "size": size,
-                "page": page,
-                // The file size is in there, and nowhere else.
-                "withExif": true
+                "page": page
             });
+            if with_exif {
+                body["withExif"] = serde_json::Value::Bool(true);
+            }
 
             if let Some(fname) = original_filename {
                 body["originalFileName"] = serde_json::Value::String(fname.to_string());
@@ -1831,15 +1862,24 @@ mod tests {
                         let pages = std::sync::Arc::clone(&pages);
                         async move {
                             let req: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-                            if req["withExif"] != json!(true) {
-                                return (
-                                    axum::http::StatusCode::BAD_REQUEST,
-                                    Json(json!({"message": "the sizes were not asked for"})),
-                                );
-                            }
+                            let with_exif = req["withExif"] == json!(true);
                             let page = req["page"].as_u64().unwrap_or(1) as usize;
                             match pages.get(page.saturating_sub(1)) {
-                                Some(Some(v)) => (axum::http::StatusCode::OK, Json(v.clone())),
+                                Some(Some(v)) => {
+                                    // As Immich does: `withExif` drops the assets
+                                    // with no metadata, and without it there is none.
+                                    let mut v = v.clone();
+                                    if let Some(items) = v["assets"]["items"].as_array_mut() {
+                                        if with_exif {
+                                            items.retain(|i| i["exifInfo"].is_object());
+                                        } else {
+                                            for i in items {
+                                                i["exifInfo"] = Value::Null;
+                                            }
+                                        }
+                                    }
+                                    (axum::http::StatusCode::OK, Json(v))
+                                }
                                 Some(None) | None => (
                                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                                     Json(json!({"message": "boom"})),
@@ -2092,6 +2132,31 @@ mod tests {
             matches!(result, Err(ProviderError::NotFound(_))),
             "a name absent from this album must not be resolved from elsewhere, got {:?}",
             result.map(|(_, a)| a.id)
+        );
+    }
+
+    /// A photo whose metadata Immich has not read yet has no size to give. It is
+    /// still in the listing: `sync --delete` would take it for an orphan.
+    #[tokio::test]
+    async fn a_photo_without_metadata_stays_in_the_listing() {
+        let mut first = immich3::page(&["read", "waiting"], Some("2"));
+        first["assets"]["items"][0]["exifInfo"] = serde_json::json!({"fileSizeInByte": 1234});
+        let mut last = immich3::page(&["later"], None);
+        last["assets"]["items"][0]["exifInfo"] = serde_json::json!({"fileSizeInByte": 5678});
+        let srv = immich3::spawn(3, vec![Some(first), Some(last)]).await;
+        let provider = ImmichProvider::new(ImmichConfig::new(&srv.base, "KEY"));
+
+        let assets = provider.get_album_assets("album-1").await.unwrap();
+
+        let listed: Vec<_> = assets
+            .iter()
+            .map(|a| provider.asset_to_remote_entry(a, "/Probe Album"))
+            .map(|e| (e.name, e.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [("read.jpg", 1234), ("waiting.jpg", 0), ("later.jpg", 5678)]
+                .map(|(name, size)| (name.to_string(), size))
         );
     }
 

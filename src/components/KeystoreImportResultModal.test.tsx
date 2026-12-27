@@ -13,11 +13,12 @@ vi.mock('../hooks/useDraggableModal', () => ({ useDraggableModal: () => ({}) }))
 it('keeps the translated account restore warning and its details in the restart dialog', () => {
     const result = {
         imported: 1, skipped: 0, requiresRestart: true,
-        profileDecisionsError: 'PARTITION_NOT_RESTORED: failed to put back key_42',
+        profileDecisionsError: 'PARTITION_NOT_RESTORED: said by the translation\nfailed to put back key_42',
     };
     const html = renderToStaticMarkup(<KeystoreImportResultModal result={result} onClose={() => {}} />);
     expect(html).toContain('settings.keystorePartitionNotRestored');
     expect(html).toContain('failed to put back key_42');
+    expect(html).not.toContain('said by the translation');
 });
 
 it('translates both file import error titles', () => {
