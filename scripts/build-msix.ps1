@@ -83,6 +83,18 @@ function Invoke-Magick([string]$Magick, [string[]]$MagickArgs) {
   if ($LASTEXITCODE -ne 0) { throw "magick failed ($LASTEXITCODE): $($MagickArgs -join ' ')" }
 }
 
+function Assert-ManifestApplications([xml]$Manifest, [string]$Stage) {
+  # Partner Center rejects an app hidden from the app list as headless, and
+  # neither makeappx nor WACK reports it: stop here, not at the upload.
+  if (@($Manifest.SelectNodes('//@AppListEntry[.="none"]')).Count -gt 0) {
+    throw 'AppListEntry="none" makes a headless app, which Partner Center rejects'
+  }
+  # an alias may start another executable than its Application: it must ship
+  foreach ($node in @($Manifest.SelectNodes('//@Executable'))) {
+    if (-not (Test-Path (Join-Path $Stage $node.Value))) { throw "Manifest references missing executable: $($node.Value)" }
+  }
+}
+
 function Invoke-TestSign([string]$MsixPath, [string]$OutDir) {
   $signtool = Find-SdkTool 'signtool.exe'
   $cerPath = $null
@@ -260,15 +272,7 @@ try {
   Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
   [xml]$doc = Get-Content $manifestPath -Raw   # fails on malformed XML
 
-  # Partner Center rejects an app hidden from the app list as headless, and
-  # neither makeappx nor WACK reports it: stop here, not at the upload.
-  if (@($doc.SelectNodes('//@AppListEntry[.="none"]')).Count -gt 0) {
-    throw 'AppListEntry="none" makes a headless app, which Partner Center rejects'
-  }
-  # an alias may start another executable than its Application: it must ship
-  foreach ($node in @($doc.SelectNodes('//@Executable'))) {
-    if (-not (Test-Path (Join-Path $stage $node.Value))) { throw "Manifest references missing executable: $($node.Value)" }
-  }
+  Assert-ManifestApplications $doc $stage
 
   # every manifest-referenced asset must exist in the stage
   $logoRefs = @()
