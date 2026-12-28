@@ -2884,6 +2884,10 @@ async fn transfer_one(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
     let (src_server, src_expected) = resolve_transfer_endpoint(ctx, &profiles, &src_server_query)?;
     let (dst_server, dst_expected) = resolve_transfer_endpoint(ctx, &profiles, &dst_server_query)?;
     ensure_distinct_profiles(&src_server, &dst_server)?;
+    crate::ai_tools::refuse_copy_destination(&dst_server).map_err(ToolError::Exec)?;
+
+    let src_expected = src_expected.or(src_server.identity.as_deref());
+    let dst_expected = dst_expected.or(dst_server.identity.as_deref());
 
     let started = std::time::Instant::now();
 
@@ -2893,6 +2897,11 @@ async fn transfer_one(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
         .await
         .map_err(ToolError::Exec)?;
     let mut src_provider = src_box;
+    let shared = crate::cross_profile_transfer::shared_album_titles(src_provider.as_mut())
+        .await
+        .map_err(|e| ToolError::Exec(format!("source stat failed: {e}")))?;
+    crate::cross_profile_transfer::refuse_a_shared_album(&shared, [src_path.as_str()])
+        .map_err(|e| ToolError::Exec(e.to_string()))?;
     let src_stat = src_provider
         .stat(&src_path)
         .await
@@ -3043,13 +3052,10 @@ async fn transfer_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
     // Open BOTH connections once and reuse them across the whole batch: the
     // cap on `max_files` keeps temp-file fan-out bounded while sticking to
     // 2 underlying TCP/SSH sessions (Option A in the Gap 10 handoff).
-    let mut src_provider =
-        crate::ai_tools::create_temp_provider_expecting(&src_server, src_expected)
+    let (mut src_provider, mut dst_provider) =
+        crate::ai_tools::open_copy_pair((&src_server, src_expected), (&dst_server, dst_expected))
             .await
             .map_err(ToolError::Exec)?;
-    let mut dst_provider = crate::ai_tools::create_copy_destination(&dst_server, dst_expected)
-        .await
-        .map_err(|e| ToolError::Exec(format!("destination connect failed: {e}")))?;
 
     let request = crate::cross_profile_transfer::CrossProfileTransferRequest {
         source_profile: src_server.name.clone(),
@@ -4830,6 +4836,7 @@ mod tests {
             protocol: "sftp".to_string(),
             initial_path: None,
             provider_id: None,
+            identity: None,
         }
     }
 
@@ -9604,6 +9611,7 @@ mod tests {
             protocol: "sftp".to_string(),
             initial_path: None,
             provider_id: None,
+            identity: None,
         }
     }
 

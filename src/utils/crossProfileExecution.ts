@@ -169,9 +169,13 @@ export const runCrossProfileTransfer = async (
         try {
             const plan = await planCrossProfileEntry(sourceProfileId, destProfileId, entry);
             const summary = await executeCrossProfilePlan(plan.planId);
-            succeeded += 1;
             transferredFiles += summary.transferredFiles;
             transferredBytes += summary.totalBytes;
+            // The backend answers with a summary also when files failed.
+            if (summary.failedFiles > 0) {
+                throw new Error(`${summary.failedFiles} of ${summary.plannedFiles} file(s) failed`);
+            }
+            succeeded += 1;
             options.onEntryDone?.(entry, summary, i);
         } catch (err) {
             failed += 1;

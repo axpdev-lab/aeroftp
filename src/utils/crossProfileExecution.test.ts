@@ -188,6 +188,19 @@ describe('runCrossProfileTransfer', () => {
         expect(errors).toEqual([{ index: 0, message: expect.stringContaining('plan blew up') as unknown as string }]);
     });
 
+    it('counts an entry whose files failed as failed, not as done', async () => {
+        mockInvoke
+            .mockResolvedValueOnce(buildPlanResponse('plan-1'))
+            .mockResolvedValueOnce({ ...buildExecuteResponse({ transferred_files: 2 }), planned_files: 3, failed_files: 1 });
+        const onEntryDone = vi.fn();
+        const summary = await runCrossProfileTransfer('src-id', 'dst-id', [
+            { sourcePath: '/src/a', destPath: '/dst/a', recursive: true, skipExisting: false },
+        ], { onEntryDone });
+        expect(summary).toMatchObject({ succeeded: 0, failed: 1, transferredFiles: 2 });
+        expect(summary.failures[0].error).toBe('1 of 3 file(s) failed');
+        expect(onEntryDone).not.toHaveBeenCalled();
+    });
+
     it('aborts remaining entries when shouldCancel returns true', async () => {
         mockInvoke
             .mockResolvedValueOnce(buildPlanResponse('plan-1'))

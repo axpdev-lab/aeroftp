@@ -3681,6 +3681,13 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
+    /// The container this connection opened, for a provider that chooses it at
+    /// each connect from what the account lists. `None` when the profile alone
+    /// says what is opened.
+    fn opened_container(&self) -> Option<String> {
+        None
+    }
+
     /// Stable identity for the process-global transfer governor. Prefer the
     /// case-sensitive authenticated namespace, then fall back to the account
     /// display label. Implementations with richer authority data may override

@@ -1317,6 +1317,17 @@ impl StorageProvider for ImmichProvider {
             )));
         }
 
+        // The server makes a second album of the same title, and a path names
+        // only one of them.
+        if self
+            .list_albums()
+            .await?
+            .iter()
+            .any(|album| album.album_name == trimmed)
+        {
+            return Err(ProviderError::AlreadyExists(path.to_string()));
+        }
+
         let body = serde_json::json!({
             "albumName": trimmed
         });
@@ -1826,6 +1837,35 @@ mod tests {
             provider.account_email().as_deref(),
             Some("shared@example.test")
         );
+    }
+
+    /// A copy asks for the folder of each file: every request made one more
+    /// album of the same title.
+    #[tokio::test]
+    async fn an_album_that_exists_is_not_made_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let made = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = made.clone();
+        let app = axum::Router::new().route(
+            "/api/albums",
+            axum::routing::get(|| async { r#"[{"id":"a1","albumName":"Trip","assetCount":3}]"# })
+                .post(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { r#"{"id":"a2","albumName":"New"}"# }
+                }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+        assert!(matches!(
+            provider.mkdir("/Trip").await,
+            Err(ProviderError::AlreadyExists(_))
+        ));
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+        provider.mkdir("/New").await.unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     /// An Immich 3.x server, in the two respects this file gets wrong.

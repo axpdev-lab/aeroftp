@@ -1672,6 +1672,10 @@ impl StorageProvider for CryptOverlayProvider {
     /// branch they are on. Without it a wrapped GitHub session on `main` and
     /// one on its working branch had one sync identity, the login, and the
     /// baseline of one tree served the other.
+    fn opened_container(&self) -> Option<String> {
+        self.inner.opened_container()
+    }
+
     fn sync_namespace_identity(&self) -> Option<String> {
         self.inner.sync_namespace_identity()
     }

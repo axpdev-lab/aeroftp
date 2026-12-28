@@ -2,9 +2,9 @@ use crate::ai_core::local_tools::{get_str_opt, resolve_local_path, validate_path
 use crate::ai_core::pinned_source::PinnedSource;
 use crate::ai_core::tools::ToolError;
 use crate::ai_tools::{
-    create_copy_destination, create_temp_provider_expecting, download_from_provider,
-    emit_tool_progress, has_ftp, has_provider, join_remote_path, load_saved_servers, path_basename,
-    resolve_approved_server, validate_remote_path,
+    download_from_provider, emit_tool_progress, has_ftp, has_provider, join_remote_path,
+    load_saved_servers, open_copy_pair, path_basename, resolve_approved_server,
+    validate_remote_path,
 };
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
@@ -495,8 +495,11 @@ pub async fn dispatch_gui_tool(
                 return Err("Source and destination must be different servers".to_string());
             }
 
-            let mut source_provider = create_temp_provider_expecting(&source_server, source_expected).await?;
-            let mut dest_provider = create_copy_destination(&dest_server, dest_expected).await?;
+            let (mut source_provider, mut dest_provider) = open_copy_pair(
+                (&source_server, source_expected),
+                (&dest_server, dest_expected),
+            )
+            .await?;
 
             let request = CrossProfileTransferRequest {
                 source_profile: source_server.name.clone(),
@@ -510,17 +513,21 @@ pub async fn dispatch_gui_tool(
 
             let plan_result =
                 plan_transfer(source_provider.as_mut(), dest_provider.as_mut(), &request).await;
-            if let Err(err) = source_provider.disconnect().await {
-                eprintln!(
-                    "ai_tools: failed to disconnect source provider after planning: {}",
-                    err
-                );
-            }
-            if let Err(err) = dest_provider.disconnect().await {
-                eprintln!(
-                    "ai_tools: failed to disconnect destination provider after planning: {}",
-                    err
-                );
+            // The copy goes on over the connections it was planned with: opened
+            // again, one could show another folder of the same account.
+            if dry_run || plan_result.is_err() {
+                if let Err(err) = source_provider.disconnect().await {
+                    eprintln!(
+                        "ai_tools: failed to disconnect source provider after planning: {}",
+                        err
+                    );
+                }
+                if let Err(err) = dest_provider.disconnect().await {
+                    eprintln!(
+                        "ai_tools: failed to disconnect destination provider after planning: {}",
+                        err
+                    );
+                }
             }
             let plan = plan_result.map_err(|e| format!("Planning failed: {}", e))?;
 
@@ -545,9 +552,6 @@ pub async fn dispatch_gui_tool(
             let mut skipped = 0u64;
             let mut failed = 0u64;
             let mut errors: Vec<String> = Vec::new();
-
-            let mut source_provider = create_temp_provider_expecting(&source_server, source_expected).await?;
-            let mut dest_provider = create_copy_destination(&dest_server, dest_expected).await?;
 
             let directories_result = crate::cross_profile_transfer::ensure_planned_directories(
                 dest_provider.as_mut(), &plan.directories,

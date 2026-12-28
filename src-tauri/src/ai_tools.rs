@@ -2008,6 +2008,11 @@ pub(crate) struct SavedServerInfo {
     pub(crate) initial_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_id: Option<String>,
+    /// What the profile connects to
+    /// ([`crate::ai_core::credential_provider::profile_identity`]), so a copy
+    /// planned for it is not carried out on another server.
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
 }
 
 /// Load saved server profiles from vault. Returns list WITHOUT credentials.
@@ -2067,6 +2072,7 @@ fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
             .get("providerId")
             .and_then(|v| v.as_str())
             .map(String::from),
+        identity: crate::ai_core::credential_provider::profile_identity(p),
     })
 }
 
@@ -2148,15 +2154,49 @@ pub(crate) async fn create_temp_provider(
 }
 
 /// [`create_temp_provider_expecting`] for the server a copy between two
-/// servers writes to. A copy asks the destination for a file under the name it
-/// was given, and creates its folder first. Immich makes a new album at each
-/// of those requests, and Uploadcare keeps a file under an id of its own, so
-/// neither can show that the file arrived: the copy is refused before anything
-/// is written. They still open as a source, and for every other tool.
+/// servers writes to, refused first by [`refuse_copy_destination`].
 pub(crate) async fn create_copy_destination(
     server: &SavedServerInfo,
     expected: Option<&str>,
 ) -> Result<Box<dyn crate::providers::StorageProvider>, String> {
+    refuse_copy_destination(server)?;
+    create_temp_provider_expecting(server, expected).await
+}
+
+/// Both sides of a copy, kept open from its plan to its last file. The
+/// approval names what each profile connected to; without one it is what the
+/// list the copy chose them from said, so a profile edited while the source
+/// opens is not followed to its new server.
+pub(crate) async fn open_copy_pair(
+    (source, source_expected): (&SavedServerInfo, Option<&str>),
+    (dest, dest_expected): (&SavedServerInfo, Option<&str>),
+) -> Result<
+    (
+        Box<dyn crate::providers::StorageProvider>,
+        Box<dyn crate::providers::StorageProvider>,
+    ),
+    String,
+> {
+    refuse_copy_destination(dest)?;
+    let source_expected = source_expected.or(source.identity.as_deref());
+    let dest_expected = dest_expected.or(dest.identity.as_deref());
+    let mut source = create_temp_provider_expecting(source, source_expected).await?;
+    match create_copy_destination(dest, dest_expected).await {
+        Ok(dest) => Ok((source, dest)),
+        Err(error) => {
+            let _ = source.disconnect().await;
+            Err(format!("destination connect failed: {error}"))
+        }
+    }
+}
+
+/// A copy asks the destination for a file under the name it was given. Immich
+/// keeps a file sent outside an album under the name of the temporary copy,
+/// and finds one of several albums that share a title; Uploadcare keeps a file
+/// under an id of its own. Neither can show that the file arrived, so the copy
+/// is refused before anything is opened or written. They still open as a
+/// source, and for every other tool.
+pub(crate) fn refuse_copy_destination(server: &SavedServerInfo) -> Result<(), String> {
     use crate::providers::ProviderType;
     if matches!(
         ProviderType::from_lowercase(&server.protocol),
@@ -2169,7 +2209,26 @@ pub(crate) async fn create_copy_destination(
             server.name
         ));
     }
-    create_temp_provider_expecting(server, expected).await
+    Ok(())
+}
+
+/// The start folder of a profile, for the providers that do not read
+/// `initial_path` themselves: a copy of `.` took the whole account instead.
+async fn enter_start_folder(
+    provider: &mut dyn crate::providers::StorageProvider,
+    start: Option<&str>,
+) -> Result<(), crate::providers::ProviderError> {
+    use crate::providers::ProviderType;
+    let reads_it_itself = !matches!(
+        provider.provider_type(),
+        ProviderType::Swift | ProviderType::Immich
+    );
+    match start {
+        Some(start) if !reads_it_itself && !start.trim_matches('/').is_empty() => {
+            provider.cd(&format!("/{}", start.trim_matches('/'))).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The connection of a saved profile that [`agent_provider_type`] does not
@@ -2414,7 +2473,13 @@ pub(crate) async fn create_temp_provider_expecting(
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connect_result = provider.connect().await.map_err(|e| {
+    let connected = match provider.connect().await {
+        Ok(()) => {
+            enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
+        }
+        Err(error) => Err(error),
+    };
+    let connect_result = connected.map_err(|e| {
         crate::providers::redact_secret_values(
             &e.to_string(),
             &crate::providers::config_secret_values(&provider_config),
@@ -4269,6 +4334,29 @@ mod shared_profile_tests {
                 error.contains("cannot be the destination"),
                 "{protocol}: {error}"
             );
+        }
+    }
+
+    /// Swift opens at the root of its container whatever the profile says.
+    #[tokio::test]
+    async fn a_swift_profile_starts_in_its_folder() {
+        for (start, expected) in [
+            (Some("/private/docs/"), "/private/docs"),
+            (Some("/Team "), "/Team "),
+            (Some("/"), "/"),
+            (None, "/"),
+        ] {
+            let mut profile = json!({"id": "p", "name": "P", "protocol": "swift",
+                "host": "auth.test/v1.0"});
+            if let Some(start) = start {
+                profile["initialPath"] = json!(start);
+            }
+            let config = config_of(&profile, "secret").unwrap();
+            let mut provider = ProviderFactory::create(&config).unwrap();
+            enter_start_folder(provider.as_mut(), config.initial_path.as_deref())
+                .await
+                .unwrap();
+            assert_eq!(provider.pwd().await.unwrap(), expected, "{start:?}");
         }
     }
 

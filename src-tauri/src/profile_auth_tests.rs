@@ -241,9 +241,169 @@ async fn round_trip() {
     assert!(crate::ai_tools::create_temp_provider(&server)
         .await
         .is_err());
-    let request = request.await.unwrap();
+    let request = tokio::time::timeout(std::time::Duration::from_secs(30), request)
+        .await
+        .expect("no request reached the server")
+        .unwrap();
     assert!(request.starts_with("get /api/server/ping"), "{request}");
     assert!(request.contains("x-api-key: slot-key"), "{request}");
+    // A copy planned for that server, whose profile then moves to another one:
+    // neither side is opened, and the new server gets no request.
+    let moved_to = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moved = moved_to.local_addr().unwrap();
+    let profile = |address: std::net::SocketAddr| {
+        json!([{
+            "id": "shared-slot", "name": "repo", "protocol": "gitlab",
+            "host": format!("http://{address}/group/project"), "username": ""
+        }])
+    };
+    let save = |profiles: &serde_json::Value| {
+        store
+            .store("config_server_profiles", &profiles.to_string())
+            .unwrap();
+        if let Some(user) = users::cli_get_active_user(&store).unwrap() {
+            let profiles = profiles.as_array().unwrap();
+            users::cli_replace_server_profiles_for_user(&store, user.id, profiles).unwrap();
+        }
+    };
+    save(&profile(address));
+    let planned = crate::ai_tools::load_saved_servers().unwrap().remove(0);
+    save(&profile(moved));
+    for role in ["source", "destination"] {
+        let side = crate::cross_profile_commands::PlannedServer {
+            server: planned.clone(),
+            container: None,
+            role,
+        };
+        let error = side.open().await.err().unwrap();
+        assert!(error.contains("changed after"), "{role}: {error}");
+    }
+    // The same for the copies that keep the pair they planned with (the
+    // assistant's and the MCP ones), with an approval and without one. The
+    // Swift account answers, so a changed destination is met after it.
+    let first = Arc::new(Mutex::new("work"));
+    let changes = Arc::new(Mutex::new(0usize));
+    let (now_first, changed) = (first.clone(), changes.clone());
+    let app = axum::Router::new().fallback(axum::routing::any(
+        move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+            let (now_first, changed) = (now_first.clone(), changed.clone());
+            async move {
+                let host = headers["host"].to_str().unwrap();
+                let query = uri.query().unwrap_or_default();
+                if method != "GET" && method != "HEAD" {
+                    *changed.lock().unwrap() += 1;
+                }
+                let answer = axum::response::Response::builder();
+                let file = |name: &str| json!({"name": name, "bytes": 1});
+                let (answer, body) = match uri.path() {
+                    "/auth/v1.0" => (
+                        answer
+                            .header("x-storage-url", format!("http://{host}/v1/AUTH_a"))
+                            .header("x-auth-token", "token"),
+                        json!([]),
+                    ),
+                    "/v1/AUTH_a" => (
+                        answer,
+                        json!([{"name": *now_first.lock().unwrap(), "count": 2, "bytes": 2}]),
+                    ),
+                    "/v1/AUTH_a/work" if query.contains("marker=") => (answer, json!([])),
+                    "/v1/AUTH_a/work" if query.contains("prefix=docs") => {
+                        (answer, json!([file("docs/a.txt")]))
+                    }
+                    "/v1/AUTH_a/work" => (answer, json!([{"subdir": "docs/"}, file("other.txt")])),
+                    _ => (answer.status(404), json!([])),
+                };
+                answer
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap()
+            }
+        },
+    ));
+    let swift = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let swift_host = format!("http://{}", swift.local_addr().unwrap());
+    let swift_server = tokio::spawn(async move { axum::serve(swift, app).await.unwrap() });
+    let both = |address: std::net::SocketAddr| {
+        let mut profiles = profile(address);
+        profiles.as_array_mut().unwrap().push(json!({
+            "id": "shared-swift", "name": "files", "protocol": "swift",
+            "host": swift_host, "username": "u", "initialPath": "/docs",
+            "options": {"allow_cleartext_storage_endpoint": true}
+        }));
+        profiles
+    };
+    store.store("server_shared-swift", "key").unwrap();
+    save(&both(address));
+    let servers = crate::ai_tools::load_saved_servers().unwrap();
+    let find = |id: &str| servers.iter().find(|s| s.id == id).unwrap().clone();
+    let (repo, files) = (find("shared-slot"), find("shared-swift"));
+    save(&both(moved));
+    let edited = crate::ai_tools::load_saved_servers().unwrap().remove(0);
+    for (repo, approved) in [(&repo, None), (&edited, repo.identity.as_deref())] {
+        for (source, dest) in [
+            ((repo, approved), (&files, None)),
+            ((&files, None), (repo, approved)),
+        ] {
+            let error = crate::ai_tools::open_copy_pair(source, dest)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.contains("changed after"), "{error}");
+        }
+    }
+    // A destination that is always refused is refused before the source opens.
+    let mut photos = repo.clone();
+    photos.protocol = "immich".to_string();
+    let error = crate::ai_tools::open_copy_pair((&edited, None), (&photos, None))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("cannot be the destination"), "{error}");
+    // `.` is the start folder of the profile, `/` the root of its container.
+    let mut side = crate::cross_profile_commands::PlannedServer {
+        server: files,
+        container: Some("work".to_string()),
+        role: "source",
+    };
+    let (mut source, mut dest) = (side.open().await.unwrap(), side.open().await.unwrap());
+    for (path, expected) in [
+        (".", vec!["/docs/a.txt"]),
+        ("/", vec!["/docs/a.txt", "/other.txt"]),
+    ] {
+        let request = crate::cross_profile_transfer::CrossProfileTransferRequest {
+            source_profile: "files".into(),
+            dest_profile: "files".into(),
+            source_path: path.into(),
+            dest_path: "/out".into(),
+            recursive: true,
+            dry_run: true,
+            skip_existing: false,
+        };
+        let plan =
+            crate::cross_profile_transfer::plan_transfer(source.as_mut(), dest.as_mut(), &request)
+                .await
+                .unwrap();
+        let mut found: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|e| e.source_path.as_str())
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{path}");
+    }
+    // Another container comes first after the plan: neither side opens it.
+    *first.lock().unwrap() = "archive";
+    for role in ["source", "destination"] {
+        side.role = role;
+        let error = side.open().await.err().unwrap();
+        assert!(error.contains("another container"), "{role}: {error}");
+    }
+    assert_eq!(*changes.lock().unwrap(), 0);
+    swift_server.abort();
+    store.delete("server_shared-swift").unwrap();
+    let quiet = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(quiet, moved_to.accept())
+        .await
+        .is_err());
     store.delete("server_shared-slot").unwrap();
     store.delete("config_server_profiles").unwrap();
     let scope = AuthScope {
