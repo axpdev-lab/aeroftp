@@ -1,6 +1,6 @@
 # AeroFTP Documentation
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
 Welcome to the AeroFTP documentation folder. This contains all technical documentation, compatibility audits, and guides.
 

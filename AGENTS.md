@@ -1,6 +1,6 @@
 # AeroFTP CLI and GUI - Agent Integration Guide
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
 > [!NOTE]
 > This file is for AI coding agents (Claude Code, Cursor, Codex, Devin, OpenClaw).

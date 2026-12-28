@@ -1,6 +1,6 @@
 # Accessibility Statement
 
-> _Last updated: 2026-11-23_
+_Last updated: 2026-11-23_
 
 AeroFTP is meant to be usable by everyone who moves files for a living or for themselves, including people who rely on a keyboard, a screen reader, magnification, larger text or reduced motion. This statement says what we aim for, what works today, what does not work yet, and how to tell us when something gets in your way.
 

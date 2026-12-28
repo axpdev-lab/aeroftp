@@ -1,12 +1,13 @@
 # AeroVault v2 Format Specification
 
-> _Last updated: 2026-06-22_
+_Last updated: 2026-06-22_
 
 **Version**: 2.2
 **Status**: Stable
 **Date**: 2026-05-01
 **Authors**: axpdev-lab
 
+> [!NOTE]
 > Canonical source: [`aerovault` crate on crates.io](https://crates.io/crates/aerovault)
 > Reference implementation: [github.com/axpdev-lab/aerovault](https://github.com/axpdev-lab/aerovault)
 

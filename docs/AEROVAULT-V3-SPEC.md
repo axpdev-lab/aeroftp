@@ -1,6 +1,6 @@
 # AeroVault v3 Format Specification
 
-> _Last updated: 2026-06-22_
+_Last updated: 2026-06-22_
 
 **Version**: 1.0
 **Status**: Published - shipped in AeroFTP v3.8.0; the standalone [`aerovault`](https://crates.io/crates/aerovault) crate fully migrated to v3 as of 0.6.0 (earlier crate releases shipped v2 while v3 lived in the AeroFTP repo pending migration)

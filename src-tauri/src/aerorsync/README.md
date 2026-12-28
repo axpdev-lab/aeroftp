@@ -48,6 +48,7 @@ shipped as default on OpenBSD).
 
 ## Status
 
+> [!NOTE]
 > Cargo feature `aerorsync` is compiled by default. The runtime mode
 > (`auto`, `native` or `classic`, persisted in `native_rsync.toml`)
 > **defaults to `auto` since `Z.1.5` (2026-05-12)** for fresh installs

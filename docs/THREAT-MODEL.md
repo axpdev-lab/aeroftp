@@ -1,11 +1,11 @@
 # AeroFTP Threat Model
 
-> _Last updated: 2026-12-28_
->
-> Documentation reference: AeroFTP v4.3.0
-> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
-> Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
-> Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
+_Last updated: 2026-12-28_
+
+Documentation reference: AeroFTP v4.3.0
+Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
+Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
+Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
 ---
 

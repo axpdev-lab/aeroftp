@@ -1,6 +1,6 @@
 # Multi-User Account Partition
 
-> _Last updated: 2026-12-17_
+_Last updated: 2026-12-17_
 
 *Introduced in v4.0.0.*
 

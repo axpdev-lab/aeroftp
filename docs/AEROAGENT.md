@@ -1,6 +1,6 @@
 # AeroAgent - AI Assistant Documentation
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
 **Status**: Public architecture overview
 **Tool catalog**: Built-in tool suite + extensible via plugins

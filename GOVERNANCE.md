@@ -1,6 +1,6 @@
 # Governance
 
-> _Last updated: 2026-12-18_
+_Last updated: 2026-12-18_
 
 This document describes how AeroFTP is run: who decides, how changes are proposed, reviewed and released, how security reports are handled, and what happens to the project if its maintainer can no longer work on it. It describes the project as it works today, not as it might one day.
 

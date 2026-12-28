@@ -1,9 +1,9 @@
 # AeroFTP Roadmap
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
-> A transparent view of where AeroFTP has been, where it is today, and where it's headed.
-> This roadmap is updated continuously. Feature requests and feedback are welcome via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues).
+A transparent view of where AeroFTP has been, where it is today, and where it's headed.
+This roadmap is updated continuously. Feature requests and feedback are welcome via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues).
 
 > [!NOTE]
 > **This roadmap is indicative.** The order in which items are picked up may change based on technical evaluations made during development, dependencies between features, community feedback, and security findings. Items can move between lanes (or be deferred) without notice.

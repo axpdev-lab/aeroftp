@@ -1,6 +1,6 @@
 # Contributing to AeroFTP
 
-> _Last updated: 2026-10-26_
+_Last updated: 2026-10-26_
 
 First off, thank you for considering contributing to AeroFTP!
 
