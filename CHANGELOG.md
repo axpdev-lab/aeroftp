@@ -128,6 +128,7 @@ The complete change record, one row per change with its pull request, is in the 
 
 **AeroAgent**
 
+- **AeroAgent opens every saved server that the CLI opens.** OpenStack Swift, Backblaze B2 (native API), GitLab, GitHub with a token, Immich, Cloudinary, ImageKit, Uploadcare and Drime were refused with "Unsupported protocol", also by the copy between two servers. That copy still does not write to Immich and Uploadcare, and now says why (#1810).
 - **Every tool result reaches the model,** with every OpenAI-compatible provider, Gemini and the older Claude models, and a failed tool gives its real error (#1790, #1793, #1794).
 - **A tool call that arrives incomplete does not run,** and a plan stops after a step that failed in part (#1790, #1794).
 - **Only a tool that changes nothing is repeated by itself.** When another one times out, the model is told that the call may have run already (#1806).

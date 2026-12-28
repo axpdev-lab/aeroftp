@@ -40,6 +40,8 @@ export interface CrossProfilePlanResult {
     totalFiles: number;
     totalBytes: number;
     entries: CrossProfilePlanEntry[];
+    /** Digest of what both sides opened, to compare the plans of one copy. */
+    targetDigest: string;
 }
 
 export interface CrossProfileEntrySummary {
@@ -61,6 +63,7 @@ interface CrossProfilePlanRawResponse {
     entries: CrossProfilePlanEntry[];
     total_files: number;
     total_bytes: number;
+    target_digest: string;
 }
 
 interface CrossProfileExecuteRawResponse {
@@ -95,6 +98,7 @@ export const planCrossProfileEntry = async (
         totalFiles: response.total_files,
         totalBytes: response.total_bytes,
         entries: response.entries,
+        targetDigest: response.target_digest,
     };
 };
 
@@ -159,6 +163,8 @@ export const runCrossProfileTransfer = async (
     let transferredBytes = 0;
     const failures: Array<{ entry: CrossProfileEntryRequest; error: string }> = [];
 
+    let confirmedTarget: string | null = null;
+
     for (let i = 0; i < entries.length; i += 1) {
         if (options.shouldCancel?.()) {
             cancelled = entries.length - i;
@@ -168,10 +174,20 @@ export const runCrossProfileTransfer = async (
         options.onEntryStart?.(entry, i);
         try {
             const plan = await planCrossProfileEntry(sourceProfileId, destProfileId, entry);
+            // The user confirmed the whole selection for these two servers: a
+            // profile edited between two entries is not followed to a new one.
+            confirmedTarget ??= plan.targetDigest;
+            if (plan.targetDigest !== confirmedTarget) {
+                throw new Error('A saved server changed after this copy started, so this entry was not copied');
+            }
             const summary = await executeCrossProfilePlan(plan.planId);
-            succeeded += 1;
             transferredFiles += summary.transferredFiles;
             transferredBytes += summary.totalBytes;
+            // The backend answers with a summary also when files failed.
+            if (summary.failedFiles > 0) {
+                throw new Error(`${summary.failedFiles} of ${summary.plannedFiles} file(s) failed`);
+            }
+            succeeded += 1;
             options.onEntryDone?.(entry, summary, i);
         } catch (err) {
             failed += 1;

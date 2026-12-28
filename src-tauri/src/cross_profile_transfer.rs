@@ -471,6 +471,60 @@ pub async fn should_skip_existing(
     }
 }
 
+/// The titles of this Immich account that a path does not name exactly: one
+/// that several albums have, and one with a slash in it, which reads as a file
+/// in another album. A copy would take one album for the other, or leave one
+/// out, and report success. Empty for every other provider.
+pub async fn shared_album_titles(
+    provider: &mut dyn StorageProvider,
+) -> Result<std::collections::HashSet<String>, ProviderError> {
+    if provider.provider_type() != crate::providers::ProviderType::Immich {
+        return Ok(Default::default());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let albums = provider.list("/").await?;
+    Ok(albums
+        .into_iter()
+        .filter(|album| {
+            album.is_dir && (album.name.contains('/') || !seen.insert(album.name.clone()))
+        })
+        .map(|album| album.name)
+        .collect())
+}
+
+/// Refuses a copy one of whose `paths` names one of the `shared` albums.
+pub fn refuse_a_shared_album<'a>(
+    shared: &std::collections::HashSet<String>,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), ProviderError> {
+    if shared.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let key = path.trim_matches('/');
+        for title in shared.iter().filter(|t| t.contains('/')) {
+            let ambiguous = title.trim_matches('/');
+            if path == title
+                || key == ambiguous
+                || key
+                    .strip_prefix(ambiguous)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return Err(ProviderError::InvalidPath(format!(
+                    "The album '{title}' contains a slash. Rename it in Immich and copy again."
+                )));
+            }
+        }
+        let title = key.split('/').next().unwrap_or_default();
+        if shared.contains(title) {
+            return Err(ProviderError::InvalidPath(format!(
+                "There is more than one album called '{title}', so the copy cannot tell them apart. Rename one in Immich and copy again."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build a transfer plan by collecting source entries and computing destination paths.
 ///
 /// This function does NOT execute any transfer and does NOT filter skip-existing
@@ -478,10 +532,15 @@ pub async fn should_skip_existing(
 /// The full plan is always returned, suitable for both dry-run display and execution.
 pub async fn plan_transfer(
     source: &mut dyn StorageProvider,
-    _dest: &mut dyn StorageProvider,
+    dest: &mut dyn StorageProvider,
     request: &CrossProfileTransferRequest,
 ) -> Result<CrossProfileTransferPlan, ProviderError> {
     let source_path = resolved_source_path(source, &request.source_path).await?;
+    let shared_albums = shared_album_titles(source).await?;
+    if is_virtual_root_path(&source_path) || source_path.trim_matches('/').is_empty() {
+        refuse_a_shared_album(&shared_albums, shared_albums.iter().map(String::as_str))?;
+    }
+    refuse_a_shared_album(&shared_albums, [source_path.as_str()])?;
     let root_stat = effective_root_stat(source, &source_path).await?;
 
     // 1. Collect source entries
@@ -533,6 +592,12 @@ pub async fn plan_transfer(
             },
         );
     }
+
+    // Before the first folder is made there: an album chosen for its title
+    // could be the shared one.
+    let shared_albums = shared_album_titles(dest).await?;
+    let planned = entries.iter().chain(directories.iter());
+    refuse_a_shared_album(&shared_albums, planned.map(|e| e.dest_path.as_str()))?;
 
     if plan_includes_raw_crypt_marker(&entries) {
         return Err(ProviderError::InvalidConfig(
@@ -783,6 +848,10 @@ async fn resolved_source_path(
     source: &mut dyn StorageProvider,
     requested_path: &str,
 ) -> Result<String, ProviderError> {
+    // A Swift account opened in its start folder still has its root at `/`.
+    if requested_path == "/" && source.provider_type() == crate::providers::ProviderType::Swift {
+        return Ok(requested_path.to_string());
+    }
     if is_virtual_root_path(requested_path) {
         source.pwd().await
     } else {
@@ -927,6 +996,133 @@ mod tests {
             ".aerocrypt.tsv",
             "/v/.aerocrypt.tsv"
         )]));
+    }
+
+    /// Two albums called Trip, one empty, and a Home: the copy that would touch
+    /// a Trip, on either side, ends before anything is made.
+    #[tokio::test]
+    async fn a_copy_never_takes_one_album_for_another() {
+        use crate::providers::immich::{ImmichConfig, ImmichProvider};
+        use crate::providers::RemoteEntry;
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        use std::collections::HashMap;
+        for order in [["t1", "t2"], ["t2", "t1"]] {
+            let albums = serde_json::json!([
+                {"id": order[0], "albumName": "Trip", "assetCount": 0},
+                {"id": "h", "albumName": "Home", "assetCount": 0},
+                {"id": order[1], "albumName": "Trip", "assetCount": 1},
+            ])
+            .to_string();
+            let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let searched = searches.clone();
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                if uri.path() == "/api/search/metadata" {
+                    searched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let albums = albums.clone();
+                async move {
+                    match uri.path() {
+                        "/api/server/ping" => r#"{"res":"pong"}"#.to_string(),
+                        "/api/server/version" => r#"{"major":3,"minor":2,"patch":2}"#.to_string(),
+                        "/api/users/me" => r#"{"id":"u","email":"u@example.test"}"#.to_string(),
+                        "/api/albums" => albums,
+                        "/api/search/metadata" => {
+                            r#"{"assets":{"items":[],"nextPage":null}}"#.to_string()
+                        }
+                        path => serde_json::json!({"id": path.rsplit('/').next(),
+                            "albumName": "x", "assetCount": 0})
+                        .to_string(),
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut photos = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+            photos.connect().await.unwrap();
+            let mut files = WalkTreeProvider::new(
+                HashMap::from([(
+                    "/src".to_string(),
+                    vec![RemoteEntry::file("a.jpg".into(), "/src/a.jpg".into(), 1)],
+                )]),
+                false,
+            );
+            let request = |source: &str, dest: &str| CrossProfileTransferRequest {
+                source_profile: "s".into(),
+                dest_profile: "d".into(),
+                source_path: source.into(),
+                dest_path: dest.into(),
+                recursive: true,
+                dry_run: false,
+                skip_existing: false,
+            };
+            for source in ["/Trip", "/Trip/a.jpg", "/", "//", ".", "Trip"] {
+                let error = plan_transfer(&mut photos, &mut files, &request(source, "/out"))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("called 'Trip'"),
+                    "{source}: {error}"
+                );
+            }
+            // Refused on the titles, before any album is walked.
+            assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            plan_transfer(&mut photos, &mut files, &request("/Home", "/out"))
+                .await
+                .unwrap();
+            let error = plan_transfer(&mut files, &mut photos, &request("/src", "/Trip"))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("called 'Trip'"), "{error}");
+            plan_transfer(&mut files, &mut photos, &request("/src", "/Home"))
+                .await
+                .unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_album_with_a_slash_is_not_taken_for_a_file_of_another() {
+        use crate::providers::immich::{ImmichConfig, ImmichProvider};
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        use std::collections::HashMap;
+        for copies in [1, 2] {
+            let mut albums = vec![serde_json::json!({"id":"t","albumName":"Trip","assetCount":1})];
+            for i in 0..copies {
+                albums.push(
+                    serde_json::json!({"id":i.to_string(),"albumName":"Trip/2026","assetCount":1}),
+                );
+            }
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let albums = albums.clone();
+                async move {
+                    if uri.path() == "/api/albums" {
+                        serde_json::json!(albums).to_string()
+                    } else {
+                        serde_json::json!({"assets":{"items":[{"id":"wrong","originalFileName":"2026","type":"IMAGE"}],"nextPage":null}}).to_string()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut photos = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+            let mut files = WalkTreeProvider::new(HashMap::new(), false);
+            for path in ["/", "/Trip/2026"] {
+                let request = CrossProfileTransferRequest {
+                    source_profile: "s".into(),
+                    dest_profile: "d".into(),
+                    source_path: path.into(),
+                    dest_path: "/out".into(),
+                    recursive: true,
+                    dry_run: true,
+                    skip_existing: false,
+                };
+                let result = plan_transfer(&mut photos, &mut files, &request).await;
+                assert!(matches!(result, Err(e) if e.to_string().contains("contains a slash")));
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

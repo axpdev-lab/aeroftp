@@ -6,7 +6,9 @@
 //! Exposes plan/execute/cancel for cross-profile transfers via the Tauri IPC
 //! bridge, reusing the core engine from `cross_profile_transfer.rs`.
 
-use crate::ai_tools::{create_temp_provider, load_saved_servers, SavedServerInfo};
+use crate::ai_tools::{
+    create_copy_destination, create_temp_provider_expecting, load_saved_servers, SavedServerInfo,
+};
 use crate::cross_profile_transfer::{
     copy_one_file_with_options, failures_with_tally_gap, plan_transfer, should_skip_existing,
     CrossProfileCopyOptions, CrossProfileFileFailure, CrossProfileTransferEntry,
@@ -36,10 +38,49 @@ const CROSS_PROFILE_MAX_CONCURRENT: u32 = 4;
 const CROSS_PROFILE_MAX_RETRY: u32 = 3;
 const CROSS_PROFILE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// One side of a planned copy. The copy opens its servers again after the
+/// plan, once for each file: only while the profile still connects where it
+/// did, and to the container it opened then.
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedServer {
+    pub(crate) server: SavedServerInfo,
+    pub(crate) container: Option<String>,
+    pub(crate) role: &'static str,
+}
+
+impl PlannedServer {
+    pub(crate) async fn open(&self) -> Result<Box<dyn crate::providers::StorageProvider>, String> {
+        let expected = self.server.identity.as_deref();
+        let mut provider = if self.role == "destination" {
+            create_copy_destination(&self.server, expected).await?
+        } else {
+            create_temp_provider_expecting(&self.server, expected).await?
+        };
+        if provider.opened_container() != self.container {
+            let _ = provider.disconnect().await;
+            return Err(format!(
+                "'{}' opens another container than when this copy was planned. Plan the copy again.",
+                self.server.name
+            ));
+        }
+        Ok(provider)
+    }
+}
+
+/// See [`CrossProfilePlanResponse::target_digest`]. A digest, because an
+/// identity names the host and the user of a profile.
+fn target_digest(source: &PlannedServer, dest: &PlannedServer) -> String {
+    use sha2::{Digest, Sha256};
+    let side = |side: &PlannedServer| (side.server.identity.clone(), side.container.clone());
+    let opened = serde_json::json!([side(source), side(dest)]);
+    let bound = serde_json::json!([source.server.account, dest.server.account, opened]);
+    hex::encode(Sha256::digest(bound.to_string()))
+}
+
 #[derive(Debug, Clone)]
 struct StoredCrossProfilePlan {
-    source_server: SavedServerInfo,
-    dest_server: SavedServerInfo,
+    source: PlannedServer,
+    dest: PlannedServer,
     request: CrossProfileTransferRequest,
     plan: CrossProfileTransferPlan,
     source_mtime_precision: Option<Duration>,
@@ -114,6 +155,9 @@ pub struct CrossProfilePlanResponse {
     pub directories: Vec<CrossProfileTransferEntry>,
     pub total_files: u64,
     pub total_bytes: u64,
+    /// Digest of what both sides opened. A copy of several entries makes one
+    /// plan for each, and stops when this differs from the first one's.
+    pub target_digest: String,
 }
 
 /// Request to execute a previously planned transfer.
@@ -266,8 +310,8 @@ impl CrossProfileBatchCounters {
 struct CrossProfileExecutor {
     app: AppHandle,
     transfer_id: String,
-    source_server: SavedServerInfo,
-    dest_server: SavedServerInfo,
+    source: PlannedServer,
+    dest: PlannedServer,
     skip_existing: bool,
     source_mtime_precision: Option<Duration>,
     cancel_token: CancellationToken,
@@ -291,7 +335,7 @@ impl CrossProfileExecutor {
         }
 
         if self.skip_existing {
-            match create_temp_provider(&self.dest_server).await {
+            match self.dest.open().await {
                 Ok(provider) => {
                     let mut dest = ProviderGuard::new(provider, "destination");
                     match should_skip_existing(
@@ -376,13 +420,15 @@ impl CrossProfileExecutor {
         entry: &TransferEntry,
     ) -> Result<(), crate::providers::ProviderError> {
         let mut source = ProviderGuard::new(
-            create_temp_provider(&self.source_server)
+            self.source
+                .open()
                 .await
                 .map_err(crate::providers::ProviderError::TransferFailed)?,
             "source",
         );
         let mut dest = ProviderGuard::new(
-            create_temp_provider(&self.dest_server)
+            self.dest
+                .open()
                 .await
                 .map_err(crate::providers::ProviderError::TransferFailed)?,
             "destination",
@@ -593,8 +639,15 @@ pub async fn cross_profile_plan(
     let source_server = resolve_server_by_id(&servers, &request.source_profile_id)?;
     let dest_server = resolve_server_by_id(&servers, &request.dest_profile_id)?;
 
-    let mut source = ProviderGuard::new(create_temp_provider(&source_server).await?, "source");
-    let mut dest = ProviderGuard::new(create_temp_provider(&dest_server).await?, "destination");
+    // The destination first: a refused one is refused before any connection.
+    let mut dest = ProviderGuard::new(
+        create_copy_destination(&dest_server, dest_server.identity.as_deref()).await?,
+        "destination",
+    );
+    let mut source = ProviderGuard::new(
+        create_temp_provider_expecting(&source_server, source_server.identity.as_deref()).await?,
+        "source",
+    );
 
     let core_request = CrossProfileTransferRequest {
         source_profile: source_server.name.clone(),
@@ -612,6 +665,8 @@ pub async fn cross_profile_plan(
     // FTP learns whether its dates are comparable from the listing used by
     // planning (MLSD versus LIST), not just from the protocol name.
     let source_mtime_precision = source.provider_mut().mtime_precision();
+    let source_container = source.provider_mut().opened_container();
+    let dest_container = dest.provider_mut().opened_container();
     if let Err(err) = source.disconnect().await {
         tracing::warn!(
             "cross-profile: failed to disconnect source provider: {}",
@@ -625,13 +680,24 @@ pub async fn cross_profile_plan(
         );
     }
     let plan_id = uuid::Uuid::new_v4().to_string();
+    let source = PlannedServer {
+        server: source_server,
+        container: source_container,
+        role: "source",
+    };
+    let dest = PlannedServer {
+        server: dest_server,
+        container: dest_container,
+        role: "destination",
+    };
+    let target_digest = target_digest(&source, &dest);
 
     store_plan(
         &state,
         plan_id.clone(),
         StoredCrossProfilePlan {
-            source_server,
-            dest_server,
+            source,
+            dest,
             request: core_request,
             plan: plan.clone(),
             source_mtime_precision,
@@ -650,6 +716,7 @@ pub async fn cross_profile_plan(
         directories: plan.directories,
         total_files: plan.total_files,
         total_bytes: plan.total_bytes,
+        target_digest,
     })
 }
 
@@ -689,10 +756,7 @@ pub async fn cross_profile_execute(
 
         let start = Instant::now();
         if !plan.directories.is_empty() {
-            let mut dest = ProviderGuard::new(
-                create_temp_provider(&stored.dest_server).await?,
-                "destination",
-            );
+            let mut dest = ProviderGuard::new(stored.dest.open().await?, "destination");
             let directories_result = crate::cross_profile_transfer::ensure_planned_directories(
                 dest.provider_mut(),
                 &plan.directories,
@@ -715,8 +779,8 @@ pub async fn cross_profile_execute(
         let executor = Arc::new(CrossProfileExecutor {
             app: app.clone(),
             transfer_id: transfer_id.clone(),
-            source_server: stored.source_server,
-            dest_server: stored.dest_server,
+            source: stored.source,
+            dest: stored.dest,
             skip_existing: stored.request.skip_existing,
             source_mtime_precision: stored.source_mtime_precision,
             cancel_token: cancelled.clone(),
@@ -871,6 +935,27 @@ pub async fn cross_profile_cancel(
 mod tests {
     use super::*;
     use crate::providers::{applied_unconfirmed, ProviderError};
+
+    /// The plans of one copy are compared by what they opened, not by name.
+    #[test]
+    fn a_plan_for_another_server_or_container_has_another_digest() {
+        let side = |name: &str, host: &str, container: &str| PlannedServer {
+            server: crate::ai_tools::saved_server_info(&serde_json::json!({
+                "id": "p", "name": name, "protocol": "swift", "host": host}))
+            .unwrap(),
+            container: Some(container.to_string()),
+            role: "source",
+        };
+        let digest = |s: &PlannedServer| target_digest(s, &side("D", "d.test", "c"));
+        let first = digest(&side("S", "a.test", "work"));
+        assert_eq!(first, digest(&side("renamed", "a.test", "work")));
+        assert_ne!(first, digest(&side("S", "b.test", "work")));
+        assert_ne!(first, digest(&side("S", "a.test", "archive")));
+        let mut other_account = side("S", "a.test", "work");
+        other_account.server.account = Some(2);
+        assert_ne!(first, digest(&other_account));
+        assert!(!first.contains("a.test"));
+    }
 
     /// A copy the destination may already have made was sent again, up to
     /// three times. Any other failure keeps its attempts.

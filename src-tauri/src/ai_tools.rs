@@ -2001,6 +2001,10 @@ pub(crate) struct SavedServerInfo {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) host: String,
+    /// The account whose list this was read from: a server is opened only while
+    /// that account is the one in use. `None` for a record not read from a list.
+    #[serde(skip)]
+    pub(crate) account: Option<i64>,
     pub(crate) port: u16,
     pub(crate) username: String,
     pub(crate) protocol: String,
@@ -2008,6 +2012,11 @@ pub(crate) struct SavedServerInfo {
     pub(crate) initial_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_id: Option<String>,
+    /// What the profile connects to
+    /// ([`crate::ai_core::credential_provider::profile_identity`]), so a copy
+    /// planned for it is not carried out on another server.
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
 }
 
 /// Load saved server profiles from vault. Returns list WITHOUT credentials.
@@ -2015,28 +2024,36 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
     let store = crate::credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "Credential vault not open. Unlock the vault first.".to_string())?;
 
-    let profiles: Vec<serde_json::Value> =
-        match crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id) {
-            Some(id) => crate::user_partitions::cli_list_server_profiles_for_user(&store, id)?,
-            None => {
-                let json = store
-                    .get("config_server_profiles")
-                    .map_err(|_| "No saved servers found in vault.".to_string())?;
-                serde_json::from_str(&json)
-                    .map_err(|e| format!("Failed to parse server profiles: {}", e))?
-            }
-        };
+    let account = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
+    let profiles: Vec<serde_json::Value> = match account {
+        Some(id) => crate::user_partitions::cli_list_server_profiles_for_user(&store, id)?,
+        None => {
+            let json = store
+                .get("config_server_profiles")
+                .map_err(|_| "No saved servers found in vault.".to_string())?;
+            serde_json::from_str(&json)
+                .map_err(|e| format!("Failed to parse server profiles: {}", e))?
+        }
+    };
 
     crate::ai_tool_owner::ensure_profiles_of_turn()?;
 
-    let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
+    let servers: Vec<SavedServerInfo> = profiles
+        .iter()
+        .filter_map(saved_server_info)
+        .map(|mut server| {
+            server.account = Some(account.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT));
+            server
+        })
+        .collect();
 
     Ok(servers)
 }
 
 /// One saved profile as the AI tools see it, without credentials.
-fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
+pub(crate) fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
     Some(SavedServerInfo {
+        account: None,
         id: p.get("id")?.as_str()?.to_string(),
         name: p.get("name")?.as_str()?.to_string(),
         host: p
@@ -2067,6 +2084,7 @@ fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
             .get("providerId")
             .and_then(|v| v.as_str())
             .map(String::from),
+        identity: crate::ai_core::credential_provider::profile_identity(p),
     })
 }
 
@@ -2147,8 +2165,145 @@ pub(crate) async fn create_temp_provider(
     create_temp_provider_expecting(server, None).await
 }
 
-/// The provider AeroAgent opens a saved profile of `protocol` with
-/// ([`create_temp_provider_expecting`]), `None` for a protocol it refuses.
+/// [`create_temp_provider_expecting`] for the server a copy between two
+/// servers writes to, refused first by [`refuse_copy_destination`].
+pub(crate) async fn create_copy_destination(
+    server: &SavedServerInfo,
+    expected: Option<&str>,
+) -> Result<Box<dyn crate::providers::StorageProvider>, String> {
+    refuse_copy_destination(server)?;
+    create_temp_provider_expecting(server, expected).await
+}
+
+/// Both sides of a copy, kept open from its plan to its last file. The
+/// approval names what each profile connected to; without one it is what the
+/// list the copy chose them from said, so a profile edited while the source
+/// opens is not followed to its new server.
+pub(crate) async fn open_copy_pair(
+    (source, source_expected): (&SavedServerInfo, Option<&str>),
+    (dest, dest_expected): (&SavedServerInfo, Option<&str>),
+) -> Result<
+    (
+        Box<dyn crate::providers::StorageProvider>,
+        Box<dyn crate::providers::StorageProvider>,
+    ),
+    String,
+> {
+    refuse_copy_destination(dest)?;
+    let source_expected = source_expected.or(source.identity.as_deref());
+    let dest_expected = dest_expected.or(dest.identity.as_deref());
+    let mut source = create_temp_provider_expecting(source, source_expected).await?;
+    match create_copy_destination(dest, dest_expected).await {
+        Ok(dest) => Ok((source, dest)),
+        Err(error) => {
+            let _ = source.disconnect().await;
+            Err(format!("destination connect failed: {error}"))
+        }
+    }
+}
+
+/// A copy asks the destination for a file under the name it was given. Immich
+/// keeps a file sent outside an album under the name of the temporary copy,
+/// and finds one of several albums that share a title; Uploadcare keeps a file
+/// under an id of its own. Neither can show that the file arrived, so the copy
+/// is refused before anything is opened or written. They still open as a
+/// source, and for every other tool.
+pub(crate) fn refuse_copy_destination(server: &SavedServerInfo) -> Result<(), String> {
+    use crate::providers::ProviderType;
+    if matches!(
+        ProviderType::from_lowercase(&server.protocol),
+        Some(ProviderType::Immich | ProviderType::Uploadcare)
+    ) {
+        return Err(format!(
+            "'{}' cannot be the destination of a copy between two servers, because the copy \
+             cannot confirm there that a file arrived. Nothing was written. Download the files, \
+             then upload them.",
+            server.name
+        ));
+    }
+    Ok(())
+}
+
+/// The start folder of a profile, for the providers that do not read
+/// `initial_path` themselves: a copy of `.` took the whole account instead.
+async fn enter_start_folder(
+    provider: &mut dyn crate::providers::StorageProvider,
+    start: Option<&str>,
+) -> Result<(), crate::providers::ProviderError> {
+    use crate::providers::ProviderType;
+    let reads_it_itself = !matches!(
+        provider.provider_type(),
+        ProviderType::Swift | ProviderType::Immich
+    );
+    match start {
+        Some(start) if !reads_it_itself && !start.trim_matches('/').is_empty() => {
+            provider.cd(&format!("/{}", start.trim_matches('/'))).await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The connection of a saved profile that [`agent_provider_type`] does not
+/// list, built as the MCP pool builds it: the type from the connection
+/// manifest, the options and host from
+/// [`crate::profile_loader::profile_connection_extra`], which leaves a port
+/// written in the host where Swift, GitLab and Immich read it. `raw_secret`
+/// is the stored credential, bare or a JSON record. `None` for a token no
+/// surface knows.
+fn shared_profile_config(
+    server: &SavedServerInfo,
+    profile: &Value,
+    raw_secret: &str,
+) -> Option<crate::providers::ProviderConfig> {
+    use crate::providers::ProviderType;
+    // A copy keeps `server` from its plan. The address goes with the options
+    // and the credential read now, or a profile edited meanwhile would send
+    // its new key to its old server.
+    let current = saved_server_info(profile)?;
+    if current.protocol != server.protocol {
+        return None;
+    }
+    let server = &current;
+    let provider_type = ProviderType::from_lowercase(&server.protocol)?;
+    // Not a saved server an assistant opens: a folder of this computer would
+    // pass by the checks of the local tools, and the others are opened by
+    // their own screens. An OAuth profile opens through `profile_auth`.
+    if provider_type.requires_oauth2()
+        || matches!(
+            provider_type,
+            ProviderType::Local
+                | ProviderType::Mtp
+                | ProviderType::Peer
+                | ProviderType::AeroCloud
+                | ProviderType::AeroVaultMount
+        )
+    {
+        return None;
+    }
+    let (mut username, mut password) =
+        crate::profile_loader::parse_server_credential(raw_secret, &server.username);
+    crate::profile_loader::apply_local_bridge_credential_defaults(
+        server.provider_id.as_deref(),
+        &mut username,
+        &mut password,
+    );
+    let (extra, host) =
+        crate::profile_loader::profile_connection_extra(profile, provider_type, &server.host);
+    Some(crate::providers::ProviderConfig {
+        name: server.name.clone(),
+        provider_type,
+        host,
+        port: (server.port > 0).then_some(server.port),
+        username: (!username.is_empty()).then_some(username),
+        password: (!password.is_empty()).then_some(password),
+        initial_path: server.initial_path.clone(),
+        extra,
+    })
+}
+
+/// The provider AeroAgent opens a saved profile of `protocol` with, when it
+/// splits the server field itself ([`create_temp_provider_expecting`]).
+/// `None` sends the profile to [`shared_profile_config`].
 /// Every type here gets its server field split by
 /// [`crate::cloud_provider_factory::server_address`] and its port handed
 /// over apart, so none may be one that reads its port from the host alone
@@ -2208,6 +2363,16 @@ pub(crate) async fn create_temp_provider_expecting(
     // of them more than once: another account may have a profile of this id.
     // What is read below is read for `user_id`, whatever is selected by then.
     crate::ai_tool_owner::ensure_profiles_of_turn()?;
+    // An imported profile keeps its id, so another account can hold the same one
+    // with its own key: compare the account both are read from.
+    if server.account.is_some_and(|owner| {
+        owner != user_id.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT)
+    }) {
+        return Err(
+            "The account changed after the server was chosen, so it was not opened. Start again."
+                .into(),
+        );
+    }
 
     // Find the matching server by ID and extract password
     let profile = profiles
@@ -2290,45 +2455,53 @@ pub(crate) async fn create_temp_provider_expecting(
         password,
     };
 
-    let provider_type = agent_provider_type(&server.protocol)
-        .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?;
+    let mut provider_config = if let Some(provider_type) = agent_provider_type(&server.protocol) {
+        let (parsed_host, port) = crate::cloud_provider_factory::server_address(
+            provider_type,
+            &creds.server,
+            if server.port > 0 {
+                Some(server.port)
+            } else {
+                None
+            },
+        );
 
-    let (parsed_host, port) = crate::cloud_provider_factory::server_address(
-        provider_type,
-        &creds.server,
-        if server.port > 0 {
-            Some(server.port)
+        let mut extra = std::collections::HashMap::new();
+        crate::profile_loader::apply_profile_options(&mut extra, profile);
+
+        // SFTP: rely on the saved server's trust configuration: do not override
+        // (auto-trusting host keys would bypass TOFU verification and enable MITM)
+
+        let host = if parsed_host.is_empty() {
+            server.host.clone()
         } else {
-            None
-        },
-    );
-
-    let mut extra = std::collections::HashMap::new();
-    crate::profile_loader::apply_profile_options(&mut extra, profile);
-
-    // SFTP: rely on the saved server's trust configuration: do not override
-    // (auto-trusting host keys would bypass TOFU verification and enable MITM)
-
-    let host = if parsed_host.is_empty() {
-        server.host.clone()
+            parsed_host
+        };
+        crate::providers::ProviderConfig {
+            name: server.name.clone(),
+            provider_type,
+            host,
+            port,
+            username: Some(creds.username),
+            password: Some(creds.password),
+            initial_path: server.initial_path.clone(),
+            extra,
+        }
     } else {
-        parsed_host
-    };
-    let mut provider_config = crate::providers::ProviderConfig {
-        name: server.name.clone(),
-        provider_type,
-        host,
-        port,
-        username: Some(creds.username),
-        password: Some(creds.password),
-        initial_path: server.initial_path.clone(),
-        extra,
+        shared_profile_config(server, profile, &creds.password)
+            .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?
     };
 
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connect_result = provider.connect().await.map_err(|e| {
+    let connected = match provider.connect().await {
+        Ok(()) => {
+            enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
+        }
+        Err(error) => Err(error),
+    };
+    let connect_result = connected.map_err(|e| {
         crate::providers::redact_secret_values(
             &e.to_string(),
             &crate::providers::config_secret_values(&provider_config),
@@ -4100,5 +4273,165 @@ mod mcp_parity_tests {
                 "{name} is allowed in AeroAgent but the dispatcher refuses it on the GUI surface"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_profile_tests {
+    use super::*;
+    use crate::providers::{ProviderFactory, ProviderType};
+    use serde_json::json;
+
+    fn config_of(profile: &Value, secret: &str) -> Option<crate::providers::ProviderConfig> {
+        shared_profile_config(&saved_server_info(profile).unwrap(), profile, secret)
+    }
+
+    /// The desktop assistant and the copy between two servers refused these
+    /// saved profiles with "Unsupported protocol" while the CLI and the MCP
+    /// server opened them. The factory builds each one, without a connection.
+    #[test]
+    fn every_profile_mcp_opens_is_built_for_the_desktop_app_too() {
+        for (protocol, host, options) in [
+            ("swift", "auth.test/v1.0", json!({})),
+            ("backblaze", "", json!({"bucket": "b"})),
+            ("b2", "", json!({"bucket": "b"})),
+            ("gitlab", "gitlab.test/group/project", json!({})),
+            ("github", "owner/repo", json!({})),
+            ("immich", "https://immich.test", json!({})),
+            ("cloudinary", "", json!({"bucket": "cloud"})),
+            ("imagekit", "", json!({})),
+            ("uploadcare", "", json!({})),
+            ("drime", "", json!({})),
+            ("webdavs", "dav.test", json!({})),
+        ] {
+            assert!(agent_provider_type(protocol).is_none(), "{protocol}");
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol, "host": host,
+                "port": 0, "username": "user", "options": options});
+            let config = config_of(&profile, "secret").expect(protocol);
+            if let Err(error) = ProviderFactory::create(&config) {
+                panic!("{protocol}: {error}");
+            }
+        }
+    }
+
+    /// Swift, GitLab and Immich read their port from the host alone, so the
+    /// host reaches the provider with the port written in it.
+    #[test]
+    fn a_port_written_in_the_host_stays_there() {
+        for (protocol, host) in [
+            ("swift", "https://swift.test:8443/auth"),
+            ("gitlab", "gitlab.test:8443/group/project"),
+            ("immich", "https://immich.test:2283"),
+        ] {
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol, "host": host,
+                "port": 443, "username": "user"});
+            assert_eq!(config_of(&profile, "secret").unwrap().host, host);
+        }
+    }
+
+    /// A copy holds the server its plan was made for. When the profile is
+    /// edited meanwhile, its new key never goes to the old address.
+    #[test]
+    fn an_edited_profile_never_mixes_its_old_address_and_its_new_key() {
+        let planned = saved_server_info(&json!({"id": "p", "name": "P", "protocol": "immich",
+            "host": "https://old.test"}))
+        .unwrap();
+        let edited = json!({"id": "p", "name": "P", "protocol": "immich",
+            "host": "https://new.test"});
+        let config = shared_profile_config(&planned, &edited, "new-key").unwrap();
+        assert_eq!(config.host, "https://new.test");
+        let other = json!({"id": "p", "name": "P", "protocol": "swift", "host": "new.test"});
+        assert!(shared_profile_config(&planned, &other, "new-key").is_none());
+    }
+
+    /// Refused before the vault is even read, so nothing can be written.
+    #[tokio::test]
+    async fn a_copy_never_writes_where_it_cannot_confirm_the_file() {
+        for protocol in ["immich", "uploadcare"] {
+            let server = saved_server_info(&json!({"id": "p", "name": "Photos",
+                "protocol": protocol}))
+            .unwrap();
+            let error = create_copy_destination(&server, None).await.err().unwrap();
+            assert!(
+                error.contains("cannot be the destination"),
+                "{protocol}: {error}"
+            );
+        }
+    }
+
+    /// Swift opens at the root of its container whatever the profile says.
+    #[tokio::test]
+    async fn a_swift_profile_starts_in_its_folder() {
+        for (start, expected) in [
+            (Some("/private/docs/"), "/private/docs"),
+            (Some("/Team "), "/Team "),
+            (Some("/"), "/"),
+            (None, "/"),
+        ] {
+            let mut profile = json!({"id": "p", "name": "P", "protocol": "swift",
+                "host": "auth.test/v1.0"});
+            if let Some(start) = start {
+                profile["initialPath"] = json!(start);
+            }
+            let config = config_of(&profile, "secret").unwrap();
+            let mut provider = ProviderFactory::create(&config).unwrap();
+            enter_start_folder(provider.as_mut(), config.initial_path.as_deref())
+                .await
+                .unwrap();
+            assert_eq!(provider.pwd().await.unwrap(), expected, "{start:?}");
+        }
+    }
+
+    /// Both forms of a stored credential reach the provider as they do
+    /// through the MCP pool.
+    #[test]
+    fn a_stored_credential_record_is_read() {
+        let profile = json!({"id": "p", "name": "P", "protocol": "backblaze", "host": "",
+            "username": "old", "options": {"bucket": "b"}});
+        for (secret, username) in [
+            (r#"{"username":"key","password":"secret"}"#, "key"),
+            ("secret", "old"),
+        ] {
+            let config = config_of(&profile, secret).unwrap();
+            assert_eq!(config.username.as_deref(), Some(username));
+            assert_eq!(config.password.as_deref(), Some("secret"));
+        }
+    }
+
+    /// Every protocol of the manifest is opened by one of the three ways or
+    /// is one of the kinds that is no saved server of the assistant. A
+    /// protocol added to the manifest is opened without a change here.
+    #[test]
+    fn a_protocol_is_refused_only_on_purpose() {
+        let refused: Vec<&str> = crate::connection_manifest::manifest()
+            .protocols
+            .iter()
+            .flat_map(|spec| std::iter::once(&spec.token).chain(&spec.aliases))
+            .map(String::as_str)
+            .filter(|token| {
+                let profile = json!({"id": "p", "name": "P", "protocol": token});
+                agent_provider_type(token).is_none()
+                    && config_of(&profile, "secret").is_none()
+                    && !ProviderType::from_lowercase(token)
+                        .unwrap()
+                        .requires_oauth2()
+            })
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                "aerocloud",
+                "peer",
+                "aeroshare",
+                "mtp",
+                "wpd",
+                "portabledevice",
+                "portable",
+                "local",
+                "file",
+                "localdirectory",
+                "aerovaultmount"
+            ]
+        );
     }
 }

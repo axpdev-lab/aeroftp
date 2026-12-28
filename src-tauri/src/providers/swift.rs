@@ -1735,6 +1735,10 @@ impl StorageProvider for SwiftProvider {
         self.connected
     }
 
+    fn opened_container(&self) -> Option<String> {
+        Some(self.container.clone())
+    }
+
     /// Connect: authenticate + discover default container
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.authenticate().await?;
