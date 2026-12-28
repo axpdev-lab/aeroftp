@@ -9870,6 +9870,7 @@ impl S3Provider {
             let mut current_size = String::new();
             let mut current_modified = String::new();
             let mut contents_start = 0usize;
+            let page_start = all_keys.len();
 
             loop {
                 match reader.read_event_into(&mut buf) {
@@ -9991,6 +9992,12 @@ impl S3Provider {
                     _ => {}
                 }
                 buf.clear();
+            }
+
+            // See `drop_repeated_rows`.
+            if page_start > 0 && all_keys.get(page_start) == all_keys.get(page_start - 1) {
+                all_keys.remove(page_start);
+                states.remove(page_start);
             }
 
             match next_token {
@@ -10417,7 +10424,8 @@ impl StorageProvider for S3Provider {
                         return Err(error);
                     }
 
-                    let (entries, next_token) = self.parse_listing_of(&xml, false, &prefix)?;
+                    let (mut entries, next_token) = self.parse_listing_of(&xml, false, &prefix)?;
+                    drop_repeated_rows(&all_entries, &mut entries);
                     info!("S3 LIST parsed {} entries from response", entries.len());
                     all_entries.extend(entries);
 
@@ -11358,14 +11366,18 @@ impl StorageProvider for S3Provider {
                                     }
                                     if !key.ends_with('/') {
                                         let name = key.rsplit('/').next().unwrap_or(key);
-                                        if super::matches_find_pattern(name, pattern) {
+                                        let path = format!("/{key}");
+                                        // See `drop_repeated_rows`.
+                                        let repeated =
+                                            all_entries.last().is_some_and(|e| e.path == path);
+                                        if !repeated && super::matches_find_pattern(name, pattern) {
                                             let size: u64 = find_size
                                                 .as_ref()
                                                 .and_then(|s| s.trim().parse().ok())
                                                 .unwrap_or(0);
                                             all_entries.push(RemoteEntry {
                                                 name: name.to_string(),
-                                                path: format!("/{}", key),
+                                                path,
                                                 is_dir: false,
                                                 size,
                                                 modified: find_modified
@@ -13326,7 +13338,8 @@ impl S3Provider {
                         return Err(error);
                     }
 
-                    let (entries, next_token) = self.parse_listing_of(&xml, true, &prefix)?;
+                    let (mut entries, next_token) = self.parse_listing_of(&xml, true, &prefix)?;
+                    drop_repeated_rows(&all_entries, &mut entries);
 
                     // Bound memory on a huge or hostile bucket: keep at most the
                     // cap and stop paginating once it is reached. A page can
@@ -13376,6 +13389,19 @@ impl S3Provider {
         }
 
         Ok((all_entries, truncated))
+    }
+}
+
+/// Drop from a new listing page the rows that already closed the one before.
+/// S3 starts a page after the last key of the previous one. The Storj gateway
+/// starts it at that key, so the last row of every page came back a second
+/// time (measured on 2026-12-28). Files and folders are compared apart: a page
+/// lists them in two groups, and either can hold its last key.
+fn drop_repeated_rows(listed: &[RemoteEntry], page: &mut Vec<RemoteEntry>) {
+    for is_dir in [false, true] {
+        if let Some(last) = listed.iter().rfind(|entry| entry.is_dir == is_dir) {
+            page.retain(|entry| entry.is_dir != is_dir || entry.path != last.path);
+        }
     }
 }
 
@@ -21128,6 +21154,89 @@ mod tests {
         provider.connected = true;
         provider.force_dosya = dosya;
         (provider, bucket, log)
+    }
+
+    /// A bucket of 1,205 files and 1,205 folders whose pages start after the
+    /// key the token names, as S3 does, or at that key, as the Storj gateway
+    /// did on 2026-12-28.
+    async fn provider_on_paged_bucket(page_starts_at_its_token: bool) -> S3Provider {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            let url = reqwest::Url::parse(&format!("http://h{uri}")).unwrap();
+            let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            let rows: std::collections::BTreeMap<String, String> = (0..1205)
+                .flat_map(|n| {
+                    let (file, inner) = (format!("d/f{n:04}"), format!("d/g{n:04}/x"));
+                    let content =
+                        |key: &str| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+                    let inner = match query.contains_key("delimiter") {
+                        true => {
+                            let folder = format!("d/g{n:04}/");
+                            let row = format!(
+                                "<CommonPrefixes><Prefix>{folder}</Prefix></CommonPrefixes>"
+                            );
+                            (folder, row)
+                        }
+                        false => (inner.clone(), content(&inner)),
+                    };
+                    [(file.clone(), content(&file)), inner]
+                })
+                .collect();
+            let token = query.get("continuation-token");
+            let page: Vec<_> = rows
+                .iter()
+                .filter(|(key, _)| match token {
+                    Some(token) if page_starts_at_its_token => *key >= token,
+                    Some(token) => *key > token,
+                    None => true,
+                })
+                .take(1000)
+                .collect();
+            let last = page.last().unwrap().0;
+            let next = match last == rows.keys().last().unwrap() {
+                true => String::new(),
+                false => format!("<NextContinuationToken>{last}</NextContinuationToken>"),
+            };
+            let shown: String = page.iter().map(|(_, row)| row.as_str()).collect();
+            format!("<ListBucketResult>{shown}{next}</ListBucketResult>")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider
+    }
+
+    /// The last row of every page was listed twice on Storj. Both kinds of
+    /// gateway must give every key once.
+    #[tokio::test]
+    async fn a_page_that_repeats_the_last_key_lists_it_once() {
+        for inclusive in [true, false] {
+            let mut provider = provider_on_paged_bucket(inclusive).await;
+            let once = |what: &str, mut paths: Vec<String>, expected: usize| {
+                assert_eq!(paths.len(), expected, "{what}, inclusive {inclusive}");
+                paths.sort();
+                paths.dedup();
+                assert_eq!(paths.len(), expected, "{what} twice, inclusive {inclusive}");
+            };
+            let paths = |rows: Vec<RemoteEntry>| rows.into_iter().map(|e| e.path).collect();
+            once("list", paths(provider.list("/d").await.unwrap()), 2410);
+            let (rows, cut) = provider.list_recursive_capped("/d", 5000).await.unwrap();
+            assert!(!cut);
+            once("recursive", paths(rows), 2410);
+            // The repeated row takes no room of the cap.
+            let (rows, cut) = provider.list_recursive_capped("/d", 2410).await.unwrap();
+            assert!(!cut, "inclusive {inclusive}");
+            once("capped", paths(rows), 2410);
+            once(
+                "find",
+                paths(provider.find("/d", "f*").await.unwrap()),
+                1205,
+            );
+            let keys = provider.list_keys_for_prefix("d/", None, false).await;
+            let keys = keys.unwrap().into_iter().collect();
+            once("keys", keys, 2410);
+        }
     }
 
     /// Status, headers and body of an answer of a [`scripted_s3`].
