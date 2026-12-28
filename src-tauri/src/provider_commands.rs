@@ -20019,7 +20019,7 @@ async fn walk_compare_remote_serially(
                     crate::SCAN_INCOMPLETE_MARKER
                 ));
             }
-            provider.list(&current_dir).await.map_err(|e| {
+            let (entries, gaps) = provider.list_with_gaps(&current_dir).await.map_err(|e| {
                 // CLAUDE-AV-B3-13: a directory that would not list leaves
                 // its files out of the compare, where they read as deleted.
                 // Mark it so the UI fails closed instead of falling back to
@@ -20030,7 +20030,15 @@ async fn walk_compare_remote_serially(
                     current_dir,
                     e
                 )
-            })?
+            })?;
+            if gaps {
+                return Err(format!(
+                    "{}: some rows of {} could not be read, and their files would look deleted.",
+                    crate::SCAN_INCOMPLETE_MARKER,
+                    current_dir
+                ));
+            }
+            entries
         };
 
         let mut listing_scope = crate::sync_core::WalkScope::new(&current_dir);
@@ -22315,6 +22323,61 @@ mod tests {
         .await;
         let error = outcome.expect_err("a cancelled walk must not answer with rows");
         assert!(error.contains(crate::SCAN_INCOMPLETE_MARKER), "{error}");
+    }
+
+    #[tokio::test]
+    async fn compare_serial_walk_refuses_gaps_in_root_and_child_listings() {
+        use crate::providers::ftp::walk_scope_tests::{provider_on_tree, Listings};
+
+        const ROOT_GAP: Listings = &[("/root", &["visible\r\nbroken"])];
+        const CHILD_GAP: Listings = &[
+            ("/root", &["visible", "d/"]),
+            ("/root/d", &["nested\r\nbroken"]),
+        ];
+        for (case, listings, gap_path) in
+            [("root", ROOT_GAP, "/root"), ("child", CHILD_GAP, "/root/d")]
+        {
+            let (tree, _) = provider_on_tree(listings).await;
+            let provider: Mutex<Option<Box<dyn StorageProvider>>> =
+                Mutex::new(Some(Box::new(tree)));
+            let warnings = crate::providers::CallWarnings::default();
+            let outcome = warnings
+                .scope(walk_compare_remote_serially(
+                    &provider,
+                    "/root",
+                    &[],
+                    usize::MAX,
+                    &AtomicBool::new(false),
+                    &|| true,
+                    &mut |_, _, _| {},
+                ))
+                .await;
+            let error = outcome.expect_err(case);
+            assert!(
+                error.contains(crate::SCAN_INCOMPLETE_MARKER)
+                    && error.contains(gap_path)
+                    && error.contains("could not be read"),
+                "{case}: {error}"
+            );
+        }
+
+        const COMPLETE: Listings = &[("/root", &["visible", "d/"]), ("/root/d", &["nested"])];
+        let (tree, _) = provider_on_tree(COMPLETE).await;
+        let provider: Mutex<Option<Box<dyn StorageProvider>>> = Mutex::new(Some(Box::new(tree)));
+        let (rows, _) = walk_compare_remote_serially(
+            &provider,
+            "/root",
+            &[],
+            usize::MAX,
+            &AtomicBool::new(false),
+            &|| true,
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("the same rows without an unreadable line list completely");
+        let mut paths: Vec<_> = rows.keys().cloned().collect();
+        paths.sort();
+        assert_eq!(paths, ["d", "d/nested", "visible"]);
     }
 
     /// The serial compare walk holds no more entries than the cap the shared
@@ -35348,8 +35411,8 @@ mod closed_overlay_folder_tests {
     #[test]
     fn every_change_a_tool_can_ask_for_asks_the_guard() {
         let changes_nothing = "
-            is_connected provider_type provider_type_or_reason list list_for_display
-            listing_is_authoritative stat download_to_bytes download_to_bytes_capped
+            is_connected provider_type provider_type_or_reason list list_with_gaps
+            list_for_display listing_is_authoritative stat download_to_bytes download_to_bytes_capped
             supports_upload_if_absent download supports_atomic_replace replace_sets_aside
             supports_chmod search storage_info transfer_capabilities list_versions
             list_object_versions list_abandoned_uploads

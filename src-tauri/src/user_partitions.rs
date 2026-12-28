@@ -20534,6 +20534,7 @@ mod tests {
         match role.as_str() {
             "reader" => publish_lock_child_reader(),
             "writer_crash" => publish_lock_child_writer_crash(),
+            "retire" => publish_lock_child_retire(),
             other => panic!("unknown publish-lock child role {other}"),
         }
     }
@@ -20591,6 +20592,24 @@ mod tests {
             std::process::abort();
         })));
         let _ = store_credential_for_user_dual(&store, other, &key, &secret);
+    }
+
+    /// The `retire` role: remove `KEY` of the replaced profile `PROFILE` for
+    /// `OTHER`, as the mode conversion of the CLI does.
+    fn publish_lock_child_retire() {
+        CredentialStore::clear_cache();
+        CredentialStore::unlock_with_master("synthetic partition fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        init_or_migrate_cli(&store).unwrap();
+        let other: i64 = publish_lock_env("OTHER").parse().unwrap();
+        let outcome = delete_replaced_profile_secret(
+            &store,
+            other,
+            &publish_lock_env("PROFILE"),
+            &publish_lock_env("KEY"),
+            None,
+        );
+        std::fs::write(publish_lock_env("RESULT"), format!("{outcome:?}")).unwrap();
     }
 
     /// Spawn the `publish_lock_second_process` helper in a second process of
@@ -20693,6 +20712,62 @@ mod tests {
             "none",
             "once the mirror landed, the rowless owner reads the key as absent"
         );
+    }
+
+    /// A profile conversion in ANOTHER process cannot remove the secret while a
+    /// save stands between its vault value and its row: it finds the lock taken,
+    /// and the value saved stays in both places.
+    #[test]
+    fn a_profile_secret_is_not_retired_during_a_save_in_another_process() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_profile_secret_is_not_retired_during_a_save_in_another_process",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_retired";
+        store_credential_for_user_dual(&store, other, key, "before").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let result = dir.path().join("result");
+        let vars = [
+            ("RESULT", result.to_string_lossy().into_owned()),
+            ("OTHER", other.to_string()),
+            ("PROFILE", "srv_retired".to_string()),
+            ("KEY", key.to_string()),
+        ];
+        let retire = move || {
+            let mut child = spawn_publish_lock_child("retire", &vars);
+            assert!(child.wait().unwrap().success());
+            std::fs::read_to_string(&result).unwrap()
+        };
+        let during = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (seen, in_the_save) = (during.clone(), retire.clone());
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            *seen.borrow_mut() = Some(in_the_save());
+        })));
+        store_credential_for_user_dual(&store, other, key, "saved").unwrap();
+        BEFORE_MIRROR.set(None);
+        assert_eq!(
+            during.borrow().clone().unwrap(),
+            format!("{:?}", Err::<(), _>(PUBLISH_LOCK_BUSY.to_string())),
+            "the removal ran inside the save"
+        );
+        let read = || {
+            get_user_credential_for(&conn, &root, other, key)
+                .unwrap()
+                .map(|value| value.to_string())
+        };
+        assert_eq!(read().as_deref(), Some("saved"));
+        assert_eq!(store.get(key).unwrap().as_str(), "saved");
+        assert_eq!(retire(), "Ok(())", "with the save over, it is removed");
+        assert_eq!(read(), None);
     }
 
     /// A writer killed between the vault write and the mirror leaves the

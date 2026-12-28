@@ -694,14 +694,30 @@ impl CryptOverlayProvider {
     async fn list_counting(
         &mut self,
         path: &str,
+        display: bool,
     ) -> Result<(Vec<RemoteEntry>, usize, usize), ProviderError> {
-        self.settle_scope_alias().await?;
-        let enc_path = if path.is_empty() || path == "." {
-            path.to_string()
+        let enc_path = self.wire_folder(path).await?;
+        let raw = if display {
+            self.inner.list_for_display(&enc_path).await?
         } else {
-            self.map(path, true, AccessKind::Read)?
+            self.inner.list(&enc_path).await?
         };
-        let raw = self.inner.list(&enc_path).await?;
+        Ok(self.plain_rows(raw))
+    }
+
+    /// The path the server knows the folder `path` by.
+    async fn wire_folder(&mut self, path: &str) -> Result<String, ProviderError> {
+        self.settle_scope_alias().await?;
+        if path.is_empty() || path == "." {
+            Ok(path.to_string())
+        } else {
+            self.map(path, true, AccessKind::Read)
+        }
+    }
+
+    /// The rows of a listing as the overlay shows them, with the counts
+    /// [`Self::list_counting`] returns.
+    fn plain_rows(&self, raw: Vec<RemoteEntry>) -> (Vec<RemoteEntry>, usize, usize) {
         let mut out = Vec::with_capacity(raw.len());
         let (mut encrypted_rows, mut decrypted_rows) = (0usize, 0usize);
         for entry in raw {
@@ -736,7 +752,7 @@ impl CryptOverlayProvider {
                 out.push(entry); // outside/at/above anchor: raw plaintext row, unchanged
             }
         }
-        Ok((out, encrypted_rows, decrypted_rows))
+        (out, encrypted_rows, decrypted_rows)
     }
 
     /// List the overlay's folder once and count the entries whose names do
@@ -748,7 +764,7 @@ impl CryptOverlayProvider {
         } else {
             self.bound_scope.clone()
         };
-        let (_, rows, decrypted_rows) = self.list_counting(&folder).await.ok()?;
+        let (_, rows, decrypted_rows) = self.list_counting(&folder, false).await.ok()?;
         UndecryptedEntries::from_counts(rows, decrypted_rows)
     }
 
@@ -1697,7 +1713,20 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.list_counting(path).await.map(|(out, _, _)| out)
+        self.list_counting(path, false).await.map(|(out, _, _)| out)
+    }
+
+    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        self.list_counting(path, true).await.map(|(out, _, _)| out)
+    }
+
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        let enc_path = self.wire_folder(path).await?;
+        let (raw, gaps) = self.inner.list_with_gaps(&enc_path).await?;
+        Ok((self.plain_rows(raw).0, gaps))
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -1968,7 +1997,12 @@ impl StorageProvider for CryptOverlayProvider {
             // the overlay hides (foreign, or one it cannot decrypt) would
             // make the inner rmdir refuse after the sentinel was gone, and
             // the folder would stay without the dirIV its names need.
-            let raw = self.inner.list(&enc).await?;
+            let (raw, gaps) = self.inner.list_with_gaps(&enc).await?;
+            if gaps {
+                return Err(ProviderError::ParseError(format!(
+                    "Some rows of the listing of {path} could not be read: it was not removed"
+                )));
+            }
             if let Some(other) = raw.iter().find(|entry| !self.keys.is_sentinel(&entry.name)) {
                 return Err(ProviderError::DirectoryNotEmpty(format!(
                     "{path} holds {} on the remote, which the encrypted view does not show",
@@ -5545,7 +5579,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn aerocrypt_keys() -> OverlayKeys {
+    pub(crate) fn aerocrypt_keys() -> OverlayKeys {
         // Test fixture: always per-vault (default salt is an opt-in user choice).
         let salt = overlay::random_salt_v3();
         let tmp = OverlayConfig::v3_bootstrap(salt);
@@ -7659,6 +7693,23 @@ pub(crate) mod tests {
         // the outside file's parent dir is sibling_plain, but when listing root we see the dirs
     }
 
+    #[tokio::test]
+    async fn a_partial_ftp_listing_through_the_overlays_keeps_its_gap() {
+        use crate::providers::ftp::walk_scope_tests::provider_on_tree;
+        // The extra line on the wire is not a second readable file.
+        let (ftp, _) = provider_on_tree(&[("/", &["visible\r\nbroken"])]).await;
+        let mut overlay = CryptOverlayProvider::new(Box::new(ftp), aerocrypt_keys(), "/Vault");
+        assert!(overlay.list_with_gaps("/").await.unwrap().1);
+        let warnings = crate::providers::CallWarnings::default();
+        let shown = warnings.scope(overlay.list_for_display("/")).await.unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "visible");
+        assert_eq!(warnings.take().len(), 1);
+        let mut both =
+            crate::compress_overlay_provider::CompressOverlayProvider::new(Box::new(overlay), 3);
+        assert!(both.list_with_gaps("/").await.unwrap().1);
+    }
+
     /// When listing the parent of the anchor, the anchor folder's own plaintext
     /// name must be kept (not dropped by a failed decode).
     #[tokio::test]
@@ -7755,6 +7806,46 @@ pub(crate) mod tests {
             listed.iter().any(|entry| entry.name == "dirIV"),
             "the dirIV must survive a refused removal: {listed:?}"
         );
+    }
+
+    /// The only readable wire row is `dirIV`, plus a LIST line FTP cannot parse.
+    /// Without the rclone gap guard the overlay deletes `dirIV` and issues `RMD`.
+    #[tokio::test]
+    async fn rclone_rmdir_refuses_a_gapped_listing_without_dele_or_rmd() {
+        use crate::providers::ftp::walk_scope_tests::provider_on_tree;
+
+        for gaps in [true, false] {
+            let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");
+            let enc_dir = keys.encode_name("sub", true).unwrap();
+            let wire_dir = format!("/AeroCryptTest/{enc_dir}");
+            let listing_dir: &'static str = Box::leak(wire_dir.clone().into_boxed_str());
+            let rows: &'static [&'static str] = if gaps {
+                &["dirIV\r\nbroken"]
+            } else {
+                &["dirIV"]
+            };
+            let listings: &'static [(&'static str, &'static [&'static str])] =
+                Box::leak(Box::new([(listing_dir, rows)]));
+            let (ftp, log) = provider_on_tree(listings).await;
+            let mut overlay = CryptOverlayProvider::new(Box::new(ftp), keys, "/AeroCryptTest");
+            let warnings = crate::providers::CallWarnings::default();
+            let result = warnings.scope(overlay.rmdir("/AeroCryptTest/sub")).await;
+            let sent = log.lock().unwrap().clone();
+            if gaps {
+                assert!(
+                    matches!(result, Err(ProviderError::ParseError(_))),
+                    "gapped listing must refuse rmdir: {result:?}"
+                );
+                assert!(sent.is_empty(), "no DELE or RMD may be sent: {sent:?}");
+                assert!(!warnings.take().is_empty(), "the gap warning is captured");
+            } else {
+                result.expect("complete sentinel-only listing removes the folder");
+                assert_eq!(
+                    sent,
+                    [format!("DELE {wire_dir}/dirIV"), format!("RMD {wire_dir}")]
+                );
+            }
+        }
     }
 
     #[tokio::test]

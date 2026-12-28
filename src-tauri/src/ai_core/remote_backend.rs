@@ -50,6 +50,12 @@ pub trait RemoteBackend: Send + Sync {
         self.list(path).await
     }
 
+    /// [`Self::list`] for a sync, with the flag of
+    /// [`crate::providers::StorageProvider::list_with_gaps`].
+    async fn list_with_gaps(&self, path: &str) -> Result<(Vec<RemoteEntry>, bool), String> {
+        Ok((self.list(path).await?, false))
+    }
+
     /// Whether an unlisted child is definitely absent. Unknown backends must
     /// use a per-path probe before a write rather than trust an incomplete list.
     async fn listing_is_authoritative(&self) -> bool {

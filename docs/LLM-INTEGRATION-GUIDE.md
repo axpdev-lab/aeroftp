@@ -1,9 +1,9 @@
 # AeroFTP LLM Integration Guide
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 >
-> AeroFTP reference: v4.2.9
-> Reviewed: 2026-12-17
+> AeroFTP reference: v4.3.0
+> Reviewed: 2026-12-28
 > For: LLM/AI agent developers integrating with AeroFTP CLI or MCP server
 
 ---

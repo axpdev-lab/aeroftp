@@ -105,6 +105,8 @@
 # Reviewed: 2026-12-23 (added RUSTSEC-2026-0717, tao 0.35.3 X11 null dereference: it
 #           is reached on Linux X11 sessions, accepted because the fix needs tauri 2.12;
 #           RUSTSEC-2026-0715 needed no ignore, serde_bencode bumped to 0.2.5)
+# Reviewed: 2026-12-27 (added RUSTSEC-2026-0724, zbus 4.4.0 and 5.19.0: fixed only in
+#           6.9.0, while the Tauri plugins require zbus ^5; local denial of service.)
 
 [advisories]
 ignore = [
@@ -615,6 +617,37 @@ ignore = [
     # (tao >= 0.37.2). That release checks the pointer but still does not close
     # the connection, so the slot use per dialog outlives this advisory.
     "RUSTSEC-2026-0717",  # tao 0.35.3 X11 null dereference (reached by save/message dialogs on X11, local crash only; fix needs tauri 2.12)
+
+    # RUSTSEC-2026-0724 - zbus stops reading after an unknown header field
+    #
+    # Published 2026-12-26, denial of service, medium, patched only in
+    # zbus >= 6.9.0. A D-Bus message whose header has a field with an unknown
+    # code ends the connection of the program that receives it. The lock has
+    # two affected versions.
+    #
+    # zbus 4.4.0 <- secret-service <- keyring is in Cargo.lock only. keyring is
+    # built with `sync-secret-service`, which uses dbus-secret-service, so
+    # `cargo tree -i zbus@4.4.0 --target all` prints nothing.
+    #
+    # zbus 5.19.0 is built on Linux. tauri-plugin-single-instance and
+    # notify-rust (through tauri-plugin-notification) use it on the session
+    # bus, and filesystem.rs on the system bus, with a new connection for each
+    # list, mount and unmount.
+    #
+    # Why no bump: zbus 5 has no patched release, and the newest releases of
+    # both plugins (single-instance 2.5.5, notification 2.8.1) still require
+    # zbus ^5, as well as tauri ^2.12, which the tauri pin excludes.
+    #
+    # Impact: a program already running on the same computer, on a bus that
+    # passes such fields on (dbus-broker, or dbus-daemon before 1.13), can cut
+    # AeroFTP off from D-Bus. Notifications, the hand-over from a second launch
+    # or one mount operation can then fail. The advisory rates confidentiality
+    # and integrity as not affected, and no remote server or file reaches this
+    # code.
+    #
+    # Exit path: remove this ignore when both plugins accept zbus >= 6.9.0 and
+    # keyring no longer locks zbus 4.
+    "RUSTSEC-2026-0724",  # zbus 4.4.0 (lock only) and 5.19.0 (Linux D-Bus, local denial of service; the Tauri plugins require zbus ^5)
 ]
 
 # We do NOT ignore "informational" advisories blanket-style. Each ignore is

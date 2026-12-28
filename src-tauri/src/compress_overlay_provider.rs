@@ -442,6 +442,17 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.list(path).await
     }
 
+    async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        self.inner.list_for_display(path).await
+    }
+
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        self.inner.list_with_gaps(path).await
+    }
+
     async fn pwd(&mut self) -> Result<String, ProviderError> {
         self.inner.pwd().await
     }

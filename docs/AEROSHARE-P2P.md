@@ -1,14 +1,14 @@
 # AeroShare (Peer-to-Peer Transfer)
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 >
-> **Beta preview.** AeroShare first shipped as a Beta preview in v4.1.0 and remains Beta in v4.2.9. The transport is hardened and decentralized by design, while parts of the surface and the notifications are still being refined. Expect rough edges and please report them.
+> **Beta preview.** AeroShare first shipped as a Beta preview in v4.1.0 and remains Beta in v4.3.0. The transport is hardened and decentralized by design, while parts of the surface and the notifications are still being refined. Expect rough edges and please report them.
 
 AeroShare lets you send a file or a folder straight to another person, end-to-end encrypted, without a hosted storage account. Instead of uploading to a hosted account and sharing a link to it, AeroShare moves bytes between the two devices over an end-to-end encrypted channel, directly when connectivity permits or through a relay when necessary. AeroFTP does not operate a hosted storage or file-proxy service; third-party relays can forward encrypted packets.
 
 ## How it works
 
-AeroShare is built on [iroh](https://www.iroh.computer/) 1.0. Peers connect over QUIC. The default discovery mode, `both`, combines Mainline DHT, n0 discovery and LAN discovery. Settings offers `both`, `dht`, `n0`, `lan` and `none`. Relays provide a path when direct connectivity is unavailable. Discovery services see network/discovery metadata; end-to-end encryption protects file contents. The channel is end-to-end encrypted (a 256-bit class), so the relay, if one is used, only forwards opaque packets and never sees your files. Peers do not need an AeroFTP-hosted storage account; discovery and relay availability depend on the selected network services.
+AeroShare is built on [iroh](https://www.iroh.computer/) 1.7. Peers connect over QUIC. The default discovery mode, `both`, combines Mainline DHT, n0 discovery and LAN discovery. Settings offers `both`, `dht`, `n0`, `lan` and `none`. Relays provide a path when direct connectivity is unavailable. Discovery services see network/discovery metadata; end-to-end encryption protects file contents. The channel is end-to-end encrypted (a 256-bit class), so the relay, if one is used, only forwards opaque packets and never sees your files. Peers do not need an AeroFTP-hosted storage account; discovery and relay availability depend on the selected network services.
 
 A transfer is described by a share link (an iroh ticket carrying the dial addresses and the namespace). When you share a folder, AeroShare gives you a link to send to your friend; they paste it into their AeroShare to receive. Shared folders are browse and download only on the receiving side.
 
@@ -49,4 +49,4 @@ AeroShare keeps a small address book of saved contacts, your AeroShare friends. 
 
 ## Status and roadmap
 
-AeroShare remains a Beta preview in v4.2.9. The P2P stack migrated to iroh 1.0 in v4.1.0. Historical dependency evaluations do not replace the release's current dependency audit. More of the surface, the notifications and the contact workflow are being refined, and a CLI entry point is planned. See the [roadmap](../ROADMAP.md) for what is next.
+AeroShare remains a Beta preview in v4.3.0. The P2P stack migrated to iroh 1.0 in v4.1.0 and to 1.7 in v4.3.0. Historical dependency evaluations do not replace the release's current dependency audit. More of the surface, the notifications and the contact workflow are being refined, and a CLI entry point is planned. See the [roadmap](../ROADMAP.md) for what is next.

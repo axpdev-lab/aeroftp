@@ -3716,6 +3716,16 @@ pub trait StorageProvider: Send + Sync {
         self.list(path).await
     }
 
+    /// [`Self::list`] for a scan that can delete what the listing does not
+    /// name. The flag is true when the provider left out rows it could not
+    /// read: such a scan is incomplete. A wrapper forwards it.
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        Ok((self.list(path).await?, false))
+    }
+
     /// Get current working directory
     async fn pwd(&mut self) -> Result<String, ProviderError>;
 

@@ -1739,7 +1739,7 @@ mod tests {
 | Crate | Version | Purpose | Pin Note |
 |-------|---------|---------|----------|
 | `suppaftp` | **=13.1.0** | FTP/FTPS | **PINNED** (exact), and patched to a fork commit (v13.1.0 plus `buffered_reply_bytes()`); the exit condition and upstream status are in the `[patch.crates-io]` comment of `src-tauri/Cargo.toml` |
-| `russh` / `russh-sftp` | 0.66.1 / 4.0.0 | SSH/SFTP | Resolved versions in the v4.2.9 Cargo.lock |
+| `russh` / `russh-sftp` | 0.67.1 / 4.0.0 | SSH/SFTP | Resolved versions in the v4.3.0 Cargo.lock |
 | `quick-xml` | 0.42 | XML parsing (WebDAV, S3, Azure) | |
 | `oauth2` | 5 | OAuth2 PKCE flow | |
 | `hmac` / `sha1` / `sha2` | >=0.1 | HMAC signing (OAuth1, Azure, S3) | |

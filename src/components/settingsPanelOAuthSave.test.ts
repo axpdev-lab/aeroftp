@@ -141,6 +141,29 @@ describe('the OAuth keys while Settings is saving', () => {
         expect(PANEL).toMatch(/useEffect\(\(\) => \(\) => \{ panelOpening\.current\+\+; \}, \[\]\);/);
     });
 
+    it('leaves the panel of the next account open when a save of the one before ends', async () => {
+        const [, leave] = PANEL.match(/useEffect\(\(\) => (\(\) => \{ panelOpening\.current[^}]*\}), \[\]\);/)!;
+        const before = panel(KEYS);
+        const next = panel(KEYS);
+        const app = { open: true };
+        const close = vi.fn(() => { app.open = false; });
+        before.scope.onClose = close;
+        next.scope.onClose = close;
+        const saving = before.save();
+        await settle();
+        // The account changes: React runs the cleanup of the panel that goes.
+        (new Function('scope', `with (scope) { return ${leave}; }`)(before.scope) as () => void)();
+        before.release();
+        await saving;
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(app.open).toBe(true);
+        // The panel that is there now still closes after its own save.
+        next.release();
+        await next.save();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(app.open).toBe(false);
+    });
+
     it('leaves the panel on what was asked for just after the save', async () => {
         const p = panel(KEYS);
         const saving = p.save();

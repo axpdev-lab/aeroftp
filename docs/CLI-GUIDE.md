@@ -1,7 +1,7 @@
 # AeroFTP CLI - User Guide
 
 > **Binary**: `aeroftp-cli` (ships alongside the GUI)
-> **Version reference**: v4.2.9 - reviewed against the release snapshot on 17 December 2026
+> **Version reference**: v4.3.0 - reviewed against the release snapshot on 28 December 2026
 > **License**: GPL-3.0
 
 ---
@@ -1171,7 +1171,7 @@ for tiny files, where fixed parity-shard floors dominate the nominal overhead.
 The sync-doctor estimate uses the same windowed geometry without generating
 parity and reports skipped-large and skipped-low-benefit candidates.
 
-As of v4.2.9, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
+As of v4.3.0, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
 
 For explicit recovery, download the damaged file and its `.aerocorrect` sidecar, then use a SHA-256 of the known-good content obtained independently from a trusted source:
 
@@ -1598,7 +1598,7 @@ aeroftp-cli agent --mcp
 
 The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). For `custom`, `ollama` and `neon` only a model saved for the same server counts. With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. Models that cannot run the agent (images, voice, embeddings, no tool calls) are left out of that list when the provider says so or their name does; the models installed in Ollama are all listed, and a model that turns out not to support tools answers without them. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
 
-When the model does not support tools, the agent warns on stderr, and `--json` and the `agent/chat` result of `--orchestrate` give `"tools_refused": true`: that answer is text only and did nothing on your files or servers. What a tool did earlier in the same run stays done. The exit code stays 0.
+When a model in Ollama does not support tools, the agent warns on stderr, and `--json` and the `agent/chat` result of `--orchestrate` give `"tools_refused": true`: that answer is text only and did nothing on your files or servers. What a tool did earlier in the same run stays done. The exit code stays 0.
 
 `neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you. Without `--provider` the agent picks Neon by itself only when both are set. A key from the environment never goes to an address saved in AeroFTP desktop, because nothing says that the two belong together: with the token alone, `--provider neon` stops with exit code 5 and asks for `NEON_AI_GATEWAY_BASE_URL`. The same holds for `--provider custom` with `CUSTOM_API_KEY`, which has no variable for the address: save the key and its Base URL in AeroFTP desktop (Settings > AI) and unset the variable.
 

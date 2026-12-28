@@ -3914,6 +3914,36 @@ mod tests {
             .any(|w| w.contains("2") && w.contains("Filen")));
     }
 
+    /// The encrypted and the compressed overlay browse like the plain folder,
+    /// and refuse the partial listing everywhere else.
+    #[tokio::test]
+    async fn a_partial_listing_through_either_overlay_is_for_display_only() {
+        use crate::compress_overlay_provider::CompressOverlayProvider;
+        use crate::crypt_overlay_provider::{tests::aerocrypt_keys, CryptOverlayProvider};
+        let (first, first_server) = r47_review_filen_mixed_listing().await;
+        let (second, second_server) = r47_review_filen_mixed_listing().await;
+        let overlays: [Box<dyn StorageProvider>; 2] = [
+            Box::new(CryptOverlayProvider::new(
+                Box::new(first),
+                aerocrypt_keys(),
+                "/Vault",
+            )),
+            Box::new(CompressOverlayProvider::new(Box::new(second), 3)),
+        ];
+        for mut overlay in overlays {
+            assert!(overlay.list("/").await.is_err());
+            let warnings = crate::providers::CallWarnings::default();
+            let shown = warnings.scope(overlay.list_for_display("/")).await.unwrap();
+            assert_eq!(
+                shown.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+                ["visible", "visible.txt"]
+            );
+            assert_eq!(warnings.take().len(), 1);
+        }
+        first_server.abort();
+        second_server.abort();
+    }
+
     #[tokio::test]
     async fn r47_review_filen_positive_probes_survive_an_unreadable_sibling() {
         let (mut p, server) = r47_review_filen_mixed_listing().await;

@@ -1,7 +1,7 @@
 # AeroFTP Internationalization (i18n) Guide
 
-> Last Updated: 2026-12-17
-> Version: v4.2.9
+> Last Updated: 2026-12-28
+> Version: v4.3.0
 > Languages: 47 | Coverage: 100%
 
 All 47 locale files have the English reference key set and no
@@ -123,8 +123,8 @@ AeroFTP uses a lightweight, custom i18n system built on React Context:
 
 ## Translation Keys
 
-On the v4.2.9 release snapshot, `en.json` contains 113 translation namespaces
-and 6,212 translation leaves (excluding the four locale metadata fields). These
+On the v4.3.0 release snapshot, `en.json` contains 113 translation namespaces
+and 6,280 translation leaves (excluding the four locale metadata fields). These
 counts change as UI strings are added; `npm run i18n:stats` reports current counts.
 The namespace table below is illustrative, not an exhaustive registry:
 

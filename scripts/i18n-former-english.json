@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "c3af314d6f49a99154fc2dd3f1e7b0b6ef566da14cb5f8c52f997f5d691889cf",
+    "enHash": "8f3230c2f81e72867ad727be37e2c5c6500128f43d501c19a5f3b41defc71065",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -496,7 +496,8 @@
         ],
         "protocol.aerocloudDesc": [
             "Personal FTP-based cloud",
-            "Personal cloud sync (20 protocols)"
+            "Personal cloud sync (20 protocols)",
+            "Personal cloud sync (21 protocols)"
         ],
         "protocol.aerocloudTooltip": [
             "Turn any FTP server into your personal cloud with automatic sync"
@@ -666,7 +667,8 @@
         ],
         "settings.aerocloudInfo": [
             "Turn any FTP/FTPS server into your personal cloud. Configure sync folders, intervals, and conflict resolution.",
-            "Turn any server into your personal cloud. Supports all 20 protocols. Configure sync folders, intervals, and conflict resolution."
+            "Turn any server into your personal cloud. Supports all 20 protocols. Configure sync folders, intervals, and conflict resolution.",
+            "Turn any server into your personal cloud. Supports all 21 protocols. Configure sync folders, intervals, and conflict resolution."
         ],
         "settings.backupRowFullBackup": [
             "AeroFTP - Full Backup"

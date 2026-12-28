@@ -28,6 +28,19 @@ type FtpTransfer = TransferStream<FtpsStream>;
 /// The control connection, plain or over TLS.
 type FtpControl = ImplAsyncFtpStream<FtpsStream>;
 
+/// Choose from the connected peer, including when a hostname resolves to
+/// both families. PASV cannot describe an IPv6 endpoint.
+pub(crate) async fn configure_passive<T: TokioTlsStream + Send>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    trust_pasv_address: bool,
+) {
+    stream.set_passive_nat_workaround(!trust_pasv_address);
+    let peer = stream.get_ref().await.peer_addr();
+    if matches!(peer, Ok(std::net::SocketAddr::V6(a)) if a.ip().to_ipv4_mapped().is_none()) {
+        stream.set_mode(suppaftp::Mode::ExtendedPassive);
+    }
+}
+
 /// suppaftp's rustls stream, except that a TLS close that fails is kept
 /// aside instead of returned.
 ///
@@ -143,6 +156,7 @@ impl AsyncTlsConnector for FtpsConnector {
 }
 
 use super::checksum_matrix;
+use super::ftp_listing::ListingUse;
 use super::ftp_site;
 use super::multi_thread::{
     parallel_refused, range_source_changed_through, read_range_source_through,
@@ -185,6 +199,9 @@ const FTP_DOWNLOAD_BUFFER_DEFAULT: usize = 64 * 1024;
 /// FTP/FTPS Storage Provider
 pub struct FtpProvider {
     config: FtpConfig,
+    /// What this session and its transfer workers listed, in the record of the
+    /// rows a listing could not read.
+    listing_session: super::ftp_listing::ListingSession,
     stream: Option<FtpControl>,
     current_path: String,
     /// Whether server supports MLSD/MLST (RFC 3659)
@@ -266,6 +283,8 @@ pub struct FtpProvider {
     /// when it closed the session it ran on. An explicit `disconnect` clears
     /// it, so a session the user closed stays closed.
     abandoned_command: Arc<AtomicBool>,
+    /// The last listing held rows that could not be read.
+    listing_has_gaps: bool,
     /// The directory the server put the session in right after login, read
     /// with `PWD` before `initial_path` moves it. FTP has no reliable `~`, so
     /// this is the only certain login folder: a relative `initial_path` and a
@@ -338,6 +357,7 @@ impl FtpProvider {
     pub fn new(config: FtpConfig) -> Self {
         Self {
             config,
+            listing_session: Default::default(),
             stream: None,
             current_path: "/".to_string(),
             mlsd_supported: false,
@@ -357,6 +377,7 @@ impl FtpProvider {
             owed_folder: None,
             restart_unsupported: false,
             abandoned_command: Arc::default(),
+            listing_has_gaps: false,
             login_folder: None,
         }
     }
@@ -464,6 +485,70 @@ impl FtpProvider {
                 remote_path.trim_start_matches("./")
             )
         }
+    }
+
+    /// `path` as the record of unread rows names it. The current folder and a
+    /// drive-qualified path (`C:/x`) are whole already.
+    fn rows_path(&self, path: &str) -> String {
+        if path == self.current_path || names_one_folder(path) {
+            server_path(path.to_string())
+        } else {
+            self.absolute_remote_path(path)
+        }
+    }
+
+    /// The account the record of unread rows is kept under.
+    fn rows_account(&self) -> String {
+        format!(
+            "{}@{}:{}",
+            self.config.username,
+            self.config.host.to_lowercase(),
+            self.config.port
+        )
+    }
+
+    /// Keep the rows a scan or a panel could not read, for
+    /// [`Self::refuse_an_unread_name`]. A lookup of one name answers for
+    /// itself, and a listing for a delete refuses as a whole.
+    fn note_unread_rows(
+        &self,
+        purpose: ListingUse<'_>,
+        folder: &str,
+        listing: &super::ftp_listing::Listing,
+    ) {
+        if matches!(purpose, ListingUse::Display) {
+            super::ftp_listing::note_unread_rows(
+                &self.rows_account(),
+                &self.listing_session,
+                &self.rows_path(folder),
+                listing,
+            );
+        }
+    }
+
+    /// The session stands in `folder` now, entered as `asked`: a link or an
+    /// alias on the server gives one folder two names.
+    fn stand_in(&mut self, asked: &str, folder: String) {
+        super::ftp_listing::note_folder_name(&self.rows_account(), &self.rows_path(asked), &folder);
+        self.current_path = folder;
+    }
+
+    /// Refuse to upload over a file the listing may have hidden. The caller
+    /// saw no such file (its row could not be read), so neither a comparison
+    /// nor a question came before this upload, and `STOR` would replace it.
+    fn refuse_an_unread_name(&self, remote_path: &str) -> Result<(), ProviderError> {
+        if super::ftp_listing::may_be_in_an_unread_row(
+            &self.rows_account(),
+            &self.listing_session,
+            &self.rows_path(remote_path),
+        ) {
+            return Err(ProviderError::AlreadyExists(format!(
+                "{remote_path}: not uploaded, because the server's listing has a row that cannot \
+                 be read and may be this file or its folder. Nothing was replaced. If the file is no \
+                 longer there, list the folder again and retry."
+            )));
+        }
+        Ok(())
     }
 
     /// Run the parallel download and publish it only if the object did not
@@ -910,10 +995,6 @@ impl FtpProvider {
         self.restore_working_directory(&previous_path).await
     }
 
-    async fn list_inner(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.list_inner_opts(path, false).await
-    }
-
     /// List a directory, optionally including hidden (dotfile) entries.
     ///
     /// `include_hidden` is opt-in and currently used only by recursive delete.
@@ -930,6 +1011,7 @@ impl FtpProvider {
         &mut self,
         path: &str,
         include_hidden: bool,
+        purpose: ListingUse<'_>,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let list_path = if path.is_empty() || path == "." {
             None
@@ -1038,11 +1120,15 @@ impl FtpProvider {
             };
             match mlsd_result {
                 Ok(lines) => {
-                    let entries: Vec<RemoteEntry> = lines
-                        .iter()
-                        .filter_map(|line| self.parse_mlsd_entry(line, &base_path))
-                        .collect();
-                    return Ok(entries);
+                    let listing = super::ftp_listing::read_mlsd_listing(
+                        lines.iter().map(String::as_str),
+                        &base_path,
+                    );
+                    self.listing_has_gaps = listing.unreadable > 0;
+                    self.note_unread_rows(purpose, &base_path, &listing);
+                    return listing
+                        .entries_for(purpose, "MLSD")
+                        .map_err(ProviderError::ParseError);
                 }
                 Err(err) => {
                     let provider_err = ftp_failure(&err);
@@ -1121,56 +1207,9 @@ impl FtpProvider {
 
         let listing =
             super::ftp_listing::read_listing(lines.iter().map(String::as_str), &base_path);
-        super::ftp_listing::warn_unreadable_rows(&listing, &format!("LIST {base_path}"));
-        let entries = listing.entries;
-
-        // A listing whose every row was unreadable is not an empty directory,
-        // and saying so is the same defect as the one below with the sides
-        // swapped: there, "missing" and "empty" arrived identical; here, "we
-        // could not read a single row" would be handed over as "there is
-        // nothing here". A value that means "we do not know" must not be
-        // returned as an ordinary, specific answer.
-        //
-        // It also fixes what the safety net SAYS. A fully unreadable source
-        // listing is already refused by `sync::orphan_delete_guard_over`,
-        // through the arm for a source that is empty while the destination is
-        // not, so no delete goes through. But that arm reports "source side is
-        // empty", sending the reader to look for a remote that has been wiped
-        // instead of at a listing format we cannot parse. The guard was right
-        // and its diagnosis was wrong. Failing here instead makes the scan
-        // count a listing error, so the guard refuses through its FIRST arm and
-        // names the real reason.
-        //
-        // That counter is the third thing this repairs. `ScanCompleteness`
-        // increments `list_errors` only on an `Err`, so a listing that returned
-        // `Ok` with every row discarded was counted as complete: the
-        // bookkeeping was blind exactly where the reading had been blindest.
-        // The principle is already written one level up, at the directory
-        // granularity, in `sync_core::scan`: a listing that did not happen
-        // leaves its files "simply absent from results, which reads exactly
-        // like a deletion downstream, so count it instead of only warning".
-        // Rows dropped from a listing that did happen are the same sentence a
-        // level down.
-        //
-        // Only when NOTHING was read. If a single row parsed, the listing is
-        // returned as before, with the count logged. That case is not covered
-        // and is not safe, and it is recorded rather than half-solved: a
-        // partially unreadable listing keeps a non-empty result, so neither arm
-        // of the guard fires and the missing rows read downstream as deletions.
-        // Closing it needs the provider to report completeness alongside its
-        // entries, which is a change to a trait 31 providers implement.
-        //
-        // The offending row is deliberately NOT in this message. It is raw
-        // server text, `classify_sync_error` reads error messages by searching
-        // them for words, and a stray "550" or "no such file" inside a row we
-        // failed to parse would steer the classification. It is in the warning
-        // above, which nothing classifies.
-        if entries.is_empty() && listing.unreadable > 0 {
-            return Err(ProviderError::ParseError(format!(
-                "LIST {base_path}: none of the {} row(s) could be read (see the log for the first)",
-                listing.unreadable
-            )));
-        }
+        // Any omitted row can turn a local file into a false orphan:
+        // `list_with_gaps` tells it to the scans that delete.
+        self.listing_has_gaps = listing.unreadable > 0;
 
         // FTP answers a LIST against a directory that does not exist with a
         // successful, empty listing, so "missing" and "empty" arrive identical.
@@ -1189,11 +1228,20 @@ impl FtpProvider {
         // case. CWD is used rather than a stat because it needs no FEAT support
         // and so behaves the same on servers that advertise MLST, those that
         // advertise MLSD alone, and those that advertise neither.
-        if entries.is_empty() && list_path.is_some() && base_path != "/" {
+        //
+        // Confirmed before the record takes the answer for a complete listing.
+        // With an unread row it is no empty answer, and fails below.
+        if listing.entries.is_empty()
+            && listing.unreadable == 0
+            && list_path.is_some()
+            && base_path != "/"
+        {
             self.confirm_directory_exists(&base_path).await?;
         }
-
-        Ok(entries)
+        self.note_unread_rows(purpose, &base_path, &listing);
+        listing
+            .entries_for(purpose, "LIST")
+            .map_err(ProviderError::ParseError)
     }
 
     /// Whether the server is known to hold an item at `to` other than
@@ -1215,11 +1263,12 @@ impl FtpProvider {
     /// case-insensitive server a stat of the new spelling finds the source
     /// itself. There the parent listing decides, since it names each entry
     /// as stored: only an entry spelled exactly like `to` is another item.
-    async fn holds_another_item_at(&mut self, from: &str, to: &str) -> bool {
+    async fn holds_another_item_at(&mut self, from: &str, to: &str) -> Result<bool, ProviderError> {
         if from.to_lowercase() != to.to_lowercase() {
             return match self.stat(to).await {
-                Ok(_) => true,
-                Err(_) => self.size(to).await.is_ok(),
+                Ok(_) => Ok(true),
+                Err(e @ ProviderError::ParseError(_)) => Err(e),
+                Err(_) => Ok(self.size(to).await.is_ok()),
             };
         }
         let (parent, name) = match to.rsplit_once('/') {
@@ -1227,9 +1276,10 @@ impl FtpProvider {
             Some((parent, name)) => (parent, name),
             None => ("", to),
         };
-        match self.list(parent).await {
-            Ok(entries) => entries.iter().any(|entry| entry.name == name),
-            Err(_) => false,
+        match self.list_command(parent, ListingUse::Lookup(name)).await {
+            Ok(entries) => Ok(entries.iter().any(|entry| entry.name == name)),
+            Err(e @ ProviderError::ParseError(_)) => Err(e),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1241,6 +1291,11 @@ impl FtpProvider {
             .rename(from, to)
             .await
             .map_err(|e| Self::rename_refusal(to, e))?;
+        super::ftp_listing::note_renamed(
+            &self.rows_account(),
+            &self.rows_path(from),
+            &self.rows_path(to),
+        );
         Ok(())
     }
 
@@ -1705,11 +1760,11 @@ impl FtpProvider {
     /// Enumerate a directory for recursive deletion, including hidden dotfiles.
     /// Mirrors the stale-connection retry of the public `list()`.
     async fn list_for_delete(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        match self.list_inner_opts(path, true).await {
+        match self.list_inner_opts(path, true, ListingUse::Complete).await {
             Ok(entries) => Ok(entries),
             Err(err) if Self::read_may_redial(&err) => {
                 self.reconnect_after_data_error("LIST", path, &err).await?;
-                self.list_inner_opts(path, true).await
+                self.list_inner_opts(path, true, ListingUse::Complete).await
             }
             Err(err) => Err(err),
         }
@@ -1745,7 +1800,10 @@ impl FtpProvider {
             .map(|n| n.to_string_lossy().to_string())
             .ok_or_else(|| ProviderError::InvalidPath(path.to_string()))?;
 
-        let entries = match self.list_inner(&parent).await {
+        let entries = match self
+            .list_inner_opts(&parent, false, ListingUse::Lookup(&name))
+            .await
+        {
             Ok(entries) => entries,
             Err(ProviderError::NotFound(_)) => {
                 return Err(ProviderError::NotFound(path.to_string()))
@@ -1755,6 +1813,7 @@ impl FtpProvider {
             // listing error cannot say which. The parent's own stat can: when
             // it is not there, neither is the path. Anything else keeps the
             // listing error, which says nothing about the path.
+            Err(error @ ProviderError::ParseError(_)) => return Err(error),
             Err(error) if parent != "/" => {
                 return match Box::pin(self.stat_inner(&parent)).await {
                     Err(ProviderError::NotFound(_)) => {
@@ -1786,7 +1845,7 @@ impl FtpProvider {
             // on. Read as NotFound, it let `crypt init` write a new config
             // over an `.aerocrypt.tsv` that was there.
             None if name.starts_with('.') => self
-                .list_inner_opts(&parent, true)
+                .list_inner_opts(&parent, true, ListingUse::Lookup(&name))
                 .await?
                 .into_iter()
                 .find(|e| e.name == name),
@@ -1904,10 +1963,14 @@ impl Drop for AbandonGuard {
 /// methods of the same name wrap them in an [`AbandonGuard`].
 impl FtpProvider {
     /// The body of `list`: the listing, redialed once on a stale data connection.
-    async fn list_command(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+    async fn list_command(
+        &mut self,
+        path: &str,
+        purpose: ListingUse<'_>,
+    ) -> Result<Vec<RemoteEntry>, ProviderError> {
         Self::refuse_line_breaks("listing", path)?;
         self.redial_if_a_reply_is_pending().await?;
-        match self.list_inner(path).await {
+        match self.list_inner_opts(path, false, purpose).await {
             Ok(entries) => Ok(entries),
             Err(err)
                 if Self::read_may_redial(&err)
@@ -1917,7 +1980,7 @@ impl FtpProvider {
                     ) =>
             {
                 self.reconnect_after_data_error("LIST", path, &err).await?;
-                self.list_inner(path).await
+                self.list_inner_opts(path, false, purpose).await
             }
             Err(err) => Err(err),
         }
@@ -1980,7 +2043,7 @@ impl FtpProvider {
                 // The caller's folder now: nothing a cancelled redial owed
                 // is restored over it.
                 self.owed_folder = None;
-                self.current_path = folder;
+                self.stand_in(path, folder);
                 Ok(())
             }
             Err(failure) => Err(self.return_to_the_recorded_folder(failure).await),
@@ -2056,7 +2119,7 @@ impl FtpProvider {
         self.owed_folder = None;
         match entered {
             Ok(folder) => {
-                self.current_path = folder;
+                self.stand_in(target, folder);
                 Ok(())
             }
             Err(err) => {
@@ -2223,7 +2286,7 @@ impl StorageProvider for FtpProvider {
         // connection's peer, never to the address the 227 reply names, unless
         // the profile says this server serves data elsewhere (#1506 Requested
         // 188). EPSV always uses the peer.
-        stream.set_passive_nat_workaround(!self.config.trust_pasv_address);
+        configure_passive(&mut stream, self.config.trust_pasv_address).await;
 
         // Login
         use secrecy::ExposeSecret;
@@ -2285,6 +2348,7 @@ impl StorageProvider for FtpProvider {
         // by the authenticated user and breaks `put`/`mkdir` of relative
         // paths. Profiles that genuinely need a non-home base set a
         // non-"/" `initial_path` explicitly.
+        let mut start_folder = None;
         if let Some(ref initial_path) = self.config.initial_path {
             if !initial_path.is_empty() && initial_path != "/" {
                 let placed = self.place_initial_path(initial_path);
@@ -2310,6 +2374,7 @@ impl StorageProvider for FtpProvider {
                         .cwd(&target)
                         .await
                         .map_err(|e| Self::start_folder_refusal(&target, &e))?;
+                    start_folder = Some(target);
                 }
             }
         }
@@ -2339,7 +2404,15 @@ impl StorageProvider for FtpProvider {
         };
 
         // Get current directory (normalize Windows backslashes from FTP servers)
-        self.current_path = server_path(stream.pwd().await.map_err(|e| ftp_failure(&e))?);
+        let folder = server_path(stream.pwd().await.map_err(|e| ftp_failure(&e))?);
+        // A relative start folder was entered from the login folder.
+        self.current_path = self.login_folder.clone().unwrap_or_default();
+        match start_folder {
+            Some(asked) if names_one_folder(&asked) || self.login_folder.is_some() => {
+                self.stand_in(&asked, folder)
+            }
+            _ => self.current_path = folder,
+        }
 
         self.stream = Some(stream);
         self.abandoned_command.store(false, Ordering::Relaxed);
@@ -2405,9 +2478,17 @@ impl StorageProvider for FtpProvider {
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         let guard = AbandonGuard::arm(&self.abandoned_command);
-        let outcome = self.list_command(path).await;
+        let outcome = self.list_command(path, ListingUse::Display).await;
         guard.disarm();
         outcome
+    }
+
+    async fn list_with_gaps(
+        &mut self,
+        path: &str,
+    ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+        let entries = self.list(path).await?;
+        Ok((entries, self.listing_has_gaps))
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -2695,6 +2776,8 @@ impl StorageProvider for FtpProvider {
             // (folder upload, multi-file batch via the executor) failed with
             // `NotConnected`. A no-op when the provider is already connected.
             self.ensure_connected().await?;
+            // Only now is a relative name read in the folder `STOR` will use.
+            self.refuse_an_unread_name(remote_path)?;
 
             // One reconnect-and-retry on a desynced control connection (same
             // reused-session recovery as download); a fresh CLI connection never
@@ -2849,6 +2932,7 @@ impl StorageProvider for FtpProvider {
             // unreadable directory stays a server error (permissions, a lock).
             let refused = self.stream_mut()?.rmdir(path).await;
             let Err(error) = refused else {
+                super::ftp_listing::forget_folder(&self.rows_account(), &self.rows_path(path));
                 return Ok(());
             };
             // Read on the reply before it becomes a typed status (T8).
@@ -2896,21 +2980,45 @@ impl StorageProvider for FtpProvider {
             // A LIST row whose name is absolute is taken as the path itself, and
             // a name with `..` resolves above the folder: every entry must be
             // inside the folder before any of them is deleted.
-            let entries =
-                crate::sync_core::listing_to_remove(path, self.list_for_delete(path).await?)?;
-
-            // Delete contents first
-            for entry in entries {
-                if entry.is_walkable_dir() {
-                    // Use Box::pin for recursive async call
-                    Box::pin(self.rmdir_recursive(&entry.path)).await?;
-                } else {
-                    self.delete(&entry.path).await?;
+            //
+            // The whole tree is listed before the first delete: a subfolder
+            // with a row that cannot be read refuses the delete while nothing
+            // is gone yet.
+            // A folder is followed once: names that lead back to one already
+            // listed would never end.
+            let mut scope = crate::sync_core::WalkScope::new(path);
+            let mut folders = vec![path.to_string()];
+            let mut files = Vec::new();
+            let mut listed = 0;
+            while let Some(folder) = folders.get(listed).cloned() {
+                listed += 1;
+                let entries = self.list_for_delete(&folder).await?;
+                for entry in crate::sync_core::listing_to_remove(&folder, entries)? {
+                    if entry.is_walkable_dir() {
+                        match scope.admit(&folder, &entry.path) {
+                            crate::sync_core::WalkStep::Follow => folders.push(entry.path),
+                            crate::sync_core::WalkStep::AlreadyListed => {}
+                            step => {
+                                return Err(crate::sync_core::refused_removal(
+                                    path,
+                                    &entry.path,
+                                    step,
+                                ))
+                            }
+                        }
+                    } else {
+                        files.push(entry.path);
+                    }
                 }
             }
-
-            // Now delete the empty directory
-            self.rmdir(path).await
+            for file in &files {
+                self.delete(file).await?;
+            }
+            // A folder is always after its parent, so the last ones go first.
+            for folder in folders.iter().rev() {
+                self.rmdir(folder).await?;
+            }
+            Ok(())
         }
         .await;
         guard.disarm();
@@ -2933,7 +3041,7 @@ impl StorageProvider for FtpProvider {
             if from == to {
                 return Ok(());
             }
-            if self.holds_another_item_at(from, to).await {
+            if self.holds_another_item_at(from, to).await? {
                 return Err(ProviderError::AlreadyExists(to.to_string()));
             }
             self.rename_on_server(from, to).await
@@ -3656,6 +3764,7 @@ impl StorageProvider for FtpProvider {
             )
         })?;
         let mut worker = FtpProvider::new(spec.clone());
+        worker.listing_session = Arc::clone(&self.listing_session);
         worker.buffer_size = self.buffer_size;
         worker.connection_spec = Some(spec);
         worker.multi_thread_streams = self.multi_thread_streams;
@@ -9344,6 +9453,80 @@ mod late_reply_guard_tests {
 }
 
 #[cfg(test)]
+mod passive_peer_tests {
+    use super::configure_passive;
+    use suppaftp::tokio::AsyncFtpStream;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn list_and_retr_use_epsv_only_on_ipv6() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let control = match TcpListener::bind(bind).await {
+                Ok(l) => l,
+                Err(e)
+                    if bind.starts_with('[')
+                        && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
+                {
+                    eprintln!("no IPv6 loopback: {e}");
+                    continue;
+                }
+                Err(e) => panic!("bind {bind}: {e}"),
+            };
+            let addr = control.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = control.accept().await.unwrap();
+                let (read, mut write) = socket.split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 Ready\r\n").await.unwrap();
+                for (command, bytes) in [("LIST", &b"file\r\n"[..]), ("RETR file", &b"abc"[..])] {
+                    let mode = lines.next_line().await.unwrap().unwrap();
+                    let listener = TcpListener::bind(bind).await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let reply = match (addr.is_ipv6(), mode.as_str()) {
+                        (true, "EPSV") => {
+                            format!("229 Entering Extended Passive Mode (|||{port}|)\r\n")
+                        }
+                        (false, "PASV") => format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+                            port / 256,
+                            port % 256
+                        ),
+                        _ => {
+                            write
+                                .write_all(b"522 Wrong address family\r\n")
+                                .await
+                                .unwrap();
+                            panic!("unexpected {mode} for {addr}");
+                        }
+                    };
+                    write.write_all(reply.as_bytes()).await.unwrap();
+                    assert_eq!(lines.next_line().await.unwrap().unwrap(), command);
+                    write.write_all(b"150 Opening\r\n").await.unwrap();
+                    let (mut data, _) = listener.accept().await.unwrap();
+                    data.write_all(bytes).await.unwrap();
+                    data.shutdown().await.unwrap();
+                    write.write_all(b"226 Complete\r\n").await.unwrap();
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut client = AsyncFtpStream::connect(addr).await.unwrap();
+                configure_passive(&mut client, false).await;
+                assert_eq!(client.list(None).await.unwrap(), ["file"]);
+                let mut data = client.retr_as_stream("file").await.unwrap();
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes).await.unwrap();
+                data.finish().await.unwrap();
+                assert_eq!(bytes, b"abc");
+                server.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod rename_contract_tests {
     #[tokio::test]
     async fn probe_contract_ftp_list_distinguishes_absence_from_denial() {
@@ -9417,6 +9600,8 @@ mod rename_contract_tests {
         /// No MLST/MLSD: listings go through LIST over a PASV data
         /// connection, one Unix row per file.
         list_only: bool,
+        /// A successful data transfer with one unreadable row.
+        partial_listing: bool,
         /// A bare LIST hides dotfiles, as vsftpd does; `LIST -a` shows them.
         hides_dotfiles: bool,
         /// RNTO onto an existing file is refused with the reply IIS gives,
@@ -9731,6 +9916,9 @@ mod rename_contract_tests {
                     if let Some(listener) = data.take() {
                         if let Ok((mut socket, _)) = listener.accept().await {
                             let _ = socket.write_all(listing.as_bytes()).await;
+                            if quirks.partial_listing {
+                                let _ = socket.write_all(b"unreadable row\r\n").await;
+                            }
                             let _ = socket.shutdown().await;
                         }
                     }
@@ -9777,6 +9965,9 @@ mod rename_contract_tests {
                                 })
                                 .collect();
                             let _ = socket.write_all(listing.as_bytes()).await;
+                            if quirks.partial_listing {
+                                let _ = socket.write_all(b"unreadable row\r\n").await;
+                            }
                             let _ = socket.shutdown().await;
                         }
                     }
@@ -9883,6 +10074,82 @@ mod rename_contract_tests {
             .await
             .expect("connect to the scripted server");
         (provider, log, held)
+    }
+
+    #[tokio::test]
+    async fn partial_ftp_listings_allow_browsing_but_block_orphan_deletes() {
+        use crate::sync_core::{scan_remote_tree_checked, ScanOptions, SyncDirection};
+        // The warnings of every call stay in this test.
+        let every_call = crate::providers::CallWarnings::default();
+        every_call
+            .scope(async {
+                for list_only in [true, false] {
+                    let (mut p, log) = provider_on_server_with(
+                        &["/visible"],
+                        Quirks {
+                            list_only,
+                            partial_listing: true,
+                            log_commands: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    assert!(p.list_with_gaps("/").await.unwrap().1);
+                    let warnings = crate::providers::CallWarnings::default();
+                    let shown = warnings.scope(p.list("/")).await.unwrap();
+                    assert_eq!(shown.len(), 1);
+                    assert_eq!(shown[0].name, "visible");
+                    let messages = warnings.take();
+                    assert_eq!(messages.len(), 1);
+                    assert!(messages[0].contains(if list_only {
+                        "FTP LIST:"
+                    } else {
+                        "FTP MLSD:"
+                    }));
+                    assert!(messages[0].contains("incomplete"));
+                    assert_eq!(p.stat("/visible").await.unwrap().size, 3);
+                    // A name the unread row holds may be there; another one is not.
+                    assert!(matches!(
+                        p.stat("/row").await,
+                        Err(ProviderError::ParseError(_))
+                    ));
+                    assert!(matches!(
+                        p.stat("/missing").await,
+                        Err(ProviderError::NotFound(_))
+                    ));
+                    assert!(p.list_for_delete("/").await.is_err());
+                    assert!(p.rename("/visible", "/row").await.is_err());
+                    assert!(!log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|cmd| cmd.starts_with("RNFR ")));
+
+                    let mut provider: Box<dyn StorageProvider> = Box::new(p);
+                    let (_, health, _) =
+                        scan_remote_tree_checked(&mut provider, "/", &ScanOptions::default()).await;
+                    assert!(health.list_errors > 0);
+                    let config = crate::cloud_config::CloudConfig {
+                        remote_folder: "/".into(),
+                        ..Default::default()
+                    };
+                    let scan = crate::cloud_service::CloudService::new()
+                        .scan_remote_folder_with_provider(&mut *provider, &config)
+                        .await
+                        .unwrap();
+                    assert!(!scan.complete && scan.files.contains_key("visible"));
+                    // Even with a readable sibling elsewhere the source is incomplete.
+                    assert!(crate::sync::orphan_delete_guard_over(
+                        SyncDirection::Download,
+                        false,
+                        false,
+                        &Default::default(),
+                        &health
+                    )
+                    .is_err());
+                }
+            })
+            .await;
     }
 
     /// The post-login `PWD` is the login folder: a relative `initial_path`
@@ -13160,7 +13427,8 @@ pub(crate) mod walk_scope_tests {
     /// `listings`: each folder with the names its LIST rows carry (a name
     /// ending in `/` is a folder, the slash dropped). Paths are resolved
     /// against the working directory with `.` and `..` read as a server reads
-    /// them; every DELE and RMD is logged with the path it reached.
+    /// them; every DELE, RMD and STOR is logged with the path it reached.
+    /// A LIST of `/busy` gets a `425`. `/www` is a link to `/public_html`.
     async fn serve_tree(
         stream: TcpStream,
         listings: Listings,
@@ -13182,10 +13450,14 @@ pub(crate) mod walk_scope_tests {
             let cmd = cmd.to_uppercase();
             let argument = argument.trim().to_string();
             let resolve = |cwd: &str, argument: &str| {
-                if argument.starts_with('/') {
+                let path = if argument.starts_with('/') {
                     crate::sync_core::walk_path_key(argument)
                 } else {
                     crate::sync_core::walk_path_key(&format!("{cwd}/{argument}"))
+                };
+                match path.strip_prefix("/www") {
+                    Some(rest) => format!("/public_html{rest}"),
+                    None => path,
                 }
             };
             let reply = match cmd.as_str() {
@@ -13235,6 +13507,8 @@ pub(crate) mod walk_scope_tests {
                         .push(format!("{cmd} {}", resolve(&cwd, &argument)));
                     "250 Done\r\n".to_string()
                 }
+                "RNFR" => "350 Ready for RNTO\r\n".to_string(),
+                "RNTO" => "250 Renamed\r\n".to_string(),
                 "PASV" => {
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let port = listener.local_addr().unwrap().port();
@@ -13250,6 +13524,13 @@ pub(crate) mod walk_scope_tests {
                         "" | "-a" => cwd.clone(),
                         other => resolve(&cwd, other),
                     };
+                    if target == "/busy" {
+                        let reply = b"425 Can't open data connection.\r\n";
+                        if write.write_all(reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     let names = listings
                         .iter()
                         .find(|(folder, _)| *folder == target)
@@ -13274,6 +13555,20 @@ pub(crate) mod walk_scope_tests {
                         if let Ok((mut socket, _)) = listener.accept().await {
                             let _ = socket.write_all(listing.as_bytes()).await;
                             let _ = socket.shutdown().await;
+                        }
+                    }
+                    "226 Transfer complete\r\n".to_string()
+                }
+                "STOR" => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("STOR {}", resolve(&cwd, &argument)));
+                    if write.write_all(b"150 Send it\r\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(listener) = data.take() {
+                        if let Ok((mut socket, _)) = listener.accept().await {
+                            let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                         }
                     }
                     "226 Transfer complete\r\n".to_string()
@@ -13332,7 +13627,9 @@ pub(crate) mod walk_scope_tests {
     }
 
     /// A connected provider on a [`serve_tree`] server, and its DELE/RMD log.
-    async fn provider_on_tree(listings: Listings) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
+    pub(crate) async fn provider_on_tree(
+        listings: Listings,
+    ) -> (FtpProvider, Arc<Mutex<Vec<String>>>) {
         provider_on_tree_with_restore_mode(listings, FindFailureMode::Reply421).await
     }
 
@@ -13410,6 +13707,222 @@ pub(crate) mod walk_scope_tests {
                 "{listings:?}: {log:?}"
             );
         }
+    }
+
+    /// A row that cannot be read may be the file about to be uploaded: the
+    /// scan saw no such file, and `STOR` would replace it. Only the names such
+    /// a row may hold are refused, whichever session of the account uploads.
+    #[tokio::test]
+    async fn an_upload_does_not_replace_a_file_the_listing_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[
+            ("/", &["a.txt\r\nd broken a.txt lost.txt", "ok/"]),
+            ("/ok", &["b.txt"]),
+        ])
+        .await;
+        // Nothing was listed yet: uploaded as before.
+        provider.upload(local, "/lost.txt", None).await.unwrap();
+        let (rows, gaps) = provider.list_with_gaps("/").await.unwrap();
+        assert!(gaps && !rows.iter().any(|row| row.name == "lost.txt"));
+        assert!(!provider.list_with_gaps("/ok").await.unwrap().1);
+        log.lock().unwrap().clear();
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        for held in ["/lost.txt", "/Lost.txt", "/broken/new.txt"] {
+            for session in [&mut provider as &mut dyn StorageProvider, worker.as_mut()] {
+                let refused = session.upload(local, held, None).await;
+                assert!(
+                    matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                    "{held}: {refused:?}"
+                );
+            }
+        }
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+        // `a.txt` stands in the unread row too, but was read on its own.
+        for free in ["/a.txt", "/new.txt", "/ok/lost.txt"] {
+            worker.upload(local, free, None).await.unwrap();
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["STOR /a.txt", "STOR /new.txt", "STOR /ok/lost.txt"]
+        );
+    }
+
+    /// An empty LIST of a folder that cannot be entered proves nothing: the row
+    /// of its parent that may hide the folder still counts.
+    #[tokio::test]
+    async fn an_empty_listing_of_a_refused_folder_does_not_free_its_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let (mut provider, log) = provider_on_tree(&[("/", &["a.txt\r\nd broken x"])]).await;
+        assert!(provider.list_with_gaps("/").await.unwrap().1);
+        assert!(provider.list("/x").await.is_err());
+        let refused = provider
+            .upload(local.to_str().unwrap(), "/x/lost.txt", None)
+            .await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A renamed folder keeps the files its listing could not show.
+    #[tokio::test]
+    async fn an_unread_row_follows_a_renamed_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) =
+            provider_on_tree(&[("/", &["old/"]), ("/old", &["a.txt\r\nd broken lost.txt"])]).await;
+        assert!(provider.list_with_gaps("/old").await.unwrap().1);
+        provider.rename("/old", "/new").await.unwrap();
+        let refused = provider.upload(local, "/new/lost.txt", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        provider.upload(local, "/new/free.txt", None).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["STOR /new/free.txt"]);
+    }
+
+    /// A folder removed and made again holds none of the rows read before.
+    #[tokio::test]
+    async fn a_removed_folder_takes_its_unread_rows_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, _log) =
+            provider_on_tree(&[("/", &["x/"]), ("/x", &["a.txt\r\nd broken lost.txt"])]).await;
+        assert!(provider.list_with_gaps("/x").await.unwrap().1);
+        assert!(provider.upload(local, "/x/lost.txt", None).await.is_err());
+        provider.rmdir("/x").await.unwrap();
+        provider.upload(local, "/x/lost.txt", None).await.unwrap();
+    }
+
+    /// AeroCloud enters its folder and lists `.`, then uploads by the path it
+    /// was configured with, which can be a link: `/www` for `/public_html`.
+    #[tokio::test]
+    async fn an_unread_row_is_found_under_the_other_name_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let tree: Listings = &[
+            ("/", &["public_html/"]),
+            ("/public_html", &["a.txt\r\nd broken lost.txt"]),
+        ];
+        for start in [None, Some("/www".to_string())] {
+            let (mut provider, log) = provider_on_tree(tree).await;
+            if start.is_some() {
+                provider.disconnect().await.unwrap();
+                provider.config.initial_path = start;
+                provider.connect().await.unwrap();
+            } else {
+                provider.cd("/www").await.unwrap();
+            }
+            assert_eq!(provider.pwd().await.unwrap(), "/public_html");
+            assert!(provider.list_with_gaps(".").await.unwrap().1);
+            let mut worker = provider.clone_for_transfer().unwrap();
+            for held in ["/www/lost.txt", "/public_html/lost.txt"] {
+                let refused = worker.upload(local, held, None).await;
+                assert!(
+                    matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                    "{held}: {refused:?}"
+                );
+            }
+            assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+            worker.upload(local, "/www/new.txt", None).await.unwrap();
+        }
+    }
+
+    /// A server that answers `PWD` with a drive (`C:/Users/u`): the listing of
+    /// the current folder and an upload into it name the same folder.
+    #[tokio::test]
+    async fn an_unread_row_is_found_again_under_a_drive_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[("/", &["a.txt\r\nd broken lost.txt"])]).await;
+        provider.current_path = "C:/Users/u".to_string();
+        assert!(provider.list_with_gaps(".").await.unwrap().1);
+        for held in ["lost.txt", "C:/Users/u/lost.txt", "C:\\Users\\u\\lost.txt"] {
+            let refused = provider.upload(local, held, None).await;
+            assert!(
+                matches!(refused, Err(ProviderError::AlreadyExists(_))),
+                "{held}: {refused:?}"
+            );
+        }
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A worker dials on its first transfer and lands in the profile's start
+    /// folder: a relative name is looked up there, not in the root.
+    #[tokio::test]
+    async fn a_worker_looks_up_a_relative_upload_in_its_start_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, b"new").unwrap();
+        let local = local.to_str().unwrap();
+        let (mut provider, log) = provider_on_tree(&[
+            ("/", &["a.txt\r\nd broken free.txt", "ok/"]),
+            ("/ok", &["b.txt\r\nd broken lost.txt"]),
+        ])
+        .await;
+        for folder in ["/", "/ok"] {
+            assert!(provider.list_with_gaps(folder).await.unwrap().1);
+        }
+        provider.connection_spec.as_mut().unwrap().initial_path = Some("/ok".to_string());
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        let refused = worker.upload(local, "lost.txt", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "nothing was sent");
+
+        let mut worker = provider.clone_for_transfer().unwrap();
+        worker.upload(local, "free.txt", None).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), ["STOR /ok/free.txt"]);
+    }
+
+    /// A row that cannot be read deep in the tree refuses the delete while
+    /// every file is still there; the same tree without it goes, children first.
+    #[tokio::test]
+    async fn an_unread_row_in_a_subfolder_refuses_the_delete_before_the_first_file() {
+        const UNREAD: Listings = &[
+            ("/", &["x/"]),
+            ("/x", &["a.txt", "d/"]),
+            ("/x/d", &["b.txt\r\nbroken"]),
+        ];
+        const READ: Listings = &[
+            ("/", &["x/"]),
+            ("/x", &["a.txt", "d/"]),
+            ("/x/d", &["b.txt"]),
+        ];
+        let (mut provider, log) = provider_on_tree(UNREAD).await;
+        let warnings = crate::providers::CallWarnings::default();
+        let outcome = warnings.scope(provider.rmdir_recursive("/x")).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::ParseError(_))),
+            "{outcome:?}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "{log:?}");
+
+        let (mut provider, log) = provider_on_tree(READ).await;
+        provider.rmdir_recursive("/x").await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["DELE /x/a.txt", "DELE /x/d/b.txt", "RMD /x/d", "RMD /x"]
+        );
     }
 
     /// A subfolder that is gone leaves the rest of the search. A server that

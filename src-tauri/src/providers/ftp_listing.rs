@@ -6,16 +6,16 @@
 //! file panel all still reach. Each carried its own copy of this parser and the
 //! copies had drifted apart, so a defect fixed in one stayed open in the other.
 //!
-//! Everything here is pure: a line of text and a base path in, an entry out.
-//! No I/O, no connection, no `self`. That is not tidiness, it is the only way
-//! to test the cases a live server cannot be made to produce on demand: DOS
-//! listings, rows with missing columns, servers without MLSD.
+//! Parsing rows is independent of the connection. Listing::entries_for
+//! applies the caller's completeness requirement and reports warnings.
 //!
 //! The three formats are one question with three grammars, so they live
 //! together: `LIST` in its Unix and DOS dialects, and RFC 3659 `MLSD`.
 
 use super::types::RemoteEntry;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 /// Byte offset where whitespace-separated field `n` (0-based) begins.
 ///
@@ -160,21 +160,8 @@ fn mark_size_unreadable(entry: &mut RemoteEntry, size_read: bool) {
 
 /// Why a line produced no entry.
 ///
-/// The distinction between the last two is the whole point. A server's listing
-/// carries lines that are not entries and never were (the `total 12` header of
-/// `ls`, the `path:` headers of a recursive listing, the `.` and `..` rows),
-/// and it can also carry a row we simply could not read. Today both vanish
-/// identically: `parse_listing` returns `None` and both callers drop it, so a
-/// server whose dialect we do not understand produces a short listing and no
-/// signal at all. That is the same shape as a missing directory listing as an
-/// empty one, one level down.
-///
-/// Reporting both would be as bad in the other direction: every `total 12` and
-/// every `.` would become a warning, and a recursive listing would turn into a
-/// wall of noise about lines that are not entries. So there are two outcomes,
-/// and the classification lives here rather than in each caller, because
-/// leaving each caller to filter for itself is exactly what the shared module
-/// was extracted to stop.
+/// Skip structural lines. A lost entry makes a scan incomplete even if
+/// every other entry in the directory was readable.
 pub(crate) enum LineProblem {
     /// Not a listing row: skipped, not counted, not reported.
     NotARow,
@@ -184,10 +171,14 @@ pub(crate) enum LineProblem {
 
 /// Read one line, saying which of the three it was.
 pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProblem> {
+    // A long header can itself have nine words and pass the Unix parser.
+    if is_listing_header(line) {
+        return Err(LineProblem::NotARow);
+    }
     if let Some(entry) = parse_listing(line, base_path) {
         return Ok(entry);
     }
-    if is_not_a_listing_row(line) {
+    if is_dot_row(line) {
         Err(LineProblem::NotARow)
     } else {
         Err(LineProblem::Unreadable)
@@ -199,13 +190,48 @@ pub(crate) fn read_listing_line(line: &str, base_path: &str) -> Result<RemoteEnt
 /// Kept beside the parsers, not in the callers: the legacy caller had three
 /// hand-rolled versions of these checks and the provider had none, which is how
 /// the two sides came to disagree about what a listing contains.
-fn is_not_a_listing_row(line: &str) -> bool {
+fn is_listing_header(line: &str) -> bool {
+    /// The first word of `ls -l`, which a server that runs `ls` sends in the
+    /// language of the system. A unit can follow the number (`total 4.0K`,
+    /// `total 8 blocks`).
+    const LS_TOTALS: [&str; 22] = [
+        "total",
+        "totale",
+        "totaal",
+        "totalt",
+        "insgesamt",
+        "razem",
+        "celkem",
+        "итого",
+        "всего",
+        "合計",
+        "总用量",
+        "總計",
+        "總用量",
+        "toplam",
+        "합계",
+        "yhteensä",
+        "összesen",
+        "загалом",
+        "celkom",
+        "σύνολο",
+        "ukupno",
+        "skupno",
+    ];
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if matches!(trimmed, "" | "." | "..") {
         return true;
     }
-    // `ls` writes a block-count header before the entries.
-    if trimmed.starts_with("total ") || trimmed.starts_with("Total ") {
+    // Block counts and the "Status of ..." heading seen by lftp.
+    if trimmed
+        .split_once(char::is_whitespace)
+        .is_some_and(|(key, rest)| {
+            LS_TOTALS.contains(&key.to_lowercase().as_str())
+                && rest.split_whitespace().count() <= 2
+                && rest.trim().starts_with(|c: char| c.is_ascii_digit())
+        })
+        || (trimmed.starts_with("Status of ") && trimmed.ends_with(':'))
+    {
         return true;
     }
     // A recursive listing announces each directory as `/path/to/dir:`.
@@ -229,11 +255,20 @@ fn is_not_a_listing_row(line: &str) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_dot_row(line: &str) -> bool {
+    let trimmed = line.trim();
     // The `.` and `..` rows that `LIST -a` adds. They parse as far as the name
     // and are then dropped inside the parsers, so the name has to be recovered
     // the same way the parser would have built it.
     let first = trimmed.split_whitespace().next().unwrap_or("");
-    let name_field = if is_dos_date(first) { 3 } else { 8 };
+    let name_field = if is_dos_date(first) {
+        3
+    } else {
+        unix_size_field(&trimmed.split_whitespace().take(7).collect::<Vec<_>>()) + 4
+    };
     matches!(field_tail(trimmed, name_field), Some("." | ".."))
 }
 
@@ -250,8 +285,8 @@ pub(crate) struct Listing {
     /// Rows that looked like entries and could not be read. Lines that were
     /// never entries (headers, `.`, `..`) are not counted.
     pub unreadable: usize,
-    /// The first of them, verbatim, so a report can name it.
-    pub first_unreadable: Option<String>,
+    /// Them, verbatim: a report names the first, a lookup searches them all.
+    pub unreadable_rows: Vec<String>,
     /// Entries kept with a size of 0 because the field could not be read. They
     /// are NOT dropped: in a delete-enabled sync a file missing from the source
     /// listing makes its counterpart an orphan, so absence is the dangerous
@@ -264,14 +299,29 @@ pub(crate) fn read_listing<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     base_path: &str,
 ) -> Listing {
+    read_rows(lines, base_path, read_listing_line)
+}
+
+pub(crate) fn read_mlsd_listing<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    base_path: &str,
+) -> Listing {
+    read_rows(lines, base_path, read_mlsd_line)
+}
+
+fn read_rows<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    base_path: &str,
+    parse: fn(&str, &str) -> Result<RemoteEntry, LineProblem>,
+) -> Listing {
     let mut out = Listing {
         entries: Vec::new(),
         unreadable: 0,
-        first_unreadable: None,
+        unreadable_rows: Vec::new(),
         unreadable_sizes: 0,
     };
     for line in lines {
-        match read_listing_line(line, base_path) {
+        match parse(line, base_path) {
             Ok(entry) => {
                 if entry.metadata.contains_key(SIZE_UNREADABLE) {
                     out.unreadable_sizes += 1;
@@ -281,13 +331,52 @@ pub(crate) fn read_listing<'a>(
             Err(LineProblem::NotARow) => {}
             Err(LineProblem::Unreadable) => {
                 out.unreadable += 1;
-                if out.first_unreadable.is_none() {
-                    out.first_unreadable = Some(line.to_string());
-                }
+                out.unreadable_rows.push(line.to_string());
             }
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ListingUse<'a> {
+    /// A folder about to be deleted: every row or nothing.
+    Complete,
+    /// The rows that could be read, with a warning. A scan that can delete
+    /// asks for the gaps too (`StorageProvider::list_with_gaps`).
+    Display,
+    /// One name. It is missing unless a row that could not be read holds it.
+    Lookup(&'a str),
+}
+
+impl Listing {
+    pub(crate) fn entries_for(
+        self,
+        purpose: ListingUse<'_>,
+        verb: &str,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        if self.unreadable > 0 {
+            warn_unreadable_rows(&self, verb);
+            // No raw server text in errors or UI warnings. A filename can
+            // contain "550" or "no such file" and change error classification.
+            let message = format!(
+                "FTP {verb}: {} unreadable row(s), listing incomplete",
+                self.unreadable
+            );
+            match purpose {
+                ListingUse::Display if !self.entries.is_empty() => super::report_warning(message),
+                ListingUse::Lookup(name)
+                    if self.entries.iter().any(|e| e.name == name)
+                        || !(self.entries.is_empty()
+                            || self
+                                .unreadable_rows
+                                .iter()
+                                .any(|row| row_may_hold(row, name))) => {}
+                _ => return Err(message),
+            }
+        }
+        Ok(self.entries)
+    }
 }
 
 /// One line per listing, never one per row.
@@ -296,28 +385,367 @@ pub(crate) fn read_listing<'a>(
 /// warning for every row of every directory, and a log nobody can read is the
 /// same as no log.
 pub(crate) fn warn_unreadable_rows(listing: &Listing, context: &str) {
-    if let (n, Some(first)) = (listing.unreadable, listing.first_unreadable.as_deref()) {
+    if let (n, Some(first)) = (listing.unreadable, listing.unreadable_rows.first()) {
         if n > 0 {
-            tracing::warn!("{context}: {n} listing row(s) could not be parsed; first was: {first}");
+            let shape = row_shape(first);
+            tracing::warn!(
+                "{context}: {n} listing row(s) could not be parsed; first was like: {shape}"
+            );
         }
     }
 }
 
-/// Shape check for the leading token of a DOS-style listing row:
-/// `MM-DD-YY` or `MM-DD-YYYY`, all digits.
-pub(crate) fn is_dos_date(token: &str) -> bool {
-    let mut fields = token.split('-');
-    let valid = match (fields.next(), fields.next(), fields.next()) {
-        (Some(month), Some(day), Some(year)) => {
-            [month, day].iter().all(|f| f.len() == 2)
-                && (year.len() == 2 || year.len() == 4)
-                && [month, day, year]
-                    .iter()
-                    .all(|f| f.bytes().all(|b| b.is_ascii_digit()))
-        }
-        _ => false,
+/// The form of a row without its content: every letter is `x`, every digit is
+/// `0`. Enough to tell which server dialect it is, and no word or number of the
+/// row reaches the log.
+fn row_shape(row: &str) -> String {
+    row.chars()
+        .take(200)
+        .map(|c| match c {
+            c if c.is_numeric() => '0',
+            c if c.is_alphanumeric() => 'x',
+            c if c.is_control() || !c.is_ascii() => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether an unread row may hold the file `name`: the name stands in it as a
+/// whole word, so `txt` is not found in `other.txt`. A space or a punctuation
+/// mark ends a word (`C:\dir\a.txt`, `name=a.txt,`, `(a.txt)`), except the
+/// three that commonly join the parts of one file name: `.`, `-` and `_`.
+fn row_may_hold(row: &str, name: &str) -> bool {
+    let edge = |c: Option<char>| {
+        c.is_none_or(|c| c.is_whitespace() || (c.is_ascii_punctuation() && !".-_".contains(c)))
     };
-    valid && fields.next().is_none()
+    // Every place is tried: `match_indices` skips one that overlaps the last.
+    !name.is_empty()
+        && row.char_indices().any(|(at, _)| {
+            row[at..]
+                .strip_prefix(name)
+                .is_some_and(|after| edge(after.chars().next()))
+                && edge(row[..at].chars().next_back())
+        })
+}
+
+/// The rows that could not be read, by account, from the listings a scan or a
+/// panel took as its picture of the server. Kept in memory, never logged.
+static UNREAD_ROWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, AccountRows>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Names one session and its transfer workers for as long as one of them lives.
+pub(crate) type ListingSession = Arc<()>;
+
+#[derive(Default)]
+struct AccountRows {
+    /// Folder, then what the last listing of each session left open there, the
+    /// latest one last.
+    folders: BTreeMap<String, Vec<(Weak<()>, UnreadRows)>>,
+    /// A folder as it was asked for, and as the server named it once entered
+    /// (`/www` is `/public_html`). The folder it is in is written under its
+    /// own server name, so a link that leads elsewhere now takes one entry.
+    aliases: BTreeMap<String, String>,
+    /// How many listings were recorded: the place of the next one.
+    listed: u64,
+}
+
+#[derive(Default)]
+struct UnreadRows {
+    /// In lower case: on some servers `Lost.txt` replaces `lost.txt`.
+    rows: Vec<String>,
+    /// The names that were read beside them: a row may hold one of these too,
+    /// and an entry the caller saw is not a hidden one.
+    seen: HashSet<String>,
+    /// Its place among the account's listings, for two names of one folder.
+    at: u64,
+}
+
+impl UnreadRows {
+    fn may_hide(&self, name: &str) -> bool {
+        if self.rows.is_empty() || self.seen.contains(name) {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.rows.iter().any(|row| row_may_hold(row, &name))
+    }
+}
+
+/// What follows `folder` in `path`: empty for the folder itself, else from the
+/// slash on. `None` when `path` is not in it.
+fn within<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    path.strip_prefix(folder.trim_end_matches('/'))
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl AccountRows {
+    /// The key of `path`, under the name the server gives its folder. One name
+    /// may lead to another (`/www/sub`, `/public_html/sub`, `/storage`).
+    fn key(&self, path: &str) -> String {
+        let mut path = crate::sync_core::walk_path_key(path);
+        // As many links as a server follows: two entries recorded at different
+        // times may lead to each other.
+        for _ in 0..40 {
+            let alias = self
+                .aliases
+                .iter()
+                .filter(|(asked, named)| {
+                    within(&path, asked).is_some() && within(&path, named).is_none()
+                })
+                .max_by_key(|(asked, _)| asked.len());
+            let Some((asked, named)) = alias else {
+                break;
+            };
+            path = crate::sync_core::walk_path_key(&format!(
+                "{named}/{}",
+                within(&path, asked).unwrap_or_default()
+            ));
+        }
+        path
+    }
+
+    /// The key of the entry `path` itself: its folder is resolved, its own name
+    /// is not, since it may be a link that leads elsewhere now.
+    fn entry_key(&self, path: &str) -> String {
+        let path = crate::sync_core::walk_path_key(path);
+        let (parent, name) = path.rsplit_once('/').unwrap_or_default();
+        crate::sync_core::walk_path_key(&format!("{}/{name}", self.key(parent)))
+    }
+
+    /// The folder `from` is `to` now: what is recorded in it goes along, with
+    /// the links it holds. A link elsewhere still leads to the old name.
+    fn move_folder(&mut self, from: &str, to: &str) {
+        let moved = |path: &str| match within(path, from) {
+            Some(rest) => crate::sync_core::walk_path_key(&format!("{to}/{rest}")),
+            None => path.to_string(),
+        };
+        self.aliases = std::mem::take(&mut self.aliases)
+            .into_iter()
+            .map(|(asked, named)| match within(&asked, from) {
+                Some(_) => (moved(&asked), moved(&named)),
+                None => (asked, named),
+            })
+            .collect();
+        self.rekey(moved);
+    }
+
+    /// Record every folder under `key` of its name, in the order they were
+    /// listed.
+    fn rekey(&mut self, key: impl Fn(&str) -> String) {
+        for (folder, known) in std::mem::take(&mut self.folders) {
+            let listings = self.folders.entry(key(&folder)).or_default();
+            listings.extend(known);
+            listings.sort_by_key(|(_, unread)| unread.at);
+        }
+    }
+
+    /// The recorded folders below `folder`, without itself.
+    fn below(&self, folder: &str) -> Vec<String> {
+        let start = format!("{}/", folder.trim_end_matches('/'));
+        self.folders
+            .range(start.clone()..)
+            .map(|(known, _)| known)
+            .take_while(|known| known.starts_with(&start))
+            .filter(|known| known.len() > start.len())
+            .cloned()
+            .collect()
+    }
+
+    /// The nearest folder above `path` with a listing `pick` accepts: whether
+    /// it is the folder `path` is in, and whether it may hide the way there.
+    fn nearest(
+        &self,
+        path: &str,
+        pick: impl Fn(&[(Weak<()>, UnreadRows)]) -> Option<&UnreadRows>,
+    ) -> Option<(bool, bool)> {
+        let mut path = path;
+        let mut direct = true;
+        while let Some((folder, name)) = path.rsplit_once('/') {
+            let key = if folder.is_empty() { "/" } else { folder };
+            if let Some(unread) = self.folders.get(key).and_then(|known| pick(known)) {
+                return Some((direct, unread.may_hide(name)));
+            }
+            if folder.is_empty() {
+                break;
+            }
+            path = folder;
+            direct = false;
+        }
+        None
+    }
+}
+
+/// Record what the listing of `folder` could not read. A complete listing
+/// clears the folder's rows for its own session, and is itself recorded once
+/// the account has a folder with gaps: a folder that was listed is known to be
+/// there.
+pub(crate) fn note_unread_rows(
+    account: &str,
+    session: &ListingSession,
+    folder: &str,
+    listing: &Listing,
+) {
+    let rows = &listing.unreadable_rows;
+    let mut unread = UnreadRows::default();
+    if !rows.is_empty() {
+        unread.rows = rows.iter().map(|row| row.to_lowercase()).collect();
+        unread.seen = listing.entries.iter().map(|e| e.name.clone()).collect();
+    }
+    let session = Arc::downgrade(session);
+    let of_another =
+        |known: &(Weak<()>, UnreadRows)| !known.0.ptr_eq(&session) && known.0.strong_count() > 0;
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if rows.is_empty() && all.get(account).is_none_or(|a| a.folders.is_empty()) {
+        return;
+    }
+    let account = all.entry(account.to_string()).or_default();
+    account.listed += 1;
+    unread.at = account.listed;
+    let folder = account.key(folder);
+    // What this session knew below a folder this listing may hide is older than
+    // the listing: the server may hold another folder there by now.
+    if !unread.rows.is_empty() {
+        for known in account.below(&folder) {
+            let name = within(&known, &folder).and_then(|rest| rest.split('/').nth(1));
+            if name.is_some_and(|name| unread.may_hide(name)) {
+                if let Some(listings) = account.folders.get_mut(&known) {
+                    listings.retain(of_another);
+                    if listings.is_empty() {
+                        account.folders.remove(&known);
+                    }
+                }
+            }
+        }
+    }
+    let listings = account.folders.entry(folder).or_default();
+    listings.retain(of_another);
+    listings.push((session, unread));
+}
+
+/// Record that the server calls the folder entered as `asked` `named`, so a
+/// listing taken under one name answers for an upload under the other.
+pub(crate) fn note_folder_name(account: &str, asked: &str, named: &str) {
+    // `a/..` is not the folder above `a` when `a` is a link.
+    if asked.split('/').any(|segment| segment == "..") {
+        return;
+    }
+    let named = crate::sync_core::walk_path_key(named);
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = all.get(account);
+    let asked = crate::sync_core::walk_path_key(asked);
+    if known.map_or(asked == named, |known| known.key(&asked) == named) {
+        return;
+    }
+    let account = all.entry(account.to_string()).or_default();
+    let asked = account.entry_key(&asked);
+    let led_elsewhere = account.aliases.remove(&asked).is_some();
+    // The server says `named` is the folder's own name: a link once recorded
+    // there, or above it, is gone.
+    account
+        .aliases
+        .retain(|link, _| within(&named, link).is_none());
+    if asked != named {
+        // What was recorded in it before it was known for a link moves with it.
+        if !led_elsewhere && asked != "/" {
+            let below: Vec<String> = account
+                .aliases
+                .keys()
+                .filter(|link| within(link, &asked).is_some())
+                .cloned()
+                .collect();
+            for link in below {
+                if let Some(target) = account.aliases.remove(&link) {
+                    let rest = within(&link, &asked).unwrap_or_default();
+                    let link = crate::sync_core::walk_path_key(&format!("{named}/{rest}"));
+                    account.aliases.entry(link).or_insert(target);
+                }
+            }
+        }
+        account.aliases.insert(asked, named);
+    }
+    let aliases = std::mem::take(&mut account.aliases);
+    let names = AccountRows {
+        aliases,
+        ..AccountRows::default()
+    };
+    account.rekey(|folder| names.key(folder));
+    account.aliases = names.aliases;
+}
+
+/// The server renamed `from` to `to`, which was free: the rows read in a folder
+/// go with it.
+pub(crate) fn note_renamed(account: &str, from: &str, to: &str) {
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(account) = all.get_mut(account) else {
+        return;
+    };
+    let (from, to) = (account.entry_key(from), account.entry_key(to));
+    if from == to {
+        return;
+    }
+    // What was there under the new name before is gone.
+    account
+        .aliases
+        .retain(|link, _| within(link, &to).is_none());
+    account
+        .folders
+        .retain(|folder, _| within(folder, &to).is_none());
+    account.move_folder(&from, &to);
+}
+
+/// The server removed `folder`, which it does only when it is empty: no row
+/// read there before says anything about a new folder of that name.
+pub(crate) fn forget_folder(account: &str, folder: &str) {
+    let mut all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(account) = all.get_mut(account) {
+        let folder = account.key(folder);
+        for gone in account.below(&folder).into_iter().chain([folder]) {
+            account.folders.remove(&gone);
+        }
+    }
+}
+
+/// Whether `path`, or a folder above it that was not listed, may be in a row
+/// the last listing could not read. The session's own listing decides: another
+/// one that read the row does not tell this session what is there. Where it has
+/// none (a session built apart from the one that listed), the latest does.
+pub(crate) fn may_be_in_an_unread_row(account: &str, session: &ListingSession, path: &str) -> bool {
+    let all = UNREAD_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(account) = all.get(account) else {
+        return false;
+    };
+    let path = account.key(path);
+    let session = Arc::downgrade(session);
+    let own = account.nearest(&path, |known| {
+        let own = known.iter().rev().find(|known| known.0.ptr_eq(&session));
+        own.map(|(_, unread)| unread)
+    });
+    match own {
+        Some((_, true)) => true,
+        Some((true, false)) => false,
+        _ => account
+            .nearest(&path, |known| known.last().map(|(_, unread)| unread))
+            .is_some_and(|(_, hidden)| hidden),
+    }
+}
+
+/// The leading date of a DOS-style listing row as `(year, month, day)` text:
+/// `MM-DD-YY`, `MM-DD-YYYY`, or the `YYYY-MM-DD` some Windows servers write.
+/// Only the shape is checked, all digits.
+fn dos_date_fields(token: &str) -> Option<(&str, &str, &str)> {
+    let fields: Vec<&str> = token.split('-').collect();
+    let (year, month, day) = match fields[..] {
+        [year, month, day] if year.len() == 4 => (year, month, day),
+        [month, day, year] if year.len() == 2 || year.len() == 4 => (year, month, day),
+        _ => return None,
+    };
+    let digits = |f: &str| f.bytes().all(|b| b.is_ascii_digit());
+    (month.len() == 2 && day.len() == 2 && [year, month, day].into_iter().all(digits))
+        .then_some((year, month, day))
+}
+
+/// Whether a listing row opens with the date of a DOS-style row.
+pub(crate) fn is_dos_date(token: &str) -> bool {
+    dos_date_fields(token).is_some()
 }
 
 pub(crate) fn join_remote_path(base_path: &str, name: &str) -> String {
@@ -342,6 +770,28 @@ pub(crate) fn normalize_mlsd_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+// Rumpus and Stingray omit the owner and group. Require their distinctive
+// marker or repeated byte count and a month. HostedFTP also has a zero
+// link count, but keeps both owner and group.
+fn unix_size_field(parts: &[&str]) -> usize {
+    match parts {
+        [mode, "folder", "0", month, ..]
+            if mode.starts_with('d') && month_number(month).is_some() =>
+        {
+            2
+        }
+        [mode, "0", a, b, month, ..]
+            if mode.starts_with('-')
+                && a == b
+                && a.parse::<u64>().is_ok()
+                && month_number(month).is_some() =>
+        {
+            3
+        }
+        _ => 4,
+    }
+}
+
 /// Parse Unix-style listing (ls -l format)
 pub(crate) fn parse_unix_listing(
     line: &str,
@@ -349,7 +799,9 @@ pub(crate) fn parse_unix_listing(
     now: NaiveDateTime,
 ) -> Option<RemoteEntry> {
     let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 8 {
+    let size_field = unix_size_field(&parts);
+    let name_field = size_field + 4;
+    if parts.len() < name_field {
         return None;
     }
 
@@ -358,18 +810,21 @@ pub(crate) fn parse_unix_listing(
     let is_symlink = permissions.starts_with('l');
 
     // Get size (might be in different position depending on format)
-    let (size, size_read) = read_size(parts[4]);
+    let (size, size_read) = read_size(parts[size_field]);
+    let date = &parts[size_field + 1..name_field];
+    let modified = unix_list_date(date[0], date[1], date[2], now);
+    if size_field != 4 && modified.is_none() {
+        return None;
+    }
 
     // Sliced from the original line rather than rejoined from tokens, so a
     // name containing runs of spaces keeps them.
-    let name = match field_tail(line, 8) {
+    let name = match field_tail(line, name_field) {
         Some(name) => name.to_string(),
         // Only spaces after the date: a name of spaces, which begins one
         // separator after the time or the year, as `ls -l` writes the row.
         // The date has to read as one, or this is another row.
-        None if unix_list_date(parts[5], parts[6], parts[7], now).is_some() => {
-            name_of_spaces(line)?
-        }
+        None if modified.is_some() => name_of_spaces(line, name_field - 1)?,
         None => return None,
     };
 
@@ -391,19 +846,15 @@ pub(crate) fn parse_unix_listing(
 
     let path = join_remote_path(base_path, &actual_name);
 
-    // parts[5..8]: month, day, and a time (recent) or a year (older).
-    let modified = unix_list_date(parts[5], parts[6], parts[7], now)
-        .or_else(|| Some(format!("{} {} {}", parts[5], parts[6], parts[7])));
-
     let mut entry = RemoteEntry {
         name: actual_name,
         path,
         is_dir,
         size,
-        modified,
+        modified: modified.or_else(|| Some(date.join(" "))),
         permissions: Some(permissions.to_string()),
-        owner: Some(parts[2].to_string()),
-        group: Some(parts[3].to_string()),
+        owner: (size_field == 4).then(|| parts[2].to_string()),
+        group: (size_field == 4).then(|| parts[3].to_string()),
         is_symlink,
         link_target,
         mime_type: None,
@@ -417,10 +868,10 @@ pub(crate) fn parse_unix_listing(
     Some(entry)
 }
 
-/// The name of spaces that ends a Unix row after its eighth field: what follows
+/// The name of spaces that ends a Unix row after its date: what follows
 /// the one separator after the time or the year.
-fn name_of_spaces(line: &str) -> Option<String> {
-    let start = field_start(line, 7)?;
+fn name_of_spaces(line: &str, last_date_field: usize) -> Option<String> {
+    let start = field_start(line, last_date_field)?;
     let end = line[start..]
         .find(char::is_whitespace)
         .map_or(line.len(), |len| start + len);
@@ -439,8 +890,8 @@ pub(crate) fn parse_dos_listing(line: &str, base_path: &str) -> Option<RemoteEnt
         return None;
     }
 
-    // A DOS row always opens with a `MM-DD-YY[YY]` date. Requiring the
-    // shape keeps this parser from resurrecting a Unix line that
+    // A DOS row always opens with a `MM-DD-YY[YY]` or `YYYY-MM-DD` date.
+    // Requiring the shape keeps this parser from resurrecting a Unix line that
     // parse_unix_listing already rejected (e.g. the "." / ".." rows that
     // `LIST -a` adds): a Unix permissions field never looks like a date.
     if !is_dos_date(parts[0]) {
@@ -465,7 +916,21 @@ pub(crate) fn parse_dos_listing(line: &str, base_path: &str) -> Option<RemoteEnt
         // bogus DOS file, which recursive delete then tried to DELE. The
         // dispatch now decides on `is_dos_date`, so a Unix row cannot arrive
         // here and the strict check is no longer holding that door shut.
-        let (value, read) = read_size(parts[2]);
+        let token = parts[2];
+        let (value, read) = if let Some((head, tail)) = token.split_once(',') {
+            if (1..=3).contains(&head.len())
+                && head.bytes().all(|b| b.is_ascii_digit())
+                && tail
+                    .split(',')
+                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            {
+                read_size(&token.replace(',', ""))
+            } else {
+                (0, false)
+            }
+        } else {
+            read_size(token)
+        };
         size_read = read;
         value
     };
@@ -566,12 +1031,11 @@ fn unix_list_date(
 }
 
 /// The DOS date and time: `09-24-26  07:41PM` (also a 4-digit year and a
-/// 24-hour time). A 2-digit year below 70 is in the 2000s, as IIS means it.
+/// 24-hour time, or the year first). A 2-digit year below 70 is in the 2000s,
+/// as IIS means it.
 fn dos_list_date(date: &str, time: &str) -> Option<String> {
-    let mut fields = date.split('-');
-    let month: u32 = fields.next()?.parse().ok()?;
-    let day: u32 = fields.next()?.parse().ok()?;
-    let year_field = fields.next()?;
+    let (year_field, month, day) = dos_date_fields(date)?;
+    let (month, day): (u32, u32) = (month.parse().ok()?, day.parse().ok()?);
     let year: i32 = year_field.parse().ok()?;
     let year = match (year_field.len(), year) {
         (2, y) if y < 70 => 2000 + y,
@@ -632,19 +1096,30 @@ pub(crate) fn name_as_asked(entry: &mut RemoteEntry, asked: &str) {
 /// Parse MLSD/MLST line (RFC 3659 machine-readable format)
 /// Format: "fact1=val1;fact2=val2; filename"
 pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntry> {
-    // Split on first space after semicolons to get facts and filename
-    let (facts_str, name) = line.split_once(' ')?;
+    read_mlsd_line(line, base_path).ok()
+}
+
+fn read_mlsd_line(line: &str, base_path: &str) -> Result<RemoteEntry, LineProblem> {
+    // With no facts, the initial separator is followed by a legal filename,
+    // even if that name resembles a LIST heading.
+    let without_facts = line.starts_with([' ', '\t']) && line.len() > 1;
+    if !without_facts && is_listing_header(line) {
+        return Err(LineProblem::NotARow);
+    }
+    // Some servers use a tab in place of the single RFC 3659 space.
+    let (facts_str, name) = line.split_once([' ', '\t']).unwrap_or((line, ""));
     // The name is all that follows that one space (RFC 3659 7.2), its own
     // spaces included; suppaftp hands the line without its CRLF.
     let raw_name = name;
     let name = normalize_mlsd_name(raw_name);
 
     if name == "." || name == ".." {
-        return None;
+        return Err(LineProblem::NotARow);
     }
 
     let mut is_dir = false;
     let mut is_symlink = false;
+    let mut link_target = None;
     let mut type_confirmed = false;
     let mut size: u64 = 0;
     // A file whose facts carry no size says nothing about it (RFC 3659 makes
@@ -655,21 +1130,34 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
     let mut owner: Option<String> = None;
     let mut group: Option<String> = None;
 
+    let mut facts_read = 0;
+    let mut unknown_facts = false;
     for fact in facts_str.split(';') {
         let fact = fact.trim();
         if fact.is_empty() {
             continue;
         }
         let (key, value) = match fact.split_once('=') {
-            Some((k, v)) => (k.to_lowercase(), v),
-            None => continue,
+            Some((k, v)) if !k.is_empty() => (k.to_lowercase(), v),
+            _ => {
+                unknown_facts = true;
+                continue;
+            }
         };
+        facts_read += 1;
 
         match key.as_str() {
             "type" => {
                 let v_lower = value.to_lowercase();
-                is_dir = v_lower == "dir" || v_lower == "cdir" || v_lower == "pdir";
-                is_symlink = v_lower == "os.unix=symlink" || v_lower == "os.unix=slink";
+                if matches!(v_lower.as_str(), "cdir" | "pdir") {
+                    return Err(LineProblem::NotARow);
+                }
+                is_dir = v_lower == "dir";
+                // ProFTPD FactsOptions UseSlink embeds the case-sensitive target.
+                link_target = value.split_once(':')
+                    .filter(|(kind, target)| kind.eq_ignore_ascii_case("os.unix=slink") && !target.is_empty())
+                    .map(|(_, target)| target.to_string());
+                is_symlink = link_target.is_some() || v_lower == "os.unix=symlink" || v_lower == "os.unix=slink";
                 type_confirmed = is_dir || is_symlink || v_lower == "file";
             }
             "size" | "sizd" => {
@@ -677,7 +1165,7 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
                 size = parsed;
                 size_read = read;
             }
-            "modify" => {
+            "modify" if value.is_ascii() => {
                 // YYYYMMDDHHMMSS[.sss] → format nicely
                 modified = Some(format_mlsd_time(value));
             }
@@ -699,11 +1187,10 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
         }
     }
 
-    // Skip cdir/pdir (current/parent directory entries)
-    if facts_str.to_lowercase().contains("type=cdir")
-        || facts_str.to_lowercase().contains("type=pdir")
-    {
-        return None;
+    // Text with no fact at all is a message, not a row. One odd fact next to
+    // readable ones does not hide the file.
+    if raw_name.is_empty() || (unknown_facts && facts_read == 0) {
+        return Err(LineProblem::Unreadable);
     }
 
     let path = join_remote_path(base_path, raw_name);
@@ -718,13 +1205,13 @@ pub(crate) fn parse_mlsd_entry(line: &str, base_path: &str) -> Option<RemoteEntr
         owner,
         group,
         is_symlink,
-        link_target: None,
+        link_target,
         mime_type: None,
         metadata: Default::default(),
     };
     mark_size_unreadable(&mut entry, size_read || is_dir);
     mark_type_unconfirmed(&mut entry, type_confirmed);
-    Some(entry)
+    Ok(entry)
 }
 
 /// Format MLSD timestamp (YYYYMMDDHHMMSS) to readable form.
@@ -750,6 +1237,396 @@ pub(crate) fn format_mlsd_time(ts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmless_listing_lines_do_not_make_a_walk_incomplete() {
+        let list = read_listing(
+            [
+                "",
+                "  ",
+                "total 8",
+                "Total 0",
+                "TOTAL\t42",
+                "Status of /pub:",
+                "/a very long path that could look like a file:",
+                "subdir:",
+                ".",
+                "..",
+                "drwxr-xr-x 2 u g 0 May 01 2024 .",
+                "drwxr-xr-x 2 u g 0 May 01 2024 ..",
+                "2026-09-24 19:41 <DIR> ..",
+                "01-23-24 10:30AM <DIR> .",
+                "-rw-r--r-- 1 u g 3 Jan 01 2024 notes:",
+            ],
+            "/",
+        );
+        let mlsd = read_mlsd_listing(
+            [
+                "",
+                "total 0",
+                ".",
+                "..",
+                "type=dir; .",
+                "type=dir; ..",
+                "TyPe=Cdir; /pub",
+                "TYPE=pDir; /",
+                "type=cdir;",
+                "type=file;size=3;x.type=cdir; notes:",
+            ],
+            "/",
+        );
+        let names = read_mlsd_listing([" total 0", " notes:", "   "], "/");
+        assert_eq!(names.entries.len(), 3);
+        for listing in [list, mlsd] {
+            let entries = listing.entries_for(ListingUse::Complete, "FTP").unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "notes:");
+        }
+    }
+
+    /// The first row of `ls -l` in the language and the unit of the server is
+    /// not a file, and a fact we do not know does not hide the file it is on.
+    #[test]
+    fn a_translated_total_and_an_odd_fact_lose_no_file() {
+        for total in [
+            "total 4.0K",
+            "totale 8",
+            "insgesamt 1,2M",
+            "итого 8",
+            "总用量 8",
+            "toplam 8",
+            "total 12 KB",
+        ] {
+            let listing = read_listing([total, "-rw-r--r-- 1 u g 3 Jan 01 2024 a"], "/");
+            let entries = listing.entries_for(ListingUse::Complete, "LIST").unwrap();
+            assert_eq!(entries.len(), 1, "{total}");
+        }
+        for lost in ["total file.txt", "total 8 of my files", "photo 12"] {
+            assert_eq!(read_listing([lost], "/").unreadable, 1, "{lost}");
+        }
+        let odd = read_mlsd_listing(["type=file;size=3;hidden; a b"], "/");
+        assert_eq!(odd.unreadable, 0);
+        assert_eq!(
+            (odd.entries[0].name.as_str(), odd.entries[0].size),
+            ("a b", 3)
+        );
+    }
+
+    /// The log says how a row is made, never what it says.
+    #[test]
+    fn the_logged_shape_of_a_row_holds_none_of_its_text() {
+        assert_eq!(
+            row_shape("-rw-r--r-- 7 payroll-2026.xlsx\tpass: Zè1\u{1b}[0m"),
+            "-xx-x--x-- 0 xxxxxxx-0000.xxxx?xxxx: xx0?[0x"
+        );
+    }
+
+    /// Another session of the account that did read the row does not free the
+    /// name for the one that could not; its own next listing does.
+    #[test]
+    fn another_sessions_listing_does_not_free_a_name() {
+        const ACCOUNT: &str = "two-sessions@example.test:21";
+        let (first, second) = (ListingSession::default(), ListingSession::default());
+        let note = |session: &ListingSession, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), "/docs");
+            note_unread_rows(ACCOUNT, session, "/docs", &listing);
+        };
+        let held =
+            |session: &ListingSession| may_be_in_an_unread_row(ACCOUNT, session, "/docs/lost.txt");
+        note(&first, &["type=file; a.txt", "broken lost.txt"]);
+        assert!(held(&first) && held(&second), "the only listing there is");
+        note(&second, &["type=file; a.txt", "type=file; lost.txt"]);
+        assert!(held(&first) && !held(&second));
+        assert!(!held(&ListingSession::default()), "the latest listing");
+        note(&first, &["type=file; a.txt"]);
+        assert!(!held(&first));
+    }
+
+    /// A folder entered as `/www` that the server calls `/public_html` is one
+    /// folder, whichever name the listing and the upload use.
+    #[test]
+    fn a_renamed_folder_takes_its_unread_rows_along() {
+        const ACCOUNT: &str = "renamed@example.test:21";
+        let session = ListingSession::default();
+        let note = |folder: &str, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), folder);
+            note_unread_rows(ACCOUNT, &session, folder, &listing);
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        note("/old", &["broken lost.txt"]);
+        note("/old/sub", &["broken deep.txt"]);
+        note("/new", &["broken before.txt"]);
+        note_folder_name(ACCOUNT, "/link", "/old");
+        note_renamed(ACCOUNT, "/old", "/new");
+        assert!(held("/new/lost.txt") && held("/new/sub/deep.txt"));
+        assert!(!held("/old/lost.txt") && !held("/old/sub/deep.txt"));
+        assert!(!held("/new/before.txt"), "the folder there before is gone");
+        assert!(!held("/newer/lost.txt"));
+        // The link still leads to `/old`, where another folder may be made.
+        note("/old", &["broken fresh.txt"]);
+        assert!(held("/link/fresh.txt") && !held("/link/lost.txt"));
+
+        // Renaming a link moves the link, not the folder it leads to.
+        note_folder_name(ACCOUNT, "/shortcut", "/new");
+        note_renamed(ACCOUNT, "/shortcut", "/other");
+        assert!(held("/other/lost.txt") && held("/new/lost.txt"));
+        assert!(!held("/shortcut/lost.txt"));
+    }
+
+    #[test]
+    fn a_folder_with_two_names_is_one_in_the_record() {
+        const ACCOUNT: &str = "two-names@example.test:21";
+        let session = ListingSession::default();
+        let note = |folder: &str, rows: &[&str]| {
+            let listing = read_mlsd_listing(rows.iter().copied(), folder);
+            note_unread_rows(ACCOUNT, &session, folder, &listing);
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        note("/www/sub", &["broken lost.txt"]);
+        note_folder_name(ACCOUNT, "/www", "/public_html");
+        for path in ["/www/sub/lost.txt", "/public_html/sub/lost.txt"] {
+            assert!(held(path), "{path}");
+        }
+        assert!(!held("/wwwx/sub/lost.txt"));
+        note("/public_html/sub", &[]);
+        assert!(!held("/www/sub/lost.txt"), "listed again by its other name");
+
+        // A link inside a folder that has two names itself.
+        note("/public_html/link", &["broken lost.txt"]);
+        note_folder_name(ACCOUNT, "/www/link", "/storage");
+        for folder in ["/www/link", "/public_html/link", "/storage"] {
+            assert!(held(&format!("{folder}/lost.txt")), "{folder}");
+        }
+        // Links that lead elsewhere now: the folder one led to keeps its name.
+        note_folder_name(ACCOUNT, "/www/link", "/newer");
+        assert!(held("/storage/lost.txt") && !held("/public_html/link/lost.txt"));
+        note_folder_name(ACCOUNT, "/www", "/new");
+        note("/new", &["broken fresh.txt"]);
+        assert!(held("/www/fresh.txt") && !held("/public_html/fresh.txt"));
+        // A link in the folder the first one led to is not in the new one.
+        note("/new/link", &["broken lost.txt"]);
+        assert!(held("/www/link/lost.txt"));
+
+        // The link inside is known under the other name first, or before the
+        // one above it.
+        for (first, second) in [
+            (("/w1", "/p1"), ("/p1/sub", "/s1")),
+            (("/w1/sub", "/s1"), ("/w1", "/p1")),
+        ] {
+            let of = |path: &str, case: &str| path.replace('1', case);
+            let case = if first.0 == "/w1" { "2" } else { "3" };
+            for (asked, named) in [first, second] {
+                note_folder_name(ACCOUNT, &of(asked, case), &of(named, case));
+            }
+            note(&of("/s1", case), &["broken lost.txt"]);
+            for folder in ["/w1/sub", "/p1/sub", "/s1"] {
+                let path = of(&format!("{folder}/lost.txt"), case);
+                assert!(held(&path), "{path}");
+            }
+            // The outer link leads elsewhere: the inner one was in the old folder.
+            note_folder_name(ACCOUNT, &of("/w1", case), &of("/n1", case));
+            note(&of("/n1/sub", case), &["broken fresh.txt"]);
+            assert!(held(&of("/w1/sub/fresh.txt", case)));
+            assert!(held(&of("/p1/sub/lost.txt", case)));
+        }
+
+        // Two entries that lead to each other end.
+        note_folder_name(ACCOUNT, "/n9/x", "/q9/x");
+        note_folder_name(ACCOUNT, "/q9", "/n9");
+        assert!(!held("/q9/x/free.txt"));
+
+        // Both names listed before they are known for one: the later one counts.
+        for (asked, named) in [("/a1", "/b1"), ("/b2", "/a2")] {
+            let (first, second) = if asked == "/a1" {
+                (named, asked)
+            } else {
+                (asked, named)
+            };
+            note(first, &["type=file; a.txt", "broken other.txt"]);
+            note(second, &["type=file; a.txt", "broken lost.txt"]);
+            note_folder_name(ACCOUNT, asked, named);
+            for folder in [asked, named] {
+                assert!(held(&format!("{folder}/lost.txt")), "{folder}");
+                assert!(!held(&format!("{folder}/other.txt")), "{folder}");
+            }
+        }
+
+        // A name that is the start of the server's own is not read twice.
+        note_folder_name(ACCOUNT, "/data", "/data/one");
+        note("/data/one", &["broken lost.txt"]);
+        assert!(held("/data/one/lost.txt") && held("/data/lost.txt"));
+    }
+
+    /// A server may take `Lost.txt` for `lost.txt`, and a row may hold a
+    /// Windows path.
+    #[test]
+    fn a_hidden_name_is_found_in_any_case_and_after_a_backslash() {
+        const ACCOUNT: &str = "any-case@example.test:21";
+        let session = ListingSession::default();
+        let rows = ["type=file; Read.txt", "broken C:\\dir\\LOST.txt read.txt"];
+        note_unread_rows(ACCOUNT, &session, "/", &read_mlsd_listing(rows, "/"));
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        assert!(held("/lost.txt") && held("/LOST.txt"));
+        assert!(!held("/Read.txt") && !held("/ost.txt"));
+    }
+
+    /// A folder listed before its parent stopped showing it may be another
+    /// folder by now: its old listing says nothing until it is listed again.
+    #[test]
+    fn an_older_listing_does_not_answer_for_a_folder_its_parent_may_hide() {
+        const ACCOUNT: &str = "older-listing@example.test:21";
+        let session = ListingSession::default();
+        let note = |folder: &str, rows: &[&str]| {
+            note_unread_rows(
+                ACCOUNT,
+                &session,
+                folder,
+                &read_mlsd_listing(rows.iter().copied(), folder),
+            )
+        };
+        let held = |path: &str| may_be_in_an_unread_row(ACCOUNT, &session, path);
+        note("/gaps", &["broken"]);
+        for folder in ["/x", "/x/d", "/xy"] {
+            note(folder, &[]);
+        }
+        assert!(!held("/x/f.txt") && !held("/x/d/f.txt"));
+
+        note("/", &["type=file; a.txt", "broken x"]);
+        assert!(held("/x/f.txt") && held("/x/d/f.txt"));
+        assert!(!held("/xy/f.txt") && !held("/a.txt"));
+
+        note("/x", &[]);
+        assert!(!held("/x/f.txt"), "listed again after its parent");
+    }
+
+    #[test]
+    fn unreadable_rows_never_prove_absence() {
+        for (verb, rows) in [
+            (
+                "LIST",
+                read_listing(
+                    ["-rw-r--r-- 1 u g 3 Jan 01 2024 good", "550 no such file"],
+                    "/",
+                ),
+            ),
+            (
+                "MLSD",
+                read_mlsd_listing(
+                    ["type=file;size=3; good", "550 no such file", "type=file;"],
+                    "/",
+                ),
+            ),
+        ] {
+            assert_eq!(rows.entries.len(), 1);
+            assert_eq!(rows.entries[0].name, "good");
+            let message = rows.entries_for(ListingUse::Complete, verb).unwrap_err();
+            assert!(message.contains("incomplete") && !message.contains("550"));
+        }
+        let probe = || read_mlsd_listing(["type=file; good", "broken lost.txt"], "/");
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("lost.txt"), "MLSD")
+            .is_err());
+        // A new file can be created next to a row that does not name it.
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("new.txt"), "MLSD")
+            .is_ok());
+        // Nor one whose name is only a piece of the unread one.
+        for piece in ["txt", "lost", "ost.txt"] {
+            let found = probe().entries_for(ListingUse::Lookup(piece), "MLSD");
+            assert!(found.is_ok(), "{piece}");
+        }
+        // Each kind of mark that can stand beside a whole name.
+        for row in [
+            r"C:\dir\lost.txt",
+            "/dir/lost.txt",
+            "name=lost.txt, 3",
+            "[lost.txt]",
+            "(lost.txt)",
+            "\"lost.txt\"",
+            "3:lost.txt;",
+        ] {
+            assert!(row_may_hold(row, "lost.txt"), "{row}");
+        }
+        for row in ["old-lost.txt", "my_lost.txt", "a.lost.txt", "lost.txt.bak"] {
+            assert!(!row_may_hold(row, "lost.txt"), "{row}");
+        }
+        // A piece that overlaps the whole name does not hide it.
+        assert!(row_may_hold("broken ax x x", "x x"));
+        assert!(!row_may_hold("broken ax xx", "x x"));
+        assert!(probe()
+            .entries_for(ListingUse::Lookup("good"), "MLSD")
+            .is_ok());
+        assert!(read_mlsd_listing(["broken"], "/")
+            .entries_for(ListingUse::Display, "MLSD")
+            .is_err());
+    }
+
+    #[test]
+    fn compact_rumpus_rows_keep_the_whole_name() {
+        let rows = read_listing(
+            [
+                "drwxr-xr-x folder 0 Oct 18 13:02 Photos",
+                "drwxr-xr-x folder 0 Oct 18 13:02 ..",
+                "-rw-r--r-- 0 589878 589878 Oct 15 13:03 WebDAV  SS.bmp",
+                "-r-------- 0 user group 65222236 Feb 24 00:39 RegularFile",
+            ],
+            "/pub",
+        );
+        assert_eq!(rows.unreadable, 0);
+        assert_eq!(rows.entries.len(), 3);
+        assert!(rows.entries[0].is_dir);
+        assert_eq!(rows.entries[0].path, "/pub/Photos");
+        assert_eq!(rows.entries[1].path, "/pub/WebDAV  SS.bmp");
+        assert_eq!(rows.entries[1].size, 589878);
+        assert!(rows.entries[1].owner.is_none() && rows.entries[1].group.is_none());
+        assert_eq!(rows.entries[2].size, 65222236);
+    }
+
+    #[test]
+    fn dos_sizes_accept_only_complete_thousands_groups() {
+        for (token, size) in [("9,730", 9730), ("123,456,789", 123456789)] {
+            let e = parse_listing(&format!("2002-09-02 19:06 {token} file"), "/").unwrap();
+            assert_eq!(e.size, size);
+            assert!(!size_is_unreadable(&e) && !type_is_unconfirmed(&e));
+        }
+        for token in [
+            ",123",
+            "12,34",
+            "1234,567",
+            "1,23a",
+            "1,,234",
+            "18,446,744,073,709,551,616",
+        ] {
+            let e = parse_listing(&format!("2002-09-02 19:06 {token} file"), "/").unwrap();
+            assert!(size_is_unreadable(&e) && type_is_unconfirmed(&e));
+        }
+    }
+
+    #[test]
+    fn mlsd_accepts_a_tab_separator_without_trimming_the_name() {
+        for (tail, name) in [
+            ("\tclip", "clip"),
+            ("\tclip  one", "clip  one"),
+            (" \tclip", "\tclip"),
+        ] {
+            let e = parse_mlsd_entry(&format!("type=file;size=7;{tail}"), "/pub").unwrap();
+            assert_eq!(e.path, format!("/pub/{name}"));
+            assert_eq!(e.size, 7);
+        }
+    }
+
+    #[test]
+    fn mlsd_recognises_proftpd_use_slink() {
+        let e = parse_mlsd_entry("type=OS.unix=slink:/Data/A:B;size=7; link", "/pub").unwrap();
+        assert!(e.is_symlink && !type_is_unconfirmed(&e));
+        assert_eq!(e.link_target.as_deref(), Some("/Data/A:B"));
+        assert_eq!(e.path, "/pub/link");
+        assert!(
+            !parse_mlsd_entry("type=OS.unix=slinkx:/a; x", "/")
+                .unwrap()
+                .is_symlink
+        );
+    }
 
     /// The two outcomes are the whole point of D3(b), and they are what makes
     /// removing the caller-side filters safe. Without the distinction, every
@@ -797,9 +1674,7 @@ mod tests {
              that would turn every empty folder into an error"
         );
 
-        // And the partial case, which the caller deliberately does NOT refuse:
-        // one row read, one not. It is recorded here so the untested half is
-        // visible rather than absent.
+        // Partial results may be displayed but cannot prove absence.
         let partial = read_listing(
             [
                 "-rw-r--r--    1 user     group         123 Jan 20 10:00 real.txt",
@@ -876,7 +1751,7 @@ mod tests {
             listing.unreadable, 0,
             "none of the others is an unreadable row: they are not rows at all"
         );
-        assert!(listing.first_unreadable.is_none());
+        assert!(listing.unreadable_rows.is_empty());
     }
 
     /// And a row that did look like one and could not be read is counted and
@@ -906,7 +1781,7 @@ mod tests {
             "a row one column short is exactly the case this reports"
         );
         assert_eq!(
-            listing.first_unreadable.as_deref(),
+            listing.unreadable_rows.first().map(String::as_str),
             Some("-rw-r--r-- 1 user group 123 Jan 20 10:00"),
             "the report has to name a line someone can look at"
         );
@@ -1206,6 +2081,47 @@ mod tests {
             dos("01-01-26  13:05PM       12345 f.txt").as_deref(),
             Some("01-01-26 13:05PM")
         );
+    }
+
+    /// Some Windows servers write the year first. Their rows went to the Unix
+    /// parser, and a folder listed that way was refused as unreadable.
+    #[test]
+    fn a_dos_listing_with_the_year_first_is_read_whole() {
+        let listing = read_listing(
+            [
+                "2026-09-24  19:41       <DIR>          my folder",
+                "2026-09-24  07:41               12345 a file with many words in it.txt",
+                "2026-09-24  07:41       <DIR>          ..",
+            ],
+            "/pub",
+        );
+        assert_eq!(listing.unreadable, 0, "{:?}", listing.unreadable_rows);
+        let rows: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.is_dir, e.size, e.modified.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("/pub/my folder", true, 0, Some("2026-09-24 19:41")),
+                (
+                    "/pub/a file with many words in it.txt",
+                    false,
+                    12345,
+                    Some("2026-09-24 07:41")
+                ),
+            ]
+        );
+        for not_a_date in [
+            "2026-9-24",
+            "20260924",
+            "2026-09-24T07",
+            "2026-09-2024",
+            "-rw-r--r--",
+        ] {
+            assert!(!is_dos_date(not_a_date), "{not_a_date}");
+        }
     }
 
     /// A `LIST` time is the server's local time with no zone. Read as UTC and

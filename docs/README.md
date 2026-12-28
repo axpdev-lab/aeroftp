@@ -1,6 +1,6 @@
 # AeroFTP Documentation
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 
 Welcome to the AeroFTP documentation folder. This contains all technical documentation, compatibility audits, and guides.
 
@@ -126,8 +126,8 @@ Since v4.0.0, the vault can be split into per-user encrypted partitions with a b
 
 ---
 
-- **Documentation Version**: 4.2.9
-- **Last Update**: 17 December 2026
+- **Documentation Version**: 4.3.0
+- **Last Update**: 28 December 2026
 
 ---
 

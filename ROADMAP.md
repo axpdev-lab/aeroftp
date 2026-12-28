@@ -1,6 +1,6 @@
 # AeroFTP Roadmap
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 
 > A transparent view of where AeroFTP has been, where it is today, and where it's headed.
 > This roadmap is updated continuously. Feature requests and feedback are welcome via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues).
@@ -23,7 +23,7 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 | Status | Item | Target |
 |---|---|---|
-| 🔵 Up Next | Next release; work is logged in the [4.3.0 release tracker](https://github.com/axpdev-lab/aeroftp/discussions/1740) | v4.3.0 |
+| 🟢 Shipped | Safer Sync and Uploads, Ten New Storage Presets, Native Dosya, Live AI Models and Separate Accounts | v4.3.0 |
 | 🟢 Shipped | Open Links from Your System, New Coritan and Murena Services, Large kDrive Uploads and Stronger Account Isolation | v4.2.9 |
 | 🟢 Shipped | Direct Launch Links, New Cloud Presets, File Versions and Safer Sessions | v4.2.8 |
 | 🟢 Shipped | Network Trust, Storage Presets and Object Integrity | v4.2.7 |
@@ -78,6 +78,7 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 ### 🟢 Just Shipped
 
+- **Safer sync and uploads, ten presets and native Dosya** (v4.3.0). An upload that breaks off no longer costs the original in the next two-way sync, and a file saved during a sync is not replaced; ten storage presets and a native Dosya provider (beta) join Add Service; AeroAgent reads the models each AI provider offers and uses its tools with Ollama; the SSH shell opens in one click; each account of a shared computer keeps its own transfers, tabs, AeroCloud folders and mounts. See [CHANGELOG.md](CHANGELOG.md).
 - **Open links from your system, Connect to URL and post-quantum SSH** (v4.2.9). The operating system can hand `ftp`, `sftp`, `scp`, WebDAV and `s3` links to AeroFTP, which connects only after a confirmation; File > Connect to URL (`Ctrl+L`) opens any supported address and can save it to My Servers; SFTP negotiates a post-quantum key exchange with OpenSSH 9.x and 10.x; Coritan and Murena join Add Service and OpenStack Swift gets its own card; kDrive uploads large files in verified chunks and works with the rclone bridge; each account on a shared computer keeps its secrets in its own partition; `.rpm` packages are signed. See [CHANGELOG.md](CHANGELOG.md).
 - **v4.2.5 through v4.2.8** brought safer sync and faster Proton transfers, SCP support, network trust and object integrity, direct launch links, the Puter, LifetimeCloud and Neon presets, and file versions on Nextcloud and MEGA. See [CHANGELOG.md](CHANGELOG.md).
 - **Native Proton Drive, headless profiles and bounded CLI bulk** (v4.2.4). The native browser-authenticated provider and official CLI mode are distinct paths. Profile authorization is available to CLI/MCP clients; bulk support is explicit and preserves per-file outcomes. See [the CLI guide](docs/CLI-GUIDE.md), [bulk-transfer contract](docs/PROVIDER-BULK-TRANSFERS.md) and [CHANGELOG](CHANGELOG.md).

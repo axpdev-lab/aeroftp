@@ -296,6 +296,14 @@ pub(crate) fn purged_folder(prefix: &str) -> String {
     format!("/{}", key.rfind('/').map_or("", |end| &key[..end]))
 }
 
+async fn legacy_ftp_list_for_display(
+    manager: &mut crate::ftp::FtpManager,
+    path: &str,
+) -> Result<Vec<RemoteEntry>, crate::providers::ProviderError> {
+    let mut lease = super::ftp_manager_provider::FtpManagerProvider::borrow(manager);
+    lease.provider.list_for_display(path).await
+}
+
 async fn legacy_ftp_list(
     manager: &mut crate::ftp::FtpManager,
     path: &str,
@@ -475,12 +483,34 @@ impl RemoteBackend for TauriRemoteBackend {
                 }
                 let app_state = app.state::<AppState>();
                 let mut manager = app_state.ftp_manager.lock().await;
-                legacy_ftp_list(&mut manager, path).await
+                legacy_ftp_list_for_display(&mut manager, path)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             TauriRemoteBackend::Temp { provider } => provider
                 .lock()
                 .await
                 .list_for_display(path)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn list_with_gaps(&self, path: &str) -> Result<(Vec<RemoteEntry>, bool), String> {
+        match self {
+            TauriRemoteBackend::Active { app } => {
+                if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    return p.list_with_gaps(path).await.map_err(|e| e.to_string());
+                }
+                // The legacy session refuses a listing with gaps.
+                let app_state = app.state::<AppState>();
+                let mut manager = app_state.ftp_manager.lock().await;
+                Ok((legacy_ftp_list(&mut manager, path).await?, false))
+            }
+            TauriRemoteBackend::Temp { provider } => provider
+                .lock()
+                .await
+                .list_with_gaps(path)
                 .await
                 .map_err(|e| e.to_string()),
         }
@@ -1163,6 +1193,15 @@ mod ftp_probe_tests {
             legacy_ftp_list(&mut manager, "/denied").await,
             Err(ref error) if error.starts_with("Permission denied:")
         ));
+        // The listing AeroAgent shows tells the two apart as well.
+        assert!(matches!(
+            legacy_ftp_list_for_display(&mut manager, "/missing").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(matches!(
+            legacy_ftp_list_for_display(&mut manager, "/denied").await,
+            Err(ProviderError::PermissionDenied(_))
+        ));
         assert!(manager.is_connected());
         assert_eq!(manager.current_path(), "/");
     }
@@ -1186,6 +1225,28 @@ mod ftp_probe_tests {
         assert!(entries.iter().any(|entry| entry.name == "a.txt"));
         assert!(manager.is_connected());
         assert_eq!(manager.current_path(), "/d");
+    }
+
+    #[tokio::test]
+    async fn legacy_display_listing_keeps_readable_rows_and_restores_the_gui_session() {
+        let (port, _) = crate::providers::ftp::walk_scope_tests::tree_server(&[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible\r\nbroken"]),
+        ])
+        .await;
+        let mut manager = crate::ftp::FtpManager::new();
+        manager.connect(&format!("127.0.0.1:{port}")).await.unwrap();
+        manager.login("u", "p").await.unwrap();
+        manager.change_dir("/shown").await.unwrap();
+        let displayed = crate::providers::CallWarnings::default()
+            .scope(legacy_ftp_list_for_display(&mut manager, "/x"))
+            .await
+            .expect("the readable row is kept");
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].name, "visible");
+        assert!(manager.is_connected());
+        assert_eq!(manager.current_path(), "/shown");
     }
 
     #[tokio::test]

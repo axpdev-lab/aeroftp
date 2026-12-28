@@ -5,6 +5,174 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.0] - 2026-12-28
+
+### Safer Sync and Uploads, Ten New Storage Presets, Native Dosya, Live AI Models and Separate Accounts
+
+AeroFTP 4.3.0 is about your files staying safe when something goes wrong: an upload that breaks off, a file saved while a sync is running, a connection that drops during a Resume. It adds ten storage presets and a native Dosya provider (89 connection methods in all), lets AeroAgent read the models of each AI provider and use its tools with Ollama, opens the SSH shell of a server in one click, and keeps the transfers, tabs, AeroCloud folders and mounts of each account on a shared computer apart.
+
+The complete change record, one row per change with its pull request, is in the [4.3.0 release tracker](https://github.com/axpdev-lab/aeroftp/discussions/1740).
+
+#### Before you update
+
+- **On Windows 10, and most likely on macOS, install 4.3.0 by hand if you have 4.2.8 or 4.2.9.** The service used to verify an update now requires TLS 1.3, which the updater of those versions cannot use there. Later updates work from the app again (#1778).
+- **On Windows, unmount AeroFTP drives and close running `aeroftp-cli` commands first,** also a drive that mounts at sign-in. If you move from the setup `.exe` to the MSI, uninstall the setup version first and answer **No** when the uninstaller asks about saved data: the one of 4.2.9 has Yes selected (#1791).
+- **Interrupted uploads start again from zero, once.** The app now asks for more proof before it resumes, and the records of earlier versions do not have it (#1804).
+- **Queued transfers go to the account that has their saved server.** Those of a quick connection must be started again. Going back to 4.2.9 does not show the queue of 4.3.0 (#1796).
+- **With several accounts, AeroCloud may be paused after the update.** Sign in to the account that set it up and press **Resume** (#1792).
+- **Symbolic links to files on SFTP and SCP may be transferred once more,** because they now have the date of the file they point to (#1805).
+- **For scripts:** the MCP storage quota tool answers `null`, no longer `0`, for a limit the server does not report (#1796). Pass `--model` to `aeroftp-cli agent`: with no saved default it runs only when the provider lists a single model, or on the free router of Kilo (#1793). `profile-convert-mode` for Dosya, FileLu and Filen asks for the new credential (#1772).
+
+#### What changes for you
+
+**In the app**
+
+- **An upload that breaks off no longer costs you the original.** The next two-way sync could take the beginning of a file left on the server as the newer copy, and download it over the whole local one. AeroSync, AeroCloud, the CLI and the MCP server now keep the local file and say so (#1805).
+- **A file you save while a sync runs is no longer replaced or deleted.** The sync looks at it again right before it acts, also after Stop and Resume (#1749, #1789, #1795).
+- **Ten new presets in Add Service:** Altare U3, STRG, Telnyx, Edge Storage, Scaleway, Dosya over S3, WebDAV and SFTP, and, in beta, GMX and mail.com (#1769, #1771).
+- **Dosya with its own API (beta):** trash, versions, share links, search and storage figures (#1772).
+- **The SSH shell opens in one click.** On an SFTP or SCP connection there is an SSH button next to the transfer mode. The terminal now also signs in with an RSA key and with a key path that starts with `~` (#1771, #1803).
+- **Closing a connection form with unsaved changes asks first:** save, discard, or keep editing (#1803).
+- **The Transfer Queue shows how long the transfers have been running,** as hh:mm:ss (@EhudKirsh, #1806).
+- **AeroAgent shows the models each provider really offers,** adds Neon AI Gateway, and uses its tools with Ollama. Replies of Claude and Gemini are no longer cut at 4096 tokens, and a reply that is still arriving is no longer stopped after two minutes (#1790, #1793).
+- **AeroCloud tells you what it did.** The panel shows the last sync, names the files left for later with the reason, and keeps conflicts and errors in view, also after a restart. **Sync now** runs every folder pair that is on, and the automatic sync also works on a computer that is switched off every day (#1795, #1805).
+- **AeroCloud icons in Windows Explorer** show what is synced and what is pending, in the Microsoft Store version (#1749).
+- **Copy shows its progress and can be stopped,** and is in the right-click menu of every server (@Cruaier, #1752, #1804).
+- **Each account keeps its own transfer queue, tabs, AeroCloud folders and mounts.** A change of account asks before it drops an unsaved edit (#1792, #1796).
+- **Windows mounts start at sign-in without administrator rights,** also on battery, and are no longer stopped after 72 hours (#1805).
+- **Storage figures are the ones the server gives.** An unknown limit no longer shows a full bar, and a failed read keeps the last figure (#1796).
+- **Find Duplicates starts from the most similar files** (@EhudKirsh, #1803).
+
+**On the command line and for AI agents**
+
+- **`put -r --partial` resumes each file,** and only from the same version of it (#1804).
+- **`get` and `put` take a file whose name contains `*` or `?`** when it exists with exactly that name. Only the last part of a path is a pattern (#1805).
+- **A two-way `sync` retry sends a cut file again** instead of downloading it over the original. Downloads with `--inplace` are not covered: they write on the file itself. `aerocloud pair sync` ends with exit code 4 when a pair ended with an error; a pause during the run can hold back a deletion without changing the code (#1789, #1805).
+- **`check --checksum`, `reconcile --checksum` and MCP `aeroftp_check_tree` say how many files they could compare only by size** (#1805).
+- **`aeroftp-cli agent` uses the default model saved in the app,** and its tools with Ollama, Gemini, Claude and OpenAI-compatible providers. With Ollama, `tools_refused` in the JSON output says that the model has none and answered without them (#1793, #1794).
+- **`cleanup` and `dedupe` count as failed what they could not do,** and the MCP `aeroftp_dedupe` tool counts under `skipped` the files left out for their size (#1794).
+- **New in JSON:** `quota_known` in `df` and `about`, `profileNames` in `checkpoints list`. `aerocloud pair add --profile` takes the id of a profile (#1784, #1792, #1796).
+
+#### Added
+
+- **Native Dosya provider:** uploads in one or more parts, downloads that resume and are checked by size, rename, move and copy, trash with restore and purge, versions, share links with password and expiry, search, storage figures, and import from and export to rclone (#1772, #1798).
+- **Neon AI Gateway** among the AI providers, a filter in the model picker, and the current Claude models (#1793).
+- **Ollama:** tools, the model's reasoning, and a context window sized on the conversation. The app allows Ollama ten minutes of silence before it gives up, and the message names the setting (#1793).
+- **Progress, an Activity Log entry and Stop for copies made by the server** (@Cruaier, #1752).
+- **The "Still connecting" window says when it waits for you:** an email pCloud can send to approve a WebDAV login, or a sign-in to finish in the browser (@EhudKirsh, #1803).
+- **Quick Connect shows the newest Immich version AeroFTP was tried on,** 4.0 (#1807).
+- **Settings and `checkpoints list` show the profile name of an interrupted S3 upload,** and OAuth Providers opens on the ones you use (#1784).
+- **A beta notice in the form** of the presets that are still being tested (#1769, #1771).
+- **A public [GOVERNANCE.md](GOVERNANCE.md)** says how the project is run (#1747), and **citation metadata** lets each release be archived on Zenodo with a DOI (#1803).
+
+#### Changed
+
+- **A queued transfer starts only on the server and login it was queued for,** and Retry is offered only where the transfer can start again (#1796).
+- **Swift and Zoho WorkDrive no longer show an invented limit.** A total typed by hand now counts for Azure, Immich, GitHub, GitLab and Swift servers other than Blomp too, also in the totals of My Servers (#1796).
+- **AI reply limits:** on their own services, Claude and Gemini get up to 32,000 tokens for a reply unless you set a limit, and a limit you set always counts. The Yi provider is gone: its service no longer answers (#1790, #1793).
+- **Native rsync is up to twice as fast** when it sends or receives only the changed parts of a file, and falls back safely to ordinary SFTP (#1666, #1773, #1775).
+- **One warning for connections in clear,** on server cards, status bar and form. It explains how an encrypted overlay protects the files (#1789, #1796).
+- **The Windows uninstaller has No selected** when it asks whether to delete saved data (#1791).
+- **Benchmark:** a live timer, tables that fit the terminal, URLs left out of the output, and a cleanup that removes only what the run created (@EhudKirsh, #1745).
+
+#### Fixed
+
+**Sync and AeroCloud**
+
+- **Setting AeroCloud up again, or turning a folder pair off and on, no longer deletes files** (#1782, #1789).
+- **Pause, Stop and Disable hold back the deletes of a sync already running,** also one started from the CLI (#1789, #1792).
+- **AeroCloud downloads from an S3 folder chosen in its setup window,** and no longer takes files it downloaded from S3 for changed ones (#1795).
+- **A download that keeps failing no longer fills the disk with old versions** (#1805).
+- **Several files with the same name in one folder of Google Drive or MEGA are left alone,** and named among what the sync left out (#1795).
+- **AeroCloud no longer follows a link to a folder on the server,** and a folder left out there is not deleted here because its accents are written differently (#1795).
+- **After a switch of account the window drops the settings, the AeroCloud panel and the notices of the one before.** A switch or a lock from the menu asks first when a server form has unsaved changes (#1806).
+- **`Foo.txt` and `foo.txt` stay two files** on disks that tell them apart (#1795).
+- **A broken download leaves the old file whole** also from a local folder, a phone, an AeroShare drive, Drime, OpenStack Swift and GitLab (#1789, #1795), and what a crash leaves behind no longer blocks the next download (#1789).
+
+**Uploads, downloads and copies**
+
+- **An upload resumes only when the file on the server is provably its own beginning** (#1779, #1804), and when the server cannot continue it, the whole file is sent.
+- **An S3 upload whose last answer is lost is checked** instead of being reported as failed, and Stop at its very end says when the outcome is uncertain (#1772).
+- **An S3 rename or copy above 5 GiB keeps metadata, headers and tags,** and a rename deletes the original only once the copy is there (#1771, #1772).
+- **FileLu over S3 lists, renames and deletes folders as folders,** and a file FileLu keeps after a delete is no longer reported as deleted (#1772, #1798).
+- **A copy Immich did not make is refused with the reason,** instead of being reported as made (#1804).
+- **Immich lists the size of each photo it has read,** and two photos of the same name in an album are no longer confused when one is opened, shared or deleted (#1807).
+- **An Internxt file stored in several parts is refused with the reason,** instead of being saved cut short (#1806).
+- **An AeroShare recipient is told as soon as the file has arrived** (#1806).
+- **Rename and folder move work on S3 services that cannot copy by themselves** (#1771), and on Azure a file and a folder with the same name are both copied and both deleted (#1752).
+- **Folders copy on FTP servers that hide why they refuse one,** such as vsftpd (#1804).
+- **A sync no longer deletes the local copy of a file that an FTP server lists in a form AeroFTP cannot read.** The run copies as usual and holds the deletions back; deleting such a folder on the server is refused.
+- **With an encrypted folder active, browsing Filen and FileLu works even when some entries cannot be read,** with the same warning as without it.
+- **FTP folders are read in more forms:** the year first and sizes with thousands separators on Windows servers, the short rows of Rumpus, a tab before the name, and the links of ProFTPD.
+- **An FTP upload no longer replaces a file the listing could not show.** When the server lists a file in a form AeroFTP cannot read, that file looked absent, and AeroCloud, a sync or an upload from the file panel could replace it without asking. Such a file is now left as it is, with the reason, also when "overwrite" was chosen, and the others go on. AeroCloud keeps it for review. A recursive delete now reads the whole tree before it removes the first file.
+- **FTP works with a server reached over IPv6** that accepts only the extended passive mode.
+- **FTPS no longer hangs on a command left waiting in the encrypted channel** (#1750).
+- **A file of yours named `<file>.aerotmp` is left alone** (#1795, #1805).
+
+**Connections and folders**
+
+- **The open connection keeps working** after you lock and unlock the app or change your own account password (#1774, #1790).
+- **A start folder that does not open stops the connection and is named,** instead of opening the root or leaving the app half connected (#1804).
+- **A start folder `/www` no longer takes in `/wwwroot`,** and a tab whose folder is gone opens the start folder of its profile (#1804).
+- **A link without a slash at the end enters its last folder,** or selects the file (@kazucata, #1746).
+- **On Nextcloud and ownCloud a path that starts from your files opens,** without the long address in front, and a cancelled navigation stays where it was (#1791).
+- **Two pCloud accounts in different regions work side by side** (#1791).
+- **MEGA says whether the password or the 2FA code is wrong,** and keeps the saved session when a request fails (#1791).
+- **An S3 preset without an endpoint is refused** instead of going to Amazon, and file versions are no longer offered on Neon, MEGA S4 and Filebase, which do not have them (#1777, #1781).
+- **Azure, S3 and WebDAV lists are read whole** when a name or a size contains special characters (#1791).
+- **The actions of a provider work on encrypted items,** and GitHub and GitLab receive the commit message you type (#1792).
+- **A server that refuses remote commands no longer leaves AeroFTP waiting** (#1768).
+- **The SSH shell reaches a server given as an IPv6 address** (#1806).
+- **`profile-convert-mode` keeps the encrypted folder of the profile usable,** and an rclone export of a Custom S3 profile on a known vendor such as Dosya, Telnyx or Scaleway writes what that vendor needs (#1806).
+- **The keys generated for the S3 server of Filen Desktop use only characters Filen accepts** (@EhudKirsh, #1799, #1803).
+
+**AeroAgent**
+
+- **Every tool result reaches the model,** with every OpenAI-compatible provider, Gemini and the older Claude models, and a failed tool gives its real error (#1790, #1793, #1794).
+- **A tool call that arrives incomplete does not run,** and a plan stops after a step that failed in part (#1790, #1794).
+- **Only a tool that changes nothing is repeated by itself.** When another one times out, the model is told that the call may have run already (#1806).
+- **Stop names the tools that were still running,** and a saved chat remembers which ones ran and which were refused (#1802).
+- **Chats and their branches keep their messages** (#1792).
+- **The text is readable in the light theme** (#1790, #1794).
+
+**App and Windows**
+
+- **The local panel stays in the folder you opened** when a download ends (#1791).
+- **Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y work in the text fields on Linux** (#1803).
+- **An editor with unsaved changes stays when its column is hidden** in AeroTools (#1803).
+- **AeroFile no longer shakes in folders of more than 100 items with Large icons** (@EhudKirsh, #1801, #1803).
+- **AeroImage saves a cropped PNG in the smallest form it finds,** where a crop could make the file bigger (@EhudKirsh, #1800, #1803).
+- **Run in the terminal no longer adds its command to a line you typed** (#1791).
+- **A mounted drive opens in Windows Explorer also when the server gives dates in another form.** One such file was enough for "The parameter is incorrect" on the whole folder. `--read-only` now refuses changes on Windows too. Copying a new file to such a drive still ends with an error and leaves an empty file, as in 4.2.9.
+- **The MSI no longer installs over the setup version,** and an update says which command or drive stops it before it starts (#1791).
+- **The close button makes the same checks as Quit when it ends the app,** and Quit asks before it discards a connection form (#1806).
+- **A refused certificate is named in every language of Windows** (#1791).
+- **Importing a backup no longer damages a database in use** (#1792).
+- **The titles of a failed import are translated** in the 47 languages (#1807).
+- **Trash windows close when the connection changes,** and Delete no longer acts on the files behind them (#1772).
+
+#### Security
+
+- **AeroAgent is bound to the account in use.** Its tools, approvals, context and running turn end with a lock or a change of account (#1787).
+- **Where the provider gives a stable account ID, sync, resume and transfer history use it** instead of an email address, which can change hands (#1765).
+- **A locked encrypted folder refuses writes,** also from AeroAgent and from commands that write directly to the server, and a connection that cannot close its encrypted folder is dropped (#1792).
+- **Passwords, tokens and keys stay out of what the AI model and the logs receive,** including the error of a failed connection, temporary download links and the S3 session token (#1772, #1790, #1794, #1804).
+- **An AI key goes only to the address it belongs to** (#1793, #1794).
+- **Text inside a file can no longer pass for a message of the app** in an AeroAgent chat (#1794).
+- **A Dosya share link that does not get the password or the expiry you asked for is revoked** (#1772).
+- **Native rsync checks the size of the files it rebuilds** (#1666).
+- **Dependencies:** `serde_bencode` 0.2.5 (RUSTSEC-2026-0715), `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6) and `postcss-selector-parser` 7.1.8 (GHSA-67xj-gfww-g738). The advisories on `tao` (RUSTSEC-2026-0717, Linux on X11) and `zbus` (RUSTSEC-2026-0724, Linux, a local denial of service) are accepted with their reasons until Tauri moves to a fixed version (#1741, #1780, #1783).
+- **SSH, AeroShare and Proton Drive libraries:** `russh` 0.67.1 closes two advisories for SSH connections and four for the built-in SFTP server, `iroh` 1.7.0 and `noq` 1.7.0 four for AeroShare (GHSA-58v7-prvq-5462, GHSA-rqw2-29g8-jwxw, GHSA-6c8f-xpqm-ff3v, GHSA-9cgq-f6jg-g7w6), with `rpgp` 0.22.1 for Proton Drive and `curve25519-dalek` 4.1.4 (#1806).
+- **Pre-tag commit audit: PASS.** The commits since v4.2.9 were reviewed in four lanes: sync, AeroAgent, app and providers. What it found and we fixed is in #1806: accounts kept apart in the open window, tools repeated by themselves, the encrypted folder of a converted profile, the SSH shell on IPv6, and the storage figures of the terminal interface.
+
+#### Thank you
+
+Thank you to everyone who uses AeroFTP, at home or at work, and to the people who reported problems, ran benchmarks, proposed features and tested fixes for this release. Your reports decide what gets fixed next.
+
+#### Contributors
+
+[<img src="https://github.com/Cruaier.png?size=48" width="48" height="48" alt="@Cruaier" />](https://github.com/Cruaier) [<img src="https://github.com/EhudKirsh.png?size=48" width="48" height="48" alt="@EhudKirsh" />](https://github.com/EhudKirsh) [<img src="https://github.com/kazucata.png?size=48" width="48" height="48" alt="@kazucata" />](https://github.com/kazucata)
+
 ## [4.2.9] - 2026-12-17
 
 ### Open Links from Your System, New Coritan and Murena Services, Large kDrive Uploads and Stronger Account Isolation

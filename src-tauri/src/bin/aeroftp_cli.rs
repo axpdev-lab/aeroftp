@@ -4444,8 +4444,8 @@ enum PairCommands {
         /// Remote folder
         #[arg(long, value_name = "PATH")]
         remote: String,
-        /// Server profile name (from vault)
-        #[arg(long, value_name = "NAME")]
+        /// Saved server profile, by name or ID
+        #[arg(long, value_name = "NAME_OR_ID")]
         profile: String,
         /// bidirectional | send-only | receive-only (default bidirectional)
         #[arg(long)]
@@ -36159,6 +36159,11 @@ struct ServeHttpState {
     warnings: ServedWarnings,
     /// The speed limiter a served file pays.
     governor: Arc<ftp_client_gui_lib::transfer_dag::governor::GlobalTransferGovernor>,
+    /// Whether a WebDAV listing reads a date with no zone (see
+    /// [`webdav_last_modified`]) as UTC. Only the drive of a Windows mount
+    /// does, to show it. `serve webdav` leaves it out: a sync on the other
+    /// side would take it for an exact instant.
+    zoneless_dates_as_utc: bool,
 }
 
 /// Where a served request shows the warnings its provider call left (a
@@ -37176,6 +37181,7 @@ async fn cmd_serve_http(
         auth_token: auth_token.clone(),
         warnings: ServedWarnings::stderr(format),
         governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+        zoneless_dates_as_utc: false,
     };
 
     let app = Router::new()
@@ -37252,7 +37258,32 @@ async fn cmd_serve_http(
 /// Maximum upload size for WebDAV PUT (512 MB).
 const WEBDAV_MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
-fn webdav_xml_entry(href: &str, entry: &RemoteEntry) -> String {
+/// The `getlastmodified` of a provider's date, in the HTTP form (RFC 1123,
+/// GMT) RFC 4918 wants. One entry with another form is enough for the WebDAV
+/// client of Windows to refuse the whole folder of a mounted drive
+/// (ERROR_INVALID_PARAMETER), and it accepts one with no date: `None`, so no
+/// property, when the date does not read or its year does not fit in the four
+/// digits of the form.
+///
+/// An FTP `LIST` date (`2026-12-17 19:16`, `2025-12-17`) has no zone, so it is
+/// not an instant and is left out too, unless `zoneless_as_utc`: vsftpd, which
+/// has no MLSD, lists in GMT by default. It is completed and read by the one
+/// parser, never by a second one.
+fn webdav_last_modified(reported: &str, zoneless_as_utc: bool) -> Option<String> {
+    use ftp_client_gui_lib::parse_remote_datetime;
+    let at = match parse_remote_datetime(reported) {
+        Some(at) => at,
+        None if zoneless_as_utc => [":00", " 00:00:00"]
+            .iter()
+            .find_map(|rest| parse_remote_datetime(&format!("{}{rest}", reported.trim())))?,
+        None => return None,
+    };
+    (0..=9999)
+        .contains(&chrono::Datelike::year(&at))
+        .then(|| at.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+}
+
+fn webdav_xml_entry(href: &str, entry: &RemoteEntry, zoneless_dates_as_utc: bool) -> String {
     let mut props = String::new();
     if entry.is_dir {
         props.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
@@ -37267,10 +37298,13 @@ fn webdav_xml_entry(href: &str, entry: &RemoteEntry) -> String {
         "<D:displayname>{}</D:displayname>",
         escape_html(&entry.name)
     ));
-    if let Some(ref modified) = entry.modified {
+    if let Some(modified) = entry
+        .modified
+        .as_deref()
+        .and_then(|date| webdav_last_modified(date, zoneless_dates_as_utc))
+    {
         props.push_str(&format!(
-            "<D:getlastmodified>{}</D:getlastmodified>",
-            escape_html(modified)
+            "<D:getlastmodified>{modified}</D:getlastmodified>"
         ));
     }
     if !entry.is_dir {
@@ -37289,6 +37323,7 @@ fn build_propfind_xml(
     relative_path: &str,
     self_entry: &RemoteEntry,
     children: Option<&[RemoteEntry]>,
+    zoneless_dates_as_utc: bool,
 ) -> String {
     let self_href = if relative_path.is_empty() {
         "/".to_string()
@@ -37306,6 +37341,7 @@ fn build_propfind_xml(
             self_href.clone()
         },
         self_entry,
+        zoneless_dates_as_utc,
     ));
     xml.push('\n');
 
@@ -37314,7 +37350,7 @@ fn build_propfind_xml(
         for entry in entries {
             let child = child_request_path(relative_path, &entry.name, entry.is_dir);
             let child_href = encode_request_path(&format!("/{}", child.trim_start_matches('/')));
-            xml.push_str(&webdav_xml_entry(&child_href, entry));
+            xml.push_str(&webdav_xml_entry(&child_href, entry, zoneless_dates_as_utc));
             xml.push('\n');
         }
     }
@@ -37399,7 +37435,27 @@ async fn served_webdav_delete(
     }
 }
 
+/// One request, and on stderr what the provider had to say about it: a
+/// listing with rows it could not read, a copy it had to leave behind.
+/// What a request reports is kept for it: one served at the same time does
+/// not show it, nor it theirs.
 async fn webdav_dispatch(
+    state: ServeHttpState,
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let shown = state.warnings.clone();
+    let call_warnings = ftp_client_gui_lib::providers::CallWarnings::default();
+    let response = call_warnings
+        .scope(webdav_answer(state, method, path, headers, body))
+        .await;
+    shown.show(call_warnings.take());
+    response
+}
+
+async fn webdav_answer(
     state: ServeHttpState,
     method: Method,
     path: String,
@@ -37518,6 +37574,7 @@ async fn webdav_dispatch(
                 &relative_path,
                 &self_entry,
                 children.as_deref(),
+                state.zoneless_dates_as_utc,
             );
             webdav_multistatus_response(xml)
         }
@@ -37620,21 +37677,14 @@ async fn webdav_dispatch(
             // stays one call on every backend. Only a refusal with
             // `Overwrite: T` goes on to `replace`, the verb that is allowed to
             // put one item over another.
-            // What this MOVE reports is kept for it: a request served at the
-            // same time does not show it, nor it theirs.
-            let call_warnings = ftp_client_gui_lib::providers::CallWarnings::default();
-            let outcome = call_warnings
-                .scope(async {
-                    match provider.rename(&remote_path, &dest_remote).await {
-                        Err(ProviderError::AlreadyExists(_)) if overwrite => {
-                            provider.replace(&remote_path, &dest_remote).await
-                        }
-                        other => other,
-                    }
-                })
-                .await;
-            // A replace that left its set-aside copy behind says so here.
-            state.warnings.show(call_warnings.take());
+            // A replace that left its set-aside copy behind reports it, and
+            // `webdav_dispatch` shows it.
+            let outcome = match provider.rename(&remote_path, &dest_remote).await {
+                Err(ProviderError::AlreadyExists(_)) if overwrite => {
+                    provider.replace(&remote_path, &dest_remote).await
+                }
+                other => other,
+            };
             match outcome {
                 Ok(()) => {
                     let mut response = Response::new(Body::empty());
@@ -37728,6 +37778,24 @@ fn webdav_app(state: ServeHttpState) -> Router {
         .with_state(state)
 }
 
+/// [`webdav_app`] for the drive of `mount` on Windows. With `--read-only` it
+/// refuses every request that changes something.
+#[cfg(any(windows, test))]
+fn windows_mount_app(state: ServeHttpState, read_only: bool) -> Router {
+    webdav_app(state).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let reads = matches!(
+                request.method().as_str(),
+                "OPTIONS" | "GET" | "HEAD" | "PROPFIND"
+            );
+            if read_only && !reads {
+                return serve_error_response(StatusCode::FORBIDDEN, "The mount is read-only");
+            }
+            next.run(request).await
+        },
+    ))
+}
+
 async fn cmd_serve_webdav(
     url: &str,
     path: &str,
@@ -37773,6 +37841,7 @@ async fn cmd_serve_webdav(
         auth_token: auth_token.clone(),
         warnings: ServedWarnings::stderr(format),
         governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+        zoneless_dates_as_utc: false,
     };
 
     let app = webdav_app(state.clone());
@@ -44178,8 +44247,13 @@ async fn build_rm_dry_run_plan(
             continue;
         }
         let dir = dirs[idx].path.clone();
-        let listing =
-            ftp_client_gui_lib::sync_core::listing_to_remove(&dir, provider.list(&dir).await?)?;
+        let (listing, gaps) = provider.list_with_gaps(&dir).await?;
+        if gaps {
+            return Err(ProviderError::ParseError(format!(
+                "Some rows of the listing of {dir} could not be read: nothing was removed"
+            )));
+        }
+        let listing = ftp_client_gui_lib::sync_core::listing_to_remove(&dir, listing)?;
         if idx == 0 {
             scope.learn_root_listing(&listing);
         }
@@ -69236,9 +69310,10 @@ async fn cmd_mount_windows(
         auth_token: None, // local-only WebDAV bridge for Windows mount - no auth needed
         warnings: ServedWarnings::stderr(format),
         governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+        zoneless_dates_as_utc: true,
     };
 
-    let app = webdav_app(state.clone());
+    let app = windows_mount_app(state.clone(), read_only);
 
     let bind_addr: SocketAddr = addr.parse().unwrap();
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
@@ -98800,6 +98875,7 @@ mod tests {
             auth_token: None,
             warnings: ServedWarnings::stderr(OutputFormat::Text),
             governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
         };
         let app = webdav_app(state).layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -106156,6 +106232,32 @@ mod tests {
         assert!(read_batch_script("CONNECT share\n").is_err());
     }
 
+    /// `folder` behind the routes `serve webdav` and a Windows mount answer
+    /// with, on a free local port.
+    async fn serve_local_folder_as_webdav(
+        folder: &Path,
+        cli: &Cli,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let (config, base_path) = url_to_provider_config(folder.to_str().unwrap(), cli).unwrap();
+        let mut local = ProviderFactory::create(&config).unwrap();
+        local.connect().await.unwrap();
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(local)),
+            provider_label: "local".to_string(),
+            base_path,
+            auth_token: None,
+            warnings: ServedWarnings::stderr(OutputFormat::Text),
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, webdav_app(state)).await;
+        });
+        (port, server)
+    }
+
     /// The end-to-end the gap was about: a folder served over WebDAV with the
     /// same routes `serve webdav` answers, driven by AeroFTP's own WebDAV
     /// client. Each verb lands in the folder, and nothing reaches outside it.
@@ -106166,23 +106268,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(served.path().join("hello.txt"), b"hello served").unwrap();
 
-        let (config, base_path) =
-            url_to_provider_config(served.path().to_str().unwrap(), &cli).unwrap();
-        let mut local = ProviderFactory::create(&config).unwrap();
-        local.connect().await.unwrap();
-        let state = ServeHttpState {
-            provider: Arc::new(AsyncMutex::new(local)),
-            provider_label: "local".to_string(),
-            base_path,
-            auth_token: None,
-            warnings: ServedWarnings::stderr(OutputFormat::Text),
-            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, webdav_app(state)).await;
-        });
+        let (port, server) = serve_local_folder_as_webdav(served.path(), &cli).await;
 
         let (client_config, _) =
             url_to_provider_config(&format!("webdav://tester:x@127.0.0.1:{port}/"), &cli).unwrap();
@@ -106229,6 +106315,50 @@ mod tests {
         // `..` in a served path stays inside the folder.
         let escape = client.download_to_bytes("/../../etc/hostname").await;
         assert!(escape.is_err(), "{escape:?}");
+
+        let _ = client.disconnect().await;
+        server.abort();
+    }
+
+    /// The served date has whole seconds, a local file has a fraction: a sync
+    /// still reads the two as the same time, also with no tolerance, and a
+    /// GET or HEAD names no other date.
+    #[tokio::test]
+    async fn a_file_served_over_webdav_keeps_its_time_for_a_sync() {
+        let cli = test_cli();
+        let served = tempfile::tempdir().unwrap();
+        let file = served.path().join("dated.txt");
+        std::fs::write(&file, b"dated").unwrap();
+        // 2026-12-17T19:16:34.9Z
+        filetime::set_file_mtime(
+            &file,
+            filetime::FileTime::from_unix_time(1_797_534_994, 900_000_000),
+        )
+        .unwrap();
+        let local = sync_local_mtime(&std::fs::metadata(&file).unwrap()).unwrap();
+        assert_eq!(local, "2026-12-17T19:16:34", "the fixture has its date");
+
+        let (port, server) = serve_local_folder_as_webdav(served.path(), &cli).await;
+        let (client_config, _) =
+            url_to_provider_config(&format!("webdav://tester:x@127.0.0.1:{port}/"), &cli).unwrap();
+        let mut client = ProviderFactory::create(&client_config).unwrap();
+        client.connect().await.unwrap();
+        let listed = client.list("/").await.unwrap();
+        assert_eq!(listed.len(), 1, "the server lists the fixture");
+        let remote = listed[0].modified.as_deref();
+        assert_eq!(remote, Some("Thu, 17 Dec 2026 19:16:34 GMT"));
+        assert_eq!(
+            ModifyWindow::Seconds { secs: 0 }.order_text(Some(&local), remote),
+            Some(std::cmp::Ordering::Equal)
+        );
+
+        let http = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/dated.txt");
+        for request in [http.get(&url), http.head(&url)] {
+            let answer = request.send().await.unwrap();
+            assert!(answer.status().is_success(), "{}", answer.status());
+            assert_eq!(answer.headers().get("last-modified"), None);
+        }
 
         let _ = client.disconnect().await;
         server.abort();
@@ -108004,20 +108134,61 @@ mod tests {
     #[test]
     fn test_webdav_xml_entry_file() {
         let mut entry = RemoteEntry::file("test.txt".to_string(), "/test.txt".to_string(), 1234);
-        entry.modified = Some("2026-04-03".to_string());
+        entry.modified = Some("2026-04-03 10:20:30Z".to_string());
         entry.mime_type = Some("text/plain".to_string());
-        let xml = webdav_xml_entry("/test.txt", &entry);
+        let xml = webdav_xml_entry("/test.txt", &entry, false);
         assert!(xml.contains("<D:href>/test.txt</D:href>"));
         assert!(xml.contains("<D:resourcetype/>"));
         assert!(xml.contains("<D:getcontentlength>1234</D:getcontentlength>"));
         assert!(xml.contains("<D:displayname>test.txt</D:displayname>"));
-        assert!(xml.contains("<D:getlastmodified>2026-04-03</D:getlastmodified>"));
+        assert!(
+            xml.contains("<D:getlastmodified>Fri, 03 Apr 2026 10:20:30 GMT</D:getlastmodified>"),
+            "{xml}"
+        );
+    }
+
+    /// RFC 4918 wants the date of HTTP (RFC 1123, GMT), whatever shape the
+    /// provider reports: the WebDAV client of Windows reads no other.
+    #[test]
+    fn webdav_xml_entry_writes_every_provider_date_in_the_http_form() {
+        const HTTP: &str = "Thu, 17 Dec 2026 19:16:34 GMT";
+        for (reported, expected) in [
+            // A local folder, SFTP, MLSD, an API with an offset, WebDAV.
+            ("2026-12-17T19:16:34.197323500+00:00", Some(HTTP)),
+            ("2026-12-17T20:16:34.999+01:00", Some(HTTP)),
+            ("2026-12-17T19:16:34Z", Some(HTTP)),
+            ("2026-12-17 19:16:34Z", Some(HTTP)),
+            ("2026-12-17 19:16:34", Some(HTTP)),
+            ("Thu, 17 Dec 2026 19:16:34 GMT", Some(HTTP)),
+            ("Thu, 17 Dec 2026 20:16:34 +0100", Some(HTTP)),
+            // An FTP `LIST` date is server-local with no zone: not an instant.
+            ("2026-12-17 19:16", None),
+            ("2026-12-17", None),
+            ("yesterday <&>", None),
+            ("", None),
+            // An unset time, which Windows reads, and a year of five digits,
+            // which the form cannot hold.
+            (
+                "0001-01-01T00:00:00Z",
+                Some("Mon, 01 Jan 0001 00:00:00 GMT"),
+            ),
+            ("+12026-12-17T19:16:34Z", None),
+        ] {
+            let mut entry = RemoteEntry::file("a.txt".to_string(), "/a.txt".to_string(), 1);
+            entry.modified = Some(reported.to_string());
+            let xml = webdav_xml_entry("/a.txt", &entry, false);
+            let written = xml
+                .split_once("<D:getlastmodified>")
+                .and_then(|(_, rest)| rest.split_once("</D:getlastmodified>"))
+                .map(|(date, _)| date);
+            assert_eq!(written, expected, "provider date {reported:?}");
+        }
     }
 
     #[test]
     fn test_webdav_xml_entry_directory() {
         let entry = RemoteEntry::directory("docs".to_string(), "/docs".to_string());
-        let xml = webdav_xml_entry("/docs/", &entry);
+        let xml = webdav_xml_entry("/docs/", &entry, false);
         assert!(xml.contains("<D:collection/>"));
         assert!(xml.contains("<D:displayname>docs</D:displayname>"));
         assert!(!xml.contains("<D:getcontentlength>"));
@@ -108030,7 +108201,7 @@ mod tests {
             RemoteEntry::directory("sub".to_string(), "/sub".to_string()),
             RemoteEntry::file("file.txt".to_string(), "/file.txt".to_string(), 100),
         ];
-        let xml = build_propfind_xml("/", "", &root, Some(&children));
+        let xml = build_propfind_xml("/", "", &root, Some(&children), false);
         assert!(xml.contains("<D:multistatus"));
         assert!(xml.contains("</D:multistatus>"));
         // Root + 2 children = 3 responses
@@ -110852,6 +111023,9 @@ mod tests {
         /// still sees them: a directory that holds one is refused, as the
         /// server refuses it.
         hidden: std::collections::HashSet<String>,
+        /// Folders whose `list_with_gaps` keeps the readable rows and reports
+        /// `gaps = true`.
+        gapped_dirs: std::collections::HashSet<String>,
         /// Opt-in: every `rmdir` is refused for want of permission.
         rmdir_denied: bool,
         /// File bodies `download_to_bytes` and `download` answer with, by full
@@ -110979,6 +111153,13 @@ mod tests {
                 .ok_or_else(|| ProviderError::NotFound(path.clone()))?;
             listing.retain(|entry| !self.hidden.contains(&entry.path));
             Ok(listing)
+        }
+        async fn list_with_gaps(
+            &mut self,
+            path: &str,
+        ) -> Result<(Vec<RemoteEntry>, bool), ProviderError> {
+            let entries = self.list(path).await?;
+            Ok((entries, self.gapped_dirs.contains(path)))
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
             Ok(self.cwd.clone().unwrap_or_else(|| "/".to_string()))
@@ -122252,6 +122433,64 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// A child listing that returns readable rows with gaps refuses a filtered
+    /// `rm -r` before any `delete` or `rmdir`; the complete listing control runs.
+    #[tokio::test]
+    async fn a_filtered_rm_with_gaps_in_a_child_listing_removes_nothing() {
+        for gaps in [true, false] {
+            let mut remote = listed_remote(
+                &[
+                    (
+                        "/root",
+                        &[
+                            ("a.txt", "/root/a.txt", Some(4)),
+                            ("sub", "/root/sub", None),
+                        ],
+                    ),
+                    ("/root/sub", &[("b.txt", "/root/sub/b.txt", Some(4))]),
+                ],
+                &[],
+            );
+            remote.stat_listed = true;
+            if gaps {
+                remote.gapped_dirs.insert("/root/sub".to_string());
+            }
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let rmdirs = Arc::clone(&remote.rmdir_attempts);
+            let mut provider: Box<dyn StorageProvider> = Box::new(remote);
+            let filter = RmFilter {
+                predicate: Some(Box::new(|_name, _size, _mtime| true)),
+                files_from: None,
+                root: "/root".to_string(),
+            };
+            let code = run_filtered_rm(
+                &mut provider,
+                "/root",
+                true,
+                false,
+                &filter,
+                &quiet_cli(),
+                OutputFormat::Json,
+            )
+            .await;
+            if gaps {
+                assert_ne!(code, 0, "a listing with gaps must fail the filtered rm");
+                assert!(deletes.lock().unwrap().is_empty(), "delete was called");
+                assert!(rmdirs.lock().unwrap().is_empty(), "rmdir was called");
+            } else {
+                assert_eq!(code, 0, "complete listings must succeed");
+                assert_eq!(
+                    *deletes.lock().unwrap(),
+                    ["/root/a.txt".to_string(), "/root/sub/b.txt".to_string()]
+                );
+                assert_eq!(
+                    *rmdirs.lock().unwrap(),
+                    ["/root/sub".to_string(), "/root".to_string()]
+                );
+            }
+        }
+    }
+
     /// The listing fallback of `find` reported each file once per level of a
     /// looping listing, and searched the account root through a folder
     /// listed as `/`. It reports each path under the root once, and names
@@ -128421,6 +128660,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// When set, a replace that succeeds leaves this warning, as a
         /// set-aside replace does when it cannot delete the old copy.
         replace_leaves_warning: Option<String>,
+        /// When set, `list` leaves this warning, as FTP does for a row it
+        /// cannot read.
+        list_leaves_warning: Option<String>,
         /// Unix mode per path, reported by `stat` as `-rw-r--r--`, the way
         /// SFTP reports it. A new path gets 0644, the server default, and a
         /// replace moves the mode of the file it moves, as posix-rename does.
@@ -128441,6 +128683,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// its bytes land on the server right after the upload, between a
         /// caller's preflight and its publish.
         appears_on_upload: Option<(String, Vec<u8>)>,
+        /// The date `stat` reports for a file.
+        modified: Option<String>,
     }
 
     impl CliEditFakeProvider {
@@ -128458,6 +128702,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 sets_aside: false,
                 stat_fails_with: None,
                 replace_leaves_warning: None,
+                list_leaves_warning: None,
                 modes: HashMap::new(),
                 links: HashMap::new(),
                 chmod_supported: false,
@@ -128465,6 +128710,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 chmod_fails_with: None,
                 dirs: std::collections::HashSet::new(),
                 appears_on_upload: None,
+                modified: None,
             }
         }
     }
@@ -128496,6 +128742,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
 
         async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            if let Some(warning) = &self.list_leaves_warning {
+                ftp_client_gui_lib::providers::report_warning(warning.clone());
+            }
             Ok(Vec::new())
         }
 
@@ -128649,6 +128898,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                     RemoteEntry::file(path.to_string(), path.to_string(), data.len() as u64)
                 })
                 .ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
+            entry.modified = self.modified.clone();
             entry.link_target = self.links.get(path).cloned();
             entry.is_symlink = entry.link_target.is_some();
             entry.permissions = self.modes.get(path).map(|mode| {
@@ -128794,6 +129044,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             auth_token: None,
             warnings,
             governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -128820,6 +129071,134 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         (response.status(), fake)
     }
 
+    /// The two forms of an FTP `LIST` date have no zone. The drive of a
+    /// Windows mount shows them, read as UTC; `serve webdav` leaves them out,
+    /// because a sync would take them for an exact time.
+    #[tokio::test]
+    async fn a_list_date_is_shown_by_a_windows_mount_and_left_out_by_serve_webdav() {
+        for (reported, on_a_drive) in [
+            ("2026-12-17 19:16", Some("Thu, 17 Dec 2026 19:16:00 GMT")),
+            ("2025-12-17", Some("Wed, 17 Dec 2025 00:00:00 GMT")),
+            ("17 dic 19:16", None),
+        ] {
+            for (zoneless_dates_as_utc, expected) in [(true, on_a_drive), (false, None)] {
+                let mut fake = CliEditFakeProvider::new();
+                fake.remote_files
+                    .insert("/a.txt".to_string(), b"listed".to_vec());
+                fake.modified = Some(reported.to_string());
+                let provider: Box<dyn StorageProvider> = Box::new(fake);
+                let state = ServeHttpState {
+                    provider: Arc::new(AsyncMutex::new(provider)),
+                    provider_label: "fake".to_string(),
+                    base_path: "/".to_string(),
+                    auth_token: None,
+                    warnings: ServedWarnings::stderr(OutputFormat::Text),
+                    governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+                    zoneless_dates_as_utc,
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert("Depth", HeaderValue::from_static("0"));
+                let response = webdav_dispatch(
+                    state,
+                    Method::from_bytes(b"PROPFIND").unwrap(),
+                    "a.txt".to_string(),
+                    headers,
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let xml = String::from_utf8(body.to_vec()).unwrap();
+                assert!(
+                    xml.contains("<D:getcontentlength>6<"),
+                    "the file is listed: {xml}"
+                );
+                let written = xml
+                    .split_once("<D:getlastmodified>")
+                    .and_then(|(_, rest)| rest.split_once("</D:getlastmodified>"))
+                    .map(|(date, _)| date);
+                assert_eq!(
+                    written, expected,
+                    "{reported:?}, on a drive: {zoneless_dates_as_utc}"
+                );
+            }
+        }
+    }
+
+    /// The bridge of a Windows mount over a fake with `/a.txt`, on a local port.
+    async fn served_windows_mount(read_only: bool) -> (ServeHttpState, String) {
+        let mut fake = CliEditFakeProvider::new();
+        fake.remote_files
+            .insert("/a.txt".to_string(), b"kept".to_vec());
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(Box::new(fake) as Box<dyn StorageProvider>)),
+            provider_label: "fake".to_string(),
+            base_path: "/".to_string(),
+            auth_token: None,
+            warnings: ServedWarnings::stderr(OutputFormat::Text),
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = windows_mount_app(state.clone(), read_only);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (state, url)
+    }
+
+    async fn windows_asks(
+        method: &str,
+        url: &str,
+        lock: Option<&str>,
+        body: Vec<u8>,
+    ) -> reqwest::Response {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut request = client
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
+            .header("Content-Length", body.len())
+            .body(body);
+        if let Some(lock) = lock {
+            request = request.header("If", format!("({lock})"));
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn held_by_the_mount(state: &ServeHttpState, path: &str) -> Option<Vec<u8>> {
+        let mut guard = state.provider.lock().await;
+        guard
+            .as_any_mut()
+            .downcast_mut::<CliEditFakeProvider>()
+            .expect("the fake")
+            .remote_files
+            .get(path)
+            .cloned()
+    }
+
+    /// `mount --read-only` on Windows only said so: the drive took writes.
+    #[tokio::test]
+    async fn a_read_only_mount_lists_and_refuses_every_change() {
+        let (state, url) = served_windows_mount(true).await;
+        for (method, status) in [
+            ("PROPFIND", 207),
+            ("PUT", 403),
+            ("DELETE", 403),
+            ("MOVE", 403),
+            ("COPY", 403),
+            ("MKCOL", 403),
+            ("PROPPATCH", 403),
+            ("LOCK", 403),
+        ] {
+            let answer = windows_asks(method, &format!("{url}/a.txt"), None, vec![]).await;
+            assert_eq!(answer.status().as_u16(), status, "{method}");
+        }
+        assert_eq!(
+            held_by_the_mount(&state, "/a.txt").await.as_deref(),
+            Some(b"kept".as_slice())
+        );
+    }
+
     /// A DELETE of the served root recursed into the whole base path, and a
     /// MOVE of it took the share away: both are 403 and nothing is touched.
     #[tokio::test]
@@ -128836,6 +129215,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 auth_token: None,
                 warnings: ServedWarnings::stderr(OutputFormat::Text),
                 governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+                zoneless_dates_as_utc: false,
             };
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -128921,6 +129301,35 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         );
     }
 
+    /// A listing with rows the server sent in a form that cannot be read is
+    /// answered with the other files, and stderr says it is not complete
+    /// while the server runs, not when it ends.
+    #[tokio::test]
+    async fn a_served_listing_shows_the_warning_of_its_unread_rows() {
+        let mut fake = CliEditFakeProvider::new();
+        fake.list_leaves_warning = Some("FTP LIST: 1 unreadable row(s)".to_string());
+        let shown: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(Box::new(fake))),
+            provider_label: "fake".to_string(),
+            base_path: "/".to_string(),
+            auth_token: None,
+            warnings: ServedWarnings {
+                format: OutputFormat::Text,
+                out: shown.clone(),
+            },
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("Depth", HeaderValue::from_static("1"));
+        let method = Method::from_bytes(b"PROPFIND").unwrap();
+        let response = webdav_dispatch(state, method, String::new(), headers, Bytes::new()).await;
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        let shown = String::from_utf8(shown.lock().unwrap().clone()).unwrap();
+        assert!(shown.contains("1 unreadable row(s)"), "{shown:?}");
+    }
+
     /// One served WebDAV request `method` for `path` (as axum's `Path`
     /// extractor hands it over, decoded once) with the `Destination`
     /// `destination`, on `fake`; returns the status and the fake after.
@@ -128938,6 +129347,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             auth_token: None,
             warnings: ServedWarnings::stderr(OutputFormat::Text),
             governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
         };
         let mut headers = HeaderMap::new();
         headers.insert("Destination", HeaderValue::from_static(destination));
@@ -129006,6 +129416,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             auth_token: None,
             warnings: ServedWarnings::stderr(OutputFormat::Text),
             governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+            zoneless_dates_as_utc: false,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -129728,6 +130139,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             auth_token: None,
             warnings: ServedWarnings::stderr(OutputFormat::Text),
             governor: governor.clone(),
+            zoneless_dates_as_utc: false,
         };
         let body = |response: Response| async move {
             axum::body::to_bytes(response.into_body(), usize::MAX)

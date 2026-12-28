@@ -1568,6 +1568,8 @@ async fn scan_remote_tree_inventory_internal(
                     // iteration left to see the flag in.
                     record_cancelled(&mut completeness, &mut boundaries);
                 }
+                // A row left out reads downstream as a deleted file.
+                completeness.list_errors += usize::from(batch.gaps);
                 absorb_skipped_links(
                     &mut boundaries,
                     &mut completeness,
@@ -1818,6 +1820,8 @@ async fn scan_remote_tree_locked(
                 if batch.cancelled {
                     record_cancelled(&mut completeness, &mut boundaries);
                 }
+                // A row left out reads downstream as a deleted file.
+                completeness.list_errors += usize::from(batch.gaps);
                 absorb_skipped_links(
                     &mut boundaries,
                     &mut completeness,
@@ -2124,6 +2128,8 @@ struct RemoteScanBatch {
     policy_denied_over_budget: bool,
     /// The names this directory holds more than once (see [`doubled_names`]).
     doubled: Vec<UnseenPath>,
+    /// The listing left out rows the provider could not read.
+    gaps: bool,
 }
 
 /// A directory a scan could not list, and why.
@@ -2202,6 +2208,7 @@ fn spawn_remote_scan_task(
                 policy_denied: Vec::new(),
                 policy_denied_over_budget: false,
                 doubled: Vec::new(),
+                gaps: false,
             });
         }
         let mut worker = match warm_workers.take().await {
@@ -2326,8 +2333,8 @@ async fn scan_remote_dir(
         }
         None => list_with_transport_retry(provider, &dir.abs_dir).await,
     };
-    let entries = match listed {
-        Ok(entries) => entries,
+    let (entries, gaps) = match listed {
+        Ok(listed) => listed,
         Err(error) => {
             let transport = is_transport_level(&error);
             return Err(RemoteScanFailure {
@@ -2533,6 +2540,7 @@ async fn scan_remote_dir(
         policy_denied,
         policy_denied_over_budget,
         doubled,
+        gaps,
     })
 }
 
@@ -2563,8 +2571,8 @@ async fn root_is_absent(provider: &mut Box<dyn StorageProvider>, dir: &RemoteSca
 async fn list_with_transport_retry(
     provider: &mut Box<dyn StorageProvider>,
     abs_dir: &str,
-) -> Result<Vec<crate::providers::RemoteEntry>, ProviderError> {
-    match provider.list(abs_dir).await {
+) -> Result<(Vec<crate::providers::RemoteEntry>, bool), ProviderError> {
+    match provider.list_with_gaps(abs_dir).await {
         Ok(v) => Ok(v),
         Err(e) if is_transport_level(&e) => {
             eprintln!(
@@ -2574,7 +2582,7 @@ async fn list_with_transport_retry(
             // Best-effort tear-down; we already know the session is dirty.
             let _ = provider.disconnect().await;
             provider.connect().await?;
-            provider.list(abs_dir).await
+            provider.list_with_gaps(abs_dir).await
         }
         Err(e) => Err(e),
     }

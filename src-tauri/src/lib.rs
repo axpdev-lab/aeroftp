@@ -7781,16 +7781,14 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
             }
 
             if ftp_manager.change_dir(remote_dir).await.is_ok() {
-                if let Ok(entries) = ftp_manager.list_files().await {
-                    for entry in entries {
-                        if !entry.is_dir {
-                            let remote_file_path =
-                                format!("{}/{}", remote_dir.trim_end_matches('/'), entry.name);
-                            let modified_dt =
-                                entry.modified.as_deref().and_then(parse_remote_datetime);
-                            remote_index
-                                .insert(remote_file_path, (entry.size.unwrap_or(0), modified_dt));
-                        }
+                // A folder that takes uploads can refuse to be listed.
+                for entry in ftp_manager.list_files().await.unwrap_or_default() {
+                    if !entry.is_dir {
+                        let remote_file_path =
+                            format!("{}/{}", remote_dir.trim_end_matches('/'), entry.name);
+                        let modified_dt = entry.modified.as_deref().and_then(parse_remote_datetime);
+                        remote_index
+                            .insert(remote_file_path, (entry.size.unwrap_or(0), modified_dt));
                     }
                 }
             }
@@ -8911,10 +8909,10 @@ async fn collect_ftp_delete_tree(
                 continue;
             }
 
-            let files = match ftp_manager.list_files().await {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
+            let files = ftp_manager
+                .list_files_for_probe(false)
+                .await
+                .map_err(|e| e.to_string())?;
 
             for file in files {
                 let file_path = format!("{}/{}", current_dir, file.name);
@@ -25773,7 +25771,8 @@ async fn get_remote_files_recursive_with_progress(
                 continue;
             }
 
-            let entries = match ftp_manager.list_files().await {
+            // Strict: a row that could not be read is a file read as deleted.
+            let entries = match ftp_manager.list_files_for_probe(false).await {
                 Ok(e) => e,
                 Err(e) => {
                     info!("Warning: Could not list files in {}: {}", current_dir, e);
@@ -52148,6 +52147,25 @@ mod legacy_ftp_walk_tests {
         session
     }
 
+    #[tokio::test]
+    async fn a_partial_legacy_listing_can_be_shown_but_cannot_plan_a_delete() {
+        let mut session = session_on(&[("/", &["x/"]), ("/x", &["visible\r\nbroken"])]).await;
+        session.change_dir("/x").await.unwrap();
+        let warnings = crate::providers::CallWarnings::default();
+        let files = warnings.scope(session.list_files()).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "visible");
+        assert_eq!(warnings.take().len(), 1);
+        assert!(session.list_files_for_probe(false).await.is_err());
+        session.change_dir("/").await.unwrap();
+        assert!(
+            collect_ftp_delete_tree(&mut session, "/x", &mut |_, _, _| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(session.current_path(), "/");
+    }
+
     fn keys<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut keys: Vec<String> = paths
             .into_iter()
@@ -52258,6 +52276,45 @@ mod legacy_ftp_walk_tests {
             paths.sort();
             assert_eq!(paths, ["a.txt", "d", "d/b.txt"], "{case}");
             assert_eq!(scan.list_errors, refused, "{case}: {scan:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_ftp_sync_scan_is_refused_and_restores_the_session() {
+        const INCOMPLETE: Listings = &[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible\r\nbroken"]),
+        ];
+        const COMPLETE: Listings = &[
+            ("/", &["shown/", "x/"]),
+            ("/shown", &["keep.txt"]),
+            ("/x", &["visible"]),
+        ];
+        for (listings, expected_errors) in [(INCOMPLETE, 1), (COMPLETE, 0)] {
+            let mut session = session_on(listings).await;
+            session.change_dir("/shown").await.unwrap();
+            let warnings = crate::providers::CallWarnings::default();
+            let (rows, scan) = warnings
+                .scope(get_remote_files_recursive_with_progress(
+                    &mut session,
+                    "/x",
+                    &[],
+                    None,
+                    &|_, _, _| {},
+                ))
+                .await
+                .expect("a listing gap is scan metadata, not a transport error");
+            assert_eq!(scan.list_errors, expected_errors, "{scan:?}");
+            assert_eq!(session.current_path(), "/shown");
+            if expected_errors == 0 {
+                assert_eq!(keys(rows.keys()), ["/visible"]);
+                ensure_scan_complete("remote", "/x", &scan).unwrap();
+            } else {
+                assert!(rows.is_empty(), "a strict listing returns no partial rows");
+                let error = ensure_scan_complete("remote", "/x", &scan).unwrap_err();
+                assert!(error.contains(crate::SCAN_INCOMPLETE_MARKER), "{error}");
+            }
         }
     }
 

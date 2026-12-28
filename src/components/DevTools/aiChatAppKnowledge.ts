@@ -32,10 +32,10 @@ export const APP_KNOWLEDGE: KBSection[] = [
             'add server', 'new server', 'configure', 'setup', 'endpoint', 'bucket',
             'password', 'key', 'certificate', 'tls', 'ssl', 'oauth', 'credential',
         ],
-        compact: 'Connections: 21 protocols (FTP, FTPS, SFTP, WebDAV, S3, Google Drive, Dropbox, OneDrive, MEGA, Box, pCloud, Azure Blob, 4shared, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, FileLu, Yandex Disk, OpenDrive). Configure in Connection Screen or via Saved Servers.',
+        compact: 'Connections: FTP, FTPS, SFTP, SCP, WebDAV, S3, Google Drive, Dropbox, OneDrive, MEGA, Box, pCloud, Azure Blob, 4shared, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, FileLu, Yandex Disk, OpenDrive, Dosya, Immich, Proton Drive and more. Configure in Connection Screen or via Saved Servers.',
         full: `How to connect to a remote server in AeroFTP:
 
-1. **Connection Screen**: The main screen shows a connection form. Select a protocol from the dropdown (14 available).
+1. **Connection Screen**: The main screen shows a connection form. Select a protocol from the dropdown.
 2. **Fill in fields**: Each protocol has different required fields:
    - FTP, FTPS, SFTP, SCP: Host, Port, Username, Password (or SSH key for SFTP and SCP). SCP is for servers without SFTP; an SFTP profile falls back to it on its own unless "Allow SCP fallback" is off
    - S3: Endpoint URL, Access Key, Secret Key, Bucket, Region

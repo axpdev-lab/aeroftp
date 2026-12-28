@@ -1,6 +1,6 @@
 # AeroFTP Privacy Policy
 
-*Last updated: 2026-12-17*
+*Last updated: 2026-12-28*
 
 ## Overview
 
@@ -87,4 +87,4 @@ For privacy-related questions or concerns:
 
 ---
 
-*AeroFTP v4.2.9 - An open-source project by axpnet*
+*AeroFTP v4.3.0 - An open-source project by axpnet*
