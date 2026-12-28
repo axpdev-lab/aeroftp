@@ -4,7 +4,7 @@ This application incorporates third-party software components licensed under ope
 This document provides the required copyright notices, permission notices, and license texts
 for the Rust (Cargo) and Node.js (npm) production dependencies that AeroFTP distribution packages include:
 - **Linux packages:** deb, rpm, AppImage, snap
-- **macOS & Windows packages:** DMG, MSI (bundled resources)
+- **macOS & Windows packages:** DMG, MSI, NSIS setup, MSIX and portable ZIP (bundled resources)
 - *(Flatpak packaging is maintained separately in the FlatPark repository; `/app/share/doc/...` is available when installed)*
 
 AeroFTP is licensed under the **GNU General Public License v3.0 or later** (GPL-3.0-or-later).
@@ -313,7 +313,7 @@ source version and its SHA-256.
 | ff | 0.14.0 | MIT/Apache-2.0 | [Link](https://github.com/zkcrypto/ff) |
 | fiat-crypto | 0.2.9 | MIT OR Apache-2.0 OR BSD-1-Clause | [Link](https://github.com/mit-plv/fiat-crypto) |
 | fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | [Link](https://github.com/mit-plv/fiat-crypto) |
-| field-offset | 0.3.6 | MIT OR Apache-2.0 | [Link](https://github.com/Diggsey/rust-field-offset) |
+| field-offset | 0.3.8 | MIT OR Apache-2.0 | [Link](https://github.com/Diggsey/rust-field-offset) |
 | file-id | 0.2.3 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
 | filedescriptor | 0.8.3 | MIT | [Link](https://github.com/wezterm/wezterm) |
 | filetime | 0.2.30 | MIT/Apache-2.0 | [Link](https://github.com/alexcrichton/filetime) |
@@ -1457,7 +1457,7 @@ SOFTWARE.
 - `arboard@3.7.0` (cargo, file: `LICENSE-APACHE.txt`)
 - `fdeflate@0.3.7` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `field-offset@0.3.6` (cargo, file: `LICENSE-APACHE`)
+- `field-offset@0.3.8` (cargo, file: `LICENSE-APACHE`)
 - `half@2.7.1` (cargo, file: `LICENSE-APACHE`)
   - Copyright 2021 Kathryn Long <squeeself@gmail.com> (.reuse/dep5)
   - Copyright Kathryn Long <squeeself@gmail.com> (.reuse/dep5)
@@ -19436,7 +19436,7 @@ SOFTWARE.
 ### Notice Entry 228
 
 **Used by component(s):**
-- `field-offset@0.3.6` (cargo, file: `LICENSE-MIT`)
+- `field-offset@0.3.8` (cargo, file: `LICENSE-MIT`)
 
 ```text
 MIT License

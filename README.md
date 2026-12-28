@@ -4,7 +4,7 @@
 
 # AeroFTP
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 
 <p align="center">
   The modern FTP client that grew into a complete file management platform. Multi-protocol, 7 integrated product modules, 47 languages, one app.
@@ -297,14 +297,14 @@ AeroFTP bridges server profiles with **15 third-party tools**, bidirectionally (
 | Tool | Config / file | Protocols | Credentials |
 |---|---|---|---|
 | **rclone** | `rclone.conf` (INI) | 26 backend types, plus `crypt` and `alias` remotes | Full (AES-256-CTR, published key) |
-| **WinSCP** | `WinSCP.ini` (INI) | SFTP, SCP, FTP, FTPS, WebDAV, S3 | Full (XOR obfuscation) |
+| **WinSCP** | `WinSCP.ini` (INI) | SFTP, FTP, FTPS, S3 (WebDAV export in GUI bridge only; SCP on import only) | Full (XOR obfuscation) |
 | **FileZilla** | `sitemanager.xml` (XML) | FTP, FTPS, SFTP, S3 | Full (Base64) |
 | **lftp** | `rc` / bookmarks | FTP, FTPS, SFTP, WebDAV | Limited |
 | **Cyberduck** | `.duck` bookmark (plist/XML) | FTP, FTPS, SFTP, WebDAV, S3 | Metadata only (keychain) |
-| **MobaXterm** | `MobaXterm.ini` | FTP, FTPS, SFTP, WebDAV, S3 | Limited (host-bound) |
+| **MobaXterm** | `MobaXterm.ini` | FTP, FTPS, SFTP | Limited (host-bound) |
 | **PuTTY** | registry `.reg` export | SFTP | Metadata only |
 | **OpenSSH** | `ssh config` | SFTP | Metadata only (key / agent) |
-| **Dreamweaver** | `.ste` site export (XML) | FTP, FTPS, SFTP, WebDAV, S3 | Full |
+| **Dreamweaver** | `.ste` site export (XML) | FTP, FTPS, SFTP, WebDAV | Full |
 
 **S3 / object-storage tools**
 
@@ -392,7 +392,7 @@ A full-featured local file manager built into AeroFTP. Toggle between remote and
 
 **v3.7.1 polish**: aggregate **multi-file Properties** dialog (Windows-style mixed-state indicators across the selection), **recursive `*` flatten search** that lists every descendant under the current directory in one shot, **smart "Open with default app"** routing in the right-click menu (vault containers open in AeroFTP, scripts drop into the AeroTools Terminal with the right shell prefix, anything else goes through the OS), and a **PathBar** with empty-area edit mode plus a trailing chevron dropdown over first-generation subdirectories.
 
-**Dual panel (v3.7.9, Slice A)**: two local panels side by side in AeroFile mode, toggled via the Columns icon in the toolbar or `Ctrl+Shift+D`. Full keyboard parity on the second panel (F2 / Delete / Enter / Backspace / clipboard / Quick Look / properties / arrows / Shift+arrow / Home / End all route to the focused pane; Tab cycles between local and local2). Total-Commander shortcuts: **F5** copies the selection to the other panel, **F6** moves it, **F7** creates a folder in the focused panel. Drag-and-drop between the two panes uses the existing `rename_local_file` / `copy_local_file` backend; Ctrl+drag switches from move (default) to copy. The separator is resizable from mouse and from keyboard (Arrow Left/Right ±10%, Home/End to extremes, Enter/Space to reset to 50/50). Unified tab strip with L / R markers and per-panel persistence. Slice B (each pane configurable as a local path or as a saved remote profile) and Slice C (FreeFileSync-style compare / mirror / backup / bisync workflows on top) follow in their own release windows. Tracked in [issue #162](https://github.com/axpdev-lab/aeroftp/issues/162) section 2.
+**Dual panel (v3.7.9, Slice A)**: two local panels side by side in AeroFile mode, toggled via the Columns icon in the toolbar or `Ctrl+Shift+D`. Full keyboard parity on the second panel (F2 / Delete / Enter / Backspace / clipboard / Quick Look / properties / arrows / Shift+arrow / Home / End all route to the focused pane; Tab cycles between local and local2). Total-Commander shortcuts: **F5** copies the selection to the other panel, **F6** moves it, **F7** creates a folder in the focused panel. Drag-and-drop between the two panes uses the existing `rename_local_file` / `copy_local_file` backend; Ctrl+drag switches from move (default) to copy. The separator is resizable from mouse and from keyboard (Arrow Left/Right ±10%, Home/End to extremes, Enter/Space to reset to 50/50). Unified tab strip with L / R markers and per-panel persistence. Slice B (each pane configurable as a local path or as a saved remote profile) and Slice C (FreeFileSync-style compare / mirror / backup / bisync workflows on top) shipped in v3.8.0. Tracked in [issue #162](https://github.com/axpdev-lab/aeroftp/issues/162) section 2.
 
 ---
 
@@ -413,7 +413,7 @@ A full-featured local file manager built into AeroFTP. Toggle between remote and
 
 > [Full documentation →](https://docs.aeroftp.app/features/aerosync.html)
 
-Enterprise-grade file synchronization built for real-world reliability. Three sync profiles (Mirror, Two-way, Backup), conflict resolution center with per-file strategies, SHA-256 checksum verification, transfer journal with checkpoint/resume, configurable retry with exponential backoff, bandwidth control, post-transfer verification (4 policies), and structured error taxonomy with 10 categories. Integrates with AeroCloud for background tray sync.
+Enterprise-grade file synchronization built for real-world reliability. Three sync profiles (Mirror, Two-way, Backup), conflict resolution center with per-file strategies, SHA-256 checksum verification, transfer journal with checkpoint/resume, configurable retry with exponential backoff, bandwidth control, post-transfer verification (4 policies), and structured error taxonomy with 11 kinds (10 specific kinds plus Unknown). Integrates with AeroCloud for background tray sync.
 
 ---
 
@@ -460,8 +460,8 @@ Repeated across three runs the timings move by a few percent and the byte counts
 
 #### What is verified
 
-- **More than 950 unit tests** on the module, pinned against frozen rsync 3.2.7 byte transcripts.
-- **16 live tests in CI lane 3** against a real `rsync --server` in Docker: a byte-identical upload (sha256 match), streaming upload, a tree download whose local basis changes while its request is out (redone with full-length sums), symlinks both directions, `user.*` xattrs inline, out-of-band, binary-with-NUL and empty, the batch path over a single session, a symlink proving it does not inherit its target's attributes, POSIX access ACLs in both directions, and an unsupported compressor or checksum routing to the classic fallback.
+- **More than 950 unit tests** on the module, part of them pinned against frozen rsync 3.2.7 byte transcripts.
+- **19 live tests in CI lane 3** against a real `rsync --server` in Docker: a byte-identical upload (sha256 match), streaming upload, a tree download whose local basis changes while its request is out (redone with full-length sums), symlinks both directions, `user.*` xattrs inline, out-of-band, binary-with-NUL and empty, the batch path over a single session, a symlink proving it does not inherit its target's attributes, POSIX access ACLs in both directions, and an unsupported compressor or checksum routing to the classic fallback.
 - **8 live tests across the negotiated checksum matrix** - xxh128, xxh3, xxh64, md5, md4, sha1 - driving the production upload and download transports.
 
 #### Known limits
@@ -478,8 +478,8 @@ One version note worth stating plainly: upstream rsync **dropped `sha1`** from t
 
 Since **v4.0.0**, AeroFTP has a shared, provider-agnostic DAG core and production runners for selected transfer paths. The graph is not a promise that every surface uses every shape: the active call path, the provider binding, and the wire-level behavior are separate facts.
 
-- **Single-file get/put** normally use the shaped-file runner; plain WebDAV and Nextcloud downloads take the provider-direct path, and `--transfer-engine dag|legacy` (or `AEROFTP_TRANSFER_ENGINE`) forces one engine for plain single-file transfers (completed SFTP delta transfers, resumed downloads and the desktop app's segmented downloads take their own paths). Multipart `UploadPart` nodes and the begin/part/complete/abort lifecycle are real; independent wire-level fan-out is currently available only where the provider supplies an independent transfer worker (S3, Backblaze B2, Azure Blob, Nextcloud chunked v2, Dropbox, Box, Filen, Drime and Uploadcare). Other providers may build multipart nodes but serialize provider calls through their shared session.
-- **Batch and non-dry-run sync** stream their file list through a bounded frontier of per-file subgraphs instead of one static graph. Providers with a clone or session pool (S3, Backblaze B2, Azure Blob, WebDAV, SFTP, FTP, Dropbox, Box, Filen, Drime and Uploadcare) run files in parallel up to their live session ceiling; single-session providers, a failed clone probe and every delta request stay serial.
+- **Single-file get/put** normally use the shaped-file runner; plain WebDAV and Nextcloud downloads take the provider-direct path, and `--transfer-engine dag|legacy` (or `AEROFTP_TRANSFER_ENGINE`) forces one engine for plain single-file transfers (completed SFTP delta transfers, resumed downloads and the desktop app's segmented downloads take their own paths). Multipart `UploadPart` nodes and the begin/part/complete/abort lifecycle are real; independent wire-level fan-out is currently available only where the provider supplies an independent transfer worker (S3, Backblaze B2, Azure Blob, Nextcloud chunked v2, kDrive chunked uploads above 64 MiB, Dropbox, Box, Filen, Drime and Uploadcare). Other providers may build multipart nodes but serialize provider calls through their shared session.
+- **Batch and non-dry-run sync** stream their file list through a bounded frontier of per-file subgraphs instead of one static graph. Providers with a clone or session pool (S3, Backblaze B2, Azure Blob, WebDAV, SFTP, FTP, Dropbox, Box, Filen, Drime, Uploadcare, kDrive, Dosya native, Twake Drive, native Proton Drive and SCP on servers that support range reads) run files in parallel up to their live session ceiling; single-session providers, a failed clone probe and every delta request stay serial.
 - **Server-side copy** is a production `shaped_copy` graph: the GUI copy, CLI `cp` and the CLI WebDAV `COPY` handler build one `ServerSideCopy` node, or an observable download then upload when the provider rejects the native copy with a recoverable error. A native copy moves no payload through the client, and no DAG `UploadPartCopy` claim is made.
 - **Segmented downloads** run on the `shaped_ranges` graph, the only production range scheduler. Files at or above the 250 MiB cutoff use several range streams by default: 4 in the CLI (`--multi-thread-streams`), and in the desktop app 8 on SFTP, WebDAV, FTP and FTPS and 4 on S3. Smaller files, and providers whose range support is not proven or not yet measured, use one stream.
 
@@ -597,7 +597,7 @@ aeroftp-cli ncdu sftp://user@host /data                    # Interactive disk us
 aeroftp-cli daemon start                                   # Background job queue
 ```
 
-**Key features**: `--profile` credential isolation for AI agents, `--json` structured output, semantic exit codes (0-11), `.aeroftp-script` batch files, `archive create/list/extract` for plaintext `.aerozip` recovery archives, `check` / `cryptcheck` for local-vs-remote verification (size/checksum against cleartext or encrypted remotes), `dedupe` / `cleanup` for orphan management, `hashsum` for remote file hashing (sha256/md5/blake3), `link` for shareable URLs, `--bwlimit "08:00,512k 18:00,off"` time-based bandwidth schedule (local time), `serve http/webdav/ftp/sftp`, MCP server mode, `--immutable` append-only mode, `--files-from` selective transfers, `--fast-list` S3 optimization, bisync with `--conflict-mode rename`, `NO_COLOR` compliant. See the **[CLI Guide](https://docs.aeroftp.app/cli/installation.html)** and **[Credential Isolation](https://docs.aeroftp.app/credential-isolation)** docs.
+**Key features**: `--profile` credential isolation for AI agents, `--json` structured output, semantic exit codes (0-11, 99 and 130), `.aeroftp-script` batch files, `archive create/list/extract` for plaintext `.aerozip` recovery archives, `check` / `cryptcheck` for local-vs-remote verification (size/checksum against cleartext or encrypted remotes), `dedupe` / `cleanup` for orphan management, `hashsum` for remote file hashing (sha256/md5/blake3), `link` for shareable URLs, `--bwlimit "08:00,512k 18:00,off"` time-based bandwidth schedule (local time), `serve http/webdav/ftp/sftp`, MCP server mode, `--immutable` append-only mode, `--files-from` selective transfers, `--fast-list` S3 optimization, bisync with `--conflict-mode rename`, `NO_COLOR` compliant. See the **[CLI Guide](https://docs.aeroftp.app/cli/installation.html)** and **[Credential Isolation](https://docs.aeroftp.app/credential-isolation)** docs.
 
 **MCP server (78 tools)**: curated tools for agents covering safe / medium / destructive operation tiers: file ops (`aeroftp_list_files`, `aeroftp_read_file`, `aeroftp_upload_file`), batch (`aeroftp_delete_many`, `aeroftp_upload_many`), tree sync (`aeroftp_sync_tree` with per-file `delta_files[]` + `plan[]`), tree diff (`aeroftp_check_tree` with two-sided checksum + per-group caps + `omit_match`), preflight (`aeroftp_sync_doctor`, `aeroftp_reconcile`, `aeroftp_dedupe`), cross-profile copy (`aeroftp_transfer`, `aeroftp_transfer_tree` between two saved profiles in one batch), agent ergonomics (`aeroftp_agent_connect`, `aeroftp_speed`, `aeroftp_touch`, `aeroftp_cleanup`), profile authentication (`aeroftp_profile_auth` for headless OAuth and GitHub Device Flow or App credentials), and pool introspection (`aeroftp://connections` resource + `aeroftp_close_connection`). Real-time `notifications/progress` during uploads, downloads, and sync. The pool auto-recovers from transport-level failures (stale FTP data channels, broken pipes) without manual intervention. Pool reuse gives roughly **14x speedup** vs CLI cold-start on warm calls (measured 13-14 ms vs ~194 ms on Docker SFTP). Run `aeroftp-cli mcp` and plug it into Claude Desktop, Cursor, Windsurf, or VS Code via the [`axpdev-lab.aeroftp-mcp` extension](https://marketplace.visualstudio.com/items?itemName=axpdev-lab.aeroftp-mcp).
 
@@ -645,8 +645,10 @@ Output is published in [`docs/security/security-report-latest.md`](docs/security
 | Jun 2026 | v4.0.7 | **0** | 28 | Full self-hosted run (`cargo audit` + `npm audit` + `osv-scanner` 2.4.0): 0 open, 28 advisories suppressed per `audit.toml`; dual blind AeroVault audit remediation shipped (grade A) |
 | Nov 2026 | v4.2.6 (`main` at `9fe735ab8` plus this audit's changes) | **0** | 25 | Full self-hosted run (`cargo audit` 0.22.2 + `npm audit` + `osv-scanner` 2.4.0). The one open finding on `main` at `ccf3f4be9`, tokio RUSTSEC-2026-0386 in the test-only fake portal lockfile, was cleared by moving it to tokio 1.54.1; the scanned tree includes that change. 16 ignores that no longer matched any advisory were removed from `audit.toml`, which now lists 17 IDs. From this run a suppressed finding is one package version and one advisory, counted once across lockfiles; earlier rows counted one per lockfile record |
 | Nov 2026 | v4.2.8+ (`main` at `5baea18e` plus the RUSTSEC-2026-0592 fix in peer-l0) | **0** | 35 | Full self-hosted run (`cargo-audit` 0.22.2 + `npm audit` 11.19.0 + `osv-scanner` 2.3.8): 0 open, 35 advisories suppressed per `audit.toml`. `url` 2.5.8 -> 2.5.9 in `src-tauri/peer-l0/Cargo.lock` cleared RUSTSEC-2026-0592; `cargo audit` is clean on all three lockfiles. The report is now also emitted as GitHub-rendered Markdown (`security-report-latest.md`) |
+| Dec 2026 | v4.2.9 | **0** | 38 | Full self-hosted run (`cargo-audit` 0.22.2 + `npm audit` 11.21.3 + `osv-scanner` 2.4.0): 0 open, 38 advisories suppressed per `audit.toml` |
+| Dec 2026 | v4.3.0 | **0** | 39 | Full self-hosted run (`cargo-audit` 0.22.2 + `npm audit` 11.21.3 + `osv-scanner` 2.3.8) on the release tree: 0 open, 39 advisories suppressed per `audit.toml`, among them `tao` RUSTSEC-2026-0717 and `zbus` RUSTSEC-2026-0724, accepted until Tauri moves to a fixed version. `field-offset`, withdrawn from the registry on 2026-12-27, moved to 0.3.8 |
 
-The rows above are dated runs. The newest one is a scan of `main` at `5baea18e` (after 4.2.6) with the peer-l0 lockfile fix applied, not of a later revision. Release preparation must use current audit results. Past Aikido Security reports remain linked in the Security Posture table below for archive.
+The rows above are dated runs. Release preparation must use current audit results. Past Aikido Security reports remain linked in the Security Posture table below for archive.
 
 ### Security Posture
 

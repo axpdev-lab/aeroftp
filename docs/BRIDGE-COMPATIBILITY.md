@@ -111,6 +111,7 @@ rclone access (the free plan answers 402).
 | Cloudinary      | IE | cloudinary | cloud name + API key + API secret (api.cloudinary.com; a remote on a regional `upload_prefix` is not imported) |
 | Proton Drive    | IE | protondrive | Native mode: cached UID, access/refresh tokens and key password; unsigned native profiles and official CLI profiles are skipped on export |
 | ImageKit        | IE | imagekit   | URL endpoint + public key + private key (a profile created in the app has no public key and is skipped on export) |
+| Dosya           | IE | dosya      | API key (clear) + workspace_id (standard https://api.dosya.dev endpoint only) |
 
 ## Per-tool exportable protocols
 
@@ -119,7 +120,7 @@ way: an importer reads whatever connection types it recognizes in the file.)
 
 | Tool | Exportable protocols |
 |-----|----------------------|
-| rclone | FTP, FTPS, SFTP, WebDAV, S3, MEGA, Internxt, Azure, Swift, Koofr, Jottacloud, Filen, Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex, Zoho WorkDrive, OpenDrive, Backblaze B2, Drime, kDrive, Cloudinary, ImageKit, Proton Drive |
+| rclone | FTP, FTPS, SFTP, WebDAV, S3, MEGA, Internxt, Azure, Swift, Koofr, Jottacloud, Filen, Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex, Zoho WorkDrive, OpenDrive, Backblaze B2, Drime, kDrive, Cloudinary, ImageKit, Proton Drive, Dosya |
 | WinSCP | FTP, FTPS, SFTP, WebDAV, S3 |
 | FileZilla | FTP, FTPS, SFTP, S3 |
 | Cyberduck | FTP, FTPS, SFTP, WebDAV, S3 |
@@ -143,7 +144,7 @@ way: an importer reads whatever connection types it recognizes in the file.)
   B2), Jottacloud, Filen (email + password + api key) and Internxt (email +
   password, then one `rclone config reconnect`, or `rclone config update --all`
   when exported without the password) export their secrets directly.
-- **API-key providers** (Drime, Cloudinary, ImageKit) export their keys as they
+- **API-key providers** (Dosya, Drime, Cloudinary, ImageKit) export their keys as they
   are: rclone does not obscure these fields. ImageKit also needs the account
   public key, which AeroFTP never uses: only a profile imported from rclone
   holds it, and one created in the app is skipped on export with that reason.

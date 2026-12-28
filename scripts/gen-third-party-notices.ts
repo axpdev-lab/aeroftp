@@ -2927,7 +2927,7 @@ export function renderNotices(
   lines.push('This document provides the required copyright notices, permission notices, and license texts');
   lines.push('for the Rust (Cargo) and Node.js (npm) production dependencies that AeroFTP distribution packages include:');
   lines.push('- **Linux packages:** deb, rpm, AppImage, snap');
-  lines.push('- **macOS & Windows packages:** DMG, MSI (bundled resources)');
+  lines.push('- **macOS & Windows packages:** DMG, MSI, NSIS setup, MSIX and portable ZIP (bundled resources)');
   lines.push('- *(Flatpak packaging is maintained separately in the FlatPark repository; `/app/share/doc/...` is available when installed)*');
   lines.push('');
   lines.push('AeroFTP is licensed under the **GNU General Public License v3.0 or later** (GPL-3.0-or-later).');

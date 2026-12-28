@@ -1,6 +1,6 @@
 # Provider catalog
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-28_
 
 Authoritative, always-in-sync list of every storage company AeroFTP can connect
 to, with its HQ country, free tier and connection methods.

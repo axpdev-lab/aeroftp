@@ -3,7 +3,7 @@
 > Generate `.aeroftp` connection profiles from your control panel so customers can import pre-configured connections with a single click.
 
 **Version**: 1.0
-**Last Updated**: 2026-06-22
+**Last Updated**: 2026-12-28
 
 ---
 
@@ -32,7 +32,7 @@ An `.aeroftp` file is a JSON document with the following structure:
   "encrypted_payload": [/* AES-256-GCM ciphertext */],
   "metadata": {
     "exportDate": "2026-04-04T20:00:00Z",
-    "aeroftpVersion": "4.0.7",
+    "aeroftpVersion": "4.3.0",
     "serverCount": 1,
     "hasCredentials": true
   }
@@ -180,7 +180,7 @@ def generate_aeroftp_profile(servers, password):
         "encrypted_payload": list(ciphertext),
         "metadata": {
             "exportDate": datetime.now(timezone.utc).isoformat(),
-            "aeroftpVersion": "4.0.7",
+            "aeroftpVersion": "4.3.0",
             "serverCount": len(servers),
             "hasCredentials": any(s.get("credential") for s in servers)
         }
@@ -246,7 +246,7 @@ async function generateAeroftpProfile(servers, password) {
     encrypted_payload: [...encrypted],
     metadata: {
       exportDate: new Date().toISOString(),
-      aeroftpVersion: '4.0.7',
+      aeroftpVersion: '4.3.0',
       serverCount: servers.length,
       hasCredentials: servers.some(s => s.credential)
     }

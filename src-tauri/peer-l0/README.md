@@ -1,13 +1,6 @@
-# aeroftp-peer-l0 — L0 Spike Crate (isolated)
+# aeroftp-peer-l0
 
-**This is the active working tree for the T-PEER L0 connectivity spike.**
-
-It exists as a completely separate Cargo package (`src-tauri/peer-l0/`) so that we can use modern iroh + iroh-blobs without poisoning the main `aeroftp` crate's dependency graph (russh 0.60.3 pins `aead = "=0.6.0-rc.10"` while iroh 0.95 pulls rc.2).
-
-When the L0 gate is passed and we are ready to promote the capability, we will:
-1. Resolve the dep conflict in the main tree (most likely by updating russh or accepting a controlled upgrade).
-2. Move / merge the proven code under `src-tauri/src/peer/` behind a proper `peer` feature.
-3. Delete or archive this directory.
+This crate hosts the iroh P2P transport and drive engine used by AeroFTP through `src-tauri/src/peer/` (`aeroftp-peer-l0` is a normal path dependency in `src-tauri/Cargo.toml`). The suspected `russh`/`iroh` `aead` dependency conflict was disproved. It keeps its own workspace root (`[workspace]` in its `Cargo.toml`) so its `Cargo.lock` stays authoritative for standalone builds and parent `--workspace` lint/test runs do not pull it in, not because of a dependency conflict.
 
 ## Quick start (local sanity)
 
@@ -50,7 +43,7 @@ It is:
 
 5. Collect 20–50 samples across different combinations. The bar for greenlighting L1 is roughly "direct or hole-punched works the majority of the time for real users, or we are happy to document 'use a self-hosted relay' as a first-class supported path".
 
-See the parent `docs/dev/roadmap/APPENDIX-PEER/PEER-P2P-Transfer.md` §7 and §8 for the exact Go/No-Go criteria.
+See [docs/AEROSHARE-P2P.md](../../docs/AEROSHARE-P2P.md) for the current AeroShare architecture and status.
 
 ## Current implemented surface (L0 slice)
 
@@ -58,7 +51,7 @@ See the parent `docs/dev/roadmap/APPENDIX-PEER/PEER-P2P-Transfer.md` §7 and §8
 - `listen` mode that accepts one connection and receives a small offer + blob.
 - `dial` mode that connects by NodeId and sends a small blob (currently random bytes + blake3; vault encryption comes in the next slice).
 - Explicit "offer" with size + name hint + optional human note (the only allowed human channel).
-- Receiver prints the offer and asks for confirmation on stdin (the future GUI will be a nice modal).
+- Receiver prints the offer and asks for confirmation on stdin (the AeroShare GUI handles this in the app).
 - Structured JSON report for the measurement harness.
 
 ## Next immediate slices (after this compiles and basic dial works)
@@ -68,6 +61,6 @@ See the parent `docs/dev/roadmap/APPENDIX-PEER/PEER-P2P-Transfer.md` §7 and §8
 - Size and count quotas on the receive side.
 - Proper ALPN + length-prefixed protocol (or switch to iroh-blobs `iroh_blobs::protocol` for the wire format — it already gives us progress + verification for free).
 
-## License / research note
+## License
 
-Same as the rest of AeroFTP (GPL-3.0-or-later). This directory is explicitly **not** shipped in releases until the track graduates from RESEARCH ONLY.
+Same as the rest of AeroFTP (GPL-3.0-or-later). This crate is compiled into AeroFTP releases as a dependency of `aeroftp` and powers the AeroShare GUI and `aeroftp-cli peer` commands.

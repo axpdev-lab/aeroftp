@@ -4,8 +4,8 @@
 
 > **For storage providers and integrators**: this is the only public reference of its kind in the file-client space: a complete blueprint that lets a new cloud or self-hosted storage service ship a first-class native integration in AeroFTP without reverse-engineering the codebase. If you run a storage service and want a dedicated provider entry (instead of a generic preset), this guide is the contract. We're already collaborating with one provider on a native integration using exactly this document; we welcome more. Reach out via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues) and we'll review the API together.
 
-**Version**: 3.7
-**Last Updated**: 2026-10-26
+**Version**: 4.3.0
+**Last Updated**: 2026-12-28
 **Codebase**: `src-tauri/src/providers/`
 
 ---
@@ -73,6 +73,7 @@ src-tauri/src/providers/
 ├── oauth1.rs               # OAuth 1.0 HMAC-SHA1 (4shared)
 ├── ftp.rs                  # FTP/FTPS via suppaftp
 ├── sftp.rs                 # SFTP: russh + russh-sftp over a single SSH session (connection, listing, download, upload)
+├── scp/                    # SCP over SSH (module dir; shares SSH transport/auth with SFTP)
 ├── webdav.rs               # WebDAV with HTTP Digest/Basic auth
 ├── s3.rs                   # S3 + AWS SigV4 signing
 ├── swift.rs                # OpenStack Swift (Blomp, etc.)
@@ -108,6 +109,7 @@ src-tauri/src/providers/
 ├── github/                 # GitHub provider (module dir)
 ├── gitlab/                 # GitLab provider (module dir)
 ├── immich.rs               # Immich photo management API
+├── mtp/                    # MTP/WPD portable devices (Linux libmtp, Windows WPD; module dir)
 └── google_photos.rs        # Google Photos (standby - scope removed)
 ```
 
@@ -122,6 +124,7 @@ is opt-in through the trait; see [PROVIDER-BULK-TRANSFERS.md](PROVIDER-BULK-TRAN
 |----------|------|-------|-------------|----------|
 | FTP/FTPS | `ftp.rs` | ~1,050 | User/Pass + TLS | TCP socket |
 | SFTP | `sftp.rs` | ~1,200 | User/Pass/Key | SSH (russh + russh-sftp, single session) |
+| SCP | `scp/` | - | SSH password or key (shared with SFTP) | SSH (`scp -t` / `scp -f`) |
 | WebDAV | `webdav.rs` | ~1,450 | HTTP Basic/Digest | HTTPS |
 | S3 | `s3.rs` | ~2,200 | AWS SigV4 | HTTPS |
 | Swift | `swift.rs` | - | OpenStack Keystone | REST |
@@ -154,6 +157,7 @@ is opt-in through the trait; see [PROVIDER-BULK-TRANSFERS.md](PROVIDER-BULK-TRAN
 | GitLab | `gitlab/` | - | Token | REST |
 | Immich | `immich.rs` | ~1,427 | API Key (`x-api-key`) | REST |
 | Google Photos | `google_photos.rs` | ~870 | OAuth2 PKCE | REST (standby) |
+| MTP/WPD | `mtp/` | - | Local USB device (no remote credentials) | MTP (libmtp on Linux, WPD on Windows) |
 
 ---
 
@@ -209,15 +213,15 @@ pub trait StorageProvider: Send + Sync {
 
 ### Optional Capabilities
 
-Providers opt-in to additional features by overriding paired `supports_*()` + method:
+Providers opt-in to additional features by overriding paired `supports_*()` + method. The Providers column gives common examples rather than an exhaustive list; for per-provider coverage see [PROTOCOL-FEATURES.md](PROTOCOL-FEATURES.md) and the trait overrides in `src-tauri/src/providers/`.
 
 | Capability | Check Method | Action Method | Providers |
 |-----------|-------------|---------------|-----------|
 | Hard delete (purge trash) | - | `delete_permanent()` (default `Ok(false)`) | most cloud providers with trash |
-| File permissions | `supports_chmod()` | `chmod()` | SFTP |
+| File permissions | `supports_chmod()` | `chmod()` | SFTP, FTP/FTPS, SCP (when the server supports `chmod`) |
 | Symlinks | `supports_symlinks()` | - | SFTP |
 | Server-side copy | `supports_server_copy()` / `supports_server_side_copy()` | `server_copy()` / `server_side_copy()` | S3, B2, Azure, Box, Dropbox, GoogleDrive, OneDrive, pCloud, kDrive, Koofr, MEGA, WebDAV, FileLu, Yandex, Zoho, ImageKit, drime_cloud |
-| Multipart upload | - | `begin_multipart_upload()` / `upload_part()` / `complete_multipart_upload()` / `abort_multipart_upload()` | S3, B2 |
+| Multipart upload | - | `begin_multipart_upload()` / `upload_part()` / `complete_multipart_upload()` / `abort_multipart_upload()` | S3, B2, Azure, Google Drive, Dropbox, OneDrive, Box, pCloud, kDrive, Filen, Drime, OpenDrive, Yandex Disk, Cloudinary, Uploadcare, WebDAV (Nextcloud chunked), MEGA native |
 | Share links | `supports_share_links()` (+ `share_link_capabilities()`) | `create_share_link()` / `list_share_links()` / `remove_share_link()` | Google, Dropbox, OneDrive, Box, Zoho, ... |
 | Import from link | `supports_import_link()` | `import_link()` | (provider-specific) |
 | Storage quota | - | `storage_info()` | Google, Dropbox, OneDrive, Box, pCloud, Zoho, ... |
@@ -225,14 +229,14 @@ Providers opt-in to additional features by overriding paired `supports_*()` + me
 | Remote search | `supports_find()` | `find()` | Google, Dropbox, OneDrive, Box, Zoho, 4shared, Yandex |
 | Resume transfer | `supports_resume()` | `resume_download()` / `resume_upload()` | FTP, SFTP, Koofr |
 | File versions | `supports_versions()` | `list_versions()` / `download_version()` / `restore_version()` | Google, OneDrive, Box, Zoho |
-| File locking | `supports_locking()` | `lock_file()` / `unlock_file()` | WebDAV |
+| File locking | `supports_locking()` | `lock_file()` / `unlock_file()` | WebDAV, Dropbox |
 | Thumbnails | `supports_thumbnails()` | `get_thumbnail()` | Google, Dropbox, OneDrive, Box |
 | Permissions | `supports_permissions()` | `list_permissions()` / `add_permission()` / `remove_permission()` | Google, Box |
-| Checksums | `supports_checksum()` | `checksum()` | S3 |
+| Checksums | `supports_checksum()` | `checksum()` | S3, B2, FTP/FTPS, SFTP, SCP, WebDAV and many cloud providers (see `src-tauri/src/providers/checksum_matrix.rs`) |
 | Remote URL upload | `supports_remote_upload()` | `remote_upload()` | FileLu |
 | Change tracking | `supports_change_tracking()` | `get_change_token()` / `list_changes()` | Google |
 | Delta sync | `supports_delta_sync()` | `read_range()` | SFTP |
-| Speed limits | - | `set_speed_limit()` / `get_speed_limit()` | FTP |
+| Speed limits | - | `set_speed_limit()` / `get_speed_limit()` | SFTP, MEGA (MEGAcmd), SCP |
 
 Sync reads a few declarations too, each with a default that suits a plain backend. An overlay (crypt, compress) forwards its inner provider's answer.
 
@@ -663,10 +667,12 @@ let signature = base64::encode(
 The simplest pattern - used by providers with key-based or token-based authentication:
 
 ```rust
-// API Key (FileLu)
+// API Key (FileLu): sent as URL query parameter key=, not a header
 let response = self.client.get(&url)
-    .header("X-API-Key", self.api_key.expose_secret())
-    .send().await?;
+    .query(&[("key", self.api_key())])
+    .send().await
+    // The URL carries the key: remove it before the error is shown or logged
+    .map_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
 
 // OAuth token header (Yandex Disk)
 let response = self.client.get(&url)
@@ -679,9 +685,9 @@ let response = self.client.get(&url)
     .send().await?;
 ```
 
-| Provider | Header | Secret Storage |
+| Provider | Parameter / Header | Secret Storage |
 |----------|--------|----------------|
-| FileLu | `X-API-Key: {key}` | `SecretString` |
+| FileLu | `key={key}` (URL query parameter) | `SecretString` |
 | Yandex Disk | `Authorization: OAuth {token}` | `SecretString` (stored as `access_token`) |
 | kDrive | `Authorization: Bearer {token}` | `SecretString` (stored as `access_token`) |
 | Jottacloud | `Authorization: Bearer {token}` | `SecretString` |
@@ -710,13 +716,14 @@ WebDAV servers may negotiate HTTP Digest auth (RFC 2617) instead of Basic:
 
 ### 3.7 E2E Encrypted Providers
 
-Three providers implement client-side encryption where the server never sees plaintext:
+Four providers implement client-side encryption where the server never sees plaintext:
 
 | Provider | Key Derivation | File Encryption | Metadata Encryption |
 |----------|---------------|----------------|---------------------|
 | **MEGA** | PBKDF2 → AES-128 master key | AES-128-ECB (per-file key) | AES-128 (file attributes) |
 | **Filen** | PBKDF2 → master key | AES-256-GCM (per-file key) | AES-256-GCM (metadata) |
 | **Internxt** | OpenSSL-style key derivation | AES-256-CTR (per-file content) | AES-256-CBC (mnemonic/salt, OpenSSL Salted__) |
+| **Proton Drive** | OpenPGP ECC node keys with random passphrases (wrapped to parent key) | OpenPGP session-key encryption of blocks | OpenPGP to parent key (names, extended attributes) |
 
 #### MEGA Pattern
 
@@ -817,7 +824,7 @@ async fn upload(&mut self, local_path: &str, remote_path: &str,
 }
 ```
 
-**Used by**: pCloud, kDrive, FileLu, Drime, Koofr
+**Used by**: pCloud, kDrive (single `POST` up to 64 MiB, with the same streamed body; chunked upload session above 64 MiB), FileLu, Drime, Koofr
 
 ### 4.2 Chunked Upload Session
 
@@ -951,12 +958,16 @@ if file_size <= RESUMABLE_THRESHOLD {
 
 ### Upload Pattern Summary
 
+The table covers common providers and is not exhaustive; for other providers see the provider implementations and [PROTOCOL-FEATURES.md](PROTOCOL-FEATURES.md).
+
 | Provider | Simple Upload Limit | Large File Strategy | Chunk Size |
 |----------|-------------------|-------------------|------------|
-| Google Drive | 5 MB | Resumable upload session | 256 KB |
+| Google Drive | 5 MiB | Resumable upload session | 10 MiB |
 | Dropbox | 150 MB | Upload session (3-step) | 128 MB |
 | OneDrive | 4 MB | Resumable upload session | 320 KB |
-| Box | 50 MB | Chunked upload session | 20 MB |
+| Box | 50 MiB | Chunked upload session | Server-chosen part size (8 MiB advertised DAG hint) |
+| kDrive | 64 MiB | Chunked upload session above 64 MiB | 64 MiB base (widened to fit the parts cap) |
+| Dosya | 50 MiB | Multipart upload session | Server-chosen part size (proposed by the init response) |
 | S3 | 5 GB (single PUT) | Multipart upload | 5 MB |
 | Azure | 256 MB | Block upload + PutBlockList | 4 MB |
 | pCloud | Unlimited | Single PUT | - |
@@ -1094,7 +1105,7 @@ loop {
 
 ## 7. XML Parsing with quick-xml
 
-Three providers return XML instead of JSON: **WebDAV** (PROPFIND), **S3** (ListObjectsV2), and **Azure Blob** (EnumerateBlobs). AeroFTP uses `quick-xml 0.40` with event-based parsing.
+Three providers return XML instead of JSON: **WebDAV** (PROPFIND), **S3** (ListObjectsV2), and **Azure Blob** (EnumerateBlobs). AeroFTP uses `quick-xml 0.42` with event-based parsing.
 
 ### Pattern: State Machine Parser
 
@@ -1365,8 +1376,8 @@ Each provider can advertise its transfer capabilities:
 ```rust
 pub struct TransferOptimizationHints {
     pub supports_multipart: bool,         // S3: true
-    pub multipart_threshold: u64,         // S3: 5MB
-    pub multipart_part_size: u64,         // S3: 5MB
+    pub multipart_threshold: u64,         // S3: 200 MiB default (vendor-dependent)
+    pub multipart_part_size: u64,         // S3: 16 MiB default (vendor-dependent)
     pub multipart_max_parallel: u8,       // S3: 4
     pub supports_resume_download: bool,   // FTP, SFTP, Koofr
     pub supports_resume_upload: bool,     // FTP, SFTP
@@ -1388,9 +1399,9 @@ on_progress: Option<Box<dyn Fn(u64, u64) + Send>>
 
 The frontend throttles progress events to ~150ms or 2% delta to avoid IPC flooding.
 
-### FTP Speed Limits
+### Speed Limits
 
-FTP is the only protocol with server-negotiated speed limits:
+SFTP, MEGA (via MEGAcmd `mega-speedlimit`), and SCP implement speed limits in KB/s (0 means unlimited) via `set_speed_limit()` and `get_speed_limit()`; FTP does not implement these methods:
 
 ```rust
 async fn set_speed_limit(&mut self, upload_kb: u64, download_kb: u64) -> Result<(), ProviderError>;
@@ -1401,30 +1412,7 @@ async fn get_speed_limit(&mut self) -> Result<(u64, u64), ProviderError>;
 
 ## 12. Provider Capability Matrix
 
-| Provider | List | Upload | Download | Mkdir | Delete | Rename | Versions | Trash | Share | Quota | Resume | Search |
-|----------|------|--------|----------|-------|--------|--------|----------|-------|-------|-------|--------|--------|
-| FTP | X | X | X | X | X | X | | | | | X | |
-| SFTP | X | X | X | X | X | X | | | | | X | |
-| WebDAV | X | X | X | X | X | X | | | | | | |
-| S3 | X | X | X | X | X | X | | | X | X | | |
-| Google Drive | X | X | X | X | X | X | X | X | X | X | | X |
-| Dropbox | X | X | X | X | X | X | | X | X | X | | X |
-| OneDrive | X | X | X | X | X | X | X | X | X | X | | X |
-| MEGA | X | X | X | X | X | X | | X | X | X | | |
-| Box | X | X | X | X | X | X | X | X | X | X | | X |
-| pCloud | X | X | X | X | X | X | | X | X | X | | |
-| Azure | X | X | X | X | X | X | | | | X | | |
-| Filen | X | X | X | X | X | X | | X | X | | | |
-| 4shared | X | X | X | X | X | X | | | X | X | | X |
-| Zoho | X | X | X | X | X | X | X | X | X | X | | X |
-| Internxt | X | X | X | X | X | X | | X | | X | | |
-| kDrive | X | X | X | X | X | X | | X | X | X | | |
-| Jottacloud | X | X | X | X | X | X | | X | | X | | |
-| FileLu | X | X | X | X | X | X | | X | X | | | |
-| Koofr | X | X | X | X | X | X | | X | X | X | X | |
-| Drime | X | X | X | X | X | X | | | X | X | | |
-| OpenDrive | X | X | X | X | X | X | | | | | | |
-| Yandex Disk | X | X | X | X | X | X | | X | X | X | | X |
+Per-capability support across active providers and transport protocols (versions, trash, share links, quota, resume, search, server-side copy, multipart and more) is maintained in [PROTOCOL-FEATURES.md](PROTOCOL-FEATURES.md); check `supports_*()` on the connected `StorageProvider` at runtime for the final word.
 
 ---
 
@@ -1555,8 +1543,10 @@ impl StorageProvider for MyProvider {
                         permissions: None,
                         owner: None,
                         group: None,
-                        is_symlink: None,
-                        symlink_target: None,
+                        is_symlink: false,
+                        link_target: None,
+                        mime_type: None,
+                        metadata: Default::default(),
                     });
                 }
             }
@@ -1727,7 +1717,7 @@ mod tests {
 | Crate | Version | Purpose |
 |-------|---------|---------|
 | `reqwest` | 0.13 | HTTP client (all REST providers) |
-| `async-trait` | >=1 | Async trait methods |
+| `async-trait` | 0.1 | Async trait methods |
 | `tokio` | 1.0 | Async runtime |
 | `tokio-util` | 0.7 | `ReaderStream` for streaming uploads |
 | `serde` / `serde_json` | 1.0 | JSON serialization |
@@ -1822,6 +1812,6 @@ This guide documents patterns developed across 35+ releases and refined through 
 
 ---
 
-**Document Version**: 3.7
+**Document Version**: 4.3.0
 **Maintainer**: axpnet
 **Project**: [github.com/axpdev-lab/aeroftp](https://github.com/axpdev-lab/aeroftp)

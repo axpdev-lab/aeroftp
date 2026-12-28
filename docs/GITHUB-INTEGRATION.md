@@ -1,6 +1,6 @@
 # AeroFTP × GitHub Integration
 
-> _Last updated: 2026-06-22_
+> _Last updated: 2026-12-28_
 
 > Browse repositories as filesystems. Upload files that become commits. Connect with Device Flow, PAT, or GitHub App installation tokens.
 
@@ -76,7 +76,7 @@ In AeroFTP, releases are exposed through the virtual directory `/.github-release
 AeroFTP detects whether a branch is writable:
 
 - **Direct push** - the branch accepts commits directly. Your changes are committed immediately.
-- **Protected branch** - the branch has protection rules. AeroFTP automatically creates a working branch (`aeroftp/{user}/{base-branch}`) and commits there instead of failing or pretending direct push is possible.
+- **Protected branch** - the branch has protection rules. AeroFTP automatically creates a working branch (`aeroftp/{user}/{base-branch}-{tag}`, where `{tag}` is a 16-hex-character suffix derived from the SHA-256 of the lowercased login and base branch) and commits there instead of failing or pretending direct push is possible.
 - **Read-only** - the token does not have write access. You can browse and download, but not modify.
 
 The UI also exposes the current GitHub write mode and active branch so it is clear when you are writing directly, writing to a working branch, or browsing in read-only mode.

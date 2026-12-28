@@ -1,6 +1,6 @@
 # Credential Isolation for AI Agents
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-28_
 
 > How AeroFTP enables AI coding agents to operate on remote servers and cloud providers without exposing credentials.
 
@@ -97,15 +97,17 @@ This means a developer can instruct AeroAgent: *"Upload the build folder to the 
 
 The credential isolation architecture is not limited to a single protocol or service type. It works across AeroFTP's direct-auth, token-based, and browser-authorized providers:
 
-**Direct authentication**: FTP, FTPS, SFTP, WebDAV/WebDAVS, S3-compatible object storage, GitHub (repository filesystem, releases, branch workflow), Azure Blob Storage, MEGA, Filen, Internxt Drive, kDrive, Jottacloud, FileLu, Koofr, OpenDrive, Yandex Disk
+**Direct authentication and API tokens**: FTP, FTPS, SFTP, SCP, WebDAV/WebDAVS, S3-compatible object storage, Azure Blob Storage, OpenStack Swift, Backblaze B2, Dosya, GitHub (repository filesystem, releases, branch workflow), GitLab, Immich, Cloudinary, ImageKit, Uploadcare, Drime, MEGA, Filen, Internxt Drive, kDrive, Jottacloud, FileLu, Koofr, OpenDrive, Yandex Disk
 
-**OAuth and profile-backed API providers**: Google Drive, Dropbox, OneDrive, Box, pCloud, Zoho WorkDrive, 4shared, Drime (authorize or configure once in the GUI; the CLI reuses the stored credentials or tokens with automatic refresh where supported)
+**OAuth and profile-backed API providers**: Google Drive, Dropbox, OneDrive, Box, pCloud, Zoho WorkDrive, 4shared, Twake Drive (authorize or configure once in the GUI; the CLI reuses the stored credentials or tokens with automatic refresh where supported)
+
+Proton Drive signs in on Proton's own page (native client, session stored in the vault) or through the official Proton CLI, which keeps its session in Proton's own keyring.
 
 This breadth is significant because credential proxy services that have emerged for AI agent workflows only support HTTP-based APIs. They cannot authenticate to an FTP server, negotiate an SSH handshake, or manage an OAuth token refresh cycle for a cloud storage provider. AeroFTP handles all of these natively.
 
-### AeroShare peer-to-peer transfers (v4.1.0 preview, Beta)
+### AeroShare peer-to-peer transfers (Beta)
 
-AeroFTP v4.1.0 previews AeroShare, an end-to-end-encrypted peer-to-peer user-to-user transfer path built on iroh 1.0, with configurable DHT/n0/LAN discovery and relay fallback. See [AeroShare](AEROSHARE-P2P.md) for current discovery and opt-in receive behavior. No central AeroFTP server sits in the transfer path. AeroShare moves files directly between peers and does not require sharing any storage-provider credential, so it stays within the same no-credential-exposure model described above.
+AeroShare, introduced as a Beta preview in v4.1.0, is an end-to-end-encrypted peer-to-peer user-to-user transfer path built on iroh, with configurable DHT/n0/LAN discovery and relay fallback. See [AeroShare](AEROSHARE-P2P.md) for current discovery and opt-in receive behavior. No central AeroFTP server sits in the transfer path. AeroShare moves files directly between peers and does not require sharing any storage-provider credential, so it stays within the same no-credential-exposure model described above.
 
 ---
 

@@ -20,7 +20,7 @@ AeroFTP is tested at several layers, each catching a different class of problem.
 | Cross-implementation / format golden | Our crypto and container formats checked against an independent implementation (e.g. the official `cryptomator-cli`) | Behavior outside the tested format |
 | Manual live-test runs | Real round-trips against live cloud accounts, recorded with byte-identity (sha256) proof and the app version | Not re-run automatically on every release |
 
-Test counts change with the source revision and enabled Cargo features. Use the actual `cargo test` / Vitest summary and the smoke PASS/SKIP/FAIL matrix for a release's executed counts. The presence of a test file is inspection evidence, not proof that its credential-gated or ignored tests ran for v4.2.5.
+Test counts change with the source revision and enabled Cargo features. Use the actual `cargo test` / Vitest summary and the smoke PASS/SKIP/FAIL matrix for a release's executed counts. The presence of a test file is inspection evidence, not proof that its credential-gated or ignored tests ran for a given release.
 
 A note on honesty: a fully automated, "click to run before every release" suite is realistic for the deterministic tests and for the lab-backed protocols. It is not realistic to put 25 or more live OAuth cloud accounts into public CI without shipping credentials, hitting rate limits, and producing flaky results. For those providers we use documented manual verification per release cycle, plus community testers. The matrix below is explicit about which is which.
 
@@ -46,6 +46,7 @@ Legend:
 | S3 | yes | yes (multipart, copy, segmented, STS) | v4.0.0 | - |
 | Azure Blob | yes | - | pending | - |
 | OpenStack Swift | yes | - | pending | - |
+| SCP | yes | yes (workers beyond the server's channel limit) | pending | - |
 
 ### Native cloud providers
 
@@ -76,7 +77,7 @@ Legend:
 | ImageKit | yes | - | n/a | No multipart by design |
 | Uploadcare | yes | - | pending | |
 | Cloudinary | yes | - | pending | |
-| Proton Drive | yes | credential-gated native/CLI fixtures | pending (v4.2.5 release run) | Native provider and official CLI wrapper have separate authentication and bulk-transfer paths |
+| Proton Drive | yes | credential-gated native/CLI fixtures | pending | Native provider and official CLI wrapper have separate authentication and bulk-transfer paths |
 | Twake Drive | yes | - | pending | OAuth on a user-configured instance |
 
 ### Cross-cutting features
@@ -91,7 +92,7 @@ Legend:
 | Transfer engine (DAG) | Single-file runner plus batch/sync wrappers; live multipart, direct server-side copy, and segmented-download coverage are path/provider-specific (the range graph is the only production concurrent range scheduler; provider support and size thresholds decide eligibility) |
 | Profile imports | Tests for importing from rclone, FileZilla, PuTTY, WinSCP, Cyberduck, and more |
 | Archive compression | Live round-trip across zip, 7z, tar, tar.gz, tar.xz, tar.bz2 with password and level variations |
-| Provider offline parsers (v4.1.0) | A deterministic offline parser plus an HTTP-status-to-error test net now covers all 16 unit-only storage providers (Azure, Koofr, Yandex, Cloudinary, Uploadcare, GitLab, Filen, 4shared, kDrive, Jottacloud, Zoho, Internxt, Drime, Immich; GitHub was already covered; Swift is skipped, as its only profile, Blomp, is inactive) |
+| Provider offline parsers (v4.1.0) | A deterministic offline parser plus an HTTP-status-to-error test net now covers all 16 unit-only storage providers (Azure, Koofr, Yandex, Cloudinary, Uploadcare, GitLab, Filen, 4shared, kDrive, Jottacloud, Zoho, Internxt, Drime, Immich; GitHub was already covered, and Swift has its own unit test suite) |
 
 ---
 
@@ -121,7 +122,7 @@ Live integration tests are gated behind credentials or Docker fixtures and are m
 
 ## Release cadence
 
-Before tagging a release we run the deterministic suite (Rust and frontend) and the lab-backed integration tests, and CI builds on Linux, Windows, and macOS must be green before the tag is pushed. Since v4.2.0 the Rust library unit tests also run on a Windows runner (windows-2022, MSVC), with two limits the lane states itself: it builds without the local speech-to-text feature, and it runs only when a change touches the delta-sync paths its workflow watches. Live cloud verification for the providers marked "Live (manual)" is performed per release cycle and recorded with byte-identity proof.
+Before tagging a release we run the deterministic suite (Rust and frontend) and the lab-backed integration tests, and CI builds on Linux, Windows, and macOS must be green before the tag is pushed. Since v4.2.0 the Rust library unit tests also run on a Windows runner (windows-2022, MSVC), with two limits the lane states itself: it builds without the local speech-to-text feature, and it runs on every pull request and push to main that touches `src-tauri/**` or the workflow file. Live cloud verification for the providers marked "Live (manual)" is performed per release cycle and recorded with byte-identity proof.
 
 The pre-release smoke above (`npm run smoke`) is the pre-tag step of the release checklist in `docs/RELEASE.md`; its matrix is the record of which lanes a release was actually tested against. We are expanding coverage with systematic deterministic parsing and error-mapping tests for the providers that currently have unit coverage only. The goal is that a change on a provider's side or in a third-party dependency is caught by a failing test rather than by a user. Because this is ongoing work, the coverage matrix above is updated continuously as new tests land.
 

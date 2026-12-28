@@ -27,7 +27,7 @@ The operating system invokes the handler as `aeroftp --url-handler <URL>`; on Li
 
 ## AeroShare peer-to-peer transport (Beta, v4.1.0 preview)
 
-In addition to the cloud transports above, AeroFTP v4.1.0 previews **AeroShare**, an end-to-end-encrypted peer-to-peer user-to-user transfer path built on iroh 1.0. Peers discover each other through the Mainline DHT and connect over federated relays, with no central AeroFTP server in the path. It is a Beta preview in v4.1.0.
+In addition to the cloud transports above, AeroFTP v4.1.0 previews **AeroShare**, an end-to-end-encrypted peer-to-peer user-to-user transfer path built on iroh. Peers discover each other through the Mainline DHT and connect over federated relays, with no central AeroFTP server in the path. It is a Beta preview in v4.1.0.
 
 ---
 
@@ -199,7 +199,7 @@ The hybrid ML-DSA host and user keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384
 | Mkdir | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Chmod | Yes | Yes | Yes | No | No | No | No | No | No | No | No | No | No | No | No | No | No | No | No | No |
 | Stat | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Share Link | AeroCloud | AeroCloud | AeroCloud | AeroCloud | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | No | Yes | Yes | No | Yes | Yes | Yes |
+| Share Link | AeroCloud | AeroCloud | AeroCloud | AeroCloud | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes |
 
 *S3 rename = copy+delete
 **Azure rename = copy+delete
@@ -265,14 +265,14 @@ buckets, rclone uploads or mkdir may also need `--s3-no-check-bucket`.
 
 | Operation | FTP | FTPS | SFTP | WebDAV | S3 | GDrive | Dropbox | OneDrive | MEGA | Box | pCloud | Azure | 4shared | Filen | Zoho WD | Internxt | kDrive | FileLu | Yandex | OpenDrive |
 |-----------|-----|------|------|--------|-----|--------|---------|----------|------|-----|--------|-------|---------|-------|---------|----------|--------|--------|--------|-----------|
-| **Server Copy** | - | - | - | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | - | - | - | Yes | - | Yes | Yes† | Yes | - |
+| **Server Copy** | - | - | - | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | - | - | Yes | - | Yes | Yes† | Yes | - |
 | **Remote Search** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | **Storage Quota** | - | - | Yes | Yes | - | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| **File Versions** | - | - | - | Yes¶ | - | Yes | Yes | Yes | Yes¶ | Yes | - | - | - | - | Yes | - | - | Yes | - | - |
+| **File Versions** | - | - | - | Yes¶ | Yes* | Yes | Yes | Yes | Yes¶ | Yes | - | - | - | Yes | Yes | - | Yes | Yes | - | - |
 | **Thumbnails** | - | - | - | - | - | Yes | Yes | Yes | Yes¶ | Yes | Yes | - | - | - | - | - | - | - | - | - |
 | **Permissions** | - | - | - | - | - | Yes | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - |
 | **Locking** | - | - | - | - | - | - | - | - | - | Yes‡ | - | - | - | - | - | - | - | - | - | - |
-| **Resume Transfer** | Yes | Yes | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - |
+| **Resume Transfer** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | - | Yes | Yes | Yes | Yes | - | Yes | - | Yes | Yes | Yes | Yes |
 | **Resumable Upload** | - | - | - | - | Yes | Yes | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - |
 | **Workspace Export** | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
 | **Change Tracking** | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
@@ -280,7 +280,7 @@ buckets, rclone uploads or mkdir may also need `--s3-no-check-bucket`.
 | **SITE Commands**§ | Yes | Yes | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
 | **Speed Limit** | - | - | - | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - |
 | **Import Link** | - | - | - | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - |
-| **Multipart Upload** | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
+| **Multipart Upload** | - | - | - | Yes** | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | - | Yes | - | - | Yes | - | Yes | Yes |
 | **Remote URL Fetch** | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Yes | - | - |
 | **File Password** | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Yes | - | - |
 | **Privacy Toggle** | - | - | - | - | - | - | - | - | - | - | - | - | Yes | - | - | - | - | Yes | - | Yes |
@@ -289,6 +289,8 @@ buckets, rclone uploads or mkdir may also need `--s3-no-check-bucket`.
 | **Comments** | - | - | - | - | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - |
 | **Collaborations** | - | - | - | - | - | - | - | - | - | Yes | - | - | - | - | - | - | - | - | - | - |
 
+*S3 versions: not available on MEGA S4, Filebase, Fastly Object Storage, or Neon Object Storage endpoints
+**WebDAV multipart upload: Nextcloud chunked upload v2 on Nextcloud and ownCloud servers only; other WebDAV servers fall back to a single PUT
 †FileLu Server Copy = server-side clone (`filelu_clone_file`)
 ‡Box Enterprise only (Business/Enterprise plan required)
 ¶WebDAV versions: Nextcloud servers (not ownCloud) with the Versions app on, and the MEGAcmd WebDAV bridge; a server with it off (Felicloud and Murena, measured 2026-11-16) answers 404 and AeroFTP says versions are not enabled there. MEGA versions and thumbnails: the MEGAcmd backend, not the native API. MEGA versions are listed and downloaded, not restored: MEGAcmd writes a file by its path, not by its handle, so a write by another client during a restore would be pushed down to a previous version (download the version and upload it instead). pCloud has no versions: it refuses `listrevisions` to the OAuth token AeroFTP signs in with (measured 2026-11-16). Drime versions are read, downloaded, restored and deleted through the routes of the Drime web app (`/file-versions`), not the documented `/file-backup`, which answered 500 to every request (measured 2026-11-20); an upload onto a Drime file goes onto its entry, so its previous contents become a version
@@ -597,8 +599,8 @@ Compression levels use the 7-Zip canonical presets (Store=0, Fastest=1, Fast=3, 
 
 | Format | Compress | Extract | Browse | Selective Extract | Encryption | Levels | Backend |
 |--------|----------|---------|--------|-------------------|------------|--------|---------|
-| **ZIP** | Yes (Store/Deflate) | Yes (+ BZip2, LZMA, Deflate64, Zstd, XZ members) | Yes | Yes | AES-256 (read+write) | Store/Fastest/Fast/Normal/Maximum/Ultra | `zip` v8 |
-| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.21 |
+| **ZIP** | Yes (Store/Deflate) | Yes (+ BZip2, LZMA, Deflate64, Zstd, XZ members) | Yes | Yes | AES-256 (read+write) | Store/Fastest/Fast/Normal/Maximum/Ultra | `zip` v9 |
+| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.28 |
 | **TAR** | Yes | Yes (safe symlinks) | Yes | Yes | No | - | `tar` v0.4 |
 | **TAR.GZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `flate2` v1.0 |
 | **TAR.XZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `xz2` v0.1 |
@@ -678,8 +680,8 @@ Create and browse Cryptomator vaults via context menu:
 - **Fact parsing**: type, size, modify, unix.mode, unix.owner/group, perm
 
 ### Resume Transfers (REST)
-- **resume_download**: REST offset + RETR for partial downloads
-- **resume_upload**: APPE (append) for partial uploads
+- **resume_download**: REST offset + RETR in `--inplace` mode when the server accepts REST; default atomic downloads and servers that refuse REST download again from byte 0
+- **resume_upload**: APPE (append) via proof-backed upload resume (`upload_resume::plan_upload`) only when the remote partial is verified as a prefix of the local file, with pre- and post-append size checks; otherwise the whole file is uploaded
 
 ### FTPS TLS Encryption (v1.4.0)
 - **Explicit TLS (AUTH TLS)**: Upgrades plain connection on port 21 via `into_secure()`
@@ -761,7 +763,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 | **Jianguoyun** | Stable | China-based WebDAV |
 | **InfiniCLOUD** | Stable | Japan-based, 25 GB free. Native REST API v2 integration: auto-discovery, real-time quota |
 | **CloudMe** | Stable | Swedish, 3 GB free, Digest auth (auto-detected) |
-| **Nextcloud** | Beta | Self-hosted WebDAV |
+| **Nextcloud** | Stable | Self-hosted WebDAV |
 | **Seafile** | Stable | Self-hosted or cloud, WebDAV via `seafdav` endpoint |
 
 ---
@@ -844,7 +846,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 
 ### FileLu (v2.7.0)
 
-- Privacy-focused cloud storage with 20 GB free
+- Privacy-focused cloud storage with 1 GB free
 - Auth: API Key (generated from Account Settings → Developer API Key)
 - Native REST API with full `StorageProvider` trait implementation
 - FTP/FTPS/WebDAV/S3-compatible access also available as separate presets
@@ -864,7 +866,7 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 | **Anthropic** | Yes (`tool_use`) | Yes (`content_block_delta`) | Yes (`usage`) | API Key |
 | **xAI (Grok)** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **OpenRouter** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
-| **Ollama** | No (text fallback) | Yes (NDJSON) | Yes (`eval_count`) | None |
+| **Ollama** | Yes (native `/api/chat` tools; falls back without tools if the model refuses them) | Yes (NDJSON) | Yes (`eval_count`) | None |
 | **Kimi (Moonshot)** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **Qwen (Alibaba)** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **DeepSeek** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
@@ -877,6 +879,13 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 | **Cerebras** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **SambaNova** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **Fireworks AI** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Amazon Bedrock** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **NVIDIA NIM** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Z.AI (Zhipu)** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Hyperbolic** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Novita AI** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Kilo (Gateway)** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
+| **Neon AI Gateway** | Yes (OpenAI-compat) | Yes (SSE) | Yes | API Key |
 | **Custom** | No (text fallback) | Yes (SSE) | Varies | API Key |
 
 ### AI Tool Support by Protocol
@@ -897,12 +906,12 @@ See the full tool breakdown in [AeroAgent capabilities](AEROAGENT-CAPABILITIES.m
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Native function calling | Done (v1.6.0) | OpenAI, Anthropic, Gemini; text fallback for Ollama |
+| Native function calling | Done (v1.6.0) | OpenAI, Anthropic, Gemini, OpenAI-compatible providers, and Ollama (`/api/chat` in v4.3.0, with text fallback when the model refuses tools) |
 | Streaming responses | Done (v1.6.0) | Incremental rendering via Tauri events |
 | Chat history | Done (v1.6.0) | 50 conversations, 200 msgs each, persisted to disk |
 | Token counts | Done (v1.6.0) | Per-reply and per-conversation token counts as the provider reports them; the cost estimate was removed in v4.2.3 |
 | Context awareness | Done (v1.7.0) | Provider, server host/port/user, path, selected files |
-| Protocol expertise | Done (v1.7.0) | System prompt with all 14 provider configs, ports, auth |
+| Protocol expertise | Done (v1.7.0) | System prompt with built-in protocol and provider configuration guidance, ports, and auth |
 | Styled tool display | Done (v1.7.0) | Inline chips with wrench icon replace raw TOOL/ARGS |
 | Auto-routing | Done (v1.4.0) | Task-type detection routes to optimal model |
 | Rate limiting | Done (v1.4.0) | 20 RPM per provider, frontend token bucket |
@@ -993,9 +1002,9 @@ Since v1.9.0, **all sensitive data** is stored in the Universal Vault (`vault.db
 | Parameter | Value |
 |-----------|-------|
 | Format | `.aeroftp-keystore` binary |
-| KDF | Argon2id (64 MB, t=3, p=4) |
+| KDF | Argon2id (128 MiB, t=4, p=4) |
 | Encryption | AES-256-GCM |
-| Integrity | HMAC-SHA256 |
+| Integrity | AES-256-GCM authentication tag |
 | Merge modes | Skip existing, Overwrite all |
 
 ### Key Derivation (Vault)
@@ -1082,8 +1091,7 @@ This table stops at v4.0.9. Every later release is described in [CHANGELOG.md](.
 
 | Version | Feature |
 |---------|---------|
-| v3.7.x | P3-T01 streaming multi-file + session reuse (rimuove cap 256 MiB native rsync, batch SSH session per N file). 4 onde, ~24 gg netti |
-| v3.x | Advanced Share Links (expiration, password, permissions), Full Activity Logging, AeroVault biometric unlock |
+| v3.x | Full Activity Logging, AeroVault biometric unlock |
 
 ---
 
