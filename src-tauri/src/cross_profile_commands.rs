@@ -6,7 +6,9 @@
 //! Exposes plan/execute/cancel for cross-profile transfers via the Tauri IPC
 //! bridge, reusing the core engine from `cross_profile_transfer.rs`.
 
-use crate::ai_tools::{create_temp_provider, load_saved_servers, SavedServerInfo};
+use crate::ai_tools::{
+    create_copy_destination, create_temp_provider, load_saved_servers, SavedServerInfo,
+};
 use crate::cross_profile_transfer::{
     copy_one_file_with_options, failures_with_tally_gap, plan_transfer, should_skip_existing,
     CrossProfileCopyOptions, CrossProfileFileFailure, CrossProfileTransferEntry,
@@ -593,8 +595,12 @@ pub async fn cross_profile_plan(
     let source_server = resolve_server_by_id(&servers, &request.source_profile_id)?;
     let dest_server = resolve_server_by_id(&servers, &request.dest_profile_id)?;
 
+    // The destination first: a refused one is refused before any connection.
+    let mut dest = ProviderGuard::new(
+        create_copy_destination(&dest_server, None).await?,
+        "destination",
+    );
     let mut source = ProviderGuard::new(create_temp_provider(&source_server).await?, "source");
-    let mut dest = ProviderGuard::new(create_temp_provider(&dest_server).await?, "destination");
 
     let core_request = CrossProfileTransferRequest {
         source_profile: source_server.name.clone(),

@@ -175,6 +175,76 @@ async fn round_trip() {
             }
         }
     }
+    // A profile the assistant's own list does not name goes through the
+    // shared builder: it reaches its server (a closed local port here)
+    // instead of the "Unsupported protocol" refusal.
+    for (protocol, host) in [
+        ("gitlab", "https://127.0.0.1:1/group/project"),
+        ("immich", "http://127.0.0.1:1"),
+        ("swift", "http://127.0.0.1:1/auth"),
+    ] {
+        let profiles = json!([{
+            "id": format!("shared-{protocol}"), "name": "closed port", "protocol": protocol,
+            "host": host, "port": 0, "username": "user", "password": "secret"
+        }]);
+        store
+            .store("config_server_profiles", &profiles.to_string())
+            .unwrap();
+        if let Some(user) = users::cli_get_active_user(&store).unwrap() {
+            users::cli_replace_server_profiles_for_user(
+                &store,
+                user.id,
+                profiles.as_array().unwrap(),
+            )
+            .unwrap();
+        }
+        let server = crate::ai_tools::load_saved_servers().unwrap().remove(0);
+        let error = crate::ai_tools::create_temp_provider(&server)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{protocol}: nothing listens on that port"));
+        assert!(error.contains("Connection to"), "{protocol}: {error}");
+    }
+    // The request that reaches the server is the provider's own, with the
+    // credential of the vault slot and not a password kept in the profile.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let mut chunk = [0u8; 1024];
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "the request ended early");
+            request.extend_from_slice(&chunk[..read]);
+        }
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&request).to_lowercase()
+    });
+    let profiles = json!([{
+        "id": "shared-slot", "name": "photos", "protocol": "immich",
+        "host": format!("http://{address}"), "port": 443, "username": ""
+    }]);
+    store
+        .store("config_server_profiles", &profiles.to_string())
+        .unwrap();
+    if let Some(user) = users::cli_get_active_user(&store).unwrap() {
+        users::cli_replace_server_profiles_for_user(&store, user.id, profiles.as_array().unwrap())
+            .unwrap();
+    }
+    store.store("server_shared-slot", "slot-key").unwrap();
+    let server = crate::ai_tools::load_saved_servers().unwrap().remove(0);
+    assert!(crate::ai_tools::create_temp_provider(&server)
+        .await
+        .is_err());
+    let request = request.await.unwrap();
+    assert!(request.starts_with("get /api/server/ping"), "{request}");
+    assert!(request.contains("x-api-key: slot-key"), "{request}");
+    store.delete("server_shared-slot").unwrap();
     store.delete("config_server_profiles").unwrap();
     let scope = AuthScope {
         store: &store,

@@ -2907,7 +2907,7 @@ async fn transfer_one(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
         });
     }
 
-    let dst_box = crate::ai_tools::create_temp_provider_expecting(&dst_server, dst_expected)
+    let dst_box = crate::ai_tools::create_copy_destination(&dst_server, dst_expected)
         .await
         .map_err(|e| ToolError::Exec(format!("destination connect failed: {e}")))?;
     let mut dst_provider = dst_box;
@@ -3047,10 +3047,9 @@ async fn transfer_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
         crate::ai_tools::create_temp_provider_expecting(&src_server, src_expected)
             .await
             .map_err(ToolError::Exec)?;
-    let mut dst_provider =
-        crate::ai_tools::create_temp_provider_expecting(&dst_server, dst_expected)
-            .await
-            .map_err(|e| ToolError::Exec(format!("destination connect failed: {e}")))?;
+    let mut dst_provider = crate::ai_tools::create_copy_destination(&dst_server, dst_expected)
+        .await
+        .map_err(|e| ToolError::Exec(format!("destination connect failed: {e}")))?;
 
     let request = crate::cross_profile_transfer::CrossProfileTransferRequest {
         source_profile: src_server.name.clone(),
