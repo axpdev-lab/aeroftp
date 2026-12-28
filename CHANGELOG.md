@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.1] - 2026-12-29
+
+### Windows: AeroAgent Opens Again
+
+AeroFTP 4.3.1 fixes a crash of version 4.3.0 on Windows: the app closed by itself about a second after AeroAgent was opened, with or without an AI provider configured. If you use Windows, install this version instead of 4.3.0. On Linux and macOS nothing changes.
+
+Everything new since 4.2.9, and the steps to read before you update, is in the [notes of 4.3.0](https://github.com/axpdev-lab/aeroftp/releases/tag/v4.3.0).
+
+#### Fixed
+
+- **AeroAgent no longer closes the app on Windows.** When it opens, AeroAgent indexes the current folder. In 4.3.0 starting that command needed more stack than the 1 MB Windows gives the main thread. The app now reserves 8 MB, as the CLI already did, and the command keeps its working data on the heap. The release build now refuses a Windows executable with a smaller stack.
+
 ## [4.3.0] - 2026-12-28
 
 ### Safer Sync and Uploads, Ten New Storage Presets, Native Dosya, Live AI Models and Separate Accounts

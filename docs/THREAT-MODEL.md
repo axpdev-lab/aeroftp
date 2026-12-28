@@ -2,7 +2,7 @@
 
 _Last updated: 2026-12-28_
 
-Documentation reference: AeroFTP v4.3.0
+Documentation reference: AeroFTP v4.3.1
 Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
 Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
 Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
@@ -319,4 +319,4 @@ AeroFTP's full audit history (every release round: auditors, methodology, grades
 
 ---
 
-*This threat model covers AeroFTP v4.3.0, with the review scope stated at the top, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*
+*This threat model covers AeroFTP v4.3.1, with the review scope stated at the top, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*

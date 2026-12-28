@@ -1,7 +1,7 @@
 # AeroFTP Protocol Features Matrix
 
 _Last updated: 28 December 2026_
-Version: v4.3.0
+Version: v4.3.1
 
 **Note**: AeroFTP organizes integrations on three tiers:
 

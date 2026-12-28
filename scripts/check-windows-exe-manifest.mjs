@@ -20,10 +20,15 @@
 // declare its namespace itself, as windows/app.manifest does: an element
 // without it would inherit asm.v3 and Windows would ignore it.
 //
+// The desktop app and the CLI must also reserve 8 MB for the main thread stack
+// (src-tauri/build.rs). v4.3.0 shipped the app with the 1 MB default and it
+// closed with 0xC00000FD when AeroAgent opened.
+//
 // Run with: node scripts/check-windows-exe-manifest.mjs <exe> [<exe> ...]
 // Tests:    node --test scripts/check-windows-exe-manifest.test.mjs
 
 import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const NS_2005 = 'http://schemas.microsoft.com/SMI/2005/WindowsSettings';
@@ -71,6 +76,29 @@ export function checkExecutableText(text) {
   return missing.length > 0 ? [`embedded manifest lacks ${missing.join(', ')}`] : [];
 }
 
+const MIN_STACK_RESERVE = 8 * 1024 * 1024;
+const NEEDS_LARGE_STACK = new Set(['aeroftp.exe', 'aeroftp-cli.exe']);
+
+// Returns the list of problems with the main thread stack one executable
+// reserves: SizeOfStackReserve in the PE32+ optional header.
+export function checkStackReserve(name, bytes) {
+  if (!NEEDS_LARGE_STACK.has(name.toLowerCase())) return [];
+  const pe = bytes.length >= 0x40 ? bytes.readUInt32LE(0x3c) : 0;
+  const optional = pe + 24;
+  if (
+    pe === 0 ||
+    bytes.length < optional + 80 ||
+    bytes.toString('latin1', pe, pe + 4) !== 'PE\0\0' ||
+    bytes.readUInt16LE(optional) !== 0x20b
+  ) {
+    return ['not a 64-bit Windows executable, the stack reserve cannot be read'];
+  }
+  const reserve = Number(bytes.readBigUInt64LE(optional + 72));
+  return reserve < MIN_STACK_RESERVE
+    ? [`main thread stack reserve is ${reserve} bytes, expected at least ${MIN_STACK_RESERVE}`]
+    : [];
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const files = process.argv.slice(2);
   if (files.length === 0) {
@@ -79,7 +107,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   let ok = true;
   for (const file of files) {
-    const problems = checkExecutableText(readFileSync(file).toString('latin1'));
+    const bytes = readFileSync(file);
+    const problems = [...checkExecutableText(bytes.toString('latin1')), ...checkStackReserve(basename(file), bytes)];
     if (problems.length > 0) {
       for (const p of problems) console.error(`FAIL: ${file}: ${p}`);
       ok = false;

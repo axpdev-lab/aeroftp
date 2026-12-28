@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aeroftp"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "acl-sys",
  "aeroftp-peer-l0",

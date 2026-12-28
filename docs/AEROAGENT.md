@@ -7,7 +7,7 @@ _Last updated: 2026-12-28_
 
 For the code-grounded status of the MCP client, scoped workers, GUI control and
 the remaining 2.0 proposals, see the [AeroAgent roadmap](AEROAGENT-ROADMAP.md).
-This overview targets AeroFTP v4.3.0; AeroAgent has its own product version (1.7).
+This overview targets AeroFTP v4.3.1; AeroAgent has its own product version (1.7).
 
 ---
 

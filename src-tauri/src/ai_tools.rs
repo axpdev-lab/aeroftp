@@ -2871,7 +2871,10 @@ pub async fn execute_ai_tool(
         Some(turn) => Some(enter_turn_tool(turn).await),
         None => None,
     };
-    let result = execute_ai_tool_of_turn(
+    // Boxed: the future of the tool dispatcher is hundreds of KB, and Tauri moves
+    // a command's future by value on the main thread, whose stack is small on
+    // Windows. Here it is built on the async worker and kept on the heap.
+    let result = Box::pin(execute_ai_tool_of_turn(
         app,
         state,
         app_state,
@@ -2883,7 +2886,7 @@ pub async fn execute_ai_tool(
         cancel,
         expected_gui_target,
         expected_account,
-    )
+    ))
     .await;
     if let Some(turn) = turn_id.as_deref() {
         leave_turn_tool(turn).await;

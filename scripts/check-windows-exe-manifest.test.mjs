@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { checkExecutableText } from './check-windows-exe-manifest.mjs';
+import { checkExecutableText, checkStackReserve } from './check-windows-exe-manifest.mjs';
 
 const manifest = readFileSync(new URL('../src-tauri/windows/app.manifest', import.meta.url), 'utf8');
 const exe = (body) => `MZ\u0090\u0000PE\u0000\u0000${body}\u0000\u0000ÿþ`;
@@ -111,4 +111,22 @@ test('a first dpiAwareness value other than exactly PerMonitorV2 fails', () => {
 test('a manifest without the Common-Controls 6 dependency fails', () => {
   const body = edit('name="Microsoft.Windows.Common-Controls"', 'name="Microsoft.Windows.Other"');
   assert.deepEqual(checkExecutableText(exe(body)), ['embedded manifest lacks Common-Controls 6.0.0.0 dependency']);
+});
+
+const executable = (reserve) => {
+  const bytes = Buffer.alloc(0x200);
+  bytes.writeUInt32LE(0x80, 0x3c);
+  bytes.write('PE\0\0', 0x80, 'latin1');
+  bytes.writeUInt16LE(0x20b, 0x98);
+  bytes.writeBigUInt64LE(BigInt(reserve), 0x98 + 72);
+  return bytes;
+};
+
+test('the app and the CLI must reserve 8 MB of main thread stack', () => {
+  for (const name of ['AeroFTP.exe', 'aeroftp-cli.exe']) {
+    assert.match(checkStackReserve(name, executable(1024 * 1024))[0], /1048576 bytes/);
+    assert.deepEqual(checkStackReserve(name, executable(8 * 1024 * 1024)), []);
+    assert.equal(checkStackReserve(name, Buffer.alloc(16)).length, 1);
+  }
+  assert.deepEqual(checkStackReserve('aeroftp-dispatch.exe', executable(1024 * 1024)), []);
 });

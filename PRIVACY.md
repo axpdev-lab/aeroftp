@@ -87,4 +87,4 @@ For privacy-related questions or concerns:
 
 ---
 
-*AeroFTP v4.3.0 - An open-source project by axpnet*
+*AeroFTP v4.3.1 - An open-source project by axpnet*
