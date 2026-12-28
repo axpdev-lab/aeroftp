@@ -602,7 +602,7 @@ Compression levels use the 7-Zip canonical presets (Store=0, Fastest=1, Fast=3, 
 | Format | Compress | Extract | Browse | Selective Extract | Encryption | Levels | Backend |
 |--------|----------|---------|--------|-------------------|------------|--------|---------|
 | **ZIP** | Yes (Store/Deflate) | Yes (+ BZip2, LZMA, Deflate64, Zstd, XZ members) | Yes | Yes | AES-256 (read+write) | Store/Fastest/Fast/Normal/Maximum/Ultra | `zip` v9 |
-| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.28 |
+| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.30 |
 | **TAR** | Yes | Yes (safe symlinks) | Yes | Yes | No | - | `tar` v0.4 |
 | **TAR.GZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `flate2` v1.0 |
 | **TAR.XZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `xz2` v0.1 |
