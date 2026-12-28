@@ -336,6 +336,10 @@ async fn round_trip() {
     let servers = crate::ai_tools::load_saved_servers().unwrap();
     let find = |id: &str| servers.iter().find(|s| s.id == id).unwrap().clone();
     let (repo, files) = (find("shared-slot"), find("shared-swift"));
+    let mut other = repo.clone();
+    other.account = Some(repo.account.unwrap().wrapping_add(1));
+    let refused = crate::ai_tools::create_copy_destination(&other, other.identity.as_deref()).await;
+    assert!(matches!(refused, Err(e) if e.contains("account changed")));
     save(&both(moved));
     let edited = crate::ai_tools::load_saved_servers().unwrap().remove(0);
     for (repo, approved) in [(&repo, None), (&edited, repo.identity.as_deref())] {

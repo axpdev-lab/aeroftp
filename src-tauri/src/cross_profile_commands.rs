@@ -73,7 +73,8 @@ fn target_digest(source: &PlannedServer, dest: &PlannedServer) -> String {
     use sha2::{Digest, Sha256};
     let side = |side: &PlannedServer| (side.server.identity.clone(), side.container.clone());
     let opened = serde_json::json!([side(source), side(dest)]);
-    hex::encode(Sha256::digest(opened.to_string()))
+    let bound = serde_json::json!([source.server.account, dest.server.account, opened]);
+    hex::encode(Sha256::digest(bound.to_string()))
 }
 
 #[derive(Debug, Clone)]
@@ -950,6 +951,9 @@ mod tests {
         assert_eq!(first, digest(&side("renamed", "a.test", "work")));
         assert_ne!(first, digest(&side("S", "b.test", "work")));
         assert_ne!(first, digest(&side("S", "a.test", "archive")));
+        let mut other_account = side("S", "a.test", "work");
+        other_account.server.account = Some(2);
+        assert_ne!(first, digest(&other_account));
         assert!(!first.contains("a.test"));
     }
 

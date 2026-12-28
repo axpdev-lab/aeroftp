@@ -4828,6 +4828,7 @@ mod tests {
 
     fn server(id: &str, name: &str) -> crate::ai_tools::SavedServerInfo {
         crate::ai_tools::SavedServerInfo {
+            account: None,
             id: id.to_string(),
             name: name.to_string(),
             host: "host".to_string(),
@@ -9603,6 +9604,7 @@ mod tests {
 
     fn saved(id: &str, name: &str, host: &str) -> crate::ai_tools::SavedServerInfo {
         crate::ai_tools::SavedServerInfo {
+            account: None,
             id: id.to_string(),
             name: name.to_string(),
             host: host.to_string(),

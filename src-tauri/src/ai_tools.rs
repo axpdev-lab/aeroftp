@@ -2001,6 +2001,10 @@ pub(crate) struct SavedServerInfo {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) host: String,
+    /// The account whose list this was read from: a server is opened only while
+    /// that account is the one in use. `None` for a record not read from a list.
+    #[serde(skip)]
+    pub(crate) account: Option<i64>,
     pub(crate) port: u16,
     pub(crate) username: String,
     pub(crate) protocol: String,
@@ -2020,21 +2024,28 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
     let store = crate::credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "Credential vault not open. Unlock the vault first.".to_string())?;
 
-    let profiles: Vec<serde_json::Value> =
-        match crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id) {
-            Some(id) => crate::user_partitions::cli_list_server_profiles_for_user(&store, id)?,
-            None => {
-                let json = store
-                    .get("config_server_profiles")
-                    .map_err(|_| "No saved servers found in vault.".to_string())?;
-                serde_json::from_str(&json)
-                    .map_err(|e| format!("Failed to parse server profiles: {}", e))?
-            }
-        };
+    let account = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
+    let profiles: Vec<serde_json::Value> = match account {
+        Some(id) => crate::user_partitions::cli_list_server_profiles_for_user(&store, id)?,
+        None => {
+            let json = store
+                .get("config_server_profiles")
+                .map_err(|_| "No saved servers found in vault.".to_string())?;
+            serde_json::from_str(&json)
+                .map_err(|e| format!("Failed to parse server profiles: {}", e))?
+        }
+    };
 
     crate::ai_tool_owner::ensure_profiles_of_turn()?;
 
-    let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
+    let servers: Vec<SavedServerInfo> = profiles
+        .iter()
+        .filter_map(saved_server_info)
+        .map(|mut server| {
+            server.account = Some(account.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT));
+            server
+        })
+        .collect();
 
     Ok(servers)
 }
@@ -2042,6 +2053,7 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
 /// One saved profile as the AI tools see it, without credentials.
 pub(crate) fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
     Some(SavedServerInfo {
+        account: None,
         id: p.get("id")?.as_str()?.to_string(),
         name: p.get("name")?.as_str()?.to_string(),
         host: p
@@ -2351,6 +2363,16 @@ pub(crate) async fn create_temp_provider_expecting(
     // of them more than once: another account may have a profile of this id.
     // What is read below is read for `user_id`, whatever is selected by then.
     crate::ai_tool_owner::ensure_profiles_of_turn()?;
+    // An imported profile keeps its id, so another account can hold the same one
+    // with its own key: compare the account both are read from.
+    if server.account.is_some_and(|owner| {
+        owner != user_id.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT)
+    }) {
+        return Err(
+            "The account changed after the server was chosen, so it was not opened. Start again."
+                .into(),
+        );
+    }
 
     // Find the matching server by ID and extract password
     let profile = profiles

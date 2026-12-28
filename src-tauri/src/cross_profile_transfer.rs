@@ -471,9 +471,10 @@ pub async fn should_skip_existing(
     }
 }
 
-/// The titles that more than one album of this Immich account has: a path
-/// names only one of them, so a copy would take one album for the other, or
-/// leave one out, and report success. Empty for every other provider.
+/// The titles of this Immich account that a path does not name exactly: one
+/// that several albums have, and one with a slash in it, which reads as a file
+/// in another album. A copy would take one album for the other, or leave one
+/// out, and report success. Empty for every other provider.
 pub async fn shared_album_titles(
     provider: &mut dyn StorageProvider,
 ) -> Result<std::collections::HashSet<String>, ProviderError> {
@@ -484,7 +485,9 @@ pub async fn shared_album_titles(
     let albums = provider.list("/").await?;
     Ok(albums
         .into_iter()
-        .filter(|album| album.is_dir && !seen.insert(album.name.clone()))
+        .filter(|album| {
+            album.is_dir && (album.name.contains('/') || !seen.insert(album.name.clone()))
+        })
         .map(|album| album.name)
         .collect())
 }
@@ -494,15 +497,32 @@ pub fn refuse_a_shared_album<'a>(
     shared: &std::collections::HashSet<String>,
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), ProviderError> {
-    let mut albums = paths
-        .into_iter()
-        .filter_map(|path| path.trim_start_matches('/').split('/').next());
-    match albums.find(|album| shared.contains(*album)) {
-        Some(title) => Err(ProviderError::InvalidPath(format!(
-            "There is more than one album called '{title}', so the copy cannot tell them apart. Rename one in Immich and copy again."
-        ))),
-        None => Ok(()),
+    if shared.is_empty() {
+        return Ok(());
     }
+    for path in paths {
+        let key = path.trim_matches('/');
+        for title in shared.iter().filter(|t| t.contains('/')) {
+            let ambiguous = title.trim_matches('/');
+            if path == title
+                || key == ambiguous
+                || key
+                    .strip_prefix(ambiguous)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return Err(ProviderError::InvalidPath(format!(
+                    "The album '{title}' contains a slash. Rename it in Immich and copy again."
+                )));
+            }
+        }
+        let title = key.split('/').next().unwrap_or_default();
+        if shared.contains(title) {
+            return Err(ProviderError::InvalidPath(format!(
+                "There is more than one album called '{title}', so the copy cannot tell them apart. Rename one in Immich and copy again."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Build a transfer plan by collecting source entries and computing destination paths.
@@ -517,7 +537,7 @@ pub async fn plan_transfer(
 ) -> Result<CrossProfileTransferPlan, ProviderError> {
     let source_path = resolved_source_path(source, &request.source_path).await?;
     let shared_albums = shared_album_titles(source).await?;
-    if is_virtual_root_path(&source_path) {
+    if is_virtual_root_path(&source_path) || source_path.trim_matches('/').is_empty() {
         refuse_a_shared_album(&shared_albums, shared_albums.iter().map(String::as_str))?;
     }
     refuse_a_shared_album(&shared_albums, [source_path.as_str()])?;
@@ -1036,7 +1056,7 @@ mod tests {
                 dry_run: false,
                 skip_existing: false,
             };
-            for source in ["/Trip", "/Trip/a.jpg", "/"] {
+            for source in ["/Trip", "/Trip/a.jpg", "/", "//", ".", "Trip"] {
                 let error = plan_transfer(&mut photos, &mut files, &request(source, "/out"))
                     .await
                     .unwrap_err();
@@ -1057,6 +1077,50 @@ mod tests {
             plan_transfer(&mut files, &mut photos, &request("/src", "/Home"))
                 .await
                 .unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_album_with_a_slash_is_not_taken_for_a_file_of_another() {
+        use crate::providers::immich::{ImmichConfig, ImmichProvider};
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        use std::collections::HashMap;
+        for copies in [1, 2] {
+            let mut albums = vec![serde_json::json!({"id":"t","albumName":"Trip","assetCount":1})];
+            for i in 0..copies {
+                albums.push(
+                    serde_json::json!({"id":i.to_string(),"albumName":"Trip/2026","assetCount":1}),
+                );
+            }
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let albums = albums.clone();
+                async move {
+                    if uri.path() == "/api/albums" {
+                        serde_json::json!(albums).to_string()
+                    } else {
+                        serde_json::json!({"assets":{"items":[{"id":"wrong","originalFileName":"2026","type":"IMAGE"}],"nextPage":null}}).to_string()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut photos = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+            let mut files = WalkTreeProvider::new(HashMap::new(), false);
+            for path in ["/", "/Trip/2026"] {
+                let request = CrossProfileTransferRequest {
+                    source_profile: "s".into(),
+                    dest_profile: "d".into(),
+                    source_path: path.into(),
+                    dest_path: "/out".into(),
+                    recursive: true,
+                    dry_run: true,
+                    skip_existing: false,
+                };
+                let result = plan_transfer(&mut photos, &mut files, &request).await;
+                assert!(matches!(result, Err(e) if e.to_string().contains("contains a slash")));
+            }
             server.abort();
         }
     }
