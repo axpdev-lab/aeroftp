@@ -4287,6 +4287,17 @@ impl S3Provider {
             None => self.get_after_own_markerless_upload(key).await?,
         };
 
+        self.write_download_response(remote_path, local_path, response, on_progress)
+            .await
+    }
+
+    async fn write_download_response(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        response: reqwest::Response,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
         match response.status() {
             StatusCode::OK => {
                 let total_size = response.content_length().unwrap_or(0);
@@ -9870,6 +9881,7 @@ impl S3Provider {
             let mut current_size = String::new();
             let mut current_modified = String::new();
             let mut contents_start = 0usize;
+            let page_start = all_keys.len();
 
             loop {
                 match reader.read_event_into(&mut buf) {
@@ -9991,6 +10003,12 @@ impl S3Provider {
                     _ => {}
                 }
                 buf.clear();
+            }
+
+            // See `drop_repeated_rows`.
+            if page_start > 0 && all_keys.get(page_start) == all_keys.get(page_start - 1) {
+                all_keys.remove(page_start - 1);
+                states.remove(page_start - 1);
             }
 
             match next_token {
@@ -10367,6 +10385,7 @@ impl StorageProvider for S3Provider {
         };
 
         let mut all_entries = Vec::new();
+        let mut last_page = 0;
         let mut continuation_token: Option<String> = None;
         let filen_dialect = self.is_filen_s3_endpoint();
 
@@ -10418,6 +10437,8 @@ impl StorageProvider for S3Provider {
                     }
 
                     let (entries, next_token) = self.parse_listing_of(&xml, false, &prefix)?;
+                    drop_repeated_rows(&mut all_entries, last_page, &entries);
+                    last_page = all_entries.len();
                     info!("S3 LIST parsed {} entries from response", entries.len());
                     all_entries.extend(entries);
 
@@ -10668,6 +10689,63 @@ impl StorageProvider for S3Provider {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
         self.download_with_size_hint(remote_path, local_path, None, on_progress)
+            .await
+    }
+
+    async fn download_checked(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        size_hint: Option<u64>,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        use super::content_check::{self, ContentCheck, ContentDigest};
+        if !content_check::enabled()
+            || !super::multi_thread::size_hint_rules_out_ranges(size_hint, self.multi_thread_cutoff)
+        {
+            return self
+                .download_checked_preflight(remote_path, local_path, size_hint, on_progress)
+                .await;
+        }
+        super::seen_local::ensure_not_refused(local_path)?;
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        self.download_time.begin();
+        let response = self
+            .get_after_own_markerless_upload(remote_path.trim_start_matches('/'))
+            .await?;
+        let headers = response.headers();
+        // Some gateways send the tag, or a strong one, only with HEAD. The body is
+        // let go before that request, so it holds no connection HEAD may need.
+        let tag = headers.get("etag").and_then(|v| v.to_str().ok());
+        let tag = tag.filter(|tag| !tag.trim_matches([' ', '"']).is_empty());
+        let tag = tag.filter(|tag| !tag.trim_start().starts_with("W/"));
+        if response.status() == StatusCode::OK && tag.is_none() {
+            drop(response);
+            return self
+                .download_checked_preflight(remote_path, local_path, size_hint, on_progress)
+                .await;
+        }
+        let expected = tag
+            .filter(|_| response.status() == StatusCode::OK)
+            .and_then(|tag| etag_to_md5(tag, response_declares_opaque_etag(headers)))
+            .and_then(|md5| ContentDigest::strongest(&HashMap::from([("md5".into(), md5)])));
+        let Some(expected) = expected else {
+            return self
+                .write_download_response(remote_path, local_path, response, on_progress)
+                .await;
+        };
+        let (first, rest) = super::multi_thread::share_progress(on_progress);
+        let check = ContentCheck::expecting(Some(expected.clone()), local_path);
+        let result = check
+            .scope(self.write_download_response(remote_path, local_path, response, first))
+            .await;
+        let result = check.settle(result).await;
+        if !check.differs() {
+            return result;
+        }
+        self.retry_changed_download(remote_path, local_path, size_hint, rest, expected, result)
             .await
     }
 
@@ -11279,6 +11357,7 @@ impl StorageProvider for S3Provider {
             let mut in_contents = false;
             let mut in_next_tok = false;
             let mut find_tag = String::new();
+            let mut opens_page = continuation_token.is_some();
             let mut find_key: Option<String> = None;
             let mut find_size: Option<String> = None;
             let mut find_modified: Option<String> = None;
@@ -11350,6 +11429,7 @@ impl StorageProvider for S3Provider {
                         let tn = e.name().as_ref().to_string();
                         match tn.as_str() {
                             "Contents" => {
+                                let opens_page = std::mem::take(&mut opens_page);
                                 if let Some(ref raw_key) = find_key {
                                     let key =
                                         &filen_decode_listed_key(raw_key.clone(), page_encoded);
@@ -11358,6 +11438,13 @@ impl StorageProvider for S3Provider {
                                     }
                                     if !key.ends_with('/') {
                                         let name = key.rsplit('/').next().unwrap_or(key);
+                                        let path = format!("/{key}");
+                                        // See `drop_repeated_rows`.
+                                        if opens_page
+                                            && all_entries.last().is_some_and(|e| e.path == path)
+                                        {
+                                            all_entries.pop();
+                                        }
                                         if super::matches_find_pattern(name, pattern) {
                                             let size: u64 = find_size
                                                 .as_ref()
@@ -11365,7 +11452,7 @@ impl StorageProvider for S3Provider {
                                                 .unwrap_or(0);
                                             all_entries.push(RemoteEntry {
                                                 name: name.to_string(),
-                                                path: format!("/{}", key),
+                                                path,
                                                 is_dir: false,
                                                 size,
                                                 modified: find_modified
@@ -13294,6 +13381,7 @@ impl S3Provider {
         };
 
         let mut all_entries = Vec::new();
+        let mut last_page = 0;
         let mut truncated = false;
         let mut continuation_token: Option<String> = None;
 
@@ -13327,6 +13415,8 @@ impl S3Provider {
                     }
 
                     let (entries, next_token) = self.parse_listing_of(&xml, true, &prefix)?;
+                    drop_repeated_rows(&mut all_entries, last_page, &entries);
+                    last_page = all_entries.len();
 
                     // Bound memory on a huge or hostile bucket: keep at most the
                     // cap and stop paginating once it is reached. A page can
@@ -13376,6 +13466,30 @@ impl S3Provider {
         }
 
         Ok((all_entries, truncated))
+    }
+}
+
+/// Drop from the rows already listed the ones a new page starts with again.
+/// S3 starts a page after the last key of the previous one. The Storj gateway
+/// starts it at that key, so the last row of every page came back a second
+/// time (measured on 2026-12-28). The later row stays: it is what the server
+/// said last, and a folder rename decides on it whether an original may go.
+/// Files and folders are compared apart, because a page lists them in two
+/// groups and either can hold its last key. Only the last row of the previous
+/// page, which starts at `last_page`, and the first of the new one can be that
+/// key: FileLu keeps two files of one name, and both are listed.
+fn drop_repeated_rows(listed: &mut Vec<RemoteEntry>, last_page: usize, page: &[RemoteEntry]) {
+    for is_dir in [false, true] {
+        let last = listed[last_page..]
+            .iter()
+            .rposition(|entry| entry.is_dir == is_dir);
+        if let Some(last) = last.map(|at| at + last_page) {
+            let path = &listed[last].path;
+            let first = page.iter().find(|entry| entry.is_dir == is_dir);
+            if first.is_some_and(|entry| entry.path == *path) {
+                listed.remove(last);
+            }
+        }
     }
 }
 
@@ -21128,6 +21242,119 @@ mod tests {
         provider.connected = true;
         provider.force_dosya = dosya;
         (provider, bucket, log)
+    }
+
+    /// A bucket of 1,205 files and 1,205 folders whose pages start after the
+    /// key the token names, as S3 does, or at that key, as the Storj gateway
+    /// did on 2026-12-28.
+    async fn provider_on_paged_bucket(page_starts_at_its_token: bool) -> S3Provider {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            let url = reqwest::Url::parse(&format!("http://h{uri}")).unwrap();
+            let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            let rows: std::collections::BTreeMap<String, String> = (0..1205)
+                .flat_map(|n| {
+                    let (file, inner) = (format!("d/f{n:04}"), format!("d/g{n:04}/x"));
+                    // The pages after the first one show every object replaced.
+                    let size = 1 + usize::from(query.contains_key("continuation-token"));
+                    let content = |key: &str| {
+                        format!(
+                            "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{size}</ETag></Contents>"
+                        )
+                    };
+                    let inner = match query.contains_key("delimiter") {
+                        true => {
+                            let folder = format!("d/g{n:04}/");
+                            let row = format!(
+                                "<CommonPrefixes><Prefix>{folder}</Prefix></CommonPrefixes>"
+                            );
+                            (folder, row)
+                        }
+                        false => (inner.clone(), content(&inner)),
+                    };
+                    [(file.clone(), content(&file)), inner]
+                })
+                .collect();
+            let token = query.get("continuation-token");
+            let page: Vec<_> = rows
+                .iter()
+                .filter(|(key, _)| match token {
+                    Some(token) if page_starts_at_its_token => *key >= token,
+                    Some(token) => *key > token,
+                    None => true,
+                })
+                .take(1000)
+                .collect();
+            let last = page.last().unwrap().0;
+            let next = match last == rows.keys().last().unwrap() {
+                true => String::new(),
+                false => format!("<NextContinuationToken>{last}</NextContinuationToken>"),
+            };
+            let shown: String = page.iter().map(|(_, row)| row.as_str()).collect();
+            format!("<ListBucketResult>{shown}{next}</ListBucketResult>")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider
+    }
+
+    /// The last row of every page was listed twice on Storj. Both kinds of
+    /// gateway must give every key once.
+    #[tokio::test]
+    async fn a_page_that_repeats_the_last_key_lists_it_once() {
+        for inclusive in [true, false] {
+            let mut provider = provider_on_paged_bucket(inclusive).await;
+            let once = |what: &str, mut paths: Vec<String>, expected: usize| {
+                assert_eq!(paths.len(), expected, "{what}, inclusive {inclusive}");
+                paths.sort();
+                paths.dedup();
+                assert_eq!(paths.len(), expected, "{what} twice, inclusive {inclusive}");
+            };
+            // The first page ends at this key. Listed again, the later answer
+            // counts: a rename must not delete an object replaced meanwhile.
+            let newest = 1 + u64::from(inclusive);
+            let paths = |rows: Vec<RemoteEntry>| -> Vec<String> {
+                let last = rows.iter().find(|e| e.path == "/d/f0999").unwrap();
+                assert_eq!(last.size, newest, "inclusive {inclusive}");
+                rows.into_iter().map(|e| e.path).collect()
+            };
+            once("list", paths(provider.list("/d").await.unwrap()), 2410);
+            let (rows, cut) = provider.list_recursive_capped("/d", 5000).await.unwrap();
+            assert!(!cut);
+            once("recursive", paths(rows), 2410);
+            // The repeated row takes no room of the cap.
+            let (rows, cut) = provider.list_recursive_capped("/d", 2410).await.unwrap();
+            assert!(!cut, "inclusive {inclusive}");
+            once("capped", paths(rows), 2410);
+            once(
+                "find",
+                paths(provider.find("/d", "f*").await.unwrap()),
+                1205,
+            );
+            let keys = provider.list_tagged_keys_with_prefix("d/").await.unwrap();
+            let (_, last) = keys.iter().find(|(key, _)| key == "d/f0999").unwrap();
+            assert_eq!(last.etag, Some(newest.to_string()), "inclusive {inclusive}");
+            once("keys", keys.into_iter().map(|(key, _)| key).collect(), 2410);
+        }
+    }
+
+    /// FileLu keeps two files of one name: both rows of a page stay listed.
+    #[tokio::test]
+    async fn two_files_of_one_name_in_a_page_are_both_listed() {
+        let row = "<Contents><Key>d/same</Key><Size>1</Size></Contents>";
+        let page = format!("<ListBucketResult>{row}{row}</ListBucketResult>");
+        let app = axum::Router::new().fallback(move || async move { page });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        assert_eq!(provider.list("/d").await.unwrap().len(), 2);
+        assert_eq!(provider.find("/d", "same").await.unwrap().len(), 2);
+        let (rows, _) = provider.list_recursive_capped("/d", 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     /// Status, headers and body of an answer of a [`scripted_s3`].
@@ -31415,6 +31642,138 @@ mod tests {
     const SERVED_TIME: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
     const HELLO_MD5: &str = "5d41402abc4b2a76b9719d911017c592";
     const HULLO_MD5: &str = "54bf43965e2bbaa20c22c22ca7b4e9c7";
+
+    #[tokio::test]
+    async fn small_s3_get_without_tag_preserves_head_checks_and_replacement_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("x");
+        let local = out.to_str().unwrap();
+        let mut provider = provider_serving_content(b"hullo", &[HELLO_MD5]).await;
+        assert!(provider
+            .download_checked("/x", local, Some(5), None)
+            .await
+            .is_err());
+        assert!(!out.exists());
+        for tags in [
+            &[HELLO_MD5, HULLO_MD5][..],
+            &[
+                HELLO_MD5,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ][..],
+        ] {
+            let mut provider = provider_serving_content(b"hullo", tags).await;
+            provider
+                .download_checked("/x", local, Some(5), None)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"hullo");
+            assert_eq!(
+                provider.take_download_time(false).as_deref(),
+                Some(SERVED_TIME)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn small_s3_get_checks_before_publish_without_a_preflight() {
+        use std::sync::{Arc, Mutex};
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let log = methods.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(req.method().to_string());
+                    let mut reply = axum::response::Response::builder();
+                    let path = req.uri().path();
+                    if req.method() == axum::http::Method::HEAD {
+                        if path.ends_with("/changed") {
+                            return reply
+                                .header("etag", format!("\"{HULLO_MD5}\""))
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        if ["/weak", "/empty"].iter().any(|key| path.ends_with(key)) {
+                            return reply
+                                .header("etag", format!("\"{HELLO_MD5}\""))
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        return reply.status(403).body(axum::body::Body::empty()).unwrap();
+                    }
+                    if path.ends_with("/kms") {
+                        reply = reply.header("x-amz-server-side-encryption", "aws:kms");
+                    }
+                    if path.ends_with("/ssec") {
+                        reply = reply
+                            .header("x-amz-server-side-encryption-customer-algorithm", "AES256");
+                    }
+                    let tag = if path.ends_with("/multi") {
+                        format!("{HELLO_MD5}-2")
+                    } else {
+                        HELLO_MD5.to_string()
+                    };
+                    let bytes = if path.ends_with("/good") {
+                        "hello"
+                    } else {
+                        "hullo"
+                    };
+                    let tag = match path.rsplit('/').next() {
+                        Some("weak") => format!("W/\"{HELLO_MD5}\""),
+                        Some("empty") => "\"\"".to_string(),
+                        _ => format!("\"{tag}\""),
+                    };
+                    reply
+                        .header("etag", tag)
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("x");
+        let local = out.to_str().unwrap();
+        std::fs::write(&out, b"old").unwrap();
+        let err = provider
+            .download_checked("/bad", local, Some(5), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(HELLO_MD5));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD"]);
+        // A weak or empty tag says nothing about the bytes: HEAD is asked.
+        for key in ["/weak", "/empty"] {
+            methods.lock().unwrap().clear();
+            let refused = provider.download_checked(key, local, Some(5), None).await;
+            assert!(refused.unwrap_err().to_string().contains(HELLO_MD5));
+            assert_eq!(std::fs::read(&out).unwrap(), b"old");
+            assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD", "GET", "HEAD"]);
+        }
+        methods.lock().unwrap().clear();
+        provider
+            .download_checked("/changed", local, Some(5), None)
+            .await
+            .unwrap();
+        assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD", "GET"]);
+        assert_eq!(std::fs::read(&out).unwrap(), b"hullo");
+        for key in ["/good", "/multi", "/kms", "/ssec"] {
+            methods.lock().unwrap().clear();
+            provider
+                .download_checked(key, local, Some(5), None)
+                .await
+                .unwrap();
+            assert_eq!(*methods.lock().unwrap(), ["GET"]);
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                if key == "/good" { b"hello" } else { b"hullo" }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_download_that_differs_from_the_published_hash_is_not_kept() {
