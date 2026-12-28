@@ -167,7 +167,7 @@ def run_with_retry(cmd, max_retries=3):
 aeroftp-cli ls --profile "Server" /data/ | grep "\.csv"
 
 # GOOD - use JSON
-aeroftp-cli ls --profile "Server" /data/ --json 2>/dev/null | jq '.[] | select(.name | endswith(".csv"))'
+aeroftp-cli ls --profile "Server" /data/ --json 2>/dev/null | jq '.entries[] | select(.name | endswith(".csv"))'
 ```
 
 ### DO NOT: Chain Shell Commands via shell_execute
@@ -269,9 +269,9 @@ The MCP server communicates via JSON-RPC 2.0 over stdin/stdout. It is multi-serv
 
 | Category | Limit | Examples |
 |----------|-------|----------|
-| ReadOnly | 1200/min | `aeroftp_list_files`, `aeroftp_read_file`, `aeroftp_file_info`, `aeroftp_search_files`, `aeroftp_storage_quota`, `aeroftp_list_servers`, `aeroftp_check_tree`, `aeroftp_agent_connect`, `aeroftp_mcp_info`, `aeroftp_head`, `aeroftp_tail`, `aeroftp_tree`, `aeroftp_hashsum`, `aeroftp_sync_doctor`, `aeroftp_reconcile`, `aeroftp_dedupe`, `aeroftp_benchmark`, `aeroftp_debug_snapshot`, `aeroftp_debug_run_test`, `aeroftp_correct_verify` |
+| ReadOnly | 1200/min | `aeroftp_list_files`, `aeroftp_read_file`, `aeroftp_file_info`, `aeroftp_search_files`, `aeroftp_storage_quota`, `aeroftp_list_servers`, `aeroftp_check_tree`, `aeroftp_agent_connect`, `aeroftp_mcp_info`, `aeroftp_head`, `aeroftp_tail`, `aeroftp_tree`, `aeroftp_hashsum`, `aeroftp_sync_doctor`, `aeroftp_reconcile`, `aeroftp_benchmark`, `aeroftp_debug_snapshot`, `aeroftp_debug_run_test`, `aeroftp_correct_verify` |
 | Mutative | 400/min | `aeroftp_upload_file`, `aeroftp_upload_many`, `aeroftp_create_directory`, `aeroftp_rename`, `aeroftp_edit`, `aeroftp_download_file`, `aeroftp_sync_tree`, `aeroftp_close_connection`, `aeroftp_transfer`, `aeroftp_transfer_tree`, `aeroftp_touch`, `aeroftp_speed`, `aeroftp_correct_gen`, `aeroftp_correct_repair` |
-| Destructive | 100/min | `aeroftp_delete`, `aeroftp_delete_many`, `aeroftp_cleanup` |
+| Destructive | 100/min | `aeroftp_delete`, `aeroftp_delete_many`, `aeroftp_cleanup`, `aeroftp_dedupe`, `server_exec` |
 
 ### Available Tools (40 primary tools, 38 compatibility aliases)
 
@@ -286,7 +286,7 @@ The MCP server exposes 78 names: 40 primary tools (39 `aeroftp_*` names plus `se
 | `aeroftp_mcp_info` | ReadOnly | MCP process diagnostics (started_at, uptime_secs, protocol coverage) |
 | `aeroftp_profile_auth` | Mutative | Authorize a saved profile: configure, begin, finish, status or cancel; supports provider-specific OAuth, GitHub Device Flow/App credentials, and vault-held auth state |
 | `aeroftp_transfer_stats` | ReadOnly | Most recent DAG engine transfer statistics; reports unavailable if no transfer has run |
-| `server_exec` | ReadOnly | Read-only compatibility operations `ls`, `cat`, `stat`, `find`, `df`; use dedicated tools for mutations |
+| `server_exec` | Destructive | Read-only compatibility operations `ls`, `cat`, `stat`, `find`, `df` (rate-limited as Destructive because its core danger level is High); use dedicated tools for mutations |
 | `aeroftp_list_files` | ReadOnly | List files in a remote directory (glob, `name_contains`, `recursive`, `limit`) |
 | `aeroftp_read_file` | ReadOnly | Read a bounded remote text preview; inspect the schema for the current preview and truncation controls |
 | `aeroftp_file_info` | ReadOnly | Stat a remote file or directory (size, mtime, type, hash where supported) |
@@ -298,7 +298,7 @@ The MCP server exposes 78 names: 40 primary tools (39 `aeroftp_*` names plus `se
 | `aeroftp_check_tree` | ReadOnly | Compare local vs remote tree with two-sided checksum, per-group caps (`max_match`, `max_differ`, `max_missing_local`, `max_missing_remote`), `omit_match`, `compare_method` flag per entry |
 | `aeroftp_sync_doctor` | ReadOnly | Preflight risk summary with `suggested_next_command` (lighter than `sync_tree dry_run`) |
 | `aeroftp_reconcile` | ReadOnly | Categorized diff with `elapsed_secs` + `suggested_next_command`; default size, optional BLAKE3 through capped remote download, distinct from `check_tree` SHA-256/size fallback |
-| `aeroftp_dedupe` | ReadOnly | SHA-256 duplicate detection grouped per size: modes `newest` / `oldest` / `largest` / `smallest` / `list`, dry-run by default |
+| `aeroftp_dedupe` | Destructive | SHA-256 duplicate detection grouped per size: modes `newest` / `oldest` / `largest` / `smallest` / `list`, dry-run by default (rate-limited as Destructive because its core danger level is High) |
 | `aeroftp_upload_file` | Mutative | Upload one local file (`create_parents`, `no_clobber`) |
 | `aeroftp_upload_many` | Mutative | Batch upload from an `items: []` array of objects with `local_path` and `remote_path` |
 | `aeroftp_download_file` | Mutative | Download one remote file with progress stream |

@@ -408,4 +408,4 @@ const { t, language, setLanguage } = useI18n();
 ---
 
 **Maintainer**: axpnet
-**Last Updated**: 2026-10-26
+**Last Updated**: 2026-12-28

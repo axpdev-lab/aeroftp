@@ -45,7 +45,7 @@ Never push `main` and the tag in one command: macOS builds but does not publish 
 
 | # | File | What to update |
 |---|------|----------------|
-| 10 | `SECURITY.md` | Supported Versions table when a new minor line opens (the footer uses the series form `*AeroFTP v4.2.x*` and needs no per-release bump) |
+| 10 | `SECURITY.md` | Supported Versions table when a new minor line opens (the footer uses the series form `*AeroFTP v4.3.x*` and needs no per-release bump) |
 | 11 | `AGENTS.md` | Footer stamp `*AeroFTP CLI vX.Y.Z - ...*` when the CLI surface changed |
 
 Also sweep `docs/PROTOCOL-FEATURES.md` and the relevant feature guide (`docs/CLI-GUIDE.md`, `docs/PROVIDERS.md`, etc.) when the release adds or changes user-visible behavior, and confirm `CHANGELOG.md` and `app.aeroftp.AeroFTP.metainfo.xml` describe the same set of changes.
@@ -180,7 +180,7 @@ The pipeline runs automatically when a tag matching `v*` is pushed.
 |----------|--------|-----------|
 | Linux | `ubuntu-22.04` (snap on `ubuntu-24.04`) | `.deb`, `.rpm`, `.AppImage`, `.snap` |
 | Windows | `windows-latest` | `.msi`, `.exe` (NSIS), portable `.zip` |
-| macOS | `macos-14` | `.dmg` (Apple Silicon + Intel, two builds) |
+| macOS | `macos-15` | `.dmg` (Apple Silicon + Intel, two builds) |
 
 ### Distribution
 

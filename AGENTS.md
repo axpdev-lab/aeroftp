@@ -1,6 +1,6 @@
 # AeroFTP CLI and GUI - Agent Integration Guide
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-28_
 
 > This file is for AI coding agents (Claude Code, Cursor, Codex, Devin, OpenClaw).
 > It describes CLI operations and available in-app GUI control without exposing saved credentials.
@@ -203,7 +203,7 @@ Read `cryptOverlay` before writing to a path: on a bound profile the CLI decrypt
 
 | Command | Usage | Description |
 |---------|-------|-------------|
-| `mount` | `aeroftp-cli --profile NAME mount /mnt/point` | Mount remote as local FUSE filesystem |
+| `mount` | `aeroftp-cli --profile NAME mount /mnt/point` | Mount remote as a local filesystem (FUSE on Linux/macOS, WebDAV drive on Windows) |
 | `ncdu` | `aeroftp-cli --profile NAME ncdu / [--json]` | Interactive disk usage explorer |
 | `serve http` | `aeroftp-cli --profile NAME serve http` | Expose remote as HTTP server |
 | `serve webdav` | `aeroftp-cli --profile NAME serve webdav` | Expose remote as WebDAV server |
@@ -367,7 +367,7 @@ External AI agents can invoke AeroAgent as a subprocess to perform AI-driven mul
 aeroftp-cli ai-models --json
 ```
 
-The output includes provider name, active model, and source (`vault`, `env`, or `vault+env`). API keys are never included.
+The output includes provider name, the saved default model (empty when none is saved), and source (`vault`, `env`, `vault+env`, or `local` for keyless Ollama). API keys are never included.
 
 ### Agent One-Shot Mode
 
@@ -382,7 +382,7 @@ If `--provider` is omitted, the CLI auto-detects from environment variables or v
 
 ### Server Operations via Agent
 
-The agent has two tools for vault-backed server operations:
+The CLI agent has 11 vault-backed server tools: `server_list_saved`, nine dedicated `remote_*` tools (`remote_list`, `remote_read`, `remote_info`, `remote_search`, `remote_upload`, `remote_download`, `remote_mkdir`, `remote_delete`, `remote_rename`) and `server_exec`. The two general tools are:
 
 **`server_list_saved`** - Lists all saved server profiles (names, protocols, hosts). No credentials exposed.
 
@@ -472,8 +472,8 @@ Full orchestration documentation with a verified field test report: **[Agent Orc
 
 Starting with v4.0.0 AeroFTP has a shared, provider-agnostic DAG core and several production runners. Do not infer the runtime path from a builder or a capability flag alone; check the command path and provider binding.
 
-- **Single-file `get` / `put`** normally reach the shaped-file runner. The router's table (`transfer_router/hints.rs`) sends plain WebDAV and Nextcloud downloads to the provider-direct path instead, and `--transfer-engine dag|legacy` (default from `AEROFTP_TRANSFER_ENGINE`, the only override channel for the GUI) forces one engine for plain single-file transfers; completed SFTP delta transfers, resumes (`--partial`, a partial `.aerotmp`), the desktop app's segmented downloads, batch and sync keep their own paths. The multipart lifecycle is real. Independent wire-level part workers are currently present for S3, Backblaze B2, Azure Blob, Nextcloud chunked v2, Dropbox, Box, Filen, Drime and Uploadcare; other providers can serialize their provider calls behind a shared session even when their graph contains multiple part nodes.
-- **Batch** reaches `execute_batch_dag` and **non-dry-run sync** reaches `execute_sync_dag`; both stream per-file subgraphs through a bounded frontier, shaped from the provider's runtime capabilities. Providers with a clone or session pool (S3, Backblaze B2, Azure Blob, WebDAV, SFTP, FTP, Dropbox, Box, Filen, Drime and Uploadcare) run files in parallel up to their live session ceiling; single-session providers, a failed clone probe and every delta request stay serial. Sync scans and plans before the graph runs, and dry-run stays on the planning path.
+- **Single-file `get` / `put`** normally reach the shaped-file runner. The router's table (`transfer_router/hints.rs`) sends plain WebDAV and Nextcloud downloads to the provider-direct path instead, and `--transfer-engine dag|legacy` (default from `AEROFTP_TRANSFER_ENGINE`, the only override channel for the GUI) forces one engine for plain single-file transfers; completed SFTP delta transfers, resumes (`--partial`, a partial `.aerotmp`), the desktop app's segmented downloads, batch and sync keep their own paths. The multipart lifecycle is real. Independent wire-level part workers are currently present for S3, Backblaze B2, Azure Blob, Nextcloud chunked v2, kDrive chunked uploads above 64 MiB, Dropbox, Box, Filen, Drime and Uploadcare; other providers can serialize their provider calls behind a shared session even when their graph contains multiple part nodes.
+- **Batch** reaches `execute_batch_dag` and **non-dry-run sync** reaches `execute_sync_dag`; both stream per-file subgraphs through a bounded frontier, shaped from the provider's runtime capabilities. Providers with a clone or session pool (S3, Backblaze B2, Azure Blob, WebDAV, SFTP, FTP, Dropbox, Box, Filen, Drime, Uploadcare, kDrive, Dosya native, Twake Drive, native Proton Drive and SCP on servers that support range reads) run files in parallel up to their live session ceiling; single-session providers, a failed clone probe and every delta request stay serial. Sync scans and plans before the graph runs, and dry-run stays on the planning path.
 - **Server-side copy** in the GUI, CLI `cp` and the CLI WebDAV `COPY` handler runs `execute_copy_dag`, a `shaped_copy` graph: one `ServerSideCopy` node, or a download then upload when the provider rejects the native copy with a recoverable error. A native provider copy moves no payload bytes through the client.
 - **Segmented download** runs on the `shaped_ranges` graph, the only production range scheduler; there is no environment switch. Files at or above `--multi-thread-cutoff` (default `250M`) use `--multi-thread-streams` range streams (default 4) where the provider supports them; smaller files and other providers use one stream.
 
@@ -497,7 +497,7 @@ Saved profiles cover both direct-auth and browser-authorized providers.
 
 ---
 
-*AeroFTP CLI v4.2.x - [github.com/axpdev-lab/aeroftp](https://github.com/axpdev-lab/aeroftp)*
+*AeroFTP CLI v4.3.x - [github.com/axpdev-lab/aeroftp](https://github.com/axpdev-lab/aeroftp)*
 
 AeroTools snapshots contain only `open`, `visible_panels` (fixed `editor`, `terminal`, `agent`, `security` names) and `protected`. No editor text, terminal output, shell command, chat content or Security Tools data is exposed. `tools_open` ensures visibility without hiding or unmounting another panel; a full responsive layout returns `blocked`. Opening a terminal panel creates no terminal tab or process. A staged Security Tools panel blocks agent workspace open/close so its state is not discarded. Owned Settings or any unrelated modal must be closed by its authorized owner before workspace control.
 

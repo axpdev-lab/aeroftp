@@ -249,12 +249,13 @@ aeroftp-cli sync /mnt/archive ./photos /2026 --direction upload
 
 ### Password Handling
 
-Passwords can be provided in several ways (in order of preference):
+Passwords can be provided in several ways (in order of preference, first match wins):
 
-1. **stdin** (most secure): `echo "password" | aeroftp --password-stdin connect sftp://user@host`
-2. **Environment variable**: `AEROFTP_TOKEN=mytoken aeroftp-cli connect jottacloud://user@host`
-3. **Interactive prompt**: If no password is provided, the CLI prompts on TTY
+1. **`--token` flag** (or `AEROFTP_TOKEN` environment variable)
+2. **stdin**: `echo "password" | aeroftp --password-stdin connect sftp://user@host`
+3. **Environment variable**: the scheme variable (`FTP_PASSWORD`, `SFTP_PASSWORD`, `WEBDAV_PASSWORD`, ...), then `AEROFTP_PASSWORD`
 4. **URL** (least secure): `sftp://user:password@host` - a warning is displayed
+5. **Interactive prompt**: on a TTY when no other source provides a password
 
 > **Security**: stdin passwords are limited to 4 KB. A warning is shown when passwords appear in URLs.
 
@@ -457,11 +458,11 @@ aeroftp-cli lsjson --profile "My S3" /backups -R --files-only --no-mimetype | jq
 # A single object describing the path itself
 aeroftp-cli lsjson --profile "My S3" /backups/report.pdf --stat
 
-# Opt-in per-file hashes (downloads each file to digest it)
+# Opt-in per-file hashes (server-side digests only, never downloads)
 aeroftp-cli lsjson --profile "My S3" /backups --hash --hash-type md5
 ```
 
-Emits a pretty-printed JSON **array** to stdout with a stable, machine-parsable record schema, so scripts and CI can depend on the field names. The output is always JSON regardless of the global `--json`/text flag; an empty listing is `[]`. Records are sorted by `Path` for reproducible diffs.
+Emits a pretty-printed JSON **array** to stdout with a stable, machine-parsable record schema, so scripts and CI can depend on the field names (with `--ndjson`, unsorted newline-delimited JSON objects instead of one array). The output is JSON regardless of the global `--json`/text flag; an empty listing is `[]`. Records are sorted by `Path` for reproducible diffs unless `--ndjson` is given.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -473,7 +474,7 @@ Emits a pretty-printed JSON **array** to stdout with a stable, machine-parsable 
 | `IsDir` | bool | Whether the entry is a directory. |
 | `Hashes` | object | Only with `--hash`: `{ "<algo>": "<hex>" }`, server-side only (never downloads). Omitted for directories and when the backend does not expose the requested digest cheaply. |
 
-Flags: `-R`/`--recursive`, `--files-only`, `--dirs-only` (mutually exclusive with `--files-only`), `--stat` (single object for the path itself, not its contents), `--no-modtime`, `--no-mimetype`, `--hash`, `--hash-type <md5|sha1|sha256|sha512|blake3>` (default `sha256`). The global `--max-depth` caps recursion. `--hash` is server-side only: it reports a digest the backend already exposes (S3/MinIO/R2 ETag `md5`, B2 `contentSha1`, pCloud, SFTP `sha256sum` over an exec channel) without ever downloading the file. It is off by default; the `Hashes` field is omitted for directories and for any file whose backend does not provide the requested digest cheaply (it never falls back to downloading). Exit code `0` on success, `2` on a missing path. Same path and `--profile` rules as `ls`.
+Flags: `-R`/`--recursive`, `--files-only`, `--dirs-only` (mutually exclusive with `--files-only`), `--stat` (single object for the path itself, not its contents), `--no-modtime`, `--no-mimetype`, `--hash`, `--hash-type <md5|sha1|sha256|sha512|blake3|quickxor|dropbox>` (default `sha256`), `--ndjson` (emits unsorted NDJSON objects instead of one sorted JSON array, incompatible with `--stat`). The global `--max-depth` caps recursion. `--hash` is server-side only: it reports a digest the backend already exposes (S3/MinIO/R2 ETag `md5`, B2 `contentSha1`, pCloud, SFTP `sha256sum` over an exec channel) without ever downloading the file. It is off by default; the `Hashes` field is omitted for directories and for any file whose backend does not provide the requested digest cheaply (it never falls back to downloading). Exit code `0` on success, `2` on a missing path. Same path and `--profile` rules as `ls`.
 
 ### archive - Plaintext `.aerozip` Archives
 
@@ -666,7 +667,7 @@ aeroftp-cli mv sftp://user@host /var/www/old-name.txt /var/www/new-name.txt
 aeroftp-cli cp --profile "server" /var/www/app.js /var/www/app.backup.js
 ```
 
-Copies a remote file or object on the server side when the provider supports it. Returns exit code 7 when server-side copy is unavailable for that provider.
+Copies a remote file, object or folder on the server side when supported, falling back to download then upload (file by file for folders) when native copy is unavailable or rejected recoverably. A successful copy or fallback exits 0.
 
 ### link - Create Share Link
 
@@ -773,7 +774,7 @@ aeroftp-cli head sftp://user@host /var/log/app.log -n 5
 aeroftp-cli head --profile "server" /path/file.txt -n 3 --json
 ```
 
-Prints the first N lines of a remote text file. Default: 20 lines. Files larger than 256 MB are rejected. Binary files return exit code 5.
+Prints the first N lines of a remote text file. Default: 20 lines. Files larger than 500 MiB are rejected with exit code 4 (`TransferFailed`). Binary files return exit code 5 in line mode (`--bytes N` reads raw bytes, base64 in JSON when not valid UTF-8).
 
 ### tail - Last N Lines
 
@@ -815,9 +816,9 @@ aeroftp-cli hashsum --profile "server" -a blake3 /path/file.dat
 aeroftp-cli hashsum --profile "server" -a sha256 /file.txt --json
 ```
 
-Supported algorithms: `md5`, `sha1`, `sha256`, `sha512`, `blake3`. Output format matches standard `sha256sum` format: `<hash>  <path>`.
+Supported algorithms: `md5`, `sha1`, `sha256`, `sha512`, `blake3`, plus the server-only `quickxor` (OneDrive) and `dropbox` (Dropbox content hash). Output format matches standard `sha256sum` format: `<hash>  <path>`.
 
-When the backend can supply the requested digest without transferring the file, `hashsum` takes a server-side fast-path and never downloads it: S3/MinIO/R2 `md5` from the object ETag, Backblaze B2 `sha1` from `contentSha1`, pCloud via its checksum API, Google Drive / OneDrive / Box / Dropbox from their listing metadata, SFTP by running `sha256sum` on the server over an exec channel, ownCloud/Nextcloud WebDAV from the `oc:checksums` property, and FTP/FTPS when the server advertises `HASH`/`XSHA256`/`XMD5`/`XCRC` in `FEAT`. `sha512`/`blake3`, multipart/SSE S3 objects, and any backend without a cheap digest fall back to download-and-digest automatically (same result, just slower). A backend that reads parts of a file is hashed as the bytes arrive, with nothing written to disk; one that can open connections of its own (SFTP, FTP, S3, B2, WebDAV, Azure) reads a large file over up to 4 of them, and a read that stalls resumes where it stopped. Any other backend downloads the file into the AeroFTP cache folder first, never the temporary folder (often a RAM-backed tmpfs), and the command fails before the transfer if that disk lacks room.
+When the backend can supply the requested digest without transferring the file, `hashsum` takes a server-side fast-path and never downloads it: S3/MinIO/R2 `md5` from the object ETag, Backblaze B2 `sha1` from `contentSha1`, pCloud via its checksum API, Google Drive / OneDrive / Box / Dropbox from their listing metadata, SFTP by running `sha256sum` on the server over an exec channel, ownCloud/Nextcloud WebDAV from the `oc:checksums` property, and FTP/FTPS when the server advertises `HASH`/`XSHA256`/`XMD5`/`XCRC` in `FEAT`. `sha512`/`blake3`, multipart/SSE S3 objects, and other backends without a cheap digest for a locally computable algorithm fall back to download-and-digest automatically (same result, just slower). `quickxor` and `dropbox` never fall back to local hashing: they exit 7 when the backend has no matching server digest, even with `--download`. A backend that reads parts of a file is hashed as the bytes arrive, with nothing written to disk; one that can open connections of its own (SFTP, FTP, S3, B2, WebDAV, Azure) reads a large file over up to 4 of them, and a read that stalls resumes where it stopped. Any other backend downloads the file into the AeroFTP cache folder first, never the temporary folder (often a RAM-backed tmpfs), and the command fails before the transfer if that disk lacks room.
 
 ### check - Verify Local/Remote Match
 
@@ -864,16 +865,16 @@ Verifies the integrity of files stored on a remote encrypted with `rclone crypt`
 
 ```bash
 # Storage quota: alert when used/total exceeds 80%
-aeroftp-cli audit storage-quota --profile-glob '*' --threshold 0.80 --json
+aeroftp-cli audit storage-quota --servers '*' --threshold 80 --json
 
 # Backup freshness: newest file under /backups must be < 7 days old
-aeroftp-cli audit backup-freshness --profile "NAS" --path /backups --max-age 7d --json
+aeroftp-cli audit backup-freshness --servers "NAS" --path /backups --max-age-hours 168 --json
 
 # File presence: confirm /www/index.html exists and is at least 1KB
-aeroftp-cli audit file-exists --profile "Production" --path /www/index.html --min-size 1024
+aeroftp-cli audit file-exists --servers "Production" --path /www/index.html --min-size 1024
 ```
 
-Predefined audit checks that run deterministic, parallel inspections across one or more saved profiles selected by glob. Designed for monitoring pipelines and on-demand spot-checks. Exit codes signal severity: `0` ok, `1` warning (e.g. quota close to threshold), `2` critical (threshold exceeded, file missing), `5` invalid usage. Output is JSON or markdown. Use `aeroftp-cli audit help` to list every check; new checks are added incrementally.
+Predefined audit checks that run deterministic, parallel inspections across one or more saved profiles selected by the `--servers` glob (default `all`). Designed for monitoring pipelines and on-demand spot-checks. Exit codes: `0` ok (also with `--exit-code`), `1` at least one warning (quota over threshold, backup older than max age, file below min size), `2` at least one critical result (file missing) or error result (connection/query failure, unsupported quota or timeout). Invalid audit parameter values exit `3` (clap parsing errors, such as an unknown flag or a missing required argument, exit `2`). Output is JSON by default or markdown with `--markdown`. Use `aeroftp-cli audit help` to list every check; new checks are added incrementally.
 
 ### about - Server Info & Storage Quota
 
@@ -1238,7 +1239,7 @@ aeroftp-cli --profile "NAS" mount /mnt/nas --cache-ttl 60
 aeroftp-cli --profile "server" mount Z:
 ```
 
-Supported operations: ls, cat, cp, vim, grep, mkdir, rm, touch, mv, df. All file managers (Nautilus, Dolphin, Explorer) can browse the mount natively.
+On Linux and macOS (FUSE), supported operations include ls, cat, cp, vim, grep, mkdir, rm, touch, mv and df, and file managers such as Nautilus and Dolphin can browse the mount natively. On Windows the WebDAV bridge mounts a network drive browsable in Explorer: `--read-only` refuses all changing requests, and copying a new file to such a drive still fails with an error and leaves an empty file behind.
 
 - **Linux/macOS**: FUSE (requires libfuse3-dev on Linux, macFUSE on macOS)
 - **Windows**: WebDAV bridge mapped as network drive (zero extra software)
@@ -1369,7 +1370,7 @@ AEROFTP_CRYPT_PASSWORD=MySecret aeroftp-cli --profile "S3" crypt get secret.pdf 
 AEROFTP_CRYPT_PASSWORD=MySecret aeroftp-cli --profile "S3" crypt get photos _ /encrypted . -r
 ```
 
-`crypt init` refuses to run when an overlay config (`.aerocrypt.tsv`, or the legacy `.aeroftp-crypt.json`) already exists at the target, because re-init rotates the salt and would permanently orphan every file already encrypted under the old overlay. It exits with code 9 ("already exists") and prints a hint. Pass `--force` to overwrite intentionally (DESTRUCTIVE).
+By default `crypt init` is headerless: it requires a saved `--profile` (exit code 5 when omitted), stores the overlay config in the local vault for that profile and exits with code 9 if a config already exists there, because re-init rotates the salt and would permanently orphan every file already encrypted under the old overlay. With `--with-header` it writes the remote `.aerocrypt.tsv` marker and exits with code 9 if that marker exists; if it cannot verify the marker absent it refuses without writing (exit code from the probe error). Pass `--force` to overwrite intentionally (DESTRUCTIVE).
 
 Encryption: new overlays are written as **AECR v3**. Content is AES-256-GCM-SIV (RFC 8452, 64KB blocks) under a per-file random data key wrapped with AES-256-KW (RFC 3394); filenames are encrypted with AES-256-SIV; the master key is derived with Argon2id (128 MiB / t=4 / p=4) and subkeys via HKDF-SHA256. Each content block binds its index and the total block count (length-binding), and the overlay config carries a key-bound HKDF-SHA256 MAC so its parameters cannot be tampered with. Legacy overlays (v2 GCM-SIV, v1 plain AES-256-GCM) stay readable but are never written. The cloud provider never sees file names or content.
 
@@ -1545,7 +1546,7 @@ aeroftp-cli extract backup.zip ./restored
 aeroftp-cli extract secret.7z ./out -p "secret"
 ```
 
-Local-only archive operations (no connection). Supported formats: `zip`, `7z`, `tar`, `tar.gz` (alias `tgz`), `tar.xz` (alias `txz`), `tar.bz2` (alias `tbz2`), and `rar` (extract only). The format is inferred from the file extension unless `--archive-format` is given. Only `zip` and `7z` accept an AES-256 `--password`; the tar family is unencrypted. `--level`/`-l` (0-9, default 5 = 7-Zip "Normal"; 0 = store) applies to zip, 7z, and the tar.gz/tar.xz/tar.bz2 families; for 7z it maps onto the LZMA2 preset. The 7-Zip canonical presets are 1 Fastest, 3 Fast, 5 Normal, 7 Maximum, 9 Ultra. `extract` honors `--subfolder` to unpack into a directory named after the archive.
+Local-only archive operations (no connection). Supported formats: `zip`, `7z`, `tar`, `tar.gz` (alias `tgz`), `tar.xz` (alias `txz`), `tar.bz2` (alias `tbz2`, also inferred from `.tbz`), the single-file codecs `gz` (alias `gzip`), `xz` and `bz2` (alias `bzip2`) (compress and extract; `compress` takes one input file for them), and `rar` (extract only). The format is inferred from the file extension unless `--archive-format` is given. Only `zip` and `7z` accept an AES-256 `--password`; the tar family is unencrypted. `--level`/`-l` (0-9, default 5 = 7-Zip "Normal"; 0 = store) applies to zip, 7z, and the tar.gz/tar.xz/tar.bz2 families; for 7z it maps onto the LZMA2 preset. The 7-Zip canonical presets are 1 Fastest, 3 Fast, 5 Normal, 7 Maximum, 9 Ultra. `extract` honors `--subfolder` to unpack into a directory named after the archive.
 
 > **ZIP store-if-larger**: when deflate would not shrink a given file (already-compressed payloads such as JPEG, MP4, or zip), `compress` stores that ZIP entry uncompressed instead of inflating it. This is a per-entry decision inside the ZIP container and does not change the framing of the tar.gz / tar.xz / tar.bz2 formats.
 
@@ -1641,11 +1642,11 @@ aeroftp-cli --json aerorsync mode get
 | `classic` | Always use the classic `rsync -e ssh` subprocess path (Unix only). Use when troubleshooting native protocol regressions. |
 | `native` | Always use the native russh path; refuse the classic fallback. Use to enforce the cross-OS path on Windows or to validate native-only regressions in CI. |
 
-The mode is process-global (persisted in `~/.config/aeroftp/native-rsync.toml`) so a `set` here is immediately picked up by the GUI on its next launch and by every subsequent CLI invocation.
+The mode is process-global (persisted in `native_rsync.toml` under the AeroFTP data directory, `~/.config/aeroftp/native_rsync.toml` for a Linux release install) so a `set` here is immediately picked up by the GUI on its next launch and by every subsequent CLI invocation.
 
 #### `aerorsync probe`: live test of the russh password transport
 
-Z.4.5 R1 dispatch step (2026-05-14): smoke-test that an SSH endpoint accepts the AeroFTP russh password authentication and runs the requested remote command. Useful to validate an `rsync.<provider>.com:2222` endpoint **before** committing to a full profile. Does NOT consult the vault; credentials are passed explicitly so the probe is a pure diagnostics tool.
+Z.4.5 R1 dispatch step (2026-05-14): smoke-test that an SSH endpoint accepts the AeroFTP russh password authentication and runs the requested remote command. Useful to validate an `rsync.<provider>.com:2222` endpoint **before** committing to a full profile. Without `--profile-rsync` it does not consult the vault and credentials are passed explicitly. With `--profile-rsync` it reads host, port, user and saved password from a saved profile in the vault (explicit host, user or non-default port arguments override the profile).
 
 ```bash
 # Probe the password fixture (tests/fixtures/sftp-rsync/docker-compose.password.yml)
@@ -1676,8 +1677,9 @@ aeroftp-cli --json aerorsync probe 127.0.0.1 testuser \
 **Password sources** (resolution order, first match wins):
 
 1. `--password-env <VAR>` reads from the named environment variable
-2. `--password-stdin` reads one line from stdin (`echo "pass" | aeroftp-cli aerorsync probe ... --password-stdin`)
-3. Interactive `rpassword` prompt on stderr (when stdin is a TTY)
+2. `--password-stdin` reads one line from stdin (`echo "pass" | aeroftp-cli aerorsync probe ... --password-stdin`); passing both flags exits 5
+3. With `--profile-rsync`, the saved password from the profile's vault entry (when present and non-empty)
+4. Interactive `rpassword` prompt
 
 The password is **never** echoed, **never** logged, **never** included in error messages. The remote banner IS printed on success: it is public information from the server.
 
@@ -1691,7 +1693,7 @@ The password is **never** echoed, **never** logged, **never** included in error 
 | 4 | Endpoint reachable + auth OK, but the remote command exited non-zero (e.g. `rsync` not installed on the server) |
 | 5 | Configuration error (missing password env var, empty password, invalid mode, conflicting flags) |
 | 6 | SSH transport failure: connection refused, timeout, or password rejected by server |
-| 7 | `aerorsync` cargo feature is not compiled in this binary |
+| 7 | `aerorsync` cargo feature is not compiled in this binary, or remote exec transport failed after connecting |
 
 **Build requirement**: the probe requires the binary to be compiled with `--features aerorsync`. The release `.deb`/`.rpm`/`.AppImage` bundles ship with the feature on by default; a custom build that omits it surfaces exit 7 with a clear message.
 
@@ -1729,12 +1731,12 @@ Benchmarks two or more servers in parallel and emits a ranked comparison table w
 ### benchmark - Community Benchmark Suite
 
 ```bash
-# Default level (light): a few representative ops
+# Default level (quick, ~30s)
 aeroftp-cli benchmark --profile "server"
 
-# Heavier levels stress more operations
-aeroftp-cli benchmark --profile "server" medium
-aeroftp-cli benchmark --profile "server" heavy
+# Heavier levels stress more operations (valid levels: quick, standard, deep, custom)
+aeroftp-cli benchmark --profile "server" standard
+aeroftp-cli benchmark --profile "server" deep
 
 # JSON for scripts / community submission
 aeroftp-cli benchmark --profile "server" --json
@@ -1747,14 +1749,14 @@ Runs a deterministic benchmark across upload, download, list, and stat operation
 The single-file size sweep measures raw throughput on one large transfer. A *many small files* workload measures something different and complementary: per-file overhead (connection handshake, request signing, metadata round-trips), which is where S3 typically pulls ahead of WebDAV and FTP. This is a **separate axis** and is never averaged into the single-file numbers.
 
 ```bash
-# 1000 files of 64 KB each, alongside the default size sweep
+# 1000 files of 64 KB each (replaces the default size sweep unless --sizes is given)
 aeroftp-cli benchmark --profile "server" --file-count 1000
 
 # Tune the per-file size (e.g. 4 KB to stress metadata cost)
 aeroftp-cli benchmark --profile "server" --file-count 5000 --file-size 4K --json
 ```
 
-When `--file-count N` is set (`--file-size` defaults to `64K`), the run adds five dedicated operations: **`upload-all`**, **`list-dir`** (one listing of the N-file directory), **`stat-all`**, **`download-all`**, and **`delete-all`**. Each reports **`files_per_second`** and a per-file latency distribution (`latency_ms`, whose p50 is the mean per-file time) alongside raw `throughput_mbps` for the transfer ops. The aggregate payload (`file-count` x `file-size`) is capped at 5 GiB and `--file-count` at 100000.
+When `--file-count N` is set (`--file-size` defaults to `64K`), the run executes five dedicated small-files operations (**`upload-all`**, **`list-dir`** (one listing of the N-file directory), **`stat-all`**, **`download-all`** and **`delete-all`**) instead of the single-file size sweep; pass explicit `--sizes` to run both axes together. Each reports **`files_per_second`** and a per-file latency distribution (`latency_ms` is the p50 median per-file time, not the mean) alongside raw `throughput_mbps` for the transfer ops. The aggregate payload (`file-count` x `file-size`) is capped at 5 GiB and `--file-count` at 100000.
 
 #### Selecting what to benchmark
 
@@ -1787,7 +1789,7 @@ On Proton Drive in CLI mode, whose root lists the account's sections where nothi
 
 ### import - Import Server Profiles
 
-`import` ingests server profiles from external tools and stores them in the AeroFTP encrypted vault. **15 sources** are supported: `rclone`, `winscp`, `filezilla`, `aws`, `ssh`, `mc`, `cyberduck`, `s3cmd`, `lftp`, `putty`, `mobaxterm`, `dreamweaver`, `kopia`, `duplicacy`, `restic`. Use `--json` on any subcommand for scripting; secrets are decoded from each tool's native obfuscation and re-wrapped in AES-256-GCM by the vault on commit. The three original sources (rclone, winscp, filezilla) have dedicated examples below; the other twelve share the same `aeroftp import <tool> [path]` interface (see [import (other tools)](#import-other-tools)).
+`import` scans configurations from external tools. Most sources only list what can be imported and leave the vault write to the GUI (Settings > Export/Import); `import rclone` previews by default and writes profiles and secrets to the vault only with `--apply`, and `import template` also writes with `--apply`. There are also `import aeroftp` (an alias of `profile-import`) and `import rclone-filter` (converts a filter file to `.aeroignore` on stdout). The 15 external profile tools are `rclone`, `winscp`, `filezilla`, `aws`, `ssh`, `mc`, `cyberduck`, `s3cmd`, `lftp`, `putty`, `mobaxterm`, `dreamweaver`, `kopia`, `duplicacy`, `restic`. The three original sources (rclone, winscp, filezilla) have dedicated examples below; the other twelve share the same `aeroftp import <tool> [path]` interface (see [import (other tools)](#import-other-tools)). Use `--json` on any subcommand for scripting.
 
 #### import rclone
 
@@ -1832,7 +1834,7 @@ aeroftp-cli import filezilla /path/to/sitemanager.xml
 aeroftp-cli import filezilla --json
 ```
 
-Imports sites from FileZilla's `sitemanager.xml`. Supports FTP, SFTP, FTPS (implicit and explicit), and S3. Passwords are decoded from base64 and upgraded to AES-256-GCM on commit. See the [FileZilla Bridge guide](https://docs.aeroftp.app/features/filezilla).
+Scans sites from FileZilla's `sitemanager.xml` and lists what can be imported (FTP, SFTP, FTPS implicit and explicit, and S3). It does not write them into the vault and never prints passwords. Finish the import in the GUI under Settings, Export/Import, Import from FileZilla. See the [FileZilla Bridge guide](https://docs.aeroftp.app/features/filezilla).
 
 #### import (other tools)
 
@@ -1858,7 +1860,7 @@ aeroftp-cli import s3cmd ~/.s3cfg --json       # explicit path + JSON
 | `restic` | env script (`RESTIC_REPOSITORY` + AWS env) | S3, SFTP, WebDAV | Full |
 | `duplicacy` | `preferences` (JSON) | S3, SFTP, WebDAV | Limited |
 
-> **Credentials:** *Full* = the secret is recovered and upgraded into the vault; *Limited* = only part of the secret material (host-bound or optional); *Metadata only* = connection metadata is imported but the secret stays in the OS keychain / SSH agent / an interactive prompt.
+> **Credentials:** *Full* = the secret is recovered from the config during the scan (never printed by the CLI and stored in the vault only by finishing the import in the GUI); *Limited* = only part of the secret material is recoverable (host-bound or optional); *Metadata only* = connection metadata is listed but the secret stays in the OS keychain / SSH agent / an interactive prompt.
 
 #### import rclone-filter
 
@@ -1996,9 +1998,9 @@ AEROFTP_KEYSTORE_PASSWORD=MyBackupPassword \
 
 **Password resolution chain** for both `export` and `import`: `AEROFTP_KEYSTORE_PASSWORD` env var, then `--password-stdin`, then `--password <pw>` (visible in `ps`, prints a warning), then an interactive `rpassword` prompt on stderr when stdin is a TTY. Backend enforces a minimum password length of 8 characters.
 
-**Modes**: `full` (everything), `vault-only` (server profiles + AI keys + OAuth tokens), `sqlite-only` (chat history, agent memory, file tags, vault history), `files-only` (plugins, sync snapshots).
+**Modes**: `full` (everything: vault, SQLite databases, plugins, sync snapshots and UI preferences) and `vault-only` (vault entries only, with no filesystem state).
 
-**Merge strategies on import**: `skip` (default, never overwrite existing vault entries), `overwrite` (force replace), `keep-newer` (compare timestamps). The `--skip-*` flags let you opt out of an entire section per import (vault, sqlite, files, local-storage).
+**Merge strategies on import**: `skip` (default, never overwrite existing vault entries) and `overwrite` (replace existing vault entries). The `--skip-*` flags let you opt out of an entire section per import (vault, sqlite, files, local-storage).
 
 After a successful import that touched SQLite or files, the CLI prints `requires_restart=true` on stdout and exits 0. The AeroFTP GUI must be restarted before the restored databases become visible.
 
@@ -2135,11 +2137,13 @@ printf '%s\n' "$FTP_PASSWORD" | aeroftp-cli profile-add \
 
 # Seed a structured credential (token / API key providers)
 aeroftp-cli profile-add \
-    --name "My S3" --protocol s3 \
-    --credential-json '{"accessKeyId":"AKIA...","secretAccessKey":"..."}'
+    --name "My S3" --protocol s3 --bucket my-bucket \
+    --credential-json '{"username":"AKIA...","password":"..."}'
 ```
 
-`--protocol` accepts the lowercase protocol identifier: `ftp`, `ftps`, `sftp`, `webdav`, `webdavs`, `s3`, `mega`, `dropbox`, `googledrive`, `onedrive`, `box`, `pcloud`, `zohoworkdrive`, `fourshared`, `filen`, `internxt`, `kdrive`, `koofr`, `drime`, `filelu`, `yandexdisk`, `opendrive`, `jottacloud`, `azure`, `b2`, `backblaze`, `imagekit`, `uploadcare`, `cloudinary`, `dosya`, `tabdigital`, `felicloud`, `github`, `gitlab`, `immich`, `pixelunion`, `proton`, `blomp`. Cloud providers that resolve their endpoint from the protocol alone do not require `--host`.
+For S3, `username` maps to the access key ID and `password` to the secret access key. A `--credential-json` object accepts only `username` plus exactly one of `password`, `api_key` or `access_token` (exit 5 otherwise).
+
+`--protocol` accepts the lowercase protocol identifier: `ftp`, `ftps`, `sftp`, `scp`, `webdav`, `webdavs`, `s3`, `swift`, `mega`, `dropbox`, `googledrive`, `onedrive`, `box`, `pcloud`, `zohoworkdrive`, `fourshared`, `filen`, `internxt`, `kdrive`, `koofr`, `drime`, `filelu`, `yandexdisk`, `opendrive`, `jottacloud`, `twake`, `azure`, `b2`, `backblaze`, `imagekit`, `uploadcare`, `cloudinary`, `dosya`, `tabdigital`, `felicloud`, `github`, `gitlab`, `immich`, `pixelunion`, `proton`, `blomp` (also `googlephotos` in DEV builds only; other protocol aliases are accepted too). Cloud providers that resolve their endpoint from the protocol alone do not require `--host`.
 
 A Proton Drive profile (`--protocol proton`) takes `--proton-mode`, the API and CLI tabs of the GUI form: `native` is AeroFTP's own client, signed in with [`proton sign-in`](#proton---sign-a-native-proton-drive-profile-in-or-out); `cli` drives Proton's official `proton-drive` CLI, signed in with `proton-drive auth login`. Without the flag the profile gets the native client in a build that has it, as the GUI form and `import rclone` do. The flag is refused on any other protocol.
 
@@ -2275,7 +2279,7 @@ It also emits the transfer-scheduler surface: a `protocol_transfer_capabilities`
 | `--profile <name>` / `-P` | Use a saved server profile from the encrypted vault |
 | `--master-password <pw>` | Unlock vault master password (env: `AEROFTP_MASTER_PASSWORD`) |
 | `--timeout <secs>` | Seconds to wait for a server that does not answer. On the HTTP providers it replaces the connect limit (30 s on most), the silence allowed while a request is under way (30 minutes), the whole of each WebDAV listing, stat, date change or new folder request (2 minutes; not the recursive `Depth: infinity` listing that `size` and `df --scan` use, which streams under the silence limit and can run longer) and of an OAuth sign-in or token step (30 s). Backblaze B2, Proton Drive and the GitHub and Twake sign-ins keep their own limits. On `site` it is the wait for the whole reply (default 60, up to 900), on `audit` the wait for each server (default 30). FTP and SFTP keep their own limits |
-| `--json` / `--format json` | Machine-readable JSON output. One global flag, accepted before or after the subcommand, and every command reads it, `import`, `export` and `keystore` included |
+| `--json` / `--format json` | Machine-readable JSON output. One global flag, accepted before or after the subcommand, and almost every command reads it, `import`, `export` and `keystore` included (`completions` always writes the shell script) |
 | `--machine` | Agent mode: JSON output as with `--json`, plus `--quiet` and no banner, so stdout carries only the result (env: `AEROFTP_MACHINE=1`) |
 | `--quiet` / `-q` | Suppress info messages (errors only) |
 | `--verbose` / `-v` | Debug output (`-vv` for trace) |
@@ -2314,7 +2318,7 @@ It also emits the transfer-scheduler surface: a `protocol_transfer_capabilities`
 | `--immutable` | Skip a destination the pre-write check finds already there (append-only mode, best effort). Honoured by `put`, `cp`, `mv`, `get` and `sync`: an existing target is skipped with exit 9 and left untouched, and a target whose existence cannot be checked (timeout, permission error, unsupported `stat`) is refused with the provider's error code rather than written. On `put` (single file, `-r` and glob) an existing file whose size differs from the local one is not skipped but refused as an error (exit 4; `--retries` does not repeat a run whose only failures are such refusals): it is most often the partial an interrupted upload left, and a skip would report it as uploaded. A file of 0 bytes counts, since it is what an upload cut right after its create leaves. The same goes for a file an earlier attempt of the same command failed on. The size is not compared where it cannot be trusted: the AeroCrypt v1/v2 and compress overlays, Proton Drive (a file without a `claimedSize` reports its encrypted size), a size an FTP server did not give (an MLST without a size fact and a SIZE it refuses, a LIST row without a readable size), a 0 on WebDAV and Google Drive (a server that sends no length, a native Google Doc), and `cp` and `mv`, whose source is remote. `sync` decides at plan time from the sizes its listings report, with the same rule (see [sync](#sync---synchronize-directories)), and counts a same-size destination as skipped rather than exiting 9. In a batch, a target whose existence cannot be checked is a failed file (the run exits 4), after one more try on a new connection when the check lost the connection; a single `put` exits with the provider's code. The check is a stat before the write, not a server-side precondition, so two writers racing for the same target can still both pass it |
 | `--skip-restricted` | Recursive `put`: skip files or folders whose name the destination forbids, upload the rest, report each skip; the run ends `partial` (exit 4) like rclone does with failed items. Default refuses the whole batch before uploading anything |
 | `--no-check-dest` | Skip remote directory listing during sync (assume destination is empty) |
-| `--max-depth <n>` | Maximum recursion depth for ls -R, find, sync, get -r, put -r |
+| `--max-depth <n>` | Maximum recursion depth for lsjson -R, find, sync, get -r, put -r |
 | `--default-time <ts>` | Fallback mtime when backend returns None. Accepts ISO 8601, RFC 3339, or `now` |
 | `--fast-list` | S3 only: recursive listing (fewer API calls for large buckets). Sync leaves depth-limited subtrees alone on both sides and refuses a listing cut at the entry cap, even without `--delete`. |
 | `--inplace` | Write downloads directly to final path (no .aerotmp temp file). With `--partial`, keep interrupted bytes but restart the next download from byte 0, even when the existing file has the remote size |
@@ -2356,24 +2360,24 @@ source labels under `capability_source_semantics`.
 | Azure Blob | yes (8 slots) | yes | yes | yes (4 parts, 8 MiB, thr 200 MiB) | yes / no | no | no |
 | Backblaze B2 | yes (8 slots) | yes | yes | yes (4 parts, 100 MiB, thr 200 MiB) | no / no | no | no |
 | OpenStack Swift | no (1 slot) | no | no | no | yes / no | no | no |
-| WebDAV | no (1 slot) | no | after probe | no | yes / no | no | no |
+| WebDAV | yes (8 slots) | yes | after probe | no | yes / no | no | no |
 | Koofr | no (1 slot) | no | after probe | no | yes / no | yes (koofr) | no |
-| Dropbox | no (1 slot) | no | no | yes (4 parts, 8 MiB, thr 150 MiB) | yes / yes | no | yes |
-| Box | no (1 slot) | no | no | yes (4 parts, 8 MiB, thr 20 MiB) | yes / yes | yes (sha1) | yes |
+| Dropbox | yes (4 slots) | yes | no | yes (4 parts, 8 MiB, thr 150 MiB) | yes / yes | no | yes |
+| Box | yes (4 slots) | yes | no | yes (4 parts, 8 MiB, thr 20 MiB) | yes / yes | yes (sha1) | yes |
 | Google Drive | no (1 slot) | no | no | yes (1 part stream, 8 MiB, thr 5 MiB) | yes / yes | no | yes |
 | OneDrive | no (1 slot) | no | no | yes (1 part stream, 10 MiB, thr 4 MiB) | yes / yes | no | yes |
 | pCloud | no (1 slot) | no | no | yes (2 parts, 4 MiB) | yes / yes | no | yes |
 | Yandex Disk | no (1 slot) | no | no | yes (1 part stream, 8 MiB, thr 32 MiB) | yes / yes | no | yes |
 | OpenDrive | no (1 slot) | no | no | yes (1 part stream, 5 MiB) | yes / yes | yes (md5) | yes |
-| Drime | no (1 slot) | no | no | yes (4 parts, 5 MiB) | yes / yes | yes (etag) | yes |
-| Filen | no (1 slot) | no | no | yes (4 parts, 1 MiB) | yes / yes | no | no |
+| Drime | yes (4 slots) | yes | no | yes (4 parts, 5 MiB) | yes / yes | yes (etag) | yes |
+| Filen | yes (4 slots) | yes | no | yes (4 parts, 1 MiB) | yes / yes | no | yes |
 | MEGA | no (1 slot) | no | no | yes (1 part stream, 1 MiB, thr 32 MiB) | yes / yes | no | no |
-| Uploadcare | no (1 slot) | no | yes | yes (4 parts, 5 MiB, thr 10 MiB) | yes / yes | no | no |
+| Uploadcare | yes (4 slots) | yes | no | yes (4 parts, 5 MiB, thr 10 MiB) | yes / yes | no | no |
 | Cloudinary | no (1 slot) | no | yes | yes (1 part stream, 20 MiB, thr 100 MiB) | yes / yes | no | no |
 | kDrive | no (1 slot) | no | no | yes (4 parts, 64 MiB, thr 64 MiB + 1 B) | yes / no | no | yes |
 | Dosya | yes (4 slots) | yes | no | no (the server chooses the parts of a file over 50 MiB inside one upload) | yes / no | yes (sha256, single-request uploads only) | yes |
-| Google Photos, Zoho WorkDrive, 4shared, FileLu, Jottacloud, Internxt | no (1 slot) | no | no | no | yes / no | no | yes (cloud OAuth family) / no (others) |
-| ImageKit | no (1 slot) | no | yes | no | yes / no | no | no |
+| Google Photos, Zoho WorkDrive, 4shared, FileLu, Jottacloud, Internxt | no (1 slot) | no | no | no | yes / no | no | yes (all except Internxt) |
+| ImageKit | no (1 slot) | no | no | no | yes / no | no | no |
 | GitHub, GitLab | no (1 slot) | no | no | no | no / no | no | yes |
 | AeroCloud, Immich | no (1 slot) | no | no | no | no / no | no | no |
 
@@ -2385,7 +2389,7 @@ Notes on honesty of the matrix:
 - **SFTP** reports a single-lease provider-generic profile by design (the shared SFTP pool requires a connection_spec and only appears under `live_provider`). SFTP-specific acceleration is still available and is documented separately: byte-level delta via [`--delta`](#get---download-files) and segmented single-file download via [`pget`](#pget---segmented-parallel-download).
 - **S3 / Azure / B2** advertise HttpClonePool file-level slots and concurrent Range in `protocol_defaults` because those executors do not depend on a live connection_spec. Endpoint quirks (for example filen-s3 disabling multipart) still require `live_provider`.
 - **`atomic_rename`** says whether a replace puts one file in place of another in one step. SFTP reports `supported_after_probe` under `protocol_defaults`, because the answer belongs to the server (`posix-rename@openssh.com`); a live connection reports `supported` or `unsupported` once a replace, or `supports_atomic_replace`, has asked it. Google Drive reports `supported`: a replace uploads a revision of the file, which is there throughout. WebDAV reports `unsupported`: RFC 4918 has a `MOVE` with `Overwrite: T` delete the destination before it moves, so a replace sets the old file aside, moves the new one in and only then deletes the old one, and the name is empty between the two moves. For every other backend `unsupported` also means "not established".
-- **Dropbox / Box / pCloud / Filen / Drime / …** advertise multipart session support from the provider trait without claiming `file_parallel` / `session_pool` until a clone pool exists.
+- **Dropbox / Box / Filen / Drime** advertise `file_parallel` and `session_pool` from static `HttpClonePool` entries in `protocol_defaults` (ceiling 4). pCloud remains locked-single (one slot, no `session_pool`) because concurrent live `upload_write` calls fail with result 2068.
 - Discovery surfaces report `source: "profile_defaults"` (`agent-info` per-profile) or `source: "protocol_defaults"` (`agent-info` `protocol_transfer_capabilities`, `agent-connect` discovery path), plus `source_is_live: false`. Only a real connection upgrades a block to `source: "live_provider"` / `source_is_live: true`, which can differ from the defaults above. See `capability_source_semantics` in `agent-info --json`.
 
 Per-file size limits are intentionally not a column here. A maximum single-file size is a provider plan or account policy, not a transfer-scheduler capability, so it is not part of the generated `TransferCapabilities` block this table is built from. For those limits see [wrapper-stack: Free-tier max single file](architecture/wrapper-stack.md#chunking-in-depth) (the largest single file a provider's free plan accepts, which AeroFTP's chunking is built to bypass) and [PROVIDER-INTEGRATION-GUIDE: Upload Pattern Summary](PROVIDER-INTEGRATION-GUIDE.md#upload-pattern-summary) (the API single-request ceiling before a chunked upload strategy is needed).
@@ -2394,7 +2398,7 @@ Per-file size limits are intentionally not a column here. A maximum single-file 
 
 ## JSON Output
 
-All commands support `--json` for structured machine-readable output:
+Almost every command uses `--json` for structured machine-readable output (`completions` is an exception: it always writes the shell script to stdout):
 
 ```bash
 # JSON directory listing
@@ -2520,16 +2524,9 @@ aeroftp-cli profile-duplicate-mode SELECTOR --mode <api|webdav|s3|ftp|sftp|nativ
 aeroftp-cli profile-convert-mode   SELECTOR --mode <api|webdav|s3|ftp|sftp|native|cli> [--name NAME] [--username USER] [--password-stdin] [--yes]
 ```
 
-`profile-duplicate-mode` creates a second profile for the same account in a
-different access mode (e.g. FileLu API key vs WebDAV), cloning the source
-credential when the modes share one (Koofr, OpenDrive). The modes of FileLu,
-Filen and Dosya (`api`, `s3`, `webdav`, `sftp`) each sign in with credentials of
-their own: a duplicate starts without any, and a convert asks for the new secret,
-since it deletes the old one. `profile-convert-mode` does the same but
-**replaces** the original (keeping its slot), like the GUI's "Convert to ..."
-button; it prompts for confirmation on a TTY unless `--yes` is given. Prefer
-`--password-env VAR` or `--password-stdin` over inline `--password` so the secret
-never lands in argv or shell history.
+`profile-duplicate-mode` creates a second profile for the same account in a different access mode (e.g. FileLu API key vs WebDAV), cloning the source credential when the modes share one (Koofr, OpenDrive).
+The modes of FileLu (`api`, `webdav`, `s3`, `ftp`), Filen (`api`, `webdav`, `s3`) and Dosya (`api`, `s3`, `webdav`, `sftp`) each sign in with credentials of their own: a duplicate starts without any, and a convert requires the new secret via `--password-env`, `--password-stdin` or `--password` (it exits with code 5 when omitted), since it deletes the old one.
+`profile-convert-mode` does the same but **replaces** the original (keeping its slot), like the GUI's "Convert to ..." button; it prompts for confirmation on a TTY unless `--yes` is given. Prefer `--password-env VAR` or `--password-stdin` over inline `--password` so the secret never lands in argv or shell history.
 
 Proton Drive takes `--mode native` (AeroFTP's client) or `--mode cli` (the
 official `proton-drive` CLI). The two spell My Files differently: the CLI shows

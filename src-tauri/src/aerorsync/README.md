@@ -79,8 +79,7 @@ shipped as default on OpenBSD).
 > `aerorsync_download` constructors) are kept alive exclusively for
 > in-process mock tests and the `live_tests.rs` lane that runs the
 > dev-only `/opt/aerorsync/bin/aerorsync_serve` binary under
-> `#[cfg(all(test, feature = "aerorsync"))]`. Closure evidence in
-> [`2026-04-26_Aerorsync_B2_Step5_Closure.md`](../../../docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/aerorsync-saga-2026-04/2026-04-26_Aerorsync_B2_Step5_Closure.md).
+> `#[cfg(all(test, feature = "aerorsync"))]`. Blocco B closed on 2026-04-26.
 >
 > The binary-rsync classic fallback stays available on Unix through
 > `RsyncBinaryTransport` inside the same `DeltaTransport` trait surface,
@@ -150,9 +149,9 @@ All optional; without them, the behavior is the byte-pinned default.
 
 ## Test status
 
-- **777 test functions** in the module (static count of `#[test]` and `#[tokio::test]` as of 2026-11-26, including 17 `#[ignore]` and 16 under `ci_lane3`), against real bytes of frozen rsync 3.2.7 and against the byte oracle captured from rsync 3.1.3: wire, protocol, zstd and deflate compression, file-list, delta ops, summary frame, xattr, ACL and provider/probe policy pins
+- **1093 test functions** in the module (static count of `#[test]` and `#[tokio::test]` as of 2026-12-28, including 17 `#[ignore]` and 20 under `ci_lane3`), against real bytes of frozen rsync 3.2.7 and against the byte oracle captured from rsync 3.1.3: wire, protocol, zstd and deflate compression, file-list, delta ops, summary frame, xattr, ACL and provider/probe policy pins
 - **8 live tests** `#[ignore]` on the negotiated checksum matrix (xxh128, xxh3, xxh64, md5, md4, sha1) that drive the production upload and download transports, plus the live tests for Docker fixtures + **3 live benchmarks** `#[ignore]` (`aerorsync_bench_*`, direct comparison with native rsync on the same harness)
-- **15 CI tests** `ci_lane3` against real stock rsync 3.2.7 in Docker: byte-identical upload (sha256 match), streaming upload, symlinks in both directions, checksum and compressor fallback, `user.*` xattr inline / out-of-band / binary with NUL / empty, batch paths, symlink without inherited xattr, and POSIX access ACL with named user + mask in both directions. The sixteenth test under `ci_lane3`, `driver_upload_streaming_live_issue_658_incompressible`, is `#[ignore]` and is run by hand with `AEROFTP_ISSUE_658_SOURCE_PATH`
+- **19 CI tests** `ci_lane3` against real stock rsync 3.2.7 in Docker: byte-identical upload (sha256 match), streaming upload, symlinks in both directions, checksum and compressor fallback, `user.*` xattr inline / out-of-band / binary with NUL / empty, batch paths, symlink without inherited xattr, and POSIX access ACL with named user + mask in both directions. The twentieth test under `ci_lane3`, `driver_upload_streaming_live_issue_658_incompressible`, is `#[ignore]` and is run by hand with `AEROFTP_ISSUE_658_SOURCE_PATH`
 - **1 dedicated deflate lane** in `.github/workflows/aerorsync-protocol.yml`: Docker fixture with client and server both pinned to rsync 3.1.3 protocol 31, which is the vintage without zstd, plus the captured byte oracle that pins the framing of the `zlibx` tokens
 
 ## Known limits (to close)
@@ -206,26 +205,26 @@ List aligned with `mod.rs` (one line per file, from the file's head doc).
 - `local_transport.rs`: local-to-local delta transport (Z.2.1)
 - `mock.rs`: in-process mock transport
 - `mod.rs`: module declaration + `aerorsync` gating
+- `multi_entry_tests.rs`: multi-entry file-list oracles against frozen wire captures
 - `native_driver.rs`: upload/download state machine on the real wire
 - `progress.rs`: driver progress contract (`ProgressSink`)
 - `real_wire.rs`: rsync 31/32 wire format, encode/decode
 - `remote_command.rs`: remote command line in remote-shell mode
 - `russh_session_transport.rs`: russh SSH session transport for the batch path
+- `session_state.rs`: session-global file-list tables (ACL, xattr and id-name back-references)
 - `shell_escape.rs`: POSIX escaping for SSH `exec` command lines
 - `ssh_transport.rs`: live SSH transport
 - `streaming_writer.rs`: `StreamingAtomicWriter` and the atomic write helpers
 - `tests.rs`: module unit tests against the frozen transcripts
 - `transport.rs`: transport abstraction
+- `tree_driver.rs`: incremental-recursion multi-entry tree-list reception driver
 - `types.rs`: core types
 - `xattr_fs.rs`: local extended attribute I/O (B3)
 
-Total: 25 `.rs` files + `capture/` harness.
+Total: 28 `.rs` files + `capture/` harness.
 
 ## Cross-reference
 
-- **Assessment 22 Apr 2026**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_Native_Rsync_Assessment.md`
-- **Windows promotion plan**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/tasks/PR-T11_Native_Rsync_Cross_OS.md`
-- **Y production roadmap**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_P1-T03_ROADMAP_Produzione_Evoluzione.md`
 - **Public trait `DeltaTransport`**: `src-tauri/src/delta_transport.rs`
 - **Classic fallback adapter**: `src-tauri/src/delta_transport.rs` (`RsyncBinaryTransport`), on the plumbing of `src-tauri/src/rsync_over_ssh.rs`
 - **Production dispatcher**: `src-tauri/src/providers/sftp.rs::delta_transport()`

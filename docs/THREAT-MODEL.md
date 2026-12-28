@@ -1,9 +1,9 @@
 # AeroFTP Threat Model
 
-> _Last updated: 2026-12-25_
+> _Last updated: 2026-12-28_
 >
-> Documentation reference: AeroFTP v4.2.9, plus the v4.3.0 change to T-07
-> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 (source inspection of the v4.3.0 change to T-07 only)
+> Documentation reference: AeroFTP v4.3.0
+> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
 > Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
 > Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
@@ -158,9 +158,9 @@ working.
 
 | ID | Threat | Attack Vector | Mitigation | Residual Risk |
 |----|--------|--------------|------------|---------------|
-| I-01 | Credential exposure to AI model | AI reads vault/token content | Credentials resolved in Rust backend, never sent to AI model. `server_list_saved` omits passwords | AI can read arbitrary files via `local_grep`/`local_head` tools |
-| I-02 | API key in error messages | Stack trace or error contains access key | `sanitize_error_message()`: 5 LazyLock regex patterns (Anthropic/OpenAI keys, Bearer tokens, x-api-key headers) | Provider-specific error formats may leak partial keys |
-| I-03 | Gemini API key in URL | Google AI API uses key as query parameter | Documented known limitation. Key visible in network logs | Cannot be mitigated without Google API change |
+| I-01 | Credential exposure to AI model | AI reads vault/token content | Credentials resolved in Rust backend, never sent to AI model. `server_list_saved` omits passwords. From v4.3.0 the error of a failed connection reaches the model with the secret fields of the profile removed by value | AI can read arbitrary files via `local_grep`/`local_head` tools |
+| I-02 | API key in error messages | Stack trace or error contains access key | `sanitize_error_message()`: patterns for authorization headers, the `key=` query parameter, `x-api-key` and Bearer tokens, and the keys of Anthropic, OpenAI, NVIDIA, xAI, Neon and GitHub | Provider-specific error formats may leak partial keys |
+| I-03 | Gemini API key in URL | A key sent as a query parameter ends up in proxy and server logs | The key travels in the `x-goog-api-key` header, never in the URL | None known |
 | I-04 | Data exfiltration via JSON output | AI reads sensitive file, outputs via structured response | File content only accessible through approved tool calls. 512KB output limit per shell command. 256MB cap on `cat` | Approved tool calls can read any user-accessible file |
 | I-05 | MCP path traversal | MCP client requests files outside allowed scope | `validate_mcp_path()`: same validation as AI tools. Asset scope limited to `$HOME/**`, `$APPDATA/**`, `$TEMP/**` | Scope is still broad (entire home directory) |
 | I-06 | Credential leak via export | Server profile export includes passwords | Export warns about credential inclusion. Vault-encrypted backup format | User may export unencrypted JSON |
@@ -188,6 +188,7 @@ working.
 | E-02 | Tool chaining attack | AI calls `local_grep` to find credentials, then `shell_execute` to exfiltrate | Each tool call requires individual approval (except Extreme mode). Tool danger levels: safe/medium/high | No graph-level analysis of tool call chains |
 | E-03 | Plugin escalation | Plugin script gains capabilities beyond manifest | Plugins run as shell scripts with user permissions. SHA-256 integrity check. Env isolation | Shell scripts inherently have full user access |
 | E-04 | Profile reuse across contexts | AI reuses saved profile credentials for unintended operations | `server_exec` resolves passwords from vault in Rust. Fuzzy matching may select wrong profile | Fuzzy name matching could hit similar profiles |
+| E-05 | AeroAgent acting on another account's connection | The accounts of a shared computer change while a turn, an approval or a connection is open | From v4.3.0 each tool call is bound to the connection and the account open when the message was sent, checked again after the approval. A lock, a change of account or a refused call ends the turn, its approval windows and the session grant ([#1787](https://github.com/axpdev-lab/aeroftp/pull/1787)) | Accounts separate AeroFTP data inside one operating system user, not the operating system user itself |
 
 ---
 
@@ -317,4 +318,4 @@ AeroFTP's full audit history (every release round: auditors, methodology, grades
 
 ---
 
-*This threat model covers AeroFTP v4.2.9 and the v4.3.0 change to T-07, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*
+*This threat model covers AeroFTP v4.3.0, with the review scope stated at the top, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*

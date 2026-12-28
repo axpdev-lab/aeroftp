@@ -1,6 +1,6 @@
 # AI Transparency Statement
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 
 ## Overview
 
@@ -93,7 +93,7 @@ Reviewers and auditors can verify the development model by examining:
 
 - **Pull requests**: every CodeRabbit and Greptile review thread and every Socket alert is public on its pull request, together with the fix or the written reason that settled it
 - **Git history**: Every commit has a descriptive message following Conventional Commits, reflecting deliberate changes
-- **SPDX headers**: Every source file carries a license identifier and AI-assisted attribution
+- **SPDX headers**: Source files carry license identifiers and AI-assisted attribution headers as a project convention, but not every source file has them yet
 - **Security audit trail**: the [public security evidence index](docs/security-evidence/README.md) links versioned audit reports and remediation evidence; internal working notes are not part of the public repository
 - **Release notes**: each release in the [CHANGELOG](CHANGELOG.md) records its pre-tag audit and the findings fixed before the tag
 - **Release trackers**: every analyzed finding, its classification and its resolving commit, per release, in [GitHub Discussions](https://github.com/axpdev-lab/aeroftp/discussions/categories/tracker)

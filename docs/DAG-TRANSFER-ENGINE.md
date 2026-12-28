@@ -1,6 +1,6 @@
 # DAG Transfer Engine
 
-*Last updated: 2026-07-20; the provider lists were re-verified against the code on 2026-09-19, and the single-file routing and governor defaults on 2026-10-03. The engine is active in several production call paths, but convergence is partial; this document records the paths that are actually reachable, not every shape that the builder can represent.*
+*Last updated: 2026-12-28; the provider lists were re-verified against the code on 2026-12-28, and the single-file routing and governor defaults on 2026-10-03. The engine is active in several production call paths, but convergence is partial; this document records the paths that are actually reachable, not every shape that the builder can represent.*
 
 AeroFTP contains a shared, provider-agnostic transfer-DAG core. The core is
 real and is used by the shaped single-file runner, the batch wrapper, the
@@ -22,11 +22,11 @@ The audit rule used here is:
 |---|---|---|---|
 | Single-file GUI `get` / `put` | `provider_commands::run_dag_download_leaf` / `run_dag_upload_leaf` → `execute_single_file_dag` (`src-tauri/src/provider_commands.rs`) | `UploadFile`/`DownloadFile` bind to provider I/O; multipart binds begin/part/complete/abort; several structural nodes are no-ops | Shaped DAG is the normal network path, subject to the transfer router: its table (`transfer_router/hints.rs`) sends plain WebDAV and Nextcloud downloads to the provider-direct path, and `AEROFTP_TRANSFER_ENGINE=dag\|legacy` overrides it. A completed SFTP delta transfer, a resumed download (a partial `.aerotmp`) and a segmented download are handled before the router, so the override does not reach them; a delta attempt that falls back still passes the `.aerotmp` resume check and the segmented branch, and reaches the router only if neither takes over |
 | Single-file CLI `get` / `put` | `cli_run_single_file_dag` → `execute_single_file_dag` (`src-tauri/src/bin/aeroftp_cli.rs`), on the plain leaf only (`--partial` takes its own resume path, and a transfer the SFTP delta path completes returns before it) | Same shaped-file runner and provider binding | DAG is selected by the router for network transfers, except plain WebDAV and Nextcloud downloads, which take the provider-direct path; local-to-local bypasses it, and `--transfer-engine dag\|legacy` overrides the table |
-| Multi-file batch | `transfer_orchestrator::execute_batch` → `execute_batch_dag` (`src-tauri/src/transfer_orchestrator.rs:66-70`) | Streams the known entry list through a bounded backlog and a bounded active set (P2-04): each file's shaped subgraph is expanded only when admitted and dropped when done, never a full static graph. Graph from executor runtime capabilities (P1-01); capability-aware settings (P1-02); real per-part multipart wire I/O (P1-03) via shared `transfer_multipart` lifecycle | File-level parallelism for clone/session-pool providers; multipart batch files issue N wire `upload_part` calls with one begin/complete (or abort once after drain); `--max-backlog` bounds the pending-work queue |
-| Non-dry-run sync | `sync_tree_core` → `execute_sync_dag` (`src-tauri/src/sync.rs:1223-1238`) | Scan/planning precede the graph; the precomputed transfer plan then streams per-file subgraphs through the same bounded frontier (P2-04) instead of one static plan graph; normal files use bounded independent clone workers, while delta retains the primary `DeltaBatch` lane | Clone-backed providers use their live session ceiling; locked or failed-clone providers and every delta request stay serial; dry-run stays on planning path |
-| Segmented download | Provider/CLI adapters -> `run_concurrent_range_download` (`src-tauri/src/providers/multi_thread.rs:244`) | `shaped_ranges` drives real range requests and offset writes through `execute_dag`; the old `JoinSet` runner is test-only | Graph scheduling is the only production range scheduler; GUI Auto may still select one stream |
+| Multi-file batch | `transfer_orchestrator::execute_batch` → `execute_batch_dag` (`src-tauri/src/transfer_orchestrator.rs`) | Streams the known entry list through a bounded backlog and a bounded active set (P2-04): each file's shaped subgraph is expanded only when admitted and dropped when done, never a full static graph. Graph from executor runtime capabilities (P1-01); capability-aware settings (P1-02); real per-part multipart wire I/O (P1-03) via shared `transfer_multipart` lifecycle | File-level parallelism for clone/session-pool providers; multipart batch files issue N wire `upload_part` calls with one begin/complete (or abort once after drain); `--max-backlog` bounds the pending-work queue |
+| Non-dry-run sync | `sync_tree_core` → `execute_sync_dag` (`src-tauri/src/sync.rs`) | Scan/planning precede the graph; the precomputed transfer plan then streams per-file subgraphs through the same bounded frontier (P2-04) instead of one static plan graph; normal files use bounded independent clone workers, while delta retains the primary `DeltaBatch` lane | Clone-backed providers use their live session ceiling; locked or failed-clone providers and every delta request stay serial; dry-run stays on planning path |
+| Segmented download | Provider/CLI adapters -> `run_concurrent_range_download` (`src-tauri/src/providers/multi_thread.rs`) | `shaped_ranges` drives real range requests and offset writes through `execute_dag`; the old `JoinSet` runner is test-only | Graph scheduling is the only production range scheduler; GUI Auto may still select one stream |
 | Same-provider copy | GUI `provider_server_copy`, CLI `cp`, and CLI WebDAV `COPY` -> `execute_copy_dag` -> `TransferDagBuilder::shaped_copy` | One `ServerSideCopy` core, or observable `DownloadFile` -> `UploadFile`; recoverable native rejection emits typed fallback before the second shape | Native copy reports logical bytes with `wire_bytes=0` and `local_payload_bytes=0`; fallback reports both payload legs |
-| Cross-profile transfer | `cross_profile_transfer::copy_one_file_with_options` (`src-tauri/src/cross_profile_transfer.rs:123-167`) | Source download → local temp file → destination upload, with optional SFTP delta and optional segmented source helper | Provider-owned/temp-file bridge; not one shared transfer DAG |
+| Cross-profile transfer | `cross_profile_transfer::copy_one_file_with_options` (`src-tauri/src/cross_profile_transfer.rs`) | Source download → local temp file → destination upload, with optional SFTP delta and optional segmented source helper | Provider-owned/temp-file bridge; not one shared transfer DAG |
 
 The MCP surface can reuse GUI command paths, but the engine does not make all
 MCP, GUI, and CLI wire behavior identical. Surface adapters, provider routing,
@@ -87,7 +87,7 @@ As of `DAG-P2-05`, a multipart part is handed to the provider as a `PartBody`
 (`transfer_multipart.rs`), not a pre-read `Vec<u8>`. Providers whose part upload
 is a single send with a known length and no whole-part hashing (WebDAV/Nextcloud,
 Dropbox, Drime, pCloud, Uploadcare, Google Drive, Yandex Disk, OneDrive,
-OpenDrive, Cloudinary) stream the part from disk one bounded
+OpenDrive, Cloudinary, kDrive) stream the part from disk one bounded
 `PART_STREAM_WINDOW_BYTES` (128 KiB) window at a time through a reusable window
 pool, so those parts reserve only a window of `buffer_bytes` (not the whole part)
 and many more fit the shared budget concurrently. Providers that must own the
@@ -214,7 +214,8 @@ shared mutex. The current independent-worker set is:
 - **Uploadcare** (`HttpClonePool`, max sessions 4), DAG-P1-05A;
 - **Dropbox** (`HttpClonePool`, max sessions 4), DAG-P1-05B;
 - **Box** (`HttpClonePool`, max sessions 4), DAG-P1-05B;
-- **Filen native** (`HttpClonePool`, max sessions 4), DAG-P1-05D.
+- **Filen native** (`HttpClonePool`, max sessions 4), DAG-P1-05D;
+- **kDrive** (`HttpClonePool`, max sessions 4).
 
 **pCloud** (DAG-P1-05C, 2026-07-19): multipart session API remains
 **`LockedSingle`**. Live probes with independent workers on one `uploadid`
@@ -322,7 +323,7 @@ batch scheduler is gone. After `DAG-P1-01` / `DAG-P1-02` / `DAG-P1-03`:
   `resolve_provider_transfer_runtime`, which performs one live clone probe and
   then applies `resolve_transfer_settings_for_capabilities`, preserving
   `requested_max_concurrent` vs effective `max_concurrent`;
-- clone/session-pool providers (S3, B2 when connected, Azure Blob, WebDAV, SFTP, FTP, Dropbox, Box, Filen, Drime and Uploadcare) can realize file-level concurrency bounded by the tighter of graph
+- clone/session-pool providers (S3, B2 when connected, Azure Blob, WebDAV, SFTP and SCP when their connection pool is active, FTP, Dropbox, Box, Filen native, Drime, Uploadcare, kDrive, Dosya, Twake and native Proton Drive) can realize file-level concurrency bounded by the tighter of graph
   `file_slots` and the session-pool lease capacity;
 - unknown, locked-single, failed clone probes, and non-pool kinds stay
   serial (`max_file_slots = 1`);
@@ -630,7 +631,7 @@ the force-abort drain-ceiling path (executor drain timeout) a sample that
 resolves after the fold is recorded late and not counted: an honest
 under-count, never a fabricated value. This
 covers every DAG production path whose provider routes through
-`send_with_retry` (15 provider files). Coverage is per call site, not per
+`send_with_retry` / `send_with_retry_replayable`. Coverage is per call site, not per
 provider: within one provider only the operations that flow through
 `send_with_retry` record TTFB. Example, verified live on Backblaze B2 and
 MinIO: the S3 provider signs downloads through `s3_request` (which uses
@@ -639,7 +640,7 @@ MinIO: the S3 provider signs downloads through `s3_request` (which uses
 count` while an upload job honestly reports zero. Paths
 that record nothing, keeping their latency inside `run_nanos_total`: FTP/FTPS
 and SFTP (non-HTTP), HTTP providers that bypass `send_with_retry` with raw
-`client.execute`/`send` (webdav, dropbox, google_drive, onedrive, box,
+`client.execute`/`send` (non-chunked WebDAV operations, dropbox, google_drive, onedrive, box,
 cloudinary, drime_cloud, google_photos, imagekit, immich, opendrive,
 uploadcare, yandex_disk, mega_native, oauth helpers, and the non-`s3_request`
 S3 operations above), and MEGAcmd subprocess

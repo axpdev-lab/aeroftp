@@ -1,12 +1,13 @@
 # Security Policy
 
-> _Last updated: 2026-12-17_
+> _Last updated: 2026-12-28_
 
 ## Supported Versions
 
 | Version | Supported           |
 | ------- | ------------------- |
-| 4.2.x   | Yes (current)       |
+| 4.3.x   | Yes (current)       |
+| 4.2.x   | Security fixes only |
 | 4.1.x   | Security fixes only |
 | 4.0.x   | Security fixes only |
 | 3.8.x   | Security fixes only |
@@ -54,7 +55,7 @@ Key derivation parameters exceed OWASP 2024 minimums (128 MiB vs 47 MiB, 4 itera
 AeroFTP also documents compatibility workflows for existing `rclone crypt` remotes. This is separate from AeroVault because the format and threat model are defined by rclone, not by AeroFTP.
 
 - AeroVault and the AeroFTP crypt overlay are AeroFTP-native encryption layers
-- `rclone crypt` support is about browsing and decrypting already encrypted rclone-backed storage
+- `rclone crypt` support covers browsing, decrypting and re-encrypting existing rclone-backed storage, including upload, download, rename and delete through the crypto overlay session
 
 See the public docs for details:
 
@@ -123,7 +124,9 @@ Findings not yet addressed are surfaced as **open**. Findings accepted with writ
 
 | Month | Version | Open | Suppressed (justified) | Report |
 |---|---|---|---|---|
-| Nov 2026 | v4.2.8+ (`main` at `5baea18e` plus the RUSTSEC-2026-0592 fix) | **0** | 35 | [Markdown](docs/security/security-report-latest.md) ([HTML](docs/security/security-report-latest.html)) |
+| Dec 2026 | v4.3.0 | **0** | 39 | [Markdown](docs/security/security-report-latest.md) ([HTML](docs/security/security-report-latest.html)) |
+| Dec 2026 | v4.2.9 | **0** | 38 | [Markdown](https://github.com/axpdev-lab/aeroftp/blob/b7d43aa892ad3ce5c98b3639c785f395710d0cfb/docs/security/security-report-latest.md) |
+| Nov 2026 | v4.2.8+ (`main` at `5baea18e` plus the RUSTSEC-2026-0592 fix) | **0** | 35 | [Markdown](https://github.com/axpdev-lab/aeroftp/blob/6366510d6023fbcc067e208a7491c5367ce8f799/docs/security/security-report-latest.md) |
 | Nov 2026 | v4.2.6 (`main` at `9fe735ab8` plus this audit's changes) | **0** | 25 | [HTML](https://github.com/axpdev-lab/aeroftp/blob/5baea18ebf79ab7933908dfa054c830ca48beb17/docs/security/security-report-latest.html) |
 | Jun 2026 | v4.0.7 | **0** | 28 | [HTML](https://github.com/axpdev-lab/aeroftp/blob/aa0e4774541c8eeafe14b33b0c92427d7621e7d8/docs/security/security-report-latest.html) |
 | May 2026 | v3.8.0 | **0** | 26 | archived |
@@ -145,7 +148,7 @@ For Sigstore verification commands and CI/CD security controls, see [Supply Chai
 - `zeroize` and `secrecy` crates clear passwords, keys, and tokens from memory after use
 - All provider credentials wrapped in `SecretString` across every provider integration
 - Rust ownership model prevents use-after-free and buffer overflows
-- Passwords are never logged or written to disk in plain text
+- Passwords and keys are not logged in plain text and are not written to disk in plain text, except for the vault passphrase stored unencrypted in `vault.key` when the OS keyring is unavailable (see above)
 - Activity log and UI credential masking: usernames, emails, and access keys are masked at the source (`maskCredential`) before reaching log entries or display subtitles, preventing accidental exposure in bug reports and screenshots
 
 ### TOTP Two-Factor Authentication
@@ -192,7 +195,7 @@ These are verified compliance checks, not formal certifications.
 | [CVE-2025-54804](https://github.com/axpdev-lab/aeroftp/security/dependabot/3) | Medium | **Resolved** | russh SFTP, fixed by upgrade to v0.57 |
 | [GHSA-wwx6-x28x-8259](https://github.com/advisories/GHSA-wwx6-x28x-8259) | High | **Resolved** | russh, resolved by upgrade to 0.61.2 (v4.0.5) |
 | [GHSA-hpv4-5h6f-wqr3](https://github.com/advisories/GHSA-hpv4-5h6f-wqr3) | Medium | **Resolved** | russh, resolved by upgrade to 0.61.2 (v4.0.5) |
-| [GHSA-g9hv-x236-4qp3](https://github.com/advisories/GHSA-g9hv-x236-4qp3) | Medium | **Resolved** | The July resolution is recorded in [public evidence](docs/security-evidence/RUSSH-DEPENDABOT-ADVISORIES-2026-07.md#resolution-2026-07-28). The v4.2.5 preparation snapshot pinned russh 0.64.1. This revision pins russh 0.65.1 |
+| [GHSA-g9hv-x236-4qp3](https://github.com/advisories/GHSA-g9hv-x236-4qp3) | Medium | **Resolved** | The July resolution is recorded in [public evidence](docs/security-evidence/RUSSH-DEPENDABOT-ADVISORIES-2026-07.md#resolution-2026-07-28). The v4.2.5 preparation snapshot pinned russh 0.64.1. This revision pins russh 0.67.1 |
 | [GHSA-5xvq-cp9x-6p6r](https://github.com/advisories/GHSA-5xvq-cp9x-6p6r) | Medium | **Resolved** | Covered by the same russh upgrade and recorded July resolution |
 | [GHSA-cqjc-rmpq-xprq](https://github.com/advisories/GHSA-cqjc-rmpq-xprq) | Medium | **Resolved** | Covered by the same russh upgrade. The historical client-only reachability statement predates the optional `serve sftp` command |
 
@@ -208,4 +211,4 @@ For the full disclosure policy, scope, and Security Hall of Fame, see [Vulnerabi
 
 ---
 
-*AeroFTP v4.2.x*
+*AeroFTP v4.3.x*

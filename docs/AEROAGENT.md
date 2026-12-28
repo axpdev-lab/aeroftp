@@ -1,6 +1,6 @@
 # AeroAgent - AI Assistant Documentation
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-28_
 
 **Status**: Public architecture overview
 **Tool catalog**: Built-in tool suite + extensible via plugins
@@ -266,7 +266,7 @@ AeroAgent supports runtime plugins for custom tool extensions:
 ### Plugin Management
 
 Available in AI Settings > Plugins tab:
-- Browse and install from registry
+- Browse and install from the remote registry (temporarily disabled until signed client-side registry verification ships)
 - View installed plugins with update status
 - Enable/disable individual plugins
 - Plugin tools appear in AeroAgent with their own danger levels
