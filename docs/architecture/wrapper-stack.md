@@ -143,6 +143,7 @@ The AeroVault v3 defaults are:
 | `cipher_hash` | `blake3-256` | 1 |
 | `ecc` | absent in v3 (reserved extension slot) | n/a |
 
+> [!NOTE]
 > **Naming: EC, not ECC.** In prose, error correction is abbreviated **EC**, and
 > **ECC** is left to mean Elliptic Curve Cryptography. The `ecc` field above is the
 > Reed-Solomon parity that repairs a damaged vault, not an elliptic-curve primitive:

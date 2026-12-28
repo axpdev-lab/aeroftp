@@ -168,6 +168,7 @@ The hybrid ML-DSA host and user keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384
 
 ### Security Features by Protocol
 
+> [!NOTE]
 > Tables below group OAuth providers (Google Drive · Dropbox · OneDrive · Box · pCloud · Zoho WorkDrive · Koofr · Jottacloud · Yandex Disk) under a single "OAuth Providers" column when the security semantics are identical. Protocols with distinctive semantics (E2E encryption, OAuth 1.0, etc.) keep dedicated columns.
 
 | Feature | FTP | FTPS | SFTP | WebDAV | S3 | OAuth Providers | MEGA | Box | pCloud | Azure | 4shared | Filen | Internxt | kDrive | FileLu | Yandex | OpenDrive |
@@ -552,6 +553,7 @@ Three image / media-CDN integrations now share a dedicated tier in IntroHub Disc
 | CDN transformations | Passthrough URL parameters | Effects pipeline | URL-based transformations (`f_auto`, `q_auto`, etc.) |
 | Used as | Media-CDN + storage | EU-friendly media storage | Image / video CDN + AI media services |
 
+> [!NOTE]
 > Activity Log "Authenticated as ..." now renders public account identifiers (ImageKit URL endpoint, Uploadcare project, Cloudinary cloudname) in the clear instead of being mis-masked as a 3-char prefix; the credential masker detects `https://...` and returns `host + pathname` unmasked.
 
 ---
@@ -722,6 +724,7 @@ Bidirectional directory synchronization compares local and remote files by times
 | **Koofr** | Yes | Yes | Yes | Yes | Via `StorageProvider` trait |
 | **FileLu** | Yes | Yes | Yes | Yes | Via `StorageProvider` trait |
 
+> [!TIP]
 > For transfer-scheduler capabilities per protocol (parallel streams, chunked/segmented/delta paths, session pooling), see [CLI-GUIDE: Transfer Capabilities by Protocol](CLI-GUIDE.md#transfer-capabilities-by-protocol). That matrix is the single source and is not duplicated here.
 
 ### Sync Modes

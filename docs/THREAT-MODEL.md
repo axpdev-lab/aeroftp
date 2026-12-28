@@ -54,6 +54,7 @@
 | OS link handler <-> App (v4.2.9) | Low | A link from a browser or another app is untrusted input; it connects only after a confirmation dialog and fails closed |
 | Git repository configuration <-> AeroAgent Git tools and GitHub Push First (v4.2.9) | Low | A repository's own and included config is untrusted; no code from it runs |
 
+> [!NOTE]
 > **AeroShare (v4.1.0 preview, Beta).** AeroShare introduces a peer-to-peer
 > user-to-user transfer path: it is end-to-end-encrypted and built on iroh.
 > Default discovery combines Mainline DHT, n0 discovery and LAN mDNS; Settings

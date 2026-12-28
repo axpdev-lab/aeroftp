@@ -174,7 +174,8 @@ All HKDF derivations use SHA-256 with:
 | `AeroVault v2 AES-SIV filename encryption` | 64 bytes | AES-256-SIV key for filenames |
 | `AeroVault v2 ChaCha20-Poly1305 cascade` | 32 bytes | ChaCha20-Poly1305 key for cascade |
 
-> **Note**: These labels match the constants in the [reference implementation](https://github.com/axpdev-lab/aerovault/blob/main/aerovault/src/constants.rs). Third-party implementations MUST use these exact byte strings.
+> [!NOTE]
+> These labels match the constants in the [reference implementation](https://github.com/axpdev-lab/aerovault/blob/main/aerovault/src/constants.rs). Third-party implementations MUST use these exact byte strings.
 
 ---
 

@@ -277,7 +277,8 @@ The MCP server communicates via JSON-RPC 2.0 over stdin/stdout. It is multi-serv
 
 The MCP server exposes 78 names: 40 primary tools (39 `aeroftp_*` names plus `server_exec`) and 38 compatibility aliases. Alias availability is tool-specific; introspect `tools/list` rather than constructing names. The generated [command inventory](COMMAND-INVENTORY.json) records the full name list.
 
-> **Note**: the v4.1.0 AeroAgent coding tools (the `coding_*` workspace search, diagnostics, git, run-checks / verify, and patch tools) are GUI-only. They are **not** exposed over the MCP server, so they do not appear in the table below.
+> [!NOTE]
+> The v4.1.0 AeroAgent coding tools (the `coding_*` workspace search, diagnostics, git, run-checks / verify, and patch tools) are GUI-only. They are **not** exposed over the MCP server, so they do not appear in the table below.
 
 | Tool | Category | Description |
 |------|----------|-------------|

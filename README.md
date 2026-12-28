@@ -71,6 +71,7 @@
 | **Windows** | Stable | `.msi`, `.exe`, `.zip` portable, winget | Fully tested, not Microsoft Store signed |
 | **macOS (Intel & Apple Silicon)** | Stable | `.dmg` (aarch64), `.dmg` (x64) | Not Apple code-signed, requires `xattr` workaround |
 
+> [!WARNING]
 > **macOS note:** The `.dmg` is not yet signed with an Apple Developer ID certificate. macOS Gatekeeper will block it. After installing, run: `sudo xattr -rd com.apple.quarantine /Applications/AeroFTP.app`
 
 ---
@@ -286,6 +287,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 
 </details>
 
+> [!TIP]
 > See the [protocol features matrix](docs/PROTOCOL-FEATURES.md) for full per-provider capabilities.
 
 ### Profile Bridge
@@ -322,18 +324,23 @@ AeroFTP bridges server profiles with **15 third-party tools**, bidirectionally (
 | **restic** | env script (`RESTIC_REPOSITORY` + AWS env) | S3, SFTP, WebDAV | Full |
 | **Duplicacy** | `preferences` (JSON) | S3, SFTP, WebDAV | Limited |
 
+> [!NOTE]
 > **Credentials:** *Full* = the secret is recovered and upgraded into the vault; *Limited* = only part of the secret material (host-bound or optional); *Metadata only* = connection metadata is imported but the secret stays in the OS keychain / SSH agent / an interactive prompt. The three original tools keep dedicated bridge pages: **[rclone](https://docs.aeroftp.app/features/rclone)**, **[WinSCP](https://docs.aeroftp.app/features/winscp)**, **[FileZilla](https://docs.aeroftp.app/features/filezilla)**.
 
+> [!TIP]
 > **Full compatibility matrix:** for the per-protocol and per-provider breakdown of every bridge (including which native cloud providers travel only through rclone), see the [Bridge compatibility matrix](docs/BRIDGE-COMPATIBILITY.md).
 
+> [!NOTE]
 > **rclone crypt interop (full read/write):** in addition to profile import/export, AeroFTP can browse, decrypt **and re-encrypt** existing `rclone crypt` remotes natively. Upload, download, rename, and delete all stream through a transparent crypto overlay session: the underlying provider sees only encrypted blobs and obfuscated filenames, while the UI shows plaintext paths. See the **[rclone crypt page](https://docs.aeroftp.app/features/rclone-crypt)**.
 
+> [!TIP]
 > **rclone filter conversion:** `aeroftp-cli import rclone-filter <path>` converts an rclone `--filter-from` file (with `+`/`-` rules and `#` comments) into an `.aeroignore` file. Rule order is reversed automatically to preserve rclone's first-match-wins semantics under gitignore last-match-wins. Brace alternation `{a,b}` and `!` reset directives are reported as warnings since they have no direct gitignore equivalent.
 
 ### Hosting Provider Integration
 
 Web hosting providers can generate encrypted `.aeroftp` connection profiles from their control panels, so customers can import pre-configured FTP/SFTP connections with a single click - no manual setup, no credentials in plaintext emails.
 
+> [!TIP]
 > See the [Hosting Integration Guide](docs/HOSTING-INTEGRATION.md) for the file format specification, encryption details, and ready-to-use code examples in Python and Node.js.
 
 ---
@@ -378,7 +385,7 @@ AeroFTP
 
 ### AeroCloud - Your Personal Cloud
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerocloud.html)
+[Full documentation →](https://docs.aeroftp.app/features/aerocloud.html)
 
 Turn a supported server or cloud account into a private personal cloud. Choose from the profiles offered in AeroCloud setup for bidirectional sync, selective sync, file versioning, .aeroignore, share links, and per-project folders. SCP connections are available in AeroFTP but are not yet offered by AeroCloud setup. Background tray sync includes native OS file manager badges (Nautilus, Nemo, Windows Explorer). See the [protocol features matrix](docs/PROTOCOL-FEATURES.md) for full per-provider capabilities.
 
@@ -386,7 +393,7 @@ Turn a supported server or cloud account into a private personal cloud. Choose f
 
 ### AeroFile - Professional File Manager
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerofile.html)
+[Full documentation →](https://docs.aeroftp.app/features/aerofile.html)
 
 A full-featured local file manager built into AeroFTP. Toggle between remote and local modes, or use both side-by-side. Three view modes (list, grid, large icons), Places sidebar with drives and network shares, Quick Look preview (Space), drag-and-drop transfers, batch rename, duplicate finder, disk usage treemap, trash browser, properties dialog with checksums, and 20+ keyboard shortcuts.
 
@@ -398,7 +405,7 @@ A full-featured local file manager built into AeroFTP. Toggle between remote and
 
 ### AeroMount - the Mount Manager
 
-> [Full documentation →](https://docs.aeroftp.app/features/mount-manager.html)
+[Full documentation →](https://docs.aeroftp.app/features/mount-manager.html)
 
 **AeroMount** is the Mount Manager of AeroFTP, reachable from File > AeroMount, the My Servers toolbar, and the connected remote address bar. Save multiple FUSE / WebDAV mount configs (profile, remote path, mountpoint, read-only, cache TTL, allow-other, auto-start) in either a plaintext sidecar JSON (default, daemon-friendly) or in the encrypted vault, toggleable from the dialog header. Per-row Mount / Unmount / Open in file manager / Edit / Delete actions, with a "Pick free drive letter" helper on Windows.
 
@@ -411,7 +418,7 @@ A full-featured local file manager built into AeroFTP. Toggle between remote and
 
 ### AeroSync - Bidirectional Sync Engine
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerosync.html)
+[Full documentation →](https://docs.aeroftp.app/features/aerosync.html)
 
 Enterprise-grade file synchronization built for real-world reliability. Three sync profiles (Mirror, Two-way, Backup), conflict resolution center with per-file strategies, SHA-256 checksum verification, transfer journal with checkpoint/resume, configurable retry with exponential backoff, bandwidth control, post-transfer verification (4 policies), and structured error taxonomy with 11 kinds (10 specific kinds plus Unknown). Integrates with AeroCloud for background tray sync.
 
@@ -419,7 +426,7 @@ Enterprise-grade file synchronization built for real-world reliability. Three sy
 
 ### AeroShare - Peer-to-Peer Transfer (Beta)
 
-> [Full documentation →](docs/AEROSHARE-P2P.md)
+[Full documentation →](docs/AEROSHARE-P2P.md)
 
 Send a file or a folder straight to another person, end-to-end encrypted, with no server in the middle. AeroShare opens a direct peer-to-peer channel between the two devices (built on iroh 1.0 with Mainline-DHT discovery and federated relays as fallback), so the bytes never pass through a hosted account. Always-on at launch: a Discover tile with a 256-bit E2E badge, a **+friend** button in the titlebar, a draggable hub dialog and a status-bar receiver indicator. Add a friend or share a folder and the feature auto-activates; the standing receive loop is opt-in (a one-time prompt, changeable from Settings) so you decide when your device accepts incoming transfers. Each sender gets their own Inbox and an address book remembers the people you exchange with.
 
@@ -429,7 +436,7 @@ This is a **Beta preview** shipping in v4.1.0. The transport is hardened (iroh 1
 
 ### AeroRsync - Native Rust Delta Sync
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerorsync.html) · [Parity reference →](docs/PROTOCOL-RSYNC-COMPARE.md)
+[Full documentation →](https://docs.aeroftp.app/features/aerorsync.html) · [Parity reference →](docs/PROTOCOL-RSYNC-COMPARE.md)
 
 Independent clean-room Rust implementation of the rsync **wire protocol 31**. AeroRsync speaks bytes-on-wire to a standard remote `rsync --server`, so AeroFTP does byte-level delta sync **without an `rsync` binary on the client** - no `rsync.exe` bundle, no MSYS2, no WSL. That is the whole reason it exists: on Unix `rsync` is already everywhere, on Windows it is not, and bundling a GPL binary or demanding WSL would have split the product into a first-class Unix and a second-class Windows.
 
@@ -474,7 +481,7 @@ One version note worth stating plainly: upstream rsync **dropped `sha1`** from t
 
 ### Shaped Graph Transfer (DAG)
 
-> [Full documentation →](docs/DAG-TRANSFER-ENGINE.md)
+[Full documentation →](docs/DAG-TRANSFER-ENGINE.md)
 
 Since **v4.0.0**, AeroFTP has a shared, provider-agnostic DAG core and production runners for selected transfer paths. The graph is not a promise that every surface uses every shape: the active call path, the provider binding, and the wire-level behavior are separate facts.
 
@@ -489,7 +496,7 @@ The GUI, CLI, and MCP adapters therefore share engine primitives where their cal
 
 ### AeroVault - Military-Grade Encryption
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerovault.html)
+[Full documentation →](https://docs.aeroftp.app/features/aerovault.html)
 
 [![Crates.io](https://img.shields.io/crates/v/aerovault)](https://crates.io/crates/aerovault)
 [![docs.rs](https://docs.rs/aerovault/badge.svg)](https://docs.rs/aerovault)
@@ -508,6 +515,7 @@ Create, manage, and browse encrypted containers that protect your files with a s
 | **Cascade mode** | ChaCha20-Poly1305 | Optional double encryption layer for defense-in-depth |
 | **Chunk size** | 64 KB | Per-chunk random nonce + authentication tag |
 
+> [!NOTE]
 > **Open format**: The `.aerovault` binary format is fully documented in the [AeroVault v2 Specification](docs/AEROVAULT-V2-SPEC.md) with implementation guides for Rust, Java, Python, Go, C, and JavaScript.
 
 **AeroVault v3 (content-addressed, Archive tier)**
@@ -553,7 +561,7 @@ Exposed in the AeroVault GUI (create with Error Correction, scrub, repair) and t
 
 ### AeroTools - Security Tools, Code Editor, Terminal & AI Chat
 
-> [Full documentation →](https://docs.aeroftp.app/features/aerotools.html)
+[Full documentation →](https://docs.aeroftp.app/features/aerotools.html)
 
 Four independent launchers open **Security Tools** (Hash Forge, CryptoLab and Password Forge), **Monaco Editor** (VS Code engine, 50+ languages, remote file editing), **Terminal** (local PTY and SSH sessions, 13 themes, multiple tabs), and **AeroAgent AI Chat** with bidirectional editor sync.
 
@@ -565,7 +573,7 @@ An AI assistant with **86 built-in tools** that work across local files and remo
 
 ### Agent-Ready by Design
 
-> [Full documentation →](https://docs.aeroftp.app/features/agent-ready.html)
+[Full documentation →](https://docs.aeroftp.app/features/agent-ready.html)
 
 AeroFTP is built for both humans and AI agents. As agentic AI, computer use, and autonomous coding assistants become the standard way to interact with computers, AeroFTP provides native interfaces for both use cases.
 
@@ -577,10 +585,11 @@ AeroFTP is built for both humans and AI agents. As agentic AI, computer use, and
 
 ### AeroFTP CLI - Command-Line Client
 
-> [Full documentation →](https://docs.aeroftp.app/cli/installation.html)
+[Full documentation →](https://docs.aeroftp.app/cli/installation.html)
 
 Production CLI sharing the same Rust backend as the GUI. 99 top-level commands (several grouping their own subcommands: `daemon`, `jobs`, `vault`, `archive`, `crypt`, `import`/`export`, `serve`, `users`, `groups`) across 8 transport protocols and 27 native provider integrations, encrypted vault profiles, JSON output, batch scripting, daemon mode with job queue, FUSE filesystem mounting, ncdu TUI explorer, zero-knowledge crypt overlay, single-file AeroVault containers (`vault`, all formats v1/v2/v3), plaintext `.aerozip` archives (`archive create/list/extract`), recursive used-storage scan (`df --scan`) with a manual total-cap override, and native MCP server mode for AI integration.
 
+> [!TIP]
 > **Short invocation**: every package ships a native dispatcher, so `aeroftp <subcommand>` and the built-in 4-character name `aftp` both route to the CLI; `aeroftp-cli` is kept for back-compat. An opt-in `aero` alias can be enabled with `aeroftp-cli alias-toggle aero` (idempotent, the same command turns it off). See the [Short Invocation](docs/CLI-GUIDE.md#short-invocation) section of the CLI Guide.
 
 ```bash
@@ -605,7 +614,7 @@ aeroftp-cli daemon start                                   # Background job queu
 
 ### AeroPlayer - Media Engine
 
-> [Full documentation →](https://docs.aeroftp.app/features/aeroplayer.html)
+[Full documentation →](https://docs.aeroftp.app/features/aeroplayer.html)
 
 Built-in media player with 14 GPU-accelerated visualizer modes (Canvas 2D + WebGL 2 shaders), 10-band graphic EQ with presets, beat detection, and post-processing effects. Zero dependencies - native HTML5 Audio + Web Audio API.
 
@@ -778,7 +787,8 @@ sudo snap install aeroftp
   </a>
 </p>
 
-> **Note:** Snap has limited filesystem access due to strict confinement. For full access, use .deb, .AppImage, or AUR.
+> [!NOTE]
+> Snap has limited filesystem access due to strict confinement. For full access, use .deb, .AppImage, or AUR.
 
 #### AUR (Arch Linux)
 ```bash
@@ -793,6 +803,7 @@ paru -S aeroftp-bin
   </a>
 </p>
 
+> [!NOTE]
 > Available on Arch Linux and derivatives (Manjaro, EndeavourOS, Garuda). Binary package - no compilation needed.
 
 #### Flatpak (FlatPark)
@@ -801,6 +812,7 @@ flatpak remote-add --if-not-exists flatpark https://dl.flatpark.org/flatpark.fla
 flatpak install flatpark com.aeroftp.AeroFTP
 ```
 
+> [!NOTE]
 > Independent community repository, not run by the AeroFTP project; the package is marked developer-approved there and we contribute fixes to it. It installs the official `.deb` from our releases unmodified and follows every new release ([app page](https://flatpark.org/apps/com.aeroftp.AeroFTP)). The Flatpak ID stays `com.aeroftp.AeroFTP`. A Flatpak install keeps its own configuration, so on first run AeroFTP offers to import an existing native one (a copy, with the vault still locked behind its password).
 
 #### Launchpad PPA (Ubuntu / Debian)
@@ -841,6 +853,7 @@ winget install axpnet.AeroFTP
   </a>
 </p>
 
+> [!NOTE]
 > Available on Windows 10 (1709+) and Windows 11. Requires [App Installer](https://apps.microsoft.com/detail/9NBLGGH4NNS1) from Microsoft Store.
 
 #### Other Windows Formats
@@ -848,14 +861,16 @@ Download from [GitHub Releases](https://github.com/axpdev-lab/aeroftp/releases/l
 - **.exe** - NSIS installer
 - **.msi** - Windows Installer
 
-> **Note:** Windows builds are not currently published on the Microsoft Store. The installer is not code-signed (no EV certificate), so Windows SmartScreen may show a warning on first run - this is safe to dismiss.
+> [!WARNING]
+> Windows builds are not currently published on the Microsoft Store. The installer is not code-signed (no EV certificate), so Windows SmartScreen may show a warning on first run - this is safe to dismiss.
 
 ### macOS
 
 Download from [GitHub Releases](https://github.com/axpdev-lab/aeroftp/releases/latest):
 - **.dmg** - Apple Silicon (aarch64) and Intel (x64) disk images (separate per-architecture builds)
 
-> **Note:** The macOS build is not notarized (no Apple Developer certificate). macOS Gatekeeper will block the app on first launch - right-click the app and select "Open" to bypass. See [#47](https://github.com/axpdev-lab/aeroftp/issues/47) for known issues on Apple Silicon.
+> [!WARNING]
+> The macOS build is not notarized (no Apple Developer certificate). macOS Gatekeeper will block the app on first launch - right-click the app and select "Open" to bypass. See [#47](https://github.com/axpdev-lab/aeroftp/issues/47) for known issues on Apple Silicon.
 
 ### Verifying Release Integrity
 
