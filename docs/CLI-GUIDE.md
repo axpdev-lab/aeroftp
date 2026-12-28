@@ -2000,7 +2000,7 @@ AEROFTP_KEYSTORE_PASSWORD=MyBackupPassword \
 
 **Password resolution chain** for both `export` and `import`: `AEROFTP_KEYSTORE_PASSWORD` env var, then `--password-stdin`, then `--password <pw>` (visible in `ps`, prints a warning), then an interactive `rpassword` prompt on stderr when stdin is a TTY. Backend enforces a minimum password length of 8 characters.
 
-**Modes**: `full` (vault, SQLite databases, plugins, sync snapshots and the settings files on disk) and `vault-only` (vault entries only, with no filesystem state). The interface preferences that the desktop app keeps in its web view are not in a backup made by the CLI: export from the app to include them.
+**Modes**: `full` (vault, SQLite databases, plugins and sync snapshots) and `vault-only` (vault entries only, with no filesystem state). Two things are not in a backup made by the CLI: the interface preferences that the desktop app keeps in its web view (export from the app to include them) and the settings files of the data directory, such as `native_rsync.toml`, which no export contains.
 
 **Merge strategies on import**: `skip` (default, never overwrite existing vault entries) and `overwrite` (replace existing vault entries). The `--skip-*` flags let you opt out of an entire section per import (vault, sqlite, files, local-storage).
 
