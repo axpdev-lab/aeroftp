@@ -257,6 +257,8 @@ Passwords can be provided in several ways (in order of preference, first match w
 4. **URL** (least secure): `sftp://user:password@host` - a warning is displayed
 5. **Interactive prompt**: on a TTY when no other source provides a password
 
+An `s3://` URL follows its own order after the flag and stdin: the secret in the URL, `AEROFTP_PASSWORD`, the AWS variables, the AWS files, then the prompt. A secret left in the URL therefore wins over the environment.
+
 > **Security**: stdin passwords are limited to 4 KB. A warning is shown when passwords appear in URLs.
 
 ---
@@ -462,7 +464,7 @@ aeroftp-cli lsjson --profile "My S3" /backups/report.pdf --stat
 aeroftp-cli lsjson --profile "My S3" /backups --hash --hash-type md5
 ```
 
-Emits a pretty-printed JSON **array** to stdout with a stable, machine-parsable record schema, so scripts and CI can depend on the field names (with `--ndjson`, unsorted newline-delimited JSON objects instead of one array). The output is JSON regardless of the global `--json`/text flag; an empty listing is `[]`. Records are sorted by `Path` for reproducible diffs unless `--ndjson` is given.
+Emits a pretty-printed JSON **array** to stdout with a stable, machine-parsable record schema, so scripts and CI can depend on the field names (with `--ndjson`, unsorted newline-delimited JSON objects instead of one array). The output is JSON regardless of the global `--json`/text flag; an empty listing is `[]`, or no output at all with `--ndjson`. Records are sorted by `Path` for reproducible diffs unless `--ndjson` is given.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -1998,7 +2000,7 @@ AEROFTP_KEYSTORE_PASSWORD=MyBackupPassword \
 
 **Password resolution chain** for both `export` and `import`: `AEROFTP_KEYSTORE_PASSWORD` env var, then `--password-stdin`, then `--password <pw>` (visible in `ps`, prints a warning), then an interactive `rpassword` prompt on stderr when stdin is a TTY. Backend enforces a minimum password length of 8 characters.
 
-**Modes**: `full` (everything: vault, SQLite databases, plugins, sync snapshots and UI preferences) and `vault-only` (vault entries only, with no filesystem state).
+**Modes**: `full` (vault, SQLite databases, plugins, sync snapshots and the settings files on disk) and `vault-only` (vault entries only, with no filesystem state). The interface preferences that the desktop app keeps in its web view are not in a backup made by the CLI: export from the app to include them.
 
 **Merge strategies on import**: `skip` (default, never overwrite existing vault entries) and `overwrite` (replace existing vault entries). The `--skip-*` flags let you opt out of an entire section per import (vault, sqlite, files, local-storage).
 

@@ -670,7 +670,9 @@ The simplest pattern - used by providers with key-based or token-based authentic
 // API Key (FileLu): sent as URL query parameter key=, not a header
 let response = self.client.get(&url)
     .query(&[("key", self.api_key())])
-    .send().await?;
+    .send().await
+    // The URL carries the key: remove it before the error is shown or logged
+    .map_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
 
 // OAuth token header (Yandex Disk)
 let response = self.client.get(&url)
@@ -822,7 +824,7 @@ async fn upload(&mut self, local_path: &str, remote_path: &str,
 }
 ```
 
-**Used by**: pCloud, kDrive (single PUT up to 64 MiB; chunked upload session above 64 MiB), FileLu, Drime, Koofr
+**Used by**: pCloud, kDrive (single `POST` up to 64 MiB, with the same streamed body; chunked upload session above 64 MiB), FileLu, Drime, Koofr
 
 ### 4.2 Chunked Upload Session
 

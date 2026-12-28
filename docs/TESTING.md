@@ -46,7 +46,7 @@ Legend:
 | S3 | yes | yes (multipart, copy, segmented, STS) | v4.0.0 | - |
 | Azure Blob | yes | - | pending | - |
 | OpenStack Swift | yes | - | pending | - |
-| SCP | yes | - | pending | - |
+| SCP | yes | yes (workers beyond the server's channel limit) | pending | - |
 
 ### Native cloud providers
 

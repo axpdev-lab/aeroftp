@@ -103,6 +103,8 @@ The credential isolation architecture is not limited to a single protocol or ser
 
 Proton Drive signs in on Proton's own page (native client, session stored in the vault) or through the official Proton CLI, which keeps its session in Proton's own keyring.
 
+The lists above describe the CLI. The assistant in the desktop app cannot yet open these saved profiles by name and answers `Unsupported protocol`: OpenStack Swift, Backblaze B2 (native API), GitLab, Immich, Cloudinary, ImageKit, Uploadcare, Drime, and GitHub with a personal access token.
+
 This breadth is significant because credential proxy services that have emerged for AI agent workflows only support HTTP-based APIs. They cannot authenticate to an FTP server, negotiate an SSH handshake, or manage an OAuth token refresh cycle for a cloud storage provider. AeroFTP handles all of these natively.
 
 ### AeroShare peer-to-peer transfers (Beta)

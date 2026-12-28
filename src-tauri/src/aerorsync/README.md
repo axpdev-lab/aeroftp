@@ -116,7 +116,7 @@ cargo check  --features aerorsync
 # Clippy (D warnings)
 cargo clippy --features aerorsync --all-targets -- -D warnings
 
-# Unit tests (against frozen transcripts captured from real rsync 3.2.7)
+# Unit tests (frozen transcripts captured from real rsync 3.2.7, and constructed input)
 cargo test --features aerorsync --lib aerorsync
 
 # Live greeting test against real rsync (requires env vars for the Docker fixture)
@@ -149,7 +149,7 @@ All optional; without them, the behavior is the byte-pinned default.
 
 ## Test status
 
-- **1093 test functions** in the module (static count of `#[test]` and `#[tokio::test]` as of 2026-12-28, including 17 `#[ignore]` and 20 under `ci_lane3`), against real bytes of frozen rsync 3.2.7 and against the byte oracle captured from rsync 3.1.3: wire, protocol, zstd and deflate compression, file-list, delta ops, summary frame, xattr, ACL and provider/probe policy pins
+- **1093 test functions** in the module (static count of `#[test]` and `#[tokio::test]` as of 2026-12-28, including 17 `#[ignore]` and 20 under `ci_lane3`): part of them run against real bytes of frozen rsync 3.2.7 and the byte oracle captured from rsync 3.1.3, the others on constructed input. They cover wire, protocol, zstd and deflate compression, file-list, delta ops, summary frame, xattr, ACL and provider/probe policy pins
 - **8 live tests** `#[ignore]` on the negotiated checksum matrix (xxh128, xxh3, xxh64, md5, md4, sha1) that drive the production upload and download transports, plus the live tests for Docker fixtures + **3 live benchmarks** `#[ignore]` (`aerorsync_bench_*`, direct comparison with native rsync on the same harness)
 - **19 CI tests** `ci_lane3` against real stock rsync 3.2.7 in Docker: byte-identical upload (sha256 match), streaming upload, symlinks in both directions, checksum and compressor fallback, `user.*` xattr inline / out-of-band / binary with NUL / empty, batch paths, symlink without inherited xattr, and POSIX access ACL with named user + mask in both directions. The twentieth test under `ci_lane3`, `driver_upload_streaming_live_issue_658_incompressible`, is `#[ignore]` and is run by hand with `AEROFTP_ISSUE_658_SOURCE_PATH`
 - **1 dedicated deflate lane** in `.github/workflows/aerorsync-protocol.yml`: Docker fixture with client and server both pinned to rsync 3.1.3 protocol 31, which is the vintage without zstd, plus the captured byte oracle that pins the framing of the `zlibx` tokens
@@ -215,7 +215,7 @@ List aligned with `mod.rs` (one line per file, from the file's head doc).
 - `shell_escape.rs`: POSIX escaping for SSH `exec` command lines
 - `ssh_transport.rs`: live SSH transport
 - `streaming_writer.rs`: `StreamingAtomicWriter` and the atomic write helpers
-- `tests.rs`: module unit tests against the frozen transcripts
+- `tests.rs`: module unit tests, on the frozen transcripts and on constructed input
 - `transport.rs`: transport abstraction
 - `tree_driver.rs`: incremental-recursion multi-entry tree-list reception driver
 - `types.rs`: core types
